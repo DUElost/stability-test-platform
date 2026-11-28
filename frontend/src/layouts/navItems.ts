@@ -1,6 +1,7 @@
 import type { ElementType } from 'react';
 import {
   AlertCircle,
+  Boxes,
   CalendarClock,
   Code2,
   FileBox,
@@ -55,6 +56,7 @@ export const navGroups: NavGroup[] = [
     label: '资源',
     items: [
       { path: '/hosts', label: '主机集群', icon: Server },
+      { path: '/lab-twin', label: '实验室 3D 视图', icon: Boxes },
       { path: '/devices', label: '物理设备', icon: Smartphone },
       { path: '/script-management', label: '脚本库', icon: Code2 },
       { path: '/test-suites', label: '用例套件', icon: Layers },

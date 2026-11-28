@@ -1,0 +1,82 @@
+{
+  "templates": {
+    "type_1": {
+      "name": "机架1 (5层单向)",
+      "layers": 5,
+      "doubleSided": false,
+      "layerSpecs": {
+        "1": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 1, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 2, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 3, "kind": "host", "side": "front", "col": "full" }
+        ],
+        "2": [
+          { "slotIndex": 0, "kind": "hub_32", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "hub_32", "side": "front", "col": "right" }
+        ],
+        "3": [
+          { "slotIndex": 0, "kind": "hub_32", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "hub_32", "side": "front", "col": "right" }
+        ],
+        "4": [
+          { "slotIndex": 0, "kind": "hub_32", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "host", "side": "front", "col": "right" },
+          { "slotIndex": 2, "kind": "host", "side": "front", "col": "right" }
+        ],
+        "5": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 1, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 2, "kind": "host", "side": "front", "col": "full" },
+          { "slotIndex": 3, "kind": "host", "side": "front", "col": "full" }
+        ]
+      }
+    },
+    "type_2": {
+      "name": "机架2 (5层前后双向)",
+      "layers": 5,
+      "doubleSided": true,
+      "layerSpecs": {
+        "1": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "host", "side": "front", "col": "right" },
+          { "slotIndex": 2, "kind": "hub_32", "side": "back", "col": "full" }
+        ]
+      }
+    },
+    "type_3": {
+      "name": "机架3 (5层双向混合)",
+      "layers": 5,
+      "doubleSided": true,
+      "layerSpecs": {
+        "1": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "host", "side": "back", "col": "left" },
+          { "slotIndex": 2, "kind": "hub_32_shared", "side": "through", "col": "right" }
+        ],
+        "2": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "host", "side": "back", "col": "left" },
+          { "slotIndex": 2, "kind": "hub_32_shared", "side": "through", "col": "right" }
+        ],
+        "3": [
+          { "slotIndex": 0, "kind": "host", "side": "front", "col": "left" },
+          { "slotIndex": 1, "kind": "host", "side": "back", "col": "left" },
+          { "slotIndex": 2, "kind": "hub_32", "side": "front", "col": "right" },
+          { "slotIndex": 3, "kind": "hub_32", "side": "back", "col": "right" }
+        ]
+      }
+    }
+  },
+  "racks": [
+    { "id": "A-1", "labId": "Lab-A", "templateId": "type_1", "position": { "x": -10, "z": -6 }, "rotationY": 0 },
+    { "id": "A-2", "labId": "Lab-A", "templateId": "type_1", "position": { "x": -10, "z": -2 }, "rotationY": 0 },
+    { "id": "A-3", "labId": "Lab-A", "templateId": "type_1", "position": { "x": -10, "z": 2 }, "rotationY": 0 },
+    { "id": "A-4", "labId": "Lab-A", "templateId": "type_1", "position": { "x": -10, "z": 6 }, "rotationY": 0 },
+    { "id": "A-5", "labId": "Lab-A", "templateId": "type_1", "position": { "x": -2, "z": 0 }, "rotationY": 270 },
+    { "id": "B-1", "labId": "Lab-B", "templateId": "type_2", "position": { "x": 6, "z": -4 }, "rotationY": 0 },
+    { "id": "B-2", "labId": "Lab-B", "templateId": "type_2", "position": { "x": 6, "z": 2 }, "rotationY": 0 },
+    { "id": "B-3", "labId": "Lab-B", "templateId": "type_2", "position": { "x": 14, "z": -4 }, "rotationY": 0 },
+    { "id": "B-4", "labId": "Lab-B", "templateId": "type_3", "position": { "x": 14, "z": 3 }, "rotationY": 270 }
+  ]
+}

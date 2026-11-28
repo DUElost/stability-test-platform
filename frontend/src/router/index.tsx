@@ -24,6 +24,7 @@ import RegisterPage from '../pages/auth/RegisterPage';
 const Dashboard = lazy(() => import('../pages/Dashboard'));
 const RunReportPage = lazy(() => import('../pages/runs/RunReportPage'));
 const HostsPage = lazy(() => import('../pages/hosts/HostsPage'));
+const LabTwinPage = lazy(() => import('../pages/lab-twin/LabTwinPage'));
 const DevicesPage = lazy(() => import('../pages/devices/DevicesPage'));
 const ResultsPage = lazy(() => import('../pages/results/ResultsPage'));
 const WifiPage = lazy(() => import('../pages/wifi/WifiPage'));
@@ -192,6 +193,7 @@ export default function AppRouter() {
             <Route path="projects/:projectKey" element={<ProjectDetailPage />} />
 
             <Route path="hosts" element={<HostsPage />} />
+            <Route path="lab-twin" element={<LabTwinPage />} />
             <Route path="devices" element={<DevicesPage />} />
             <Route path="results" element={<ResultsPage />} />
             <Route path="account/password" element={<ChangePasswordPage />} />

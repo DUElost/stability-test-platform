@@ -42,6 +42,9 @@ function manualChunks(id: string): string | undefined {
   if (id.includes('/node_modules/recharts/')) {
     return 'vendor-recharts';
   }
+  if (id.includes('/node_modules/three/')) {
+    return 'vendor-three';
+  }
   if (id.includes('/node_modules/@radix-ui/')) {
     return 'vendor-radix';
   }
