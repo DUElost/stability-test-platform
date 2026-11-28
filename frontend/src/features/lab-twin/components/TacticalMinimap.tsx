@@ -18,7 +18,7 @@ export const TacticalMinimap: React.FC<TacticalMinimapProps> = ({
   onSelectRack,
 }) => {
   return (
-    <div className="pointer-events-auto w-72 rounded-xl border border-border bg-card/90 p-3 shadow-lg backdrop-blur">
+    <div className="pointer-events-auto w-80 rounded-xl border border-border bg-card/90 p-3 shadow-lg backdrop-blur">
       <div className="mb-2 flex items-center justify-between text-[11px] text-muted-foreground">
         <span className="font-semibold text-foreground">2D 平面战术小地图</span>
         <span>点击机架直达 L2</span>
@@ -51,7 +51,7 @@ export const TacticalMinimap: React.FC<TacticalMinimapProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectRack(r.id, 'front')}
-                        className="flex items-center gap-1.5 font-mono font-medium hover:text-primary"
+                        className="flex items-center gap-1.5 whitespace-nowrap font-mono font-medium hover:text-primary"
                       >
                         {hasAlert && (
                           <span

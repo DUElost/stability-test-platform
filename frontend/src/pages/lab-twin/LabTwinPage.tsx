@@ -346,155 +346,157 @@ export default function LabTwinPage() {
           </div>
         )}
 
-        {/* 顶部 HUD：面包屑 + 快速搜索 + 视角与意图筛选 */}
-        <div className="pointer-events-none absolute inset-x-4 top-3 flex flex-wrap items-start justify-between gap-2">
-          <div className="pointer-events-auto flex flex-wrap items-center gap-2">
-            {/* 面包屑与演示标识 */}
-            <div className="flex items-center gap-2 rounded-xl border border-border bg-card/90 px-3 py-1.5 text-xs shadow-sm backdrop-blur">
-              <button
-                type="button"
-                onClick={() => handlePreset('overview')}
-                className="font-medium text-foreground transition-colors hover:text-primary"
+        {/* 顶部 HUD：流式两栏布局，确保 1280x800 下图例与筛选条零重叠 */}
+        <div className="pointer-events-none absolute inset-x-4 top-3 z-10 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+              {/* 面包屑与演示标识 */}
+              <div className="flex items-center gap-2 rounded-xl border border-border bg-card/90 px-3 py-1.5 text-xs shadow-sm backdrop-blur">
+                <button
+                  type="button"
+                  onClick={() => handlePreset('overview')}
+                  className="whitespace-nowrap font-medium text-foreground transition-colors hover:text-primary"
+                >
+                  双室全景
+                </button>
+                {activeRack && (
+                  <>
+                    <span className="text-muted-foreground">/</span>
+                    <span className="whitespace-nowrap font-mono font-medium text-primary">
+                      {activeRackObj?.labId} · {activeRack.id} ({activeRack.side === 'front' ? '正面' : '背面'})
+                    </span>
+                  </>
+                )}
+                <span className="ml-1 whitespace-nowrap rounded-full border border-warning/40 bg-warning/15 px-2 py-0.5 text-[10px] font-medium text-warning">
+                  Mock 预览
+                </span>
+              </div>
+
+              {/* 快速定位搜索框 */}
+              <form onSubmit={handleSearchSubmit} className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  type="text"
+                  value={searchText}
+                  onChange={(e) => setSearchText(e.target.value)}
+                  placeholder="搜机架 / IP / 专项 (如 B-4、Monkey)"
+                  aria-label="搜索机架、主机 IP 或测试专项"
+                  className="h-8 w-52 rounded-xl border border-border bg-card/90 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground shadow-sm backdrop-blur focus:border-primary focus:outline-none xl:w-64"
+                />
+                {searchText && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchText('')}
+                    aria-label="清空搜索"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
+                {searchMatches.length > 0 && (
+                  <div className="absolute left-0 top-9 z-30 w-72 rounded-xl border border-border bg-card/95 p-1.5 shadow-xl backdrop-blur">
+                    {searchMatches.map((item) => {
+                      const meta = STATUS_META[item.status];
+                      return (
+                        <button
+                          key={item.assetId}
+                          type="button"
+                          onClick={() => {
+                            focusRackAndSync(item.rackId, item.side, item.assetId);
+                            setSearchText('');
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-mono font-medium text-foreground">
+                              {item.hostName} · {item.ip}
+                            </div>
+                            <div className="truncate text-[11px] text-muted-foreground">
+                              机架 {item.rackId}
+                              {item.specialty ? ` · ${item.specialty}` : ' · 空闲'}
+                            </div>
+                          </div>
+                          <span
+                            className={cn(
+                              'ml-2 shrink-0 rounded-full border px-1.5 py-0.5 text-[10px]',
+                              meta.badgeClass,
+                            )}
+                          >
+                            {meta.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </form>
+            </div>
+
+            {/* 右上角机位预设 + 意图筛选 */}
+            <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
+              <div
+                role="group"
+                aria-label="视角预设"
+                className="flex items-center gap-1 rounded-xl border border-border bg-card/90 p-1 text-xs shadow-sm backdrop-blur"
               >
-                双室全景
-              </button>
-              {activeRack && (
-                <>
-                  <span className="text-muted-foreground">/</span>
-                  <span className="font-mono font-medium text-primary">
-                    {activeRackObj?.labId} · {activeRack.id} ({activeRack.side === 'front' ? '正面' : '背面'})
-                  </span>
-                </>
-              )}
-              <span className="ml-1 rounded-full border border-warning/40 bg-warning/15 px-2 py-0.5 text-[10px] font-medium text-warning">
-                Mock 预览
+                {PRESET_OPTIONS.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handlePreset(key)}
+                    className={cn(
+                      'whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors',
+                      !activeRack && preset === key
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                role="group"
+                aria-label="状态筛选"
+                className="flex items-center gap-1 rounded-xl border border-border bg-card/90 p-1 text-xs shadow-sm backdrop-blur"
+              >
+                {INTENT_FILTERS.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setIntentFilter(key)}
+                    className={cn(
+                      'whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition-colors',
+                      intentFilter === key
+                        ? 'bg-primary/15 text-primary'
+                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 紧凑图例与概览指标（流式排在顶栏下方，永不遮挡换行按钮） */}
+          <div className="hidden md:flex">
+            <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-border bg-card/85 px-3 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur">
+              <span>机架 {summaryCounts.racks}</span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-success" />
+                运行 {summaryCounts.running}
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-destructive" />
+                异常 {summaryCounts.alerts}
+              </span>
+              <span className="border-l border-border pl-2 text-[10px]">
+                点击机架 → L2 正反聚焦 · 再点设备 → L3 飞线与端口
               </span>
             </div>
-
-            {/* 快速定位搜索框 */}
-            <form onSubmit={handleSearchSubmit} className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <input
-                type="text"
-                value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
-                placeholder="搜机架 / IP / 专项 (如 B-4、Monkey)"
-                aria-label="搜索机架、主机 IP 或测试专项"
-                className="h-8 w-64 rounded-xl border border-border bg-card/90 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground shadow-sm backdrop-blur focus:border-primary focus:outline-none"
-              />
-              {searchText && (
-                <button
-                  type="button"
-                  onClick={() => setSearchText('')}
-                  aria-label="清空搜索"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-
-              {searchMatches.length > 0 && (
-                <div className="absolute left-0 top-9 z-20 w-72 rounded-xl border border-border bg-card/95 p-1.5 shadow-xl backdrop-blur">
-                  {searchMatches.map((item) => {
-                    const meta = STATUS_META[item.status];
-                    return (
-                      <button
-                        key={item.assetId}
-                        type="button"
-                        onClick={() => {
-                          focusRackAndSync(item.rackId, item.side, item.assetId);
-                          setSearchText('');
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-mono font-medium text-foreground">
-                            {item.hostName} · {item.ip}
-                          </div>
-                          <div className="truncate text-[11px] text-muted-foreground">
-                            机架 {item.rackId}
-                            {item.specialty ? ` · ${item.specialty}` : ' · 空闲'}
-                          </div>
-                        </div>
-                        <span
-                          className={cn(
-                            'ml-2 shrink-0 rounded-full border px-1.5 py-0.5 text-[10px]',
-                            meta.badgeClass,
-                          )}
-                        >
-                          {meta.label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </form>
-          </div>
-
-          {/* 右上角机位预设 + 意图筛选 */}
-          <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
-            <div
-              role="group"
-              aria-label="视角预设"
-              className="flex items-center gap-1 rounded-xl border border-border bg-card/90 p-1 text-xs shadow-sm backdrop-blur"
-            >
-              {PRESET_OPTIONS.map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => handlePreset(key)}
-                  className={cn(
-                    'rounded-lg px-2.5 py-1 font-medium transition-colors',
-                    !activeRack && preset === key
-                      ? 'bg-primary text-primary-foreground'
-                      : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div
-              role="group"
-              aria-label="状态筛选"
-              className="flex items-center gap-1 rounded-xl border border-border bg-card/90 p-1 text-xs shadow-sm backdrop-blur"
-            >
-              {INTENT_FILTERS.map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setIntentFilter(key)}
-                  className={cn(
-                    'rounded-lg px-2 py-1 text-[11px] font-medium transition-colors',
-                    intentFilter === key
-                      ? 'bg-primary/15 text-primary'
-                      : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* 左上角紧凑图例与概览指标 */}
-        <div className="pointer-events-none absolute left-4 top-14 hidden md:block">
-          <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-border bg-card/85 px-3 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur">
-            <span>机架 {summaryCounts.racks}</span>
-            <span className="flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-success" />
-              运行 {summaryCounts.running}
-            </span>
-            <span className="flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-destructive" />
-              异常 {summaryCounts.alerts}
-            </span>
-            <span className="border-l border-border pl-2 text-[10px]">
-              点击机架 → L2 正反聚焦 · 再点设备 → L3 飞线与端口
-            </span>
           </div>
         </div>
 
@@ -530,7 +532,7 @@ export default function LabTwinPage() {
           <aside
             data-testid="lab-twin-detail-panel"
             aria-label="节点详情面板"
-            className="pointer-events-auto absolute inset-y-16 right-4 flex w-96 max-w-[calc(100%-2rem)] flex-col rounded-2xl border border-border bg-card/95 p-4 shadow-2xl backdrop-blur"
+            className="pointer-events-auto absolute bottom-4 right-4 top-24 z-20 flex w-96 max-w-[calc(100%-2rem)] flex-col rounded-2xl border border-border bg-card/95 p-4 shadow-2xl backdrop-blur xl:top-16"
           >
             <div className="mb-3 flex items-start justify-between gap-2 border-b border-border pb-3">
               <div className="min-w-0">
