@@ -857,8 +857,37 @@ def stop_task(force: bool, kind: str = "ok", installed: bool | None = True) -> d
 
 def resolve_apk_flavor(cfg: dict) -> str:
     flavor = str(param_or_env(cfg, "apk_flavor", "STP_POWER_CYCLE_APK_FLAVOR", "stp")).strip().lower()
+    if flavor == "auto":
+        return detect_apk_flavor()
     if flavor not in _SUPPORTED_APK_FLAVORS:
         raise ValueError(f"apk_flavor={flavor!r} 不支持：可选 {_SUPPORTED_APK_FLAVORS}")
+    return flavor
+
+
+def detect_apk_flavor(*, dumpsys_fn=None, timeout: int = 15) -> str:
+    """只读探测已安装 AutoTestTool 的变体（``r30`` vs ``stp``）。
+
+    Tinno 原厂 R30 APK 声明 ``RebootService`` 且不含 STP ``PowerCycleService``；
+    探测异常、未安装或两者均未匹配时保守回落 ``"stp"``（保持既有默认语义）。
+    """
+    reader = dumpsys_fn or (lambda cmd, timeout=15: adb_shell(cmd, timeout=timeout))
+    try:
+        out = reader(f"dumpsys package {_PKG}", timeout=max(1, int(timeout)))
+    except Exception:  # noqa: BLE001 — 只读探测失败回落 stp，不阻断既定路径
+        return "stp"
+    text = out or ""
+    if _R30_SERVICE_TOKEN in text and "PowerCycleService" not in text:
+        return "r30"
+    return "stp"
+
+
+def parse_apk_flavor(cfg: dict) -> str:
+    """解析并校验配置的 APK 变体；未传时返回 ``"auto"``（上线后再探测）。"""
+    flavor = str(param_or_env(cfg, "apk_flavor", "STP_POWER_CYCLE_APK_FLAVOR", "auto")).strip().lower()
+    if flavor in ("", "auto"):
+        return "auto"
+    if flavor not in _SUPPORTED_APK_FLAVORS:
+        raise ValueError(f"apk_flavor={flavor!r} 不支持：可选 ('auto', 'stp', 'r30')")
     return flavor
 
 
