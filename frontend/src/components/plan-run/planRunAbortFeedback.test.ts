@@ -46,20 +46,38 @@ describe('describePlanRunAbortResult', () => {
     abort_requested_jobs: [1],
   };
 
-  it('warns and lists force_unsupported_hosts without claiming force success', () => {
+  it('B2: zero new action + already_terminal does not claim abort/force initiated', () => {
     const feedback = describePlanRunAbortResult(
       {
         ...base,
-        force_unsupported_hosts: ['host-a', 'host-b'],
+        aborted_jobs: [],
+        abort_requested_jobs: [],
         already_terminal: true,
       },
       { forceRequested: true },
     );
-    expect(feedback.tone).toBe('warning');
-    expect(feedback.message).toContain('host-a');
-    expect(feedback.message).toContain('host-b');
+    expect(feedback.tone).toBe('info');
+    expect(feedback.message).toContain('本次无新增 Job 中止');
     expect(feedback.message).toContain('already_terminal');
+    expect(feedback.message).not.toContain('PlanRun 中止已发起');
     expect(feedback.message).not.toContain('已请求强制立即中断');
+  });
+
+  it('B2: mixed hosts keep force-capable fact and list unsupported hosts', () => {
+    const feedback = describePlanRunAbortResult(
+      {
+        ...base,
+        abort_requested_jobs: [1, 2],
+        force_unsupported_hosts: ['old-alpha', 'old-beta'],
+        already_terminal: false,
+      },
+      { forceRequested: true },
+    );
+    expect(feedback.tone).toBe('warning');
+    expect(feedback.message).toContain('old-alpha');
+    expect(feedback.message).toContain('old-beta');
+    expect(feedback.message).toContain('支持 force 的主机已发起强制立即中断');
+    expect(feedback.message).toContain('普通兼容中止');
   });
 
   it('mentions force_requested_before_complete_settled', () => {

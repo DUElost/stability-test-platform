@@ -76,12 +76,19 @@ def _load_terminal_update_bools(
     db: Session,
     job_id: int,
 ) -> tuple[Optional[bool], Optional[bool]]:
+    # 历史上同 Job 可能残留多条 RUN_COMPLETE；取最新一条，避免 scalar_one 抛 MultipleResultsFound。
     row = db.execute(
-        select(StepTrace.output).where(
+        select(StepTrace.output)
+        .where(
             StepTrace.job_id == job_id,
             StepTrace.step_id == "__job__",
             StepTrace.event_type == "RUN_COMPLETE",
         )
+        .order_by(
+            StepTrace.original_ts.desc().nulls_last(),
+            StepTrace.id.desc(),
+        )
+        .limit(1)
     ).scalar_one_or_none()
     return parse_terminal_update_bools(row)
 

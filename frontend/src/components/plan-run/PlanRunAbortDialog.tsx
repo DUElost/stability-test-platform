@@ -31,6 +31,9 @@ interface Props {
 
 /**
  * 普通中止 + finishing 场景下的 force=true 二次确认（ADR-0065 D2.7 / #4206 U7）。
+ *
+ * force 第二步与首阶段「强制立即中断…」按钮结构隔离：须勾选风险确认后，
+ * 才启用位于独立确认区的「确认强制立即中断」，防止同坐标连击误提交。
  */
 export function PlanRunAbortDialog({
   open,
@@ -41,17 +44,20 @@ export function PlanRunAbortDialog({
 }: Props) {
   const [reason, setReason] = useState('');
   const [forceStep, setForceStep] = useState(false);
+  const [forceAck, setForceAck] = useState(false);
   const offerForce = planRunOffersForceAbort(run);
 
   const resetAndClose = (next: boolean) => {
     if (!next) {
       setForceStep(false);
+      setForceAck(false);
       setReason('');
     }
     onOpenChange(next);
   };
 
   const submit = (force: boolean) => {
+    if (force && !forceAck) return;
     const payload: PlanRunAbortPayload = {
       reason: reason.trim() || 'aborted_by_user',
       ...(force ? { force: true } : {}),
@@ -112,6 +118,59 @@ export function PlanRunAbortDialog({
             className="w-full rounded-md border border-border px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-destructive/30"
           />
         </div>
+
+        {forceStep && (
+          <div
+            data-testid={`${testIdPrefix}-force-ack-block`}
+            className="mt-1 space-y-3 rounded-md border border-destructive/40 bg-destructive/5 p-3"
+          >
+            <button
+              type="button"
+              data-testid={`${testIdPrefix}-force-back`}
+              className={cn('text-xs underline-offset-2 hover:underline', TEXT.subtitle)}
+              onClick={() => {
+                setForceStep(false);
+                setForceAck(false);
+              }}
+            >
+              ← 返回普通中止
+            </button>
+            <label
+              htmlFor={`${testIdPrefix}-force-ack`}
+              className={cn('flex cursor-pointer items-start gap-2 text-sm', TEXT.heading)}
+            >
+              <input
+                id={`${testIdPrefix}-force-ack`}
+                type="checkbox"
+                data-testid={`${testIdPrefix}-force-ack`}
+                checked={forceAck}
+                onChange={(e) => setForceAck(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0"
+              />
+              <span>
+                我已理解硬件变砖风险与 flash_integrity 人工核验欠账，仍要强制立即中断。
+              </span>
+            </label>
+            {/* 确认按钮放在独立确认区右侧，远离首阶段 force-open 的 footer 右下角坐标 */}
+            <div className="flex justify-start pt-1">
+              <AlertDialogAction
+                data-testid={`${testIdPrefix}-force-confirm`}
+                disabled={!forceAck}
+                onClick={(e) => {
+                  e.preventDefault();
+                  submit(true);
+                }}
+                className={cn(
+                  buttonVariants({ variant: 'destructive' }),
+                  !forceAck && 'pointer-events-none opacity-50',
+                )}
+              >
+                确认强制立即中断
+              </AlertDialogAction>
+            </div>
+          </div>
+        )}
+
         <AlertDialogFooter className="flex-col gap-2 sm:flex-row sm:justify-end">
           <AlertDialogCancel data-testid={`${testIdPrefix}-cancel`}>取消</AlertDialogCancel>
           {!forceStep && (
@@ -131,22 +190,21 @@ export function PlanRunAbortDialog({
               type="button"
               data-testid={`${testIdPrefix}-force-open`}
               className={cn(buttonVariants({ variant: 'outline' }), 'border-destructive text-destructive')}
-              onClick={() => setForceStep(true)}
+              onClick={() => {
+                setForceAck(false);
+                setForceStep(true);
+              }}
             >
               强制立即中断…
             </button>
           )}
+          {/* forceStep 时 footer 右侧刻意留空，避免原 force-open 坐标落入可提交控件 */}
           {forceStep && (
-            <AlertDialogAction
-              data-testid={`${testIdPrefix}-force-confirm`}
-              onClick={(e) => {
-                e.preventDefault();
-                submit(true);
-              }}
-              className={cn(buttonVariants({ variant: 'destructive' }))}
-            >
-              确认强制立即中断
-            </AlertDialogAction>
+            <div
+              data-testid={`${testIdPrefix}-force-open-slot-spacer`}
+              aria-hidden
+              className="invisible h-9 min-w-[8.5rem] select-none sm:inline-flex"
+            />
           )}
         </AlertDialogFooter>
       </AlertDialogContent>

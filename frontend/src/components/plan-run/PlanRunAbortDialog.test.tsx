@@ -33,7 +33,7 @@ describe('PlanRunAbortDialog', () => {
     expect(onConfirm).toHaveBeenCalledWith({ reason: 'aborted_by_user' });
   });
 
-  it('requires a second confirmation before sending force=true', () => {
+  it('requires ack checkbox before force=true can be submitted', () => {
     const onConfirm = vi.fn();
     render(
       <PlanRunAbortDialog
@@ -48,7 +48,15 @@ describe('PlanRunAbortDialog', () => {
     expect(screen.getByTestId('plan-run-abort-force-warning')).toHaveTextContent(
       /flash_integrity|变砖/,
     );
-    fireEvent.click(screen.getByTestId('plan-run-abort-force-confirm'));
+    expect(screen.getByTestId('plan-run-abort-force-ack-block')).toBeInTheDocument();
+    const confirm = screen.getByTestId('plan-run-abort-force-confirm');
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('plan-run-abort-force-ack'));
+    expect(confirm).not.toBeDisabled();
+    fireEvent.click(confirm);
     expect(onConfirm).toHaveBeenCalledWith({ reason: 'aborted_by_user', force: true });
   });
 
