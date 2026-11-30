@@ -928,6 +928,20 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "AgentConfigReloadPayload",
     ),
+    # #4080：compat-rerun-supply 响应（嵌套 item + 请求壳）；登记双向对拍，
+    # 与 DedupSkippedHost 同形态——内层字段漂移由 item 对拍拦住。
+    (
+        "backend/api/schemas/dedup.py",
+        "CompatRerunSupplyItemOut",
+        "frontend/src/utils/api/types.ts",
+        "CompatRerunSupplyItem",
+    ),
+    (
+        "backend/api/schemas/dedup.py",
+        "CompatRerunSupplyRequestOut",
+        "frontend/src/utils/api/types.ts",
+        "CompatRerunSupplyRequestPayload",
+    ),
     # #2629：审计筛选候选（含嵌套的条数条目）。新增一对「后端 Pydantic + 前端 interface」
     # 就是新增一处双声明——不登记等于亲手造出本文件要防的形状，且这次的消费方正是
     # 那个曾经漂移出 6 个死选项的筛选面。

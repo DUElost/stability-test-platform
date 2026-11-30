@@ -385,3 +385,58 @@ class CompatRerun(Base):
         ),
         Index("idx_compat_rerun_run_platform", "plan_run_id", "platform"),
     )
+
+
+class CompatRerunSupply(Base):
+    """受控兼容补跑的 Agent 本地原件异步供给台账（#4080 / ADR-0062 D15）。
+
+    唯一身份是 ``(compat_rerun_id, dle_id)``；行级 ``FOR UPDATE`` 领取与 attempts
+    退避。目的相对路径只落在本次 ``compat_reruns/.../events/``，不进 ``evidence/``
+    主链，也不改写 DLE / DeliveryVersion / 证据台账。
+    """
+
+    __tablename__ = "compat_rerun_supply"
+
+    id = Column(Integer, primary_key=True)
+    compat_rerun_id = Column(
+        Integer, ForeignKey("compat_rerun.id", ondelete="CASCADE"), nullable=False,
+    )
+    plan_run_id = Column(Integer, nullable=False)
+    platform = Column(String(16), nullable=False)
+    request_key = Column(String(128), nullable=False)
+    delivery_version_id = Column(
+        Integer, ForeignKey("delivery_version.id", ondelete="SET NULL"), nullable=True,
+    )
+    dle_id = Column(UUID(as_uuid=True), nullable=False)
+    root_plan_run_id = Column(Integer, nullable=False)
+    source_path = Column(String(1024), nullable=True)
+    collection_folder = Column(String(255), nullable=True)
+    destination_rel_path = Column(String(1024), nullable=True)
+    state = Column(String(16), nullable=False, default="PENDING", server_default="PENDING")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+    checksum = Column(String(64), nullable=True)
+    size_bytes = Column(BigInteger, nullable=True)
+    failure_reason = Column(String(64), nullable=True)
+    executor_host_id = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "compat_rerun_id", "dle_id",
+            name="uq_compat_rerun_supply_rerun_dle",
+        ),
+        Index(
+            "uq_compat_rerun_supply_destination",
+            "destination_rel_path",
+            unique=True,
+            postgresql_where=text("state <> 'FAILED'"),
+        ),
+        Index("idx_compat_rerun_supply_host_state", "executor_host_id", "state"),
+        Index("idx_compat_rerun_supply_rerun_state", "compat_rerun_id", "state"),
+    )

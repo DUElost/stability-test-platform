@@ -22,6 +22,7 @@ _repo_root = Path(__file__).resolve().parent.parent
 # #884（R01-F04）：TESTING=1 下跳过 dotenv 加载 —— 测试不得读取或复用
 # .env.backend（docs/development/testing.md §2）。门控在配置加载层，
 # 见 backend/core/env_source.load_app_dotenv。
+from backend.core.db_overload_state import record_db_overload
 from backend.core.env_source import load_app_dotenv  # noqa: E402
 
 load_app_dotenv(_repo_root)
@@ -57,6 +58,7 @@ from backend.api.routes.agent_api import router as agent_api_router
 from backend.api.routes.agent_finishing_guard import router as agent_finishing_guard_router
 from backend.api.routes.finishing_guard_admin import router as finishing_guard_admin_router
 from backend.api.routes.agent_evidence import router as agent_evidence_router
+from backend.api.routes.agent_compat_supply import router as agent_compat_supply_router
 from backend.api.routes.agent_device_return import router as agent_device_return_router
 from backend.api.routes.agent_network_supply import router as agent_network_supply_router
 from backend.api.routes.network_supply import router as network_supply_router
@@ -460,6 +462,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     else:
         logger.error("%s", db_failure.message)
     if is_db_overload(exc):
+        record_db_overload("http_db_overloaded")
         return JSONResponse(
             status_code=503,
             content={
@@ -516,6 +519,7 @@ _fastapi_app.include_router(script_presence_router)
 _fastapi_app.include_router(agent_api_router)
 _fastapi_app.include_router(agent_finishing_guard_router)
 _fastapi_app.include_router(agent_evidence_router)
+_fastapi_app.include_router(agent_compat_supply_router)
 _fastapi_app.include_router(agent_device_return_router)
 _fastapi_app.include_router(finishing_guard_admin_router)
 _fastapi_app.include_router(agent_network_supply_router)

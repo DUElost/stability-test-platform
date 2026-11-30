@@ -28,6 +28,7 @@ from sqlalchemy.orm import aliased
 
 from backend.services.audit_writer import record_audit
 from backend.core.database import SessionLocal
+from backend.core.db_overload_state import recent_liveness_disruption
 from backend.realtime.socketio_server import schedule_emit
 from backend.core.metrics import (
     recycler_runs,
@@ -1139,10 +1140,26 @@ def _fill_deferred_post_completions(db, now: datetime) -> int:
     return filled
 
 
+_DISRUPTION_GRACE_MIN_SECONDS = 120
+_DISRUPTION_RUNNING_GRACE_CAP_SECONDS = 180
+_DISRUPTION_PATROL_GRACE_CAP_SECONDS = 300
+
+
+def _disruption_defers(
+    disruption: tuple[float, str] | None,
+    grace_seconds: float,
+) -> bool:
+    """Return True when a recent DB overload or startup window suppresses stall/timeout flips."""
+    if disruption is None:
+        return False
+    return disruption[0] < max(0.0, float(grace_seconds))
+
+
 def recycle_once() -> None:
     start_time = time.time()
     now = datetime.now(timezone.utc)
     pending_deadline = now - timedelta(seconds=DISPATCHED_TIMEOUT_SECONDS)
+    disruption = recent_liveness_disruption()
 
     # 1) PENDING timeout — only jobs whose host has *no* RUNNING work.
     #    Excess PENDING behind Agent parallel capacity must stay queued
@@ -1151,7 +1168,15 @@ def recycle_once() -> None:
     # PENDING (savepoint rollback) must not be re-selected forever in this
     # while True; otherwise recycle_once never returns and stalls the fleet.
     pending_skip_ids: set[int] = set()
-    while True:
+    if _disruption_defers(disruption, DISPATCHED_TIMEOUT_SECONDS):
+        assert disruption is not None
+        logger.info(
+            "recycler_pending_timeout_deferred source=%s age_s=%.1f grace_s=%d",
+            disruption[1],
+            disruption[0],
+            DISPATCHED_TIMEOUT_SECONDS,
+        )
+    while not _disruption_defers(disruption, DISPATCHED_TIMEOUT_SECONDS):
         with SessionLocal() as db:
             running_job = aliased(JobInstance)
             host_has_running_job = exists(
@@ -1301,7 +1326,16 @@ def recycle_once() -> None:
     # every batch and spin this loop forever. Each candidate is visited at
     # most once per recycle pass.
     last_running_id = 0
-    while True:
+    running_deferred = 0
+    if _disruption_defers(disruption, _DISRUPTION_GRACE_MIN_SECONDS):
+        assert disruption is not None
+        logger.info(
+            "recycler_running_timeout_deferred source=%s age_s=%.1f grace_s=%d",
+            disruption[1],
+            disruption[0],
+            _DISRUPTION_GRACE_MIN_SECONDS,
+        )
+    while not _disruption_defers(disruption, _DISRUPTION_GRACE_MIN_SECONDS):
         with SessionLocal() as db:
             batch = (
                 db.query(JobInstance)
@@ -1355,6 +1389,13 @@ def recycle_once() -> None:
                 job_deadline = now - timedelta(seconds=timeout_seconds)
                 if anchor is None or anchor >= job_deadline:
                     continue
+                running_grace = min(
+                    max(_DISRUPTION_GRACE_MIN_SECONDS, timeout_seconds),
+                    _DISRUPTION_RUNNING_GRACE_CAP_SECONDS,
+                )
+                if _disruption_defers(disruption, running_grace):
+                    running_deferred += 1
+                    continue
                 # ADR-0026 Step 5b.6 + #991: CAS re-checks the same liveness
                 # signal that produced the timeout verdict — never updated_at.
                 coord_deadline: datetime | None = None
@@ -1381,80 +1422,120 @@ def recycle_once() -> None:
                         job.id, job.device_id,
                     )
             db.commit()
+    if running_deferred and disruption is not None:
+        logger.info(
+            "recycler_running_timeout_deferred count=%d source=%s age_s=%.1f",
+            running_deferred,
+            disruption[1],
+            disruption[0],
+        )
 
     # 2b) PATROL stall — patrol-heartbeat 长时间未更新视为 patrol 循环卡死。
     #     已有 heartbeat 的 RUNNING patrol job 在 PostgreSQL 上直接由 SQL 侧计算
     #     overdue 并 LIMIT，避免每个 tick 把所有健康 job 和 pipeline_def 全量拉回 Python。
     #     首个 patrol 周期尚未产出 heartbeat 时，若 init 已完成，则改用
     #     started_at / init 完成时间作为首周期锚点，避免只能退回 15 分钟 RUNNING timeout。
-    with SessionLocal() as db:
-        stall_transitions = 0
-        # 锁序（#2974）：循环体逐行 `_mark_patrol_stall` 取 job 行锁（`update(JobInstance)`）
-        # 且**同事务持有到末尾 commit** ⇒ 取锁顺序 = 迭代顺序。批次**选择**按 overdue DESC
-        # （先杀最该杀的，见 `_build_patrol_stall_candidates_stmt`），但**取锁**必须按
-        # job id 升序：对侧 `agent_lease_extend` / `agent_coordinator_heartbeat` 都按 id
-        # 升序取，而 patrol-stall 与 lease renew 设计上会同时命中同一 job（ADR-0026
-        # 不变式③）——两侧序不同源即成环（#2871/#2901 家族）。
-        for job, interval, age in sorted(
-            _collect_patrol_stall_candidates(db, now), key=lambda item: item[0].id
-        ):
-            if _disarm_grace_blocks_recycle(
-                job,
-                _plan_run_contexts(db, [job]).get(job.plan_run_id),
-                now,
+    if _disruption_defers(disruption, _DISRUPTION_GRACE_MIN_SECONDS):
+        assert disruption is not None
+        logger.info(
+            "recycler_patrol_stall_deferred source=%s age_s=%.1f grace_s=%d",
+            disruption[1],
+            disruption[0],
+            _DISRUPTION_GRACE_MIN_SECONDS,
+        )
+    else:
+        with SessionLocal() as db:
+            stall_transitions = 0
+            patrol_deferred = 0
+            # 锁序（#2974）：循环体逐行 `_mark_patrol_stall` 取 job 行锁（`update(JobInstance)`）
+            # 且**同事务持有到末尾 commit** ⇒ 取锁顺序 = 迭代顺序。批次**选择**按 overdue DESC
+            # （先杀最该杀的，见 `_build_patrol_stall_candidates_stmt`），但**取锁**必须按
+            # job id 升序：对侧 `agent_lease_extend` / `agent_coordinator_heartbeat` 都按 id
+            # 升序取，而 patrol-stall 与 lease renew 设计上会同时命中同一 job（ADR-0026
+            # 不变式③）——两侧序不同源即成环（#2871/#2901 家族）。
+            for job, interval, age in sorted(
+                _collect_patrol_stall_candidates(db, now), key=lambda item: item[0].id
             ):
-                continue
-            reason = (
-                f"patrol_stall: age={int(age)}s > "
-                f"{interval}*{PATROL_STALL_MULTIPLIER}={interval * PATROL_STALL_MULTIPLIER}s"
-            )
-            try:
-                with db.begin_nested():
-                    if _mark_patrol_stall(
-                        db, job, now,
-                        interval_seconds=interval,
-                        age_seconds=age,
-                        reason=reason,
-                        require_missing_heartbeat=job.last_patrol_heartbeat_at is None,
-                    ):
-                        stall_transitions += 1
-            except Exception:
-                logger.exception("recycler_patrol_stall_failed job=%d", job.id)
-        if stall_transitions:
-            db.commit()
+                patrol_grace = min(
+                    max(_DISRUPTION_GRACE_MIN_SECONDS, interval * PATROL_STALL_MULTIPLIER),
+                    _DISRUPTION_PATROL_GRACE_CAP_SECONDS,
+                )
+                if _disruption_defers(disruption, patrol_grace):
+                    patrol_deferred += 1
+                    continue
+                if _disarm_grace_blocks_recycle(
+                    job,
+                    _plan_run_contexts(db, [job]).get(job.plan_run_id),
+                    now,
+                ):
+                    continue
+                reason = (
+                    f"patrol_stall: age={int(age)}s > "
+                    f"{interval}*{PATROL_STALL_MULTIPLIER}={interval * PATROL_STALL_MULTIPLIER}s"
+                )
+                try:
+                    with db.begin_nested():
+                        if _mark_patrol_stall(
+                            db, job, now,
+                            interval_seconds=interval,
+                            age_seconds=age,
+                            reason=reason,
+                            require_missing_heartbeat=job.last_patrol_heartbeat_at is None,
+                        ):
+                            stall_transitions += 1
+                except Exception:
+                    logger.exception("recycler_patrol_stall_failed job=%d", job.id)
+            if patrol_deferred and disruption is not None:
+                logger.info(
+                    "recycler_patrol_stall_deferred count=%d source=%s age_s=%.1f",
+                    patrol_deferred,
+                    disruption[1],
+                    disruption[0],
+                )
+            if stall_transitions:
+                db.commit()
 
     # 2c) step_trace 静默 — 最新 trace 为终态且超过 STEP_TRACE_STALL_SECONDS 无新活动。
     #     补 patrol/execution/coordinator 心跳仍 fresh 但 pipeline 卡死的缝（#3061）。
-    with SessionLocal() as db:
-        trace_stall_transitions = 0
-        for job, last_ts, event_type in sorted(
-            _collect_step_trace_stall_candidates(db, now),
-            key=lambda item: item[0].id,
-        ):
-            run_ctx = _plan_run_contexts(db, [job]).get(job.plan_run_id)
-            if _disarm_grace_blocks_recycle(job, run_ctx, now):
-                continue
-            age = (now - last_ts).total_seconds()
-            reason = (
-                f"step_trace_stall: last={event_type} age={int(age)}s > "
-                f"{STEP_TRACE_STALL_SECONDS}s"
-            )
-            try:
-                with db.begin_nested():
-                    if _mark_step_trace_stall(
-                        db,
-                        job,
-                        now,
-                        last_ts=last_ts,
-                        event_type=event_type,
-                        reason=reason,
-                        run_context=run_ctx,
-                    ):
-                        trace_stall_transitions += 1
-            except Exception:
-                logger.exception("recycler_step_trace_stall_failed job=%d", job.id)
-        if trace_stall_transitions:
-            db.commit()
+    if _disruption_defers(disruption, _DISRUPTION_RUNNING_GRACE_CAP_SECONDS):
+        assert disruption is not None
+        logger.info(
+            "recycler_step_trace_stall_deferred source=%s age_s=%.1f grace_s=%d",
+            disruption[1],
+            disruption[0],
+            _DISRUPTION_RUNNING_GRACE_CAP_SECONDS,
+        )
+    else:
+        with SessionLocal() as db:
+            trace_stall_transitions = 0
+            for job, last_ts, event_type in sorted(
+                _collect_step_trace_stall_candidates(db, now),
+                key=lambda item: item[0].id,
+            ):
+                run_ctx = _plan_run_contexts(db, [job]).get(job.plan_run_id)
+                if _disarm_grace_blocks_recycle(job, run_ctx, now):
+                    continue
+                age = (now - last_ts).total_seconds()
+                reason = (
+                    f"step_trace_stall: last={event_type} age={int(age)}s > "
+                    f"{STEP_TRACE_STALL_SECONDS}s"
+                )
+                try:
+                    with db.begin_nested():
+                        if _mark_step_trace_stall(
+                            db,
+                            job,
+                            now,
+                            last_ts=last_ts,
+                            event_type=event_type,
+                            reason=reason,
+                            run_context=run_ctx,
+                        ):
+                            trace_stall_transitions += 1
+                except Exception:
+                    logger.exception("recycler_step_trace_stall_failed job=%d", job.id)
+            if trace_stall_transitions:
+                db.commit()
 
     # 3) Deferred post-completion for orphan terminal jobs
     with SessionLocal() as db:

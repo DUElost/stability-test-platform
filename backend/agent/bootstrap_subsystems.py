@@ -22,6 +22,7 @@ from .artifact_uploader import ArtifactUploader
 from .config import BASE_DIR
 from .event_uploader import EventUploader
 from .evidence_uploader import EvidenceUploader
+from .compat_supply_uploader import CompatSupplyUploader
 from .firmware_cache import FirmwareCacheManager
 from .local_disk_monitor import LocalDiskMonitor
 from .log_archiver import LogArchiver
@@ -89,6 +90,15 @@ def start_disk_and_watcher_subsystems(
             nfs_root=cifs_root,
         )
         EvidenceUploader.instance().start()
+        # #4080：兼容补跑原件供给与 EvidenceUploader 共用凭据/日志根，目的路径与回执独立；
+        # 复制保持 published == src_before（不跑 aee_extract）。
+        CompatSupplyUploader.instance().configure(
+            api_url=api_url,
+            agent_secret=agent_secret,
+            host_id=str(host_id),
+            nfs_root=cifs_root,
+        )
+        CompatSupplyUploader.instance().start()
         logger.info("event_uploader=started cifs=%s", cifs_root)
     else:
         logger.info("event_uploader_skipped cifs_root_empty")

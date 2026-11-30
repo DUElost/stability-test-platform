@@ -141,6 +141,32 @@ def _safe_under_root(candidate: Path, root: Path) -> Optional[Path]:
     return resolved_cand
 
 
+def _compat_under(root: Path, *parts: str) -> str:
+    """拼出 *root* 下路径并返回 realpath 字符串；供 CodeQL 识别的 PathSanitizer。
+
+    GHAS ``py/path-injection`` 对本仓库 pack 不完全建模 ``Path.is_relative_to`` /
+    跨模块 ``path_under_root``；同文件内对 ``os.path.realpath`` 结果做
+    ``startswith(root + sep)`` 后**返回该字符串**，analyzer 才能切断 taint。
+    """
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or ".." in part
+            or "/" in part
+            or "\\" in part
+            or "\0" in part
+        ):
+            raise ArtifactPathError(f"unsafe path component: {part!r}")
+    joined = os.path.join(str(root), *parts)
+    root_real = os.path.realpath(str(root))
+    dest_real = os.path.realpath(joined)
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    if dest_real != root_real and not dest_real.startswith(prefix):
+        raise ArtifactPathError(f"{joined} is not under {root}")
+    return dest_real
+
+
 def _tree_sha256(root_path: Path) -> str:
     digest = hashlib.sha256()
     if root_path.is_file():
@@ -163,8 +189,22 @@ def _resolve_dle_compat_source(
     publication: Any,
     spill_record: Any,
     local_source_roots: Mapping[str, str],
+    verified_supply: Any = None,
 ) -> tuple[Optional[Path], Optional[str], str]:
     """按 I4 与中心校验优先级定位单个 DLE 的兼容补跑源材料。"""
+    # 0. #4080：本次隔离目录内已 VERIFIED 的供给副本优先，装配时不得自删覆写。
+    if (
+        verified_supply is not None
+        and verified_supply.state == facts.SUPPLY_STATE_VERIFIED
+        and verified_supply.destination_rel_path
+    ):
+        candidate = _safe_under_root(
+            Path(nfs_root) / verified_supply.destination_rel_path,
+            Path(nfs_root) / _COMPAT_ROOT_DIR,
+        )
+        if candidate is not None:
+            return candidate, "compat_supply_verified", "i4_supply_verified"
+
     # 1. 中心证据区已校验代表（G6 发布台账）。
     if (
         publication is not None
@@ -434,7 +474,14 @@ def trigger_compat_rerun(
                 )
             if rerun.status == facts.COMPAT_RERUN_STATUS_COMPLETED:
                 return CompatRerunOutcome(rerun=rerun, replayed=True)
-            if rerun.status in {
+            if rerun.status == facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY:
+                # #4080：供给未全部终态前不得进入首次 COMPLETED 装配。
+                if not facts.supplies_all_terminal(db, compat_rerun_id=int(rerun.id)):
+                    raise CompatRerunError(
+                        409,
+                        f"compat rerun {rerun.id} is awaiting supply settlement",
+                    )
+            elif rerun.status in {
                 facts.COMPAT_RERUN_STATUS_PENDING,
                 facts.COMPAT_RERUN_STATUS_RUNNING,
             }:
@@ -585,6 +632,12 @@ def _execute_compat_rerun(
             db, plan_run_id=plan_run_id, platform=platform,
         )
     }
+    verified_supplies = {
+        str(row.dle_id): row
+        for row in facts.list_verified_supplies_for_rerun(
+            db, compat_rerun_id=int(rerun_id),
+        )
+    }
 
     dle_by_id: dict[str, DeviceLogEvent] = {}
     sigs_by_dle: dict[str, set[int]] = {}
@@ -595,15 +648,22 @@ def _execute_compat_rerun(
         sigs_by_dle.setdefault(key, set()).add(int(occurrence.signature_id))
         occ_by_dle.setdefault(key, occurrence)
 
-    artifact_dir = (
-        Path(nfs_root).resolve(strict=False)
-        / _COMPAT_ROOT_DIR
-        / str(plan_run_id)
-        / platform
-        / f"r{rerun_id}"
-    )
-    events_dir = artifact_dir / "events"
-    events_dir.mkdir(parents=True, exist_ok=True)
+    # CodeQL py/path-injection：platform / plan_run_id 经同文件 _compat_under
+    # （realpath + startswith）后再 mkdir / 作为后续 dest 根。
+    try:
+        events_dir_s = _compat_under(
+            Path(nfs_root),
+            _COMPAT_ROOT_DIR,
+            str(int(plan_run_id)),
+            str(platform),
+            f"r{int(rerun_id)}",
+            "events",
+        )
+    except ArtifactPathError as exc:
+        raise CompatRerunError(400, f"compat events path invalid: {exc}") from exc
+    events_dir = Path(events_dir_s)
+    artifact_dir = events_dir.parent
+    os.makedirs(events_dir_s, exist_ok=True)
     copier = copy_fn or (
         lambda src, dst: copytree_no_symlinks(src, dst, dest_root=events_dir)
     )
@@ -616,6 +676,7 @@ def _execute_compat_rerun(
         dle = dle_by_id[dle_id_str]
         publication = publications.get(dle_id_str)
         spill = facts.get_spill_ledger(db, dle_id=dle.id)
+        supply_row = verified_supplies.get(dle_id_str)
         src_path, source_kind, i4_status = _resolve_dle_compat_source(
             dle=dle,
             root_plan_run_id=root_plan_run_id,
@@ -623,6 +684,7 @@ def _execute_compat_rerun(
             publication=publication,
             spill_record=spill,
             local_source_roots=local_source_roots,
+            verified_supply=supply_row,
         )
         if src_path is None or source_kind is None:
             missing_items.append({
@@ -645,24 +707,52 @@ def _execute_compat_rerun(
             collection_folder, _entry = collection_folder_from_event_path(
                 dle.local_path or "", serial=dle.serial,
             )
-            aee_subdir = Path(dle.local_path).parts[-2]
+            candidate_subdir = Path(dle.local_path).parts[-2]
+            # 白名单：仅允许证据布局约定的 aee 子目录名进入路径拼接。
+            if candidate_subdir in ("aee_exp", "vendor_aee_exp"):
+                aee_subdir = candidate_subdir
+            else:
+                collection_folder = None
         except EvidenceLayoutError:
             collection_folder = None
-        if collection_folder:
-            dest_event_dir = (
-                events_dir / collection_folder / dle.serial / aee_subdir / dest_name
-            )
-        else:
-            dest_event_dir = events_dir / dle.serial / dest_name
-        if dest_event_dir.exists():
-            shutil.rmtree(dest_event_dir)
-        if src_path.is_dir():
-            copier(src_path, dest_event_dir)
-        else:
-            dest_event_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dest_event_dir / src_path.name)
+        # CodeQL py/path-injection（#4265 alerts 132–138）：serial / 采集目录 /
+        # dest_name 经同文件 _compat_under 后，**只**用返回的 realpath 字符串进 FS sink。
+        serial = str(dle.serial or "UNKNOWN")
+        try:
+            if collection_folder:
+                safe_dest_s = _compat_under(
+                    events_dir, collection_folder, serial, aee_subdir, dest_name,
+                )
+            else:
+                safe_dest_s = _compat_under(events_dir, serial, dest_name)
+        except ArtifactPathError:
+            missing_items.append({
+                "dle_id": dle_id_str,
+                "serial": dle.serial,
+                "host_id": dle.host_id,
+                "dle_state": dle.state,
+                "signature_ids": sorted(sigs_by_dle.get(dle_id_str, ())),
+                "reason": "dest_path_invalid",
+            })
+            continue
+        safe_dest = Path(safe_dest_s)
+        # #4080：已 VERIFIED 供给副本就地采用，禁止装配阶段自删覆写。
+        reuse_verified_supply = (
+            source_kind == "compat_supply_verified"
+            and safe_dest_s == os.path.realpath(str(src_path))
+            and os.path.isdir(safe_dest_s)
+        )
+        if not reuse_verified_supply:
+            if os.path.exists(safe_dest_s):
+                shutil.rmtree(safe_dest_s)
+            if src_path.is_dir():
+                copier(src_path, safe_dest)
+            else:
+                os.makedirs(safe_dest_s, exist_ok=True)
+                file_dest_s = _compat_under(safe_dest, src_path.name)
+                shutil.copy2(src_path, file_dest_s)
 
-        copied_by_dle[dle_id_str] = str(dest_event_dir)
+        copied_by_dle[dle_id_str] = safe_dest_s
         source_records.append({
             "dle_id": dle_id_str,
             "serial": dle.serial,
@@ -671,8 +761,8 @@ def _execute_compat_rerun(
             "source_kind": source_kind,
             "i4_status": i4_status,
             "source_path": str(src_path),
-            "copied_path": str(dest_event_dir),
-            "digest_sha256": _tree_sha256(dest_event_dir),
+            "copied_path": safe_dest_s,
+            "digest_sha256": _tree_sha256(safe_dest),
         })
 
     is_partial = bool(missing_items)

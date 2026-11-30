@@ -20,6 +20,7 @@ from apscheduler import AsyncScheduler, ConflictPolicy, TaskDefaults
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
+from backend.core.db_overload_state import record_control_plane_scheduler_started
 from backend.core.metrics import (
     record_apscheduler_job,
     saq_queue_depth as saq_queue_depth_gauge,
@@ -178,6 +179,7 @@ async def register_schedules(scheduler: AsyncScheduler) -> None:
     Must be called **after** the scheduler context manager has been entered
     (i.e. after ``await scheduler.__aenter__()``).
     """
+    record_control_plane_scheduler_started()
     from backend.scheduler.recycler import recycle_once
     from backend.scheduler.cron_scheduler import (
         check_and_fire_schedules,

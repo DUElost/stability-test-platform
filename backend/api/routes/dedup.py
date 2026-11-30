@@ -31,6 +31,7 @@ from backend.api.routes.auth import get_current_active_user
 from backend.api.schemas.jira_run import JiraRunOut
 from backend.api.schemas.dedup import (
     CompatRerunOut,
+    CompatRerunSupplyRequestOut,
     CompatRerunTriggerOut,
     DedupAgentConfigReloadOut,
     DedupArtifactOut,
@@ -46,6 +47,10 @@ from backend.services.compat_rerun import (
     CompatRerunError,
     list_compat_reruns_for_partition,
     trigger_compat_rerun,
+)
+from backend.services.compat_rerun_supply import (
+    CompatRerunSupplyError,
+    request_compat_rerun_supply,
 )
 from backend.core.database import SessionLocal, get_db
 from backend.models.host import Host
@@ -897,6 +902,58 @@ def trigger_partition_compat_rerun(
         replayed=outcome.replayed,
         rerun=CompatRerunOut.model_validate(outcome.rerun),
     ))
+
+
+@scan_router.post(
+    "/{run_id}/dedup/compat-rerun-supply",
+    response_model=ApiResponse[CompatRerunSupplyRequestOut],
+)
+def request_partition_compat_rerun_supply(
+    run_id: int,
+    request: Request,
+    platform: str = Query("mtk"),
+    delivery_version_no: Optional[int] = Query(None, ge=1),
+    request_key: str = Query(..., min_length=1),
+    compat_rerun_id: Optional[int] = Query(None, ge=1),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Owner 显式登记 Agent 本地原件异步供给（#4080）；不在本请求内阻塞等待。"""
+    try:
+        result = request_compat_rerun_supply(
+            db,
+            plan_run_id=run_id,
+            platform=platform,
+            requested_by=current_user.username,
+            requester_role=current_user.role,
+            request_key=request_key,
+            delivery_version_no=delivery_version_no,
+            compat_rerun_id=compat_rerun_id,
+        )
+    except CompatRerunSupplyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    record_audit(
+        db,
+        action="compat_rerun_supply_request",
+        resource_type="plan_run",
+        resource_id=str(run_id),
+        username=current_user.username,
+        user_id=current_user.id,
+        details={
+            "platform": platform,
+            "compat_rerun_id": result["compat_rerun_id"],
+            "request_key": result["request_key"],
+            "created_count": result["created_count"],
+        },
+        request=request,
+    )
+    db.commit()
+    return ok(CompatRerunSupplyRequestOut.model_validate(result))
 
 
 @scan_router.get(
