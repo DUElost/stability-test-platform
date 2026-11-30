@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from backend.agent import pipeline_engine
 from backend.agent.critical_section import (
     ENV_CRITICAL_SECTION_SOCK,
     CriticalSectionGate,
@@ -15,9 +16,9 @@ from backend.agent.critical_section import (
     build_atomic_group_frozen,
     script_client_request_enter,
     skipped_fails_atomic_delivery,
-    terminal_cas,
 )
 from backend.agent.pipeline_engine import PipelineEngine, StepResult
+from backend.agent.script_packages import ResolvedScript
 from backend.agent import graceful_shutdown as gs
 from backend.agent.api_client import _build_complete_payload
 from backend.agent.contracts.capabilities import (
@@ -65,6 +66,7 @@ class _FakeHttp:
         return {
             "status": "granted",
             "D_atomic": self.D_atomic,
+            "activated_at": time.time(),
             "lease_remaining_seconds": lease,
             "host_heartbeat_remaining_seconds": host,
         }
@@ -179,6 +181,8 @@ def test_c9_activate_local_margin_insufficient_denies_and_cancels():
     decision = gate.handle_enter(request_id="r-margin", min_critical_section_seconds=1)
     assert decision.granted is False
     assert decision.reason == "insufficient_local_margin"
+    assert http.cancel_calls == []
+    gate.stop_ipc_server(script_exited=True)
     assert len(http.cancel_calls) == 1
     cancel = http.cancel_calls[0]
     assert cancel["request_id"] == "r-margin"
@@ -193,21 +197,23 @@ def test_c9_activate_local_margin_insufficient_denies_and_cancels():
 
 
 def test_c9_undelivered_grant_cancels_pre_registration(tmp_path: Path):
-    http = _FakeHttp()
+    http = _FakeHttp(activate_margin_ok=False)
     gate = CriticalSectionGate(
         job_id=4, http=http, safety_margin_seconds=10, fencing_token="ft-4",
     )
     gate.set_frozen_members([{"step_key": "flash", "timeout_seconds": 600, "source": "x"}])
     sock = gate.start_ipc_server(sock_dir=str(tmp_path))
     try:
-        # Authorize but do not dispatch grant bytes; script exited ⇒ cancel.
-        decision = gate.handle_enter(request_id="r-undelivered")
-        assert decision.authorized is True
+        response = script_client_request_enter(sock, request_id="r-undelivered")
+        assert response["op"] == "deny"
+        assert response["reason"] == "insufficient_local_margin"
         assert gate.granted is False
         assert gate.grant_sent is False
-        gate.cancel_undelivered_grant("r-undelivered", script_exited=True)
-        assert any(c["request_id"] == "r-undelivered" for c in http.cancel_calls)
-        cancel = next(c for c in http.cancel_calls if c["request_id"] == "r-undelivered")
+        gate.stop_ipc_server()
+        assert http.cancel_calls == []
+        gate.stop_ipc_server(script_exited=True)
+        cancel, = http.cancel_calls
+        assert cancel["request_id"] == "r-undelivered"
         assert cancel["grant_never_dispatched"] is True
         assert cancel["script_exited"] is True
     finally:
@@ -215,16 +221,125 @@ def test_c9_undelivered_grant_cancels_pre_registration(tmp_path: Path):
     assert sock  # server bound
 
 
-def test_c9_grant_write_failure_does_not_cancel():
-    """B1/B3: once grant bytes are attempted, never fake never-dispatched cancel."""
+def test_c9_grant_write_failure_does_not_cancel(tmp_path: Path, monkeypatch):
     http = _FakeHttp()
     gate = CriticalSectionGate(job_id=40, http=http, safety_margin_seconds=10)
     gate.set_frozen_members([{"step_key": "flash", "timeout_seconds": 600, "source": "x"}])
-    decision = gate.handle_enter(request_id="r-write-fail")
-    assert decision.authorized is True
-    gate.mark_grant_dispatch_attempted()
-    gate.cancel_undelivered_grant("r-write-fail", script_exited=True)
-    assert http.cancel_calls == []
+    attempted = threading.Event()
+
+    def broken_pipe(conn, payload):
+        assert payload["op"] == "grant"
+        attempted.set()
+        raise BrokenPipeError()
+
+    monkeypatch.setattr(gate, "_send", broken_pipe)
+    sock = gate.start_ipc_server(sock_dir=str(tmp_path))
+    try:
+        response = script_client_request_enter(sock, request_id="r-write-fail")
+        assert response["op"] == "deny"
+        assert attempted.is_set()
+        gate.stop_ipc_server(script_exited=True)
+        assert gate.grant_sent is False
+        assert http.cancel_calls == http.hb_calls == []
+    finally:
+        gate.close()
+
+
+def test_late_activation_response_cancels_only_after_confirmed_exit(tmp_path: Path, monkeypatch):
+    http = _FakeHttp()
+    gate = CriticalSectionGate(job_id=41, http=http, safety_margin_seconds=10)
+    entered_activate = threading.Event()
+    finish_activate = threading.Event()
+    cancel_seen = threading.Event()
+    activate = http.activate_permit
+    cancel = http.cancel_pre_registration
+
+    def delayed_activate(job_id, payload):
+        entered_activate.set()
+        assert finish_activate.wait(5.0)
+        return activate(job_id, payload)
+
+    def record_cancel(*args, **kwargs):
+        receipt = cancel(*args, **kwargs)
+        cancel_seen.set()
+        return receipt
+
+    monkeypatch.setattr(http, "activate_permit", delayed_activate)
+    monkeypatch.setattr(http, "cancel_pre_registration", record_cancel)
+    sock = gate.start_ipc_server(sock_dir=str(tmp_path))
+    responses = []
+    client = threading.Thread(
+        target=lambda: responses.append(script_client_request_enter(sock, request_id="r-late")),
+        daemon=True,
+    )
+    client.start()
+    try:
+        assert entered_activate.wait(2.0)
+        gate.stop_ipc_server(script_exited=True)
+        assert not cancel_seen.is_set()
+        finish_activate.set()
+        assert cancel_seen.wait(2.0)
+        client.join(timeout=2.0)
+        assert responses[0]["op"] == "deny"
+        assert http.cancel_calls[0]["script_exited"] is True
+        assert http.cancel_calls[0]["grant_never_dispatched"] is True
+    finally:
+        finish_activate.set()
+        client.join(timeout=2.0)
+        gate.close()
+
+
+def test_atomic_margin_uses_server_clock():
+    http = _FakeHttp()
+    http.D_atomic = time.time() + 20
+    gate = CriticalSectionGate(job_id=42, http=http, now_fn=lambda: time.time() + 60)
+    decision = gate.handle_enter(request_id="r-clock")
+    assert decision.authorized
+    assert 15 < decision.monotonic_deadline - time.monotonic() <= 20
+
+
+def test_atomic_watchdog_switches_deadline_after_late_grant(tmp_path: Path, monkeypatch):
+    script = tmp_path / "fake.py"
+    script.touch()
+    engine = _engine(log_dir=tmp_path)
+    engine._script_registry = MagicMock()
+    entry = engine._script_registry.resolve.return_value
+    entry.script_type = "python"
+    monkeypatch.setattr(
+        pipeline_engine, "resolve_script_path",
+        lambda entry: ResolvedScript(path=str(script), cwd=str(tmp_path)),
+    )
+    proc = MagicMock(returncode=0)
+    proc.poll.return_value = 0
+    monkeypatch.setattr(pipeline_engine.subprocess, "Popen", MagicMock(return_value=proc))
+    gate = engine._critical_section
+    gate._http = _FakeHttp()
+    observed = {}
+
+    def pump(proc, *, wall_clock, stall_seconds, absolute_deadline, **kwargs):
+        observed["wall"] = wall_clock
+        observed["stall"] = stall_seconds
+        observed["before"] = absolute_deadline()
+        decision = gate.handle_enter(request_id="r-late-grant")
+        assert decision.authorized
+        gate.commit_grant_after_uds_send(decision)
+        observed["after"] = absolute_deadline()
+        return pipeline_engine._PumpOutcome("", "", None, 0)
+
+    monkeypatch.setattr(pipeline_engine, "_pump_process", pump)
+    ctx = pipeline_engine.StepContext(
+        adb=MagicMock(), serial="S", params={}, run_id=42, step_id=1,
+        logger=MagicMock(), log_dir=str(tmp_path), adb_path="adb", nfs_root="/nfs",
+    )
+    try:
+        result = engine._run_script_action(ctx, {
+            "action": "script:fake", "atomic_group": "g", "timeout_seconds": 1,
+        })
+        assert result.success, result.error_message
+        assert observed["wall"] is observed["stall"] is None
+        assert observed["after"] - observed["before"] > 500
+    finally:
+        gate.close()
 
 
 def test_c9_ipc_enter_grant_roundtrip(tmp_path: Path):
@@ -408,10 +523,6 @@ def test_c10_force_abort_kills_granted_process_group():
 
 
 def test_c10_graceful_shutdown_cas_and_outbox(tmp_path: Path):
-    cas = terminal_cas()
-    # Isolate: release any prior claims on this job id.
-    cas.release(99, cas.owner(99) or "")
-
     runner = MagicMock()
     runner._critical_section = CriticalSectionGate(job_id=99, http=_FakeHttp())
     runner._critical_section.granted = True
@@ -419,7 +530,9 @@ def test_c10_graceful_shutdown_cas_and_outbox(tmp_path: Path):
     runner._critical_section.mark_atomic_group_completed = MagicMock()
 
     state = MagicMock()
+    state.terminal_cas = TerminalCasRegistry()
     state.active_runners = {99: ("tok", runner)}
+    runner.cancel.side_effect = lambda **kwargs: state.active_runners.pop(99)
 
     local_db = MagicMock()
     local_db.get_active_jobs.return_value = [{"job_id": 99, "fencing_token": "ft-99"}]
@@ -430,7 +543,10 @@ def test_c10_graceful_shutdown_cas_and_outbox(tmp_path: Path):
 
     local_db.enqueue_terminal.side_effect = _enqueue
 
-    n = gs._persist_unverified_atomic_to_outbox(state, local_db)
+    claimed = gs._force_kill_atomic_leftovers(state)
+    assert not state.active_runners
+    assert not state.terminal_cas.try_claim(99, "worker:tok")
+    n = gs._persist_unverified_atomic_to_outbox(state, local_db, claimed=claimed)
     assert n == 1
     assert enqueued[0][0] == 99
     update = enqueued[0][1]["update"]
@@ -548,10 +664,13 @@ def test_b5_ordinary_abort_does_not_look_like_lease_loss():
         device_id_deregister=lambda *a: None,
     )
     state.abort_requested_job_ids.add(1)
-    # Ordinary abort must NOT flip is_aborted (lease-loss predicate).
-    assert state.is_aborted(1, "w") is False
-    state.active_job_ids.discard(1)
+    # Public is_aborted keeps abort_requested; lease-loss predicate stays False.
     assert state.is_aborted(1, "w") is True
+    assert state.is_lease_lost(1, "w") is False
+    assert state.is_current_worker(1, "w") is True
+    state.active_job_ids.discard(1)
+    assert state.is_lease_lost(1, "w") is True
+    assert state.is_current_worker(1, "w") is False
 
 
 def test_b6_force_kills_teardown_process():

@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, MutableMapping, Optional
 
 from .api_client import TerminalReportLostError, complete_job, update_job
 from .config import get_run_log_dir
-from .critical_section import terminal_cas
+from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
 from .watcher.enable import job_wants_watcher
@@ -37,15 +37,25 @@ class JobRunnerState:
     abort_requested_job_ids: set[int] = field(default_factory=set)
     #: ADR-0065 D2 / U5：force=true 与普通 abort 分轨；授予临界区后仅 force 立即杀组。
     force_abort_job_ids: set[int] = field(default_factory=set)
+    terminal_cas: TerminalCasRegistry = field(default_factory=TerminalCasRegistry)
 
     def is_aborted(self, job_id: int, worker_token: str) -> bool:
-        """True when this worker lost ownership / lease — not ordinary abort.
+        """Public abort predicate: ownership lost **or** ordinary abort requested.
 
-        Ordinary abort is signalled via ``request_abort`` → ``cancel_runner`` →
-        ``PipelineEngine.cancel`` (``_canceled``). Including
-        ``abort_requested_job_ids`` here made ``_is_lock_lost`` treat graceful
-        abort as lease loss and truncate remaining ``atomic_group`` members (B5).
+        Callers that must distinguish lease/ownership loss from graceful abort
+        (e.g. PipelineEngine ``_is_lock_lost`` / atomic_group drain) must use
+        ``is_lease_lost`` instead — ordinary ``abort_requested_job_ids`` alone
+        must not look like lease loss (B5).
         """
+        with self.active_jobs_lock:
+            return (
+                job_id not in self.active_job_ids
+                or self.active_job_tokens.get(job_id, "") != worker_token
+                or job_id in self.abort_requested_job_ids
+            )
+
+    def is_lease_lost(self, job_id: int, worker_token: str) -> bool:
+        """True when this worker lost ownership / lease — not ordinary abort."""
         with self.active_jobs_lock:
             return (
                 job_id not in self.active_job_ids
@@ -173,6 +183,7 @@ class JobRunnerState:
             current = self.active_runners.get(job_id)
             if current is not None and current[0] == worker_token:
                 self.active_runners.pop(job_id, None)
+            self.terminal_cas.release(job_id, f"worker:{worker_token}")
             if is_current_worker:
                 self.abort_requested_job_ids.discard(job_id)
                 self.force_abort_job_ids.discard(job_id)
@@ -229,21 +240,22 @@ def _complete_job_if_current_worker(
     fencing_token: str,
     local_db: Optional[Any],
     suppress_reason: str,
-    terminal_claimant: Optional[str] = None,
 ) -> bool:
-    if not state.is_current_worker(job_id, local_worker_token):
-        logger.info(
-            "run_complete_suppressed_superseded_worker job_id=%d status=%s reason=%s worker=%s",
-            job_id,
-            payload.get("status"),
-            suppress_reason,
-            local_worker_token,
-        )
-        return False
-
-    # B9: CAS at the real submission boundary — loser must not POST / outbox.
-    if terminal_claimant:
-        if not terminal_cas().try_claim(job_id, terminal_claimant):
+    terminal_claimant = f"worker:{local_worker_token}"
+    with state.active_jobs_lock:
+        if (
+            job_id not in state.active_job_ids
+            or state.active_job_tokens.get(job_id) != local_worker_token
+        ):
+            logger.info(
+                "run_complete_suppressed_superseded_worker job_id=%d status=%s reason=%s worker=%s",
+                job_id,
+                payload.get("status"),
+                suppress_reason,
+                local_worker_token,
+            )
+            return False
+        if not state.terminal_cas.try_claim(job_id, terminal_claimant):
             logger.info(
                 "run_complete_suppressed_terminal_cas job_id=%d status=%s "
                 "reason=%s claimant=%s owner=%s",
@@ -251,7 +263,7 @@ def _complete_job_if_current_worker(
                 payload.get("status"),
                 suppress_reason,
                 terminal_claimant,
-                terminal_cas().owner(job_id),
+                state.terminal_cas.owner(job_id),
             )
             return False
 
@@ -380,7 +392,6 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="pipeline_invalid",
-            terminal_claimant=f"worker:{job_id}",
         )
         _arrive_patrol_barrier_preengine(run, coordinator, job_id)  # #801
         state.release(job_id, fencing_token, device_id, local_worker_token=local_worker_token)
@@ -430,7 +441,6 @@ def run_task_wrapper(
                 fencing_token=fencing_token,
                 local_db=local_db,
                 suppress_reason="watcher_start_failed",
-            terminal_claimant=f"worker:{job_id}",
             )
             _arrive_patrol_barrier_preengine(run, coordinator, job_id)  # #801
             state.release(job_id, fencing_token, device_id, local_worker_token=local_worker_token)
@@ -456,7 +466,7 @@ def run_task_wrapper(
             mq_producer=mq_producer,
             script_registry=script_registry,
             local_db=local_db,
-            is_aborted=lambda: state.is_aborted(job_id, local_worker_token),
+            is_aborted=lambda: state.is_lease_lost(job_id, local_worker_token),
             fencing_token=fencing_token,
             on_job_not_running_recovery=state.on_job_not_running_recovery,
             watcher_capability=(
@@ -520,7 +530,6 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="worker_superseded_after_run",
-            terminal_claimant=f"worker:{job_id}",
         ):
             logger.info("run_complete", extra={"job_id": job_id, "status": result["status"]})
     except TerminalReportLostError:
@@ -557,7 +566,6 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="worker_superseded_after_exception",
-            terminal_claimant=f"worker:{job_id}",
         )
     finally:
         if coordinator is not None:

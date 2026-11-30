@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
 import tempfile
@@ -101,13 +102,6 @@ class TerminalCasRegistry:
         with self._lock:
             if self._claimed.get(jid) == claimant:
                 self._claimed.pop(jid, None)
-
-
-_GLOBAL_TERMINAL_CAS = TerminalCasRegistry()
-
-
-def terminal_cas() -> TerminalCasRegistry:
-    return _GLOBAL_TERMINAL_CAS
 
 
 # ── freeze helpers ───────────────────────────────────────────────────────────
@@ -369,6 +363,14 @@ class GrantDecision:
     permit_id: Optional[str] = None
     # Authorized by control plane but not yet written to UDS.
     authorized: bool = False
+    monotonic_deadline: Optional[float] = None
+
+
+@dataclass
+class _ScriptAttempt:
+    closed: bool = False
+    exited: bool = False
+    pending_cancel: Optional[dict[str, Any]] = None
 
 
 class CriticalSectionGate:
@@ -401,6 +403,7 @@ class CriticalSectionGate:
         self.request_id: Optional[str] = None
         self.permit_id: Optional[str] = None
         self.D_atomic: Optional[float] = None
+        self.monotonic_deadline: Optional[float] = None
         self.progress_seq = 0
         self.atomic_group_completed = False
         self.completed_during_abort_drain = False
@@ -414,7 +417,7 @@ class CriticalSectionGate:
         self._frozen_members: list[dict[str, Any]] = []
         self._step_started_at: Optional[float] = None
         self._member_results: list[dict[str, Any]] = []
-        self._pending_cancel: Optional[dict[str, Any]] = None
+        self._script_attempt = _ScriptAttempt()
         self._authorized_pending: Optional[GrantDecision] = None
 
     # —— abort arbitration ——
@@ -428,10 +431,23 @@ class CriticalSectionGate:
     def should_protect_from_ordinary_kill(self) -> bool:
         with self._lock:
             return (
-                self.granted
+                (
+                    self.granted
+                    or (self._grant_dispatch_attempted and self._authorized_pending is not None)
+                )
                 and not self.force_abort
                 and not self._protection_released
             )
+
+    def protection_deadline(self) -> Optional[float]:
+        with self._lock:
+            if not self.should_protect_from_ordinary_kill():
+                return None
+            if self.granted:
+                return self.monotonic_deadline
+            if self._authorized_pending is not None:
+                return self._authorized_pending.monotonic_deadline
+            return None
 
     def should_skip_patrol_after_atomic(self) -> bool:
         with self._lock:
@@ -529,13 +545,19 @@ class CriticalSectionGate:
         step_key: str = "",
         step_timeout_seconds: Optional[int] = None,
         atomic_group_frozen: Optional[list[dict[str, Any]]] = None,
+        attempt: Optional[_ScriptAttempt] = None,
     ) -> GrantDecision:
         rid = (request_id or "").strip() or str(uuid.uuid4())
+        attempt = attempt if attempt is not None else self._script_attempt
         with self._lock:
+            if attempt.closed or attempt.pending_cancel is not None:
+                return GrantDecision(granted=False, request_id=rid, reason="attempt_closed")
             if self.force_abort or self.abort_requested:
                 return GrantDecision(
                     granted=False, request_id=rid, reason="abort_already_pending",
                 )
+            if self._grant_dispatch_attempted and not self.granted:
+                return GrantDecision(granted=False, request_id=rid, reason="grant_delivery_uncertain")
             if self.granted:
                 # Reuse only when request_id matches exactly (B4).
                 if self.request_id and self.request_id != rid:
@@ -551,6 +573,7 @@ class CriticalSectionGate:
                     D_atomic=self.D_atomic,
                     permit_id=self.permit_id,
                     reason="already_granted",
+                    monotonic_deadline=self.monotonic_deadline,
                 )
             frozen = list(atomic_group_frozen or self._frozen_members)
             elapsed = 0.0
@@ -575,36 +598,31 @@ class CriticalSectionGate:
             logger.warning(
                 "critical_section_pre_register_failed job=%d: %s", self.job_id, exc,
             )
-            self._queue_or_cancel(
-                rid,
+            self._queue_cancel(
+                attempt, rid,
                 reason=NON_DELIVERY_PRE_REGISTER_TIMEOUT,
                 step_id=step_key or None,
-                immediate=True,
             )
             return GrantDecision(granted=False, request_id=rid, reason="pre_register_failed")
 
-        d_atomic = pre.get("D_atomic")
         permit_id = None
         guard = pre.get("finishing_guard") if isinstance(pre, dict) else None
         if isinstance(guard, dict):
             permit_id = guard.get("permit_id") or guard.get("request_id")
-            if d_atomic is None:
-                d_atomic = guard.get("D_atomic")
 
         with self._lock:
-            if self.force_abort or self.abort_requested:
-                self._queue_or_cancel(
-                    rid,
+            if attempt.closed or self.force_abort or self.abort_requested:
+                self._queue_cancel(
+                    attempt, rid,
                     reason=NON_DELIVERY_ABORTED_BEFORE_GRANT,
                     permit_id=str(permit_id) if permit_id else None,
                     step_id=step_key or None,
-                    immediate=True,
                 )
                 return GrantDecision(
                     granted=False, request_id=rid, reason="abort_during_handshake",
                 )
 
-        activate_started = self._now()
+        activate_started = time.monotonic()
         try:
             act = self._http.activate_permit(
                 self.job_id,
@@ -617,40 +635,43 @@ class CriticalSectionGate:
             logger.warning(
                 "critical_section_activate_failed job=%d: %s", self.job_id, exc,
             )
-            self._queue_or_cancel(
-                rid,
+            self._queue_cancel(
+                attempt, rid,
                 reason=NON_DELIVERY_ACTIVATE_TIMEOUT,
                 permit_id=str(permit_id) if permit_id else None,
                 step_id=step_key or None,
-                immediate=True,
             )
             return GrantDecision(granted=False, request_id=rid, reason="activate_failed")
-        activate_rtt = max(0.0, self._now() - activate_started)
+        activate_received = time.monotonic()
+        activate_rtt = max(0.0, activate_received - activate_started)
+        d_atomic = act.get("D_atomic")
+        activated_at = act.get("activated_at")
+        atomic_remaining = (
+            float(d_atomic) - float(activated_at)
+            if self._finite_number(d_atomic) and self._finite_number(activated_at)
+            else None
+        )
 
-        if not self._local_margin_ok(act, d_atomic=d_atomic, rtt_seconds=activate_rtt):
-            self._queue_or_cancel(
-                rid,
+        if atomic_remaining is None or not self._local_margin_ok(
+            act, atomic_remaining=atomic_remaining, rtt_seconds=activate_rtt,
+        ):
+            self._queue_cancel(
+                attempt, rid,
                 reason=NON_DELIVERY_LOCAL_MARGIN,
                 permit_id=str(permit_id) if permit_id else None,
                 step_id=step_key or None,
-                # activate already committed granted on control plane — need
-                # never-dispatched proof; defer until script_exited when possible.
-                immediate=True,
-                never_dispatched=True,
             )
             return GrantDecision(
                 granted=False, request_id=rid, reason="insufficient_local_margin",
             )
 
         with self._lock:
-            if self.force_abort or self.abort_requested:
-                self._queue_or_cancel(
-                    rid,
+            if attempt.closed or self.force_abort or self.abort_requested:
+                self._queue_cancel(
+                    attempt, rid,
                     reason=NON_DELIVERY_ABORTED_BEFORE_GRANT,
                     permit_id=str(permit_id) if permit_id else None,
                     step_id=step_key or None,
-                    immediate=True,
-                    never_dispatched=True,
                 )
                 return GrantDecision(
                     granted=False, request_id=rid, reason="abort_before_grant",
@@ -662,8 +683,9 @@ class CriticalSectionGate:
                 granted=True,
                 authorized=True,
                 request_id=rid,
-                D_atomic=float(d_atomic) if type(d_atomic) in (int, float) else None,
+                D_atomic=float(d_atomic),
                 permit_id=str(permit_id or rid),
+                monotonic_deadline=activate_received + atomic_remaining - activate_rtt,
             )
             self._authorized_pending = decision
             self.request_id = rid
@@ -674,15 +696,15 @@ class CriticalSectionGate:
     def commit_grant_after_uds_send(self, decision: GrantDecision) -> None:
         """Flip local granted + start liveness only after UDS sendall succeeded."""
         with self._lock:
-            self.granted = True
             self.grant_sent = True
             self._grant_dispatch_attempted = True
             self.request_id = decision.request_id
             self.permit_id = decision.permit_id
             self.D_atomic = decision.D_atomic
+            self.monotonic_deadline = decision.monotonic_deadline
             self._authorized_pending = None
-            self._pending_cancel = None
             self._protection_released = False
+            self.granted = True
         self._start_liveness()
 
     def mark_grant_dispatch_attempted(self) -> None:
@@ -690,28 +712,31 @@ class CriticalSectionGate:
         with self._lock:
             self._grant_dispatch_attempted = True
 
+    @staticmethod
+    def _finite_number(value: Any) -> bool:
+        return type(value) in (int, float) and math.isfinite(value)
+
     def _local_margin_ok(
         self,
         activate_resp: Mapping[str, Any],
         *,
-        d_atomic: Any,
+        atomic_remaining: float,
         rtt_seconds: float = 0.0,
     ) -> bool:
-        now = self._now()
         margin = self._safety
         rtt = max(0.0, float(rtt_seconds))
         lease_rem = activate_resp.get("lease_remaining_seconds")
         host_rem = activate_resp.get("host_heartbeat_remaining_seconds")
         # B4: missing lease / host remaining ⇒ fail-closed (no grant).
-        if type(lease_rem) not in (int, float):
+        if not self._finite_number(lease_rem):
             return False
-        if type(host_rem) not in (int, float):
+        if not self._finite_number(host_rem):
             return False
         if float(lease_rem) - rtt < margin:
             return False
         if float(host_rem) - rtt < margin:
             return False
-        if type(d_atomic) in (int, float) and float(d_atomic) - now - rtt < margin:
+        if not self._finite_number(atomic_remaining) or atomic_remaining - rtt < margin:
             return False
         if self._lease_remaining_provider is not None:
             try:
@@ -724,55 +749,39 @@ class CriticalSectionGate:
             return False
         return True
 
-    def _queue_or_cancel(
+    def _queue_cancel(
         self,
+        attempt: _ScriptAttempt,
         request_id: str,
         *,
         reason: str,
         permit_id: Optional[str] = None,
         step_id: Optional[str] = None,
-        immediate: bool = False,
-        never_dispatched: bool = False,
-        script_exited: bool = True,
     ) -> None:
         with self._lock:
             if self._grant_dispatch_attempted or self.grant_sent:
-                # Delivery uncertain or already sent — never revoke as never-dispatched.
                 return
-            pending = {
+            attempt.pending_cancel = {
                 "request_id": request_id,
                 "reason": reason,
                 "permit_id": permit_id or self.permit_id,
                 "step_id": step_id,
-                "never_dispatched": never_dispatched or reason in {
-                    NON_DELIVERY_LOCAL_MARGIN,
-                    NON_DELIVERY_ABORTED_BEFORE_GRANT,
-                    NON_DELIVERY_UDS_CLIENT_GONE,
-                },
             }
-            self._pending_cancel = pending
-        if immediate:
-            self._flush_pending_cancel(script_exited=script_exited)
+        self._flush_pending_cancel(attempt)
 
-    def _flush_pending_cancel(self, *, script_exited: bool) -> None:
+    def _flush_pending_cancel(self, attempt: _ScriptAttempt) -> None:
         with self._lock:
-            if self._grant_dispatch_attempted or self.grant_sent:
-                self._pending_cancel = None
+            if not attempt.exited or self._grant_dispatch_attempted or self.grant_sent:
                 return
-            pending = self._pending_cancel
-            self._pending_cancel = None
+            pending = attempt.pending_cancel
+            attempt.pending_cancel = None
         if pending is None:
-            return
-        if not script_exited:
-            # Re-queue until script exit is confirmed.
-            with self._lock:
-                self._pending_cancel = pending
             return
         self._safe_cancel(
             pending["request_id"],
             permit_id=pending.get("permit_id"),
             step_id=pending.get("step_id"),
-            grant_never_dispatched=bool(pending.get("never_dispatched")),
+            grant_never_dispatched=True,
             script_exited=True,
             non_delivery_reason=str(pending.get("reason") or ""),
         )
@@ -814,31 +823,6 @@ class CriticalSectionGate:
                 self.job_id, request_id, exc,
             )
 
-    def cancel_undelivered_grant(
-        self,
-        request_id: str,
-        *,
-        script_exited: bool = True,
-        reason: str = NON_DELIVERY_UDS_CLIENT_GONE,
-        permit_id: Optional[str] = None,
-        step_id: Optional[str] = None,
-    ) -> None:
-        """Revoke only when grant bytes were never attempted and script exited."""
-        with self._lock:
-            if self.grant_sent or self._grant_dispatch_attempted:
-                return
-            if self.granted and self.request_id == request_id:
-                # Local granted without dispatch attempt should not happen; refuse.
-                return
-        self._safe_cancel(
-            request_id,
-            permit_id=permit_id or self.permit_id,
-            step_id=step_id,
-            grant_never_dispatched=True,
-            script_exited=script_exited,
-            non_delivery_reason=reason,
-        )
-
     def note_hardware_exit(self, request_id: Optional[str] = None) -> None:
         with self._lock:
             if request_id and self.request_id and request_id != self.request_id:
@@ -868,7 +852,7 @@ class CriticalSectionGate:
                         return
                     if self._protection_released:
                         return
-                    if self.D_atomic is not None and self._now() >= float(self.D_atomic):
+                    if self.monotonic_deadline is not None and time.monotonic() >= self.monotonic_deadline:
                         logger.warning(
                             "critical_section_d_atomic_reached job=%d", self.job_id,
                         )
@@ -908,6 +892,8 @@ class CriticalSectionGate:
     def start_ipc_server(self, sock_dir: Optional[str] = None) -> str:
         """Bind a fresh AF_UNIX socket; return path for ``STP_CRITICAL_SECTION_SOCK``."""
         self.stop_ipc_server()
+        attempt = _ScriptAttempt()
+        self._script_attempt = attempt
         directory = sock_dir or tempfile.gettempdir()
         path = str(
             Path(directory) / f"stp-cs-{self.job_id}-{uuid.uuid4().hex[:8]}.sock"
@@ -932,7 +918,7 @@ class CriticalSectionGate:
                     break
                 threading.Thread(
                     target=self._serve_conn,
-                    args=(conn,),
+                    args=(conn, attempt),
                     name=f"cs-ipc-{self.job_id}",
                     daemon=True,
                 ).start()
@@ -943,7 +929,12 @@ class CriticalSectionGate:
         self._accept_thread.start()
         return path
 
-    def stop_ipc_server(self) -> None:
+    def stop_ipc_server(self, *, script_exited: bool = False) -> None:
+        attempt = self._script_attempt
+        with self._lock:
+            attempt.closed = True
+            if script_exited:
+                attempt.exited = True
         self._accept_stop.set()
         sock = self._server_sock
         self._server_sock = None
@@ -963,18 +954,15 @@ class CriticalSectionGate:
         self._accept_thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
+        self._flush_pending_cancel(attempt)
 
-    def _serve_conn(self, conn: socket.socket) -> None:
-        undelivered_rid: Optional[str] = None
-        undelivered_permit: Optional[str] = None
-        script_exited = False
+    def _serve_conn(self, conn: socket.socket, attempt: _ScriptAttempt) -> None:
         try:
             conn.settimeout(ENTER_HANDSHAKE_TIMEOUT_SECONDS)
             buf = b""
             while True:
                 chunk = conn.recv(4096)
                 if not chunk:
-                    script_exited = True
                     break
                 buf += chunk
                 while b"\n" in buf:
@@ -999,27 +987,34 @@ class CriticalSectionGate:
                                 if msg.get("step_timeout_seconds") is not None
                                 else None
                             ),
+                            attempt=attempt,
                         )
                         if decision.granted and decision.authorized:
-                            undelivered_rid = decision.request_id
-                            undelivered_permit = decision.permit_id
+                            with self._lock:
+                                if attempt.closed or self.abort_requested:
+                                    self._queue_cancel(
+                                        attempt, decision.request_id,
+                                        reason=(
+                                            NON_DELIVERY_UDS_CLIENT_GONE if attempt.closed
+                                            else NON_DELIVERY_ABORTED_BEFORE_GRANT
+                                        ),
+                                        permit_id=decision.permit_id,
+                                    )
+                                    return
+                                self.mark_grant_dispatch_attempted()
                             payload = {
                                 "op": "grant",
                                 "request_id": decision.request_id,
                                 "D_atomic": decision.D_atomic,
                                 "permit_id": decision.permit_id,
                             }
-                            # Attempt boundary: any write attempt forbids
-                            # grant_never_dispatched cancel (B1/B3).
-                            self.mark_grant_dispatch_attempted()
                             try:
                                 self._send(conn, payload)
                             except OSError:
-                                # Delivery uncertain — keep control-plane granted.
-                                undelivered_rid = None
+                                with self._lock:
+                                    self._authorized_pending = None
                                 return
                             self.commit_grant_after_uds_send(decision)
-                            undelivered_rid = None
                         else:
                             self._send(conn, {
                                 "op": "deny",
@@ -1029,27 +1024,15 @@ class CriticalSectionGate:
                     elif op == "exit":
                         self.note_hardware_exit(str(msg.get("request_id") or "") or None)
                         self._send(conn, {"op": "ack", "request_id": msg.get("request_id")})
-                        script_exited = True
                     else:
                         self._send(conn, {"op": "deny", "reason": "unknown_op"})
         except Exception as exc:
             logger.warning("critical_section_ipc_conn_failed job=%d: %s", self.job_id, exc)
-            script_exited = True
         finally:
             try:
                 conn.close()
             except OSError:
                 pass
-            script_exited = True
-            if undelivered_rid and not self._grant_dispatch_attempted:
-                self.cancel_undelivered_grant(
-                    undelivered_rid,
-                    script_exited=True,
-                    reason=NON_DELIVERY_UDS_CLIENT_GONE,
-                    permit_id=undelivered_permit,
-                )
-            else:
-                self._flush_pending_cancel(script_exited=script_exited)
 
     @staticmethod
     def _send(conn: socket.socket, payload: Mapping[str, Any]) -> None:

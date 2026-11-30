@@ -25,7 +25,6 @@ from .critical_section import (
     build_atomic_group_frozen,
     skipped_fails_atomic_delivery,
     step_identity,
-    terminal_cas,
 )
 from .contracts.capabilities import ATOMIC_COMMIT, AGENT_CAPABILITIES
 from .identity import read_boot_id
@@ -1200,7 +1199,6 @@ class PipelineEngine:
             http=cs_http,
             fencing_token=self._fencing_token,
         )
-        self._terminal_claimant = f"worker:{run_id}"
         self._atomic_commit_negotiated = ATOMIC_COMMIT in AGENT_CAPABILITIES
         self._step_trace_uploader = step_trace_uploader  # #483
 
@@ -1554,7 +1552,14 @@ class PipelineEngine:
         return StepResult(success=True)
 
     def _is_lock_lost(self) -> bool:
-        """Check if the run has been aborted (e.g. LeaseRenewer received 409)."""
+        """Lease/ownership loss or force abort — not ordinary abort_requested.
+
+        The ``is_aborted`` constructor callback is wired to
+        ``JobRunnerState.is_lease_lost`` (excludes ordinary abort). Force abort
+        is tracked on the engine via ``cancel(force=True)`` → ``_force_abort``.
+        """
+        if getattr(self, "_force_abort", False):
+            return True
         if self._is_aborted is not None:
             return self._is_aborted()
         return False
@@ -2387,6 +2392,15 @@ class PipelineEngine:
             return StepResult(success=False, exit_code=2, error_message=tool_error)
 
         # ADR-0065 / U5：声明 critical_section_guard 或 atomic_group 步骤经 UDS 等待 grant。
+        timeout_seconds = _resolve_step_wall_clock(step)
+        if ctx.phase == "teardown" and getattr(self, "_disarm_tail", None) is not None:
+            self._refresh_disarm_guard()
+            remaining = self._current_disarm_deadline(step) - time.monotonic()
+            if remaining <= 0:
+                return StepResult(success=False, exit_code=124, error_message="disarm_budget_exhausted")
+            if self._disarm_tail is not None:
+                timeout_seconds = remaining
+
         cs_sock: Optional[str] = None
         gate = getattr(self, "_critical_section", None)
         wants_cs = False
@@ -2423,15 +2437,8 @@ class PipelineEngine:
                 logger.warning(
                     "critical_section_ipc_bind_failed job=%s: %s", self._run_id, exc,
                 )
+                return StepResult(success=False, exit_code=1, error_message="critical_section_ipc_bind_failed")
 
-        timeout_seconds = _resolve_step_wall_clock(step)
-        if ctx.phase == "teardown" and getattr(self, "_disarm_tail", None) is not None:
-            self._refresh_disarm_guard()
-            remaining = self._current_disarm_deadline(step) - time.monotonic()
-            if remaining <= 0:
-                return StepResult(success=False, exit_code=124, error_message="disarm_budget_exhausted")
-            if self._disarm_tail is not None:
-                timeout_seconds = remaining
         stall_seconds = _resolve_step_stall_seconds(step)
         # 2026-08-31：运行日志唯一副本（SSD logs/runs/{job_id}/）——
         # 脚本 stdout/stderr 全量落盘（含 PROGRESS），与 ctx.log_dir 对齐。
@@ -2443,6 +2450,7 @@ class PipelineEngine:
             out_path = os.path.join(ctx.log_dir, f"{ctx.phase}_{safe}.out.log")
             err_path = os.path.join(ctx.log_dir, f"{ctx.phase}_{safe}.err.log")
             log_paths = (out_path, err_path)
+        proc = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -2495,27 +2503,26 @@ class PipelineEngine:
                 # 步骤墙钟/停滞钟独立误杀；与 D_atomic 协同。stall=0 会立即超时，
                 # 保护态必须传 None 关闭停滞钟。
                 absolute_deadline = None
+                wall_clock = timeout_seconds
                 if ctx.phase == "teardown" and getattr(self, "_disarm_tail", None) is not None:
                     absolute_deadline = (lambda: self._current_disarm_deadline(step))
                 elif gate is not None and negotiated and (wants_cs or step_in_atomic):
-                    def _atomic_deadline(g=gate) -> float:
-                        # Re-read grant/D_atomic each poll so late grant (after
-                        # pump start) still switches protection (B7).
-                        if not g.granted or g.D_atomic is None:
-                            return float("inf")
-                        return time.monotonic() + max(0.0, float(g.D_atomic) - time.time())
+                    step_deadline = (
+                        time.monotonic() + timeout_seconds
+                        if timeout_seconds is not None else float("inf")
+                    )
+
+                    def _atomic_deadline() -> float:
+                        deadline = gate.protection_deadline()
+                        return deadline if deadline is not None else step_deadline
 
                     absolute_deadline = _atomic_deadline
-                    # Critical-section steps may grant after pump start; never
-                    # arm stall against the handshake / protected window.
+                    wall_clock = None
                     stall_seconds = None
-                    if gate.granted or gate.should_protect_from_ordinary_kill():
-                        # Wall clock for already-protected steps is D_atomic only.
-                        timeout_seconds = None
 
                 outcome = _pump_process(
                     proc,
-                    wall_clock=timeout_seconds,
+                    wall_clock=wall_clock,
                     stall_seconds=stall_seconds,
                     # 每收到一个 PROGRESS 戳就刷 last_progress_at，供 #117 的
                     # progress-aware barrier 判断同 host 的 peer 是否还在推进。
@@ -2540,7 +2547,9 @@ class PipelineEngine:
                         )
                     else:
                         wall_label = (
-                            f"{timeout_seconds:g}" if timeout_seconds is not None else "D_atomic"
+                            "D_atomic" if gate is not None and gate.granted and cs_sock is not None
+                            else f"{timeout_seconds:g}" if timeout_seconds is not None
+                            else "unknown"
                         )
                         message = f"script timeout after {wall_label}s"
                     return StepResult(
@@ -2557,11 +2566,11 @@ class PipelineEngine:
                 stdout, stderr = outcome.stdout, outcome.stderr
             finally:
                 self._clear_active_process(proc)
-                # IPC accept 线程在 grant 未递达时已按 request_id 撤销预登记（C9）。
-                if gate is not None and cs_sock is not None:
-                    gate.stop_ipc_server()
         except Exception as exc:
             return StepResult(success=False, exit_code=1, error_message=str(exc))
+        finally:
+            if gate is not None and cs_sock is not None:
+                gate.stop_ipc_server(script_exited=proc is not None and proc.poll() is not None)
         stdout = stdout or ""
         stderr = stderr or ""
         combined_output = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
@@ -3042,12 +3051,6 @@ class PipelineEngine:
                 gate.close()
             except Exception:
                 logger.exception("critical_section_close_failed job=%s", self._run_id)
-
-        # D4.38：worker 路径占领本地 CAS，与 graceful_shutdown 互斥结算。
-        if not terminal_cas().try_claim(self._run_id, self._terminal_claimant):
-            logger.warning(
-                "terminal_cas_lost_to_shutdown job=%s", self._run_id,
-            )
 
         return StepResult(
             success=success,
