@@ -83,7 +83,13 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
-from _critical_section_client import (  # packaged sibling (cwd / sys.path[0] = package dir)
+# Package-dir import bootstrap: production engine sets cwd/sys.path[0] to the
+# package dir, but inventory tests load via importlib.spec_from_file_location
+# and do not. Ensure dirname(__file__) is importable before the sibling import.
+_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PKG_DIR not in sys.path:
+    sys.path.insert(0, _PKG_DIR)
+from _critical_section_client import (
     CriticalSectionDenied,
     request_enter as _cs_request_enter,
     request_exit as _cs_request_exit,

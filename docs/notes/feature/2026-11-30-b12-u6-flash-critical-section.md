@@ -14,7 +14,9 @@ Class: feature
    与旧 Agent 降级（D5.6）。
 3. 各脚本包内 `_critical_section_client.py` 实现 UDS `\n` 定界 `enter`/`exit`：
    REQUIRED=1 时 fail-closed；否则 no-op。`enter` 落在主机锁之后、首次不可逆写入之前；
-   成功校验后 best-effort `exit`，不得倒打已成功烧写。
+   成功校验后 best-effort `exit`，不得倒打已成功烧写。入口脚本在 sibling import 前把
+   `dirname(abspath(__file__))` 插入 `sys.path`（`import_bootstrap` A29–A31），使
+   `spec_from_file_location` 存量测试也能导入。
 4. 模板 `flash_unisoc_bsl.json` / `flash_unisoc.json` pin 新版本，并给刷机步骤与
    `oobe_skip` 标注同一 `atomic_group=flash_delivery`；前置检查保持在组外；
    `oobe_skip` 不设 `skip_satisfies_delivery`。
@@ -31,11 +33,12 @@ Class: feature
 
 ## Verification
 
-- `pytest backend/agent/tests/test_flash_critical_section_u6_4206.py` → 22 passed
-- `pytest tests/test_pipeline_template_script_pins_2865.py tests/test_template_step_timeout_vs_script_budget.py` → 10 passed
-- `pytest backend/tests/api/test_pipeline_templates_stages.py` → 13 passed
-- `pytest backend/agent/tests/test_flash_firmware_unisoc_bsl.py backend/agent/tests/test_flash_firmware_unisoc.py` → 129 passed
-- `check_script_packages.py` / `check_tool_manifest.py --base origin/main` → OK
+- `pytest backend/agent/tests/test_flash_firmware*.py` +
+  `test_flash_critical_section_u6_4206.py` + template pin/budget/stages → 526 passed
+  （含 `test_flash_firmware_progress` / `test_flash_firmware_v*` 收集期不再
+  `ModuleNotFoundError: _critical_section_client`）
+- `check_script_packages.py` / `check_tool_manifest.py --base origin/main` /
+  `check_resource_anchors.py --base origin/main` → OK
 - `scripts/run_gates.py check:quick` → OK（16 gates）
 
 ## Revisit
