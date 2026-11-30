@@ -25,6 +25,7 @@ from backend.agent.contracts.finishing_guard import (
     FINISHING_KIND_TEARDOWN_DISARM,
     finishing_kind_of,
 )
+from backend.models.audit import AuditLog
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType
 from backend.models.host import Device, Host
@@ -270,6 +271,47 @@ async def resume_expired_lease_for_recovery(
     return True
 
 
+_TIMEOUT_AUDIT_ACTIONS = (
+    "job_running_timeout",
+    "patrol_stall_detected",
+    "step_trace_stall_detected",
+)
+_SAME_INSTANCE_MAX_CONSECUTIVE_TIMEOUTS = 2
+
+
+async def _same_instance_liveness_exhausted(
+    db: AsyncSession,
+    job: JobInstance,
+    *,
+    max_consecutive_timeouts: int = _SAME_INSTANCE_MAX_CONSECUTIVE_TIMEOUTS,
+) -> bool:
+    """Return True when a live Agent's job repeatedly timed out with zero new liveness (#4270)."""
+    latest_liveness = max(
+        (
+            dt
+            for dt in (
+                _as_utc(getattr(job, "last_execution_heartbeat_at", None)),
+                _as_utc(getattr(job, "last_patrol_heartbeat_at", None)),
+                _as_utc(getattr(job, "last_progress_at", None)),
+            )
+            if dt is not None
+        ),
+        default=None,
+    )
+    stmt = (
+        select(AuditLog.id)
+        .where(
+            AuditLog.resource_type == "job_instance",
+            AuditLog.resource_id == str(job.id),
+            AuditLog.action.in_(_TIMEOUT_AUDIT_ACTIONS),
+        )
+    )
+    if latest_liveness is not None:
+        stmt = stmt.where(AuditLog.timestamp >= latest_liveness)
+    rows = (await db.execute(stmt.limit(max_consecutive_timeouts))).scalars().all()
+    return len(rows) >= max_consecutive_timeouts
+
+
 async def rotate_recovery_lease_token(
     db: AsyncSession,
     lease: DeviceLease,
@@ -507,15 +549,25 @@ async def sync_agent_recovery(
             continue
 
         if job.status == JobStatus.UNKNOWN.value:
-            # Phase 4b: UNKNOWN→RUNNING resurrection (within grace)
-            resumed = await resume_expired_lease_for_recovery(
-                db, lease, job, payload.agent_instance_id, now, _recovery_grace_seconds,
+            same_live_instance = (
+                bool(lease_agent_id)
+                and lease_agent_id == payload.agent_instance_id
+            )
+            liveness_exhausted = (
+                same_live_instance
+                and await _same_instance_liveness_exhausted(db, job)
+            )
+            # Phase 4b: UNKNOWN→RUNNING resurrection (within grace), unless the
+            # same live Agent already hit repeated recycler timeouts with no new
+            # heartbeat/progress (#4270).
+            resumed = (
+                False
+                if liveness_exhausted
+                else await resume_expired_lease_for_recovery(
+                    db, lease, job, payload.agent_instance_id, now, _recovery_grace_seconds,
+                )
             )
             if resumed:
-                same_live_instance = (
-                    bool(lease_agent_id)
-                    and lease_agent_id == payload.agent_instance_id
-                )
                 if not same_live_instance:
                     await rotate_recovery_lease_token(
                         db, lease, agent_instance_id=payload.agent_instance_id,
@@ -554,13 +606,19 @@ async def sync_agent_recovery(
                         reason="recovery_resume_unknown",
                     ))
             else:
-                # Grace expired or state changed under lock
+                # Grace expired, same-instance liveness exhausted, or state changed under lock
                 await handle_job_lease_release(
                     db, device_id=entry.device_id, job_id=entry.job_id, job=job,
                 )
                 job_actions.append(_RecoveryAction(
-                    job_id=entry.job_id, device_id=entry.device_id,
-                    action="CLEANUP", reason="unknown_grace_expired",
+                    job_id=entry.job_id,
+                    device_id=entry.device_id,
+                    action="CLEANUP",
+                    reason=(
+                        "recovery_liveness_exhausted"
+                        if liveness_exhausted
+                        else "unknown_grace_expired"
+                    ),
                 ))
             continue
 
