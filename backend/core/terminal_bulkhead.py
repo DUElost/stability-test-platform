@@ -32,6 +32,7 @@ import os
 import time
 from typing import AsyncIterator, Optional
 
+from backend.core.db_overload_state import record_db_overload
 from backend.core.exception_log import DB_OVERLOAD_RETRY_AFTER_SECONDS
 from backend.core.metrics import (
     terminal_bulkhead_inflight,
@@ -115,6 +116,7 @@ async def terminal_slot() -> AsyncIterator[None]:
         await asyncio.wait_for(semaphore.acquire(), timeout=wait_budget)
     except TimeoutError:
         terminal_bulkhead_rejected_total.inc()
+        record_db_overload("terminal_bulkhead")
         now = time.monotonic()
         if (
             _last_rejection_log_at is None
