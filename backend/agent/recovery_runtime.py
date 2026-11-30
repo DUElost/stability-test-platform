@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .active_job_bindings import JobRunnerStateSlot
+from .jitter import jittered_interval
 from .recovery_executor import (
     _coerce_recovery_interval,
     execute_recovery_actions_impl,
@@ -155,7 +156,7 @@ def start_periodic_recovery_sync(
     )
 
     def recovery_sync_loop() -> None:
-        while not stop_event.wait(interval):
+        while not stop_event.wait(jittered_interval(interval)):
             try:
                 run_recovery_sync_if_needed(
                     local_db=local_db,
