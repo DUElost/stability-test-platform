@@ -677,12 +677,12 @@
           "version": "1.4.4"
         },
         {
-          "artifact": "packages/flash_firmware/1.4.5.tar.gz",
-          "package_sha256": "2c614747f52fef1a25a5dcc8a09aaf579bea5bedf10306087d078fe6c34ac981",
+          "artifact": "packages/flash_firmware/1.4.6.tar.gz",
+          "package_sha256": "0e9e18d47e079ca7efe25c333ab5c20c64c82d31d49f9dc350d6787ed5a34b7c",
           "python": null,
           "retired": false,
           "script": "flash_firmware.py",
-          "version": "1.4.5"
+          "version": "1.4.6"
         }
       ]
     },

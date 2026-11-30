@@ -1,6 +1,6 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
-v1.4.5（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补）：
+v1.4.6（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补，顺延于 B12-U6 1.4.5 之后）：
   - 在 `trigger_mode=vbus_cycle` 取锁后、首次 `usb-power off` 之前，增加本机
     `usb_net` 残留切电前复核（不影响正常在线 ADB `0e8d:201c` 路径）：
     ① 调用 `stp-agent-priv usbnet-status` 核验目标槽位物理口与设备序列号在宿主

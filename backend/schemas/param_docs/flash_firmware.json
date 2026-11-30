@@ -551,7 +551,7 @@
       "cautions": "默认关闭，仅在已触发异常断网恢复预案时使用；无论是否开启，宿主机 usbnet-status 仍有绑定或设备仍停留在 rndis/ncm 时均不会放行断电。",
       "sensitive": false,
       "version_range": {
-        "min_inclusive": "1.4.5"
+        "min_inclusive": "1.4.6"
       }
     }
   ]

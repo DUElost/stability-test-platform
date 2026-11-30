@@ -461,7 +461,7 @@ def test_heartbeat_pending_revoke_and_manual_wifi_release(monkeypatch, tmp_path)
     ]
 
 
-# ── 5. flash_firmware@1.4.5 VBUS D3.11 pre-poweroff check ───────────────────
+# ── 5. flash_firmware@1.4.6 VBUS D3.11 pre-poweroff check ───────────────────
 
 
 def test_flash_firmware_v145_vbus_usbnet_preflight(monkeypatch):

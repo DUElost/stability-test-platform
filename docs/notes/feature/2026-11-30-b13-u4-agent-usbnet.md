@@ -29,9 +29,9 @@ Class: feature
   - `teardown_network@1.0.0`：`mode="probe"` 只读双端验证（`sys.usb.state == "adb"` 且宿主机 `usbnet-status` 无活动绑定）；`mode="disarm"` 对受控 `usb_net` 先停自愈并记 `RELEASING` 再加锁切回纯 `adb`、恢复 `prior_wifi_on`、`usbnet-detach`、`min_allowed_iat` 与双端回读输出 `disarm_results["usb_net"]`，对 `wifi` 且 `disconnect_on_teardown=true` 按快照回滚 WiFi。
 - `backend/agent/contracts/device_return.py` 将 `ONBOARDED["usb_net"]["init_check_enabled"]` 翻为 `True`；`backend/agent/device_return.py::run_init_checks` 在宿主未开启 `stp_usb_net_enabled` 且本机账本无对应记录时跳过 `PackageUnavailable`、`ReturnDebtConsumer` 在消费 `usb_net` 欠账时先对 `usbnet_sessions` 标 `RELEASING` 再传 `session_id` / `generation` 执行 `teardown_network(mode="disarm")` 并提交 `N+1` fencing token，仅在控制面确认消账后移除账本条目。
 
-### 4. VBUS D3.11 下电前清网预检（`flash_firmware@1.4.5`）
+### 4. VBUS D3.11 下电前清网预检（`flash_firmware@1.4.6`）
 
-- `backend/agent/scripts/flash_firmware/flash_firmware.py` 新增 `_vbus_check_usbnet_clear` 并注册 `flash_firmware@1.4.5`（继 `origin/main` head `1.4.4` 之后；`usbnet_unverified` 同步登记至 `backend/schemas/param_docs/flash_firmware.json` `min_inclusive="1.4.5"`）。在 `vbus_cycle` 主机锁内、`_vbus_adb_power_off` / `_usb_power off` 前检查 `usbnet-status` 零残余绑定，以及 ADB `device` 态无 `rndis`/`ncm` 残留（仅在发现残留时才 reset 到 `adb` 并回读确认）；存在不可控残留或宿主机绑定未清空时 fail-closed 阻断下电。
+- `backend/agent/scripts/flash_firmware/flash_firmware.py` 新增 `_vbus_check_usbnet_clear` 并注册 `flash_firmware@1.4.6`（顺延于 B12-U6 `1.4.5` 之后；`usbnet_unverified` 同步登记至 `backend/schemas/param_docs/flash_firmware.json` `min_inclusive="1.4.6"`）。在 `vbus_cycle` 主机锁内、`_vbus_adb_power_off` / `_usb_power off` 前检查 `usbnet-status` 零残余绑定，以及 ADB `device` 态无 `rndis`/`ncm` 残留（仅在发现残留时才 reset 到 `adb` 并回读确认）；存在不可控残留或宿主机绑定未清空时 fail-closed 阻断下电。
 
 ## Alternatives
 
@@ -46,5 +46,5 @@ Class: feature
 
 ## Revisit
 
-- 待 `B12-U6` 若后续也要发版 `flash_firmware`，需从新的 `origin/main` head（`1.4.5`）起算下一版本号并按 ADR-0051 重建包 sha。
+- 本单元 `flash_firmware` 版本顺延为 `1.4.6`（`1.4.5` 归属 `B12-U6` / PR #4269）；若 `B12-U6` 先于本 PR 合入，本分支需基于更新后的 `main` rebase 并保留两者的修改。
 - 本单元按 `#4212 §3.2` 以 Draft PR 提交，需经独立复核与实机/联调验证后由 Owner 决定 flip ready 与合并。
