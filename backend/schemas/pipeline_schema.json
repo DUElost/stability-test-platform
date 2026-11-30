@@ -49,7 +49,19 @@
         "timeout_seconds": { "type": "integer", "minimum": 0, "description": "Optional on purpose (#2382): absent = not configured, and the Agent resolves the wall clock via STP_STEP_WALL_CLOCK_SECONDS then 300s (backend/agent/pipeline_engine.py::_resolve_step_wall_clock). No schema default is declared because the effective default is host-env dependent; baking a number there would hide that override. 0 = unlimited, gated on stall_seconds below." },
         "stall_seconds": { "type": "integer", "minimum": 0 },
         "retry": { "type": "integer", "minimum": 0, "maximum": 10, "default": 0 },
-        "enabled": { "type": "boolean", "default": true }
+        "enabled": { "type": "boolean", "default": true },
+        "atomic_group": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ],
+          "description": "Optional ADR-0065 atomic delivery group id. Absent or null = not in any atomic_group; empty string is invalid."
+        },
+        "skip_satisfies_delivery": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, skipped=true with version evidence may still satisfy atomic delivery for this step (ADR-0065 D5.1)."
+        }
       },
       "if": {
         "properties": { "timeout_seconds": { "const": 0 } },
