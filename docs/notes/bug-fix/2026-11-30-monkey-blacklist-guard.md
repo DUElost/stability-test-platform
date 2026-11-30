@@ -5,7 +5,7 @@ Class: bug-fix
 
 ## Decision
 
-在 `INFINIX-X6728` Monkey 7 天压测（PlanRun `1754`）巡检中，发现 `dev=888`（`146624055A000030`）、`dev=920`（`146624053J000039`）等 5 台设备在运行 2–4 天后陆续丢失 `/sdcard/blacklist.txt`。经实机复核：
+在 `INFINIX-X6728` Monkey 7 天压测（PlanRun `1754`）巡检中，发现 `dev=888`（`14662405****0030`）、`dev=920`（`14662405****0039`）等 5 台设备在运行 2–4 天后陆续丢失 `/sdcard/blacklist.txt`。经实机复核：
 
 - `/sdcard/blacklist.txt` 位于用户态可读写的共享存储根目录，而 `blacklist.txt` 未屏蔽传音文件管理/清理应用（`com.transsion.filemanagerx`、`com.transsion.phonemaster`、`com.transsion.phonemanager`），Monkey 随机点击清理界面后删除了 `/sdcard/blacklist.txt`（实机 `usagestats` 与 `/sdcard/.trashBin_File/tran_bin_db` 均命中删除清理留痕）。
 - 只要设备侧 Monkey 进程后续触发重拉，`/data/local/tmp/aim` 传入 `--pkg-blacklist-file /sdcard/blacklist.txt` 即因 `FileNotFoundException: /sdcard/blacklist.txt (ENOENT)` 秒退 `RC=255`；外层 `MonkeyTest.sh` 看门狗每 `600s` 无脑重试而 `monkey_check` 仅因 `watchdog_alive=true` 恒返回 `success=True`，导致 `dev=888` 连续空转 `142+` 轮却假绿不告警。
