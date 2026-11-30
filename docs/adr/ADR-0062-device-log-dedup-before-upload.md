@@ -1,6 +1,6 @@
 # ADR-0062：设备日志先汇总去重、再按问题上传代表证据
 
-- 状态：**Accepted** v2.0（2026-11-23 起草，经第 6 轮独立复核通过，同日 Owner 裁决接受：增补中心存储实时可写门控、UNISOC 并入 `DEDUP_FIRST` 与阶段 D 退出旧链，见 §10.9；**各阶段激活条件未满足前，[v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)与 B8 MTK 交付边界按 §9.2 延续生效**。v1.2 于 2026-11-16 Accepted：Owner 收窄 B8 交付边界，见 §10.8；v1.0 于 2026-11-02 Accepted，同日 ADR-0053 转 Superseded。实施按 §9 走 ADR-0058 批次）
+- 状态：**Accepted** v2.1（2026-11-30 Owner 裁决：废止 UNISOC `CURRENT` 分区控制面 merge 复用 MTK `-merge_files_list`，与 ADR-0032 v1.2 D11 对齐，见 §10.10；v2.0 于 2026-11-23 起草，经第 6 轮独立复核通过，同日 Owner 裁决接受：增补中心存储实时可写门控、UNISOC 并入 `DEDUP_FIRST` 与阶段 D 退出旧链，见 §10.9；**各阶段激活条件未满足前，[v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)与 B8 MTK 交付边界按 §9.2 延续生效——该延续只限 MTK 与未被 v2.1 触及的范围，UNISOC `CURRENT` 分区的控制面 merge 工具归属自 v2.1 起按 D6A 执行，不再沿用 v1.2 基线中的 MTK 工具路径**。v1.2 于 2026-11-16 Accepted：Owner 收窄 B8 交付边界，见 §10.8；v1.0 于 2026-11-02 Accepted，同日 ADR-0053 转 Superseded。实施按 §9 走 ADR-0058 批次）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-10-29
@@ -38,6 +38,7 @@
   - v1.1 2026-11-04 写入 Owner 两项裁定（§10.7）：问题归并规则只由自研扫描工具维护，平台只读工具输出；工具按版本发布后才可部署。修订 D4（新增第 7、8 条）与 D6 第 1 条，D12 第 3 条不变。
   - v1.2 2026-11-16：按 Owner 裁定将 B8 的交付出口收窄到已登记的日志证据、统计和缺口，调整 D10、D14–D16 与阶段二验收（§10.8）。
   - v2.0 2026-11-23（Accepted，经第 1–6 轮独立复核修订并于 2026-11-23 由 Owner 裁决接受）：固定引用 [v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)；按 2026-11-22~23 现网测绘与 Owner 三项裁决（§10.9），增补中心存储统一拒陈旧可写守卫（D2.4）、UNISOC 唯一 ADB 采集与基线隔离/完整空证明/命名固化/不可变缓冲/离线扫描（D2.5、D4.8–9、D6.1、D8.2、D9.6）、条件性解除「仅限 MTK」限定与分阶段验收及阶段 D 统一旧链入口冻结+真实写入者排空屏障（§2、§5、D3.1、D11、D12.1、D13.3/6、§9、§11，并对齐 §11.15 影子期 `NOT_READY` 先于 `SCOPE_ONLY` 与 ADR-0059 单规则句拆分）。对应批次未完成 §9.2 分阶段激活前，v1.2 条款继续作为对应未激活范围的现行权威执行。
+  - v2.1 2026-11-30（Accepted，Owner 裁决，#4280）：新增 D6A 并修订 §5 适用范围、§7 与 §10.10——UNISOC `CURRENT` 分区的控制面 merge 不得再复用 MTK `start_log_scan -merge_files_list`，必须按 ADR-0032 v1.2 D11 以已发布的 Scan-Result-GT `scan_result.py -d` 产出 legacy merge xls；该条不等待 §9.2 阶段 C 的 `DEDUP_FIRST` 激活，实现批次另开。D6 第 1 条的 `stp.issue_match_*` 约束仍只适用于 `DEDUP_FIRST` 分区，其向 `CURRENT` 的扩展记为后续切片。
 
 ## 1. 背景与证据
 
@@ -131,7 +132,7 @@ merge 的结果影响下游报表。已经写入 `devices/` 的字节仍保留�
 
 ## 5. 决策（按流转环节 S1–S11）
 
-本节除 D2 第 4 条、D2 第 5 条未认领前置边界、D3 第 1 条、D10 第 1/2 条及 D13 外，只约束运行模式为「先去重」的分区（D13）。自 §9.2 阶段 A 生效后，D2 第 4 条同时约束所有运行中的 Agent、Agent host 与控制面。D2 第 5 条的未认领前置拦截适用于尚未归属且可能归入「先去重」分区的事件，不得阻断已确定归属历史或「现行」分区的事件。D3 第 1 条适用于尚未定模的候选分区，不得把 D13 第 2 条未登记的历史分区当作新候选。D10 第 1 条适用于已有分区模式记录的实际 PlanRun，包括只登记「现行」模式的运行。D10 第 2 条适用于没有分区模式记录的存量 PlanRun。「现行」分区的日志处理继续按 ADR-0025 D4、ADR-0028、ADR-0032 执行。
+本节除 D2 第 4 条、D2 第 5 条未认领前置边界、D3 第 1 条、D6A、D10 第 1/2 条及 D13 外，只约束运行模式为「先去重」的分区（D13）。D6A（v2.1）只约束运行模式为「现行」（`CURRENT`）的 UNISOC 分区的控制面 merge 工具归属，不改变「现行」分区的其余处理。自 §9.2 阶段 A 生效后，D2 第 4 条同时约束所有运行中的 Agent、Agent host 与控制面。D2 第 5 条的未认领前置拦截适用于尚未归属且可能归入「先去重」分区的事件，不得阻断已确定归属历史或「现行」分区的事件。D3 第 1 条适用于尚未定模的候选分区，不得把 D13 第 2 条未登记的历史分区当作新候选。D10 第 1 条适用于已有分区模式记录的实际 PlanRun，包括只登记「现行」模式的运行。D10 第 2 条适用于没有分区模式记录的存量 PlanRun。「现行」分区的日志处理继续按 ADR-0025 D4、ADR-0028、ADR-0032 执行。
 每条规则句都写明执行者与强度词（必须 / 不得 / 可以）；只给出定义、范围或取值的句子不带强度词。
 
 ### D1 S1 发现、采集、导出
@@ -231,6 +232,16 @@ merge 的结果影响下游报表。已经写入 `devices/` 的字节仍保留�
 3. merge 失败时，控制面必须独立记录失败，本轮不产生选择；重跑同一轮必须幂等。
 4. 本条修订 ADR-0053 D7 规则 3。控制面必须在同一实际 PlanRun 内完成签名级归并和累计计数。
 5. ADR-0053 D7 规则 1、2、4、5 对既有下游消费继续有效。
+
+### D6A `CURRENT` 分区的 UNISOC 控制面 merge（v2.1，#4280）
+
+本条与 [ADR-0032 v1.2 D11](./ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md) 是同一裁决的两个落点；两处表述不一致时，以 D11 的工具归属为准，本条只补本 ADR 的分区口径。
+
+1. 对运行模式为「现行」（`CURRENT`）的 UNISOC 分区，控制面不得调用 MTK `start_log_scan -merge_files_list` 做跨 host merge，也不得把该工具的产出登记为 UNISOC 的 `merge_result_xls` 终表。
+2. 对同一分区，控制面必须以已发布的 Scan-Result-GT 的 `scan_result.py -d` 入口完成控制面 merge，并产出与现行 `CURRENT` 链兼容的 legacy merge xls。控制面必须只运行已发布且校验通过的 Scan-Result-GT 版本；版本身份与校验载体的对齐方式由实施批次核定并登记。
+3. 本条自 v2.1 起生效，不以 §9.2 阶段 C 的 `DEDUP_FIRST` 激活为前置。实施批次未合入前，现行代码的 MTK 工具路径属于待收口的不合规存量；实施者不得把该存量解释为本条的过渡豁免。
+4. D6 第 1 条的 `stp.issue_match_request` / `stp.issue_match_result` 仍只约束 `DEDUP_FIRST` 分区的 S6。实施者不得以该契约尚未扩展到 `CURRENT` 为由推迟第 1、2 条；该扩展属于后续切片，未立项前 `CURRENT` 只认第 2 条。
+5. 本条不改变 MTK 分区的任何 merge 规则、命令与产物路径，也不改变 `CURRENT` 分区的采集、主机汇总、上送、extract 与 `ARCHIVED` 判据（ADR-0032 D10）。
 
 ### D7 S7 选择代表事件
 
@@ -421,6 +432,7 @@ S11 是独立的控制环，不是某一步的后继。
 | ADR-0025 D4、ADR-0028 | 对「先去重」分区，触发、上传选择与落点按本 ADR 执行；HddSpill 按 D2 第 3 条保留 | 见 D2–D9 |
 | ADR-0028 D2、ADR-0032 D7（FAILED 自动跳过 merge） | 对「先去重」分区修订 | D15 第 1 条 |
 | ADR-0032 D1、B1 | 沿用：平台分区各自输入、各自 merge、各自判定完备 | D5、D13 |
+| ADR-0032 D3、D7（UNISOC 控制面 merge 复用 MTK 工具） | 已由 ADR-0032 v1.2 D11 废止（2026-11-30，#4280）；`CURRENT` 分区在本 ADR 的落点为 D6A，`DEDUP_FIRST` 分区仍按 D6 第 1 条 | D6A、D6 |
 | ADR-0032 D10（`ARCHIVED` 含义） | 修订 | D14 第 3 条 |
 | ADR-0012（现行分区交付） | 沿用 | D14 第 2 条 |
 | ADR-0056 D2 | 沿用，作为发生与问题的实体；本 ADR 不另造身份 | §3 |
@@ -457,6 +469,8 @@ S11 是独立的控制环，不是某一步的后继。
 ### 9.2 v2.0 演进与旧链排空路径（阶段 A–D）
 
 > 以下为 v2.0 已裁决演进路径，按 Owner 分阶段授权推进：
+
+> **v2.1 注（2026-11-30，#4280）**：D6A 的 `CURRENT` UNISOC merge 工具切换不属于阶段 C 的激活内容，也不以阶段 C 为前置。实施者必须另开实现批次完成 D6A；阶段 C 的影子运行口径不因 D6A 改变。
 
 1. **阶段 A（基础设施挂载可写门控前置，#4077）**：运维完成全 fleet 缺挂 Agent host（#4077 复核确认 13 台缺失、1 台待复查）的 `/mnt/stp-log` 挂载与 Agent 用户可读写验证后，部署并生效 D2 第 4 条实时挂载可写强校验（含 `reload_config` 刷新与首笔中心存储写前阻断保护），完成 §11 场景 14 验收。
 2. **阶段 B（MTK `DEDUP_FIRST` 切量，B8 阶段二放量）**：收口 `#4077`、`#4079`、`#4081` 等既有阻碍并完成阶段一影子对拍后，由 Owner 授权先按金丝雀、再按全量对 MTK 分区启用 `DEDUP_FIRST`。
@@ -598,6 +612,17 @@ Owner 收窄 B8 的交付范围。本批使用 `stability_Start-Log-Scan` 完成
 | 3. 基础设施缺挂载主机清理与强门控 | 同意清理确认缺 `/mnt/stp-log` 主机（13 台确认、1 台待复查）并核查 Agent 可读写，同时在心跳健康与实际写入前强制纳入 `STP_AEE_NFS_ROOT` | D2 第 4 条；§9.2 |
 
 注：本表仅记录 Owner 已定方向与 v2.0 条款落点；各阶段对应批次未按 §9.2 完成激活前，[v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)在未切换范围继续作为现行权威执行，D12.1、D13.3/6、§2 等条件性修订条款仅在满足对应阶段激活条件后生效。
+
+### 10.10 v2.1（2026-11-30）
+
+Owner 裁决（#4280）：PlanRun 1750 实证表明，MTK `start_log_scan -merge_files_list` 产出的 UNISOC `CURRENT` 终表丢弃了 Scan-Result-GT 归并保留的 Assert 问题，与 Scan-Result-GT 的跨机结果不一致；该问题在 `CURRENT` 分区即已发生，不得等到 `DEDUP_FIRST` 激活后才处理。
+
+| 裁决项 | Owner 裁定 | 落点 |
+|---|---|---|
+| 1. UNISOC `CURRENT` 控制面 merge 的工具归属 | 废止「UNISOC 控制面合并 = MTK `-merge_files_list`」；控制面必须以已发布的 Scan-Result-GT `scan_result.py -d` 产出 `CURRENT` 的 legacy merge xls | D6A；ADR-0032 v1.2 D11 |
+| 2. 与 `DEDUP_FIRST` 的关系 | D6 第 1 条的 `stp.issue_match_*` 仍只适用于 `DEDUP_FIRST` 分区；其向 `CURRENT` 的扩展记为后续切片，不阻塞第 1 项 | D6A 第 4 条 |
+| 3. MTK 边界 | MTK 的 merge 规则、命令与产物路径不变 | D6A 第 5 条；ADR-0032 D11 第 1 条 |
+| 4. 实施形态 | 本修订只锁决策；引擎按平台分流、工具版本校验对齐与 1750 同类输入对拍由另开的实现批次完成 | ADR-0032 §Revisit；#4280 保持打开 |
 
 ## 11. 走查场景（1–13 归 B8 阶段一；14–19 归 v2.0 阶段 A/C/D 分阶段验收）
 
