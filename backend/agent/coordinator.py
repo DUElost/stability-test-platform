@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from .jitter import jittered_interval
 from .settings import get_heartbeat_settings
 from .contracts.device_return import DISARM_COORDINATOR_MAX_SECONDS
 
@@ -458,7 +459,7 @@ class HostRunCoordinator:
         logger.info("coordinator_cancelled_job job=%d device=%d", job_id, device_id)
 
     def _loop(self) -> None:
-        next_tick = time.monotonic() + self._interval
+        next_tick = time.monotonic() + jittered_interval(self._interval)
         while not self._stop_event.is_set():
             with self._lock:
                 disarming = any(j.disarm_evidence for j in self._job_views.values())
@@ -476,7 +477,8 @@ class HostRunCoordinator:
             with self._lock:
                 disarming = any(j.disarm_evidence for j in self._job_views.values())
             interval = min(self._interval, DISARM_COORDINATOR_MAX_SECONDS) if disarming else self._interval
-            next_tick = started + interval
+            cap = DISARM_COORDINATOR_MAX_SECONDS if disarming else None
+            next_tick = started + jittered_interval(interval, max_seconds=cap)
 
     def publish_disarm_evidence(self, job_id: int, evidence: Optional[dict]) -> None:
         view = self.register_job(job_id)

@@ -15,6 +15,7 @@ from . import device_discovery
 from .contracts.capabilities import AGENT_CAPABILITIES
 from .heartbeat import send_heartbeat
 from .heartbeat_timing import HeartbeatTiming
+from .jitter import jittered_interval
 from .kernel_usb_faults import KernelUsbWatch
 from .mount_health_probe import MountHealthProbe, normalize_mount_point
 from .outbound_guard import OutboundDispatchGate, bind_heartbeat_stale_check
@@ -278,7 +279,7 @@ class HeartbeatThread:
         self._safe_tick()
 
         while not self._stop_event.is_set():
-            self._stop_event.wait(self._poll_interval)
+            self._stop_event.wait(jittered_interval(self._poll_interval))
             if self._stop_event.is_set():
                 break
             self._safe_tick()

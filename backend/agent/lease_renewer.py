@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional, Set
 
 import requests
 
+from .jitter import jittered_interval
 from .settings import get_lease_settings
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ class LeaseRenewer:
 
         # Phase 3b: validate renew_interval < lease_ttl / 2
         lease_ttl_env = int(_lease_settings.agent_lease_ttl)
+        self._lease_ttl = lease_ttl_env
         if self._renewal_interval >= lease_ttl_env / 2:
             logger.warning("lease_renewal_interval_too_long", extra={
                 "agent_instance_id": self._agent_instance_id,
@@ -84,6 +86,12 @@ class LeaseRenewer:
             "agent_instance_id": self._agent_instance_id,
         })
 
+    def _next_wait_seconds(self) -> float:
+        """Jitter renewal wait within ±15% while staying strictly below lease_ttl/2 (#4259)."""
+        lease_ttl = getattr(self, "_lease_ttl", 0)
+        cap = max(1.0, lease_ttl / 2.0 - 1.0) if lease_ttl > 2 else None
+        return jittered_interval(self._renewal_interval, max_seconds=cap)
+
     def _renewal_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._jobs_lock:
@@ -107,7 +115,7 @@ class LeaseRenewer:
                 token_jobs = list(self._fencing_tokens.keys())
 
             if not token_jobs:
-                self._stop_event.wait(self._renewal_interval)
+                self._stop_event.wait(self._next_wait_seconds())
                 continue
 
             if not self._host_id:
@@ -117,7 +125,7 @@ class LeaseRenewer:
                     "agent_instance_id": self._agent_instance_id,
                     "active_jobs": len(token_jobs),
                 })
-                self._stop_event.wait(self._renewal_interval)
+                self._stop_event.wait(self._next_wait_seconds())
                 continue
 
             try:
@@ -128,7 +136,7 @@ class LeaseRenewer:
                     "error": str(e),
                 })
 
-            self._stop_event.wait(self._renewal_interval)
+            self._stop_event.wait(self._next_wait_seconds())
 
     def set_fencing_token(
         self,

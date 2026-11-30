@@ -20,6 +20,8 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional
 
+from .jitter import reconnect_backoff_with_jitter
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -235,8 +237,9 @@ class AgentSocketIOClient:
                     except Exception:
                         pass
                     self._sio = None
-                logger.info("sio_reconnecting in %.1fs...", backoff)
-                self._stop_event.wait(backoff)
+                delay = reconnect_backoff_with_jitter(backoff)
+                logger.info("sio_reconnecting in %.1fs...", delay)
+                self._stop_event.wait(delay)
                 if self._stop_event.is_set():
                     break
                 success = self.connect()
