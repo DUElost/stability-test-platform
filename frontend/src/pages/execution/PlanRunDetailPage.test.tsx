@@ -628,7 +628,9 @@ describe('PlanRunDetailPage', () => {
     await waitFor(() => screen.getByTestId('plan-run-abort-btn'));
     fireEvent.click(screen.getByTestId('plan-run-abort-btn'));
     fireEvent.click(await screen.findByTestId('plan-run-abort-confirm'));
-    await waitFor(() => expect(mocks.abort).toHaveBeenCalledWith(12, 'aborted_by_user'));
+    await waitFor(() =>
+      expect(mocks.abort).toHaveBeenCalledWith(12, { reason: 'aborted_by_user' }),
+    );
   });
 
   it('navigates back to the PlanRun list', async () => {

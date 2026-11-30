@@ -21,6 +21,7 @@ import type {
   PlanRunLogEventsPayload,
   TestCaseResultsPayload,
   JobManualActionResult,
+  PlanRunAbortInput,
   PlanRunAbortResult,
   ParameterProjection,
   PlanRunDispatchRetryResult,
@@ -232,11 +233,16 @@ export const planRuns = {
       apiClient.get(`/plan-runs/${runId}/test-case-results`, { params: cleanParams(params) }),
     ),
 
-  // ── ADR-0021 D7 abort + ADR-0022 D7 manual intervention ──
-  abort: (runId: number, reason?: string) =>
-    unwrapApiResponse<PlanRunAbortResult>(
-      apiClient.post(`/plan-runs/${runId}/abort`, reason ? { reason } : {}),
-    ),
+  // ── ADR-0021 D7 abort + ADR-0022 D7 manual intervention + ADR-0065 force ──
+  abort: (runId: number, input?: string | PlanRunAbortInput) => {
+    const body: PlanRunAbortInput =
+      typeof input === 'string'
+        ? (input ? { reason: input } : {})
+        : (input ?? {});
+    return unwrapApiResponse<PlanRunAbortResult>(
+      apiClient.post(`/plan-runs/${runId}/abort`, body),
+    );
+  },
 
   retryDispatch: (runId: number) =>
     unwrapApiResponse<PlanRunDispatchRetryResult>(

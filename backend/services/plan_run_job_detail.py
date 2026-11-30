@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -39,6 +40,57 @@ from backend.services.plan_run_read_common import (
 )
 
 _MAX_TRACE_ERROR_CHARS = 512
+
+
+def parse_terminal_update_bools(
+    output: Optional[str],
+) -> tuple[Optional[bool], Optional[bool]]:
+    """从 ``RUN_COMPLETE`` StepTrace.output 安全解析终态布尔字段。
+
+    期望形状：``{"update": {"completed_during_abort_drain": bool, ...}, ...}``。
+    缺键、非 bool、JSON 损坏一律返回 ``(None, None)`` 对应位（不抛、不猜测）。
+    """
+    if not output:
+        return None, None
+    try:
+        payload = json.loads(output)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    update = payload.get("update")
+    if not isinstance(update, dict):
+        return None, None
+
+    def _opt_bool(key: str) -> Optional[bool]:
+        value = update.get(key)
+        return value if isinstance(value, bool) else None
+
+    return (
+        _opt_bool("completed_during_abort_drain"),
+        _opt_bool("atomic_group_completed"),
+    )
+
+
+def _load_terminal_update_bools(
+    db: Session,
+    job_id: int,
+) -> tuple[Optional[bool], Optional[bool]]:
+    # 历史上同 Job 可能残留多条 RUN_COMPLETE；取最新一条，避免 scalar_one 抛 MultipleResultsFound。
+    row = db.execute(
+        select(StepTrace.output)
+        .where(
+            StepTrace.job_id == job_id,
+            StepTrace.step_id == "__job__",
+            StepTrace.event_type == "RUN_COMPLETE",
+        )
+        .order_by(
+            StepTrace.original_ts.desc().nulls_last(),
+            StepTrace.id.desc(),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    return parse_terminal_update_bools(row)
 
 
 def _require_job_in_plan_run(
@@ -135,6 +187,9 @@ def build_plan_run_job_detail(
         or (row.host_ip or "").strip()
         or job.host_id
     )
+    completed_during_abort_drain, atomic_group_completed = _load_terminal_update_bools(
+        db, int(job.id),
+    )
     return PlanRunJobDetailOut(
         **matrix_item.model_dump(),
         plan_run_id=int(run_id),
@@ -145,6 +200,8 @@ def build_plan_run_job_detail(
         last_progress_at=iso(job.last_progress_at),
         step_trace_count=step_trace_count,
         artifact_count=artifact_count,
+        completed_during_abort_drain=completed_during_abort_drain,
+        atomic_group_completed=atomic_group_completed,
     )
 
 

@@ -12,6 +12,7 @@ import {
   planRunRefreshKeys,
   SLOW_REFETCH_MS,
 } from '@/hooks/plan-run/planRunDetailUtils';
+import { describePlanRunAbortResult } from '@/components/plan-run/planRunAbortFeedback';
 import { api } from '@/utils/api';
 import { dedupKeys, planRunKeys } from '@/utils/api/queryKeys';
 import { SOCKET_MESSAGE_TYPES } from '@/utils/socketEvents';
@@ -223,9 +224,17 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
   });
 
   const abortMut = useMutation({
-    mutationFn: (reason: string) => api.planRuns.abort(id, reason),
-    onSuccess: (data) => {
-      toast.success(`PlanRun 中止已发起 — 状态: ${data.status}`);
+    mutationFn: (payload: { reason: string; force?: boolean }) =>
+      api.planRuns.abort(id, {
+        reason: payload.reason,
+        ...(payload.force ? { force: true } : {}),
+      }),
+    onSuccess: (data, variables) => {
+      const feedback = describePlanRunAbortResult(data, {
+        forceRequested: variables.force === true,
+      });
+      if (feedback.tone === 'warning') toast.info(feedback.message);
+      else toast.success(feedback.message);
       qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.timeline(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.logsByRun(id) });

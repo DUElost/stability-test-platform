@@ -322,6 +322,29 @@ function DeviceDetailDrawerInner({
                 · {finishingKindLabel(device.finishing_kind)}
               </span>
             )}
+            {/* ADR-0065 D5 / #4206 U7：终态细节徽章，与 COMPLETED/ABORTED 主状态区分 */}
+            {(device as PlanRunJobDetail).completed_during_abort_drain === true && (
+              <span
+                className={cn(
+                  'rounded border border-info/40 bg-info/10 px-1.5 py-0.5 text-[10px] font-semibold text-info',
+                )}
+                data-testid="device-drawer-completed-during-abort-drain"
+                title="主状态仍以 Job 状态为准；此徽章表示中止排空中完成原子交付"
+              >
+                中止排空中完成
+              </span>
+            )}
+            {(device as PlanRunJobDetail).atomic_group_completed === true && (
+              <span
+                className={cn(
+                  'rounded border border-success/40 bg-success/10 px-1.5 py-0.5 text-[10px] font-semibold text-success',
+                )}
+                data-testid="device-drawer-atomic-group-completed"
+                title="主状态仍以 Job 状态为准；此徽章表示冻结 atomic_group 已实证成功"
+              >
+                原子组已交付
+              </span>
+            )}
             <span className={cn('text-xs font-semibold', TEXT.subtitle)}>
               · {device.current_stage.toUpperCase()}
             </span>

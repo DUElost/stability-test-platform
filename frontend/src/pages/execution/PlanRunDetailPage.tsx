@@ -383,7 +383,7 @@ export default function PlanRunDetailPage() {
                 run={runQ.data}
                 planName={planName}
                 isAborting={abortMut.isPending}
-                onAbort={(reason) => abortMut.mutate(reason)}
+                onAbort={(payload) => abortMut.mutate(payload)}
                 onRerun={() => void handleRerun()}
                 onViewSnapshot={() => setSnapshotOpen(true)}
                 onExportReport={async (format) => {

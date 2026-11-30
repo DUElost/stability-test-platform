@@ -1,16 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Download, FileText, X, Loader2, ChevronDown, RotateCcw } from 'lucide-react';
-import { Button, buttonVariants } from '@/components/ui/button';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -29,6 +19,10 @@ import { cn } from '@/lib/utils';
 import { formatDateTimeShort, formatDurationSeconds } from '@/utils/format';
 import { ProjectKeyBadge } from '@/components/project/ProjectFilterSelect';
 import { getPlanRunDisplayStatus, PLAN_RUN_PILL, isPlanRunTerminal } from './planRunStatus';
+import {
+  PlanRunAbortDialog,
+  type PlanRunAbortPayload,
+} from './PlanRunAbortDialog';
 
 // 状态 → 容器背景/边框（与 StatusBadge plan-run 语义对齐）
 const HERO_CLS: Record<PlanRunStatus, string> = PLAN_RUN_HERO_SURFACE;
@@ -40,7 +34,7 @@ interface Props {
   run: PlanRun | undefined;
   planName?: string | null;
   isAborting?: boolean;
-  onAbort?: (reason: string) => void;
+  onAbort?: (payload: PlanRunAbortPayload) => void;
   onExportReport?: (format: 'markdown' | 'json') => void;
   /** 复跑：沿用本次 Plan 与设备集重新发起（仅终态显示）。 */
   onRerun?: () => void;
@@ -53,7 +47,7 @@ interface Props {
 export interface PlanRunHeroActionsProps {
   run: PlanRun | undefined;
   isAborting?: boolean;
-  onAbort?: (reason: string) => void;
+  onAbort?: (payload: PlanRunAbortPayload) => void;
   onExportReport?: (format: 'markdown' | 'json') => void;
   onRerun?: () => void;
   onViewSnapshot?: () => void;
@@ -71,7 +65,6 @@ export function PlanRunHeroActions({
   className,
 }: PlanRunHeroActionsProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [reason, setReason] = useState('');
 
   const isTerminal = !!run && isPlanRunTerminal(run.status);
   const canAbort = run?.capabilities
@@ -162,41 +155,12 @@ export function PlanRunHeroActions({
         </Button>
       )}
 
-      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认中止 PlanRun?</AlertDialogTitle>
-            <AlertDialogDescription>
-              PENDING Job 将直接标记为 ABORTED；运行中 Job 会收到中止请求，并在 Agent
-              确认执行进程停止后释放租约。操作不可撤销。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <div className="space-y-2">
-            <label htmlFor="pr-abort-reason" className={cn('block text-sm font-medium', TEXT.heading)}>中止原因（可选）</label>
-            <input
-              id="pr-abort-reason"
-              type="text"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="例如：资源池整改"
-              className="w-full rounded-md border border-border px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-destructive/30"
-            />
-          </div>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              data-testid="plan-run-abort-confirm"
-              onClick={() => {
-                setConfirmOpen(false);
-                onAbort?.(reason.trim() || 'aborted_by_user');
-              }}
-              className={cn(buttonVariants({ variant: 'destructive' }))}
-            >
-              确认中止
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <PlanRunAbortDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        run={run}
+        onConfirm={(payload) => onAbort?.(payload)}
+      />
     </div>
   );
 }
