@@ -37,12 +37,16 @@ from backend.services.agent_completion import _RunCompleteIn, complete_agent_job
 from backend.services.errors import Conflict
 from backend.services.finishing_guard import (
     ActivatePermitIn,
+    CancelPreRegistrationIn,
     FinishingGuardError,
+    GuardHeartbeatIn,
     PreRegisterIn,
     activate_permit_sync,
+    cancel_pre_registration_sync,
     close_admission_sync,
     count_active_atomic_guards_sync,
     pre_register_atomic_commit_sync,
+    record_guard_heartbeat_sync,
 )
 from backend.services.plan_run_abort import PlanRunAbortError, abort_plan_run
 from backend.tasks.session_watchdog import _reconcile_host_heartbeat_timeouts
@@ -767,3 +771,287 @@ class TestC8FlashIntegrityDebt:
             )
         ).scalars().all()
         assert open_rows == ["power-cycle"]
+
+
+def _activate_with_fresh_host(db, *, job_id: int, host_id: str, request_id: str, boot_id: str):
+    h = db.get(Host, host_id)
+    h.last_heartbeat = _fresh_now()
+    return activate_permit_sync(
+        db,
+        job_id=job_id,
+        host_id=host_id,
+        payload=ActivatePermitIn(request_id=request_id, client_boot_id=boot_id or ""),
+    )
+
+
+class TestC9NeverDispatchedGrantRevocation:
+    """U4b / C9.2：activate 后确认未递达时可撤销；有心跳/进度证据则拒绝。"""
+
+    def _pre_and_activate(self, db_session, request_id: str = "req-c9"):
+        job, run, host, device = _seed_running_atomic_job(db_session)
+        with SessionLocal() as db:
+            pre_register_atomic_commit_sync(
+                db,
+                job_id=job.id,
+                payload=PreRegisterIn(
+                    request_id=request_id,
+                    current_step_key="flash",
+                    min_critical_section_seconds=1,
+                ),
+            )
+            out = _activate_with_fresh_host(
+                db,
+                job_id=job.id,
+                host_id=host.id,
+                request_id=request_id,
+                boot_id=host.boot_id or "",
+            )
+            db.commit()
+            assert out["status"] == "granted"
+            j = db.get(JobInstance, job.id)
+            assert j.finishing_guard["post_grant_liveness_count"] == 0
+        return job, run, host, device
+
+    def test_zero_liveness_never_dispatched_cancels_granted(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-ok")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            out = cancel_pre_registration_sync(
+                db,
+                job_id=job.id,
+                payload=CancelPreRegistrationIn(
+                    request_id="req-c9-ok",
+                    permit_id="req-c9-ok",
+                    fencing_token=fencing,
+                    grant_never_dispatched=True,
+                    script_exited=True,
+                    non_delivery_reason="local_margin_insufficient",
+                ),
+            )
+            db.commit()
+        assert out["status"] == "cancelled"
+        with SessionLocal() as db:
+            j = db.get(JobInstance, job.id)
+            assert j.finishing_guard is None
+            open_flash = db.execute(
+                select(DeviceReturnDebt).where(
+                    DeviceReturnDebt.device_id == device.id,
+                    DeviceReturnDebt.family == "flash_integrity",
+                    DeviceReturnDebt.state == "open",
+                )
+            ).scalars().all()
+            assert open_flash == []
+            closed = db.execute(
+                select(DeviceReturnDebt).where(
+                    DeviceReturnDebt.device_id == device.id,
+                    DeviceReturnDebt.family == "flash_integrity",
+                    DeviceReturnDebt.state == "closed",
+                )
+            ).scalars().all()
+            assert closed and closed[0].closed_reason == "cancelled_pre_registration"
+
+    def test_post_grant_liveness_rejects_with_evidence(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-hb")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            record_guard_heartbeat_sync(
+                db,
+                job_id=job.id,
+                payload=GuardHeartbeatIn(request_id="req-c9-hb", liveness=True),
+            )
+            db.commit()
+            j = db.get(JobInstance, job.id)
+            assert j.finishing_guard["post_grant_liveness_count"] == 1
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-hb",
+                        fencing_token=fencing,
+                        grant_never_dispatched=True,
+                        script_exited=True,
+                        non_delivery_reason="activate_timeout",
+                    ),
+                )
+            assert exc.value.code == "grant_evidence_exists"
+            j = db.get(JobInstance, job.id)
+            assert j.finishing_guard is not None
+            assert j.finishing_guard["guard_state"] == "granted"
+
+    def test_progress_after_grant_rejects(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-prog")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            record_guard_heartbeat_sync(
+                db,
+                job_id=job.id,
+                payload=GuardHeartbeatIn(
+                    request_id="req-c9-prog",
+                    liveness=False,
+                    progress_seq=1,
+                ),
+            )
+            db.commit()
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-prog",
+                        fencing_token=fencing,
+                        grant_never_dispatched=True,
+                        script_exited=True,
+                        non_delivery_reason="aborted_before_grant",
+                    ),
+                )
+            assert exc.value.code == "grant_evidence_exists"
+
+    def test_script_exited_false_rejects_already_granted(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-script")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-script",
+                        fencing_token=fencing,
+                        grant_never_dispatched=True,
+                        script_exited=False,
+                        non_delivery_reason="uds_client_gone_before_grant",
+                    ),
+                )
+            assert exc.value.code == "already_granted"
+
+    def test_missing_non_delivery_proof_rejects_already_granted(self, db_session):
+        """旧调用面（无 grant_never_dispatched）对 granted 仍拒撤。"""
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-legacy")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-legacy",
+                        fencing_token=fencing,
+                    ),
+                )
+            assert exc.value.code == "already_granted"
+
+    def test_non_running_rejects_lease_mismatch(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-status")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            j = db.get(JobInstance, job.id)
+            j.status = JobStatus.UNKNOWN.value
+            db.commit()
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-status",
+                        fencing_token=fencing,
+                        grant_never_dispatched=True,
+                        script_exited=True,
+                        non_delivery_reason="pre_register_timeout",
+                    ),
+                )
+            assert exc.value.code == "lease_mismatch"
+
+    def test_fencing_mismatch_rejects(self, db_session):
+        job, _run, _host, _device = self._pre_and_activate(db_session, "req-c9-fence")
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-fence",
+                        fencing_token="wrong:0",
+                        grant_never_dispatched=True,
+                        script_exited=True,
+                        non_delivery_reason="local_margin_insufficient",
+                    ),
+                )
+            assert exc.value.code == "lease_mismatch"
+
+    def test_expired_lease_rejects(self, db_session):
+        job, _run, _host, device = self._pre_and_activate(db_session, "req-c9-lease")
+        fencing = f"{device.id}:1"
+        with SessionLocal() as db:
+            lease = db.execute(
+                select(DeviceLease).where(
+                    DeviceLease.device_id == device.id,
+                    DeviceLease.job_id == job.id,
+                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                )
+            ).scalars().one()
+            lease.expires_at = _fresh_now() - timedelta(seconds=1)
+            db.commit()
+        with SessionLocal() as db:
+            with pytest.raises(FinishingGuardError) as exc:
+                cancel_pre_registration_sync(
+                    db,
+                    job_id=job.id,
+                    payload=CancelPreRegistrationIn(
+                        request_id="req-c9-lease",
+                        fencing_token=fencing,
+                        grant_never_dispatched=True,
+                        script_exited=True,
+                        non_delivery_reason="activate_timeout",
+                    ),
+                )
+            assert exc.value.code == "lease_mismatch"
+
+    def test_concurrent_abort_and_never_dispatched_cancel(self, db_session):
+        job, run, host, device = self._pre_and_activate(db_session, "req-c9-race")
+        job_id, run_id = job.id, run.id
+        fencing = f"{device.id}:1"
+        outcomes: dict[str, object] = {}
+
+        def do_abort():
+            with SessionLocal() as db:
+                _set_timeouts(db)
+                abort_plan_run(run_id, db=db, reason="c9-race", force=False)
+                db.commit()
+                outcomes["abort"] = "ok"
+
+        def do_cancel():
+            with SessionLocal() as db:
+                _set_timeouts(db)
+                try:
+                    cancel_pre_registration_sync(
+                        db,
+                        job_id=job_id,
+                        payload=CancelPreRegistrationIn(
+                            request_id="req-c9-race",
+                            fencing_token=fencing,
+                            grant_never_dispatched=True,
+                            script_exited=True,
+                            non_delivery_reason="aborted_before_grant",
+                        ),
+                    )
+                    db.commit()
+                    outcomes["cancel"] = "ok"
+                except FinishingGuardError as exc:
+                    db.rollback()
+                    outcomes["cancel"] = exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(do_abort)
+            f2 = pool.submit(do_cancel)
+            try:
+                f1.result(timeout=20)
+                f2.result(timeout=20)
+            except FuturesTimeout as exc:
+                raise AssertionError("C9 abort×cancel hung (possible deadlock)") from exc
+        assert outcomes.get("abort") == "ok"
+        assert outcomes.get("cancel") in {"ok", "already_granted", "grant_evidence_exists", "lease_mismatch"}
+        assert "40P01" not in str(outcomes)

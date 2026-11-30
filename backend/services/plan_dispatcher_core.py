@@ -226,6 +226,24 @@ def apply_step_timing_fields(
     return step_def
 
 
+def apply_atomic_step_fields(
+    step_def: dict[str, Any],
+    *,
+    atomic_group: object = None,
+    skip_satisfies_delivery: object = False,
+) -> dict[str, Any]:
+    """Write atomic delivery fields only when configured (ADR-0065 / B12 U4b).
+
+    Absent / null / blank ``atomic_group`` and ``skip_satisfies_delivery=False``
+    leave the keys out so non-atomic Plans keep a zero-diff lifecycle.
+    """
+    if isinstance(atomic_group, str) and atomic_group.strip():
+        step_def["atomic_group"] = atomic_group.strip()
+    if skip_satisfies_delivery is True:
+        step_def["skip_satisfies_delivery"] = True
+    return step_def
+
+
 def build_lifecycle_from_steps(
     plan: Plan,
     steps: list[PlanStep],
@@ -270,6 +288,13 @@ def build_lifecycle_from_steps(
             step_def,
             timeout_seconds=step.timeout_seconds,
             stall_seconds=step.stall_seconds,
+        )
+        apply_atomic_step_fields(
+            step_def,
+            atomic_group=getattr(step, "atomic_group", None),
+            skip_satisfies_delivery=bool(
+                getattr(step, "skip_satisfies_delivery", False)
+            ),
         )
 
         if step.stage in ("init", "teardown"):
@@ -351,6 +376,11 @@ def build_lifecycle_from_snapshot(plan_snapshot: dict) -> dict:
             step_def,
             timeout_seconds=step.get("timeout_seconds"),
             stall_seconds=step.get("stall_seconds"),
+        )
+        apply_atomic_step_fields(
+            step_def,
+            atomic_group=step.get("atomic_group"),
+            skip_satisfies_delivery=bool(step.get("skip_satisfies_delivery")),
         )
         if stage == "patrol":
             patrol_steps.append(step_def)

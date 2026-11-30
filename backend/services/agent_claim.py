@@ -40,7 +40,10 @@ from backend.services.plan_dispatcher_core import (
 )
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 from backend.services.vbus_flash_admission import is_vbus_flash_pipeline
-from backend.services.finishing_guard import negotiate_job_capabilities
+from backend.services.finishing_guard import (
+    negotiate_job_capabilities,
+    pipeline_def_for_agent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -885,7 +888,11 @@ async def claim_agent_jobs(
                 id=j.id, plan_run_id=j.plan_run_id,
                 plan_id=j.plan_id, device_id=j.device_id,
                 device_serial=serial_map.get(j.device_id),
-                host_id=j.host_id, status=j.status, pipeline_def=j.pipeline_def,
+                host_id=j.host_id, status=j.status,
+                # U4b / D5.6：响应副本按冻结能力剥离 atomic_*；库内 pipeline_def 不变。
+                pipeline_def=pipeline_def_for_agent(
+                    j.pipeline_def, j.negotiated_capabilities,
+                ),
                 watcher_policy=watcher_policy_map.get(j.id),
                 fencing_token=fencing_token_map[j.id],
                 plan_run_host_id=prh_info[0] if prh_info else None,

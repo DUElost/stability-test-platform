@@ -12,7 +12,7 @@ import logging
 import time
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -43,7 +43,7 @@ from backend.models.finishing_guard_admission import (
     ADMISSION_ROW_ID,
     FinishingGuardAdmission,
 )
-from backend.models.host import Host
+from backend.models.host import Device, Host
 from backend.models.job import JobInstance
 from backend.models.plan_run import PlanRun
 from backend.services.device_return import (
@@ -60,12 +60,77 @@ logger = logging.getLogger(__name__)
 FLASH_INTEGRITY_FAMILY = "flash_integrity"
 DEBT_SOURCE_JOB = "job"
 
+NonDeliveryReason = Literal[
+    "pre_register_timeout",
+    "activate_timeout",
+    "local_margin_insufficient",
+    "aborted_before_grant",
+    "uds_client_gone_before_grant",
+]
+NON_DELIVERY_REASONS: frozenset[str] = frozenset(
+    {
+        "pre_register_timeout",
+        "activate_timeout",
+        "local_margin_insufficient",
+        "aborted_before_grant",
+        "uds_client_gone_before_grant",
+    }
+)
+
+_ATOMIC_PIPELINE_STEP_KEYS = ("atomic_group", "skip_satisfies_delivery")
+
 
 class FinishingGuardError(Exception):
     def __init__(self, code: str, message: str = "", **extra: Any) -> None:
         super().__init__(message or code)
         self.code = code
         self.extra = extra
+
+
+def pipeline_def_for_agent(
+    pipeline_def: object,
+    negotiated_capabilities: object,
+) -> object:
+    """Response-copy strip of atomic keys for Agents without ``atomic_commit``.
+
+    Persisted ``JobInstance.pipeline_def`` / ``plan_snapshot`` must stay intact
+    (ADR-0065 D5.6 / #4206 U4b).
+    """
+    if not isinstance(pipeline_def, dict):
+        return pipeline_def
+    caps = negotiated_capabilities if isinstance(negotiated_capabilities, dict) else {}
+    if caps.get(ATOMIC_COMMIT) is True:
+        return pipeline_def
+    return _strip_atomic_pipeline_keys(pipeline_def)
+
+
+def _strip_atomic_pipeline_keys(pipeline_def: Mapping[str, Any]) -> dict[str, Any]:
+    out = deepcopy(dict(pipeline_def))
+    lifecycle = out.get("lifecycle")
+    if not isinstance(lifecycle, dict):
+        return out
+    for stage in ("init", "teardown"):
+        steps = lifecycle.get(stage)
+        if isinstance(steps, list):
+            lifecycle[stage] = [_strip_step_atomic_keys(s) for s in steps]
+    patrol = lifecycle.get("patrol")
+    if isinstance(patrol, dict):
+        patrol_steps = patrol.get("steps")
+        if isinstance(patrol_steps, list):
+            patrol = dict(patrol)
+            patrol["steps"] = [_strip_step_atomic_keys(s) for s in patrol_steps]
+            lifecycle["patrol"] = patrol
+    out["lifecycle"] = lifecycle
+    return out
+
+
+def _strip_step_atomic_keys(step: object) -> object:
+    if not isinstance(step, dict):
+        return step
+    cleaned = dict(step)
+    for key in _ATOMIC_PIPELINE_STEP_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
 
 
 # ── capability negotiation ───────────────────────────────────────────────────
@@ -413,6 +478,12 @@ class ActivatePermitIn(BaseModel):
 
 class CancelPreRegistrationIn(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
+    permit_id: Optional[str] = None
+    step_id: Optional[str] = None
+    fencing_token: Optional[str] = None
+    grant_never_dispatched: bool = False
+    script_exited: bool = False
+    non_delivery_reason: Optional[NonDeliveryReason] = None
 
 
 class GuardHeartbeatIn(BaseModel):
@@ -637,6 +708,9 @@ def activate_permit_sync(
     updated["last_liveness_receipt_at"] = _epoch(now)
     updated["last_progress_receipt_at"] = _epoch(now)
     updated["last_server_at"] = _epoch(now)
+    # U4b：激活后护盾心跳计数从 0 起；仅 Agent 激活后心跳单调 +1。
+    updated["post_grant_liveness_count"] = 0
+    updated["progress_seq_at_grant"] = updated.get("progress_seq")
     job.finishing_guard = updated
     db.flush()
 
@@ -669,12 +743,31 @@ def activate_permit_sync(
 # ── cancel pre-registration ───────────────────────────────────────────────────
 
 
+def _progress_advanced_since_grant(guard: Mapping[str, Any]) -> bool:
+    """True when activate-after progress_seq moved past the grant snapshot."""
+    at_grant = guard.get("progress_seq_at_grant")
+    current = guard.get("progress_seq")
+    if current is None:
+        return False
+    if at_grant is None:
+        return True
+    if type(current) is int and type(at_grant) is int:
+        return current > at_grant
+    return current != at_grant
+
+
 def cancel_pre_registration_sync(
     db: Session,
     *,
     job_id: int,
     payload: CancelPreRegistrationIn,
 ) -> dict[str, Any]:
+    """Revoke unused atomic_commit pre-registration / never-dispatched grant.
+
+    Lock order for ``granted`` revocation (U4b / #4239 B1):
+    ``JobInstance FOR UPDATE → PlanRun FOR NO KEY UPDATE → Device FOR UPDATE``.
+    """
+    now = _utc_now()
     job = db.execute(
         select(JobInstance).where(JobInstance.id == job_id).with_for_update()
     ).scalar_one_or_none()
@@ -688,22 +781,81 @@ def cancel_pre_registration_sync(
     if guard.get("kind") != FINISHING_KIND_ATOMIC_COMMIT:
         raise FinishingGuardError("not_atomic_commit")
 
-    if guard.get("guard_state") == GUARD_STATE_GRANTED:
-        raise FinishingGuardError("already_granted")
+    state = guard.get("guard_state")
+    if state not in (GUARD_STATE_PRE_REGISTERED, GUARD_STATE_GRANTED):
+        raise FinishingGuardError("invalid_guard_state")
 
     if guard.get("request_id") != payload.request_id:
         raise FinishingGuardError("request_id_mismatch")
 
-    # Never granted ⇒ revoke flash_integrity obligation opened at pre_register.
+    if payload.permit_id is not None and payload.permit_id != guard.get("permit_id"):
+        raise FinishingGuardError("request_id_mismatch")
+
+    if state == GUARD_STATE_PRE_REGISTERED:
+        # Never granted ⇒ revoke flash_integrity obligation opened at pre_register.
+        close_flash_integrity_debts_sync(
+            db,
+            device_id=job.device_id,
+            closed_reason="cancelled_pre_registration",
+            now=now,
+        )
+        job.finishing_guard = None
+        db.flush()
+        return {"status": "cancelled"}
+
+    # ── granted：仅「确认从未递达 grant」的严格可撤销边界（U4b） ──
+    if job.plan_run_id is None:
+        raise FinishingGuardError("plan_run_not_found")
+    plan_run = db.execute(
+        select(PlanRun)
+        .where(PlanRun.id == job.plan_run_id)
+        .with_for_update(key_share=True)
+    ).scalar_one_or_none()
+    if plan_run is None:
+        raise FinishingGuardError("plan_run_not_found")
+
+    if job.status != JobStatus.RUNNING.value:
+        raise FinishingGuardError("lease_mismatch", job_status=job.status)
+
+    lease = _active_job_lease(db, device_id=job.device_id, job_id=job.id, now=now)
+    if lease is None:
+        raise FinishingGuardError("lease_mismatch")
+    if not payload.fencing_token or lease.fencing_token != payload.fencing_token:
+        raise FinishingGuardError("lease_mismatch")
+
+    if (
+        not payload.grant_never_dispatched
+        or not payload.script_exited
+        or payload.non_delivery_reason not in NON_DELIVERY_REASONS
+    ):
+        raise FinishingGuardError("already_granted")
+
+    liveness_count = int(guard.get("post_grant_liveness_count") or 0)
+    if liveness_count != 0 or _progress_advanced_since_grant(guard):
+        raise FinishingGuardError("grant_evidence_exists")
+
+    # 欠账关闭前锁 Device，闭合 Job → PlanRun → Device 无环锁序。
+    device = db.execute(
+        select(Device)
+        .where(Device.id == job.device_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if device is None:
+        raise FinishingGuardError("device_not_found")
+
     close_flash_integrity_debts_sync(
         db,
         device_id=job.device_id,
         closed_reason="cancelled_pre_registration",
-        now=_utc_now(),
+        now=now,
     )
     job.finishing_guard = None
     db.flush()
-    return {"status": "cancelled"}
+    return {
+        "status": "cancelled",
+        "non_delivery_reason": payload.non_delivery_reason,
+    }
 
 
 # ── liveness / progress ───────────────────────────────────────────────────────
@@ -743,6 +895,10 @@ def record_guard_heartbeat_sync(
     updated = deepcopy(guard)
     if payload.liveness:
         updated["last_liveness_receipt_at"] = server_now
+        if updated.get("guard_state") == GUARD_STATE_GRANTED:
+            updated["post_grant_liveness_count"] = (
+                int(updated.get("post_grant_liveness_count") or 0) + 1
+            )
     if payload.progress_seq is not None:
         prev = updated.get("progress_seq")
         if type(prev) is int and payload.progress_seq > prev:

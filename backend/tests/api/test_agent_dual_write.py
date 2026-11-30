@@ -3110,12 +3110,13 @@ async def test_heartbeat_blocking_lease_reduces_available_slots():
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_recovery_sync_unknown_within_grace_resumes():
-    """Phase 4b D4: UNKNOWN job + ACTIVE lease + same boot + within grace → RESUME + UNKNOWN→RUNNING。"""
+    """Phase 4b D4: UNKNOWN job + ACTIVE lease + same boot (new agent instance) + within grace → RESUME + UNKNOWN→RUNNING。"""
     suffix = uuid4().hex[:8]
     host_id = f"rec-uwg-{suffix}"
-    instance_id = uuid4().hex
+    old_instance = uuid4().hex
+    new_instance = uuid4().hex
     boot_id = uuid4().hex
-    _seed_recovery_host(host_id, boot_id=boot_id, instance_id=instance_id)
+    _seed_recovery_host(host_id, boot_id=boot_id, instance_id=new_instance)
 
     seed = _seed_job(status=JobStatus.UNKNOWN.value)
     try:
@@ -3131,6 +3132,93 @@ async def test_recovery_sync_unknown_within_grace_resumes():
             device = db.get(Device, seed["device_id"])
             device.host_id = host_id
             device.status = "BUSY"
+            device.lease_generation = 1
+            actual_serial = device.serial
+            db.commit()
+
+            lease = DeviceLease(
+                device_id=seed["device_id"], job_id=seed["job_id"],
+                host_id=host_id,
+                lease_type=LeaseType.JOB.value, status=LeaseStatus.ACTIVE.value,
+                fencing_token=f"{seed['device_id']}:1", lease_generation=1,
+                agent_instance_id=old_instance,
+                acquired_at=now - timedelta(seconds=3600),
+                renewed_at=now - timedelta(seconds=3600),
+                expires_at=now - timedelta(seconds=1800),  # expired
+            )
+            db.add(lease)
+            db.commit()
+        finally:
+            db.close()
+
+        payload = _RecoverySyncIn(
+            host_id=host_id,
+            agent_instance_id=new_instance,
+            boot_id=boot_id,
+            active_jobs=[_ActiveJobEntry(
+                job_id=seed["job_id"],
+                device_id=seed["device_id"],
+                fencing_token=f"{seed['device_id']}:1",
+            )],
+        )
+
+        async with AsyncSessionLocal() as async_db:
+            result = await recovery_sync(payload, db=async_db, _=None)
+            await async_db.commit()
+
+        assert result.error is None
+        actions = result.data["actions"]
+        assert len(actions) == 1
+        assert actions[0]["action"] == "RESUME"
+        assert actions[0]["reason"] == "recovery_resume_unknown"
+        assert actions[0]["device_serial"] == actual_serial
+        assert actions[0]["fencing_token"] == f"{seed['device_id']}:2"
+
+        db2 = SessionLocal()
+        try:
+            j = db2.get(JobInstance, seed["job_id"])
+            assert j.status == JobStatus.RUNNING.value
+            assert j.status_reason == "recovery_resume_unknown"
+            assert j.ended_at is None
+            l = (db2.query(DeviceLease)
+                 .filter(DeviceLease.device_id == seed["device_id"],
+                         DeviceLease.job_id == seed["job_id"])
+                 .first())
+            assert l is not None and l.expires_at > now
+            assert l.lease_generation == 2
+            assert l.fencing_token == f"{seed['device_id']}:2"
+            assert l.agent_instance_id == new_instance
+        finally:
+            db2.close()
+    finally:
+        _cleanup_seed(seed)
+        _cleanup_recovery_host(host_id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_recovery_sync_unknown_same_instance_noop_and_clears_ended_at():
+    """#4253: same live agent_instance_id + UNKNOWN within grace → NOOP, UNKNOWN→RUNNING, ended_at cleared。"""
+    suffix = uuid4().hex[:8]
+    host_id = f"rec-usi-{suffix}"
+    instance_id = uuid4().hex
+    boot_id = uuid4().hex
+    _seed_recovery_host(host_id, boot_id=boot_id, instance_id=instance_id)
+
+    seed = _seed_job(status=JobStatus.UNKNOWN.value)
+    try:
+        now = datetime.now(timezone.utc)
+        actual_serial = ""
+        db = SessionLocal()
+        try:
+            job = db.get(JobInstance, seed["job_id"])
+            job.ended_at = now - timedelta(seconds=60)  # within grace (e.g. false patrol_stall)
+            job.host_id = host_id
+            db.commit()
+
+            device = db.get(Device, seed["device_id"])
+            device.host_id = host_id
+            device.status = "BUSY"
+            device.lease_generation = 1
             actual_serial = device.serial
             db.commit()
 
@@ -3142,7 +3230,7 @@ async def test_recovery_sync_unknown_within_grace_resumes():
                 agent_instance_id=instance_id,
                 acquired_at=now - timedelta(seconds=3600),
                 renewed_at=now - timedelta(seconds=3600),
-                expires_at=now - timedelta(seconds=1800),  # expired
+                expires_at=now - timedelta(seconds=1800),
             )
             db.add(lease)
             db.commit()
@@ -3167,19 +3255,26 @@ async def test_recovery_sync_unknown_within_grace_resumes():
         assert result.error is None
         actions = result.data["actions"]
         assert len(actions) == 1
-        assert actions[0]["action"] == "RESUME"
-        assert actions[0]["reason"] == "recovery_resume_unknown"
+        assert actions[0]["action"] == "NOOP"
+        assert actions[0]["reason"] == "same_instance_worker_already_owned"
         assert actions[0]["device_serial"] == actual_serial
+        assert actions[0]["fencing_token"] == f"{seed['device_id']}:1"
+        assert actions[0].get("job_payload") is None
 
         db2 = SessionLocal()
         try:
             j = db2.get(JobInstance, seed["job_id"])
             assert j.status == JobStatus.RUNNING.value
+            assert j.status_reason == "recovery_resume_unknown"
+            assert j.ended_at is None
             l = (db2.query(DeviceLease)
                  .filter(DeviceLease.device_id == seed["device_id"],
                          DeviceLease.job_id == seed["job_id"])
                  .first())
             assert l is not None and l.expires_at > now
+            assert l.lease_generation == 1
+            assert l.fencing_token == f"{seed['device_id']}:1"
+            assert l.agent_instance_id == instance_id
         finally:
             db2.close()
     finally:
