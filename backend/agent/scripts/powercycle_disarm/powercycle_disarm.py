@@ -64,17 +64,18 @@ from _lib import (
     autotesttool_apk_sha256,
     device_online,
     device_serial,
+    detect_apk_flavor,
     enable_exec_progress,
     get_prefs_xml,
     is_root,
     output_result,
     param_or_env,
     params,
+    parse_apk_flavor,
     permission_model,
     progress_stamp,
     read_prefs_classified,
     read_r30_prefs_classified,
-    resolve_apk_flavor,
     stop_task,
     stop_task_r30,
     try_adb_root,
@@ -406,7 +407,7 @@ def _run(cfg: dict) -> dict:
     ).strip().lower()
     if mode not in ("probe", "disarm"):
         raise RuntimeError(f"mode 必须是 probe 或 disarm，收到: {mode!r}")
-    apk_flavor = resolve_apk_flavor(cfg)
+    apk_flavor = parse_apk_flavor(cfg)
 
     wait_online = int(
         str(
@@ -441,6 +442,8 @@ def _run(cfg: dict) -> dict:
         # 等待成功即 boot_completed==1；开启上线后打戳
         boot_completed = "1"
         enable_exec_progress()
+        if apk_flavor == "auto":
+            apk_flavor = detect_apk_flavor(dumpsys_fn=adb_shell)
         if apk_flavor == "r30" and not is_root():
             # R30 原厂 APK 不可 run-as，且 Release_user_root 重启后 adbd 回落 non-root；
             # 读/写 restart_preference.xml 前尽力提权（已 root 时零开销）。
@@ -509,6 +512,8 @@ def _run(cfg: dict) -> dict:
                 model=model,
             )
         enable_exec_progress()
+        if apk_flavor == "auto":
+            apk_flavor = detect_apk_flavor(dumpsys_fn=adb_shell)
         if apk_flavor == "r30" and not is_root():
             try_adb_root()
         stop_error = ""
