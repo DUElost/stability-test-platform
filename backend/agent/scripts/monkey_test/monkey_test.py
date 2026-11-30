@@ -107,6 +107,26 @@ def _wait_ps_process(
         time.sleep(interval_s)
 
 
+def _push_blacklist_pair(serial: str, aimonkey_dir: Path, errors: list[str]) -> None:
+    """将 blacklist.txt 同步推至 root 保护路径 /data/local/tmp/blacklist.txt 与兼容路径 /sdcard/blacklist.txt。"""
+    local_bl = str(aimonkey_dir / "blacklist.txt")
+    prot_ok = _push_file(serial, local_bl, "/data/local/tmp/blacklist.txt")
+    sd_ok = _push_file(serial, local_bl, "/sdcard/blacklist.txt")
+    if not prot_ok or not sd_ok:
+        errors.append("push failed: blacklist.txt")
+    if prot_ok:
+        _shell(serial, "chmod 644 /data/local/tmp/blacklist.txt", timeout=10)
+
+
+def _rewrite_watchdog_blacklist_path(serial: str) -> None:
+    """将设备侧 MonkeyTest.sh 中的黑名单路径切到受保护的 /data/local/tmp/blacklist.txt。"""
+    _shell(
+        serial,
+        "sed -i 's|/sdcard/blacklist.txt|/data/local/tmp/blacklist.txt|g' /data/local/tmp/MonkeyTest.sh",
+        timeout=10,
+    )
+
+
 def _get_device_model(serial: str) -> str:
     """获取设备型号。"""
     _, model = _shell(serial, "getprop ro.product.model", timeout=10)
@@ -193,18 +213,20 @@ def main():
     route = {"decided_by": "fingerprint", "model": device_model, "branch": "generic"}
 
     if is_sleep:
-        if not _push_file(serial, str(aimonkey_dir / "blacklist.txt"), "/sdcard/blacklist.txt"):
-            errors.append("push failed: blacklist.txt")
+        _push_blacklist_pair(serial, aimonkey_dir, errors)
         if not _push_file(serial, str(aimonkey_dir / "offlinemonkey.sh"), "/data/local/tmp/MonkeyTest.sh"):
             errors.append("push failed: offlinemonkey.sh")
+        else:
+            _rewrite_watchdog_blacklist_path(serial)
     else:
-        if not _push_file(serial, str(aimonkey_dir / "blacklist.txt"), "/sdcard/blacklist.txt"):
-            errors.append("push failed: blacklist.txt")
+        _push_blacklist_pair(serial, aimonkey_dir, errors)
 
         if play_video or memory_rw:
             if not _push_file(serial, str(aimonkey_dir / "MonkeyTestAi_PlayVideo_MemoryRW.sh"),
                               "/data/local/tmp/MonkeyTest.sh"):
                 errors.append("push failed: MonkeyTestAi_PlayVideo_MemoryRW.sh")
+            else:
+                _rewrite_watchdog_blacklist_path(serial)
         elif "AD11" in device_model:
             ad11_script = aimonkey_dir / "MonkeyTestAiAD11.sh"
             if not ad11_script.is_file():
@@ -222,10 +244,14 @@ def main():
             route["branch"] = "AD11"
             if not _push_file(serial, str(ad11_script), "/data/local/tmp/MonkeyTest.sh"):
                 errors.append("push failed: MonkeyTestAiAD11.sh")
+            else:
+                _rewrite_watchdog_blacklist_path(serial)
         else:
             if not _push_file(serial, str(aimonkey_dir / "MonkeyTestAi.sh"),
                               "/data/local/tmp/MonkeyTest.sh"):
                 errors.append("push failed: MonkeyTestAi.sh")
+            else:
+                _rewrite_watchdog_blacklist_path(serial)
 
     # ── 4. 推送媒体资源 ──
     resource_push_status = "disabled"

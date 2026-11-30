@@ -120,9 +120,11 @@ def main():
     else:
         errors.append("MonkeyTestAi.sh not found")
 
-    # blacklist.txt
+    # blacklist.txt：主副本放 /data/local/tmp/blacklist.txt（root 仅 644 只读，防
+    # Monkey 点击系统清理/文件管理删掉 /sdcard/blacklist.txt），并保留 /sdcard/ 兼容副本
     local_bl = str(aimonkey_dir / "blacklist.txt")
     if os.path.exists(local_bl):
+        required_files.append(("blacklist.txt", "/data/local/tmp/blacklist.txt"))
         required_files.append(("blacklist.txt", "/sdcard/blacklist.txt"))
 
     if errors:
@@ -144,8 +146,15 @@ def main():
         else:
             errors.append(f"push failed: {local_name}")
 
-    # 设置权限
+    # 设置权限并将看门狗脚本中的黑名单路径切到受保护的 /data/local/tmp/blacklist.txt
     _shell(serial, "chmod 755 /data/local/tmp/aim", timeout=10)
+    if os.path.exists(local_bl):
+        _shell(serial, "chmod 644 /data/local/tmp/blacklist.txt", timeout=10)
+        _shell(
+            serial,
+            "sed -i 's|/sdcard/blacklist.txt|/data/local/tmp/blacklist.txt|g' /data/local/tmp/MonkeyTest.sh",
+            timeout=10,
+        )
 
     # ── 可选：架构库 + aimwd + 媒体资源 ──
     for arch_dir in ["arm64-v8a", "armeabi-v7a"]:

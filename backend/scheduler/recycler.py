@@ -1143,6 +1143,17 @@ def _fill_deferred_post_completions(db, now: datetime) -> int:
 _DISRUPTION_GRACE_MIN_SECONDS = 120
 _DISRUPTION_RUNNING_GRACE_CAP_SECONDS = 180
 _DISRUPTION_PATROL_GRACE_CAP_SECONDS = 300
+_RECOVERY_RESUME_SETTLE_SECONDS = 60
+
+
+def _recovery_resurrected_settling(job: JobInstance, now: datetime) -> bool:
+    """Give a newly resurrected UNKNOWN→RUNNING job one heartbeat window before re-killing (#4270)."""
+    if getattr(job, "status_reason", None) != "recovery_resume_unknown":
+        return False
+    resumed_at = _aware_dt(getattr(job, "updated_at", None))
+    if resumed_at is None:
+        return False
+    return (now - resumed_at).total_seconds() < _RECOVERY_RESUME_SETTLE_SECONDS
 
 
 def _disruption_defers(
@@ -1385,6 +1396,8 @@ def recycle_once() -> None:
                 job = locked
                 if _final_disarm_grace_blocks_write(db, job, now):
                     continue
+                if _recovery_resurrected_settling(job, now):
+                    continue
                 anchor, timeout_seconds = _running_liveness_anchor(job, coord_hb)
                 job_deadline = now - timedelta(seconds=timeout_seconds)
                 if anchor is None or anchor >= job_deadline:
@@ -1469,6 +1482,8 @@ def recycle_once() -> None:
                     now,
                 ):
                     continue
+                if _recovery_resurrected_settling(job, now):
+                    continue
                 reason = (
                     f"patrol_stall: age={int(age)}s > "
                     f"{interval}*{PATROL_STALL_MULTIPLIER}={interval * PATROL_STALL_MULTIPLIER}s"
@@ -1514,6 +1529,8 @@ def recycle_once() -> None:
             ):
                 run_ctx = _plan_run_contexts(db, [job]).get(job.plan_run_id)
                 if _disarm_grace_blocks_recycle(job, run_ctx, now):
+                    continue
+                if _recovery_resurrected_settling(job, now):
                     continue
                 age = (now - last_ts).total_seconds()
                 reason = (

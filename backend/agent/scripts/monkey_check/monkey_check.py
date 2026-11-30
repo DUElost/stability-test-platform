@@ -1,19 +1,16 @@
-"""Monkey check v2.0.3 — 存活快照 + 自动重启。
+"""Monkey check v2.0.5 — 存活快照 + blacklist 自愈 + 长时间死进程/离线判死。
 
-crash 检测已由 watcher (inotifyd) 实时覆盖。本脚本仅做单次瞬时判断：
+crash 检测已由 watcher (inotifyd) 实时覆盖。本脚本在 patrol 周期内校验：
 - monkey 进程是否存在
 - MonkeyTest.sh 看门狗是否存在
 
-若 monkey 不在但设备可达，自动重启 MonkeyTest.sh（不重新推送资源），
-返回成功。稳定性测试不应因 monkey 进程短暂消失而终止。
-
-仅设备不可达、或（重启后）看门狗起不来时才返回失败。
-
-v2.0.3（#809）：重启不再"假成功"——nohup 的 shell rc 恒 0（脚本缺失/FBE
-未解锁/fork 失败都照样 0），必须在 ≤60s 窗口内轮询 ps 见到 MonkeyTest.sh
-**与** MonkeyWatchdog 才算重启成功，超时 output_result(False) exit 1；
-monkey 进程检测排除 MonkeyWatchdog（其 cmdline 也含
-com.android.commands.monkey，不排除会让"双亡"永远触发不了重启分支）。
+若看门狗在但 monkey 持续消失（如 `/sdcard/blacklist.txt` 被系统文件清理误删导致
+`aim` `ENOENT` 秒退）：
+1. 自动检查并从 `/data/local/tmp/blacklist.txt` 或宿主机资源包恢复黑名单，将
+   `/data/local/tmp/MonkeyTest.sh` 切换指向受保护的 `/data/local/tmp/blacklist.txt`
+   并立即重拉看门狗；
+2. 若恢复后连续 ``max_monkey_dead_seconds``（默认 1800s）仍无 monkey 存活，输出
+   ``patrol_fail=true`` 终止 Job，消除此前「看门狗空转但平台长绿」假象。
 
 环境变量:
     STP_DEVICE_SERIAL      (required)
@@ -22,11 +19,10 @@ com.android.commands.monkey，不排除会让"双亡"永远触发不了重启分
 STP_STEP_PARAMS:
 {
     "process_names": ["com.android.commands.monkey"],
-    "watchdog_script": "MonkeyTest.sh"
+    "watchdog_script": "MonkeyTest.sh",
+    "max_offline_seconds": 1800,
+    "max_monkey_dead_seconds": 1800
 }
-
-输出 (stdout):
-    {"success": true/false, "metrics": {...}, "restarted": true/false}
 """
 
 import json
@@ -41,6 +37,9 @@ from pathlib import Path
 from _adb import adb_path, device_serial, output_result, params
 
 _DEFAULT_MAX_OFFLINE_SECONDS = 1800  # 30 分钟：Monkey 非预期长时间 ADB 离线发 patrol_fail（0=关闭）
+_DEFAULT_MAX_MONKEY_DEAD_SECONDS = 1800  # 30 分钟：看门狗存活但 monkey 持续死退发 patrol_fail（0=关闭）
+_PROTECTED_BLACKLIST = "/data/local/tmp/blacklist.txt"
+_SDCARD_BLACKLIST = "/sdcard/blacklist.txt"
 
 
 def _state_file(serial: str) -> Path:
@@ -52,10 +51,12 @@ def _load_state(serial: str, job_id: str) -> dict:
     try:
         data = json.loads(_state_file(serial).read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("job_id") == job_id:
+            data.setdefault("offline_since", None)
+            data.setdefault("monkey_dead_since", None)
             return data
     except (OSError, ValueError):
         pass
-    return {"job_id": job_id, "offline_since": None}
+    return {"job_id": job_id, "offline_since": None, "monkey_dead_since": None}
 
 
 def _save_state(serial: str, state: dict) -> None:
@@ -65,13 +66,25 @@ def _save_state(serial: str, state: dict) -> None:
         pass
 
 
-def _resolve_max_offline_seconds(args: dict) -> int:
-    raw = args.get("max_offline_seconds")
+def _resolve_max_seconds(args: dict, param_key: str, env_key: str, default: int) -> int:
+    raw = args.get(param_key)
     if raw is None or str(raw).strip() == "":
-        raw = os.environ.get("STP_MONKEY_MAX_OFFLINE_SECONDS", "")
+        raw = os.environ.get(env_key, "")
     if raw is None or str(raw).strip() == "":
-        return _DEFAULT_MAX_OFFLINE_SECONDS
+        return default
     return max(0, int(str(raw).strip()))
+
+
+def _resolve_max_offline_seconds(args: dict) -> int:
+    return _resolve_max_seconds(
+        args, "max_offline_seconds", "STP_MONKEY_MAX_OFFLINE_SECONDS", _DEFAULT_MAX_OFFLINE_SECONDS
+    )
+
+
+def _resolve_max_dead_seconds(args: dict) -> int:
+    return _resolve_max_seconds(
+        args, "max_monkey_dead_seconds", "STP_MONKEY_MAX_DEAD_SECONDS", _DEFAULT_MAX_MONKEY_DEAD_SECONDS
+    )
 
 
 def _shell(serial: str, cmd: str, timeout: int = 30) -> tuple[int, str]:
@@ -80,6 +93,74 @@ def _shell(serial: str, cmd: str, timeout: int = 30) -> tuple[int, str]:
         capture_output=True, text=True, timeout=timeout,
     )
     return result.returncode, (result.stdout or "").strip()
+
+
+def _push(serial: str, local: str, remote: str, timeout: int = 30) -> bool:
+    result = subprocess.run(
+        [adb_path(), "-s", serial, "push", local, remote],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    return result.returncode == 0
+
+
+def _host_blacklist_file(args: dict) -> Path | None:
+    try:
+        from aimonkey_paths import resolve_aimonkey_bundle_dir
+
+        bundle_dir = resolve_aimonkey_bundle_dir(args)
+    except Exception:
+        return None
+    candidate = bundle_dir / "blacklist.txt"
+    return candidate if candidate.is_file() else None
+
+
+def _heal_blacklist(serial: str, args: dict) -> bool:
+    """Check blacklist files on device and restore if explicitly reported missing."""
+    _, probe = _shell(
+        serial,
+        f"test -s {_PROTECTED_BLACKLIST} && echo PROT_OK || echo PROT_MISSING; "
+        f"test -s {_SDCARD_BLACKLIST} && echo SD_OK || echo SD_MISSING",
+        timeout=10,
+    )
+    prot_missing = "PROT_MISSING" in probe
+    sd_missing = "SD_MISSING" in probe
+    if not prot_missing and not sd_missing:
+        return False
+
+    restored = False
+    if not prot_missing and sd_missing:
+        rc, _ = _shell(serial, f"cp {_PROTECTED_BLACKLIST} {_SDCARD_BLACKLIST}", timeout=10)
+        restored = rc == 0
+    elif prot_missing and not sd_missing:
+        rc, _ = _shell(
+            serial,
+            f"cp {_SDCARD_BLACKLIST} {_PROTECTED_BLACKLIST} && chmod 644 {_PROTECTED_BLACKLIST}",
+            timeout=10,
+        )
+        restored = rc == 0
+    else:
+        local_bl = _host_blacklist_file(args)
+        if local_bl is not None:
+            prot_ok = _push(serial, str(local_bl), _PROTECTED_BLACKLIST)
+            sd_ok = _push(serial, str(local_bl), _SDCARD_BLACKLIST)
+            if prot_ok:
+                _shell(serial, f"chmod 644 {_PROTECTED_BLACKLIST}", timeout=10)
+            restored = prot_ok or sd_ok
+
+    if restored:
+        _shell(
+            serial,
+            f"sed -i 's|{_SDCARD_BLACKLIST}|{_PROTECTED_BLACKLIST}|g' /data/local/tmp/MonkeyTest.sh",
+            timeout=10,
+        )
+    return restored
+
+
+def _kick_watchdog(serial: str, watchdog_matches: list[dict]) -> bool:
+    pids = " ".join(m["pid"] for m in watchdog_matches if m.get("pid"))
+    if pids:
+        _shell(serial, f"kill -9 {pids} 2>/dev/null || true", timeout=10)
+    return _restart_watchdog(serial)
 
 
 def _ps_grep(
@@ -137,8 +218,9 @@ def main():
     process_names = args.get("process_names", ["com.android.commands.monkey"])
     watchdog_pattern = args.get("watchdog_script", "MonkeyTest.sh")
     max_offline = _resolve_max_offline_seconds(args)
+    max_dead = _resolve_max_dead_seconds(args)
     job_id = os.environ.get("STP_JOB_ID", "").strip()
-    state = _load_state(serial, job_id)
+    state = _load_state(serial, job_id) if job_id else {"job_id": "", "offline_since": None, "monkey_dead_since": None}
 
     # ── 预检 ──
     try:
@@ -195,7 +277,9 @@ def main():
 
     # ── 自动恢复 ──
     restarted = False
+    blacklist_restored = False
     if not monkey_alive and not watchdog_alive:
+        blacklist_restored = _heal_blacklist(serial, args)
         # Watchdog 也不在 → 尝试重启
         ok = _restart_watchdog(serial)
         restarted = ok
@@ -203,7 +287,12 @@ def main():
             output_result(
                 False,
                 error_message="Failed to restart MonkeyTest.sh",
-                metrics={"monkey_alive": False, "watchdog_alive": False, "restarted": False},
+                metrics={
+                    "monkey_alive": False,
+                    "watchdog_alive": False,
+                    "restarted": False,
+                    "blacklist_restored": blacklist_restored,
+                },
             )
             sys.exit(1)
         # 重启成功 = 两个看门狗进程已在 ps 中出现（_restart_watchdog 内轮询
@@ -211,22 +300,52 @@ def main():
         monkey_alive = False  # 刚重启，还没出 monkey 进程
 
     elif not monkey_alive and watchdog_alive:
-        # Watchdog 活着但 monkey 不在 → watchdog 应该会自动恢复，不干预
-        pass
+        # Watchdog 活着但 monkey 不在 → 检查 blacklist 是否被清理误删；若补回则立即踢活看门狗
+        blacklist_restored = _heal_blacklist(serial, args)
+        if blacklist_restored:
+            restarted = _kick_watchdog(serial, watchdog_matches)
 
-    # ── 返回 ──
-    # 只要设备可连、watchdog 进程能找到（或已重启），就返回成功
-    # monkey 进程的具体存活状态作为 metrics 上报，不作为失败条件
-    output_result(
-        True,  # 永远不因 monkey 不在而失败
-        metrics={
-            "monkey_alive": monkey_alive,
-            "watchdog_alive": watchdog_alive or restarted,
-            "monkey_count": len(monkey_matches),
-            "monkey_pid": monkey_matches[0]["pid"] if monkey_matches else "",
-            "restarted": restarted,
-        },
-    )
+    # ── 连续无 monkey 进程超时判死（消除看门狗空转但平台长绿假象）──
+    dead_elapsed = 0
+    if monkey_alive:
+        if state.get("monkey_dead_since") is not None:
+            state["monkey_dead_since"] = None
+            if job_id:
+                _save_state(serial, state)
+    else:
+        now = time.time()
+        dead_since = state.get("monkey_dead_since")
+        if not isinstance(dead_since, (int, float)) or dead_since <= 0:
+            dead_since = now
+            state["monkey_dead_since"] = dead_since
+        if job_id:
+            _save_state(serial, state)
+        dead_elapsed = int(max(0.0, now - float(dead_since)))
+
+    metrics = {
+        "monkey_alive": monkey_alive,
+        "watchdog_alive": watchdog_alive or restarted,
+        "monkey_count": len(monkey_matches),
+        "monkey_pid": monkey_matches[0]["pid"] if monkey_matches else "",
+        "restarted": restarted,
+        "blacklist_restored": blacklist_restored,
+        "monkey_dead_elapsed_seconds": dead_elapsed,
+        "max_monkey_dead_seconds": max_dead,
+    }
+
+    if not monkey_alive and max_dead > 0 and dead_elapsed >= max_dead:
+        output_result(
+            False,
+            patrol_fail=True,
+            error_message=(
+                f"Monkey process dead for {dead_elapsed}s "
+                f"(exceeded {max_dead}s) while watchdog running"
+            ),
+            metrics=metrics,
+        )
+        sys.exit(1)
+
+    output_result(True, metrics=metrics)
 
 
 if __name__ == "__main__":
