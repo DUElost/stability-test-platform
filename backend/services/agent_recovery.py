@@ -508,7 +508,11 @@ async def sync_agent_recovery(
                 db, lease, job, payload.agent_instance_id, now, _recovery_grace_seconds,
             )
             if resumed:
-                if lease_agent_id != payload.agent_instance_id:
+                same_live_instance = (
+                    bool(lease_agent_id)
+                    and lease_agent_id == payload.agent_instance_id
+                )
+                if not same_live_instance:
                     await rotate_recovery_lease_token(
                         db, lease, agent_instance_id=payload.agent_instance_id,
                     )
@@ -516,19 +520,35 @@ async def sync_agent_recovery(
                     JobStateMachine.transition(job, JobStatus.RUNNING, "recovery_resume_unknown")
                 except InvalidTransitionError:
                     pass
-                job_payload = await build_recovery_job_payload(
-                    db,
-                    job,
-                    device_serial=actual_serial,
-                    fencing_token=lease.fencing_token,
-                )
-                job_actions.append(_RecoveryAction(
-                    job_id=entry.job_id, device_id=entry.device_id,
-                    action="RESUME", fencing_token=lease.fencing_token,
-                    device_serial=actual_serial,
-                    job_payload=job_payload,
-                    reason="recovery_resume_unknown",
-                ))
+                # Recycler sets ended_at when marking UNKNOWN; clear it once the job
+                # is resurrected back to live RUNNING (#4253).
+                job.ended_at = None
+                if same_live_instance:
+                    # Same Agent process still owns the running local worker: keep it
+                    # alive with NOOP rather than emitting RESUME (which spawns a
+                    # duplicate worker and drives the live one into teardown/disarm).
+                    job_actions.append(_RecoveryAction(
+                        job_id=entry.job_id,
+                        device_id=entry.device_id,
+                        action="NOOP",
+                        fencing_token=lease.fencing_token,
+                        device_serial=actual_serial,
+                        reason="same_instance_worker_already_owned",
+                    ))
+                else:
+                    job_payload = await build_recovery_job_payload(
+                        db,
+                        job,
+                        device_serial=actual_serial,
+                        fencing_token=lease.fencing_token,
+                    )
+                    job_actions.append(_RecoveryAction(
+                        job_id=entry.job_id, device_id=entry.device_id,
+                        action="RESUME", fencing_token=lease.fencing_token,
+                        device_serial=actual_serial,
+                        job_payload=job_payload,
+                        reason="recovery_resume_unknown",
+                    ))
             else:
                 # Grace expired or state changed under lock
                 await handle_job_lease_release(
