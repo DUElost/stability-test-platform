@@ -1,6 +1,17 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
-v1.4.6（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补，顺延于 B12-U6 1.4.5 之后）：
+v1.4.7（2026-12-01 / #4206 B12 U6 / ADR-0065，因上游 #4267 B13-U4 已先合入 1.4.6 而顺延）：
+  - 接入 UDS `critical_section_guard` 握手（`capabilities.json` 声明
+    `critical_section_guard` + `min_critical_section_seconds=300` +
+    `default_max_critical_section_seconds=3600`，**不**把 `atomic_commit` 写入
+    `requires_agent_capabilities`，D5.6）；
+  - 当 `STP_CRITICAL_SECTION_REQUIRED=1` 时，在持主机锁之后、邻口门控（`authorized=0`）
+    与首次 `adb reboot` / VBUS 切电 / `flashtool` 写入之前阻塞 `enter`；被拒或
+    通道异常零硬件写操作 fail-closed；烧写与必要校验完成后 best-effort 发 UDS `exit`
+    （UDS `OSError` 仅打 warning、不抛异常、不跳过 `_settle_lock()`）。无 `REQUIRED=1`
+    时按旧兼容路径继续。
+
+v1.4.6（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补）：
   - 在 `trigger_mode=vbus_cycle` 取锁后、首次 `usb-power off` 之前，增加本机
     `usb_net` 残留切电前复核（不影响正常在线 ADB `0e8d:201c` 路径）：
     ① 调用 `stp-agent-priv usbnet-status` 核验目标槽位物理口与设备序列号在宿主
@@ -436,7 +447,16 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Optional
 
+from _critical_section_client import (  # packaged sibling (cwd / sys.path[0] = package dir)
+    CriticalSectionDenied,
+    request_enter as _cs_request_enter,
+    request_exit as _cs_request_exit,
+)
+
+# Keep in sync with capabilities.json min_critical_section_seconds.
+_MIN_CRITICAL_SECTION_SECONDS = 300
 
 _PASS_TOKENS = (
     "All command exec done",
@@ -3523,6 +3543,37 @@ def main() -> None:
 
         _install_termination_cleanup(_settle_on_signal)
 
+        # ADR-0065: enter AFTER host lock + gating, BEFORE first irreversible
+        # reboot / VBUS power cycle / flashtool write.
+        cs_rid: Optional[str] = None
+        try:
+            cs_rid = _cs_request_enter(
+                min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                step_key="flash_firmware",
+                step_timeout_seconds=int(timeout) if isinstance(timeout, int) else 1800,
+            )
+        except CriticalSectionDenied as exc:
+            _settle_lock()
+            _output(
+                False,
+                error_message=f"critical_section_enter_denied:{exc.reason}",
+                metrics={
+                    "route": route,
+                    "version_check": version_check,
+                    "env_precheck": env_precheck,
+                    "gating": gating,
+                    "trigger_mode": trigger_mode,
+                    "firmware_cache": fw_cache_metrics,
+                },
+            )
+            return
+        _emit_progress(
+            seq,
+            stage="critical-section-enter",
+            granted=cs_rid is not None,
+            request_id=cs_rid or "",
+        )
+
         try:
             for attempt in range(1, max_attempts + 1):
                 if vbus and attempt == 1:
@@ -3887,11 +3938,15 @@ def main() -> None:
                     break
 
         except Exception:
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
             _settle_lock()  # 异常兜底：不能把邻机留在 authorized=0 的隐藏态
             raise
 
         if not verdict_ok:
             kind, detail = final_error
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
             _settle_lock()
             # v1.3.14（#1591）：失败后尝试恢复设备态（避免停在 BROM → USB 死态）
             # v1.4.0：vbus 已在结算里断电隔离，adb reboot 对断电设备没有意义。
@@ -3920,6 +3975,7 @@ def main() -> None:
                              "pre_reboot": pre_reboot,
                              "stdout_tail": final_output[-1500:],
                              "trigger_mode": trigger_mode,
+                             "critical_section_request_id": cs_rid,
                              **({"vbus": vbus_report} if vbus else {}),
                              "duration_seconds":
                                  round(time.time() - started_at, 2)})
@@ -3939,6 +3995,8 @@ def main() -> None:
                 vbus_success = verify_ok and verdict_ok and final_rc == 0
                 _emit_progress(seq, stage="done")
             except Exception:
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
                 _settle_lock()
                 raise
             vbus_keep_power = vbus_success
@@ -3987,6 +4045,12 @@ def main() -> None:
         # v1.3.8：门控保持计数并入 gating（诊断：重枚举逃逸被压制的轮次）
         gating["regate_count"] = regate_count
 
+        # Hardware flash + necessary post-burn verify done → best-effort exit.
+        # Must not invert an already-successful burn if the exit socket is gone.
+        if cs_rid is not None:
+            _cs_request_exit(cs_rid)
+            _emit_progress(seq, stage="critical-section-exit", request_id=cs_rid)
+
         # v1.3.4 核心改动点：核验完成后才结算锁。此刻自己的手机已稳定
         # （adb 回归或确认卡死），下一任持锁者的门控/扫描不会撞上可捕获态。
         _settle_lock()
@@ -4028,8 +4092,10 @@ def main() -> None:
             "boot_stable": boot_stable_report,
             # ── v1.4.0 ──
             "trigger_mode": trigger_mode,
-            # ── v1.4.5 / ADR-0064 D4 ──
+            # ── v1.4.4 / ADR-0064 D4 ──
             "firmware_cache": fw_cache_metrics,
+            # ── v1.4.5 / ADR-0065 ──
+            "critical_section_request_id": cs_rid,
         }
         if vbus:
             metrics["vbus"] = vbus_report

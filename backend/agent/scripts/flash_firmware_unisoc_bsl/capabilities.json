@@ -1,7 +1,10 @@
 {
   "capabilities": [
-    "progress_stamps"
+    "progress_stamps",
+    "critical_section_guard"
   ],
+  "min_critical_section_seconds": 300,
+  "default_max_critical_section_seconds": 3600,
   "requires_agent_capabilities": [
     "firmware_cache_v1"
   ],

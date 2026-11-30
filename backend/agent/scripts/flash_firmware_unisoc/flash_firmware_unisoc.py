@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Flash one Unisoc (SPRD) device to a firmware version prepared from a .pac.
 
+v1.0.8（2026-11-30 / #4206 B12 U6 / ADR-0065）：接入 UDS `critical_section_guard`
+握手。`capabilities.json` 声明 `critical_section_guard` + `min_critical_section_seconds=300`
++ `default_max_critical_section_seconds=1800`，**不**把 `atomic_commit` 写入
+`requires_agent_capabilities`（D5.6）。当 `STP_CRITICAL_SECTION_REQUIRED=1` 时，在
+持主机锁之后、首次 SPL 写入 / `adb reboot bootloader` / fastboot 烧写之前阻塞
+`enter`；被拒或通道异常零硬件写操作 fail-closed；烧写与必要校验完成后
+best-effort 发 UDS `exit`。无 `REQUIRED=1` 时按旧兼容路径继续。
+
 v1.0.7（2026-11-23 / #4086 U4 / ADR-0064 D4）：接入 Agent L1 `ensure_firmware`
 （profile=`unisoc_fastboot`）。四段次序：① 零设备访问启动自检
 `FIRMWARE_CACHE_API_VERSION == 1`；② 保留 `ensure_root` / `resolve_firmware` /
@@ -109,6 +117,13 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Optional
+
+from _critical_section_client import (  # packaged sibling (cwd / sys.path[0] = package dir)
+    CriticalSectionDenied,
+    request_enter as _cs_request_enter,
+    request_exit as _cs_request_exit,
+)
 
 _PROGRESS_PREFIX = "PROGRESS "
 _MANIFEST = "manifest.json"
@@ -119,6 +134,8 @@ _FASTBOOT_CANDIDATES = (
     "/usr/local/bin/fastboot",
     "/opt/android-sdk/platform-tools/fastboot",
 )
+# Keep in sync with capabilities.json min_critical_section_seconds.
+_MIN_CRITICAL_SECTION_SECONDS = 300
 
 
 def _env(name: str, default: str = "") -> str:
@@ -757,6 +774,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     allow_nfs = _bool(args.get("allow_nfs_direct_fallback"), False)
     allow_bypass = _bool(args.get("allow_permit_bypass"), False)
     cache_t0 = time.time()
+    cs_rid: Optional[str] = None
     try:
         with ensure_firmware(
             fw_dir,
@@ -770,6 +788,25 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
             local_fw = str(fw_cache.local_dir)
             # ④ 仅在持有条目 LOCK_SH 后再取主机刷机排他锁
             lock_fd = acquire_host_lock(progress)
+
+            # ADR-0065: enter AFTER host lock, BEFORE first irreversible write/reboot.
+            try:
+                cs_rid = _cs_request_enter(
+                    min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                    step_key="flash_firmware_unisoc",
+                    step_timeout_seconds=int(args.get("verify_wait_seconds", 300)) + 1800,
+                )
+            except CriticalSectionDenied as exc:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                raise RuntimeError(f"critical_section_enter_denied:{exc.reason}") from exc
+            progress.stamp(
+                stage="critical-section-enter",
+                granted=cs_rid is not None,
+                request_id=cs_rid or "",
+            )
 
             if mode == "adb":
                 spl = spl_decision(local_fw, entries, serial, args, progress, log)
@@ -801,6 +838,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 "fastboot": _FASTBOOT_BIN,
                 "host_lock_fd": lock_fd,
                 "firmware_cache": fc_metrics,
+                "critical_section_request_id": cs_rid,
             }
             metrics.update(flash_partitions(local_fw, entries, serial, args, progress, log))
             if _bool(args.get("wipe"), True):
@@ -829,10 +867,19 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 if state and state != "green":
                     raise RuntimeError(f"verified boot state is {state!r}, expected green")
             metrics["duration_seconds"] = round(time.time() - t0, 1)
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
+                progress.stamp(stage="critical-section-exit", request_id=cs_rid)
             return {"metrics": metrics}
     except FirmwareCacheError as exc:
+        if cs_rid is not None:
+            _cs_request_exit(cs_rid)
         code = getattr(exc, "code", None) or str(exc)
         raise RuntimeError(code) from exc
+    except Exception:
+        if cs_rid is not None:
+            _cs_request_exit(cs_rid)
+        raise
 
 
 def main() -> None:
