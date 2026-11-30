@@ -361,8 +361,21 @@ def test_server_and_client_read_the_same_capability_constant():
 
     from backend.agent.contracts.capabilities import FIRMWARE_CACHE_V1
 
+    from backend.agent.contracts.capabilities import (
+        ATOMIC_COMMIT,
+        FINISHING_GUARD_V2,
+        FORCE_ABORT,
+    )
+
     assert socketio_server.SCAN_ROUND_V1 is SCAN_ROUND_V1
-    assert list(AGENT_CAPABILITIES) == [SCAN_ROUND_V1, FIRMWARE_CACHE_V1]
+    # B10 / #4206 v2.0：U5 启用 finishing_guard_v2 / atomic_commit / force_abort 后词表 5 项。
+    assert list(AGENT_CAPABILITIES) == [
+        SCAN_ROUND_V1,
+        FIRMWARE_CACHE_V1,
+        FINISHING_GUARD_V2,
+        ATOMIC_COMMIT,
+        FORCE_ABORT,
+    ]
 
 
 def _dedup_final_round_with_gap(factory, run_id, host_id, *, now):

@@ -160,6 +160,13 @@ def _persist_incomplete_disarm_to_outbox(
         lease_tokens = {}
     persisted = 0
     for job_id, runner in leftovers:
+        # B9: CAS must cover disarm outbox path — loser writes nothing.
+        if not terminal_cas().try_claim(job_id, _SHUTDOWN_ATOMIC_CLAIMANT):
+            logger.info(
+                "shutdown_incomplete_outbox_cas_lost job=%d owner=%s",
+                job_id, terminal_cas().owner(job_id),
+            )
+            continue
         disarm_results = _disarm_results_for_shutdown_incomplete(runner)
         if not disarm_results:
             continue

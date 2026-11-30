@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, MutableMapping, Optional
 
 from .api_client import TerminalReportLostError, complete_job, update_job
 from .config import get_run_log_dir
+from .critical_section import terminal_cas
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
 from .watcher.enable import job_wants_watcher
@@ -38,10 +39,16 @@ class JobRunnerState:
     force_abort_job_ids: set[int] = field(default_factory=set)
 
     def is_aborted(self, job_id: int, worker_token: str) -> bool:
+        """True when this worker lost ownership / lease — not ordinary abort.
+
+        Ordinary abort is signalled via ``request_abort`` → ``cancel_runner`` →
+        ``PipelineEngine.cancel`` (``_canceled``). Including
+        ``abort_requested_job_ids`` here made ``_is_lock_lost`` treat graceful
+        abort as lease loss and truncate remaining ``atomic_group`` members (B5).
+        """
         with self.active_jobs_lock:
             return (
-                job_id in self.abort_requested_job_ids
-                or job_id not in self.active_job_ids
+                job_id not in self.active_job_ids
                 or self.active_job_tokens.get(job_id, "") != worker_token
             )
 
@@ -222,6 +229,7 @@ def _complete_job_if_current_worker(
     fencing_token: str,
     local_db: Optional[Any],
     suppress_reason: str,
+    terminal_claimant: Optional[str] = None,
 ) -> bool:
     if not state.is_current_worker(job_id, local_worker_token):
         logger.info(
@@ -232,6 +240,20 @@ def _complete_job_if_current_worker(
             local_worker_token,
         )
         return False
+
+    # B9: CAS at the real submission boundary — loser must not POST / outbox.
+    if terminal_claimant:
+        if not terminal_cas().try_claim(job_id, terminal_claimant):
+            logger.info(
+                "run_complete_suppressed_terminal_cas job_id=%d status=%s "
+                "reason=%s claimant=%s owner=%s",
+                job_id,
+                payload.get("status"),
+                suppress_reason,
+                terminal_claimant,
+                terminal_cas().owner(job_id),
+            )
+            return False
 
     complete_job(
         api_url,
@@ -358,6 +380,7 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="pipeline_invalid",
+            terminal_claimant=f"worker:{job_id}",
         )
         _arrive_patrol_barrier_preengine(run, coordinator, job_id)  # #801
         state.release(job_id, fencing_token, device_id, local_worker_token=local_worker_token)
@@ -407,6 +430,7 @@ def run_task_wrapper(
                 fencing_token=fencing_token,
                 local_db=local_db,
                 suppress_reason="watcher_start_failed",
+            terminal_claimant=f"worker:{job_id}",
             )
             _arrive_patrol_barrier_preengine(run, coordinator, job_id)  # #801
             state.release(job_id, fencing_token, device_id, local_worker_token=local_worker_token)
@@ -476,6 +500,16 @@ def run_task_wrapper(
             complete_payload["watcher_summary"] = watcher_summary
         if isinstance(result.get("disarm_results"), dict):
             complete_payload["disarm_results"] = result["disarm_results"]
+        # B8: preserve atomic_commit terminal fields through worker rebuild.
+        for key in (
+            "atomic_group_completed",
+            "completed_during_abort_drain",
+            "finishing_kind",
+            "abort_mode",
+            "atomic_group_evidence",
+        ):
+            if key in result and result.get(key) is not None:
+                complete_payload[key] = result[key]
 
         if _complete_job_if_current_worker(
             state=state,
@@ -486,6 +520,7 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="worker_superseded_after_run",
+            terminal_claimant=f"worker:{job_id}",
         ):
             logger.info("run_complete", extra={"job_id": job_id, "status": result["status"]})
     except TerminalReportLostError:
@@ -522,6 +557,7 @@ def run_task_wrapper(
             fencing_token=fencing_token,
             local_db=local_db,
             suppress_reason="worker_superseded_after_exception",
+            terminal_claimant=f"worker:{job_id}",
         )
     finally:
         if coordinator is not None:

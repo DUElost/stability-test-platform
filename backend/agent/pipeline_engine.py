@@ -18,13 +18,16 @@ from .contracts.vbus_flash import (
     is_deferred_flash_step,
 )
 from .critical_section import (
+    ENV_CRITICAL_SECTION_REQUIRED,
     ENV_CRITICAL_SECTION_SOCK,
     CriticalSectionGate,
     FinishingGuardHttpClient,
     build_atomic_group_frozen,
     skipped_fails_atomic_delivery,
+    step_identity,
     terminal_cas,
 )
+from .contracts.capabilities import ATOMIC_COMMIT, AGENT_CAPABILITIES
 from .identity import read_boot_id
 from .contracts.device_return import (
     disarm_execution_budget, probe_result_policy, PLATFORM_INTERRUPTED_EXIT_CODES,
@@ -1195,8 +1198,10 @@ class PipelineEngine:
         self._critical_section = CriticalSectionGate(
             job_id=int(run_id),
             http=cs_http,
+            fencing_token=self._fencing_token,
         )
         self._terminal_claimant = f"worker:{run_id}"
+        self._atomic_commit_negotiated = ATOMIC_COMMIT in AGENT_CAPABILITIES
         self._step_trace_uploader = step_trace_uploader  # #483
 
     def set_patrol_cycle_resume(self, checkpoint: dict) -> None:
@@ -1288,11 +1293,14 @@ class PipelineEngine:
         Ordinary cancel must not set ``_lease_lost_for_disarm`` (R4).
 
         ADR-0065 D2.5 / D3.21 / D5.1：普通 abort 在已 ``grant`` 的 atomic_group
-        内不得杀进程组；``force=true`` 立即 ``SIGTERM → SIGKILL`` 整组。
+        内不得杀进程组；``force=true`` 立即 ``SIGTERM → SIGKILL`` 整组，
+        含正在 teardown 的活跃子进程（B6），并阻断后续 teardown 启动。
         """
         self._canceled = True
         if force:
             self._force_abort = True
+            # B6: block any further teardown launches after force.
+            self._teardown_blocked = True
         gate = getattr(self, "_critical_section", None)
         if gate is not None:
             gate.signal_abort(force=force)
@@ -1305,7 +1313,8 @@ class PipelineEngine:
             and gate.should_protect_from_ordinary_kill()
             and not force
         )
-        if proc is not None and phase != "teardown" and not protect:
+        # Ordinary abort still skips teardown kill (ADR-0061); force kills all.
+        if proc is not None and not protect and (force or phase != "teardown"):
             _terminate_process_tree(
                 proc, grace_seconds=_script_terminate_grace_seconds(script_path),
             )
@@ -2042,12 +2051,26 @@ class PipelineEngine:
                         skipped=True,
                         error_message=result.skip_reason or "skipped",
                     )
-                # ADR-0065 D5.1：atomic_group 内 skipped=true（未声明
-                # skip_satisfies_delivery）必须 FAILED，不得伪标成功交付。
-                if skipped_fails_atomic_delivery(step, skipped=True):
+                # ADR-0065 D5.1 / B5：atomic_group 内 skipped 无版本实证一律 FAILED。
+                evidence = None
+                if isinstance(result.metadata, dict):
+                    evidence = result.metadata.get("delivery_evidence") or result.metadata
+                if skipped_fails_atomic_delivery(
+                    step, skipped=True, version_evidence=evidence,
+                ):
                     self._last_step_error = "atomic_delivery_skipped"
                     self._atomic_delivery_failed = True
                     return False
+                gate = getattr(self, "_critical_section", None)
+                if gate is not None and step.get("atomic_group"):
+                    gate.record_member_result(
+                        step_key=step_identity(step),
+                        success=bool(result.success),
+                        script_version=str(step.get("version") or ""),
+                        skipped=True,
+                        skip_satisfies_delivery=step.get("skip_satisfies_delivery") is True,
+                        delivery_evidence=evidence if isinstance(evidence, dict) else {},
+                    )
                 return bool(result.success)
             if result.success:
                 self._last_step_error = ""
@@ -2064,6 +2087,15 @@ class PipelineEngine:
                         success=True,
                         exit_code=result.exit_code,
                         output=result.output,
+                    )
+                gate = getattr(self, "_critical_section", None)
+                if gate is not None and step.get("atomic_group"):
+                    gate.record_member_result(
+                        step_key=step_identity(step),
+                        success=True,
+                        script_version=str(step.get("version") or ""),
+                        skipped=False,
+                        skip_satisfies_delivery=step.get("skip_satisfies_delivery") is True,
                     )
                 return True
             self._last_step_error = (
@@ -2354,7 +2386,7 @@ class PipelineEngine:
         if tool_error:
             return StepResult(success=False, exit_code=2, error_message=tool_error)
 
-        # ADR-0065 / U5：声明 critical_section_guard 的脚本通过 UDS 阻塞等待 grant。
+        # ADR-0065 / U5：声明 critical_section_guard 或 atomic_group 步骤经 UDS 等待 grant。
         cs_sock: Optional[str] = None
         gate = getattr(self, "_critical_section", None)
         wants_cs = False
@@ -2372,7 +2404,9 @@ class PipelineEngine:
                         and "critical_section_guard" in caps_list
                     )
                 )
-        if wants_cs and gate is not None:
+        step_in_atomic = bool(step.get("atomic_group"))
+        negotiated = bool(getattr(self, "_atomic_commit_negotiated", False))
+        if (wants_cs or step_in_atomic) and gate is not None and negotiated:
             gate.mark_step_started()
             if not gate.frozen_members():
                 frozen = getattr(self, "_atomic_group_frozen", None)
@@ -2382,7 +2416,9 @@ class PipelineEngine:
                 cs_sock = gate.start_ipc_server(
                     sock_dir=ctx.log_dir or None,
                 )
+                # §8 / B2: SOCK + REQUIRED together when Job negotiated atomic_commit.
                 env[ENV_CRITICAL_SECTION_SOCK] = cs_sock
+                env[ENV_CRITICAL_SECTION_REQUIRED] = "1"
             except OSError as exc:
                 logger.warning(
                     "critical_section_ipc_bind_failed job=%s: %s", self._run_id, exc,
@@ -2420,9 +2456,16 @@ class PipelineEngine:
             # #1003：组身份必须在任何 wait/poll 之前留存 —— 父被回收后
             # os.getpgid 就查不到了，而残留子孙仍要按组收敛。
             _remember_process_group(proc)
+            # B6: force=true blocks new teardown launches; ordinary cancel still
+            # allows in-flight teardown to register (ADR-0061).
+            allow_teardown = (
+                ctx.phase == "teardown"
+                and not getattr(self, "_force_abort", False)
+                and not getattr(self, "_teardown_blocked", False)
+            )
             self._set_active_process(
                 proc,
-                allow_after_cancel=(ctx.phase == "teardown"),
+                allow_after_cancel=allow_teardown,
                 script_path=script_path,
                 phase=ctx.phase,
             )
@@ -2448,24 +2491,27 @@ class PipelineEngine:
                     if gate_ref is not None and gate_ref.granted:
                         gate_ref.note_progress(seq)
 
-                # ADR-0065 D4.22：已 grant 的临界区不得被步骤墙钟/停滞钟独立误杀；
-                # 与服务端 D_atomic 协同——本地绝对截止取 D_atomic。
+                # ADR-0065 D4.22 / B7：已 grant（或泵启动后才 grant）的临界区不得被
+                # 步骤墙钟/停滞钟独立误杀；与 D_atomic 协同。stall=0 会立即超时，
+                # 保护态必须传 None 关闭停滞钟。
                 absolute_deadline = None
                 if ctx.phase == "teardown" and getattr(self, "_disarm_tail", None) is not None:
                     absolute_deadline = (lambda: self._current_disarm_deadline(step))
-                elif (
-                    gate is not None
-                    and gate.granted
-                    and gate.D_atomic is not None
-                ):
-                    # _pump_process 用 monotonic；把服务端 epoch D_atomic 换成同量纲。
-                    def _d_atomic_mono(d=float(gate.D_atomic)) -> float:
-                        return time.monotonic() + max(0.0, d - time.time())
+                elif gate is not None and negotiated and (wants_cs or step_in_atomic):
+                    def _atomic_deadline(g=gate) -> float:
+                        # Re-read grant/D_atomic each poll so late grant (after
+                        # pump start) still switches protection (B7).
+                        if not g.granted or g.D_atomic is None:
+                            return float("inf")
+                        return time.monotonic() + max(0.0, float(g.D_atomic) - time.time())
 
-                    absolute_deadline = _d_atomic_mono
-                    # Stall clock disabled while protected; wall clock still
-                    # bounded by absolute_deadline via D_atomic.
-                    stall_seconds = 0
+                    absolute_deadline = _atomic_deadline
+                    # Critical-section steps may grant after pump start; never
+                    # arm stall against the handshake / protected window.
+                    stall_seconds = None
+                    if gate.granted or gate.should_protect_from_ordinary_kill():
+                        # Wall clock for already-protected steps is D_atomic only.
+                        timeout_seconds = None
 
                 outcome = _pump_process(
                     proc,
@@ -2485,12 +2531,18 @@ class PipelineEngine:
                         part for part in (outcome.stdout.strip(), outcome.stderr.strip()) if part
                     )
                     if outcome.reason == "stall":
+                        stall_label = (
+                            f"{stall_seconds:g}" if stall_seconds is not None else "?"
+                        )
                         message = (
-                            f"script stalled after {stall_seconds:g}s of no progress "
+                            f"script stalled after {stall_label}s of no progress "
                             f"(elapsed {outcome.elapsed:.0f}s; step-level stall_seconds)"
                         )
                     else:
-                        message = f"script timeout after {timeout_seconds:g}s"
+                        wall_label = (
+                            f"{timeout_seconds:g}" if timeout_seconds is not None else "D_atomic"
+                        )
+                        message = f"script timeout after {wall_label}s"
                     return StepResult(
                         success=False,
                         exit_code=(
@@ -2670,16 +2722,21 @@ class PipelineEngine:
         teardown_result = None
         self._atomic_delivery_failed = False
 
-        # ADR-0065 D3.11：预登记前展开静态 atomic_group + VBUS return_check 二层冻结。
+        # ADR-0065 D3.11 / B2：直接消费 U4b 派发的 step.atomic_group /
+        # skip_satisfies_delivery，并展开真实逐专项 return_check。
         self._atomic_group_frozen = build_atomic_group_frozen(list(init_def or []))
-        gate = getattr(self, "_critical_section", None)
-        if gate is not None and self._atomic_group_frozen:
-            gate.set_frozen_members(list(self._atomic_group_frozen))
         has_patrol = bool(patrol_def)
         has_static_atomic = any(
             isinstance(s, dict) and s.get("atomic_group")
             for s in (init_def or [])
         )
+        # U4b strips atomic_* for non-negotiated Agents; presence ⇒ negotiated.
+        self._atomic_commit_negotiated = bool(
+            has_static_atomic and ATOMIC_COMMIT in AGENT_CAPABILITIES
+        )
+        gate = getattr(self, "_critical_section", None)
+        if gate is not None and self._atomic_group_frozen:
+            gate.set_frozen_members(list(self._atomic_group_frozen))
 
         teardown_resume = (
             self._teardown_resume
@@ -2885,7 +2942,12 @@ class PipelineEngine:
                     "TEARDOWN_RUNNING",
                     reason=f"termination_reason={termination_reason}",
                 )
-                if not return_checks_passed:
+                if getattr(self, "_force_abort", False) or getattr(self, "_teardown_blocked", False):
+                    # B6: force=true blocks teardown launch after cancel.
+                    teardown_result = StepResult(
+                        success=True, metadata={"teardown_status": "SKIPPED"},
+                    )
+                elif not return_checks_passed:
                     # The init return check failed (or, for a vbus flash job, the
                     # deferred check failed after the flash). The precheck owns its
                     # attempted disarm; starting this job's teardown would be a new action.
