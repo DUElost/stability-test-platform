@@ -182,6 +182,37 @@ class CompatRerunTriggerOut(BaseModel):
     rerun: CompatRerunOut
 
 
+class CompatRerunSupplyItemOut(BaseModel):
+    """单条 ``compat_rerun_supply`` 公开字段。"""
+
+    supply_id: int
+    compat_rerun_id: int
+    plan_run_id: int
+    platform: str
+    request_key: str
+    delivery_version_id: Optional[int] = None
+    dle_id: str
+    state: str
+    attempts: int
+    destination_rel_path: Optional[str] = None
+    executor_host_id: str
+    checksum: Optional[str] = None
+    size_bytes: Optional[int] = None
+    failure_reason: Optional[str] = None
+
+
+class CompatRerunSupplyRequestOut(BaseModel):
+    """``POST /plan-runs/{id}/dedup/compat-rerun-supply`` 响应。"""
+
+    compat_rerun_id: int
+    request_key: str
+    delivery_version_id: int
+    delivery_version_no: int
+    status: str
+    created_count: int
+    supplies: list[CompatRerunSupplyItemOut]
+
+
 class JiraRunCancelOut(BaseModel):
     """``POST /jira/runs/{console_run_id}/cancel`` 响应。
 
@@ -195,6 +226,8 @@ class JiraRunCancelOut(BaseModel):
 
 __all__ = [
     "CompatRerunOut",
+    "CompatRerunSupplyItemOut",
+    "CompatRerunSupplyRequestOut",
     "CompatRerunTriggerOut",
     "DedupAgentConfigReloadOut",
     "DedupArtifactOut",

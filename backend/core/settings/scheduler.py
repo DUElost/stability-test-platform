@@ -147,6 +147,12 @@ class SchedulerSettings(DomainSettings):
     # 「想少删」变成最危险的动作（同 #2278 对 plan_run_retention_batch_size 的判定）。
     compat_rerun_purge_batch_limit: int = Field(default=20, ge=1)
 
+    # ── #4080：兼容补跑 Agent 本地原件异步供给硬顶（Owner 签字默认值）──
+    compat_rerun_supply_max_events: int = Field(default=200, ge=1)
+    compat_rerun_supply_max_batch_bytes: int = Field(default=20 * 1024 ** 3, ge=1)
+    compat_rerun_supply_max_event_bytes: int = Field(default=2 * 1024 ** 3, ge=1)
+    compat_rerun_supply_timeout_seconds: int = Field(default=30 * 60, ge=1)
+
     schedule_dedup_window_seconds: float = 60
 
     # ── audit_log_cleanup：分层保留期（#2741 / ADR-0049，owner 裁决 2026-09-19）──

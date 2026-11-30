@@ -3275,6 +3275,35 @@ export interface AgentConfigReloadPayload {
   status: string;
 }
 
+/** 单条 compat_rerun_supply。对应后端 `CompatRerunSupplyItemOut`（#4080 轴线 C）。 */
+export interface CompatRerunSupplyItem {
+  supply_id: number;
+  compat_rerun_id: number;
+  plan_run_id: number;
+  platform: string;
+  request_key: string;
+  delivery_version_id: number | null;
+  dle_id: string;
+  state: string;
+  attempts: number;
+  destination_rel_path: string | null;
+  executor_host_id: string;
+  checksum: string | null;
+  size_bytes: number | null;
+  failure_reason: string | null;
+}
+
+/** `POST /plan-runs/{id}/dedup/compat-rerun-supply`。对应后端 `CompatRerunSupplyRequestOut`（#4080 轴线 C）。 */
+export interface CompatRerunSupplyRequestPayload {
+  compat_rerun_id: number;
+  request_key: string;
+  delivery_version_id: number;
+  delivery_version_no: number;
+  status: string;
+  created_count: number;
+  supplies: CompatRerunSupplyItem[];
+}
+
 /** ADR-0030 P2 — PlanRun 逐条用例结果。 */
 export interface TestCaseResultRow {
   id: number;

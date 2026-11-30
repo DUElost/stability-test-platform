@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session, aliased
 
 from backend.models.issue_fact import (
     CompatRerun,
+    CompatRerunSupply,
     DeliveryVersion,
     EvidencePublication,
     IssueOccurrence,
@@ -1220,6 +1221,16 @@ def list_material_protected_run_ids(
         )
     ).scalars()
     protected.update(int(value) for value in open_round_runs)
+    # #4080：在途供给同样占用 I4——源材料在 VERIFIED/FAILED 收口前不得回收。
+    supply_runs = db.execute(
+        select(distinct(CompatRerunSupply.plan_run_id)).where(
+            CompatRerunSupply.plan_run_id.in_(ids),
+            CompatRerunSupply.state.in_(
+                (SUPPLY_STATE_PENDING, SUPPLY_STATE_RETRYING),
+            ),
+        )
+    ).scalars()
+    protected.update(int(value) for value in supply_runs)
     return protected
 
 
@@ -1427,13 +1438,31 @@ def update_evidence_publication_state(
 
 COMPAT_RERUN_STATUS_PENDING = "PENDING"
 COMPAT_RERUN_STATUS_RUNNING = "RUNNING"
+COMPAT_RERUN_STATUS_AWAITING_SUPPLY = "AWAITING_SUPPLY"
 COMPAT_RERUN_STATUS_COMPLETED = "COMPLETED"
 COMPAT_RERUN_STATUS_FAILED = "FAILED"
 _COMPAT_RERUN_STATUSES = frozenset({
     COMPAT_RERUN_STATUS_PENDING,
     COMPAT_RERUN_STATUS_RUNNING,
+    COMPAT_RERUN_STATUS_AWAITING_SUPPLY,
     COMPAT_RERUN_STATUS_COMPLETED,
     COMPAT_RERUN_STATUS_FAILED,
+})
+
+# #4080：兼容补跑本地原件供给状态（对齐 G6 发布态机字面量）。
+SUPPLY_STATE_PENDING = "PENDING"
+SUPPLY_STATE_RETRYING = "RETRYING"
+SUPPLY_STATE_VERIFIED = "VERIFIED"
+SUPPLY_STATE_FAILED = "FAILED"
+_SUPPLY_STATES = frozenset({
+    SUPPLY_STATE_PENDING,
+    SUPPLY_STATE_RETRYING,
+    SUPPLY_STATE_VERIFIED,
+    SUPPLY_STATE_FAILED,
+})
+_SUPPLY_ACTIVE_STATES = frozenset({
+    SUPPLY_STATE_PENDING,
+    SUPPLY_STATE_RETRYING,
 })
 
 
@@ -1666,3 +1695,161 @@ def list_partition_occurrences_for_scope(
     return list(db.execute(
         stmt.order_by(IssueOccurrence.id, DeviceLogEvent.id)
     ).all())
+
+
+# ---------------------------------------------------------------------------
+# #4080：兼容补跑本地原件异步供给（compat_rerun_supply）
+# ---------------------------------------------------------------------------
+
+
+def get_compat_rerun_supply(
+    db: Session, *, supply_id: int, for_update: bool = False,
+) -> Optional[CompatRerunSupply]:
+    stmt = select(CompatRerunSupply).where(CompatRerunSupply.id == supply_id)
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def get_compat_rerun_supply_by_dle(
+    db: Session, *, compat_rerun_id: int, dle_id: Any, for_update: bool = False,
+) -> Optional[CompatRerunSupply]:
+    stmt = select(CompatRerunSupply).where(
+        CompatRerunSupply.compat_rerun_id == compat_rerun_id,
+        CompatRerunSupply.dle_id == dle_id,
+    )
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def list_compat_rerun_supplies(
+    db: Session, *, compat_rerun_id: int,
+) -> list[CompatRerunSupply]:
+    return list(db.execute(
+        select(CompatRerunSupply)
+        .where(CompatRerunSupply.compat_rerun_id == compat_rerun_id)
+        .order_by(CompatRerunSupply.id)
+    ).scalars())
+
+
+def list_agent_compat_rerun_supplies(
+    db: Session, *, host_id: str, limit: int = 50, now: Optional[datetime] = None,
+) -> list[CompatRerunSupply]:
+    """Agent 轮询待办：本机 PENDING/RETRYING，且 next_attempt_at 已到期或为空。"""
+    stamp = now or _utcnow()
+    return list(db.execute(
+        select(CompatRerunSupply)
+        .where(
+            CompatRerunSupply.executor_host_id == host_id,
+            CompatRerunSupply.state.in_(tuple(_SUPPLY_ACTIVE_STATES)),
+            or_(
+                CompatRerunSupply.next_attempt_at.is_(None),
+                CompatRerunSupply.next_attempt_at <= stamp,
+            ),
+        )
+        .order_by(CompatRerunSupply.id)
+        .limit(max(1, int(limit)))
+    ).scalars())
+
+
+def record_compat_rerun_supply(
+    db: Session,
+    *,
+    compat_rerun_id: int,
+    plan_run_id: int,
+    platform: str,
+    request_key: str,
+    delivery_version_id: Optional[int],
+    dle_id: Any,
+    root_plan_run_id: int,
+    executor_host_id: str,
+    source_path: Optional[str],
+    collection_folder: Optional[str],
+    destination_rel_path: str,
+    size_bytes: Optional[int] = None,
+) -> CompatRerunSupply:
+    existing = get_compat_rerun_supply_by_dle(
+        db, compat_rerun_id=compat_rerun_id, dle_id=dle_id,
+    )
+    if existing is not None:
+        return existing
+    row = CompatRerunSupply(
+        compat_rerun_id=compat_rerun_id,
+        plan_run_id=plan_run_id,
+        platform=platform.lower(),
+        request_key=request_key,
+        delivery_version_id=delivery_version_id,
+        dle_id=dle_id,
+        root_plan_run_id=root_plan_run_id,
+        source_path=source_path,
+        collection_folder=collection_folder,
+        destination_rel_path=destination_rel_path,
+        state=SUPPLY_STATE_PENDING,
+        attempts=0,
+        size_bytes=size_bytes,
+        executor_host_id=executor_host_id,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def update_compat_rerun_supply_state(
+    db: Session,
+    *,
+    row: CompatRerunSupply,
+    state: str,
+    attempts: Optional[int] = None,
+    checksum: Optional[str] = None,
+    size_bytes: Optional[int] = None,
+    failure_reason: Optional[str] = None,
+    next_attempt_at: Optional[datetime] = None,
+    now: Optional[datetime] = None,
+) -> CompatRerunSupply:
+    """推进供给行；VERIFIED/FAILED 终态不可改写。"""
+    _require_one_of(state, _SUPPLY_STATES, "state")
+    if row.state in {SUPPLY_STATE_VERIFIED, SUPPLY_STATE_FAILED}:
+        if state != row.state:
+            raise ValueError(f"compat_rerun_supply {row.id} is terminal ({row.state})")
+        return row
+    if state == SUPPLY_STATE_FAILED and not failure_reason:
+        raise ValueError("failure_reason required for FAILED supply")
+    if state == SUPPLY_STATE_VERIFIED and (not checksum or size_bytes is None):
+        raise ValueError("checksum and size_bytes required for VERIFIED supply")
+    stamp = now or _utcnow()
+    row.state = state
+    if attempts is not None:
+        row.attempts = int(attempts)
+    row.last_attempt_at = stamp
+    row.failure_reason = failure_reason if state == SUPPLY_STATE_FAILED else None
+    row.next_attempt_at = next_attempt_at if state == SUPPLY_STATE_RETRYING else None
+    if state == SUPPLY_STATE_VERIFIED:
+        row.checksum = checksum
+        row.size_bytes = int(size_bytes) if size_bytes is not None else None
+        row.verified_at = stamp
+    elif checksum is not None:
+        row.checksum = checksum
+    if size_bytes is not None and state != SUPPLY_STATE_VERIFIED:
+        row.size_bytes = int(size_bytes)
+    row.updated_at = stamp
+    db.flush()
+    return row
+
+
+def list_verified_supplies_for_rerun(
+    db: Session, *, compat_rerun_id: int,
+) -> list[CompatRerunSupply]:
+    return list(db.execute(
+        select(CompatRerunSupply).where(
+            CompatRerunSupply.compat_rerun_id == compat_rerun_id,
+            CompatRerunSupply.state == SUPPLY_STATE_VERIFIED,
+        )
+    ).scalars())
+
+
+def supplies_all_terminal(db: Session, *, compat_rerun_id: int) -> bool:
+    rows = list_compat_rerun_supplies(db, compat_rerun_id=compat_rerun_id)
+    if not rows:
+        return True
+    return all(row.state in {SUPPLY_STATE_VERIFIED, SUPPLY_STATE_FAILED} for row in rows)

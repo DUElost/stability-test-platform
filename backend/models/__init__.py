@@ -9,6 +9,7 @@ from backend.models.network_session import DeviceNetworkSession
 from backend.models.host import Device, Host
 from backend.models.issue_fact import (
     CompatRerun,
+    CompatRerunSupply,
     DeliveryVersion,
     EvidencePublication,
     IssueOccurrence,
@@ -61,6 +62,7 @@ __all__ = [
     "FinishingGuardAdmission",
     "DeviceLogEvent",
     "CompatRerun",
+    "CompatRerunSupply",
     "DeliveryVersion",
     "EvidencePublication",
     "EventState",
