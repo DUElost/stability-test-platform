@@ -12,11 +12,13 @@ Class: feature
 2. **不得**把 `atomic_commit` 写入 `requires_agent_capabilities`（保持
    `firmware_cache_v1`），由 U5 注入 `STP_CRITICAL_SECTION_REQUIRED=1` 区分严格护盾
    与旧 Agent 降级（D5.6）。
-3. 各脚本包内 `_critical_section_client.py` 实现 UDS `\n` 定界 `enter`/`exit`：
-   REQUIRED=1 时 fail-closed；否则 no-op。`enter` 落在主机锁之后、首次不可逆写入之前；
-   成功校验后 best-effort `exit`，不得倒打已成功烧写。入口脚本在 sibling import 前把
-   `dirname(abspath(__file__))` 插入 `sys.path`（`import_bootstrap` A29–A31），使
-   `spec_from_file_location` 存量测试也能导入。
+3. 三套刷机入口内联临界区握手：REQUIRED=1 时 lazy 导入
+   `agent.critical_section.script_client_request_enter`（fallback
+   `backend.agent...`）做阻塞 `enter`；`exit` 用纯 stdlib `AF_UNIX` 发
+   `op=exit`。无 REQUIRED 时 no-op。**不**附带 sibling `_critical_section_client.py`，
+   **不**用 `__file__`/`sys.path` import_bootstrap（避免越界改
+   `resource_anchor_contract.json`）。`enter` 落在主机锁之后、首次不可逆写入之前；
+   成功校验后 best-effort `exit`，不得倒打已成功烧写。
 4. 模板 `flash_unisoc_bsl.json` / `flash_unisoc.json` pin 新版本，并给刷机步骤与
    `oobe_skip` 标注同一 `atomic_group=flash_delivery`；前置检查保持在组外；
    `oobe_skip` 不设 `skip_satisfies_delivery`。
@@ -33,12 +35,10 @@ Class: feature
 
 ## Verification
 
+- `pytest tests/test_check_resource_anchors.py` → 锚面仍为 A01..A28
 - `pytest backend/agent/tests/test_flash_firmware*.py` +
-  `test_flash_critical_section_u6_4206.py` + template pin/budget/stages → 526 passed
-  （含 `test_flash_firmware_progress` / `test_flash_firmware_v*` 收集期不再
-  `ModuleNotFoundError: _critical_section_client`）
-- `check_script_packages.py` / `check_tool_manifest.py --base origin/main` /
-  `check_resource_anchors.py --base origin/main` → OK
+  `test_flash_critical_section_u6_4206.py` + template pin/budget/stages
+- `check_script_packages.py` / `check_tool_manifest.py --base origin/main` → OK
 - `scripts/run_gates.py check:quick` → OK（16 gates）
 
 ## Revisit

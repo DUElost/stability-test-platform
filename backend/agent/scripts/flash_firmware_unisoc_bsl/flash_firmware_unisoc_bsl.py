@@ -77,23 +77,13 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Dict, List, Optional, Tuple
-
-# Package-dir import bootstrap: production engine sets cwd/sys.path[0] to the
-# package dir, but inventory tests load via importlib.spec_from_file_location
-# and do not. Ensure dirname(__file__) is importable before the sibling import.
-_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
-if _PKG_DIR not in sys.path:
-    sys.path.insert(0, _PKG_DIR)
-from _critical_section_client import (
-    CriticalSectionDenied,
-    request_enter as _cs_request_enter,
-    request_exit as _cs_request_exit,
-)
 
 _PROGRESS_PREFIX = "PROGRESS "
 _HOST_LOCK_PATH = "/tmp/stp-flash-firmware.lock"
@@ -109,6 +99,102 @@ _DEFAULT_BOOT_STABILIZE_SECONDS = 5.0
 _DOWNLOAD_PORT_POLL_INTERVAL = 0.25
 # Keep in sync with capabilities.json min_critical_section_seconds.
 _MIN_CRITICAL_SECTION_SECONDS = 300
+
+
+class CriticalSectionDenied(RuntimeError):
+    """Raised when a required critical-section enter fails closed."""
+
+    def __init__(self, reason: str, *, request_id: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.request_id = request_id
+
+
+def _cs_request_enter(
+    *,
+    min_critical_section_seconds: int,
+    step_key: str = "",
+    step_timeout_seconds: Optional[int] = None,
+    request_id: Optional[str] = None,
+    timeout_seconds: float = 45.0,
+) -> Optional[str]:
+    """Blocking UDS enter when REQUIRED=1; no-op otherwise (ADR-0065 D5.6).
+
+    Enter reuses Agent ``script_client_request_enter`` (lazy import).
+    No ``__file__`` / sibling module.
+    """
+    if os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return None
+    rid = (request_id or "").strip() or str(uuid.uuid4())
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        raise CriticalSectionDenied("missing_sock", request_id=rid)
+    try:
+        from agent.critical_section import script_client_request_enter  # type: ignore
+    except Exception:
+        try:
+            from backend.agent.critical_section import (  # type: ignore
+                script_client_request_enter,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed
+            raise CriticalSectionDenied(
+                f"import_failed:{type(exc).__name__}", request_id=rid,
+            ) from exc
+    try:
+        msg = script_client_request_enter(
+            sock_path,
+            request_id=rid,
+            min_critical_section_seconds=int(min_critical_section_seconds),
+            step_key=step_key or "",
+            step_timeout_seconds=step_timeout_seconds,
+            timeout_seconds=float(timeout_seconds),
+        )
+    except OSError as exc:
+        raise CriticalSectionDenied(f"connect_failed:{exc}", request_id=rid) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise CriticalSectionDenied(f"socket_error:{exc}", request_id=rid) from exc
+    if not isinstance(msg, dict):
+        raise CriticalSectionDenied("bad_json_type", request_id=rid)
+    if msg.get("op") == "grant" and str(msg.get("request_id") or "") == rid:
+        return rid
+    raise CriticalSectionDenied(
+        str(msg.get("reason") or msg.get("op") or "deny"), request_id=rid,
+    )
+
+
+def _cs_request_exit(
+    request_id: Optional[str], *, timeout_seconds: float = 10.0,
+) -> None:
+    """Best-effort UDS ``op=exit``; never raises to invert a successful flash."""
+    if not request_id or os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        return
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(float(timeout_seconds))
+    try:
+        try:
+            conn.connect(sock_path)
+            conn.sendall(
+                (
+                    json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                    + "\n"
+                ).encode("utf-8")
+            )
+            buf = b""
+            while b"\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 _ALLOWED_ERASE_PARTITIONS = frozenset({
     "metadata",

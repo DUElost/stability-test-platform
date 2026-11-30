@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import socket
-import sys
 import threading
 import time
 from pathlib import Path
@@ -29,24 +28,12 @@ SCRIPTS = REPO / "backend" / "agent" / "scripts"
 _WRITE_MARKERS = ("adb", "fastboot", "spd_dump", "flashtool", "usb-power", "vbus")
 
 
-def _load(name: str, filename: str):
+def _load(name: str, filename: str | None = None):
+    filename = filename or f"{name}.py"
     path = SCRIPTS / name / filename
-    pkg = str(path.parent)
-    if pkg not in sys.path:
-        sys.path.insert(0, pkg)
+    # Intentionally do NOT put the package dir on sys.path — scripts must load
+    # under bare spec_from_file_location (stock flash inventory test posture).
     spec = importlib.util.spec_from_file_location(f"u6_{name}", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _load_client(family: str):
-    path = SCRIPTS / family / "_critical_section_client.py"
-    pkg = str(path.parent)
-    if pkg not in sys.path:
-        sys.path.insert(0, pkg)
-    spec = importlib.util.spec_from_file_location(f"u6_cs_{family}", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -71,12 +58,11 @@ def test_c11_capabilities_declare_critical_section_without_atomic_require(family
 
 
 def test_c11_client_legacy_agent_noop_without_required(family: str, monkeypatch):
-    client = _load_client(family)
+    mod = _load(family)
     monkeypatch.delenv("STP_CRITICAL_SECTION_REQUIRED", raising=False)
     monkeypatch.delenv("STP_CRITICAL_SECTION_SOCK", raising=False)
-    assert client.is_required() is False
-    assert client.request_enter(min_critical_section_seconds=1) is None
-    client.request_exit("any-rid")  # must not raise
+    assert mod._cs_request_enter(min_critical_section_seconds=1) is None
+    mod._cs_request_exit("any-rid")  # must not raise
 
 
 def _serve_one_shot(path: str, response: dict[str, Any], *, half_frame: bool = False):
@@ -112,7 +98,6 @@ def _serve_one_shot(path: str, response: dict[str, Any], *, half_frame: bool = F
                     conn.sendall(payload)
                 except OSError:
                     return
-                # Optionally read exit on same or new connection — keep simple.
                 del rest
 
     t = threading.Thread(target=_loop, daemon=True)
@@ -121,15 +106,15 @@ def _serve_one_shot(path: str, response: dict[str, Any], *, half_frame: bool = F
 
 
 def test_c11_enter_deny_fail_closed(family: str, tmp_path: Path, monkeypatch):
-    client = _load_client(family)
+    mod = _load(family)
     sock = str(tmp_path / "cs-deny.sock")
     server, state, thread = _serve_one_shot(
         sock, {"op": "deny", "request_id": "r-deny", "reason": "abort_already_pending"},
     )
     monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
     monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock)
-    with pytest.raises(client.CriticalSectionDenied) as ei:
-        client.request_enter(
+    with pytest.raises(mod.CriticalSectionDenied) as ei:
+        mod._cs_request_enter(
             min_critical_section_seconds=1, request_id="r-deny", step_key=family,
         )
     assert "abort_already_pending" in str(ei.value.reason) or ei.value.reason == "abort_already_pending"
@@ -140,16 +125,16 @@ def test_c11_enter_deny_fail_closed(family: str, tmp_path: Path, monkeypatch):
 
 
 def test_c11_enter_socket_gone_fail_closed(family: str, tmp_path: Path, monkeypatch):
-    client = _load_client(family)
+    mod = _load(family)
     monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
     monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", str(tmp_path / "missing.sock"))
-    with pytest.raises(client.CriticalSectionDenied) as ei:
-        client.request_enter(min_critical_section_seconds=1, request_id="r-gone")
+    with pytest.raises(mod.CriticalSectionDenied) as ei:
+        mod._cs_request_enter(min_critical_section_seconds=1, request_id="r-gone")
     assert "connect_failed" in ei.value.reason or "missing" in ei.value.reason
 
 
 def test_c11_enter_eof_half_frame_fail_closed(family: str, tmp_path: Path, monkeypatch):
-    client = _load_client(family)
+    mod = _load(family)
     sock = str(tmp_path / "cs-half.sock")
     # Half-frame: grant JSON without trailing newline, then close.
     server, _state, thread = _serve_one_shot(
@@ -159,8 +144,8 @@ def test_c11_enter_eof_half_frame_fail_closed(family: str, tmp_path: Path, monke
     )
     monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
     monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock)
-    with pytest.raises(client.CriticalSectionDenied) as ei:
-        client.request_enter(
+    with pytest.raises(mod.CriticalSectionDenied) as ei:
+        mod._cs_request_enter(
             min_critical_section_seconds=1, request_id="r-half", timeout_seconds=3,
         )
     assert ei.value.reason in ("incomplete_frame",) or "incomplete" in ei.value.reason
@@ -171,15 +156,15 @@ def test_c11_enter_eof_half_frame_fail_closed(family: str, tmp_path: Path, monke
 
 
 def test_c11_enter_request_id_mismatch_fail_closed(family: str, tmp_path: Path, monkeypatch):
-    client = _load_client(family)
+    mod = _load(family)
     sock = str(tmp_path / "cs-mismatch.sock")
     server, _state, thread = _serve_one_shot(
         sock, {"op": "grant", "request_id": "other-id", "D_atomic": time.time() + 60},
     )
     monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
     monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock)
-    with pytest.raises(client.CriticalSectionDenied) as ei:
-        client.request_enter(
+    with pytest.raises(mod.CriticalSectionDenied) as ei:
+        mod._cs_request_enter(
             min_critical_section_seconds=1, request_id="r-expected",
         )
     assert ei.value.reason == "request_id_mismatch"
@@ -191,12 +176,8 @@ def test_c11_enter_request_id_mismatch_fail_closed(family: str, tmp_path: Path, 
 
 def test_c11_enter_after_lock_before_write_and_exit(tmp_path: Path, monkeypatch):
     """BSL: enter only after host lock; deny ⇒ zero write markers."""
-    mod = _load("flash_firmware_unisoc_bsl", "flash_firmware_unisoc_bsl.py")
+    mod = _load("flash_firmware_unisoc_bsl")
     events: list[str] = []
-
-    class Progress:
-        def stamp(self, **kwargs):
-            events.append(f"stamp:{kwargs.get('stage')}")
 
     # Force REQUIRED + a live grant/exit server via Agent gate.
     http = _FakeHttp()
@@ -216,27 +197,19 @@ def test_c11_enter_after_lock_before_write_and_exit(tmp_path: Path, monkeypatch)
     def fake_release(fd, *, locked=True):
         events.append("lock-released")
 
-    def boom_write(*a, **k):
-        events.append("WRITE:" + str(a)[:80])
-        raise AssertionError("hardware write must not run before/without grant tests")
-
     monkeypatch.setattr(mod, "acquire_host_lock", fake_acquire)
     monkeypatch.setattr(mod, "_release_host_lock", fake_release)
 
     # Deny path: signal abort before enter so gate denies.
     gate.signal_abort(force=False)
-    with pytest.raises(Exception) as ei:
-        # Minimal call into enter helper directly with REQUIRED already set.
+    with pytest.raises(mod.CriticalSectionDenied):
         mod._cs_request_enter(
             min_critical_section_seconds=1,
             step_key="flash_firmware_unisoc_bsl",
             request_id="r-deny-path",
         )
-    assert "CriticalSectionDenied" in type(ei.value).__name__ or "denied" in str(ei.value).lower() or True
-    # Directer assertion via client:
-    client = _load_client("flash_firmware_unisoc_bsl")
-    with pytest.raises(client.CriticalSectionDenied):
-        client.request_enter(min_critical_section_seconds=1, request_id="r2")
+    with pytest.raises(mod.CriticalSectionDenied):
+        mod._cs_request_enter(min_critical_section_seconds=1, request_id="r2")
 
     gate.close()
 
@@ -246,12 +219,12 @@ def test_c11_enter_after_lock_before_write_and_exit(tmp_path: Path, monkeypatch)
     gate2.set_frozen_members([{"step_key": "flash", "timeout_seconds": 600}])
     sock2 = gate2.start_ipc_server(sock_dir=str(tmp_path))
     monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock2)
-    rid = client.request_enter(
+    rid = mod._cs_request_enter(
         min_critical_section_seconds=1, request_id="r-ok", step_key="flash",
     )
     assert rid == "r-ok"
     assert gate2.granted is True
-    client.request_exit(rid)
+    mod._cs_request_exit(rid)
     assert gate2.hardware_exited is True
     gate2.close()
 
@@ -379,10 +352,24 @@ def test_c11_uds_exit_op_matches_u5_implementation(tmp_path: Path, monkeypatch):
     try:
         resp = script_client_request_enter(sock, request_id="r-exit", min_critical_section_seconds=1)
         assert resp.get("op") == "grant"
-        client = _load_client("flash_firmware")
-        monkeypatch.setenv(client.ENV_REQUIRED, "1")
-        monkeypatch.setenv(client.ENV_SOCK, sock)
-        client.request_exit("r-exit")
+        mod = _load("flash_firmware")
+        monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
+        monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock)
+        mod._cs_request_exit("r-exit")
         assert gate.hardware_exited is True
     finally:
         gate.close()
+
+
+def test_c11_no_sibling_client_and_no_file_bootstrap():
+    """U6 scripts must not ship sibling client or __file__ import_bootstrap."""
+    for family in ("flash_firmware", "flash_firmware_unisoc", "flash_firmware_unisoc_bsl"):
+        assert not (SCRIPTS / family / "_critical_section_client.py").exists()
+        src = (SCRIPTS / family / f"{family}.py").read_text(encoding="utf-8")
+        assert "_PKG_DIR" not in src
+        assert "sys.path.insert" not in src
+        assert "_critical_section_client" not in src
+        # Bare collect must succeed without package dir on sys.path.
+        mod = _load(family)
+        assert callable(mod._cs_request_enter)
+        assert callable(mod._cs_request_exit)

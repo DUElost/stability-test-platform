@@ -428,30 +428,6 @@
       "tool_family": "flashtool_v6",
       "env_key": "STP_FLASH_TOOL_V6_DIR",
       "note": "STP_FLASH_TOOL_V6_DIR > A20 各 V5 候选的 selector 布局兄弟 > 族树相对 fallback；与 flash_firmware 的 A27 同优先级，两侧判据不得分叉（preflight 说在位而刷机步找不到＝假通过）。"
-    },
-    {
-      "id": "A29",
-      "role": "Flash MTK 包内 _critical_section_client import bootstrap",
-      "file": "backend/agent/scripts/flash_firmware/flash_firmware.py",
-      "locators": [{"type": "symbol", "name": "_PKG_DIR"}],
-      "kind": "import_bootstrap",
-      "note": "仅 sys.path.insert 包目录；真正 import 同级 _critical_section_client。非资源形态。"
-    },
-    {
-      "id": "A30",
-      "role": "Flash Unisoc 包内 _critical_section_client import bootstrap",
-      "file": "backend/agent/scripts/flash_firmware_unisoc/flash_firmware_unisoc.py",
-      "locators": [{"type": "symbol", "name": "_PKG_DIR"}],
-      "kind": "import_bootstrap",
-      "note": "同 A29；仅 sys.path.insert 包目录。"
-    },
-    {
-      "id": "A31",
-      "role": "Flash Unisoc BSL 包内 _critical_section_client import bootstrap",
-      "file": "backend/agent/scripts/flash_firmware_unisoc_bsl/flash_firmware_unisoc_bsl.py",
-      "locators": [{"type": "symbol", "name": "_PKG_DIR"}],
-      "kind": "import_bootstrap",
-      "note": "同 A29；仅 sys.path.insert 包目录。"
     }
   ]
 }
