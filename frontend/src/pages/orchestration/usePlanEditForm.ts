@@ -509,9 +509,11 @@ export function usePlanEditForm(planId: number | null) {
     barrier_max_wait_seconds: barrierMaxWaitSeconds,
     auto_archive_interval_seconds: autoArchiveIntervalSeconds,
     watcher_policy: watcherPolicy ? { ...watcherPolicy } : undefined,
+    project_key: projectKey.trim() || null,
     steps: buildStepsForApi(lifecycle),
   }), [
     lifecycle,
+    projectKey,
     patrolIntervalSeconds,
     timeoutSeconds,
     barrierTimeoutSeconds,

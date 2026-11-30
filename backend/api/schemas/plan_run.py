@@ -424,6 +424,10 @@ class PlanRunJobDetailOut(DeviceMatrixItem):
     last_progress_at: Optional[str] = None
     step_trace_count: int = 0
     artifact_count: int = 0
+    # ADR-0065 D5.1–D5.3 / #4206 U7：只读透出终态摘要布尔（来自 RUN_COMPLETE
+    # StepTrace.output.update）；缺省/不可解析时为 null。严禁写入 Minimap 7 字段。
+    completed_during_abort_drain: Optional[bool] = None
+    atomic_group_completed: Optional[bool] = None
 
 
 class PlanRunJobTraceItemOut(BaseModel):

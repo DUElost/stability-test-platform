@@ -1,0 +1,116 @@
+import { ALERT_BOX, TEXT } from '@/design-system/tokens';
+import { cn } from '@/lib/utils';
+import type { ProjectLogProfileProjection, ProjectLogProfileStatus } from '@/utils/api/types';
+
+const STATUS_BADGE_LABEL: Record<ProjectLogProfileStatus, string> = {
+  applied: '项目预设已应用',
+  not_applicable: '无 log_prepare 步骤',
+  skipped_unbound_plan: '未绑定项目 · 回退默认',
+  skipped_project_inactive: '项目未激活 · 回退默认',
+  skipped_empty_profile: '项目预设为空 · 回退默认',
+  skipped_device_mismatch: '设备项目不一致 · 安全回退',
+  pending_devices: '待定目标设备预估',
+};
+
+export interface ProjectLogProfileBannerProps {
+  profile: ProjectLogProfileProjection | null | undefined;
+  compact?: boolean;
+}
+
+export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLogProfileBannerProps) {
+  if (!profile || profile.status === 'not_applicable') return null;
+
+  const isMismatch = profile.status === 'skipped_device_mismatch';
+  const isInactive = profile.status === 'skipped_project_inactive';
+  const isApplied = profile.status === 'applied';
+  const projectLabel = profile.project_key
+    ? `${profile.project_key}${profile.log_profile_version != null ? `@v${profile.log_profile_version}` : ''}`
+    : null;
+  const effectiveKeys = Object.keys(profile.effective_profile ?? {});
+  const mismatch = profile.mismatch_summary;
+  const excludedIds = profile.excluded_serial_conflict_device_ids ?? [];
+  const evaluatedIds = profile.evaluated_device_ids ?? [];
+
+  const boxClass = isMismatch || isInactive
+    ? ALERT_BOX.warning
+    : isApplied
+      ? 'border border-info/40 bg-info/10 text-foreground'
+      : 'border bg-muted/30 text-foreground';
+
+  return (
+    <div
+      data-testid={isMismatch ? 'project-log-profile-mismatch' : 'project-log-profile-banner'}
+      data-status={profile.status}
+      className={cn(
+        'min-w-0 break-words rounded-lg px-3 text-xs',
+        compact ? 'py-1.5' : 'py-2',
+        boxClass,
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+        <span>{STATUS_BADGE_LABEL[profile.status] ?? profile.status}</span>
+        {projectLabel ? (
+          <span className="break-all font-mono text-[11px]" data-testid="project-log-profile-authority">
+            {projectLabel}
+          </span>
+        ) : null}
+      </div>
+
+      {isApplied ? (
+        <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
+          生效键：{effectiveKeys.length > 0 ? effectiveKeys.join(', ') : '无'}
+          {evaluatedIds.length > 0 ? ` · 校验设备 ${evaluatedIds.length} 台` : ''}
+        </p>
+      ) : null}
+
+      {profile.status === 'pending_devices' ? (
+        <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
+          仅在全部有效目标设备均归属 {profile.project_key ?? '绑定项目'} 时生效；混跑或含未映射设备时回退脚本默认与步骤覆写。
+        </p>
+      ) : null}
+
+      {isMismatch ? (
+        <div className="mt-1 space-y-0.5 text-[11px]">
+          <p>
+            已安全回退为脚本默认与步骤覆写，不应用 {profile.project_key ?? '绑定项目'} 日志预设：
+            {mismatch ? (
+              <>
+                {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
+                {mismatch.other_project_device_count > 0
+                  ? ` 归属其他项目设备 ${mismatch.other_project_device_count} 台（${mismatch.other_project_keys.join(', ') || '未知'}）`
+                  : ''}
+              </>
+            ) : ' 存在未映射或跨项目设备'}
+          </p>
+        </div>
+      ) : null}
+
+      {profile.status === 'skipped_unbound_plan' ? (
+        <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
+          Plan 未绑定项目，不从目标设备反推项目预设，沿用脚本默认与步骤覆写。
+        </p>
+      ) : null}
+
+      {isInactive ? (
+        <p className="mt-1 text-[11px]">
+          绑定项目非 ACTIVE USER 状态，项目日志预设未生效，已回退为脚本默认与步骤覆写。
+        </p>
+      ) : null}
+
+      {profile.status === 'skipped_empty_profile' ? (
+        <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
+          {profile.project_key ?? '绑定项目'} 尚未配置非空日志预设键，沿用脚本默认与步骤覆写。
+        </p>
+      ) : null}
+
+      {excludedIds.length > 0 ? (
+        <p
+          className={cn('mt-1 text-[11px]', TEXT.subtitle)}
+          data-testid="project-log-profile-excluded"
+        >
+          已剔除 #2649 序列号冲突设备 {excludedIds.length} 台（device_id: {excludedIds.join(', ')}），仅按其余 {evaluatedIds.length} 台有效设备判定项目一致性。
+        </p>
+      ) : null}
+    </div>
+  );
+}

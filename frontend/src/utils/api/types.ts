@@ -2280,6 +2280,8 @@ export interface PlanSnapshot {
   };
   steps: PlanSnapshotStep[];
   lifecycle?: PipelineLifecycle;
+  /** ADR-0067 D5：派发准入时按单一裁决冻结的项目日志预设快照（历史运行无此键）。 */
+  project_log_profile?: ProjectLogProfileProjection | null;
 }
 
 export interface PlanRunCapabilities {
@@ -2405,6 +2407,8 @@ export interface PlanRunPreview {
   total_steps: number;
   lifecycle: PipelineLifecycle;
   parameter_projection?: ParameterProjection;
+  /** ADR-0067 D3：预览期的项目日志预设判定与不匹配摘要。 */
+  project_log_profile?: ProjectLogProfileProjection | null;
   /** U2 指纹。U1 的 preview 响应可以没有这一键。 */
   confirmation_fingerprint?: string | null;
   /** #1356 / #3723 U6：派发前可疑设备提示（device_return_debt 等，不阻断）。 */
@@ -2898,6 +2902,10 @@ export interface PlanRunJobDetail extends DeviceMatrixItem {
   last_progress_at?: string | null;
   step_trace_count: number;
   artifact_count: number;
+  /** ADR-0065 D5 / #4206 U7：中止排空中纯原子交付成功落 COMPLETED。 */
+  completed_during_abort_drain?: boolean | null;
+  /** ADR-0065 D5 / #4206 U7：冻结 atomic_group 成员实证成功。 */
+  atomic_group_completed?: boolean | null;
 }
 
 export interface PlanRunJobTraceItem {

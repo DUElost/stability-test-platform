@@ -121,9 +121,24 @@ _LIB_1010_END_MARKER = "def result_paths() -> tuple[str, ...]:\n"
 
 _DISARM_1010_TO_109_HUNKS = (
     (
+        '''    device_serial,
+    detect_apk_flavor,
+    enable_exec_progress,''',
+        '''    device_serial,
+    enable_exec_progress,''',
+    ),
+    (
+        '''    param_or_env,
+    params,
+    parse_apk_flavor,
+    permission_model,''',
+        '''    param_or_env,
+    params,
+    permission_model,''',
+    ),
+    (
         '''    read_prefs_classified,
     read_r30_prefs_classified,
-    resolve_apk_flavor,
     stop_task,
     stop_task_r30,
     try_adb_root,
@@ -223,7 +238,11 @@ _DISARM_1010_TO_109_HUNKS = (
         "snap = _read_prefs_evidence()",
     ),
     (
-        '    apk_flavor = resolve_apk_flavor(cfg)\n',
+        '    apk_flavor = parse_apk_flavor(cfg)\n',
+        "",
+    ),
+    (
+        '        if apk_flavor == "auto":\n            apk_flavor = detect_apk_flavor(dumpsys_fn=adb_shell)\n',
         "",
     ),
     (

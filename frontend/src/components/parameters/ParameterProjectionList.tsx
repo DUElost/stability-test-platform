@@ -1,6 +1,7 @@
 import { TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import { MeaningHelpTooltip } from '@/components/parameters/MeaningHelpTooltip';
+import { ProjectLogProfileBanner } from '@/components/parameters/ProjectLogProfileBanner';
 import type {
   ParameterItem,
   ParameterProjection,
@@ -28,6 +29,8 @@ export interface ParameterProjectionListProps {
   projection: ParameterProjection | null | undefined;
   /** 投影失败。缺响应与出错都不展示原始参数。 */
   unavailable?: boolean;
+  /** 外层已显式渲染项目日志预设横幅时关闭内嵌重复横幅。 */
+  showProjectLogProfileBanner?: boolean;
 }
 
 function shownValue(item: ParameterItem): string {
@@ -49,7 +52,7 @@ function ItemRow({ item, layer }: { item: ParameterItem; layer: string }) {
         <span>{item.label}</span>
         <MeaningHelpTooltip label={item.label} meaning={item.meaning} />
       </div>
-      <dl className="mt-1 grid gap-1 sm:grid-cols-2">
+      <dl className="mt-1 grid min-w-0 gap-1 sm:grid-cols-2 [&>*]:min-w-0">
         <div>
           <dt className={TEXT.subtitle}>值 / 状态</dt>
           <dd data-testid="parameter-value">{shownValue(item)}</dd>
@@ -57,7 +60,23 @@ function ItemRow({ item, layer }: { item: ParameterItem; layer: string }) {
         </div>
         <div>
           <dt className={TEXT.subtitle}>来源 / 层</dt>
-          <dd>{source}</dd>
+          <dd className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={cn(
+                item.source === 'project_preset'
+                  ? 'inline-flex items-center rounded bg-info/15 px-1.5 py-0.5 text-[10px] font-medium text-info'
+                  : undefined,
+              )}
+              data-testid={item.source === 'project_preset' ? 'parameter-source-project-preset' : undefined}
+            >
+              {source}
+            </span>
+            {item.authority ? (
+              <span className={cn('break-all font-mono text-[10px]', TEXT.subtitle)} data-testid="parameter-authority">
+                {item.authority}
+              </span>
+            ) : null}
+          </dd>
           <dd>{layer}</dd>
         </div>
       </dl>
@@ -96,6 +115,7 @@ function ItemGroup({
 export function ParameterProjectionList({
   projection,
   unavailable = false,
+  showProjectLogProfileBanner = true,
 }: ParameterProjectionListProps) {
   if (unavailable || !projection) {
     return (
@@ -113,11 +133,18 @@ export function ParameterProjectionList({
   const layer = projection.layer;
 
   return (
-    <div data-testid="parameter-projection-list">
+    <div className="min-w-0" data-testid="parameter-projection-list">
       <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
         <span className="font-medium">参数清单</span>
         <span data-testid="parameter-layer">{layer}</span>
       </div>
+      {showProjectLogProfileBanner &&
+      projection.project_log_profile &&
+      projection.project_log_profile.status !== 'not_applicable' ? (
+        <div className="px-3 pb-2">
+          <ProjectLogProfileBanner profile={projection.project_log_profile} compact />
+        </div>
+      ) : null}
       <div data-testid="parameter-plan-settings">
         <ItemGroup title="计划设置" items={projection.plan_settings} layer={layer} />
       </div>

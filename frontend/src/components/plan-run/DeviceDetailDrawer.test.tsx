@@ -639,3 +639,56 @@ describe('DeviceDetailDrawer — finishing 投影 (#4206 U3)', () => {
     expect(screen.queryByText('收尾截止')).toBeNull();
   });
 });
+
+describe('DeviceDetailDrawer — 终态细节徽章 (#4206 U7)', () => {
+  it('shows drain/atomic badges distinct from COMPLETED/ABORTED main status', () => {
+    render_(
+      <DeviceDetailDrawer
+        device={{
+          ...makeDevice({
+            job_status: 'COMPLETED',
+            ui_status: 'completed',
+            job_exec_status: 'completed',
+            current_stage: 'done',
+          }),
+          plan_run_id: 1,
+          step_trace_count: 3,
+          artifact_count: 0,
+          completed_during_abort_drain: true,
+          atomic_group_completed: true,
+        }}
+        {...handlers}
+      />,
+    );
+    expect(screen.getByText('完成')).toBeInTheDocument();
+    expect(screen.getByTestId('device-drawer-completed-during-abort-drain')).toHaveTextContent(
+      '中止排空中完成',
+    );
+    expect(screen.getByTestId('device-drawer-atomic-group-completed')).toHaveTextContent(
+      '原子组已交付',
+    );
+  });
+
+  it('hides terminal detail badges when flags are absent or false', () => {
+    render_(
+      <DeviceDetailDrawer
+        device={{
+          ...makeDevice({
+            job_status: 'ABORTED',
+            ui_status: 'aborted',
+            job_exec_status: 'aborted',
+            current_stage: 'done',
+          }),
+          plan_run_id: 1,
+          step_trace_count: 1,
+          artifact_count: 0,
+          completed_during_abort_drain: false,
+          atomic_group_completed: null,
+        }}
+        {...handlers}
+      />,
+    );
+    expect(screen.queryByTestId('device-drawer-completed-during-abort-drain')).toBeNull();
+    expect(screen.queryByTestId('device-drawer-atomic-group-completed')).toBeNull();
+  });
+});
