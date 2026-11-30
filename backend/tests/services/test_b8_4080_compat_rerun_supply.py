@@ -533,3 +533,124 @@ def test_partial_assembly_after_failed_supply(route_env):
     assert assembled["is_partial"] is True
     assert [item["dle_id"] for item in assembled["missing_items"]] == [b_id]
     assert {rec["dle_id"] for rec in assembled["source_records"]} == {a_id}
+
+
+def test_steady_state_closed_round_and_verified_rep_supplies_non_rep_end_to_end(
+    route_env, monkeypatch,
+):
+    """真实稳态：FINAL 已关闭 + 代表已 VERIFIED（无假 SUPPLEMENT），经真实 Agent 路由供给非代表并完成装配。"""
+    client, factory, root, admin_headers = route_env
+    agent_secret = "steady-state-agent-secret"
+    monkeypatch.setenv("AGENT_SECRET", agent_secret)
+    agent_headers = {"X-Agent-Secret": agent_secret}
+
+    # keep_i4=False：仅已关闭的 FINAL 轮，不造人工未闭 SUPPLEMENT 轮。
+    run_id, a_id, b_id, _agent_root = _seed_agent_only(factory, root, keep_i4=False)
+
+    # G6 代表 A 已完成上送并 VERIFIED；此时在途保护集为空。
+    with factory() as db:
+        assert g6.ensure_partition_publications(db, plan_run_id=run_id, platform=PLATFORM) == 1
+        db.commit()
+        task = g6.list_agent_tasks(db, host_id=HOST)[0]
+        src_a = Path(task["local_path"])
+        dest_a = root / task["destination_rel_path"]
+        copytree_no_symlinks(src_a, dest_a, dest_root=root)
+        checksum_a, size_a = dir_sha256_and_size(src_a)
+        g6.record_agent_receipt(
+            db,
+            publication_id=int(task["publication_id"]),
+            host_id=HOST,
+            dle_id=task["dle_id"],
+            destination_rel_path=task["destination_rel_path"],
+            state=facts.PUBLICATION_STATE_VERIFIED,
+            checksum=checksum_a,
+            size_bytes=size_a,
+            attempts=1,
+        )
+        db.commit()
+        assert facts.list_material_protected_run_ids(db, run_ids=[run_id]) == set()
+
+    # 1. Owner 发起供给：不得因无未闭轮次误报 SUPPLY_OUTSIDE_I4，且只登记非代表 B。
+    resp = _request_supply(
+        client, admin_headers, run_id,
+        request_key="steady-state-e2e", delivery_version_no=1, platform=PLATFORM,
+    )
+    assert resp.status_code == 200, resp.text
+    supply_data = resp.json()["data"]
+    assert supply_data["status"] == facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY
+    assert supply_data["created_count"] == 1
+    assert [item["dle_id"] for item in supply_data["supplies"]] == [b_id]
+
+    # 写入 PENDING 供给行后，run 立即进入 I4 保护位，阻止清理器回收。
+    with factory() as db:
+        assert facts.list_material_protected_run_ids(db, run_ids=[run_id]) == {run_id}
+
+    # 2. Agent 经真实 HTTP 轮询待办 → 纯字节复制 → 真实 HTTP 回执置 VERIFIED。
+    poll = client.get(
+        "/api/v1/agent/compat-rerun-supplies",
+        params={"host_id": HOST, "limit": 50},
+        headers=agent_headers,
+    )
+    assert poll.status_code == 200, poll.text
+    agent_tasks = poll.json()["data"]["supplies"]
+    assert [t["dle_id"] for t in agent_tasks] == [b_id]
+    b_task = agent_tasks[0]
+
+    src_b = Path(b_task["local_path"])
+    dest_b = root / b_task["destination_rel_path"]
+    copytree_no_symlinks(src_b, dest_b, dest_root=root / "compat_reruns")
+    checksum_b, size_b = dir_sha256_and_size(dest_b)
+
+    receipt_resp = client.post(
+        f"/api/v1/agent/compat-rerun-supplies/{b_task['supply_id']}/receipt",
+        json={
+            "host_id": HOST,
+            "dle_id": b_id,
+            "destination_rel_path": b_task["destination_rel_path"],
+            "state": facts.SUPPLY_STATE_VERIFIED,
+            "checksum": checksum_b,
+            "size_bytes": size_b,
+            "attempts": 1,
+        },
+        headers=agent_headers,
+    )
+    assert receipt_resp.status_code == 200, receipt_resp.text
+    assert receipt_resp.json()["data"]["state"] == facts.SUPPLY_STATE_VERIFIED
+
+    # 3. 同 request_key 触发最终装配：A 取中心代表证据，B 取本次供给副本，全量覆盖。
+    assembled = _trigger(
+        client, admin_headers, run_id,
+        request_key="steady-state-e2e", delivery_version_no=1,
+    )
+    rerun = assembled["rerun"]
+    assert assembled["replayed"] is False
+    assert rerun["status"] == facts.COMPAT_RERUN_STATUS_COMPLETED
+    assert rerun["is_partial"] is False
+    assert rerun["missing_items"] == []
+    by_dle = {rec["dle_id"]: rec["source_kind"] for rec in rerun["source_records"]}
+    assert by_dle == {
+        a_id: "center_evidence_verified",
+        b_id: "compat_supply_verified",
+    }
+    rows = _read_report(rerun["merge_xls_path"])
+    assert len(rows) == 1 and rows[0]["Count"] == 2 and rows[0]["Path"] != ""
+
+
+def test_supply_rejects_when_all_missing_local_originals_are_pruned(route_env):
+    """缺中心副本的发生已全部 PRUNED 时拒绝建单，且不遗留空 CompatRerun 行。"""
+    client, factory, root, admin_headers = route_env
+    run_id, a_id, b_id, _agent_root = _seed_agent_only(factory, root, keep_i4=False)
+
+    with factory() as db:
+        for dle_id in (a_id, b_id):
+            row = db.get(DeviceLogEvent, uuid.UUID(dle_id))
+            row.state = "PRUNED"
+        db.commit()
+
+    resp = _request_supply(
+        client, admin_headers, run_id,
+        request_key="all-pruned-outside-i4", delivery_version_no=1, platform=PLATFORM,
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "SUPPLY_OUTSIDE_I4"
+    assert _copy_ledger(factory, run_id, request_key="all-pruned-outside-i4") is None

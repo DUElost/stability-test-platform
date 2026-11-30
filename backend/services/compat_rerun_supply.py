@@ -205,18 +205,25 @@ def resolve_supply_destination(
     return candidate
 
 
-def _is_agent_local_only(db: Session, *, dle: DeviceLogEvent, plan_run_id: int, platform: str) -> bool:
-    """仅 Agent 持有：非 PRUNED、无 remote_path、无 VERIFIED 中心证据、无 spill。"""
-    if str(dle.state or "").upper() == "PRUNED":
-        return False
+def _has_center_copy(
+    db: Session, *, dle: DeviceLogEvent, plan_run_id: int, platform: str,
+) -> bool:
+    """中心是否已持有可用副本（remote_path / spill 台账 / 已 VERIFIED 代表证据）。"""
     if dle.remote_path:
-        return False
+        return True
     if facts.get_spill_ledger(db, dle_id=dle.id) is not None:
-        return False
+        return True
     pub = facts.find_verified_publication_for_dle(
         db, plan_run_id=plan_run_id, dle_id=dle.id, platform=platform,
     )
-    return pub is None
+    return pub is not None
+
+
+def _is_agent_local_only(db: Session, *, dle: DeviceLogEvent, plan_run_id: int, platform: str) -> bool:
+    """仅 Agent 持有：非 PRUNED，且中心无 remote_path / spill / VERIFIED 证据。"""
+    if str(dle.state or "").upper() == "PRUNED":
+        return False
+    return not _has_center_copy(db, dle=dle, plan_run_id=plan_run_id, platform=platform)
 
 
 def request_compat_rerun_supply(
@@ -259,16 +266,6 @@ def request_compat_rerun_supply(
     if delivery is None:
         raise CompatRerunSupplyError(404, "delivery version not found", code="SUPPLY_VERSION_NOT_FOUND")
 
-    protected = facts.list_material_protected_run_ids(db, run_ids=[plan_run_id])
-    # 首次登记前若尚无在途供给/发布，允许以「未关闭 SUPPLEMENT/FINAL 或在途发布」
-    # 之外的 LOCAL 原件发起；但签约定的 I4 门必须成立——测试与生产须保持保护位。
-    if plan_run_id not in protected:
-        raise CompatRerunSupplyError(
-            409,
-            "plan run is outside I4 material protection; refuse supply",
-            code="SUPPLY_OUTSIDE_I4",
-        )
-
     locked = facts.get_compat_rerun_for_update(
         db, plan_run_id=plan_run_id, platform=plat, request_key=key,
     )
@@ -297,46 +294,27 @@ def request_compat_rerun_supply(
                 "request_key bound to another delivery version",
                 code="SUPPLY_VERSION_BOUND",
             )
-        rerun = locked
+        if locked.status not in {
+            facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY,
+            facts.COMPAT_RERUN_STATUS_FAILED,
+            facts.COMPAT_RERUN_STATUS_PENDING,
+        }:
+            if locked.status == facts.COMPAT_RERUN_STATUS_RUNNING:
+                raise CompatRerunSupplyError(
+                    409, "compat rerun is currently running", code="SUPPLY_RERUN_BUSY",
+                )
+            raise CompatRerunSupplyError(
+                409, f"compat rerun status {locked.status} refuses supply", code="SUPPLY_RERUN_STATE",
+            )
+        existing_supplies = facts.list_compat_rerun_supplies(
+            db, compat_rerun_id=int(locked.id),
+        )
     else:
         if compat_rerun_id is not None:
             raise CompatRerunSupplyError(
                 404, "compat_rerun_id not found for request_key", code="SUPPLY_RERUN_NOT_FOUND",
             )
-        rerun = facts.record_compat_rerun(
-            db,
-            plan_run_id=plan_run_id,
-            platform=plat,
-            request_key=key,
-            requested_by=requested_by,
-            source_delivery_version_id=delivery.id,
-            source_delivery_version_no=delivery.version_no,
-        )
-        facts.update_compat_rerun(
-            db,
-            row=rerun,
-            status=facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY,
-            source_delivery_version_id=delivery.id,
-            source_delivery_version_no=delivery.version_no,
-        )
-
-    if rerun.status not in {
-        facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY,
-        facts.COMPAT_RERUN_STATUS_FAILED,
-        facts.COMPAT_RERUN_STATUS_PENDING,
-    }:
-        if rerun.status == facts.COMPAT_RERUN_STATUS_RUNNING:
-            raise CompatRerunSupplyError(
-                409, "compat rerun is currently running", code="SUPPLY_RERUN_BUSY",
-            )
-        raise CompatRerunSupplyError(
-            409, f"compat rerun status {rerun.status} refuses supply", code="SUPPLY_RERUN_STATE",
-        )
-
-    if rerun.status != facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY:
-        facts.update_compat_rerun(
-            db, row=rerun, status=facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY, error=None,
-        )
+        existing_supplies = []
 
     root_plan_run_id = int(plan_run.root_plan_run_id or plan_run.id)
     issue_ids = [int(i) for i in (delivery.issue_ids or [])]
@@ -350,6 +328,7 @@ def request_compat_rerun_supply(
     )
     wanted = {str(x) for x in (dle_ids or [])} if dle_ids is not None else None
     candidates: list[DeviceLogEvent] = []
+    saw_pruned_missing = False
     seen: set[str] = set()
     for _occ, dle in pairs:
         key_id = str(dle.id)
@@ -358,11 +337,25 @@ def request_compat_rerun_supply(
         seen.add(key_id)
         if wanted is not None and key_id not in wanted:
             continue
+        if _has_center_copy(db, dle=dle, plan_run_id=plan_run_id, platform=plat):
+            continue
+        if str(dle.state or "").upper() == "PRUNED":
+            saw_pruned_missing = True
+            continue
         if not dle.host_id or not dle.local_path:
             continue
-        if not _is_agent_local_only(db, dle=dle, plan_run_id=plan_run_id, platform=plat):
-            continue
         candidates.append(dle)
+
+    # 稳态 run 的 FINAL 轮已关闭且 G6 代表已全部 VERIFIED，首次发起前在途保护集为空；
+    # 本地原件仍受 D11/I4 保护的事实由 PlanRun 未清理 + 候选 DLE.state != PRUNED 表达，
+    # 写入 PENDING 供给行后自动加入 list_material_protected_run_ids 阻止回收。
+    # 若缺中心副本的发生已全部 PRUNED（且非既有供给重放），则确属超出本地保护期，拒绝建单。
+    if not candidates and not existing_supplies and saw_pruned_missing:
+        raise CompatRerunSupplyError(
+            409,
+            "all missing agent-local originals are PRUNED; outside I4 local protection",
+            code="SUPPLY_OUTSIDE_I4",
+        )
 
     if len(candidates) > max_events():
         raise CompatRerunSupplyError(
@@ -386,6 +379,30 @@ def request_compat_rerun_supply(
             409,
             f"supply exceeds max batch bytes ({batch_bytes} > {max_batch_bytes()})",
             code="SUPPLY_BATCH_TOO_LARGE",
+        )
+
+    if locked is not None:
+        rerun = locked
+        if rerun.status != facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY:
+            facts.update_compat_rerun(
+                db, row=rerun, status=facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY, error=None,
+            )
+    else:
+        rerun = facts.record_compat_rerun(
+            db,
+            plan_run_id=plan_run_id,
+            platform=plat,
+            request_key=key,
+            requested_by=requested_by,
+            source_delivery_version_id=delivery.id,
+            source_delivery_version_no=delivery.version_no,
+        )
+        facts.update_compat_rerun(
+            db,
+            row=rerun,
+            status=facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY,
+            source_delivery_version_id=delivery.id,
+            source_delivery_version_no=delivery.version_no,
         )
 
     created: list[CompatRerunSupply] = []
