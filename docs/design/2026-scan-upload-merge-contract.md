@@ -22,6 +22,8 @@ Phase A–D 尚未实施。以下执行契约继续描述当前实现；切换�
 
 ## 控制面 merge
 
+> **决策已变更、实现待切换（2026-11-30，#4280）**：[ADR-0032 v1.2 D11](../adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md) 与 [ADR-0062 v2.1 D6A](../adr/ADR-0062-device-log-dedup-before-upload.md) 已废止「UNISOC 控制面 merge = MTK `start_log_scan -merge_files_list`」。UNISOC 分区（含 `CURRENT`）的目标形态是控制面以已发布的 Scan-Result-GT `scan_result.py -d` 产出 legacy merge xls；MTK 分区不变。本节下文描述的是实现批次落地前的现行代码行为，实施者不得把本节当作 UNISOC 工具归属的依据；实现批次合入时必须同步改写本节。
+
 `backend/services/dedup_scan.py:run_merge_sync` 读取中心存储 `dedup/`：
 
 1. `scan_tool_supports_merge_files_list()` 运行一次 `start_log_scan.py -h` 并缓存结果；
