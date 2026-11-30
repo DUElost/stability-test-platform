@@ -762,7 +762,7 @@ class TestHostListMountProjectionAndDynamicSortSnapshotQ4:
                     db_session,
                     host_id=f"{prefix}-{idx}",
                     name=f"CpuNode-{prefix}-{idx}",
-                    ip=f"10.77.1.{10 + idx + (int(uuid4().hex[:2], 16) % 150)}",
+                    ip=f"10.77.1.{10 + idx}",
                     status="ONLINE",
                     extra={"cpu_load": cpu, "agent_installed": True},
                 )

@@ -122,6 +122,7 @@ async def test_build_recovery_job_payload_marks_teardown_resumed():
         host_id="172-21-15-98",
         status="UNKNOWN",
         pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+        negotiated_capabilities=None,
         started_at=now - timedelta(hours=24),
         execution_state="EXECUTING_DISARM",
         disarm_guard={"phase": "execute", "step_id": "powercycle_disarm", "seq": 329},
