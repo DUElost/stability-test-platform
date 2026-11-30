@@ -51,6 +51,9 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
 - `./scripts/project_python.sh tools/dev/env_inventory.py --write` 已刷新
   `docs/development/environment-variables.md`。
 - 门禁：本地 `run_gates.py check:quick`（见 PR Verification）；required CI 以本 PR 为准。
+- `CompatRerunSupplyRequestOut` / `CompatRerunSupplyItemOut` 已登记 `_MODEL_PAIRS`
+  （对拍 `CompatRerunSupplyRequestPayload` / `CompatRerunSupplyItem`）；
+  `tests/test_api_response_shape_contract.py::test_typed_endpoints_are_registered_or_reasoned`。
 - 未执行：生产实机 Agent 真机复制与多 host 并发供给。
 
 ## Revisit
