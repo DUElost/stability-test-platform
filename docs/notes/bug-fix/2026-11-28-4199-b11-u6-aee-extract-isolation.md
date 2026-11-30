@@ -4,7 +4,8 @@ Status: implemented
 Class: bug-fix
 
 检索词：B11-U6、aee_extract、隔离解包、归属绑定、chmod 000、
-`safe_rmtree_no_follow`、#4199 v1.3、#4236 补充复核、#4174。
+`safe_rmtree_no_follow`、`assert_no_symlinks`、嵌套不可进入、#4199 v1.3、
+#4236 补充复核、#4242 第 1 轮复核、#4174。
 
 ## Decision
 
@@ -27,6 +28,15 @@ Class: bug-fix
    使用，避免 `chmod 000` 清理 `PermissionError` 覆盖 502，且绝不跟随 symlink 改
    外部权限或删外部目标。
 
+**第 1 轮复核增量（PR #4242）**：闭合「仅嵌套子目录 mode `000`、顶层
+`__exp_main.txt` 合法」绕过。`assert_no_symlinks` 弃用 `Path.rglob`（对不可进入
+子树静默跳过），改用 `os.walk(..., followlinks=False, onerror=…)`，任意层级
+symlink 或 `OSError`/`PermissionError` 均 fail-closed 为 `EvidenceLayoutError`。
+U3 `ensure_dec_for_entry` 对 `copytree` / 终检失败调用 `safe_rmtree_no_follow(dest_dec)`
+并收口 `JiraHandoffError(502, "handoff_dec_extract_failed", …)`，禁止半成品
+`.DEC` 被 `_find_dec_exp_main` 二次快路径误认。补独立反例单测（不与外层
+`.DEC` mode `000` 绑定）。
+
 保持：全局补解锁上限 = 1、原件零污染、零新依赖 / 零迁移、不改 `tool_manifest.json`。
 
 ## Alternatives
@@ -34,8 +44,7 @@ Class: bug-fix
 - **继续原地解包 + 加强 purge**：否决。补充复核已证明超时路径绕过 purge、嵌套
   `.DEC` 不被顶层 `glob("*.DEC")` 命中；隔离解包从根上消除泄漏面。
 - **仅在 `assert_no_symlinks` 包 `OSError`**：否决。`pathlib.rglob` 对 mode 000
-  目录会静默返回空，权限失败发生在后续 `is_file`/`lstat`；必须在
-  `resolve_valid_aee_extract_exp_main` 全路径收口。
+  目录会静默返回空；必须改用不吞错误的遍历。
 - **把非阻塞观察 #4（既有 DEC 内容门禁 / 控制字节 / 体积上限）扩成门禁**：否决
   （#4199 §6）。
 
@@ -44,6 +53,8 @@ Class: bug-fix
 - `scripts/run_pytest.py backend/tests/services/test_jira_handoff_b11_u3.py backend/tests/api/test_jira_handoff_api.py backend/agent/tests/test_b11_u4_evidence_dec.py backend/agent/tests/test_b8_g6_evidence_uploader.py backend/tests/api/test_b8_g6_r5_agent_receipt_recovery.py -q`
 - `scripts/run_gates.py check:quick`
 - `tools/dev/check-internal-ip-leak.py --check`
+
+第 1 轮复核增量本地验证结果见本 PR 回复（提交 SHA + 上述三条命令出口）。
 
 ## Revisit
 

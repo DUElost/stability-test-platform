@@ -386,13 +386,43 @@ def dir_sha256_and_size(root: Path | str) -> tuple[str, int]:
 
 
 def assert_no_symlinks(root: Path | str) -> None:
-    """事件目录必须是普通目录树；任何 symlink 都拒绝（证据边界）。"""
-    base = Path(root)
-    if base.is_symlink():
+    """事件目录必须是普通目录树；任何 symlink 或不可进入/不可读项都拒绝。
+
+    不用 ``Path.rglob``：它对 mode ``000`` 子目录静默跳过、不抛
+    ``PermissionError``，会让顶层 ``__exp_main.txt`` 合法时的嵌套不可读子树
+    误通过核验（#4199 v1.3 B11-U6 第 1 轮复核）。改用 ``os.walk`` +
+    ``onerror`` fail-closed。
+    """
+    base = os.fspath(root)
+
+    def _fail(path: str, exc: BaseException) -> None:
+        raise EvidenceLayoutError(
+            f"unreadable path under event dir (fail-closed): {path}: {exc}"
+        ) from exc
+
+    try:
+        st = os.lstat(base)
+    except OSError as exc:
+        _fail(base, exc)
+    if stat.S_ISLNK(st.st_mode):
         raise EvidenceLayoutError(f"symlink not allowed: {base}")
-    for entry in base.rglob("*"):
-        if entry.is_symlink():
-            raise EvidenceLayoutError(f"symlink not allowed under event dir: {entry}")
+
+    def _onerror(err: OSError) -> None:
+        _fail(getattr(err, "filename", None) or base, err)
+
+    for dirpath, dirnames, filenames in os.walk(
+        base, topdown=True, followlinks=False, onerror=_onerror
+    ):
+        for name in (*dirnames, *filenames):
+            path = os.path.join(dirpath, name)
+            try:
+                entry_st = os.lstat(path)
+            except OSError as exc:
+                _fail(path, exc)
+            if stat.S_ISLNK(entry_st.st_mode):
+                raise EvidenceLayoutError(
+                    f"symlink not allowed under event dir: {path}"
+                )
 
 
 def ensure_dir_under_root(root: Path | str, parts: tuple[str, ...] | list[str]) -> Path:

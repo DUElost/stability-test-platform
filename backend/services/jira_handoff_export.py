@@ -570,15 +570,30 @@ def ensure_dec_for_entry(
                     code="handoff_export_overwrite_rejected",
                     detail=f".DEC destination already exists unexpectedly: {dest_dec}",
                 )
-            shutil.copytree(dec_src, dest_dec, symlinks=False)
-            final = dest_dec / "__exp_main.txt"
-            if not final.is_file() or final.is_symlink():
+            try:
+                shutil.copytree(dec_src, dest_dec, symlinks=False)
+                final = dest_dec / "__exp_main.txt"
+                if not final.is_file() or final.is_symlink():
+                    raise JiraHandoffError(
+                        status_code=502,
+                        code="handoff_dec_extract_failed",
+                        detail="copied .DEC is missing readable __exp_main.txt",
+                    )
+                return final
+            except JiraHandoffError:
+                # 终检失败也不得留下可被 _find_dec_exp_main 快路径误认的半成品 .DEC。
+                safe_rmtree_no_follow(dest_dec)
+                raise
+            except OSError as exc:
+                # copytree 中途失败（含嵌套不可读子树）时清半成品，收口为 502。
+                safe_rmtree_no_follow(dest_dec)
                 raise JiraHandoffError(
                     status_code=502,
                     code="handoff_dec_extract_failed",
-                    detail="copied .DEC is missing readable __exp_main.txt",
-                )
-            return final
+                    detail=(
+                        f"aee_extract failed copying .DEC for {dbg.name}: {exc}"
+                    ),
+                ) from exc
         finally:
             # 不得让 chmod 000 半成品的清理 PermissionError 覆盖 502（#4199 v1.3 B11-U6）。
             safe_rmtree_no_follow(work)

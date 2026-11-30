@@ -752,3 +752,70 @@ def test_b11_u6_u3_chmod_000_fail_closed_and_cleanup_no_follow_symlink(
             import shutil
 
             shutil.rmtree(probe, ignore_errors=True)
+
+
+def test_b11_u6_u3_nested_only_chmod_000_fail_closed_no_fast_path_residue(
+    tmp_path, monkeypatch,
+):
+    """仅嵌套子目录 mode 000、顶层 __exp_main 合法 → 502+rc；无半成品；二次调用仍补解失败。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 下 chmod 000 不触发 PermissionError")
+
+    storage = tmp_path / "center"
+    export_root = tmp_path / "export"
+    export_root.mkdir()
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_EXPORT_ROOT", str(export_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX", "/home/jxtinno/sonic_tinno")
+    reset_export_runtime_state_for_tests()
+
+    locked_dirs: list[Path] = []
+    calls = {"n": 0}
+
+    def _run(cmd, cwd=None, capture_output=True, timeout=None, check=False):  # noqa: ARG001
+        calls["n"] += 1
+        work = Path(cwd)
+        dbg = Path(cmd[-1])
+        dec = work / f"{dbg.name}.DEC"
+        dec.mkdir(parents=True, exist_ok=True)
+        # 顶层 __exp_main 合法；仅嵌套子目录不可进入（不锁外层 .DEC）。
+        (dec / "__exp_main.txt").write_text("Exception Class: JE\n", encoding="utf-8")
+        nested = dec / "nested"
+        nested.mkdir()
+        (nested / "inner.txt").write_text("locked\n", encoding="utf-8")
+        os.chmod(nested, 0o000)
+        locked_dirs.append(nested)
+        return _FakeProc(255)
+
+    tool = tmp_path / "fake_aee_extract_u6_nested"
+    tool.write_text("#!/bin/true\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setattr("backend.services.jira_handoff_export.subprocess.run", _run)
+
+    _, _, _, evidence_dir = _seed_frozen_manifest(
+        storage, handoff_id="hf_u6_nested_chmod000",
+    )
+    try:
+        with pytest.raises(JiraHandoffError) as ei:
+            ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+        assert ei.value.status_code == 502
+        assert ei.value.code == "handoff_dec_extract_failed"
+        assert "rc=255" in str(ei.value.detail)
+        assert not any(evidence_dir.glob("*.DEC"))
+        assert calls["n"] == 1
+
+        with pytest.raises(JiraHandoffError) as ei2:
+            ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+        assert ei2.value.status_code == 502
+        assert ei2.value.code == "handoff_dec_extract_failed"
+        assert "rc=255" in str(ei2.value.detail)
+        # 第二次不得命中 _find_dec_exp_main 快路径；须再次触发补解并失败。
+        assert calls["n"] == 2
+        assert not any(evidence_dir.glob("*.DEC"))
+    finally:
+        for path in locked_dirs:
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        reset_export_runtime_state_for_tests()

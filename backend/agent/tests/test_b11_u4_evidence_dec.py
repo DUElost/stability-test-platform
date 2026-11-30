@@ -652,3 +652,49 @@ def test_b11_u6_u4_chmod_000_fail_closed_and_cleanup_no_follow_symlink(
             os.chmod(locked, 0o700)
         if probe.exists():
             shutil.rmtree(probe, ignore_errors=True)
+
+
+def test_b11_u6_u4_nested_only_chmod_000_fail_closed_no_dest_residue(
+    env, tmp_path, monkeypatch,
+):
+    """仅嵌套子目录 mode 000、顶层 __exp_main 合法 → EvidenceLayoutError；dest 无 .DEC 残留。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 下 chmod 000 不触发 PermissionError")
+
+    uploader, local_root, log_root = env
+    event = _event_dir(local_root)
+    before = dir_sha256_and_size(event)
+    locked_dirs: list[Path] = []
+
+    def builder(work: Path, dbg: Path):
+        dec = work / f"{dbg.name}.DEC"
+        dec.mkdir(parents=True, exist_ok=True)
+        (dec / EXP_MAIN_NAME).write_bytes(DEC_BODY)
+        nested = dec / "nested"
+        nested.mkdir()
+        (nested / "inner.txt").write_bytes(b"locked\n")
+        os.chmod(nested, 0o000)
+        locked_dirs.append(nested)
+        return _FakeExtractProc(255)
+
+    tool = _install_u6_fake_extract(monkeypatch, tmp_path, rc=255, builder=builder)
+    try:
+        with pytest.raises(EvidenceLayoutError):
+            EvidenceUploader._unpack_dbg_in_place(event / "main.dbg", tool)
+        assert not any(event.glob("*.DEC"))
+        assert dir_sha256_and_size(event) == before
+
+        calls = _capture_posts(monkeypatch)
+        uploader._upload(_task(event))
+        dest = log_root / f"evidence/42_{FOLDER}/{SERIAL}/{EVENT}"
+        assert dest.is_dir()
+        assert list_dec_exp_mains(dest) == []
+        assert not any(dest.glob("*.DEC"))
+        assert dir_sha256_and_size(event) == before
+        assert calls[-1]["state"] == "VERIFIED"
+    finally:
+        for path in locked_dirs:
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
