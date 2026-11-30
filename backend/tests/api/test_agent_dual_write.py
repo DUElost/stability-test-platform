@@ -3283,6 +3283,199 @@ async def test_recovery_sync_unknown_same_instance_noop_and_clears_ended_at():
 
 
 @pytest.mark.asyncio(loop_scope="module")
+async def test_recovery_sync_unknown_same_instance_liveness_exhausted_triggers_cleanup():
+    """#4270: same live instance with >=2 timeout audits after latest liveness → CLEANUP (break UNKNOWN↔RUNNING ping-pong)."""
+    from backend.models.audit import AuditLog
+
+    suffix = uuid4().hex[:8]
+    host_id = f"rec-zmb-{suffix}"
+    instance_id = uuid4().hex
+    boot_id = uuid4().hex
+    _seed_recovery_host(host_id, boot_id=boot_id, instance_id=instance_id)
+
+    seed = _seed_job(status=JobStatus.UNKNOWN.value)
+    try:
+        now = datetime.now(timezone.utc)
+        db = SessionLocal()
+        try:
+            job = db.get(JobInstance, seed["job_id"])
+            job.last_execution_heartbeat_at = now - timedelta(seconds=3600)
+            job.last_progress_at = now - timedelta(seconds=7200)
+            job.ended_at = now - timedelta(seconds=45)
+            job.host_id = host_id
+            db.commit()
+
+            device = db.get(Device, seed["device_id"])
+            device.host_id = host_id
+            device.status = "BUSY"
+            device.lease_generation = 1
+            db.commit()
+
+            lease = DeviceLease(
+                device_id=seed["device_id"], job_id=seed["job_id"],
+                host_id=host_id,
+                lease_type=LeaseType.JOB.value, status=LeaseStatus.ACTIVE.value,
+                fencing_token=f"{seed['device_id']}:1", lease_generation=1,
+                agent_instance_id=instance_id,
+                acquired_at=now - timedelta(seconds=7200),
+                renewed_at=now - timedelta(seconds=120),
+                expires_at=now + timedelta(seconds=480),
+            )
+            db.add(lease)
+            db.add_all([
+                AuditLog(
+                    action="job_running_timeout",
+                    resource_type="job_instance",
+                    resource_id=str(seed["job_id"]),
+                    timestamp=now - timedelta(seconds=120),
+                    username="system",
+                ),
+                AuditLog(
+                    action="job_running_timeout",
+                    resource_type="job_instance",
+                    resource_id=str(seed["job_id"]),
+                    timestamp=now - timedelta(seconds=45),
+                    username="system",
+                ),
+            ])
+            db.commit()
+        finally:
+            db.close()
+
+        payload = _RecoverySyncIn(
+            host_id=host_id,
+            agent_instance_id=instance_id,
+            boot_id=boot_id,
+            active_jobs=[_ActiveJobEntry(
+                job_id=seed["job_id"],
+                device_id=seed["device_id"],
+                fencing_token=f"{seed['device_id']}:1",
+            )],
+        )
+
+        async with AsyncSessionLocal() as async_db:
+            result = await recovery_sync(payload, db=async_db, _=None)
+            await async_db.commit()
+
+        assert result.error is None
+        actions = result.data["actions"]
+        assert len(actions) == 1
+        assert actions[0]["action"] == "CLEANUP"
+        assert actions[0]["reason"] == "recovery_liveness_exhausted"
+
+        db2 = SessionLocal()
+        try:
+            j = db2.get(JobInstance, seed["job_id"])
+            assert j.status == JobStatus.UNKNOWN.value
+            l = (db2.query(DeviceLease)
+                 .filter(DeviceLease.device_id == seed["device_id"],
+                         DeviceLease.job_id == seed["job_id"])
+                 .first())
+            assert l is not None and l.status == LeaseStatus.RELEASED.value
+            db2.query(AuditLog).filter(AuditLog.resource_id == str(seed["job_id"])).delete()
+            db2.commit()
+        finally:
+            db2.close()
+    finally:
+        _cleanup_seed(seed)
+        _cleanup_recovery_host(host_id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_recovery_sync_unknown_same_instance_allows_noop_after_liveness_advanced():
+    """#4270: older timeout before a fresh heartbeat does not trip the consecutive-timeout circuit breaker."""
+    from backend.models.audit import AuditLog
+
+    suffix = uuid4().hex[:8]
+    host_id = f"rec-adv-{suffix}"
+    instance_id = uuid4().hex
+    boot_id = uuid4().hex
+    _seed_recovery_host(host_id, boot_id=boot_id, instance_id=instance_id)
+
+    seed = _seed_job(status=JobStatus.UNKNOWN.value)
+    try:
+        now = datetime.now(timezone.utc)
+        db = SessionLocal()
+        try:
+            job = db.get(JobInstance, seed["job_id"])
+            job.last_execution_heartbeat_at = now - timedelta(seconds=1000)
+            job.ended_at = now - timedelta(seconds=50)
+            job.host_id = host_id
+            db.commit()
+
+            device = db.get(Device, seed["device_id"])
+            device.host_id = host_id
+            device.status = "BUSY"
+            device.lease_generation = 1
+            db.commit()
+
+            lease = DeviceLease(
+                device_id=seed["device_id"], job_id=seed["job_id"],
+                host_id=host_id,
+                lease_type=LeaseType.JOB.value, status=LeaseStatus.ACTIVE.value,
+                fencing_token=f"{seed['device_id']}:1", lease_generation=1,
+                agent_instance_id=instance_id,
+                acquired_at=now - timedelta(seconds=7200),
+                renewed_at=now - timedelta(seconds=3600),
+                expires_at=now - timedelta(seconds=1800),
+            )
+            db.add(lease)
+            db.add_all([
+                AuditLog(
+                    action="job_running_timeout",
+                    resource_type="job_instance",
+                    resource_id=str(seed["job_id"]),
+                    timestamp=now - timedelta(seconds=3600),  # before latest_liveness
+                    username="system",
+                ),
+                AuditLog(
+                    action="job_running_timeout",
+                    resource_type="job_instance",
+                    resource_id=str(seed["job_id"]),
+                    timestamp=now - timedelta(seconds=50),    # only 1 after latest_liveness
+                    username="system",
+                ),
+            ])
+            db.commit()
+        finally:
+            db.close()
+
+        payload = _RecoverySyncIn(
+            host_id=host_id,
+            agent_instance_id=instance_id,
+            boot_id=boot_id,
+            active_jobs=[_ActiveJobEntry(
+                job_id=seed["job_id"],
+                device_id=seed["device_id"],
+                fencing_token=f"{seed['device_id']}:1",
+            )],
+        )
+
+        async with AsyncSessionLocal() as async_db:
+            result = await recovery_sync(payload, db=async_db, _=None)
+            await async_db.commit()
+
+        assert result.error is None
+        actions = result.data["actions"]
+        assert len(actions) == 1
+        assert actions[0]["action"] == "NOOP"
+        assert actions[0]["reason"] == "same_instance_worker_already_owned"
+
+        db2 = SessionLocal()
+        try:
+            j = db2.get(JobInstance, seed["job_id"])
+            assert j.status == JobStatus.RUNNING.value
+            assert j.ended_at is None
+            db2.query(AuditLog).filter(AuditLog.resource_id == str(seed["job_id"])).delete()
+            db2.commit()
+        finally:
+            db2.close()
+    finally:
+        _cleanup_seed(seed)
+        _cleanup_recovery_host(host_id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
 async def test_recovery_sync_unknown_grace_expired_cleanup():
     """Phase 4b D4 reverse: UNKNOWN job + grace expired → CLEANUP。"""
     suffix = uuid4().hex[:8]
