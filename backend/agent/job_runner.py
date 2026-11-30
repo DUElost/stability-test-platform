@@ -11,6 +11,7 @@ from .config import get_run_log_dir
 from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
+from .usb_net_manager import UsbNetLedger
 from .watcher.enable import job_wants_watcher
 
 logger = logging.getLogger(__name__)
@@ -541,7 +542,6 @@ def run_task_wrapper(
                 and usbnet_disarm.get("result") == "confirmed"
             ):
                 try:
-                    from .usb_net_manager import UsbNetLedger
                     UsbNetLedger().remove_entry(int(net_sess["session_id"]))
                 except Exception:
                     logger.debug("usbnet_ledger_cleanup_after_complete_failed", exc_info=True)

@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
+from . import api_client
+from .config import BASE_DIR
 from .contracts.capabilities import capabilities_with_usb_net
 from .settings import get_usb_net_settings
 
@@ -48,12 +50,8 @@ def _default_ledger_path() -> Path:
     state_db = (os.getenv("STP_AGENT_STATE_DB") or "").strip()
     if state_db:
         return Path(state_db).resolve().parent / "usbnet-sessions.json"
-    try:
-        from .config import BASE_DIR
-        if BASE_DIR:
-            return Path(BASE_DIR) / "usbnet-sessions.json"
-    except Exception:
-        pass
+    if BASE_DIR:
+        return Path(BASE_DIR) / "usbnet-sessions.json"
     return Path("/run/stp-agent/usbnet-sessions.json")
 
 
@@ -824,7 +822,6 @@ class UsbNetRuntimeCoordinator:
     def _process_pending_revokes(self, rows: Any) -> None:
         if not isinstance(rows, list):
             return
-        from .api_client import ack_usbnet_revoke
 
         for item in rows:
             if not isinstance(item, Mapping):
@@ -849,7 +846,7 @@ class UsbNetRuntimeCoordinator:
                 self.ledger.remove_entry(int(sid))
                 if self.api_url:
                     try:
-                        ack_usbnet_revoke(
+                        api_client.ack_usbnet_revoke(
                             self.api_url,
                             int(sid),
                             host_id=self.host_id,
@@ -873,7 +870,6 @@ class UsbNetRuntimeCoordinator:
     ) -> None:
         if not isinstance(rows, list):
             return
-        from .api_client import report_manual_network_release
 
         for item in rows:
             if not isinstance(item, Mapping):
@@ -910,7 +906,7 @@ class UsbNetRuntimeCoordinator:
             if not self.api_url:
                 continue
             try:
-                report_manual_network_release(
+                api_client.report_manual_network_release(
                     self.api_url,
                     int(sid),
                     host_id=self.host_id,
@@ -946,8 +942,6 @@ class UsbNetRuntimeCoordinator:
         status: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         """Attempt bounded recovery for one controlled ``ACTIVE`` usb_net session."""
-        from .api_client import UsbnetCooldownError, UsbnetSessionRejectedError, renew_usbnet_grant
-
         cfg = get_usb_net_settings()
         entry = self.ledger.get_entry(session_id)
         if not entry or entry.get("status") != "ACTIVE" or entry.get("auto_heal_enabled") is not True:
@@ -993,7 +987,7 @@ class UsbNetRuntimeCoordinator:
                 if not self.api_url:
                     return {"action": "failed", "reason": "missing_api_url_for_renew"}
                 try:
-                    renewed = renew_usbnet_grant(
+                    renewed = api_client.renew_usbnet_grant(
                         self.api_url,
                         session_id,
                         host_id=self.host_id,
@@ -1008,13 +1002,13 @@ class UsbNetRuntimeCoordinator:
                         usbnet_grant=grant,
                         usbnet_grant_exp=grant_exp,
                     )
-                except UsbnetCooldownError as exc:
+                except api_client.UsbnetCooldownError as exc:
                     return {
                         "action": "deferred",
                         "reason": "server_egress_cooldown",
                         "retry_after": exc.retry_after_seconds,
                     }
-                except UsbnetSessionRejectedError as exc:
+                except api_client.UsbnetSessionRejectedError as exc:
                     logger.info(
                         "usbnet_heal_aborted_session_rejected session=%s status=%s",
                         session_id, exc.status_code,
