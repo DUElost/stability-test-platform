@@ -9,6 +9,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from backend.core.db_overload_state import record_db_overload
 from backend.core.env_source import resolve_database_url
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,11 @@ logger = logging.getLogger(__name__)
 
 def _record_pool_checkout(engine_label: str, elapsed: float, failure: Optional[str]) -> None:
     """写「借一条连接」的观测值。观测**绝不得**影响借还（与 `_refresh` 同一纪律）。"""
+    if failure in ("timeout", "slots_exhausted"):
+        try:
+            record_db_overload(f"pool_{failure}")
+        except Exception:  # noqa: BLE001 — 观测/状态记录不得影响借还路径
+            logger.debug("db_overload_state_record_failed label=%s", engine_label, exc_info=True)
     try:
         from backend.core.metrics import (
             record_db_pool_checkout,

@@ -22,6 +22,7 @@ _repo_root = Path(__file__).resolve().parent.parent
 # #884（R01-F04）：TESTING=1 下跳过 dotenv 加载 —— 测试不得读取或复用
 # .env.backend（docs/development/testing.md §2）。门控在配置加载层，
 # 见 backend/core/env_source.load_app_dotenv。
+from backend.core.db_overload_state import record_db_overload
 from backend.core.env_source import load_app_dotenv  # noqa: E402
 
 load_app_dotenv(_repo_root)
@@ -460,6 +461,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     else:
         logger.error("%s", db_failure.message)
     if is_db_overload(exc):
+        record_db_overload("http_db_overloaded")
         return JSONResponse(
             status_code=503,
             content={
