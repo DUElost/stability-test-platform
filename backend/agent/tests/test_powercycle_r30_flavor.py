@@ -405,3 +405,134 @@ def test_finish_r30_pulls_shutdown_test_result_path(monkeypatch, tmp_path):
     assert pulled_remote == [
         "/sdcard/Android/data/com.tinno.autotesttool/files/AutoTestTool/ShutdownTest/powercycle_result.txt"
     ]
+
+
+def test_disarm_auto_detects_r30_after_online_without_explicit_flavor(monkeypatch):
+    """#4254: 未传 apk_flavor 时，wait_device_online 之后按 dumpsys package 自动识别 R30（含 non-root 提权）。"""
+    mod = _load("pc_disarm_mod_auto_r30", "powercycle_disarm/powercycle_disarm.py")
+    lib_globals = mod.stop_task_r30.__globals__
+
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "SER-AUTO-R30")
+    monkeypatch.delenv("STP_POWER_CYCLE_APK_FLAVOR", raising=False)
+
+    events: list[str] = []
+    state = {"online": False, "root": False, "xml": _R30_PREFS_RUNNING}
+
+    def fake_wait_online(timeout_s: int) -> bool:
+        assert "dumpsys_before_online" not in events
+        state["online"] = True
+        events.append("online")
+        return True
+
+    def fake_shell(cmd: str, timeout: int = 30) -> str:
+        if "dumpsys package" in cmd:
+            if not state["online"]:
+                events.append("dumpsys_before_online")
+                return ""
+            events.append("dumpsys_after_online")
+            return "  ServiceInfo: com.tinno.autotesttool/.reboot.RebootService\n"
+        if "sys.boot_completed" in cmd:
+            return "1"
+        return ""
+
+    def fake_try_adb_root():
+        events.append("try_adb_root")
+        state["root"] = True
+        return True
+
+    def fake_read_r30():
+        if not state["root"]:
+            return ("denied", "", True)
+        return ("ok", state["xml"], True)
+
+    def fake_stop_r30(*, force: bool = True, kind: str = "", installed=True):
+        events.append("stop_task_r30")
+        state["xml"] = _R30_PREFS_CLEAR
+        return {"force_stop_rc": 0, "state_after": "stopped"}
+
+    monkeypatch.setattr(mod, "_wait_device_online", fake_wait_online)
+    monkeypatch.setattr(mod, "adb_shell", fake_shell)
+    monkeypatch.setattr(mod, "is_root", lambda: state["root"])
+    monkeypatch.setattr(mod, "try_adb_root", fake_try_adb_root)
+    monkeypatch.setattr(mod, "permission_model", lambda: "root" if state["root"] else "non-root")
+    monkeypatch.setattr(mod, "autotesttool_apk_sha256", lambda timeout=30: "r30sha256")
+    monkeypatch.setattr(mod, "read_r30_prefs_classified", fake_read_r30)
+    monkeypatch.setattr(mod, "stop_task_r30", fake_stop_r30)
+    monkeypatch.setattr(mod, "time", _AdvancingClock())
+    monkeypatch.setitem(lib_globals, "is_root", lambda: state["root"])
+
+    res = mod._run({"mode": "disarm"})
+    assert events == ["online", "dumpsys_after_online", "try_adb_root", "stop_task_r30"]
+    assert res["readback"] == "clear"
+    assert res["disarm_result"] == "executed_unverified"
+    assert res["evidence"]["apk_flavor"] == "r30"
+    assert res["success"] is True
+
+
+def test_disarm_auto_flavor_stp_fallback_and_validation(monkeypatch):
+    """#4254: auto 识别 STP PowerCycleService、探测异常保守回落 stp，非法参数立即报错。"""
+    mod = _load("pc_disarm_mod_auto_stp", "powercycle_disarm/powercycle_disarm.py")
+    lib = mod.detect_apk_flavor.__globals__
+
+    with pytest.raises(ValueError, match="apk_flavor"):
+        mod._run({"mode": "disarm", "apk_flavor": "invalid_flavor"})
+
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "SER-AUTO-STP")
+    monkeypatch.delenv("STP_POWER_CYCLE_APK_FLAVOR", raising=False)
+    monkeypatch.setattr(mod, "device_online", lambda timeout=15: True)
+    monkeypatch.setattr(mod, "is_root", lambda: False)
+    monkeypatch.setattr(mod, "permission_model", lambda: "non-root")
+    monkeypatch.setattr(mod, "autotesttool_apk_sha256", lambda timeout=30: "stpsha256")
+    monkeypatch.setattr(mod, "time", _AdvancingClock())
+    monkeypatch.setattr(mod, "try_adb_root", lambda: (_ for _ in ()).throw(AssertionError("stp must not try_adb_root")))
+    monkeypatch.setattr(
+        mod,
+        "read_prefs_classified",
+        lambda: ("ok", '<map><boolean name="running" value="false" /></map>', True),
+    )
+
+    def shell_stp(cmd: str, timeout: int = 30) -> str:
+        if "sys.boot_completed" in cmd:
+            return "1"
+        if "dumpsys package" in cmd:
+            return "  com.mediatek.schpwronoff.powercycle.PowerCycleService\n"
+        return ""
+
+    monkeypatch.setattr(mod, "adb_shell", shell_stp)
+    res_stp = mod._run({"mode": "probe"})
+    assert res_stp["readback"] == "clear"
+    assert "apk_flavor" not in res_stp["evidence"]
+
+    # dumpsys 抛出异常时也必须安全回落 stp，不抛错也不误走 r30
+    def shell_boom(cmd: str, timeout: int = 30) -> str:
+        if "sys.boot_completed" in cmd:
+            return "1"
+        if "dumpsys package" in cmd:
+            raise RuntimeError("dumpsys transient error")
+        return ""
+
+    monkeypatch.setattr(mod, "adb_shell", shell_boom)
+    assert lib["detect_apk_flavor"](dumpsys_fn=shell_boom) == "stp"
+    res_err = mod._run({"mode": "probe", "apk_flavor": "auto"})
+    assert res_err["readback"] == "clear"
+
+    # probe 阶段自动探测到 RebootService（无 PowerCycleService）时走 R30 分支
+    state = {"root": False, "root_calls": 0}
+
+    def fake_root():
+        state["root_calls"] += 1
+        state["root"] = True
+        return True
+
+    monkeypatch.setattr(mod, "is_root", lambda: state["root"])
+    monkeypatch.setattr(mod, "try_adb_root", fake_root)
+    monkeypatch.setattr(mod, "read_r30_prefs_classified", lambda: ("ok", _R30_PREFS_RUNNING, True))
+    monkeypatch.setattr(
+        mod,
+        "adb_shell",
+        lambda cmd, timeout=30: "1" if "sys.boot_completed" in cmd else "com.tinno.autotesttool/.reboot.RebootService",
+    )
+    res_probe_r30 = mod._run({"mode": "probe"})
+    assert state["root_calls"] == 1
+    assert res_probe_r30["readback"] == "footprint"
+    assert res_probe_r30["evidence"]["apk_flavor"] == "r30"

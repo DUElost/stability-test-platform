@@ -895,3 +895,96 @@ it('按脚本轻标签筛选下拉选项并支持往返切回全部 (#4182)', ()
   expect(screen.getByRole('option', { name: 'mtbf_setup' })).toBeInTheDocument();
   expect(screen.getByRole('option', { name: 'flash_firmware_unisoc' })).toBeInTheDocument();
 });
+
+it('ADR-0067 U3: supports log_prepare projectPreset echo, explicit null override, clear override, and ylog streams', () => {
+  const logPrepareScript = makeScript({
+    id: 99,
+    name: 'log_prepare',
+    version: '1.1.0',
+    category: 'setup',
+    param_schema: {
+      mobilelog_size_mb: { type: 'integer', minimum: 256, maximum: 20480, default: 4096, label: 'MobileLog 容量' },
+      aee_mode: { type: 'string', nullable: true, label: 'AEE 模式' },
+      ylog_required_streams: {
+        type: 'array',
+        default: ['android', 'kernel'],
+        items: { type: 'string', enum: ['android', 'kernel', 'uboot', 'lastlog'] },
+        required_items: ['android', 'kernel'],
+        label: 'YLog 必开子流',
+      },
+    },
+    default_params: {
+      mobilelog_size_mb: 4096,
+      ylog_required_streams: ['android', 'kernel'],
+    },
+  });
+
+  const step = makeStep({
+    step_id: 'log_prepare',
+    action: 'script:log_prepare',
+    version: '1.1.0',
+    params: {},
+  });
+
+  const preset = {
+    mobilelog_size_mb: 2048,
+    aee_mode: '3',
+    ylog_required_streams: ['android', 'kernel', 'uboot'] as Array<'android' | 'kernel' | 'uboot'>,
+  };
+
+  // 服务端草稿投影还在防抖等待（projection === undefined），通过 editableProjection + projectPreset 即时回显四层合并值
+  const baseProjection = fakeProjection(step, [logPrepareScript]);
+  const onUpdateStep = vi.fn();
+
+  function U3Harness() {
+    const [curStep, setCurStep] = useState<PipelineStep>(step);
+    return (
+      <MemoryRouter>
+        <PlanStepInspector
+          editableProjection={baseProjection}
+          step={curStep}
+          phase="init"
+          index={0}
+          projectPreset={preset}
+          scripts={[logPrepareScript]}
+          onUpdateStep={(next) => {
+            onUpdateStep(next);
+            setCurStep(next);
+          }}
+        />
+      </MemoryRouter>
+    );
+  }
+
+  render(<U3Harness />);
+
+  // 1) 即时回显读取 projectPreset（mobilelog_size_mb=2048, aee_mode=3, ylog_required_streams含uboot）
+  const mobInput = screen.getByLabelText('MobileLog 容量') as HTMLInputElement;
+  expect(mobInput.value).toBe('2048');
+  expect(screen.getByLabelText('AEE 模式')).toHaveValue('3');
+  expect(screen.getByLabelText('YLog 必开子流: android')).toBeDisabled();
+  expect(screen.getByLabelText('YLog 必开子流: kernel')).toBeDisabled();
+  expect(screen.getByLabelText('YLog 必开子流: uboot')).toBeChecked();
+  expect(screen.getByLabelText('YLog 必开子流: lastlog')).not.toBeChecked();
+
+  // 2) 当 projectPreset 设了 2048 时，用户显式改成与脚本默认相同的 4096 必须写入 step.params（不可被误删！）
+  fireEvent.change(mobInput, { target: { value: '4096' } });
+  expect(lastStep(onUpdateStep).params).toEqual({ mobilelog_size_mb: 4096 });
+
+  // 3) 一键清除步骤覆写，回落到项目预设 2048
+  fireEvent.click(screen.getByTestId('clear-override-mobilelog_size_mb'));
+  expect(lastStep(onUpdateStep).params).toEqual({});
+  expect((screen.getByLabelText('MobileLog 容量') as HTMLInputElement).value).toBe('2048');
+
+  // 4) 反例 3：显式置为 null 覆盖项目预设 aee_mode="3" 并保留设备当前值
+  fireEvent.click(screen.getByTestId('set-null-aee_mode'));
+  expect(lastStep(onUpdateStep).params).toEqual({ aee_mode: null });
+  expect(screen.getByTestId('param-null-badge-aee_mode')).toHaveTextContent('保留设备当前值 (null)');
+
+  // 5) 勾选 lastlog 写入扩展子流清单
+  fireEvent.click(screen.getByLabelText('YLog 必开子流: lastlog'));
+  expect(lastStep(onUpdateStep).params).toEqual({
+    aee_mode: null,
+    ylog_required_streams: ['android', 'kernel', 'uboot', 'lastlog'],
+  });
+});

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, X } from 'lucide-react';
 import { ParameterProjectionList } from '@/components/parameters/ParameterProjectionList';
+import { ProjectLogProfileBanner } from '@/components/parameters/ProjectLogProfileBanner';
 import { Button } from '@/components/ui/button';
 import {
   Sheet,
@@ -221,6 +222,8 @@ export default function PlanSnapshotDrawer({
   const projectionUnavailable = showingL3
     ? l3Unavailable || (!l3Loading && l3Projection == null)
     : l2Unavailable || l2Projection == null;
+  const activeLogProfileProjection =
+    activeProjection?.project_log_profile ?? snapshot?.project_log_profile ?? null;
   const hasSnapshotIdentity = steps.length > 0;
 
   return (
@@ -323,6 +326,8 @@ export default function PlanSnapshotDrawer({
             </div>
           ) : null}
 
+          <ProjectLogProfileBanner profile={activeLogProfileProjection} compact />
+
           {activeProjection && !projectionUnavailable ? (
             <ProjectionContextBar
               projection={activeProjection}
@@ -334,6 +339,7 @@ export default function PlanSnapshotDrawer({
             <ParameterProjectionList
               projection={projectionUnavailable ? null : activeProjection}
               unavailable={projectionUnavailable && !(showingL3 && l3Loading)}
+              showProjectLogProfileBanner={false}
             />
           </div>
 

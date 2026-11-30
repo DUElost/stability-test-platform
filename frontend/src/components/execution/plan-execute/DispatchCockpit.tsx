@@ -1,5 +1,6 @@
 import { CheckCircle2, Clock3, Trash2 } from 'lucide-react';
 import { ParameterProjectionList } from '@/components/parameters/ParameterProjectionList';
+import { ProjectLogProfileBanner } from '@/components/parameters/ProjectLogProfileBanner';
 import type { PlanRun, PlanRunPreview, ResourcePool } from '@/utils/api';
 import type { ParameterProjection } from '@/utils/api/types';
 import type { CapacityPlanRow, ReadinessDevice } from '@/utils/planExecuteReadiness';
@@ -170,6 +171,10 @@ export function DispatchCockpit({
           </div>
         ) : null}
 
+        <ProjectLogProfileBanner
+          profile={preview?.project_log_profile ?? projection?.project_log_profile ?? null}
+        />
+
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div className="rounded-lg border bg-card p-4">
             <p className={STAT.label}>本次设备</p>
@@ -276,6 +281,7 @@ export function DispatchCockpit({
                   <ParameterProjectionList
                     projection={projection}
                     unavailable={projectionUnavailable}
+                    showProjectLogProfileBanner={false}
                   />
                 </div>
                 <div className="border-t pt-3">

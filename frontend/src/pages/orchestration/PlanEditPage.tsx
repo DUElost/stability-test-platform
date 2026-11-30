@@ -60,6 +60,11 @@ export default function PlanEditPage() {
     setChainPanelOverride({ planId, open });
   };
 
+  const selectedProject = useMemo(
+    () => (form.projects ?? []).find((p) => p.project_key === form.projectKey) ?? null,
+    [form.projects, form.projectKey],
+  );
+
   const orderedSteps = useMemo(() => {
     const list: Array<{ key: string; phase: PipelinePhase; index: number }> = [];
     (form.lifecycle.lifecycle.init ?? []).forEach((s, idx) => {
@@ -283,6 +288,7 @@ export default function PlanEditPage() {
             phase={form.selectedRef.phase}
             index={form.selectedRef.index >= 0 ? form.selectedRef.index : null}
             specialtyKey={form.specialtyKey}
+            projectPreset={selectedProject?.log_profile ?? null}
             scripts={form.scripts || []}
             onUpdateStep={form.handleStepUpdate}
             stepPosition={currentStepIdx >= 0 ? currentStepIdx + 1 : undefined}

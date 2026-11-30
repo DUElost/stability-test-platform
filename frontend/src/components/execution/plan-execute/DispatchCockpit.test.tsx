@@ -121,4 +121,39 @@ describe('DispatchCockpit', () => {
     );
     expect(screen.queryByText(/预览已生成并冻结/)).not.toBeInTheDocument();
   });
+
+  it('shows readable fallback banner and #2649 excluded device count on skipped_device_mismatch', () => {
+    renderCockpit({
+      preview: {
+        plan_id: 7,
+        plan_name: 'Smoke Plan',
+        device_ids: [1, 2, 9],
+        device_count: 3,
+        job_count: 2,
+        total_steps: 1,
+        lifecycle: { init: [], teardown: [] },
+        confirmation_fingerprint: fingerprint,
+        parameter_projection: projection,
+        project_log_profile: {
+          status: 'skipped_device_mismatch',
+          project_id: 1,
+          project_key: 'honor-a',
+          log_profile_version: 3,
+          effective_profile: {},
+          evaluated_device_ids: [1, 2],
+          excluded_serial_conflict_device_ids: [9],
+          mismatch_summary: {
+            unmapped_count: 1,
+            other_project_keys: ['oppo-c'],
+            other_project_device_count: 1,
+          },
+        },
+      },
+    });
+    const banner = screen.getByTestId('project-log-profile-mismatch');
+    expect(banner).toHaveTextContent('honor-a@v3');
+    expect(banner).toHaveTextContent('未映射设备 1 台');
+    expect(banner).toHaveTextContent('oppo-c');
+    expect(screen.getByTestId('project-log-profile-excluded')).toHaveTextContent('device_id: 9');
+  });
 });

@@ -366,4 +366,85 @@ describe('usePlanEditForm U6', () => {
       ),
     );
   });
+
+  it('反例 9：新建草稿切换 projectKey 发送对应 project_key，且丢弃乱序迟到的旧项目响应', async () => {
+    let resolveProjA!: (val: unknown) => void;
+    let resolveProjB!: (val: unknown) => void;
+    let resolveCleared!: (val: unknown) => void;
+
+    vi.mocked(api.plans.draftParameterProjection).mockImplementation((req) => {
+      if (req.project_key === 'proj-a') {
+        return new Promise((resolve) => { resolveProjA = resolve; }) as never;
+      }
+      if (req.project_key === 'proj-b') {
+        return new Promise((resolve) => { resolveProjB = resolve; }) as never;
+      }
+      return new Promise((resolve) => { resolveCleared = resolve; }) as never;
+    });
+
+    const { result } = renderHook(() => usePlanEditForm(null), { wrapper });
+    await waitFor(() => expect(result.current.planLoading).toBe(false));
+
+    // 1) 选择项目 A（首个草稿态切换立即发出请求，暂不 resolve 模拟慢网络）
+    act(() => {
+      result.current.setProjectKey('proj-a');
+    });
+    await waitFor(() =>
+      expect(api.plans.draftParameterProjection).toHaveBeenLastCalledWith(
+        expect.objectContaining({ project_key: 'proj-a' }),
+      ),
+    );
+
+    // 2) 在项目 A 响应尚未返回前切换到项目 B（超过 200ms 防抖发起请求）
+    act(() => {
+      result.current.setProjectKey('proj-b');
+    });
+    await waitFor(() =>
+      expect(api.plans.draftParameterProjection).toHaveBeenLastCalledWith(
+        expect.objectContaining({ project_key: 'proj-b' }),
+      ),
+    );
+
+    // 3) 再清空项目
+    act(() => {
+      result.current.setProjectKey('');
+    });
+    await waitFor(() =>
+      expect(api.plans.draftParameterProjection).toHaveBeenLastCalledWith(
+        expect.objectContaining({ project_key: null }),
+      ),
+    );
+
+    const makeProj = (authority: string, status: 'pending_devices' | 'skipped_unbound_plan') => ({
+      layer: 'L1' as const,
+      context: { read_at: '2026-11-30T00:00:00Z', authority },
+      steps: [],
+      plan_settings: [],
+      watcher_policy: { note: '', items: [] },
+      dispatch_decisions: [],
+      project_log_profile: {
+        status,
+        project_key: status === 'pending_devices' ? authority : null,
+        effective_profile: {},
+        evaluated_device_ids: [],
+        excluded_serial_conflict_device_ids: [],
+      },
+      safe_debug: { steps: [], plan_settings: {}, watcher_policy: {} },
+    });
+
+    // 最新清空态先返回 → 生效
+    await act(async () => {
+      resolveCleared(makeProj('unbound', 'skipped_unbound_plan'));
+    });
+    await waitFor(() => expect(result.current.projection?.context.authority).toBe('unbound'));
+
+    // 过期请求 proj-a 与 proj-b 迟到返回 → 必须丢弃，不得覆盖当前空项目选择
+    await act(async () => {
+      resolveProjB(makeProj('proj-b', 'pending_devices'));
+      resolveProjA(makeProj('proj-a', 'pending_devices'));
+    });
+    expect(result.current.projectKey).toBe('');
+    expect(result.current.projection?.context.authority).toBe('unbound');
+    expect(result.current.projection?.project_log_profile?.status).toBe('skipped_unbound_plan');
+  });
 });
