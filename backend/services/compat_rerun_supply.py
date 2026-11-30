@@ -28,6 +28,7 @@ from backend.agent.contracts.evidence_layout import (
     collection_folder_from_event_path,
     dir_sha256_and_size,
 )
+from backend.core.artifact_paths import ArtifactPathError, path_under_root
 from backend.core.storage_root import resolve_shared_storage_root
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.issue_fact import CompatRerunSupply
@@ -372,7 +373,11 @@ def request_compat_rerun_supply(
             collection_folder, event_dir = collection_folder_from_event_path(
                 dle.local_path or "", serial=dle.serial,
             )
-            aee_subdir = Path(dle.local_path).parts[-2]
+            candidate_subdir = Path(dle.local_path).parts[-2]
+            if candidate_subdir in ("aee_exp", "vendor_aee_exp"):
+                aee_subdir = candidate_subdir
+            else:
+                collection_folder = None
         except EvidenceLayoutError:
             collection_folder = None
         dest_rel = supply_destination_rel_path(
@@ -402,15 +407,28 @@ def request_compat_rerun_supply(
         created.append(row)
 
     # 预创建隔离 events 根，便于 Agent 原子 rename。
-    events_root = (
-        Path(nfs_root)
-        / _COMPAT_ROOT_DIR
-        / str(plan_run_id)
-        / plat
-        / f"r{int(rerun.id)}"
-        / "events"
-    )
-    events_root.mkdir(parents=True, exist_ok=True)
+    # CodeQL py/path-injection（#4265 alert 125）：platform 等分量经 path_under_root
+    # 校验 + resolve/relative_to 根限定后再 mkdir。
+    try:
+        events_root = path_under_root(
+            Path(nfs_root),
+            _COMPAT_ROOT_DIR,
+            str(int(plan_run_id)),
+            plat,
+            f"r{int(rerun.id)}",
+            "events",
+        )
+    except ArtifactPathError as exc:
+        raise CompatRerunSupplyError(
+            400, f"events root path invalid: {exc}", code="SUPPLY_PATH_INVALID",
+        ) from exc
+    nfs_resolved = Path(nfs_root).resolve(strict=False)
+    events_resolved = events_root.resolve(strict=False)
+    if not events_resolved.is_relative_to(nfs_resolved):
+        raise CompatRerunSupplyError(
+            400, "events root escapes storage root", code="SUPPLY_PATH_INVALID",
+        )
+    events_resolved.mkdir(parents=True, exist_ok=True)
 
     return {
         "compat_rerun_id": int(rerun.id),

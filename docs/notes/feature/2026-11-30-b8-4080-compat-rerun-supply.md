@@ -26,6 +26,10 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
 5. **上限**（env 可调，已登记 `.env.example` + env_inventory）：单次最多 200 事件、
    累计 20 GiB、单事件 2 GiB、总超时 30 min（`supply_timeout`）；`MAX_ATTEMPTS=5`，
    退避 60/120/240/480，轮询上限 50。
+6. **路径守卫（CodeQL py/path-injection on #4265）**：装配侧 `dest_event_dir` 与供给侧
+   `events_root` 均经 `path_under_root`（分量拒 `.`/`..`/分隔符）+ `resolve` /
+   `is_relative_to` 根限定后再进入 exists/rmtree/mkdir/copy sink；`aee_subdir` 白名单
+   仅 `aee_exp`/`vendor_aee_exp`。属真风险面硬化，非误报压制。
 
 ## Alternatives
 

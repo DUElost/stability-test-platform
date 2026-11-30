@@ -46,6 +46,7 @@ from backend.agent.contracts.evidence_layout import (
 )
 from backend.core.artifact_paths import (
     ArtifactPathError,
+    path_under_root,
     resolve_evidence_event_path,
     resolve_extract_event_src,
 )
@@ -674,31 +675,64 @@ def _execute_compat_rerun(
             collection_folder, _entry = collection_folder_from_event_path(
                 dle.local_path or "", serial=dle.serial,
             )
-            aee_subdir = Path(dle.local_path).parts[-2]
+            candidate_subdir = Path(dle.local_path).parts[-2]
+            # 白名单：仅允许证据布局约定的 aee 子目录名进入路径拼接。
+            if candidate_subdir in ("aee_exp", "vendor_aee_exp"):
+                aee_subdir = candidate_subdir
+            else:
+                collection_folder = None
         except EvidenceLayoutError:
             collection_folder = None
-        if collection_folder:
-            dest_event_dir = (
-                events_dir / collection_folder / dle.serial / aee_subdir / dest_name
-            )
-        else:
-            dest_event_dir = events_dir / dle.serial / dest_name
+        # CodeQL py/path-injection（#4265 alerts 126–131）：serial / 采集目录 /
+        # dest_name 来自 DLE 字段，必须经分量校验 + resolve/relative_to 根限定后再
+        # 进入 exists/rmtree/mkdir/copy 等 sink。
+        serial = str(dle.serial or "UNKNOWN")
+        try:
+            if collection_folder:
+                dest_event_dir = path_under_root(
+                    events_dir, collection_folder, serial, aee_subdir, dest_name,
+                )
+            else:
+                dest_event_dir = path_under_root(events_dir, serial, dest_name)
+        except ArtifactPathError:
+            missing_items.append({
+                "dle_id": dle_id_str,
+                "serial": dle.serial,
+                "host_id": dle.host_id,
+                "dle_state": dle.state,
+                "signature_ids": sorted(sigs_by_dle.get(dle_id_str, ())),
+                "reason": "dest_path_invalid",
+            })
+            continue
+        events_resolved = events_dir.resolve(strict=False)
+        dest_resolved = dest_event_dir.resolve(strict=False)
+        if not dest_resolved.is_relative_to(events_resolved):
+            missing_items.append({
+                "dle_id": dle_id_str,
+                "serial": dle.serial,
+                "host_id": dle.host_id,
+                "dle_state": dle.state,
+                "signature_ids": sorted(sigs_by_dle.get(dle_id_str, ())),
+                "reason": "dest_path_outside_events",
+            })
+            continue
         # #4080：已 VERIFIED 供给副本就地采用，禁止装配阶段自删覆写。
         reuse_verified_supply = (
             source_kind == "compat_supply_verified"
-            and dest_event_dir.resolve(strict=False) == src_path.resolve(strict=False)
-            and dest_event_dir.is_dir()
+            and dest_resolved == src_path.resolve(strict=False)
+            and dest_resolved.is_dir()
         )
         if not reuse_verified_supply:
-            if dest_event_dir.exists():
-                shutil.rmtree(dest_event_dir)
+            if dest_resolved.exists():
+                shutil.rmtree(dest_resolved)
             if src_path.is_dir():
-                copier(src_path, dest_event_dir)
+                copier(src_path, dest_resolved)
             else:
-                dest_event_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_path, dest_event_dir / src_path.name)
+                dest_resolved.mkdir(parents=True, exist_ok=True)
+                file_dest = path_under_root(dest_resolved, src_path.name)
+                shutil.copy2(src_path, file_dest)
 
-        copied_by_dle[dle_id_str] = str(dest_event_dir)
+        copied_by_dle[dle_id_str] = str(dest_resolved)
         source_records.append({
             "dle_id": dle_id_str,
             "serial": dle.serial,
@@ -707,8 +741,8 @@ def _execute_compat_rerun(
             "source_kind": source_kind,
             "i4_status": i4_status,
             "source_path": str(src_path),
-            "copied_path": str(dest_event_dir),
-            "digest_sha256": _tree_sha256(dest_event_dir),
+            "copied_path": str(dest_resolved),
+            "digest_sha256": _tree_sha256(dest_resolved),
         })
 
     is_partial = bool(missing_items)
