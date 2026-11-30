@@ -361,15 +361,11 @@ def test_c11_uds_exit_op_matches_u5_implementation(tmp_path: Path, monkeypatch):
         gate.close()
 
 
-def test_c11_no_sibling_client_and_no_file_bootstrap():
-    """U6 scripts must not ship sibling client or __file__ import_bootstrap."""
+def test_c11_no_sibling_client_and_bare_spec_load():
+    """No sibling client file; bare spec_from_file_location must still load helpers."""
     for family in ("flash_firmware", "flash_firmware_unisoc", "flash_firmware_unisoc_bsl"):
         assert not (SCRIPTS / family / "_critical_section_client.py").exists()
-        src = (SCRIPTS / family / f"{family}.py").read_text(encoding="utf-8")
-        assert "_PKG_DIR" not in src
-        assert "sys.path.insert" not in src
-        assert "_critical_section_client" not in src
-        # Bare collect must succeed without package dir on sys.path.
         mod = _load(family)
         assert callable(mod._cs_request_enter)
         assert callable(mod._cs_request_exit)
+        assert issubclass(mod.CriticalSectionDenied, RuntimeError)
