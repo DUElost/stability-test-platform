@@ -26,10 +26,15 @@ describe('#72 acceptance — real production payload (PlanRun 103)', () => {
   it('AnomalyDashboard 遗留面板渲染子类型占比饼图 (NE 75% / ANR 25%)', () => {
     const { container } = render(wrap(<AnomalyDashboard runId={103} data={realPayload as any} />));
     fireEvent.click(container.querySelector('[data-testid="anomaly-tab-preexisting"]')!);
-    const text = container.textContent ?? '';
-
-    expect(text).toMatch(/NE\s*75\s*%/);
-    expect(text).toMatch(/ANR\s*25\s*%/);
+    // #4149 后右侧 legend 为「类型 | 次数 | 百分比」三列，整页 textContent
+    // 会拼成 ``NE375%``；与 AnomalyDashboard.test 同口径，按 legend 分字段断言。
+    const legend = container.querySelector('[data-testid="preexisting-pie-chart-legend"]');
+    expect(legend).toBeTruthy();
+    const legendText = legend?.textContent ?? '';
+    expect(legendText).toContain('NE');
+    expect(legendText).toContain('75%');
+    expect(legendText).toContain('ANR');
+    expect(legendText).toContain('25%');
   });
 
   it('AnomalyDashboard 遗留面板渲染总量与 Top 包名 / Top 类型', () => {
