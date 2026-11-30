@@ -15,11 +15,15 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
    不得在 trigger 内阻塞等待。全部供给 `VERIFIED`/`FAILED` 后，同 `request_key` 首次且唯一
    一次 `COMPLETED` 装配；命中已 VERIFIED 隔离副本时禁止自删覆写；仍缺源按 D15-7
    `is_partial` + `missing_items`。
-3. **权限/安全**：仅 Owner/admin；五元组
+3. **权限/安全与稳态 I4 衔接**：仅 Owner/admin；五元组
    `plan_run_id / platform / delivery_version_id / request_key / compat_rerun_id`；
-   只按已登记 `dle_id + host_id`；非 `PRUNED` + I4（`list_material_protected_run_ids`，
-   并扩展在途供给占用保护位）；目的地仅 `compat_reruns/{run}/{platform}/r{id}/events/`；
-   禁止写入 `evidence/`、禁止改写 DLE/DeliveryVersion/证据台账、禁止通用 pull。
+   只按已登记 `dle_id + host_id` 索取。首次发起时，正常完结 run 的 `FINAL` 轮已 `CLOSED` 且
+   G6 代表已 `VERIFIED`（此时在途保护集为空），本地原件未过期的判据为 `PlanRun` 未被清理且
+   候选 `DLE.state != PRUNED`（ADR-0062 D11 第 1 条）；写入 `PENDING` 供给行后自动占用
+   `list_material_protected_run_ids` 阻止在途回收（Agent 轮询与回执侧同步核验该保护位）。
+   若缺中心副本的发生已全部 `PRUNED`，在建单前以 `409 SUPPLY_OUTSIDE_I4` 拒绝且不留空行。
+   目的地仅 `compat_reruns/{run}/{platform}/r{id}/events/`；禁止写入 `evidence/`、禁止改写
+   DLE/DeliveryVersion/证据台账、禁止通用 pull。
 4. **Agent**：G6 式轮询待办 + 回执（`X-Agent-Secret`）；隔离 temp 无 symlink 复制后
    `rename`；控制面重读哈希才 `VERIFIED`。复制保持 `published == src_before`，
    **不**调用 `aee_extract` 物化 `*.DEC`。
@@ -46,11 +50,10 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
 ## Verification
 
 - `./scripts/project_python.sh scripts/run_pytest.py backend/tests/services/test_b8_4080_compat_rerun_supply.py -q`
-  → `12 passed`（隔离 PG16 testcontainers + 临时根；含 P1–P4 继承守卫、真实供给入口正例、
-  同 key 终态装配不覆写、超事件/超字节/超时/PRUNED/越界/symlink/COMPLETED 不可改写）。
+  → `14 passed`（隔离 PG16 testcontainers + 临时根；含 P1–P4 继承守卫、真实稳态 `FINAL` 已闭 + 代表已 `VERIFIED` 经真实 Agent HTTP 路由供给非代表并完成同 key 装配的端到端正例、全缺源已 `PRUNED` 建单前 `409 SUPPLY_OUTSIDE_I4` 拒绝且零孤儿行、同 key 终态装配不覆写、超事件/超字节/超时/回执期 PRUNED/越界/symlink/COMPLETED 不可改写）。
 - `./scripts/project_python.sh tools/dev/env_inventory.py --write` 已刷新
   `docs/development/environment-variables.md`。
-- 门禁：本地 `run_gates.py check:quick`（见 PR Verification）；required CI 以本 PR 为准。
+- 门禁：本地 `run_gates.py check:quick` 16 gates 通过；required CI 以本 PR 为准。
 - `CompatRerunSupplyRequestOut` / `CompatRerunSupplyItemOut` 已登记 `_MODEL_PAIRS`
   （对拍 `CompatRerunSupplyRequestPayload` / `CompatRerunSupplyItem`）；
   `tests/test_api_response_shape_contract.py::test_typed_endpoints_are_registered_or_reasoned`。
@@ -58,9 +61,7 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
 
 ## Revisit
 
-- 首次供给发起时的 I4 门依赖既有「在途发布 / 未关闭 FINAL|SUPPLEMENT」保护位；
-  若生产在全部轮次关闭且无在途 G6 时仍需补跑非代表，是否要把「可供给 LOCAL 原件」
-  纳入 I4 判据需 Owner 再裁。
+- 已收口（#4080 补刀）：消除首次供给对「必须已有未关闭轮次或在途 G6 发布」的循环前置依赖，稳态完结 run 直接按未 `PRUNED` 本地原件建单并在途锁住 I4。若未来按 ADR-0062 D11 第 2 条为本地缓冲设独立 N 天窗口，Agent 清理器将超期事件置为 `PRUNED` 后本判据自动联动拒绝。
 - Agent `CompatSupplyUploader` 与 `EvidenceUploader` 双轮询的主机负载；若需合并轮询
   周期可再收敛。
 - 留存口径已由 #4050/#4056 合入，本单不重复改。
