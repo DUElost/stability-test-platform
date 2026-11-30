@@ -393,4 +393,35 @@ describe('PlanSnapshotDrawer', () => {
     fireEvent.click(screen.getByTestId('plan-snapshot-close'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('shows frozen project_log_profile applied/mismatch verdict in snapshot drawer', () => {
+    const l2WithMismatch = makeProjection('L2', {
+      project_log_profile: {
+        status: 'skipped_device_mismatch',
+        project_id: 1,
+        project_key: 'honor-a',
+        log_profile_version: 4,
+        effective_profile: {},
+        evaluated_device_ids: [11, 22],
+        excluded_serial_conflict_device_ids: [],
+        mismatch_summary: {
+          unmapped_count: 0,
+          other_project_keys: ['realme-x'],
+          other_project_device_count: 1,
+        },
+      },
+    });
+    render_(
+      <PlanSnapshotDrawer
+        open
+        onClose={vi.fn()}
+        snapshot={SNAPSHOT}
+        l2Projection={l2WithMismatch}
+        devices={DEVICES}
+      />,
+    );
+    const mismatch = screen.getByTestId('project-log-profile-mismatch');
+    expect(mismatch).toHaveTextContent('honor-a@v4');
+    expect(mismatch).toHaveTextContent('realme-x');
+  });
 });
