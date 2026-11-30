@@ -37,7 +37,10 @@ from backend.models.script import Script as ScriptModel
 from backend.services.script_progress_capability import script_supports_progress
 from backend.services.project_log_profile import resolve_project_log_profile_static
 from backend.services.script_params import merge_effective_params
-from backend.services.plan_dispatcher_core import apply_step_timing_fields
+from backend.services.plan_dispatcher_core import (
+    apply_atomic_step_fields,
+    apply_step_timing_fields,
+)
 from backend.services.vbus_flash_admission import is_vbus_flash_plan_steps
 from backend.services.plan_wifi import (
     require_network_pool_matches_plan,
@@ -100,6 +103,18 @@ class PlanStepIn(BaseModel):
     params: Optional[dict] = Field(default=None)
     retry: int = Field(default=0, ge=0, le=5)
     enabled: bool = True
+    # ADR-0065 / B12 U4b：原子交付组成员标记与 skip 交付口径（空串归一为 None）。
+    atomic_group: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    skip_satisfies_delivery: bool = False
+
+    @field_validator("atomic_group", mode="before")
+    @classmethod
+    def _normalize_atomic_group(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class PlanCreate(BaseModel):
@@ -196,6 +211,8 @@ class PlanStepOut(BaseModel):
     retry: int
     enabled: bool
     params: Optional[dict] = None
+    atomic_group: Optional[str] = None
+    skip_satisfies_delivery: bool = False
 
 
 class PlanOut(BaseModel):
@@ -677,6 +694,12 @@ def _assemble_lifecycle_for_validation(
             timeout_seconds=s.timeout_seconds,
             stall_seconds=s.stall_seconds,
         )
+        # U4b：atomic_group / skip_satisfies_delivery 未配置时不写键
+        apply_atomic_step_fields(
+            step_def,
+            atomic_group=s.atomic_group,
+            skip_satisfies_delivery=s.skip_satisfies_delivery,
+        )
         if s.stage in ("init", "teardown"):
             lifecycle[s.stage].append(step_def)
         else:
@@ -970,6 +993,8 @@ def create_plan(
             params=s.params,
             retry=s.retry,
             enabled=s.enabled,
+            atomic_group=s.atomic_group,
+            skip_satisfies_delivery=bool(s.skip_satisfies_delivery),
             created_at=now,
         ))
 
@@ -1129,6 +1154,8 @@ def append_chain_tail(
             params=s.params,
             retry=s.retry,
             enabled=s.enabled,
+            atomic_group=s.atomic_group,
+            skip_satisfies_delivery=bool(s.skip_satisfies_delivery),
             created_at=now,
         ))
 
@@ -1397,6 +1424,8 @@ def update_plan(
                 params=s.params,
                 retry=s.retry,
                 enabled=s.enabled,
+                atomic_group=s.atomic_group,
+                skip_satisfies_delivery=bool(s.skip_satisfies_delivery),
                 created_at=now,
             ))
     elif {"patrol_interval_seconds", "timeout_seconds",

@@ -36,6 +36,7 @@ from backend.services.device_return import (
     _footprint_families_for_job_async,
     handle_job_lease_release,
 )
+from backend.services.finishing_guard import pipeline_def_for_agent
 from backend.services.plan_dispatcher_core import (
     apply_dispatch_host_watcher_admin_state_to_policy,
     extract_dispatch_host_watcher_admin_states,
@@ -189,7 +190,10 @@ async def build_recovery_job_payload(
         "device_serial": device_serial,
         "host_id": job.host_id,
         "status": job.status,
-        "pipeline_def": job.pipeline_def,
+        # U4b / D5.6：RESUME 响应副本剥离；库内 JobInstance.pipeline_def 不变。
+        "pipeline_def": pipeline_def_for_agent(
+            job.pipeline_def, job.negotiated_capabilities,
+        ),
         "watcher_policy": watcher_policy,
         "fencing_token": fencing_token,
         "started_at": _iso_or_none(job.started_at),
