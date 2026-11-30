@@ -1,7 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, AlertTriangle, ChevronLeft, ChevronRight, X } from 'lucide-react';
-import type { PipelinePhase, PipelineStep, ScriptEntry, ParameterProjection, ParameterItem } from '@/utils/api/types';
+import type {
+  PipelinePhase,
+  PipelineStep,
+  ScriptEntry,
+  ParameterProjection,
+  ParameterItem,
+  ProjectLogProfile,
+} from '@/utils/api/types';
 import { ALERT_BANNER, DRAWER, PIPELINE_EDITOR, STATUS_CHIP, TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import { mergeDraftParameters } from '@/components/parameters/draftParameterMerge';
@@ -14,13 +21,17 @@ import { formatStepTimeout, stepTimeoutHint } from './stepTiming';
 /* ── param_schema field descriptor ───────────────────────────────────────── */
 
 interface ParamFieldSchema {
-  type: 'string' | 'integer' | 'boolean' | 'number';
+  type: 'string' | 'integer' | 'boolean' | 'number' | 'array';
   required?: boolean;
+  nullable?: boolean;
   label?: string;
   description?: string;
   enum?: string[];
   default?: unknown;
   minimum?: number;
+  maximum?: number;
+  items?: { type?: string; enum?: string[] };
+  required_items?: string[];
 }
 
 const PHASE_BADGE_LABEL: Record<PipelinePhase, string> = {
@@ -38,6 +49,8 @@ interface PlanStepInspectorProps {
   phase: PipelinePhase | null;
   index: number | null;
   specialtyKey?: string;
+  /** 绑定项目的日志预设，供 log_prepare 步骤在服务端草稿防抖期间本地即时回显。 */
+  projectPreset?: ProjectLogProfile | null;
   scripts: ScriptEntry[];
   onUpdateStep: (next: PipelineStep) => void;
   readOnly?: boolean;
@@ -59,6 +72,7 @@ export default function PlanStepInspector({
   phase,
   index,
   specialtyKey,
+  projectPreset,
   scripts,
   onUpdateStep,
   readOnly,
@@ -216,6 +230,7 @@ export default function PlanStepInspector({
               projection={projection}
               editableProjection={editableProjection}
               matchedScript={matchedScript}
+              projectPreset={projectPreset}
               projectionUnavailable={projectionUnavailable}
               projectionIsDraft={projectionIsDraft}
               onUpdateStep={onUpdateStep}
@@ -479,6 +494,7 @@ function ScriptInfoCard({
 
 interface ParamFormCardProps {
   matchedScript: ScriptEntry | null;
+  projectPreset?: ProjectLogProfile | null;
   step: PipelineStep;
   projection?: ParameterProjection;
   editableProjection?: ParameterProjection;
@@ -517,12 +533,18 @@ function updateParamPath(original: Record<string, unknown>, path: ParameterItem[
   return next;
 }
 
-function ParamFormCard({ step, projection, editableProjection, matchedScript, projectionUnavailable, projectionIsDraft, onUpdateStep, readOnly }: ParamFormCardProps) {
+function ParamFormCard({ step, projection, editableProjection, matchedScript, projectPreset, projectionUnavailable, projectionIsDraft, onUpdateStep, readOnly }: ParamFormCardProps) {
+  const scriptName = step.action.replace(/^script:/, '');
+  const activePreset = (
+    scriptName === 'log_prepare' && projectPreset
+      ? (projectPreset as Record<string, unknown>)
+      : null
+  );
   const projectedStep = projection?.steps.find(s => s.step_key === step.step_id
-    && s.script_name === step.action.replace(/^script:/, '') && s.script_version === step.version);
+    && s.script_name === scriptName && s.script_version === step.version);
   const controlsProjection = projection ?? editableProjection;
   const controlStep = controlsProjection?.steps.find(s => s.step_key === step.step_id
-    && s.script_name === step.action.replace(/^script:/, '') && s.script_version === step.version);
+    && s.script_name === scriptName && s.script_version === step.version);
   const debug = controlsProjection?.safe_debug.steps.find(s => s.step_key === step.step_id);
   const schema = (debug?.param_schema ?? {}) as Record<string, unknown>;
   const single = projectedStep && projection ? {
@@ -530,20 +552,51 @@ function ParamFormCard({ step, projection, editableProjection, matchedScript, pr
     watcher_policy: { note: '', items: [] }, dispatch_decisions: [],
   } : undefined;
   const params = step.params ?? {};
-  const editableItems = controlStep?.params ?? [];
+  // ADR-0067 D3.5：当服务端投影处于防抖等待（projection 暂为 undefined）时，
+  // 对 log_prepare 使用与后端同源的静态四层合并做本地即时回显，避免切项目或清覆写时闪现旧值。
+  const rawControlItems = controlStep?.params ?? [];
+  const localMerged = (!projection && controlStep && scriptName === 'log_prepare')
+    ? mergeDraftParameters(
+        matchedScript?.param_schema ?? schema,
+        matchedScript?.default_params ?? (debug?.default_params as Record<string, unknown> | undefined),
+        params,
+        activePreset,
+      )
+    : null;
+  const editableItems = localMerged
+    ? rawControlItems.map((item) => {
+        if (item.sensitive || item.path.length !== 1) return item;
+        const k = String(item.path[0]);
+        if (!Object.prototype.hasOwnProperty.call(localMerged, k)) {
+          return { ...item, value: undefined, is_set: false };
+        }
+        const val = localMerged[k];
+        return { ...item, value: val, is_set: val != null };
+      })
+    : rawControlItems;
+
+  const clearParamKey = (key: string | number) => {
+    if (readOnly || !Object.prototype.hasOwnProperty.call(params, key)) return;
+    const next = { ...params };
+    delete next[key];
+    onUpdateStep({ ...step, params: next });
+  };
+
   const setParam = (item: ParameterItem, value: unknown) => {
     if (readOnly || item.sensitive || !controlStep) return;
     // Only an explicit edit may copy an inherited object into the internal
     // write facts. Safe projection nulls never enter the write payload.
     const internal = item.path.length > 1 && !Object.prototype.hasOwnProperty.call(params, item.path[0])
       ? { ...params, [item.path[0]]: mergeDraftParameters(matchedScript?.param_schema,
-        matchedScript?.default_params, params)[item.path[0]] }
+        matchedScript?.default_params, params, activePreset)[item.path[0]] }
       : params;
     let next = updateParamPath(internal, item.path, value);
     const defaults = (debug?.default_params ?? {}) as Record<string, unknown>;
-    if (item.path.length === 1 && (value === undefined || value === defaults[item.path[0]])) {
+    const topKey = item.path[0];
+    const hasPresetKey = activePreset != null && activePreset[String(topKey)] != null;
+    if (item.path.length === 1 && (value === undefined || (!hasPresetKey && value === defaults[topKey]))) {
       next = { ...params };
-      delete next[item.path[0]];
+      delete next[topKey];
     }
     onUpdateStep({ ...step, params: next });
   };
@@ -570,19 +623,30 @@ function ParamFormCard({ step, projection, editableProjection, matchedScript, pr
           const field = schemaAtPath(schema, item.path);
           const key = JSON.stringify(item.path);
           const name = item.path.join('.');
+          const topKey = item.path[0];
+          const hasExplicitOverride = item.path.length === 1 && Object.prototype.hasOwnProperty.call(params, topKey);
+          const hasPresetKey = activePreset != null && activePreset[String(topKey)] != null;
           if (field) return (
-            <ParamFieldRow key={key} fieldKey={name}
+            <ParamFieldRow
+              key={key}
+              fieldKey={name}
               field={{ ...field, label: item.label, description: item.meaning }}
-              value={item.value} onChange={value => setParam(item, value)} disabled={!canEdit(item)} />
+              value={item.value}
+              onChange={value => setParam(item, value)}
+              disabled={!canEdit(item)}
+              hasOverride={hasExplicitOverride}
+              onClearOverride={!readOnly && hasExplicitOverride ? () => clearParamKey(topKey) : undefined}
+              clearLabel={hasPresetKey ? '清除覆写（回落项目预设）' : '清除覆写'}
+              onSetNull={
+                !readOnly && canEdit(item) && field.nullable && field.type === 'string' && item.value !== null
+                  ? () => setParam(item, null)
+                  : undefined
+              }
+            />
           );
           return <FreeformParamRow key={key} paramKey={item.label} value={item.value}
             onChange={value => setParam(item, value)}
-            onRemove={() => {
-              if (!canEdit(item) || item.path.length !== 1) return;
-              const next = { ...params };
-              delete next[item.path[0]];
-              onUpdateStep({ ...step, params: next });
-            }} disabled={!canEdit(item) || item.path.length !== 1} />;
+            onRemove={() => clearParamKey(topKey)} disabled={!canEdit(item) || item.path.length !== 1} />;
         })}
         {controlStep && !readOnly && (
           <FreeformParamAdder existingKeys={new Set(editableItems.map(item => String(item.path[0])))}
@@ -731,9 +795,23 @@ interface ParamFieldRowProps {
   value: unknown;
   onChange: (v: unknown) => void;
   disabled: boolean;
+  hasOverride?: boolean;
+  onClearOverride?: () => void;
+  clearLabel?: string;
+  onSetNull?: () => void;
 }
 
-function ParamFieldRow({ fieldKey, field, value: projectedValue, onChange: commit, disabled }: ParamFieldRowProps) {
+function ParamFieldRow({
+  fieldKey,
+  field,
+  value: projectedValue,
+  onChange: commit,
+  disabled,
+  hasOverride = false,
+  onClearOverride,
+  clearLabel = '清除覆写',
+  onSetNull,
+}: ParamFieldRowProps) {
   const [value, setValue] = useState(projectedValue);
   const [previousValue, setPreviousValue] = useState(projectedValue);
   if (previousValue !== projectedValue) {
@@ -747,11 +825,79 @@ function ParamFieldRow({ fieldKey, field, value: projectedValue, onChange: commi
   const inputCls = cn('max-w-[60%] h-7 px-2 text-[12px]', PIPELINE_EDITOR.inputInline);
   // 长释义挂标签旁帮助图标；控件不再依赖常显段落 / aria-describedby。
   const description = typeof field.description === 'string' ? field.description.trim() : '';
+  const actions = (onSetNull || onClearOverride) ? (
+    <div className="flex flex-wrap items-center justify-end gap-2 text-[11px]">
+      {value === null && (
+        <span className="text-muted-foreground" data-testid={`param-null-badge-${fieldKey}`}>
+          保留设备当前值 (null)
+        </span>
+      )}
+      {onSetNull ? (
+        <button
+          type="button"
+          onClick={onSetNull}
+          data-testid={`set-null-${fieldKey}`}
+          className={cn('px-1.5 py-0.5 rounded', PIPELINE_EDITOR.linkBtn)}
+          title="显式写入 null（覆盖项目预设并保留设备当前值）"
+        >
+          设为保留设备值
+        </button>
+      ) : null}
+      {hasOverride && onClearOverride ? (
+        <button
+          type="button"
+          onClick={onClearOverride}
+          data-testid={`clear-override-${fieldKey}`}
+          className={cn('px-1.5 py-0.5 rounded', PIPELINE_EDITOR.linkBtn)}
+          title="清除步骤覆写，回落到项目预设或脚本默认"
+        >
+          {clearLabel}
+        </button>
+      ) : null}
+    </div>
+  ) : null;
   const shell = (control: React.ReactNode) => (
-    <ParamFieldShell label={displayLabel} helpLabel={label} description={description}>
+    <ParamFieldShell label={displayLabel} helpLabel={label} description={description} actions={actions}>
       {control}
     </ParamFieldShell>
   );
+
+  // array with enum items → multi-checkbox group (e.g. ylog_required_streams)
+  if (field.type === 'array' && field.items?.enum && field.items.enum.length > 0) {
+    const options = field.items.enum;
+    const locked = new Set(field.required_items ?? []);
+    const selected = Array.isArray(value)
+      ? value.map((v) => String(v))
+      : Array.isArray(field.default)
+        ? field.default.map((v) => String(v))
+        : [];
+    const selectedSet = new Set([...locked, ...selected]);
+    return shell(
+      <div className="flex flex-wrap items-center justify-end gap-2.5 text-[11px]" data-testid={`param-array-${fieldKey}`}>
+        {options.map((opt) => {
+          const isLocked = locked.has(opt);
+          const isChecked = selectedSet.has(opt);
+          return (
+            <label key={opt} className="inline-flex items-center gap-1 font-mono">
+              <input
+                type="checkbox"
+                checked={isChecked}
+                disabled={disabled || isLocked}
+                aria-label={`${label}: ${opt}`}
+                onChange={(e) => {
+                  const nextSet = new Set(selectedSet);
+                  if (e.target.checked) nextSet.add(opt);
+                  else if (!isLocked) nextSet.delete(opt);
+                  onChange(options.filter((item) => nextSet.has(item)));
+                }}
+              />
+              <span>{opt}</span>
+            </label>
+          );
+        })}
+      </div>,
+    );
+  }
 
   // string with enum → <select>
   if (field.type === 'string' && field.enum && field.enum.length > 0) {
@@ -803,6 +949,7 @@ function ParamFieldRow({ fieldKey, field, value: projectedValue, onChange: commi
       <input
         type="number"
         min={field.minimum}
+        max={field.maximum}
         value={value != null ? Number(value) : ''}
         placeholder={String(field.default ?? '')}
         disabled={disabled}
@@ -824,8 +971,8 @@ function ParamFieldRow({ fieldKey, field, value: projectedValue, onChange: commi
   return shell(
     <input
       type="text"
-      value={String(value ?? '')}
-      placeholder={String(field.default ?? '')}
+      value={value === null ? '' : String(value ?? '')}
+      placeholder={value === null ? '保留设备当前值 (null)' : String(field.default ?? '')}
       disabled={disabled}
       onChange={e => onChange(e.target.value || undefined)}
       className={cn(inputCls, 'min-w-[50%]')}
@@ -839,16 +986,19 @@ function ParamFieldShell({
   label,
   helpLabel,
   description,
+  actions,
   children,
 }: {
   label: string;
   helpLabel?: string;
   description: string;
+  actions?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
     <div className="grid gap-0.5">
       <Row label={label} helpLabel={helpLabel} meaning={description}>{children}</Row>
+      {actions}
     </div>
   );
 }
@@ -1082,7 +1232,7 @@ function RuntimeConfigCard({
 }
 
 function Card({ children }: { children: React.ReactNode }) {
-  return <div className={PIPELINE_EDITOR.cardInner}>{children}</div>;
+  return <div className={cn('min-w-0 overflow-hidden', PIPELINE_EDITOR.cardInner)}>{children}</div>;
 }
 
 function CardHead({ children }: { children: React.ReactNode }) {
@@ -1090,7 +1240,7 @@ function CardHead({ children }: { children: React.ReactNode }) {
 }
 
 function CardBody({ children }: { children: React.ReactNode }) {
-  return <div className="px-2.5 py-2 grid gap-1.5">{children}</div>;
+  return <div className="px-2.5 py-2 grid min-w-0 gap-1.5 [&>*]:min-w-0">{children}</div>;
 }
 
 function Row({

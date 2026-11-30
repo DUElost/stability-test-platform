@@ -163,4 +163,55 @@ describe('ParameterProjectionList', () => {
     rerender(<ParameterProjectionList projection={null} />);
     expect(screen.getByTestId('parameter-projection-unavailable')).toHaveTextContent('没有安全投影时不展示原始参数');
   });
+
+  it('renders project_preset badge with authority and project_log_profile mismatch/pending banners', () => {
+    render(
+      <ParameterProjectionList
+        projection={projection({
+          project_log_profile: {
+            status: 'skipped_device_mismatch',
+            project_id: 1,
+            project_key: 'honor-a',
+            log_profile_version: 2,
+            effective_profile: {},
+            evaluated_device_ids: [1, 2],
+            excluded_serial_conflict_device_ids: [9],
+            mismatch_summary: {
+              unmapped_count: 1,
+              other_project_keys: ['vivo-b'],
+              other_project_device_count: 1,
+            },
+          },
+          steps: [{
+            step_key: 'log_prepare',
+            script_name: 'log_prepare',
+            script_version: '1.1.0',
+            stage: 'init',
+            sort_order: 0,
+            enabled: true,
+            executes: true,
+            metadata_missing: false,
+            params: [
+              item({
+                path: ['mobilelog_size_mb'],
+                label: 'MTK MobileLog 容量上限 (MB)',
+                state: 'explicit',
+                source: 'project_preset',
+                authority: 'honor-a@v2',
+                value: 2048,
+                is_set: true,
+              }),
+            ],
+            settings: [],
+          }],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId('parameter-source-project-preset')).toHaveTextContent('项目预设');
+    expect(screen.getByTestId('parameter-authority')).toHaveTextContent('honor-a@v2');
+    expect(screen.getByTestId('project-log-profile-mismatch')).toHaveTextContent('未映射设备 1 台');
+    expect(screen.getByTestId('project-log-profile-mismatch')).toHaveTextContent('vivo-b');
+    expect(screen.getByTestId('project-log-profile-excluded')).toHaveTextContent('device_id: 9');
+  });
 });

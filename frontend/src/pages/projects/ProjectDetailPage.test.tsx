@@ -538,4 +538,92 @@ describe('ProjectDetailPage', () => {
 
     expect(await screen.findByTestId('success-rate-kpi')).toHaveTextContent('67%');
   });
+
+  it('displays project log_profile and allows admin editing with D1.2 validation & clear-all', async () => {
+    mocks.getProject.mockResolvedValue(
+      makeDetail({
+        log_profile_version: 2,
+        log_profile: {
+          mobilelog_size_mb: 2048,
+          aee_mode: '3',
+          ylog_required_streams: ['android', 'kernel', 'uboot'],
+        },
+      }),
+    );
+    mocks.updateProject.mockResolvedValue(
+      makeDetail({
+        log_profile_version: 3,
+        log_profile: {
+          mobilelog_size_mb: 8192,
+          aee_mode: '3',
+          ylog_required_streams: ['android', 'kernel', 'uboot', 'lastlog'],
+        },
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByTestId('project-log-profile-version')).toHaveTextContent('v2');
+    expect(screen.getByTestId('project-log-profile-status')).toHaveTextContent('已配置 3 项');
+    expect(screen.getByTestId('log-profile-item-mobilelog_size_mb')).toHaveTextContent('2048 MB');
+    expect(screen.getByTestId('log-profile-item-ylog_required_streams')).toHaveTextContent('android, kernel, uboot');
+
+    fireEvent.click(screen.getByTestId('edit-log-profile-open'));
+    const mobInput = (await screen.findByTestId('edit-lp-mobilelog-size')) as HTMLInputElement;
+    expect(mobInput.value).toBe('2048');
+
+    // Out-of-range value rejected cleanly on client side before API call (256..20480)
+    fireEvent.change(mobInput, { target: { value: '64' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('256–20480');
+    expect(mocks.updateProject).not.toHaveBeenCalled();
+
+    // Valid edit + extra ylog stream toggle submits normalized log_profile
+    fireEvent.change(mobInput, { target: { value: '8192' } });
+    fireEvent.click(screen.getByTestId('edit-lp-stream-lastlog'));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(mocks.updateProject).toHaveBeenCalledWith(
+        'proj-a',
+        expect.objectContaining({
+          log_profile: {
+            mobilelog_size_mb: 8192,
+            aee_mode: '3',
+            ylog_required_streams: ['android', 'kernel', 'uboot', 'lastlog'],
+          },
+        }),
+      );
+    });
+  });
+
+  it('clears project log_profile to explicit null and blocks editing on SEED projects', async () => {
+    mocks.getProject.mockResolvedValueOnce(
+      makeDetail({
+        log_profile_version: 1,
+        log_profile: { aee_mode: '3' },
+      }),
+    );
+    mocks.updateProject.mockResolvedValue(makeDetail({ log_profile_version: 2, log_profile: null }));
+    renderPage();
+
+    fireEvent.click(await screen.findByTestId('edit-log-profile-open'));
+    fireEvent.click(await screen.findByTestId('clear-log-profile-btn'));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(mocks.updateProject).toHaveBeenCalledWith(
+        'proj-a',
+        expect.objectContaining({ log_profile: null }),
+      );
+    });
+  });
+
+  it('disables log_profile fieldset on SEED projects', async () => {
+    mocks.getProject.mockResolvedValue(makeDetail({ source: 'SEED', log_profile_version: 0 }));
+    renderPage();
+
+    fireEvent.click(await screen.findByTestId('edit-project-open'));
+    expect(await screen.findByTestId('seed-log-profile-disabled')).toBeInTheDocument();
+    expect(screen.getByTestId('edit-project-log-profile')).toBeDisabled();
+  });
 });

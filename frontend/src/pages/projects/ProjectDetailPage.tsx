@@ -10,6 +10,7 @@ import {
   FileBox,
   ListTodo,
   Link2,
+  SlidersHorizontal,
   TicketCheck,
   X,
 } from 'lucide-react';
@@ -37,6 +38,11 @@ import EditProjectDialog from './components/EditProjectDialog';
 const JIRA_KEY_RE = /^[A-Z][A-Z0-9-]*$/;
 import { coverageSummary } from './inventoryDisplay';
 import { FACET_FIELD_ENTRIES } from './facetFields';
+import {
+  LOG_PROFILE_FIELD_SPECS,
+  formatLogProfileValue,
+  normalizeLogProfile,
+} from './logProfileFields';
 
 /** 卡内列表的预览条数上限：超过它的项目改由卡脚提示 + 引导到全量页面（#3134）。 */
 const CARD_PREVIEW_LIMIT = 20;
@@ -456,6 +462,87 @@ export default function ProjectDetailPage() {
           </Button>
         </CardContent>
       </Card>
+
+      {/* ADR-0067 D1：项目级日志预设（log_profile）只读展示与版本可见性 */}
+      {(() => {
+        const normalizedProfile = normalizeLogProfile(project.log_profile);
+        const profileEntries = normalizedProfile
+          ? LOG_PROFILE_FIELD_SPECS.filter(
+              (spec) => normalizedProfile[spec.key] !== undefined,
+            )
+          : [];
+        const version = project.log_profile_version ?? 0;
+        return (
+          <Card data-testid="detail-log-profile">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="flex items-center gap-2 text-sm font-medium">
+                  <SlidersHorizontal size={16} className="text-muted-foreground" />
+                  项目日志预设（log_profile）
+                </CardTitle>
+                <Badge
+                  variant="outline"
+                  className="font-mono text-[11px]"
+                  data-testid="project-log-profile-version"
+                >
+                  v{version}
+                </Badge>
+                {project.source === 'SEED' ? (
+                  <Badge variant="secondary" data-testid="project-log-profile-status">
+                    SEED 不可配置
+                  </Badge>
+                ) : profileEntries.length > 0 ? (
+                  <Badge variant="info" data-testid="project-log-profile-status">
+                    已配置 {profileEntries.length} 项
+                  </Badge>
+                ) : (
+                  <Badge variant="outline" data-testid="project-log-profile-status">
+                    未配置（沿用脚本默认）
+                  </Badge>
+                )}
+              </div>
+              {isAdmin && project.status === 'ACTIVE' && project.source !== 'SEED' ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid="edit-log-profile-open"
+                  onClick={() => setEditOpen(true)}
+                >
+                  <Pencil className="mr-1 h-3.5 w-3.5" />
+                  配置预设
+                </Button>
+              ) : null}
+            </CardHeader>
+            <CardContent className="space-y-2 py-3">
+              {profileEntries.length > 0 && normalizedProfile ? (
+                <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                  {profileEntries.map((spec) => (
+                    <div
+                      key={spec.key}
+                      className="rounded border bg-muted/20 px-2.5 py-1.5"
+                      data-testid={`log-profile-item-${spec.key}`}
+                    >
+                      <dt className={cn('text-[11px]', TEXT.subtitle)}>{spec.label}</dt>
+                      <dd className="mt-0.5 font-mono font-medium text-foreground">
+                        {formatLogProfileValue(spec.key, normalizedProfile[spec.key])}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <p className={cn('text-xs', TEXT.subtitle)} data-testid="log-profile-empty">
+                  {project.source === 'SEED'
+                    ? '系统回填（SEED）项目不支持日志预设；请创建 USER 项目并映射型号后再配置。'
+                    : '未配置项目级日志预设；关联 Plan 将沿用脚本默认（如 4096 MB）或步骤显式覆盖。'}
+                </p>
+              )}
+              <p className={cn('text-[11px]', TEXT.subtitle)}>
+                生效范围：仅作用于绑定本项目且全部有效目标设备均归属本项目的 Plan（步骤显式覆盖优先级高于项目预设）；每次内容变更自动递增版本号并写入系统审计。
+              </p>
+            </CardContent>
+          </Card>
+        );
+      })()}
 
       {/* KPI 带（与列表页/抽屉同款形态） */}
       <Card data-testid="detail-kpi-strip">

@@ -258,7 +258,7 @@ def test_stability_templates_pin_log_prepare_after_cleanup_and_exclude_flash():
         idx = actions.index("script:log_prepare")
         step = init[idx]
         assert step["step_id"] == "log_prepare"
-        assert step["version"] == "1.0.0"
+        assert step["version"] == "1.1.0"
         assert idx > actions.index("script:sync_device_time")
         assert idx > actions.index("script:unisoc_sysdump_config")
 
@@ -276,8 +276,9 @@ def test_stability_templates_pin_log_prepare_after_cleanup_and_exclude_flash():
             assert step["params"].get("mobilelog_size_mb") == 10240
             assert step["params"].get("ylog_size_mb") == 10240
         else:
-            assert step["params"].get("mobilelog_size_mb") == 4096
-            assert step["params"].get("ylog_size_mb") == 4096
+            assert "mobilelog_size_mb" not in step["params"]
+            assert "ylog_size_mb" not in step["params"]
+            assert step["params"] == {}
 
     for path in flash_templates:
         data = json.loads(path.read_text(encoding="utf-8"))
