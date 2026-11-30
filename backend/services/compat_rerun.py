@@ -163,8 +163,22 @@ def _resolve_dle_compat_source(
     publication: Any,
     spill_record: Any,
     local_source_roots: Mapping[str, str],
+    verified_supply: Any = None,
 ) -> tuple[Optional[Path], Optional[str], str]:
     """按 I4 与中心校验优先级定位单个 DLE 的兼容补跑源材料。"""
+    # 0. #4080：本次隔离目录内已 VERIFIED 的供给副本优先，装配时不得自删覆写。
+    if (
+        verified_supply is not None
+        and verified_supply.state == facts.SUPPLY_STATE_VERIFIED
+        and verified_supply.destination_rel_path
+    ):
+        candidate = _safe_under_root(
+            Path(nfs_root) / verified_supply.destination_rel_path,
+            Path(nfs_root) / _COMPAT_ROOT_DIR,
+        )
+        if candidate is not None:
+            return candidate, "compat_supply_verified", "i4_supply_verified"
+
     # 1. 中心证据区已校验代表（G6 发布台账）。
     if (
         publication is not None
@@ -434,7 +448,14 @@ def trigger_compat_rerun(
                 )
             if rerun.status == facts.COMPAT_RERUN_STATUS_COMPLETED:
                 return CompatRerunOutcome(rerun=rerun, replayed=True)
-            if rerun.status in {
+            if rerun.status == facts.COMPAT_RERUN_STATUS_AWAITING_SUPPLY:
+                # #4080：供给未全部终态前不得进入首次 COMPLETED 装配。
+                if not facts.supplies_all_terminal(db, compat_rerun_id=int(rerun.id)):
+                    raise CompatRerunError(
+                        409,
+                        f"compat rerun {rerun.id} is awaiting supply settlement",
+                    )
+            elif rerun.status in {
                 facts.COMPAT_RERUN_STATUS_PENDING,
                 facts.COMPAT_RERUN_STATUS_RUNNING,
             }:
@@ -585,6 +606,12 @@ def _execute_compat_rerun(
             db, plan_run_id=plan_run_id, platform=platform,
         )
     }
+    verified_supplies = {
+        str(row.dle_id): row
+        for row in facts.list_verified_supplies_for_rerun(
+            db, compat_rerun_id=int(rerun_id),
+        )
+    }
 
     dle_by_id: dict[str, DeviceLogEvent] = {}
     sigs_by_dle: dict[str, set[int]] = {}
@@ -616,6 +643,7 @@ def _execute_compat_rerun(
         dle = dle_by_id[dle_id_str]
         publication = publications.get(dle_id_str)
         spill = facts.get_spill_ledger(db, dle_id=dle.id)
+        supply_row = verified_supplies.get(dle_id_str)
         src_path, source_kind, i4_status = _resolve_dle_compat_source(
             dle=dle,
             root_plan_run_id=root_plan_run_id,
@@ -623,6 +651,7 @@ def _execute_compat_rerun(
             publication=publication,
             spill_record=spill,
             local_source_roots=local_source_roots,
+            verified_supply=supply_row,
         )
         if src_path is None or source_kind is None:
             missing_items.append({
@@ -654,13 +683,20 @@ def _execute_compat_rerun(
             )
         else:
             dest_event_dir = events_dir / dle.serial / dest_name
-        if dest_event_dir.exists():
-            shutil.rmtree(dest_event_dir)
-        if src_path.is_dir():
-            copier(src_path, dest_event_dir)
-        else:
-            dest_event_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dest_event_dir / src_path.name)
+        # #4080：已 VERIFIED 供给副本就地采用，禁止装配阶段自删覆写。
+        reuse_verified_supply = (
+            source_kind == "compat_supply_verified"
+            and dest_event_dir.resolve(strict=False) == src_path.resolve(strict=False)
+            and dest_event_dir.is_dir()
+        )
+        if not reuse_verified_supply:
+            if dest_event_dir.exists():
+                shutil.rmtree(dest_event_dir)
+            if src_path.is_dir():
+                copier(src_path, dest_event_dir)
+            else:
+                dest_event_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, dest_event_dir / src_path.name)
 
         copied_by_dle[dle_id_str] = str(dest_event_dir)
         source_records.append({
