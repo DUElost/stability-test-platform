@@ -1,15 +1,15 @@
 # B8 #4045 阶段二前置：本地原件供给缺口与 G6 复用边界（探针取证）
 
-Status: proposed
+Status: implemented
 Class: feature
 
-日期：2026-11-18　基线：`origin/main@e7325af0372a9b202a283b0893c040e4415b877c`　批次：#3800 / #4045
-交付形态：仅取证探针（不含实现），供给接口待 Owner 最终签字
-判据来源：#3800 §2.1 Owner 裁定（评论 6975368043）第 2 条、#4045「真实入口与验收」第 1 条前半
+日期：2026-11-18（2026-11-30 同步基线 `origin/main@705d8a717` / `34cd588ba`）　关联：#3800 / #4045（已闭环）→ 转出跟踪 #4080
+交付形态：仅取证探针（不含实现），供给接口转入 #4080 待 Owner 最终签字
+判据来源：#3800 §2.1 Owner 裁定（评论 6975368043）第 2 条、#4045「真实入口与验收」第 1 条前半、Owner 解耦裁定（评论 7001799030）
 
 ## Decision
 
-本单只交付**取证探针**，不交付供给实现；实现等 Owner 对 §Revisit 列出的接口签字后再做。
+本单只交付**取证探针**固定回归基线，不交付供给实现；原件异步供给协议已按 Owner 裁定转出至 #4080 独立跟踪，实现等 §Revisit 列出的接口签字后再做。
 
 1. 探针落在 `backend/tests/services/test_b8_4045_supply_probe.py`，四条判据都必须由真实
    入口或真实服务函数产生，不得用 mock 替代复制/校验：
@@ -50,30 +50,40 @@ Class: feature
 
 - 环境：隔离 PG16（testcontainers）+ 临时文件根；每条探针另用独立会话核对台账。
   `./scripts/project_python.sh scripts/run_pytest.py backend/tests/services/test_b8_4045_supply_probe.py -q`
-  → `4 passed`（2026-11-18，基线 `e7325af03`，未改任何被测源码）。
+  → `4 passed`（2026-11-18 基线 `e7325af03` 首跑；2026-11-30 同步主干 `705d8a717` / `34cd588ba` 复跑 `4 passed`，
+  未改任何被测源码）。
+- 变异自证（`705d8a717` / `34cd588ba` 分离副本实跑后还原）：屏蔽 `compat_rerun.py` 第 4 步本地源 → `test_p1` 仍绿、
+  `test_p2` 红；屏蔽 `evidence_publication.py` 代表身份守卫 → `test_p3` 红；屏蔽
+  `copytree_no_symlinks` 文件级 symlink 检查 → `test_p4` 红。
 - 判据引用的调用点（逐条实读，非推断）：`backend/services/compat_rerun.py`
   `_resolve_dle_compat_source` 第 4 步与 `trigger_compat_rerun` 签名；
-  `backend/api/routes/dedup.py::trigger_partition_compat_rerun`（未传 `local_source_roots`）；
-  `backend/services/evidence_publication.py` `ensure_partition_publications` /
-  `list_agent_tasks` / `record_agent_receipt`；`backend/agent/evidence_uploader.py`
-  `_copy_to_destination`；`backend/agent/contracts/evidence_layout.py`。
-- run 级留存锚点对拍：现行清理候选是 `PlanRun.status ∈ {SUCCESS, FAILED, PARTIAL_SUCCESS}`
-  且 `started_at < cutoff`（`backend/scheduler/cron_scheduler.py:455`），派生族判定必须用同一
-  锚点；按 run 的无条件清理只遍历 `RUN_FAMILIES`（`cron_scheduler.py:315`），因此
-  `compat_reruns/` 归 `DERIVED_FAMILIES` 即天然被排除。
-- 未执行（不得当作已完成）：获批供给入口后的正例（等接口签字）；生产实机供给与 Agent 侧
-  真机复制；试点清理与四路对拍（候选目录 ↔ 原交付 ↔ 证据 ↔ 共享源）；`check:quick` 与
-  六项 required CI 的结论以本 PR 的 CI 为准。
+  `backend/api/routes/dedup.py::trigger_partition_compat_rerun`（仍是全仓唯一生产调用点，
+  未传 `local_source_roots`）；`backend/services/evidence_publication.py`
+  `ensure_partition_publications` / `list_agent_tasks` / `record_agent_receipt`；
+  `backend/agent/evidence_uploader.py` `_copy_to_destination`；
+  `backend/agent/contracts/evidence_layout.py`。
+- 留存半区收口核对：派生族登记与容量计量已由 #4050
+  （[`2026-11-18-b8-4045-derived-family-capacity.md`](./2026-11-18-b8-4045-derived-family-capacity.md)）
+  合入，逐笔留存判定与人工确认回收已由 #4056
+  （[`2026-11-19-b8-4045-derived-retention.md`](./2026-11-19-b8-4045-derived-retention.md)）合入
+  （`FAILED` 一律以 `terminal_failed_evidence` 保留，回收后台账行以 `artifact_purged_at` 标记）。
+- 门禁：本地 `run_gates.py check:quick` 16 gates 通过；required CI 以本 PR 检查结果为准。
+- 未执行（不得当作已完成）：获批供给入口后的正例（转入 #4080 等接口签字）；生产实机供给与
+  Agent 侧真机复制。
 
 ## Revisit
 
-等 Owner 就以下四点签字后再实施，实施 PR 必须复用本探针并补「获批方案经真实供给入口取得
-同一发生」的正例：
+转出单 #4080 待 Owner 就以下四点接口签字后再实施，实施 PR 必须复用本探针并补「获批方案经真实
+供给入口取得同一发生」的正例：
 
 1. 供给记录形态：新增 `compat_rerun_supply` 表（建议：领取需 `FOR UPDATE` + attempts 退避）
    vs 复用 `CompatRerun.supply_records` JSONB。
 2. 触发形态：显式供给端点 + 同 `request_key` 重放（建议）vs trigger 内自动登记并异步等待。
 3. Agent 侧通道：沿用 G6 姿势的 Agent 轮询待办（建议）vs 新增控制面→Agent 命令推送。
-4. 单次供给上限与超时（事件数/字节数/退避），以及两个留存口径待裁决：`FAILED` 补跑产物
-   是否可回收；已回收后的台账行在 Dry-run 中是否需要「已回收」标记，避免
-   `artifact_absent_or_unsafe` 噪音掩盖真实缺口。
+4. 单次供给上限与超时（事件数/字节数/退避）。（原留存口径两问已由 #4056 裁定收口，不再挂留。）
+5. 复制与哈希身份边界（#4199 U4/U5 合入后新增注意项，见
+   [`2026-11-27-b11-u4-agent-evidence-dec.md`](./2026-11-27-b11-u4-agent-evidence-dec.md)）：
+   现行 G6 `EvidenceUploader._copy_to_destination` 会在隔离 `temp` 目录内调用 `aee_extract`
+   原地生成 `*.DEC/__exp_main.txt` 后再重算 `published` 哈希（此时 `published != src_before`）。
+   #4080 签字时须一并明确：兼容补跑隔离副本是保持原件目录纯字节等价（`published == src_before`），
+   还是同样在 `temp` 内物化 `.DEC` 解包产物。
