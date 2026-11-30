@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { StateTabs } from '@/components/ui/state-tabs';
@@ -24,7 +24,7 @@ import { PaginationBar } from '@/components/ui/pagination-bar';
 import { api, toApiError, type PlanRun } from '@/utils/api';
 import type { PlanRunListStatusFilter } from '@/utils/api/planRuns';
 import { planRunKeys } from '@/utils/api/queryKeys';
-import { Clock } from 'lucide-react';
+import { Clock, Loader2, X } from 'lucide-react';
 import { PageContainer, PageHeader } from '@/components/layout';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import { EmptyState, SearchEmptyState } from '@/components/ui/empty-state';
@@ -36,10 +36,17 @@ import { cn } from '@/lib/utils';
 import { formatDateTimeFull, formatDurationSeconds, parseIsoToDate } from '@/utils/format';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { useToast } from '@/hooks/useToast';
 import {
   getPlanRunDisplayStatus,
   getRunFinishingSummary,
+  isPlanRunTerminal,
 } from '@/components/plan-run/planRunStatus';
+import {
+  PlanRunAbortDialog,
+  type PlanRunAbortPayload,
+} from '@/components/plan-run/PlanRunAbortDialog';
+import { describePlanRunAbortResult } from '@/components/plan-run/planRunAbortFeedback';
 
 /** 列表状态筛选：全部 + 常用终态/运行态；排队合并 QUEUED+PRECHECK；收尾中为投影态 */
 type StatusFilter =
@@ -124,9 +131,17 @@ function RunStatusCell({ run }: { run: PlanRun }) {
   );
 }
 
+function canAbortRun(run: PlanRun): boolean {
+  if (run.capabilities) return run.capabilities.abort === true;
+  return !isPlanRunTerminal(run.status);
+}
+
 export default function PlanRunListPage() {
   const navigate = useNavigate();
+  const toast = useToast();
+  const qc = useQueryClient();
   const { getString, getPositiveInt, updateParams, clearParams } = useUrlFilterParams();
+  const [abortTarget, setAbortTarget] = useState<PlanRun | null>(null);
 
   // ADR-0029 + URL 持久化：筛选与分页同步到 URL
   const projectKey = getString('project') || undefined;
@@ -176,6 +191,26 @@ export default function PlanRunListPage() {
         startedAfter,
       }),
     refetchInterval: 15_000,
+  });
+
+  const abortMut = useMutation({
+    mutationFn: ({ runId, payload }: { runId: number; payload: PlanRunAbortPayload }) =>
+      api.planRuns.abort(runId, {
+        reason: payload.reason,
+        ...(payload.force ? { force: true } : {}),
+      }),
+    onSuccess: (data, variables) => {
+      const feedback = describePlanRunAbortResult(data, {
+        forceRequested: variables.payload.force === true,
+      });
+      if (feedback.tone === 'warning') toast.info(feedback.message);
+      else toast.success(feedback.message);
+      void qc.invalidateQueries({ queryKey: ['plan-runs-list'] });
+    },
+    onError: (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`中止失败: ${msg}`);
+    },
   });
 
   const isProject404 = isError && toApiError(error).status === 404;
@@ -383,7 +418,7 @@ export default function PlanRunListPage() {
           ) : (
             <>
               <div className="overflow-x-auto rounded-lg border border-border">
-                <Table className="min-w-[1040px]">
+                <Table className="min-w-[1100px]">
                   <TableHeader>
                     <TableRow className="border-b text-left text-xs text-muted-foreground hover:bg-transparent">
                       <TableHead className="h-9 px-3">Run</TableHead>
@@ -397,6 +432,7 @@ export default function PlanRunListPage() {
                       <TableHead className="h-9 px-3">时长</TableHead>
                       <TableHead className="h-9 px-3">开始时间</TableHead>
                       <TableHead className="h-9 px-3">结束时间</TableHead>
+                      <TableHead className="h-9 px-3">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -443,11 +479,49 @@ export default function PlanRunListPage() {
                         <TableCell className={cn('px-3 py-2.5 text-xs whitespace-nowrap', TEXT.caption)}>
                           {run.ended_at ? formatDateTimeFull(run.ended_at) : '—'}
                         </TableCell>
+                        <TableCell className="px-3 py-2.5">
+                          {canAbortRun(run) ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-[11px] text-destructive hover:text-destructive"
+                              data-testid={`plan-run-list-abort-btn-${run.id}`}
+                              disabled={abortMut.isPending && abortMut.variables?.runId === run.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setAbortTarget(run);
+                              }}
+                            >
+                              {abortMut.isPending && abortMut.variables?.runId === run.id ? (
+                                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                              ) : (
+                                <X className="mr-1 h-3 w-3" />
+                              )}
+                              中止
+                            </Button>
+                          ) : (
+                            <span className={cn('text-[11px]', TEXT.caption)}>—</span>
+                          )}
+                        </TableCell>
                       </ClickableRow>
                     ))}
                   </TableBody>
                 </Table>
               </div>
+
+              <PlanRunAbortDialog
+                open={abortTarget != null}
+                onOpenChange={(open) => {
+                  if (!open) setAbortTarget(null);
+                }}
+                run={abortTarget ?? undefined}
+                testIdPrefix="plan-run-list-abort"
+                onConfirm={(payload) => {
+                  if (!abortTarget) return;
+                  abortMut.mutate({ runId: abortTarget.id, payload });
+                  setAbortTarget(null);
+                }}
+              />
 
               {total > 0 && (
                 <PaginationBar
