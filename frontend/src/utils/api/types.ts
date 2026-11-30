@@ -2898,6 +2898,10 @@ export interface PlanRunJobDetail extends DeviceMatrixItem {
   last_progress_at?: string | null;
   step_trace_count: number;
   artifact_count: number;
+  /** ADR-0065 D5 / #4206 U7：中止排空中纯原子交付成功落 COMPLETED。 */
+  completed_during_abort_drain?: boolean | null;
+  /** ADR-0065 D5 / #4206 U7：冻结 atomic_group 成员实证成功。 */
+  atomic_group_completed?: boolean | null;
 }
 
 export interface PlanRunJobTraceItem {
