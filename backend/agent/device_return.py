@@ -16,6 +16,8 @@ from .adb_wrapper import AdbWrapper
 from .contracts.device_return import ONBOARDED, make_disarm_result
 from .operation_scheduler import OperationScheduler, PermitDenied
 from .script_packages import PackageUnavailable, resolve_script_path
+from .settings import get_usb_net_settings
+from .usb_net_manager import UsbNetLedger
 
 logger = logging.getLogger(__name__)
 INIT_CHECK_CAPABILITY_KEY = "return_init_check_available"
@@ -24,20 +26,24 @@ _CONTINUE_RESULTS = {"confirmed", "executed_unverified"}
 _RETRY_RESULTS = {"failed", "incomplete", "not_executed", "unreported"}
 
 
-def registered_step(family: str, mode: str) -> dict:
+def registered_step(family: str, mode: str, extra_params: dict | None = None) -> dict:
     spec = ONBOARDED[family]
+    step_params: dict[str, Any] = {"mode": mode}
+    if isinstance(extra_params, dict):
+        step_params.update(extra_params)
     return {"step_id": "return_check." + family, "action": "script:" + spec["disarm_script"],
             "version": spec["disarm_min_version"], "timeout_seconds": spec["disarm_budget_seconds"],
-            "params": {"mode": mode}, "_return_check": True}
+            "params": step_params, "_return_check": True}
 
 
-def execute_registered(engine: Any, family: str, mode: str, *, with_permit: bool = True) -> dict:
+def execute_registered(engine: Any, family: str, mode: str, *, with_permit: bool = True,
+                       extra_params: dict | None = None) -> dict:
     """Run the frozen registration and reuse the real Engine's U8 aggregation.
 
     A separate accumulator prevents init facts from entering terminal results.
     The same path serves debt work after its caller has acquired the permit.
     """
-    step = registered_step(family, mode)
+    step = registered_step(family, mode, extra_params=extra_params)
     try:
         registration = engine._script_registry.resolve(step["action"].split(":", 1)[1], step["version"])
         resolve_script_path(registration)
@@ -118,6 +124,14 @@ def run_init_checks(engine: Any, result_type: Callable):
                         entry = execute_registered(engine, family, "disarm")
                         executions.append({"mode": "disarm", "entry": dict(entry)})
             except PackageUnavailable:
+                if (
+                    family == "usb_net"
+                    and not get_usb_net_settings().stp_usb_net_enabled
+                    and not UsbNetLedger().get_by_serial(getattr(engine, "_serial", ""))
+                ):
+                    success = True
+                    trace_output = json.dumps({"skipped": True, "reason": "usb_net_disabled"})
+                    continue
                 error_message, exit_code = "package_unavailable", 2
                 return result_type(success=False, exit_code=2, error_message="package_unavailable")
             entry["source"] = "init_check"
@@ -162,6 +176,7 @@ class _Debt:
     serial: str
     token: str
     families: list[str]
+    usbnet_sessions: list[dict] = field(default_factory=list)
     attempts: dict[str, tuple[float, str]] = field(default_factory=dict)
     connection_epoch: int = -1
 
@@ -211,9 +226,15 @@ class ReturnDebtConsumer:
                     continue
                 raw_families = row.get("families")
                 families = [f for f in raw_families if f in ONBOARDED] if isinstance(raw_families, list) else []
+                raw_usbnet_sessions = row.get("usbnet_sessions")
+                usbnet_sessions = (
+                    [dict(s) for s in raw_usbnet_sessions if isinstance(s, dict)]
+                    if isinstance(raw_usbnet_sessions, list) else []
+                )
                 prior = self._debts.get(did)
                 debt = prior if prior and prior.token == token and prior.serial == serial else _Debt(did, serial, token, families)
                 debt.families = families
+                debt.usbnet_sessions = usbnet_sessions
                 current[did] = debt
             self._debts = current
         self._schedule()
@@ -292,7 +313,24 @@ class ReturnDebtConsumer:
                     debt.connection_epoch = self._epochs.get(debt.serial, 0)
                     debt.attempts[family] = (self.clock(), "unreported")
                 try:
-                    entry = execute_registered(engine, family, "disarm", with_permit=False)
+                    extra_params: dict | None = None
+                    usbnet_ledger: UsbNetLedger | None = None
+                    if family == "usb_net":
+                        # ADR-0066 D5.5: revoke self-heal eligibility BEFORE dual-side cleanup.
+                        usbnet_ledger = UsbNetLedger()
+                        tracked = usbnet_ledger.mark_releasing(serial=debt.serial)
+                        sessions = list(debt.usbnet_sessions)
+                        seen_ids = {s.get("session_id") for s in sessions if s.get("session_id") is not None}
+                        for row in tracked:
+                            if row.get("session_id") not in seen_ids:
+                                sessions.append({
+                                    "session_id": row.get("session_id"),
+                                    "generation": row.get("generation"),
+                                    "usb_devpath": row.get("usb_devpath"),
+                                })
+                        if sessions:
+                            extra_params = {"usbnet_sessions": sessions}
+                    entry = execute_registered(engine, family, "disarm", with_permit=False, extra_params=extra_params)
                     if _is_transient_readback_failure(entry):
                         if self.is_active(debt.device_id):
                             logger.info(
@@ -311,9 +349,12 @@ class ReturnDebtConsumer:
                             "return_debt_transient_retry device_id=%s family=%s",
                             debt.device_id, family,
                         )
-                        entry = execute_registered(engine, family, "disarm", with_permit=False)
+                        entry = execute_registered(engine, family, "disarm", with_permit=False, extra_params=extra_params)
                     report_return_discharge(self.api_url, debt.device_id, debt.token, {family: entry})
                     value = entry["result"]
+                    if usbnet_ledger is not None and value in _CONTINUE_RESULTS:
+                        for row in usbnet_ledger.get_by_serial(debt.serial):
+                            usbnet_ledger.remove_entry(int(row["session_id"]))
                     logger.info(
                         "return_debt_discharged_attempt device_id=%s family=%s result=%s",
                         debt.device_id, family, value,

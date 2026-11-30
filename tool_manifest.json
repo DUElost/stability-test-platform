@@ -675,6 +675,14 @@
           "retired": false,
           "script": "flash_firmware.py",
           "version": "1.4.4"
+        },
+        {
+          "artifact": "packages/flash_firmware/1.4.5.tar.gz",
+          "package_sha256": "2c614747f52fef1a25a5dcc8a09aaf579bea5bedf10306087d078fe6c34ac981",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware.py",
+          "version": "1.4.5"
         }
       ]
     },
@@ -2561,6 +2569,19 @@
         }
       ]
     },
+    "setup_network": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/setup_network/1.0.0.tar.gz",
+          "package_sha256": "1d695930557d5e7777130871335edd656473b2971054bb5edcbe274b61665cf6",
+          "python": null,
+          "retired": false,
+          "script": "setup_network.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
     "sleep_adb_finish": {
       "kind": "script",
       "versions": [
@@ -2859,6 +2880,19 @@
           "retired": false,
           "script": "sync_device_time.py",
           "version": "1.0.1"
+        }
+      ]
+    },
+    "teardown_network": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/teardown_network/1.0.0.tar.gz",
+          "package_sha256": "56158860d206b8ba9f909644ce494fa0b016083e13b99037e694be812a5b18d3",
+          "python": null,
+          "retired": false,
+          "script": "teardown_network.py",
+          "version": "1.0.0"
         }
       ]
     },
