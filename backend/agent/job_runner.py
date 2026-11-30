@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, MutableMapping, Optional
 
 from .api_client import TerminalReportLostError, complete_job, update_job
 from .config import get_run_log_dir
+from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
 from .watcher.enable import job_wants_watcher
@@ -34,14 +35,36 @@ class JobRunnerState:
     on_job_not_running_recovery: Optional[Callable[[int], None]] = None
     active_runners: MutableMapping[int, tuple[str, Any]] = field(default_factory=dict)
     abort_requested_job_ids: set[int] = field(default_factory=set)
+    #: ADR-0065 D2 / U5：force=true 与普通 abort 分轨；授予临界区后仅 force 立即杀组。
+    force_abort_job_ids: set[int] = field(default_factory=set)
+    terminal_cas: TerminalCasRegistry = field(default_factory=TerminalCasRegistry)
 
     def is_aborted(self, job_id: int, worker_token: str) -> bool:
+        """Public abort predicate: ownership lost **or** ordinary abort requested.
+
+        Callers that must distinguish lease/ownership loss from graceful abort
+        (e.g. PipelineEngine ``_is_lock_lost`` / atomic_group drain) must use
+        ``is_lease_lost`` instead — ordinary ``abort_requested_job_ids`` alone
+        must not look like lease loss (B5).
+        """
         with self.active_jobs_lock:
             return (
-                job_id in self.abort_requested_job_ids
-                or job_id not in self.active_job_ids
+                job_id not in self.active_job_ids
+                or self.active_job_tokens.get(job_id, "") != worker_token
+                or job_id in self.abort_requested_job_ids
+            )
+
+    def is_lease_lost(self, job_id: int, worker_token: str) -> bool:
+        """True when this worker lost ownership / lease — not ordinary abort."""
+        with self.active_jobs_lock:
+            return (
+                job_id not in self.active_job_ids
                 or self.active_job_tokens.get(job_id, "") != worker_token
             )
+
+    def is_force_abort(self, job_id: int) -> bool:
+        with self.active_jobs_lock:
+            return job_id in self.force_abort_job_ids
 
     def is_current_worker(self, job_id: int, worker_token: str) -> bool:
         with self.active_jobs_lock:
@@ -60,6 +83,7 @@ class JobRunnerState:
     def attach_runner(self, job_id: int, worker_token: str, runner: Any) -> None:
         """Attach a cancellable runner if this worker still owns the job."""
         should_cancel = False
+        force = False
         with self.active_jobs_lock:
             if (
                 job_id not in self.active_job_ids
@@ -67,10 +91,11 @@ class JobRunnerState:
                 or job_id in self.abort_requested_job_ids
             ):
                 should_cancel = True
+                force = job_id in self.force_abort_job_ids
             else:
                 self.active_runners[job_id] = (worker_token, runner)
         if should_cancel:
-            runner.cancel()
+            self._invoke_runner_cancel(runner, force=force)
 
     def detach_runner(self, job_id: int, worker_token: str, runner: Any) -> None:
         with self.active_jobs_lock:
@@ -78,15 +103,28 @@ class JobRunnerState:
             if current == (worker_token, runner):
                 self.active_runners.pop(job_id, None)
 
-    def cancel_runner(self, job_id: int) -> bool:
+    @staticmethod
+    def _invoke_runner_cancel(runner: Any, *, force: bool) -> None:
+        cancel = getattr(runner, "cancel", None)
+        if not callable(cancel):
+            return
+        try:
+            cancel(force=force)
+        except TypeError:
+            # Older runners / test doubles without the force kwarg.
+            cancel()
+
+    def cancel_runner(self, job_id: int, *, force: bool = False) -> bool:
         """Signal the current runner without holding the shared state lock."""
         with self.active_jobs_lock:
             current = self.active_runners.get(job_id)
+            if force:
+                self.force_abort_job_ids.add(job_id)
         if current is None:
             return False
         _worker_token, runner = current
         try:
-            runner.cancel()
+            self._invoke_runner_cancel(runner, force=force)
         except Exception:
             logger.exception("run_cancel_failed job_id=%d", job_id)
             return False
@@ -116,13 +154,15 @@ class JobRunnerState:
             return False
         return False
 
-    def request_abort(self, job_id: int) -> bool:
+    def request_abort(self, job_id: int, *, force: bool = False) -> bool:
         """Keep worker ownership until it uploads the post-termination ACK."""
         with self.active_jobs_lock:
             if job_id not in self.active_job_ids:
                 return False
             self.abort_requested_job_ids.add(job_id)
-        self.cancel_runner(job_id)
+            if force:
+                self.force_abort_job_ids.add(job_id)
+        self.cancel_runner(job_id, force=force)
         return True
 
     def release(
@@ -143,8 +183,10 @@ class JobRunnerState:
             current = self.active_runners.get(job_id)
             if current is not None and current[0] == worker_token:
                 self.active_runners.pop(job_id, None)
+            self.terminal_cas.release(job_id, f"worker:{worker_token}")
             if is_current_worker:
                 self.abort_requested_job_ids.discard(job_id)
+                self.force_abort_job_ids.discard(job_id)
                 # #1006: 恢复动作（ABORT_LOCAL/CLEANUP）可能在 worker 退出前
                 # 先行 clear_fencing_token，使 lock_deregister 经 lease_renewer
                 # 映射取不到 device_id → _active_device_ids 占位残留、同设备
@@ -199,15 +241,31 @@ def _complete_job_if_current_worker(
     local_db: Optional[Any],
     suppress_reason: str,
 ) -> bool:
-    if not state.is_current_worker(job_id, local_worker_token):
-        logger.info(
-            "run_complete_suppressed_superseded_worker job_id=%d status=%s reason=%s worker=%s",
-            job_id,
-            payload.get("status"),
-            suppress_reason,
-            local_worker_token,
-        )
-        return False
+    terminal_claimant = f"worker:{local_worker_token}"
+    with state.active_jobs_lock:
+        if (
+            job_id not in state.active_job_ids
+            or state.active_job_tokens.get(job_id) != local_worker_token
+        ):
+            logger.info(
+                "run_complete_suppressed_superseded_worker job_id=%d status=%s reason=%s worker=%s",
+                job_id,
+                payload.get("status"),
+                suppress_reason,
+                local_worker_token,
+            )
+            return False
+        if not state.terminal_cas.try_claim(job_id, terminal_claimant):
+            logger.info(
+                "run_complete_suppressed_terminal_cas job_id=%d status=%s "
+                "reason=%s claimant=%s owner=%s",
+                job_id,
+                payload.get("status"),
+                suppress_reason,
+                terminal_claimant,
+                state.terminal_cas.owner(job_id),
+            )
+            return False
 
     complete_job(
         api_url,
@@ -408,7 +466,7 @@ def run_task_wrapper(
             mq_producer=mq_producer,
             script_registry=script_registry,
             local_db=local_db,
-            is_aborted=lambda: state.is_aborted(job_id, local_worker_token),
+            is_aborted=lambda: state.is_lease_lost(job_id, local_worker_token),
             fencing_token=fencing_token,
             on_job_not_running_recovery=state.on_job_not_running_recovery,
             watcher_capability=(
@@ -452,6 +510,16 @@ def run_task_wrapper(
             complete_payload["watcher_summary"] = watcher_summary
         if isinstance(result.get("disarm_results"), dict):
             complete_payload["disarm_results"] = result["disarm_results"]
+        # B8: preserve atomic_commit terminal fields through worker rebuild.
+        for key in (
+            "atomic_group_completed",
+            "completed_during_abort_drain",
+            "finishing_kind",
+            "abort_mode",
+            "atomic_group_evidence",
+        ):
+            if key in result and result.get(key) is not None:
+                complete_payload[key] = result[key]
 
         if _complete_job_if_current_worker(
             state=state,

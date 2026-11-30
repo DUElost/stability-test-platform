@@ -22,12 +22,16 @@ from .contracts.device_return import (
     DISARM_RESULT_READBACK_FAILED,
     make_disarm_result,
 )
+from .contracts.finishing_guard import FINISHING_KIND_ATOMIC_COMMIT
 from .event_uploader import EventUploader
 from .evidence_uploader import EvidenceUploader
 from .local_disk_monitor import LocalDiskMonitor
 from .log_archiver import LogArchiver
 
 logger = logging.getLogger(__name__)
+
+_SHUTDOWN_ATOMIC_CLAIMANT = "graceful_shutdown"
+_SHUTDOWN_ATOMIC_REASON = "shutdown_atomic_unverified"
 
 # Family results that already finished during the disarm window — keep as-is
 # when persisting leftover jobs at shutdown cut-off (#3723 §3.2.4).
@@ -97,6 +101,16 @@ def _iter_leftover_runners(
     return out
 
 
+def _claim_shutdown_terminal(state: Any, job_id: int, runner: Any) -> bool:
+    with state.active_jobs_lock:
+        cas = state.terminal_cas
+        if cas.owner(job_id) == _SHUTDOWN_ATOMIC_CLAIMANT:
+            return True
+        entry = state.active_runners.get(job_id)
+        active_runner = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+        return active_runner is runner and cas.try_claim(job_id, _SHUTDOWN_ATOMIC_CLAIMANT)
+
+
 def _disarm_results_for_shutdown_incomplete(runner: Any) -> dict[str, dict]:
     """Build per-family disarm_results marking unfinished families incomplete."""
     families = set(getattr(runner, "_footprint_families", None) or set())
@@ -126,6 +140,8 @@ def _persist_incomplete_disarm_to_outbox(
     job_runner_state: Optional[Any],
     local_db: Any,
     lease_renewer: Optional[Any] = None,
+    *,
+    skip_job_ids: frozenset[int] = frozenset(),
 ) -> int:
     """Write ``incomplete`` terminal facts for leftover jobs before LocalDB close.
 
@@ -155,6 +171,8 @@ def _persist_incomplete_disarm_to_outbox(
         lease_tokens = {}
     persisted = 0
     for job_id, runner in leftovers:
+        if job_id in skip_job_ids:
+            continue
         disarm_results = _disarm_results_for_shutdown_incomplete(runner)
         if not disarm_results:
             continue
@@ -166,6 +184,8 @@ def _persist_incomplete_disarm_to_outbox(
             logger.warning(
                 "shutdown_incomplete_outbox_skip_no_token job=%d", job_id,
             )
+            continue
+        if not _claim_shutdown_terminal(job_runner_state, job_id, runner):
             continue
         payload = _build_complete_payload(
             {
@@ -197,6 +217,90 @@ def _persist_incomplete_disarm_to_outbox(
 
 
 
+def _force_kill_atomic_leftovers(job_runner_state: Optional[Any]) -> list[tuple[int, Any]]:
+    """CAS-claim leftover atomic_commit jobs and SIGTERM→SIGKILL their PG (C10)."""
+    if job_runner_state is None:
+        return []
+    claimed = []
+    for job_id, runner in _iter_leftover_runners(job_runner_state):
+        gate = getattr(runner, "_critical_section", None)
+        if gate is None or not gate.should_protect_from_ordinary_kill():
+            continue
+        if not _claim_shutdown_terminal(job_runner_state, job_id, runner):
+            continue
+        claimed.append((job_id, runner))
+        try:
+            cancel = getattr(runner, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel(force=True)
+                except TypeError:
+                    cancel()
+        except Exception:
+            logger.exception("shutdown_atomic_force_kill_failed job=%d", job_id)
+    return claimed
+
+
+def _persist_unverified_atomic_to_outbox(
+    job_runner_state: Optional[Any],
+    local_db: Any,
+    lease_renewer: Optional[Any] = None,
+    *,
+    claimed: list[tuple[int, Any]],
+) -> int:
+    """Persist unverified atomic_commit terminal facts for CAS-claimed leftovers."""
+    if job_runner_state is None or local_db is None:
+        return 0
+    enqueue = getattr(local_db, "enqueue_terminal", None)
+    if not callable(enqueue):
+        return 0
+    try:
+        lease_tokens = {
+            int(entry["job_id"]): entry.get("fencing_token")
+            for entry in local_db.get_active_jobs()
+        }
+    except Exception:
+        logger.exception("shutdown_atomic_outbox_registry_read_failed")
+        lease_tokens = {}
+    persisted = 0
+    for job_id, runner in claimed:
+        gate = getattr(runner, "_critical_section", None)
+        if gate is None:
+            continue
+        fencing_token = lease_tokens.get(job_id)
+        if not isinstance(fencing_token, str) or not fencing_token:
+            get_token = getattr(lease_renewer, "get_fencing_token", None)
+            fencing_token = get_token(job_id) if callable(get_token) else None
+        if not isinstance(fencing_token, str) or not fencing_token:
+            logger.warning("shutdown_atomic_outbox_skip_no_token job=%d", job_id)
+            continue
+        fields = {}
+        term = getattr(gate, "terminal_fields", None)
+        if callable(term):
+            fields = dict(term() or {})
+        fields.setdefault("finishing_kind", FINISHING_KIND_ATOMIC_COMMIT)
+        fields.setdefault("atomic_group_completed", False)
+        fields.setdefault("abort_mode", "force")
+        payload = _build_complete_payload(
+            {
+                "status": "ABORTED",
+                "exit_code": 0,
+                "error_message": _SHUTDOWN_ATOMIC_REASON,
+                **fields,
+            },
+            fencing_token,
+        )
+        try:
+            enqueue(job_id, payload)
+            persisted += 1
+            logger.info("shutdown_atomic_outbox_enqueued job=%d", job_id)
+        except ValueError as exc:
+            logger.info("shutdown_atomic_outbox_conflict job=%d: %s", job_id, exc)
+        except Exception:
+            logger.exception("shutdown_atomic_outbox_failed job=%d", job_id)
+    return persisted
+
+
 def shutdown_agent_runtime(
     *,
     coordinator: Any,
@@ -220,6 +324,7 @@ def shutdown_agent_runtime(
     # #3723 §3.2.4 / ADR-0061 D3: abort in-flight jobs FIRST so started disarm
     # steps can finish; wait up to 20s; then shut down the scheduler. Do not
     # change systemd TimeoutStopSec (unit stays 30s).
+    # ADR-0065 D4.37：atomic_commit 与 teardown_disarm 共用有界停机结算窗。
     if job_runner_state is not None:
         try:
             for _jid in list(job_runner_state.active_runners):
@@ -227,6 +332,14 @@ def shutdown_agent_runtime(
         except Exception:
             logger.exception("shutdown_cancel_runners_failed")
     _await_started_disarm(job_runner_state, timeout_seconds=20.0)
+    atomic_leftovers = []
+    # D4.39–D4.40 / C10：窗到期后 CAS 占领未核实 atomic 作业并强杀进程组。
+    try:
+        atomic_leftovers = _force_kill_atomic_leftovers(job_runner_state)
+        if atomic_leftovers:
+            logger.info("shutdown_atomic_force_killed count=%d", len(atomic_leftovers))
+    except Exception:
+        logger.exception("shutdown_atomic_force_kill_failed")
     # R07-F12 (#1012): scheduler.shutdown() wakes remaining permit waiters
     # (teardown waiters record incomplete → local outbox via complete_job).
     operation_scheduler.shutdown()
@@ -241,8 +354,18 @@ def shutdown_agent_runtime(
     # LocalDB first drops late complete_job enqueue (TerminalReportLostError
     # with empty outbox). Persist here so drain has something durable.
     try:
+        n_atomic = _persist_unverified_atomic_to_outbox(
+            job_runner_state, local_db, lease_renewer=lease_renewer,
+            claimed=atomic_leftovers,
+        )
+        if n_atomic:
+            logger.info("shutdown_atomic_outbox_persisted count=%d", n_atomic)
+    except Exception:
+        logger.exception("shutdown_atomic_outbox_persist_failed")
+    try:
         n = _persist_incomplete_disarm_to_outbox(
             job_runner_state, local_db, lease_renewer=lease_renewer,
+            skip_job_ids=frozenset(job_id for job_id, _ in atomic_leftovers),
         )
         if n:
             logger.info("shutdown_incomplete_outbox_persisted count=%d", n)
