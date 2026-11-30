@@ -46,7 +46,6 @@ from backend.agent.contracts.evidence_layout import (
 )
 from backend.core.artifact_paths import (
     ArtifactPathError,
-    path_under_root,
     resolve_evidence_event_path,
     resolve_extract_event_src,
 )
@@ -140,6 +139,32 @@ def _safe_under_root(candidate: Path, root: Path) -> Optional[Path]:
     except EvidenceLayoutError:
         return None
     return resolved_cand
+
+
+def _compat_under(root: Path, *parts: str) -> str:
+    """拼出 *root* 下路径并返回 realpath 字符串；供 CodeQL 识别的 PathSanitizer。
+
+    GHAS ``py/path-injection`` 对本仓库 pack 不完全建模 ``Path.is_relative_to`` /
+    跨模块 ``path_under_root``；同文件内对 ``os.path.realpath`` 结果做
+    ``startswith(root + sep)`` 后**返回该字符串**，analyzer 才能切断 taint。
+    """
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or ".." in part
+            or "/" in part
+            or "\\" in part
+            or "\0" in part
+        ):
+            raise ArtifactPathError(f"unsafe path component: {part!r}")
+    joined = os.path.join(str(root), *parts)
+    root_real = os.path.realpath(str(root))
+    dest_real = os.path.realpath(joined)
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    if dest_real != root_real and not dest_real.startswith(prefix):
+        raise ArtifactPathError(f"{joined} is not under {root}")
+    return dest_real
 
 
 def _tree_sha256(root_path: Path) -> str:
@@ -623,15 +648,22 @@ def _execute_compat_rerun(
         sigs_by_dle.setdefault(key, set()).add(int(occurrence.signature_id))
         occ_by_dle.setdefault(key, occurrence)
 
-    artifact_dir = (
-        Path(nfs_root).resolve(strict=False)
-        / _COMPAT_ROOT_DIR
-        / str(plan_run_id)
-        / platform
-        / f"r{rerun_id}"
-    )
-    events_dir = artifact_dir / "events"
-    events_dir.mkdir(parents=True, exist_ok=True)
+    # CodeQL py/path-injection：platform / plan_run_id 经同文件 _compat_under
+    # （realpath + startswith）后再 mkdir / 作为后续 dest 根。
+    try:
+        events_dir_s = _compat_under(
+            Path(nfs_root),
+            _COMPAT_ROOT_DIR,
+            str(int(plan_run_id)),
+            str(platform),
+            f"r{int(rerun_id)}",
+            "events",
+        )
+    except ArtifactPathError as exc:
+        raise CompatRerunError(400, f"compat events path invalid: {exc}") from exc
+    events_dir = Path(events_dir_s)
+    artifact_dir = events_dir.parent
+    os.makedirs(events_dir_s, exist_ok=True)
     copier = copy_fn or (
         lambda src, dst: copytree_no_symlinks(src, dst, dest_root=events_dir)
     )
@@ -683,17 +715,16 @@ def _execute_compat_rerun(
                 collection_folder = None
         except EvidenceLayoutError:
             collection_folder = None
-        # CodeQL py/path-injection（#4265 alerts 126–131）：serial / 采集目录 /
-        # dest_name 来自 DLE 字段，必须经分量校验 + resolve/relative_to 根限定后再
-        # 进入 exists/rmtree/mkdir/copy 等 sink。
+        # CodeQL py/path-injection（#4265 alerts 132–138）：serial / 采集目录 /
+        # dest_name 经同文件 _compat_under 后，**只**用返回的 realpath 字符串进 FS sink。
         serial = str(dle.serial or "UNKNOWN")
         try:
             if collection_folder:
-                dest_event_dir = path_under_root(
+                safe_dest_s = _compat_under(
                     events_dir, collection_folder, serial, aee_subdir, dest_name,
                 )
             else:
-                dest_event_dir = path_under_root(events_dir, serial, dest_name)
+                safe_dest_s = _compat_under(events_dir, serial, dest_name)
         except ArtifactPathError:
             missing_items.append({
                 "dle_id": dle_id_str,
@@ -704,35 +735,24 @@ def _execute_compat_rerun(
                 "reason": "dest_path_invalid",
             })
             continue
-        events_resolved = events_dir.resolve(strict=False)
-        dest_resolved = dest_event_dir.resolve(strict=False)
-        if not dest_resolved.is_relative_to(events_resolved):
-            missing_items.append({
-                "dle_id": dle_id_str,
-                "serial": dle.serial,
-                "host_id": dle.host_id,
-                "dle_state": dle.state,
-                "signature_ids": sorted(sigs_by_dle.get(dle_id_str, ())),
-                "reason": "dest_path_outside_events",
-            })
-            continue
+        safe_dest = Path(safe_dest_s)
         # #4080：已 VERIFIED 供给副本就地采用，禁止装配阶段自删覆写。
         reuse_verified_supply = (
             source_kind == "compat_supply_verified"
-            and dest_resolved == src_path.resolve(strict=False)
-            and dest_resolved.is_dir()
+            and safe_dest_s == os.path.realpath(str(src_path))
+            and os.path.isdir(safe_dest_s)
         )
         if not reuse_verified_supply:
-            if dest_resolved.exists():
-                shutil.rmtree(dest_resolved)
+            if os.path.exists(safe_dest_s):
+                shutil.rmtree(safe_dest_s)
             if src_path.is_dir():
-                copier(src_path, dest_resolved)
+                copier(src_path, safe_dest)
             else:
-                dest_resolved.mkdir(parents=True, exist_ok=True)
-                file_dest = path_under_root(dest_resolved, src_path.name)
-                shutil.copy2(src_path, file_dest)
+                os.makedirs(safe_dest_s, exist_ok=True)
+                file_dest_s = _compat_under(safe_dest, src_path.name)
+                shutil.copy2(src_path, file_dest_s)
 
-        copied_by_dle[dle_id_str] = str(dest_resolved)
+        copied_by_dle[dle_id_str] = safe_dest_s
         source_records.append({
             "dle_id": dle_id_str,
             "serial": dle.serial,
@@ -741,8 +761,8 @@ def _execute_compat_rerun(
             "source_kind": source_kind,
             "i4_status": i4_status,
             "source_path": str(src_path),
-            "copied_path": str(dest_resolved),
-            "digest_sha256": _tree_sha256(dest_resolved),
+            "copied_path": safe_dest_s,
+            "digest_sha256": _tree_sha256(safe_dest),
         })
 
     is_partial = bool(missing_items)

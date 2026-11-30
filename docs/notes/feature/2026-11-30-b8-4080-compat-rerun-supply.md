@@ -26,10 +26,12 @@ Owner 签字：issue 评论 7270332966（五项接口契约锁定）
 5. **上限**（env 可调，已登记 `.env.example` + env_inventory）：单次最多 200 事件、
    累计 20 GiB、单事件 2 GiB、总超时 30 min（`supply_timeout`）；`MAX_ATTEMPTS=5`，
    退避 60/120/240/480，轮询上限 50。
-6. **路径守卫（CodeQL py/path-injection on #4265）**：装配侧 `dest_event_dir` 与供给侧
-   `events_root` 均经 `path_under_root`（分量拒 `.`/`..`/分隔符）+ `resolve` /
-   `is_relative_to` 根限定后再进入 exists/rmtree/mkdir/copy sink；`aee_subdir` 白名单
-   仅 `aee_exp`/`vendor_aee_exp`。属真风险面硬化，非误报压制。
+6. **路径守卫（CodeQL py/path-injection on #4265）**：装配 `_compat_under`、供给
+   `_supply_under` 均为**同文件** sanitizer——分量显式拒 `..`/分隔符，
+   `os.path.realpath` + `startswith(root + sep)` 后返回 **realpath 字符串**，
+   sink 用 `os.makedirs` / `os.path.exists` / `shutil.rmtree` 吃该字符串（GHAS
+   能识别；仅 `is_relative_to` / 跨模块 helper 在本 pack 上不足以消警 132–138）。
+   `aee_subdir` 白名单仅 `aee_exp`/`vendor_aee_exp`。属真风险面硬化，非误报压制。
 
 ## Alternatives
 

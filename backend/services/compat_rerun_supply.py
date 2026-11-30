@@ -28,7 +28,6 @@ from backend.agent.contracts.evidence_layout import (
     collection_folder_from_event_path,
     dir_sha256_and_size,
 )
-from backend.core.artifact_paths import ArtifactPathError, path_under_root
 from backend.core.storage_root import resolve_shared_storage_root
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.issue_fact import CompatRerunSupply
@@ -63,6 +62,31 @@ def _env_int(name: str, default: int) -> int:
     if raw is None or str(raw).strip() == "":
         return default
     return int(raw)
+
+
+def _supply_under(root: Path, *parts: str) -> str:
+    """同文件 PathSanitizer：分量拒穿越后 realpath + startswith，返回安全字符串。"""
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or ".." in part
+            or "/" in part
+            or "\\" in part
+            or "\0" in part
+        ):
+            raise CompatRerunSupplyError(
+                400, f"unsafe path component: {part!r}", code="SUPPLY_PATH_INVALID",
+            )
+    joined = os.path.join(str(root), *parts)
+    root_real = os.path.realpath(str(root))
+    dest_real = os.path.realpath(joined)
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    if dest_real != root_real and not dest_real.startswith(prefix):
+        raise CompatRerunSupplyError(
+            400, f"{joined} is not under {root}", code="SUPPLY_PATH_INVALID",
+        )
+    return dest_real
 
 
 def max_events() -> int:
@@ -407,28 +431,16 @@ def request_compat_rerun_supply(
         created.append(row)
 
     # 预创建隔离 events 根，便于 Agent 原子 rename。
-    # CodeQL py/path-injection（#4265 alert 125）：platform 等分量经 path_under_root
-    # 校验 + resolve/relative_to 根限定后再 mkdir。
-    try:
-        events_root = path_under_root(
-            Path(nfs_root),
-            _COMPAT_ROOT_DIR,
-            str(int(plan_run_id)),
-            plat,
-            f"r{int(rerun.id)}",
-            "events",
-        )
-    except ArtifactPathError as exc:
-        raise CompatRerunSupplyError(
-            400, f"events root path invalid: {exc}", code="SUPPLY_PATH_INVALID",
-        ) from exc
-    nfs_resolved = Path(nfs_root).resolve(strict=False)
-    events_resolved = events_root.resolve(strict=False)
-    if not events_resolved.is_relative_to(nfs_resolved):
-        raise CompatRerunSupplyError(
-            400, "events root escapes storage root", code="SUPPLY_PATH_INVALID",
-        )
-    events_resolved.mkdir(parents=True, exist_ok=True)
+    # CodeQL py/path-injection：同文件 _supply_under（realpath + startswith）后再 makedirs。
+    events_root_s = _supply_under(
+        Path(nfs_root),
+        _COMPAT_ROOT_DIR,
+        str(int(plan_run_id)),
+        plat,
+        f"r{int(rerun.id)}",
+        "events",
+    )
+    os.makedirs(events_root_s, exist_ok=True)
 
     return {
         "compat_rerun_id": int(rerun.id),
