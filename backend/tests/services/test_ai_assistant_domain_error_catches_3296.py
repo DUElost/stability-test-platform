@@ -56,11 +56,18 @@ def test_manual_runners_convert_domain_error_to_runtime(runner):
 
 def test_dispatch_wifi_branch_extracts_message_from_dict_detail():
     """catch #4（dispatch execute_dispatch_plan_run）：dict detail 的领域异常
-    → RuntimeError 且文本取 ``message`` 键（原 HTTPException 分支同语义）。"""
-    message = "wifi_pool_id 3 is not an active wifi resource pool"
+    → RuntimeError 且文本取 ``message`` 键（原 HTTPException 分支同语义）。
+
+    B13-U1（#4228）后 dispatch 走 ``require_network_pool_matches_plan``（不再调用
+    ``require_active_wifi_pool``）；本测钉的是 catch 的 dict→message 抽取，不是旧
+    wrapper 符号。
+    """
+    message = "wifi_pool_id 3 is not an active network resource pool"
     with patch(
-        "backend.services.plan_wifi.require_active_wifi_pool",
-        side_effect=BadRequest({"code": "WIFI_POOL_INACTIVE", "message": message}),
+        "backend.services.ai_assistant.dispatch.require_network_pool_matches_plan",
+        side_effect=BadRequest(
+            {"code": "NETWORK_POOL_INACTIVE", "message": message},
+        ),
     ):
         with pytest.raises(RuntimeError) as exc_info:
             execute_dispatch_plan_run(
