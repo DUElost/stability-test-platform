@@ -1677,9 +1677,6 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         cs_rid = _cs_request_enter(
                             min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
                             step_key="flash_firmware_unisoc_bsl",
-                            step_timeout_seconds=int(
-                                args.get("lock_timeout_seconds", 7200)
-                            ),
                         )
                     except CriticalSectionDenied as exc:
                         raise FlashRejectedError(

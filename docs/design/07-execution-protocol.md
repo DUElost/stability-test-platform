@@ -424,6 +424,8 @@ Agent 发现旧控制面不支持阶段协议时沿用 v1.0 执行行为，记�
    `enter`。
 6. 脚本在硬件刷写及必要烧录后校验完成后必须发送 UDS `{"op":"exit","request_id":...}`；
    若烧写已成功而 `exit` 时套接字断开，脚本必须记录日志且不得把已成功烧写改判失败。
+7. 刷机脚本在发起 `enter` 时不得自行上报 `step_timeout_seconds`，脚本必须省略该字段或传 `None`。
+8. 控制面在 `step_timeout_seconds` 为 `None` 时必须从冻结 `plan_snapshot` 成员的 `timeout_seconds` 取数，控制面必须以该冻结值计算临界区预算。
 
 ### 10.3 `atomic_group` 与 `skip_satisfies_delivery`
 

@@ -9,7 +9,9 @@ import os
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,10 +25,6 @@ from backend.agent.tests.test_b12_u5_critical_section_4206 import _FakeHttp, _en
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = REPO / "backend" / "agent" / "scripts"
-
-# Hardware-write process names that must not run when enter is denied.
-_WRITE_MARKERS = ("adb", "fastboot", "spd_dump", "flashtool", "usb-power", "vbus")
-
 
 def _load(name: str, filename: str | None = None):
     filename = filename or f"{name}.py"
@@ -174,62 +172,288 @@ def test_c11_enter_request_id_mismatch_fail_closed(family: str, tmp_path: Path, 
         os.unlink(sock)
 
 
-def test_c11_enter_after_lock_before_write_and_exit(tmp_path: Path, monkeypatch):
-    """BSL: enter only after host lock; deny ⇒ zero write markers."""
-    mod = _load("flash_firmware_unisoc_bsl")
-    events: list[str] = []
+# ---------------------------------------------------------------------------
+# C11 流级顺序守卫（B2）：真实驱动 run()/main()，事件由 UDS 服务端与硬件写桩记录。
+# enter 由脚本真实 _cs_request_enter 发出（未打桩），故把 enter 挪到写入之后必红。
+# ---------------------------------------------------------------------------
 
-    # Force REQUIRED + a live grant/exit server via Agent gate.
-    http = _FakeHttp()
-    gate = CriticalSectionGate(job_id=77, http=http, safety_margin_seconds=10)
-    gate.set_frozen_members([{"step_key": "flash_firmware_unisoc_bsl", "timeout_seconds": 600}])
-    sock = gate.start_ipc_server(sock_dir=str(tmp_path))
+class _FlowCsServer:
+    """Sequential UDS server recording enter/exit in the shared event list."""
+
+    def __init__(self, tmp_path: Path, events: list, *, grant: bool = True):
+        self.events = events
+        self.frames: list[dict] = []
+        self.grant = grant
+        self.path = str(tmp_path / "flow-cs.sock")
+        self._stop = False
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(self.path)
+        self._srv.listen(5)
+        self._srv.settimeout(0.2)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                try:
+                    while b"\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                except OSError:
+                    continue
+                if b"\n" not in buf:
+                    continue
+                try:
+                    msg = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                except Exception:
+                    continue
+                rid = str(msg.get("request_id") or "")
+                if msg.get("op") == "enter":
+                    self.events.append("enter")
+                    self.frames.append(msg)
+                    resp = (
+                        {"op": "grant", "request_id": rid}
+                        if self.grant
+                        else {"op": "deny", "request_id": rid, "reason": "abort_already_pending"}
+                    )
+                elif msg.get("op") == "exit":
+                    self.events.append("exit")
+                    resp = {"op": "ack", "request_id": rid}
+                else:
+                    resp = {"op": "deny", "request_id": rid, "reason": "unknown_op"}
+                try:
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+def _flow_env(monkeypatch, server: _FlowCsServer):
     monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
-    monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock)
+    monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", server.path)
 
-    lock_path = tmp_path / "host.lock"
-    monkeypatch.setattr(mod, "_HOST_LOCK_PATH", str(lock_path))
 
-    def fake_acquire(progress, timeout_seconds=7200, lock_path=None):
-        events.append("lock-acquired")
-        return 3
+def _open_lock(tmp_path: Path, events: list):
+    fd = os.open(str(tmp_path / "flow-host.lock"), os.O_CREAT | os.O_RDWR, 0o666)
+    events.append("lock")
+    return fd
 
-    def fake_release(fd, *, locked=True):
-        events.append("lock-released")
 
-    monkeypatch.setattr(mod, "acquire_host_lock", fake_acquire)
-    monkeypatch.setattr(mod, "_release_host_lock", fake_release)
+def _close_fd(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
-    # Deny path: signal abort before enter so gate denies.
-    gate.signal_abort(force=False)
-    with pytest.raises(mod.CriticalSectionDenied):
-        mod._cs_request_enter(
-            min_critical_section_seconds=1,
-            step_key="flash_firmware_unisoc_bsl",
-            request_id="r-deny-path",
-        )
-    with pytest.raises(mod.CriticalSectionDenied):
-        mod._cs_request_enter(min_critical_section_seconds=1, request_id="r2")
 
-    gate.close()
+class _FakeCacheError(Exception):
+    pass
 
-    # Grant + exit roundtrip (no abort).
-    http2 = _FakeHttp()
-    gate2 = CriticalSectionGate(job_id=78, http=http2, safety_margin_seconds=10)
-    gate2.set_frozen_members([{"step_key": "flash", "timeout_seconds": 600}])
-    sock2 = gate2.start_ipc_server(sock_dir=str(tmp_path))
-    monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", sock2)
-    rid = mod._cs_request_enter(
-        min_critical_section_seconds=1, request_id="r-ok", step_key="flash",
-    )
-    assert rid == "r-ok"
-    assert gate2.granted is True
-    mod._cs_request_exit(rid)
-    assert gate2.hardware_exited is True
-    gate2.close()
 
-    # Ensure deny path left no write markers in our boom hook list.
-    assert not any(any(m in e.lower() for m in _WRITE_MARKERS) for e in events if e.startswith("WRITE:"))
+def _fake_ensure_cm(local_dir: str):
+    @contextmanager
+    def _ensure(*_a, **_kw):
+        yield SimpleNamespace(local_dir=local_dir)
+    return _ensure
+
+
+def _drive_bsl(mod, monkeypatch, tmp_path: Path, events: list, *, dry_run: bool = False):
+    monkeypatch.setattr(mod, "_load_firmware_cache_api",
+                        lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None))
+    monkeypatch.setattr(mod, "resolve_adb", lambda: "adb")
+    monkeypatch.setattr(mod, "resolve_firmware_target",
+                        lambda args, adb, serial: (str(tmp_path / "ver"), str(tmp_path / "fw"),
+                                                   {"version_prop": "ro.build.sw_internal_version", "version": "v36"},
+                                                   {"version": "v36"}))
+    monkeypatch.setattr(mod, "resolve_spd_dump", lambda route=None: "/bin/spd_dump")
+    monkeypatch.setattr(mod, "_load_flash_spec",
+                        lambda fw_dir, route=None: {"fdl1": ("f1", "0x1"), "fdl2": ("f2", "0x2"),
+                                                    "userdata_rel": "userdata.img", "rel_parts": [],
+                                                    "has_super": False, "erases": [], "skipped_erases": []})
+    monkeypatch.setattr(mod, "resolve_device_usb_port",
+                        lambda serial, require_port_binding=True, route=None: "1-1")
+    monkeypatch.setattr(mod, "getprop",
+                        lambda adb, serial, prop: "v36" if prop == "ro.build.sw_internal_version"
+                        else "userdebug" if prop == "ro.build.type" else "100")
+    monkeypatch.setattr(mod, "_capture_pre_reboot_evidence", lambda *a: {})
+    monkeypatch.setattr(mod, "check_no_unisoc_download_port", lambda **kw: [])
+    monkeypatch.setattr(mod, "acquire_host_lock",
+                        lambda progress, timeout_seconds=7200, lock_path=None: _open_lock(tmp_path, events))
+    monkeypatch.setattr(mod, "_release_host_lock", lambda fd, locked=True: _close_fd(fd))
+    monkeypatch.setattr(mod, "build_spd_dump_args", lambda *a, **kw: ["spd_dump"])
+    def _write(*_a, **_kw):
+        events.append("write")
+        return 1.0
+    monkeypatch.setattr(mod, "run_spd_dump", _write)
+    monkeypatch.setattr(mod, "_wait_download_port_clear", lambda *a: None)
+    monkeypatch.setattr(mod, "wait_boot_completed", lambda *a: 1.0)
+    monkeypatch.setattr(mod, "_wait_boot_stabilize", lambda *a: 0.0)
+    monkeypatch.setattr(mod, "_verify_post_reboot_evidence", lambda *a, **kw: {})
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    return mod.run({"dry_run": dry_run, "skip_battery": True, "verify_root": False},
+                   "SN1", mod.Progress(), [])
+
+
+def _drive_unisoc(mod, monkeypatch, tmp_path: Path, events: list, *, dry_run: bool = False):
+    class _Dev:
+        def run(self, argv, timeout=60, check=False):
+            import subprocess as _sp
+            return _sp.CompletedProcess(args=argv, returncode=0, stdout="1", stderr="")
+    monkeypatch.setattr(mod, "_load_firmware_cache_api",
+                        lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None, None))
+    monkeypatch.setattr(mod, "resolve_fastboot", lambda: "fastboot")
+    monkeypatch.setattr(mod, "probe_device", lambda serial, args, progress, log: ("fastboot", _Dev(), object()))
+    monkeypatch.setattr(mod, "resolve_firmware",
+                        lambda args, serial, progress, log: (str(tmp_path / "fw"),
+                                                             {"version": "v1", "version_prop": "ro.build.sw_internal_version"}))
+    monkeypatch.setattr(mod, "load_plan", lambda fw, manifest: [])
+    monkeypatch.setattr(mod, "getprop",
+                        lambda dev, prop: "v1" if prop == "ro.build.sw_internal_version"
+                        else "green" if prop == "ro.boot.verifiedbootstate" else "1")
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda progress: _open_lock(tmp_path, events))
+    monkeypatch.setattr(mod, "boot_slot", lambda serial, progress, log: "a")
+    def _write(*_a, **_kw):
+        events.append("write")
+        return {}
+    monkeypatch.setattr(mod, "flash_partitions", _write)
+    monkeypatch.setattr(mod, "reboot_out_of_fastboot", lambda fb, progress, log: None)
+    monkeypatch.setattr(mod, "wait_boot", lambda serial, progress, log, timeout: {})
+    monkeypatch.setattr(mod, "adb", lambda serial, progress, log: _Dev())
+    return mod.run({"dry_run": dry_run, "force": True, "wipe": False, "verify_version": True},
+                   "SN1", mod.Progress(), [])
+
+
+def _drive_mtk(mod, monkeypatch, tmp_path: Path, events: list):
+    fw_dir = tmp_path / "fw"; fw_dir.mkdir(exist_ok=True)
+    tool_dir = tmp_path / "tool"; tool_dir.mkdir(exist_ok=True)
+    exe = tool_dir / "flash_tool"; exe.write_bytes(b"x")
+    da = fw_dir / "da.bin"; da.write_bytes(b"x")
+    scatter = fw_dir / "scatter.txt"; scatter.write_bytes(b"x")
+    route = {"da_file": str(da), "scatter_file": str(scatter), "flash_xml_file": None,
+             "firmware_dir": str(fw_dir), "tool_generation": "v5", "version": "v1"}
+    outputs: list = []
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "SN1")
+    monkeypatch.setenv("STP_ADB_PATH", "adb")
+    monkeypatch.setattr(mod, "_load_firmware_cache_api",
+                        lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None))
+    monkeypatch.setattr(mod, "_step_params", lambda: {"timeout_seconds": 1200, "verify_wait_seconds": 1,
+                                                      "max_attempts": 1, "gate_other_mtk": False})
+    monkeypatch.setattr(mod, "_resolve_trigger_mode", lambda args: (mod.TRIGGER_ADB_REBOOT, None))
+    monkeypatch.setattr(mod, "_resolve_route", lambda args: (route, None))
+    monkeypatch.setattr(mod, "_precheck_version", lambda route_, serial, adb: {"skip": False})
+    monkeypatch.setattr(mod, "_locate_flash_tool_dir", lambda _x: str(tool_dir))
+    monkeypatch.setattr(mod, "_pick_flash_tool_exe", lambda d, g: str(exe))
+    monkeypatch.setattr(mod, "_build_subprocess_env", lambda d: {})
+    monkeypatch.setattr(mod, "_precheck_environment", lambda *a, **kw: (True, {"warnings": [], "items": []}))
+    monkeypatch.setattr(mod, "_restore_orphaned_gates", lambda: {})
+    monkeypatch.setattr(mod, "_remap_under_cache", lambda path, src, local: path)
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    monkeypatch.setattr(mod, "_acquire_host_lock", lambda on_wait_tick=None: _open_lock(tmp_path, events))
+    monkeypatch.setattr(mod, "_release_host_lock", lambda fd: _close_fd(fd))
+    monkeypatch.setattr(mod, "_port_for_serial", lambda serial, base: "1-1")
+    monkeypatch.setattr(mod, "_build_flash_argv", lambda *a, **kw: ["flash_tool"])
+    monkeypatch.setattr(mod, "_install_termination_cleanup", lambda fn: None)
+    monkeypatch.setattr(mod, "_restore_gated", lambda *a, **kw: {})
+    monkeypatch.setattr(mod, "_clear_gated_state", lambda: None)
+    def _write(*_a, **_kw):
+        events.append("write")
+        return ("All command exec done", 0)
+    monkeypatch.setattr(mod, "_run_flash_tool_with_progress", _write)
+    monkeypatch.setattr(mod, "_wait_device_back", lambda **kw: True)
+    monkeypatch.setattr(mod, "_verify_after_flash", lambda route_, serial, adb, wait, on_tick=None: (True, {}))
+    monkeypatch.setattr(mod, "_wait_boot_stable", lambda **kw: {})
+    monkeypatch.setattr(mod, "_emit_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "_output", lambda success, **kw: outputs.append(success))
+    mod.main()
+    return outputs
+
+
+_DRIVERS = {
+    "flash_firmware_unisoc_bsl": _drive_bsl,
+    "flash_firmware_unisoc": _drive_unisoc,
+    "flash_firmware": _drive_mtk,
+}
+
+
+@pytest.mark.parametrize("family", ["flash_firmware_unisoc_bsl", "flash_firmware_unisoc", "flash_firmware"])
+def test_c11_flow_lock_enter_write_exit_and_enter_frame_omits_step_timeout(
+    family: str, tmp_path: Path, monkeypatch
+):
+    """流级顺序：lock → enter → 首次硬件写入 → exit；enter 帧不得上报 step_timeout_seconds。"""
+    mod = _load(family)
+    events: list[str] = []
+    server = _FlowCsServer(tmp_path, events, grant=True).start()
+    _flow_env(monkeypatch, server)
+    try:
+        _DRIVERS[family](mod, monkeypatch, tmp_path, events)
+    finally:
+        server.close()
+    assert events == ["lock", "enter", "write", "exit"]
+    assert len(server.frames) == 1
+    assert server.frames[0].get("step_timeout_seconds") is None
+
+
+@pytest.mark.parametrize("family", ["flash_firmware_unisoc_bsl", "flash_firmware_unisoc", "flash_firmware"])
+def test_c11_flow_enter_denied_zero_hardware_write(family: str, tmp_path: Path, monkeypatch):
+    """enter 被拒 ⇒ 零硬件写入、零 exit（MTK 以 _output(False) 收场，其余抛错）。"""
+    mod = _load(family)
+    events: list[str] = []
+    server = _FlowCsServer(tmp_path, events, grant=False).start()
+    _flow_env(monkeypatch, server)
+    try:
+        if family == "flash_firmware":
+            outputs = _drive_mtk(mod, monkeypatch, tmp_path, events)
+            assert outputs == [False]
+        elif family == "flash_firmware_unisoc_bsl":
+            with pytest.raises(Exception, match="critical_section_enter_denied"):
+                _drive_bsl(mod, monkeypatch, tmp_path, events)
+        else:
+            with pytest.raises(Exception, match="critical_section_enter_denied"):
+                _drive_unisoc(mod, monkeypatch, tmp_path, events)
+    finally:
+        server.close()
+    assert events == ["lock", "enter"]
+    assert "write" not in events
+    assert "exit" not in events
+    assert server.frames[0].get("step_timeout_seconds") is None
+
+
+@pytest.mark.parametrize("family", ["flash_firmware_unisoc_bsl", "flash_firmware_unisoc"])
+def test_c11_flow_dry_run_never_enters(family: str, tmp_path: Path, monkeypatch):
+    """dry_run=true ⇒ 不触发 enter、不取主机锁、零硬件写入。"""
+    mod = _load(family)
+    events: list[str] = []
+    server = _FlowCsServer(tmp_path, events, grant=True).start()
+    _flow_env(monkeypatch, server)
+    try:
+        result = _DRIVERS[family](mod, monkeypatch, tmp_path, events, dry_run=True)
+    finally:
+        server.close()
+    assert result["metrics"]["dry_run"] is True
+    assert events == []
+    assert server.frames == []
 
 
 def test_c11_mixed_plan_abort_skips_patrol_runs_teardown():
@@ -308,10 +532,7 @@ def test_c11_mixed_plan_abort_skips_patrol_runs_teardown():
     assert "teardown:disarm" in calls
     assert gate.atomic_group_completed is True
     assert gate.completed_during_abort_drain is True
-    # Mixed plan ⇒ abort drain (not completed_during_abort_drain pure-atomic COMPLETED).
-    assert result.success is False or result.metadata.get("termination_reason") in (
-        "abort", None,
-    ) or True  # engine maps abort to canceled/failed variants
+    assert result.success is False
     fields = gate.terminal_fields()
     assert fields.get("atomic_group_completed") is True
 

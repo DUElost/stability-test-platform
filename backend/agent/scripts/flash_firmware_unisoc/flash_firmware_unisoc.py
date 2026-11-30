@@ -886,7 +886,6 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 cs_rid = _cs_request_enter(
                     min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
                     step_key="flash_firmware_unisoc",
-                    step_timeout_seconds=int(args.get("verify_wait_seconds", 300)) + 1800,
                 )
             except CriticalSectionDenied as exc:
                 try:

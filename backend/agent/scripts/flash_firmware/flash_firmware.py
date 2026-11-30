@@ -3642,7 +3642,6 @@ def main() -> None:
             cs_rid = _cs_request_enter(
                 min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
                 step_key="flash_firmware",
-                step_timeout_seconds=int(timeout) if isinstance(timeout, int) else 1800,
             )
         except CriticalSectionDenied as exc:
             _settle_lock()

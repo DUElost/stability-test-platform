@@ -23,6 +23,12 @@ Class: feature
    `oobe_skip` 标注同一 `atomic_group=flash_delivery`；前置检查保持在组外；
    `oobe_skip` 不设 `skip_satisfies_delivery`。
 5. `docs/design/07-execution-protocol.md` 增补 §10（ADR-0059 强度词与执行者）。
+6. 首轮复核返修（#4206 v2.1 裁定）：三套脚本发起 `enter` 时不得上报
+   `step_timeout_seconds`（省略或传 `None`），控制面从冻结 `plan_snapshot`
+   成员的 `timeout_seconds` 权威取数；§10.2 第 7–8 条同步该约束。U6 测试
+   删除两处死断言，新增真实流级顺序守卫（lock → enter → 首次硬件写入 →
+   exit；deny 零写入；`dry_run` 不 enter）并断言 enter 帧该字段为 `None`；
+   三个未合入新版本的 manifest sha 已按返修后族树重登记，历史条目未改。
 
 ## Alternatives
 
@@ -40,6 +46,9 @@ Class: feature
   `test_flash_critical_section_u6_4206.py` + template pin/budget/stages
 - `check_script_packages.py` / `check_tool_manifest.py --base origin/main` → OK
 - `scripts/run_gates.py check:quick` → OK（16 gates）
+- 返修轮：指定清单 581 passed（stages 用本机隔离 PG 库，其余直跑）；
+  变异自检 M7（unisoc 恢复上报 `step_timeout_seconds`）与 M1（BSL enter
+  挪到 `run_spd_dump` 之后）均被新流级测试打红，还原后全绿。
 
 ## Revisit
 
