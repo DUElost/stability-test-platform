@@ -25,6 +25,7 @@ from backend.agent.contracts.finishing_guard import (
     FINISHING_KIND_TEARDOWN_DISARM,
     finishing_kind_of,
 )
+from backend.core.audit import expand_resource_type_filter
 from backend.models.audit import AuditLog
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType
@@ -301,7 +302,8 @@ async def _same_instance_liveness_exhausted(
     stmt = (
         select(AuditLog.id)
         .where(
-            AuditLog.resource_type == "job_instance",
+            # #2872 / ADR-0015: expand aliases so historical `job` rows still match
+            AuditLog.resource_type.in_(expand_resource_type_filter("job_instance")),
             AuditLog.resource_id == str(job.id),
             AuditLog.action.in_(_TIMEOUT_AUDIT_ACTIONS),
         )
