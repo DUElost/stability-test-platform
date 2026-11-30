@@ -182,6 +182,7 @@ python -m backend.scripts.migration.preflight_execution_protocol
 | [`incident-2026-07-31-script-sha-drift-dispatch-outage.md`](./incident-2026-07-31-script-sha-drift-dispatch-outage.md) | 脚本版本 sha 漂移致全平台派发中断：根因、`force_rebaseline` 逃生阀、ADR-0020 CI 门禁 |
 | [`incident-2026-11-09-host-15-93-pcie-bus-drift-nic-offline.md`](./incident-2026-11-09-host-15-93-pcie-bus-drift-nic-offline.md) | 172.21.x.93 PCIe 根端口显隐导致网卡重命名为 enp3s0/enp2s0、PHY 关断灭灯断网：根因分析、MAC 固化与双重容错 SOP |
 | [`incident-2026-11-28-p535aa-v108-bootanim-deadlock-and-recovery.md`](./incident-2026-11-28-p535aa-v108-bootanim-deadlock-and-recovery.md) | P535AA `261117V108` 批量卡开机动画死锁（`PFDFAA-1667`）：快速定位 SOP、三代固件字节码实证与批量恢复经验 |
+| [`incident-2026-11-30-chatgpt-desktop-new-chat-hang.md`](./incident-2026-11-30-chatgpt-desktop-new-chat-hang.md) | 开发机 ChatGPT/Codex 桌面端「正在创建聊天」永不完成、模型选择器不解析：单变量对照把根因收敛到 `CODEX_HOME` 应用状态库，含 11 项被否定假设与 4 条良性噪声清单，避免复发时重走弯路 |
 | [`zte-v537a-powercycle-apk-debugging.md`](./zte-v537a-powercycle-apk-debugging.md) | 中兴 V537A 项目专项排障与批量自愈手册（开关机自启、NFC Empty tag 焦点抢占排障及自愈 SOP） |
 
 ---
