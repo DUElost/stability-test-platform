@@ -44,7 +44,8 @@ from backend.models.enums import (
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance, StepTrace
 from backend.models.plan import Plan
-from backend.models.plan_run import PlanRun
+from backend.models.plan_run import PlanRun, PlanRunHost
+from backend.services.device_return import job_guard_deadline, manifest_package_sha
 from backend.services.plan_run_devices import (
     aggregate_plan_run_finishing,
     attach_finishing_trace_hints,
@@ -622,3 +623,293 @@ def test_c12_clock_regressed_guard_in_disarm_window_never_finishing():
 
 def test_c12_minimap_dto_still_exactly_seven_fields():
     assert set(PlanRunMinimapDeviceOut.model_fields.keys()) == _MINIMAP_EXPECTED_FIELDS
+
+
+def test_c12_http_coordinator_and_steps_replay_all_read_surfaces(
+    client, db_session, auth_headers, monkeypatch,
+):
+    """独立复核 B1/B2 全链路 HTTP 回放：真实 Coordinator 心跳 + Agent /steps + 5 个只读 HTTP 面。"""
+    agent_secret = "u8-c12-agent-secret"
+    monkeypatch.setenv("AGENT_SECRET", agent_secret)
+    agent_headers = {"X-Agent-Secret": agent_secret}
+
+    suffix = uuid4().hex[:8]
+    now = datetime.now(timezone.utc)
+    agent_inst = f"u8-agent-{suffix}"
+    host = Host(
+        id=f"u8-http-h-{suffix}",
+        hostname=f"u8-http-{suffix}",
+        name=f"U8HttpHost-{suffix}",
+        ip="10.88.9.1",
+        ip_address="10.88.9.1",
+        status=HostStatus.ONLINE.value,
+        boot_id=f"boot-{suffix}",
+        last_agent_instance_id=agent_inst,
+        last_heartbeat=now,
+    )
+    plan_prefix = f"U8-HTTP-{suffix}"
+    plan = Plan(name=plan_prefix)
+    db_session.add_all([host, plan])
+    db_session.flush()
+
+    pkg_sha = manifest_package_sha("powercycle_disarm", _PC_DISARM_VER)
+
+    def _seed_one_case(tag: str) -> tuple[PlanRun, JobInstance, PlanRunHost, str]:
+        run = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.RUNNING.value,
+            run_type="MANUAL",
+            triggered_by="pytest-u8-http",
+            plan_snapshot={"steps": []},
+            run_context={},
+            started_at=now - timedelta(minutes=10),
+            total_job_count=1,
+        )
+        db_session.add(run)
+        db_session.flush()
+        dev = Device(
+            serial=f"U8HTTP-{suffix}-{tag}",
+            model="u8-http",
+            status=DeviceStatus.BUSY.value,
+            host_id=host.id,
+            adb_state="device",
+            adb_connected=True,
+        )
+        db_session.add(dev)
+        db_session.flush()
+        job = JobInstance(
+            plan_run_id=run.id,
+            plan_id=plan.id,
+            device_id=dev.id,
+            host_id=host.id,
+            status=JobStatus.RUNNING.value,
+            execution_state="PATROL_SLEEP",
+            started_at=now - timedelta(minutes=10),
+            pipeline_def=_powercycle_pipeline(include_collect_finish=True),
+        )
+        db_session.add(job)
+        db_session.flush()
+        tok = f"tok-{suffix}-{tag}"
+        db_session.add(
+            DeviceLease(
+                device_id=dev.id,
+                host_id=host.id,
+                job_id=job.id,
+                status=LeaseStatus.ACTIVE.value,
+                lease_type=LeaseType.JOB.value,
+                lease_generation=1,
+                fencing_token=tok,
+                agent_instance_id=agent_inst,
+                acquired_at=now - timedelta(minutes=10),
+                renewed_at=now - timedelta(seconds=5),
+                expires_at=now + timedelta(minutes=30),
+            )
+        )
+        prh = PlanRunHost(
+            plan_run_id=run.id,
+            host_id=host.id,
+            device_count=1,
+            status="RUNNING",
+            phase="PATROL",
+            coordinator_epoch=1,
+            admitted_at=now - timedelta(minutes=10),
+        )
+        db_session.add(prh)
+        db_session.commit()
+        return run, job, prh, tok
+
+    def _post_coord(
+        run: PlanRun,
+        prh: PlanRunHost,
+        job: JobInstance,
+        *,
+        host_phase: str,
+        exec_state: str | None = None,
+        disarm_evidence: dict | None = None,
+    ) -> None:
+        job_item: dict = {"job_id": job.id}
+        if exec_state is not None:
+            job_item["execution_state"] = exec_state
+        if disarm_evidence is not None:
+            job_item["disarm_evidence"] = disarm_evidence
+        resp = client.post(
+            "/api/v1/agent/coordinator-heartbeat",
+            headers=agent_headers,
+            json={
+                "host_id": host.id,
+                "agent_instance_id": agent_inst,
+                "plan_run_hosts": [
+                    {
+                        "id": prh.id,
+                        "plan_run_id": run.id,
+                        "host_id": host.id,
+                        "coordinator_epoch": 1,
+                        "phase": host_phase,
+                    }
+                ],
+                "jobs": [job_item],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["accepted"] is True
+        db_session.expire_all()
+
+    def _disarm_ev(tok: str, *, phase: str, seq: int) -> dict:
+        ev = {
+            "protocol": 1,
+            "step_id": "pc_disarm",
+            "seq": seq,
+            "phase": phase,
+            "script_name": "powercycle_disarm",
+            "script_version": _PC_DISARM_VER,
+            "package_sha256": pkg_sha,
+            "fencing_token": tok,
+        }
+        if phase == "execute":
+            ev["progress_seq"] = seq
+        return ev
+
+    def _assert_five_http_surfaces(run: PlanRun, job: JobInstance, *, expect_finishing: bool) -> None:
+        expected_status = "finishing" if expect_finishing else "running"
+
+        mm_resp = client.get(f"/api/v1/plan-runs/{run.id}/devices/minimap", headers=auth_headers)
+        assert mm_resp.status_code == 200, mm_resp.text
+        mm = mm_resp.json()["data"]
+        assert len(mm["devices"]) == 1
+        assert set(mm["devices"][0].keys()) == _MINIMAP_EXPECTED_FIELDS
+        assert mm["devices"][0]["job_exec_status"] == expected_status
+        assert mm["facets"]["by_status"].get("finishing", 0) == (1 if expect_finishing else 0)
+
+        dev_resp = client.get(f"/api/v1/plan-runs/{run.id}/devices", headers=auth_headers)
+        assert dev_resp.status_code == 200, dev_resp.text
+        dev_data = dev_resp.json()["data"]
+        assert dev_data["by_status"].get("finishing", 0) == (1 if expect_finishing else 0)
+        row = dev_data["devices"][0]
+        assert row["ui_status"] == expected_status
+        assert row["job_exec_status"] == expected_status
+        assert row["job_status"] == JobStatus.RUNNING.value
+        if expect_finishing:
+            assert row["finishing_kind"] == FINISHING_KIND_TEARDOWN_DISARM
+            assert row["finishing_deadline_at"] is not None
+        else:
+            assert row["finishing_kind"] is None
+            assert row["finishing_deadline_at"] is None
+
+        jd_resp = client.get(f"/api/v1/plan-runs/{run.id}/jobs/{job.id}", headers=auth_headers)
+        assert jd_resp.status_code == 200, jd_resp.text
+        jd = jd_resp.json()["data"]
+        assert jd["ui_status"] == expected_status
+        assert jd["job_exec_status"] == expected_status
+        if expect_finishing:
+            assert jd["finishing_kind"] == FINISHING_KIND_TEARDOWN_DISARM
+            assert jd["finishing_deadline_at"] is not None
+        else:
+            assert jd["finishing_kind"] is None
+            assert jd["finishing_deadline_at"] is None
+
+        rd_resp = client.get(f"/api/v1/plan-runs/{run.id}", headers=auth_headers)
+        assert rd_resp.status_code == 200, rd_resp.text
+        rd = rd_resp.json()["data"]
+        assert rd["ui_status"] == expected_status
+        assert (rd["finishing_kind_counts"] or {}).get(
+            FINISHING_KIND_TEARDOWN_DISARM, 0
+        ) == (1 if expect_finishing else 0)
+        if expect_finishing:
+            assert rd["finishing_deadline_at"] is not None
+        else:
+            assert rd["finishing_deadline_at"] is None
+        db_session.expire_all()
+        agg = aggregate_plan_run_finishing(
+            [db_session.get(JobInstance, job.id)],
+            now=datetime.now(timezone.utc),
+            db=db_session,
+        )
+        assert agg["finishing_job_count"] == (1 if expect_finishing else 0)
+
+        ls_resp = client.get(
+            "/api/v1/plan-runs",
+            params=[("status", "finishing"), ("q", plan_prefix)],
+            headers=auth_headers,
+        )
+        assert ls_resp.status_code == 200, ls_resp.text
+        finishing_ids = {item["id"] for item in ls_resp.json()["data"]["items"]}
+        if expect_finishing:
+            assert run.id in finishing_ids
+        else:
+            assert run.id not in finishing_ids
+
+    # B1 负例（execute guard 与 queue guard 两种前序）+ 普通排队心跳（INIT / PATROL）。
+    for initial_guard_phase in ("execute", "queue"):
+        for host_phase in ("INIT", "PATROL"):
+            run, job, prh, tok = _seed_one_case(f"b1-{initial_guard_phase}-{host_phase.lower()}")
+            _post_coord(
+                run,
+                prh,
+                job,
+                host_phase="TEARDOWN",
+                disarm_evidence=_disarm_ev(tok, phase=initial_guard_phase, seq=1),
+            )
+            if initial_guard_phase == "queue":
+                # 正向对照：真实 teardown 解除排队心跳当下，五个 HTTP 面均须为 finishing。
+                _assert_five_http_surfaces(run, job, expect_finishing=True)
+            _post_coord(
+                run,
+                prh,
+                job,
+                host_phase=host_phase,
+                exec_state="WAITING_EXECUTION_SLOT",
+            )
+            db_session.expire_all()
+            refreshed = db_session.get(JobInstance, job.id)
+            assert (
+                job_guard_deadline(
+                    db_session, refreshed, datetime.now(timezone.utc), read_only=True
+                )
+                is not None
+            )
+            _assert_five_http_surfaces(run, job, expect_finishing=False)
+
+    # B2 负例：真实 Coordinator 写新鲜 guard + 活动阶段，再经 POST /steps 写入历史 teardown STARTED 与更新的 init/patrol STARTED。
+    for host_phase, exec_state, active_stage in (
+        ("INIT", "EXECUTING_STEP", "init"),
+        ("PATROL", "PATROL_SLEEP", "patrol"),
+    ):
+        run, job, prh, tok = _seed_one_case(f"b2-{active_stage}")
+        _post_coord(
+            run,
+            prh,
+            job,
+            host_phase="TEARDOWN",
+            disarm_evidence=_disarm_ev(tok, phase="execute", seq=1),
+        )
+        _post_coord(run, prh, job, host_phase=host_phase, exec_state=exec_state)
+        step_now = datetime.now(timezone.utc)
+        steps_resp = client.post(
+            "/api/v1/agent/steps",
+            headers=agent_headers,
+            json=[
+                {
+                    "job_id": job.id,
+                    "step_id": "pc_disarm",
+                    "stage": "teardown",
+                    "event_type": "STARTED",
+                    "status": "RUNNING",
+                    "original_ts": (step_now - timedelta(seconds=20)).isoformat(),
+                    "trace_event_id": f"u8-http-{suffix}-{active_stage}-td",
+                    "fencing_token": tok,
+                },
+                {
+                    "job_id": job.id,
+                    "step_id": f"{active_stage}_step",
+                    "stage": active_stage,
+                    "event_type": "STARTED",
+                    "status": "RUNNING",
+                    "original_ts": step_now.isoformat(),
+                    "trace_event_id": f"u8-http-{suffix}-{active_stage}-act",
+                    "fencing_token": tok,
+                },
+            ],
+        )
+        assert steps_resp.status_code == 200, steps_resp.text
+        db_session.expire_all()
+        _assert_five_http_surfaces(run, job, expect_finishing=False)

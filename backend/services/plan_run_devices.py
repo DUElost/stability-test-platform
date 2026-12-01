@@ -403,6 +403,19 @@ def _patrol_resumed_after_guard(job: Any, guard: Mapping[str, Any]) -> bool:
     )
 
 
+def _ordinary_queue_heartbeat_after_guard(job: Any, guard: Mapping[str, Any]) -> bool:
+    """真实解除排队由 coordinator 随队携带 disarm_evidence 刷新 guard 且不写执行心跳；
+    无解除证据的普通排队心跳只推进 last_execution_heartbeat_at，据此排除过期 queue 相位。
+    """
+    exec_hb = aware(getattr(job, "last_execution_heartbeat_at", None))
+    guard_ts = _guard_server_timestamp(guard)
+    return (
+        exec_hb is not None
+        and guard_ts is not None
+        and exec_hb.timestamp() > guard_ts
+    )
+
+
 def _in_d16_teardown_stage(
     job: Any,
     guard: Mapping[str, Any],
@@ -420,8 +433,12 @@ def _in_d16_teardown_stage(
         return False
     if _patrol_resumed_after_guard(job, guard):
         return False
-    # 情形 1：teardown 解除排队（WAITING_EXECUTION_SLOT 且 guard 处于 queue 阶段）。
-    if exec_state == "WAITING_EXECUTION_SLOT" and guard.get("phase") == "queue":
+    # 情形 1：teardown 解除排队（WAITING_EXECUTION_SLOT 且当前仍为解除 queue 心跳）。
+    if (
+        exec_state == "WAITING_EXECUTION_SLOT"
+        and guard.get("phase") == "queue"
+        and not _ordinary_queue_heartbeat_after_guard(job, guard)
+    ):
         return True
     # 情形 3：仅收取结果的 teardown 阶段（纯采集，或含解除计划已进入真实收尾采集步）。
     if pure_collection:
