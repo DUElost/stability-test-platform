@@ -251,6 +251,77 @@ class TestC14AtomicDrainInGroupExemption:
         assert result.success is False
         assert gate.terminal_fields().get("atomic_group_completed") is True
 
+    def _engine_with_granted_gate(self, **engine_kwargs):
+        """Granted critical-section gate ready for direct ``_execute_step`` probes."""
+        from backend.agent.operation_scheduler import OperationScheduler
+
+        engine = _engine(**engine_kwargs)
+        engine._scheduler = OperationScheduler()
+        gate = engine._critical_section
+        gate.granted = True
+        gate.request_id = "r-u10-c14-neg"
+        return engine, gate
+
+    @staticmethod
+    def _oobe_step(*, atomic_group: str | None = "flash_delivery") -> dict:
+        step = {
+            "step_id": "oobe_skip",
+            "action": "script:oobe_skip",
+            "timeout_seconds": 5,
+            "version": "1.1.4",
+        }
+        if atomic_group is not None:
+            step["atomic_group"] = atomic_group
+        return step
+
+    def test_force_abort_does_not_exempt_in_group_oobe_skip(self):
+        """C14 nail: force abort coverage must not use ordinary_abort_drain exemption."""
+        engine, _gate = self._engine_with_granted_gate()
+        engine.cancel(force=True)
+        ran = {"oobe": False}
+
+        def _fake_run_script_action(_ctx, step):
+            ran["oobe"] = True
+            return StepResult(success=True, metadata={})
+
+        engine._run_script_action = _fake_run_script_action
+        result = engine._execute_step("init", self._oobe_step())
+        assert result.error_message == "not_executed:lease_lost"
+        assert ran["oobe"] is False
+
+    def test_non_group_step_does_not_exempt_under_ordinary_abort(self):
+        """C14 nail: ordinary abort drain must not exempt steps outside atomic_group."""
+        engine, gate = self._engine_with_granted_gate()
+        engine.cancel(force=False)
+        gate.abort_requested = True
+        gate.hardware_exited = True
+        ran = {"oobe": False}
+
+        def _fake_run_script_action(_ctx, step):
+            ran["oobe"] = True
+            return StepResult(success=True, metadata={})
+
+        engine._run_script_action = _fake_run_script_action
+        result = engine._execute_step("init", self._oobe_step(atomic_group=None))
+        assert result.error_message == "not_executed:lease_lost"
+        assert ran["oobe"] is False
+
+    def test_no_abort_coverage_lease_lost_does_not_exempt(self):
+        """C14 nail: real lease-loss without ordinary abort must not exempt in-group oobe."""
+        engine, _gate = self._engine_with_granted_gate(is_aborted=lambda: True)
+        assert engine._canceled is False
+        assert engine._is_lock_lost() is True
+        ran = {"oobe": False}
+
+        def _fake_run_script_action(_ctx, step):
+            ran["oobe"] = True
+            return StepResult(success=True, metadata={})
+
+        engine._run_script_action = _fake_run_script_action
+        result = engine._execute_step("init", self._oobe_step())
+        assert result.error_message == "not_executed:lease_lost"
+        assert ran["oobe"] is False
+
 
 # ── C15.1：step_key 精确匹配 + 冻结预算 ──────────────────────────────────────
 

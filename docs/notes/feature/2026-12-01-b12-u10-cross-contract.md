@@ -37,20 +37,25 @@ U6 已合入后翻转
 - **空 evidence 时拒绝整个 `/complete`**：会使 Job 卡在非终态；本单元选择
   允许终态落库但**不清偿** `flash_integrity`，原因进审计，更符合「屏障不得
   假绿关闭」。
-- **顺手改 U4 交错测试缺 `current_step_key` 的调用**：超出 U10 文件集；缺键
-  调用将在夜间 `backend-test` 暴露为 `step_key_required`，另开跟进即可。
+- **不补 U4 交错缺键夹具、另开跟进**：第 1 轮复核判 informational 5×
+  `step_key_required` 为本 PR 引入回归，已在本单元最小配套收口（不得放宽
+  U10 闸或 skip）。
 
 ## Verification
 
 ```bash
 ./scripts/project_python.sh scripts/run_pytest.py \
   backend/agent/tests/test_flash_critical_section_u6_4206.py::test_c11_3_real_execute_step_reproduces_u5_oobe_skip_abort_contract \
-  backend/tests/services/test_cross_contract_u10_4206.py -q
+  backend/tests/services/test_cross_contract_u10_4206.py \
+  backend/tests/integration/test_finishing_atomic_pg_interleaving_u4_4206.py::TestC4PreRegisterAbort \
+  backend/tests/integration/test_finishing_atomic_pg_interleaving_u4_4206.py::TestC5ActivatePermitWatchdog \
+  -q
 STP_GATE_BASE_REF=origin/main \
   ./scripts/project_python.sh scripts/run_gates.py check:quick
 ```
 
-本地结果：上述 10 passed；`check:quick` 16 gates OK。required CI 以 PR 为准。
+第 2 轮返修额外验收：C14 三负例在「豁免条件放宽」变异（`ordinary_abort_drain =
+True`）下必须变红；恢复后与正例同绿。required CI 以 PR 为准。
 
 **线上效果未复现**：本单元三项缺陷均在隔离 PG16 / 非 mock 引擎夹具下复现并
 闭合；**未**在生产控制面或实机混合 Plan abort / 空 evidence `/complete` /
@@ -60,6 +65,4 @@ STP_GATE_BASE_REF=origin/main \
 
 - U6 脚本族仍硬编码 `step_key=<family>`；后续脚本版本应优先读
   `STP_CRITICAL_SECTION_STEP_KEY`，与引擎 env 契约对齐后可去掉 gate 绑定。
-- U4 `test_finishing_atomic_pg_interleaving_u4_4206.py` 中约 10 处
-  `PreRegisterIn` 未传 `current_step_key`，需补键以免夜间套件红。
 - 阶段 3 激活前 U10 须独立复核 PASS；合入不等于生效；Draft、禁 auto-merge。
