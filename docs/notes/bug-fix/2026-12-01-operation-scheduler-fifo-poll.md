@@ -15,8 +15,7 @@ Class: bug-fix
 
 ## Verification
 
-- 定向测试：`./scripts/project_python.sh ./scripts/run_pytest.py backend/agent/tests/test_operation_scheduler.py backend/agent/tests/test_teardown_resume_4222.py -q` → `20 passed in 0.22s`
-- 全量 Agent 套件：`./scripts/project_python.sh ./scripts/run_pytest.py backend/agent/tests/ -q` → `3841 passed, 2 skipped, 1 failed`（唯一失败为宿主环境相关测试 `backend/agent/tests/test_flash_preflight_v102.py::test_dialout_absent_and_no_rule_fails`）
+- 定向测试（`PYTHONPATH="$PWD"`）：`test_operation_scheduler.py`、`test_teardown_resume_4222.py`、`test_device_return_u1_3726.py`、`test_disarm_u8_3752.py`、`test_planner_u5_engine_roles_v17.py` → `174 passed in 1.87s`
 - 本地门禁：`./scripts/project_python.sh scripts/run_gates.py check:quick` → `[OK] check:quick (16 gates)`（含 `ruff` / `compileall` / `layering` / `god-files` / `inner-imports`）
 
 ## Revisit

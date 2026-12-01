@@ -1920,15 +1920,35 @@ class PipelineEngine:
 
         self._update_execution_state("WAITING_EXECUTION_SLOT")
         permit = None
+        supports_on_poll = getattr(scheduler, "_supports_on_poll", False) is True
         try:
             while True:
                 try:
                     _poll_wait_guard()
-                    permit = scheduler.acquire(
-                        device_id,
-                        poll_interval=5.0,
-                        on_poll=_poll_wait_guard,
-                    )
+                    if supports_on_poll:
+                        wait_timeout = (
+                            max(0.05, wait_deadline - time.monotonic())
+                            if wait_deadline is not None
+                            else None
+                        )
+                        poll_slice = (
+                            min(5.0, wait_timeout)
+                            if wait_timeout is not None
+                            else 5.0
+                        )
+                        permit = scheduler.acquire(
+                            device_id,
+                            timeout=wait_timeout,
+                            poll_interval=poll_slice,
+                            on_poll=_poll_wait_guard,
+                        )
+                    else:
+                        acquire_timeout = 5.0
+                        if wait_deadline is not None:
+                            acquire_timeout = min(
+                                5.0, max(0.05, wait_deadline - time.monotonic())
+                            )
+                        permit = scheduler.acquire(device_id, timeout=acquire_timeout)
                     break
                 except _PermitWaitStop:
                     return False

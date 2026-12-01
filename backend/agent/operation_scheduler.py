@@ -94,6 +94,8 @@ class OperationScheduler:
     """Per-host singleton; a single instance gate-keeps ALL concurrent script
     operations on this host regardless of which PlanRun or Job owns them."""
 
+    _supports_on_poll = True
+
     def __init__(
         self,
         max_concurrent: int | None = None,
