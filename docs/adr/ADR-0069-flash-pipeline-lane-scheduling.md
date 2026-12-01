@@ -1,8 +1,9 @@
 # ADR-0069：刷机流水线通道调度与并发隔离契约（#4276）
 
-- **状态**：Proposed（v0.1，2026-12-01 起草，待独立复核与 Owner 裁决）
+- 状态：Proposed（v0.1，2026-12-01 起草，待独立复核与 Owner 裁决）
+- 归属域：n/a（刷机通道调度跨越控制面 claim 与 Agent 执行引擎，不新增独立语义域）
 - **关联议题**：[#4276](https://github.com/DUElost/stability-test-platform/issues/4276)、[#3995](https://github.com/DUElost/stability-test-platform/issues/3995)、[#4222](https://github.com/DUElost/stability-test-platform/issues/4222)、[#3976](https://github.com/DUElost/stability-test-platform/issues/3976)、[#4206](https://github.com/DUElost/stability-test-platform/issues/4206)
-- **关联 ADR**：[ADR-0026](./ADR-0026-job-claim-concurrency-and-admission.md)、[ADR-0061](./ADR-0061-device-return-contract.md)、[ADR-0063](./ADR-0063-vbus-cycle-flash-without-adb.md)、[ADR-0065](./ADR-0065-graceful-abort-critical-section-and-finishing-projection.md)
+- **关联 ADR**：[ADR-0026](./ADR-0026-plan-execution-scaling.md)、[ADR-0061](./ADR-0061-device-return-contract.md)、[ADR-0063](./ADR-0063-vbus-cycle-flash-without-adb.md)、[ADR-0065](./ADR-0065-graceful-abort-critical-section-and-finishing-projection.md)
 
 ---
 
