@@ -45,6 +45,9 @@ def send_heartbeat(
     mount_status: Optional[Dict[str, Any]] = None,
     # #4044: 当前 Agent 构建显式声明的能力；缺省即本构建的完整能力集。
     capabilities: Optional[Iterable[str]] = None,
+    # ADR-0066 / B13-U4：宿主机 usb_net 显式上限与冷却时间屏障。
+    usbnet_max_devices: Optional[int] = None,
+    usbnet_min_allowed_iat_by_egress: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """发送心跳到服务器，包含系统统计信息和设备数据
 
@@ -89,6 +92,10 @@ def send_heartbeat(
             else normalize_capabilities(capabilities)
         ),
     }
+    if usbnet_max_devices is not None:
+        payload["usbnet_max_devices"] = int(usbnet_max_devices)
+    if usbnet_min_allowed_iat_by_egress is not None:
+        payload["usbnet_min_allowed_iat_by_egress"] = dict(usbnet_min_allowed_iat_by_egress)
 
     agent_secret = os.getenv("AGENT_SECRET", "")
     headers = {}
