@@ -1022,11 +1022,13 @@
         - agent_configure_usbnet | default(false) | bool
         - agent_usbnet_nm_dropin.changed | default(false)
 
-    - name: Ensure dnsmasq-base is installed when usbnet is enabled (#4212)
+    - name: Ensure dnsmasq-base and iptables are installed when usbnet is enabled (#4212)
       become: true
       tags: ["usbnet"]
       ansible.builtin.apt:
-        name: dnsmasq-base
+        name:
+          - dnsmasq-base
+          - iptables
         state: present
         install_recommends: false
         update_cache: true
