@@ -1,8 +1,10 @@
 """Dedup scan/merge service — ADR-0025 Sprint 4 归档-2。
 
-各 agent 单独 scan（start_log_scan）→ 集中 merge（-merge_files_list）。
+各 agent 单独 scan → 控制面按平台 merge（ADR-0032 v1.2 D11）：MTK 走
+``start_log_scan -merge_files_list``，UNISOC（含 ``CURRENT`` 分区）走已发布
+Scan-Result-GT 的 ``scan_result.py -d``。
 产物（Result_*.xls）写 plan_run_artifact 表。
-config-gated：未配置 scan 工具 env 则跳过 + 503。
+config-gated：未配置对应平台工具 env 则跳过 + 503。
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from backend.core import metrics
 from backend.core.dedup_platform import (
     DEDUP_PLATFORMS,
     DEDUP_PLATFORM_MTK,
+    DEDUP_PLATFORM_UNISOC,
     artifact_uri_matches_platform,
     scan_artifact_uri_platform,
 )
@@ -36,8 +39,10 @@ from backend.services import issue_fact_store as facts
 from backend.services import partition_mode_admission
 from backend.services.partition_scope import partition_rows
 from backend.services.dedup import (
+    ScanResultGtMergeEngine,
     get_control_plane_merge_engine,
     reset_merge_capability_cache_for_tests as _reset_engine_merge_cache,
+    resolve_unisoc_merge_tool,
 )
 
 logger = logging.getLogger(__name__)
@@ -516,7 +521,11 @@ def run_merge_sync(
     include_late_hosts: bool = False,
     allow_failed: bool = False,
 ) -> str:
-    """同步执行 merge（-merge_files_list；工具不支持即配置错误，#291）。
+    """同步执行 merge（按平台选工具，ADR-0032 v1.2 D11）。
+
+    MTK 走 ``-merge_files_list``（工具不支持即配置错误，#291）；UNISOC
+    （含 ``CURRENT`` 分区，ADR-0062 v2.1 D6A）走已发布 Scan-Result-GT 的
+    ``scan_result.py -d``，见 :func:`_run_unisoc_merge_sync`。
 
     阻塞等待子进程完成，校验 merge_result/ 出现新产物目录，返回：
 
@@ -549,11 +558,23 @@ def run_merge_sync(
         metrics.merge_skip_failed_plan_run_total.inc()
         return "skipped_failed"
 
-    tool = resolve_scan_tool()
-    if tool is None:
-        logger.warning("merge_skip_tool_not_configured plan_run=%d", plan_run_id)
-        metrics.merge_skip_tool_not_configured_total.inc()
-        return ""
+    # ADR-0032 v1.2 D11：工具按平台解析。UNISOC 只认已发布且校验通过的
+    # Scan-Result-GT 包；未配置/未校验时按「工具未配置」跳过，不得回落 MTK 工具。
+    is_unisoc = (platform or "").strip().lower() == DEDUP_PLATFORM_UNISOC
+    if is_unisoc:
+        tool = resolve_unisoc_merge_tool()
+        if tool is None:
+            logger.warning(
+                "merge_skip_unisoc_tool_not_configured plan_run=%d", plan_run_id,
+            )
+            metrics.merge_skip_tool_not_configured_total.inc()
+            return ""
+    else:
+        tool = resolve_scan_tool()
+        if tool is None:
+            logger.warning("merge_skip_tool_not_configured plan_run=%d", plan_run_id)
+            metrics.merge_skip_tool_not_configured_total.inc()
+            return ""
 
     # 扩窗只在「终态 + 有 ended_at + 锚点可解析」时成立；其余形态沿用 #1077
     # 的单轮选择（#3935 r2：RUNNING 即便残留 ended_at 也不得混轮）。
@@ -585,6 +606,11 @@ def run_merge_sync(
         logger.warning("merge_skip_no_org_files plan_run=%d platform=%s", plan_run_id, platform)
         metrics.merge_skip_no_org_files_total.inc()
         return ""
+
+    if is_unisoc:
+        return _run_unisoc_merge_sync(
+            plan_run_id, tool, org_files, session_factory=SessionLocal,
+        )
 
     side = os.getenv("STP_DEDUP_SCAN_TAG", "shanghai")
     side_argv = ["-side", "factory"] if "factory" in side.lower() else ["-side", "shanghai"]
@@ -702,6 +728,111 @@ def run_merge_sync(
             _discard_local_merge_output(latest)
 
     logger.info("merge_done plan_run=%d platform=%s", plan_run_id, platform or "all")
+    return "ok"
+
+
+def _run_unisoc_merge_sync(
+    plan_run_id: int,
+    tool: Dict[str, str],
+    org_files: List[str],
+    *,
+    session_factory,
+) -> str:
+    """UNISOC merge 子流程（ADR-0032 v1.2 D11 / ADR-0062 v2.1 D6A）。
+
+    以已发布 Scan-Result-GT 的 ``scan_result.py -d <staging>`` 跨机归并本轮
+    UNISOC 分区的 ``*_org.xls``（输入逐份拷贝暂存，不改写中心原件），收割
+    产物并归一为 ``Result_MergeFiles.xls`` 后复用 MTK 链的发布 → 登记管线
+    （``merge/unisoc/`` 分区）。**不得**在此调用 ``-merge_files_list``。
+
+    失败语义与 MTK 链一致：子进程失败/超时、stderr 报错、无产出均抛
+    ``RuntimeError``（由 SAQ/调用方重试）；暂存目录仅在发布到中心后清理，
+    未发布（中心未配置或失败）时保留——前者即 artifact 指向的交付目录。
+    ``session_factory`` 由调用方传入（``SessionLocal``），与本模块既有
+    函数内取会话的纪律一致，不新增函数体内 import。
+    """
+    engine = get_control_plane_merge_engine(DEDUP_PLATFORM_UNISOC)
+    if not isinstance(engine, ScanResultGtMergeEngine):  # 防御：工厂路由漂移即配置错误
+        raise RuntimeError(
+            f"unisoc merge engine misrouted: {type(engine).__name__}"
+        )
+
+    merge_argv = engine.build_merge_argv(tool, org_files, [])
+    staging_dir = merge_argv.staging_dir
+    if staging_dir is None:
+        raise RuntimeError("unisoc merge engine produced no staging dir")
+    started = time.time()
+    logger.info(
+        "merge_started plan_run=%d files=%d cwd=%s mode=scan_result_-d platform=unisoc",
+        plan_run_id,
+        len(org_files),
+        Path(tool["script"]).parent,
+    )
+    try:
+        proc = subprocess.run(
+            merge_argv.argv,
+            cwd=str(Path(tool["script"]).parent),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        logger.error("merge_timeout plan_run=%d timeout=300s", plan_run_id)
+        raise
+    except Exception:
+        logger.exception("merge_spawn_failed plan_run=%d", plan_run_id)
+        raise
+
+    stderr_snip = (proc.stderr or "")[:500]
+    if proc.returncode != 0:
+        logger.error(
+            "merge_failed plan_run=%d exit=%d stderr=%s",
+            plan_run_id, proc.returncode, stderr_snip,
+        )
+        raise RuntimeError(f"merge subprocess failed (exit={proc.returncode})")
+    if merge_stderr_indicates_failure(proc.stderr or ""):
+        logger.error(
+            "merge_failed plan_run=%d exit=0 stderr=%s",
+            plan_run_id, stderr_snip,
+        )
+        raise RuntimeError("merge subprocess reported errors in stderr")
+
+    try:
+        harvested = engine.harvest_output(staging_dir, org_files, since=started)
+    except RuntimeError:
+        logger.exception("merge_output_validation_failed plan_run=%d", plan_run_id)
+        raise
+    output_dir = staging_dir / "_stp_merge_output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(harvested, output_dir / ScanResultGtMergeEngine.OUTPUT_FILENAME)
+
+    published = _publish_merge_to_center(
+        plan_run_id, output_dir, platform=DEDUP_PLATFORM_UNISOC,
+    )
+    artifact_dir = published if published is not None else output_dir
+
+    try:
+        inner_db = session_factory()
+        try:
+            n = _register_merge_artifacts(inner_db, plan_run_id, artifact_dir)
+            logger.info(
+                "merge_artifacts_registered plan_run=%d count=%d dir=%s",
+                plan_run_id, n, artifact_dir,
+            )
+        finally:
+            inner_db.close()
+    except Exception:
+        logger.exception("merge_register_artifacts_failed plan_run=%d", plan_run_id)
+        raise
+
+    # 与 MTK 链同语义：产物已在中心并登记 → 本机暂存（含输入拷贝）可清；
+    # 中心未配置时 artifact_dir 在暂存内，即交付物本身，不得删。
+    if published is not None:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    logger.info("merge_done plan_run=%d platform=unisoc", plan_run_id)
     return "ok"
 
 
@@ -1101,7 +1232,9 @@ def _load_org_files_for_merge(
 def scan_tool_supports_merge_files_list(tool: Dict[str, str]) -> bool:
     """探测 start_log_scan 是否支持 -merge_files_list（结果进程内缓存）。
 
-    委托 B5 ``StartLogScanMergeEngine``（ADR-0033 Phase 2 选项 A）。
+    仅 MTK 工具的能力门禁：委托 MTK ``StartLogScanMergeEngine``
+    （ADR-0033 Phase 2 选项 A）。UNISOC GT 引擎恒不支持此模式，不得用本
+    函数判定 UNISOC 工具可用性。
     """
     return get_control_plane_merge_engine().supports_merge_files_list(tool)
 
@@ -1113,16 +1246,24 @@ def build_merge_argv(
     *,
     platform: str | None = None,
 ) -> Tuple[List[str], Optional[Path]]:
-    """构建 merge 子进程 argv。
+    """构建 merge 子进程 argv（按平台分流，ADR-0032 v1.2 D11）。
 
-    #291：只走 ``-merge_files_list``。工具不支持（过旧 / 脚本缺失 / 探测
-    失败）视为配置错误直接抛错，不再静默回落展开全部 xls 的
-    ``-merge_files``——那条路有 argv 长度上限，host 规模上来必撞墙。
+    ``platform="unisoc"``：委托 Scan-Result-GT 引擎构造
+    ``scan_result.py -d <staging>``（输入已拷贝暂存），不做 MTK 能力门禁，
+    返回的 listfile 为 ``None``、暂存目录在 ``MergeArgv.staging_dir`` 语义内
+    由 GT 子流程管理，本门面元组形态不携带它。
 
-    Phase 2 选项 A：经 ``DedupMergeEngine`` 包现态 B5 CLI；``platform`` 不改变
-    工具选择（ADR-0032 D3 同一 ``start_log_scan``）。能力门禁留在本门面，
-    以便既有测试 patch ``scan_tool_supports_merge_files_list``。
+    其余（含 MTK 与未指定）：#291 只走 ``-merge_files_list``。工具不支持
+    （过旧 / 脚本缺失 / 探测失败）视为配置错误直接抛错，不再静默回落展开
+    全部 xls 的 ``-merge_files``——那条路有 argv 长度上限，host 规模上来
+    必撞墙。能力门禁留在本门面，以便既有测试 patch
+    ``scan_tool_supports_merge_files_list``。
     """
+    if (platform or "").strip().lower() == DEDUP_PLATFORM_UNISOC:
+        gt_result = get_control_plane_merge_engine(platform).build_merge_argv(
+            tool, org_files, side_argv
+        )
+        return gt_result.argv, gt_result.listfile
     if not scan_tool_supports_merge_files_list(tool):
         raise RuntimeError(
             "scan tool does not support -merge_files_list "

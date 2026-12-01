@@ -540,6 +540,19 @@
       "version_range": {
         "min_inclusive": "1.4.4"
       }
+    },
+    {
+      "path": [
+        "usbnet_unverified"
+      ],
+      "label": "USB-Net 退网未核验时 VBUS 预检放行模式",
+      "meaning": "vbus_cycle 下若 USB-Net 退网结果尚未经控制面核验，或通过环境变量 STP_USBNET_RETURN_UNVERIFIED 开启时，允许对仍能控 ADB 的设备补充尝试将 gadget 恢复为 adb；不可达或残留仍在时仍 fail-closed 阻断下电。",
+      "unit": "布尔（缺省 false）",
+      "cautions": "默认关闭，仅在已触发异常断网恢复预案时使用；无论是否开启，宿主机 usbnet-status 仍有绑定或设备仍停留在 rndis/ncm 时均不会放行断电。",
+      "sensitive": false,
+      "version_range": {
+        "min_inclusive": "1.4.6"
+      }
     }
   ]
 }

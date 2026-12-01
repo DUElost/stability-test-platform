@@ -31,7 +31,8 @@ except ImportError:
     _HAS_SOCKETIO = False
     logger.warning("python-socketio not installed, SocketIO log streaming disabled")
 
-from .contracts.capabilities import AGENT_CAPABILITIES
+from .contracts.capabilities import capabilities_with_usb_net
+from .usb_net_manager import probe_usbnet_host_status
 from .outbound_guard import enter_bound_heartbeat_send, is_bound_heartbeat_stale
 from .script_verifier import verify_scripts_payload
 
@@ -194,7 +195,11 @@ class AgentSocketIOClient:
                     "agent_secret": self._agent_secret,
                     "host_id": str(self._host_id),
                     "agent_instance_id": self._agent_instance_id,
-                    "capabilities": list(AGENT_CAPABILITIES),
+                    "capabilities": list(
+                        capabilities_with_usb_net(
+                            bool(probe_usbnet_host_status().get("capability"))
+                        )
+                    ),
                 },
                 # #1121：websocket-only——见 _build_url；WS 不可用时立即失败
                 # （可观测），不再静默降级为依赖 sticky 的 polling。

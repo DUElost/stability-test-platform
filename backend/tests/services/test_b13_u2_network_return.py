@@ -275,7 +275,7 @@ def test_usb_net_onboarded_and_teardown_shape():
     assert "usb_net" in ONBOARDED
     assert ONBOARDED["usb_net"]["disarm_script"] == "teardown_network"
     assert ONBOARDED["usb_net"]["disarm_min_version"] == "1.0.0"
-    assert ONBOARDED["usb_net"]["init_check_enabled"] is False
+    assert ONBOARDED["usb_net"]["init_check_enabled"] is True
 
     # Missing teardown_network violates Plan save contract (ADR-0066 D3.2)
     violations = validate_onboarded_teardown_shape(
