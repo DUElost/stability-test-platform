@@ -45,6 +45,7 @@ from backend.services.plan_dispatcher_core import (
     build_lifecycle_from_snapshot as _build_lifecycle_from_snapshot,
     build_plan_snapshot as _build_plan_snapshot,
     build_preview as _build_preview,
+    check_atomic_protection_gate,
     check_legacy_aee_script_refs as _check_legacy_aee_script_refs,
     check_script_keys_complete as _check_script_keys_complete,
     check_suite_binding_required as _check_suite_binding_required,
@@ -600,6 +601,53 @@ def _sync_create_allocations(
 
 # ── Public API ─────────────────────────────────────────────────────────────
 
+def assert_atomic_protection_gate(
+    db: Session, plan_id: int, device_ids: list[int]
+) -> None:
+    """B12-U9/U11 / #4206 C13+C16：派发与预检共用同一把原子保护硬闸。
+
+    刷机步骤缺 ``atomic_group`` 且目标主机已上报原子保护能力时 fail-closed
+    （``atomic_protection_lost``）；无能力主机按滚动降级放行，不得误拒。
+    保存链路不因缺组拒绝——能力在派发时才可知，闸只挂在预检/派发入口。
+
+    单一实现：HTTP ``plans.py`` preview/run 与本模块 ``prepare_plan_run`` /
+    ``dispatch_plan_sync``（SCHEDULE/CHAIN/AI）必须 import 本函数，禁止复制
+    判定逻辑。
+    """
+    steps = (
+        db.query(PlanStep)
+        .filter(PlanStep.plan_id == plan_id)
+        .order_by(PlanStep.stage, PlanStep.sort_order)
+        .all()
+    )
+    if not steps:
+        return
+    guard_capable_keys: set[tuple[str, str]] = set()
+    script_names = {s.script_name for s in steps if s.script_name}
+    if script_names:
+        for script in db.query(Script).filter(Script.name.in_(script_names)).all():
+            caps = script.capabilities or []
+            if isinstance(caps, (list, tuple, set)) and "critical_section_guard" in caps:
+                guard_capable_keys.add((script.name, script.version))
+    device_rows = (
+        db.query(Device.id, Device.host_id).filter(Device.id.in_(device_ids)).all()
+        if device_ids
+        else []
+    )
+    device_host_map = {int(row.id): row.host_id for row in device_rows}
+    host_ids = {h for h in device_host_map.values() if h}
+    host_capabilities: dict[str, object] = {}
+    if host_ids:
+        for host in db.query(Host).filter(Host.id.in_(host_ids)).all():
+            host_capabilities[str(host.id)] = host.agent_capabilities
+    check_atomic_protection_gate(
+        steps,
+        device_host_map=device_host_map,
+        host_capabilities_by_host=host_capabilities,
+        guard_capable_script_keys=guard_capable_keys,
+    )
+
+
 def preview_plan_dispatch_sync(
     plan_id: int,
     device_ids: list[int],
@@ -771,6 +819,11 @@ def prepare_plan_run(
 
     if not steps:
         raise PlanDispatchError(f"Plan {plan_id} has no steps")
+
+    # B12-U11 / #4206 C16：非 HTTP 派发入口（SCHEDULE/CHAIN/AI → prepare /
+    # dispatch_plan_sync）与 HTTP preview/run 共用同一闸；capable 主机 + 无组
+    # 刷机 fail-closed，无能力主机滚动降级。
+    assert_atomic_protection_gate(db, plan_id, list(device_ids))
 
     disabled = _check_legacy_aee_script_refs(steps)
     if disabled:
@@ -1494,10 +1547,13 @@ def dispatch_plan_sync(
     root_plan_run_id: int | None = None,
     chain_index: int | None = None,
 ) -> PlanRun:
-    """ADR-0026 — Sync prepare for SCHEDULE / CHAIN trigger paths.
+    """ADR-0026 — Sync prepare for SCHEDULE / CHAIN / AI trigger paths.
 
     Creates a ``QUEUED`` PlanRun; the admission pump materialises jobs
     asynchronously.  Callers receive the queued row immediately.
+
+    Atomic-protection gate is enforced inside ``prepare_plan_run`` (B12-U11 /
+    #4206 C16); this wrapper must not bypass that path.
     """
     merged_run_ctx = dict(run_context or {})
     if not merged_run_ctx.get("dispatch_state"):
