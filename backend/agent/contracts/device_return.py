@@ -175,29 +175,40 @@ ONBOARDED: dict[str, Any] = {
         ),
         # 解除脚本与最低版本
         "disarm_script": "powercycle_disarm",
-        "disarm_min_version": "1.0.8",
+        "disarm_min_version": "1.0.12",
         "finish_script": "powercycle_finish",
         "finish_min_version": "1.1.0",
         # 探针模式（脚本参数 mode）
         "probe_modes": ("probe", "disarm"),
-        # #3723 v1.7.12 / #3730 6331107188: exact verified combinations.
+        # #3723 v1.7.12 / #3730 6331107188 + #4254: exact verified combinations.
         "verified_device_classes": [
+            *[
+                {
+                    "platform": "MTK", "model": model, "permission_model": permission,
+                    "autotesttool_apk_sha256": apk,
+                    "script_name": "powercycle_disarm", "script_version": "1.0.8",
+                    "package_sha256": "98cc16f82fa6c56fe24f37151958f4ad3efd2f5983b1bba36f9340d95cd4a557",
+                    "report_ref": [
+                        "https://github.com/DUElost/stability-test-platform/pull/3747#issuecomment-6312583571",
+                        "docs/notes/feature/2026-10-21-b6-u5-realdevice-108.md",
+                        "https://github.com/DUElost/stability-test-platform/issues/3730#issuecomment-6320738260",
+                    ],
+                }
+                for model, apk in (
+                    ("MLD_LX2", "f275e1f233e3ac7485469406b3e35a2cf58be0fec0d7e9d60184f180db8a2929"),
+                    ("MLD_LX3", "582964aff036cb8785248cd3a149cbf73f13f88bddc51a80c8605b458399e977"),
+                )
+                for permission in ("root", "non-root")
+            ],
             {
-                "platform": "MTK", "model": model, "permission_model": permission,
-                "autotesttool_apk_sha256": apk,
-                "script_name": "powercycle_disarm", "script_version": "1.0.8",
-                "package_sha256": "98cc16f82fa6c56fe24f37151958f4ad3efd2f5983b1bba36f9340d95cd4a557",
+                "platform": "UNISOC", "model": "P532AA", "permission_model": "root",
+                "autotesttool_apk_sha256": "e88d013db3276b11ffff58fb64ac20f7592ec283a610bc329215fa7f45c9e7ef",
+                "script_name": "powercycle_disarm", "script_version": "1.0.12",
+                "package_sha256": "038c47371010b945d0e4aa0e1849c1fa868086e66a858caf05e66d4456d05100",
                 "report_ref": [
-                    "https://github.com/DUElost/stability-test-platform/pull/3747#issuecomment-6312583571",
-                    "docs/notes/feature/2026-10-21-b6-u5-realdevice-108.md",
-                    "https://github.com/DUElost/stability-test-platform/issues/3730#issuecomment-6320738260",
+                    "https://github.com/DUElost/stability-test-platform/issues/4254#issuecomment-7303094421",
                 ],
-            }
-            for model, apk in (
-                ("MLD_LX2", "f275e1f233e3ac7485469406b3e35a2cf58be0fec0d7e9d60184f180db8a2929"),
-                ("MLD_LX3", "582964aff036cb8785248cd3a149cbf73f13f88bddc51a80c8605b458399e977"),
-            )
-            for permission in ("root", "non-root")
+            },
         ],
         # 解除预算秒数（默认参数下的墙钟下限，便于运维阅读）
         "disarm_budget_seconds": 660,
