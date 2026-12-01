@@ -1,5 +1,8 @@
 # Agent Note: OperationScheduler 轮询保序修复（#4276 方向 C）
 
+Status: implemented
+Class: bug-fix
+
 ## Decision
 
 1. 在 `OperationScheduler.acquire()` 新增可选参数 `poll_interval` 与 `on_poll` 回调：当传入 `on_poll` 时，等待线程在每个 `poll_interval` 切片唤醒并执行 `on_poll()` 检查，**同时保留 `device_id` 在 `_waiters` OrderedDict 中的原始 FIFO 排位**，不再每 5 秒出队再重新插回队尾。
