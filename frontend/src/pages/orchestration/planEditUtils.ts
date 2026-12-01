@@ -89,6 +89,11 @@ export function rebuildLifecycleFromPlan(plan: Plan): PipelineDef {
       // buildStepsForApi 不发回去，打开 Plan 点一次保存就把它清成 NULL。
       // 只在有值时写键，保持无停滞钟的 Plan 的 snapshot() 结果不变（脏检查依赖它）。
       ...(s.stall_seconds != null ? { stall_seconds: s.stall_seconds } : {}),
+      // B12-U9：原子组同规则——后端已返回的组名/履约标记必须读回 lifecycle，
+      // 否则「打开 Plan → 保存」整体替换会把刷机临界区保护静默清掉。
+      // 只在已配置时写键，保持无原子组 Plan 的 snapshot() 脏检查稳定。
+      ...(s.atomic_group ? { atomic_group: s.atomic_group } : {}),
+      ...(s.skip_satisfies_delivery ? { skip_satisfies_delivery: true } : {}),
     };
     if (s.stage === 'init') init.push(stepDef);
     else if (s.stage === 'patrol') patrol.push(stepDef);
@@ -267,6 +272,10 @@ export function buildStepsForApi(lifecycle: PipelineDef): PlanStepCreate[] {
         // #508 步骤级 params：空对象不写键，避免既有 Plan 保存后多出
         // ``params: {}``（后端 NULL 语义 = 纯 default_params）。
         ...(s.params && Object.keys(s.params).length > 0 ? { params: s.params } : {}),
+        // B12-U9：原子组必须发回后端；未配置时不写键（后端缺省=false/NULL），
+        // 与后端 apply_atomic_step_fields 的「未写=未配置」语义一致。
+        ...(s.atomic_group ? { atomic_group: s.atomic_group } : {}),
+        ...(s.skip_satisfies_delivery ? { skip_satisfies_delivery: true } : {}),
         retry: s.retry ?? 0,
         enabled: s.enabled !== false,
       });
@@ -376,6 +385,10 @@ function normalizeTemplateSteps(steps: PipelineStep[] | undefined, phase: Pipeli
     params: step.params ? (structuredClone(step.params) as Record<string, unknown>) : {},
     ...(step.timeout_seconds != null ? { timeout_seconds: step.timeout_seconds } : {}),
     ...(step.stall_seconds != null ? { stall_seconds: step.stall_seconds } : {}),
+    // B12-U9：模板自带的原子组/履约标记必须进入草稿，否则「应用模板 → 保存」
+    // 第一步就丢组，后续派发硬闸（atomic_protection_lost）也无从满足。
+    ...(step.atomic_group ? { atomic_group: step.atomic_group } : {}),
+    ...(step.skip_satisfies_delivery ? { skip_satisfies_delivery: true } : {}),
     retry: step.retry ?? 0,
     enabled: step.enabled !== false,
   }));
