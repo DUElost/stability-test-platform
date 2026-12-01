@@ -24,6 +24,7 @@ from backend.agent.critical_section import (
 )
 from backend.agent.pipeline_engine import StepResult
 from backend.agent.tests.test_b12_u5_critical_section_4206 import _FakeHttp, _engine
+from backend.agent.tests.test_flash_firmware_unisoc import _patch_advancing_clock
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = REPO / "backend" / "agent" / "scripts"
@@ -741,7 +742,7 @@ def test_c11_unisoc_adb_root_only_after_enter_and_zero_root_on_deny_or_disconnec
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="1\n", stderr="")
 
     dev = _FakeAdbDev()
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    _patch_advancing_clock(monkeypatch, mod)
     monkeypatch.setattr(mod, "_load_firmware_cache_api",
                         lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None, None))
     monkeypatch.setattr(mod, "resolve_fastboot", lambda: "fastboot")
@@ -896,7 +897,7 @@ def test_c11_exit_socket_oserror_does_not_abort_cleanup_or_invert_success(
 )
 def test_c11_3_real_execute_step_reproduces_u5_oobe_skip_abort_contract():
     """C11.3 real-code reproducer: mixed Plan ordinary abort with real _run_lifecycle_steps."""
-    from backend.agent.pipeline_engine import OperationScheduler
+    from backend.agent.operation_scheduler import OperationScheduler
 
     engine = _engine()
     engine._scheduler = OperationScheduler()

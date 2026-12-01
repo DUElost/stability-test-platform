@@ -112,6 +112,14 @@ Class: feature
     服务/调度/集成测试）→ `80 passed`；
   - `STP_GATE_BASE_REF=origin/main .venv/bin/python scripts/run_gates.py check:quick`
     → `[OK] check:quick (16 gates)`。
+- CI 返修（rebase 至 `origin/main` `164c9d91e`）：Unisoc `adb root` 流级用例改用
+  `_patch_advancing_clock` 推进假时钟；C11.3 复现用例从
+  `backend.agent.operation_scheduler` 导入 `OperationScheduler`。脚本树未改，
+  manifest sha 未动。`pytest tests/test_agent_clock_stub_guard_3202.py
+  tests/test_cross_package_import_symbols.py
+  backend/agent/tests/test_flash_critical_section_u6_4206.py` →
+  `50 passed, 1 xfailed`；`check_script_packages.py` /
+  `check_tool_manifest.py --base origin/main` / `check:quick` → OK。
 
 ## Revisit
 
