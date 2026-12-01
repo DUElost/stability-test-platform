@@ -429,3 +429,109 @@ def complete_run(
 ) -> None:
     """Backward-compatible alias for job terminal reporting."""
     complete_job(api_url, run_id, payload, fencing_token=fencing_token, local_db=local_db)
+
+
+class UsbnetCooldownError(RuntimeError):
+    """Control plane returned 503 USBNET_EGRESS_COOLDOWN."""
+
+    def __init__(self, retry_after_seconds: int = 30, message: str = "egress cooldown") -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
+class UsbnetSessionRejectedError(RuntimeError):
+    """Control plane rejected grant-renew with 409/410 (session ended or mismatched)."""
+
+    def __init__(self, status_code: int, message: str = "session rejected") -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def _agent_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    secret = os.getenv("AGENT_SECRET", "")
+    if secret:
+        headers["x-agent-secret"] = secret
+    return headers
+
+
+def renew_usbnet_grant(
+    api_url: str,
+    session_id: int,
+    *,
+    host_id: str,
+    generation: int,
+    usb_devpath: str,
+    min_allowed_iat_by_egress: Optional[Dict[str, int]] = None,
+    timeout: int = 10,
+) -> Dict[str, Any]:
+    """Call POST /api/v1/agent/network-sessions/{session_id}/grant-renew."""
+    body: Dict[str, Any] = {
+        "host_id": str(host_id),
+        "generation": int(generation),
+        "usb_devpath": str(usb_devpath),
+    }
+    if min_allowed_iat_by_egress is not None:
+        body["min_allowed_iat_by_egress"] = dict(min_allowed_iat_by_egress)
+    resp = requests.post(
+        f"{api_url}/api/v1/agent/network-sessions/{int(session_id)}/grant-renew",
+        json=body,
+        headers=_agent_headers(),
+        timeout=timeout,
+    )
+    if resp.status_code in (409, 410):
+        raise UsbnetSessionRejectedError(resp.status_code, resp.text[:300])
+    if resp.status_code == 503:
+        retry_after = 30
+        try:
+            retry_after = int(resp.headers.get("Retry-After") or 30)
+        except (TypeError, ValueError):
+            pass
+        raise UsbnetCooldownError(retry_after, resp.text[:300])
+    resp.raise_for_status()
+    payload = resp.json()
+    return dict(payload.get("data") if isinstance(payload, dict) and "data" in payload else payload)
+
+
+def report_manual_network_release(
+    api_url: str,
+    session_id: int,
+    *,
+    host_id: str,
+    generation: int,
+    confirmed: bool,
+    evidence: Optional[Dict[str, Any]] = None,
+    error_message: Optional[str] = None,
+) -> None:
+    """Report manual wifi/usb_net release confirmation or failure to control plane."""
+    body: Dict[str, Any] = {
+        "host_id": str(host_id),
+        "generation": int(generation),
+        "confirmed": bool(confirmed),
+    }
+    if evidence is not None:
+        body["evidence"] = dict(evidence)
+    if error_message:
+        body["error_message"] = str(error_message)[:512]
+    _post_with_retry(
+        f"{api_url}/api/v1/agent/network-sessions/{int(session_id)}/release-report",
+        body,
+        context=f"manual_network_release:{session_id}",
+        definitive_statuses=(409, 410, 422),
+    )
+
+
+def ack_usbnet_revoke(
+    api_url: str,
+    session_id: int,
+    *,
+    host_id: str,
+    generation: int,
+) -> None:
+    """Acknowledge completion of ``usbnet-revoke`` for an overridden session."""
+    _post_with_retry(
+        f"{api_url}/api/v1/agent/network-sessions/{int(session_id)}/revoke-ack",
+        {"host_id": str(host_id), "generation": int(generation)},
+        context=f"usbnet_revoke_ack:{session_id}",
+        definitive_statuses=(409, 410, 422),
+    )

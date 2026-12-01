@@ -249,9 +249,8 @@ ONBOARDED: dict[str, Any] = {
         "disarm_min_version": "1.0.0",
         "probe_modes": ("probe", "disarm"),
         "verified_device_classes": [],
-        # U2 registers usb_net in ONBOARDED (ADR-0066 D4.4 / B13 U2); U4 enables
-        # Agent init_check once teardown_network@1.0.0 & host opt-in capability land.
-        "init_check_enabled": False,
+        # ADR-0066 D4.4 / B13 U4：teardown_network@1.0.0 随本单元落地后开启 init_check。
+        "init_check_enabled": True,
         "disarm_budget_seconds": _usbnet_disarm_min_wall(None),
         "min_wall_clock_seconds": {"teardown_network": _usbnet_disarm_min_wall},
     },
