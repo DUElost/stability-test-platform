@@ -21,7 +21,9 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +93,8 @@ class OperationPermit:
 class OperationScheduler:
     """Per-host singleton; a single instance gate-keeps ALL concurrent script
     operations on this host regardless of which PlanRun or Job owns them."""
+
+    _supports_on_poll = True
 
     def __init__(
         self,
@@ -171,12 +175,25 @@ class OperationScheduler:
         self.set_max_concurrent(value)
         return value
 
-    def acquire(self, device_id: int, timeout: float | None = None) -> OperationPermit:
+    def acquire(
+        self,
+        device_id: int,
+        timeout: float | None = None,
+        *,
+        poll_interval: float | None = None,
+        on_poll: Callable[[], None] | None = None,
+    ) -> OperationPermit:
         """Block until a permit is available or timeout / abort / shutdown.
 
         Returns an ``OperationPermit`` context manager. Raises
         ``PermitDenied`` on abort (waiter event set by cancel()), shutdown,
         or timeout.
+
+        When ``on_poll`` is supplied, ``event.wait`` wakes at ``poll_interval``
+        slices (default 5.0s) and invokes ``on_poll()`` without removing
+        ``device_id`` from ``_waiters``, preserving true FIFO queue order
+        across long waits (#4276). Raising from ``on_poll()`` cancels the
+        wait, removes/releases any concurrent handoff, and re-raises.
 
         Per-device fairness: ``cancel_device(device_id)`` only wakes that
         specific waiter; ``shutdown()`` wakes all.
@@ -212,23 +229,67 @@ class OperationScheduler:
 
         # Wait outside the lock so releases can wake us.
         assert event is not None
-        signaled = event.wait(timeout=timeout)
-        # The waker accounts for a slot before setting the event. Resolve the
-        # timeout/promote/cancel race under the scheduler lock; an event.is_set
-        # check outside the lock could miss a concurrent promotion and leak
-        # the reserved slot.
-        timed_out = False
-        if not signaled:
-            with self._lock:
-                if (
-                    device_id not in self._pending_handoff
-                    and device_id not in self._cancelled
-                    and not self._shutdown
-                ):
-                    self._waiters.pop(device_id, None)
-                    timed_out = True
-        if timed_out:
-            raise PermitWaitTimeout(f"permit wait timed out after {timeout}s")
+        if on_poll is None:
+            signaled = event.wait(timeout=timeout)
+            # The waker accounts for a slot before setting the event. Resolve
+            # the timeout/promote/cancel race under the scheduler lock; an
+            # event.is_set check outside the lock could miss a concurrent
+            # promotion and leak the reserved slot.
+            timed_out = False
+            if not signaled:
+                with self._lock:
+                    if (
+                        device_id not in self._pending_handoff
+                        and device_id not in self._cancelled
+                        and not self._shutdown
+                    ):
+                        self._waiters.pop(device_id, None)
+                        timed_out = True
+            if timed_out:
+                raise PermitWaitTimeout(f"permit wait timed out after {timeout}s")
+        else:
+            slice_seconds = 5.0 if poll_interval is None else max(0.01, float(poll_interval))
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+            while True:
+                wait_for = slice_seconds
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = False
+                        with self._lock:
+                            if (
+                                device_id not in self._pending_handoff
+                                and device_id not in self._cancelled
+                                and not self._shutdown
+                            ):
+                                self._waiters.pop(device_id, None)
+                                timed_out = True
+                        if timed_out:
+                            raise PermitWaitTimeout(
+                                f"permit wait timed out after {timeout}s"
+                            )
+                        break
+                    wait_for = min(wait_for, remaining)
+                if event.wait(timeout=wait_for):
+                    break
+                with self._lock:
+                    already_woken = (
+                        device_id in self._pending_handoff
+                        or device_id in self._cancelled
+                        or self._shutdown
+                    )
+                if already_woken:
+                    break
+                try:
+                    on_poll()
+                except BaseException:
+                    with self._lock:
+                        self._waiters.pop(device_id, None)
+                        if device_id in self._pending_handoff:
+                            self._release_pending_handoff_locked(device_id)
+                            self._wake_one_locked()
+                        self._cancelled.discard(device_id)
+                    raise
 
         shutdown = False
         cancelled = False
