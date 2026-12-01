@@ -1,7 +1,7 @@
 # 执行协议契约（Execution Protocol）
 
-> **最后更新**：2026-10-26（B6 激活后的执行与设备归还协议）
-> **关联**：主链路概览见 [`01-execution-pipeline.md`](./01-execution-pipeline.md)；实现见近期 migration `c8d9e0f1a2b3`、preflight `backend/scripts/migration/preflight_execution_protocol.py`；abort 时钟主体见 [`ADR-0043`](../adr/ADR-0043-abort-grace-subject-alignment.md)。
+> **最后更新**：2026-11-30（ADR-0065 / B12：`FinishingGuard` 与刷机临界区协议）
+> **关联**：主链路概览见 [`01-execution-pipeline.md`](./01-execution-pipeline.md)；实现见近期 migration `c8d9e0f1a2b3`、preflight `backend/scripts/migration/preflight_execution_protocol.py`；abort 时钟主体见 [`ADR-0043`](../adr/ADR-0043-abort-grace-subject-alignment.md)；收尾护盾与临界区见 [`ADR-0065`](../adr/ADR-0065-graceful-abort-critical-section-and-finishing-projection.md)。
 
 本文记录 **PlanRun / Job / Agent** 的硬契约：状态机边界、abort、claim 门禁、snapshot 派发与 schema 约束。产品叙述级流程仍以 `01` 为准。
 
@@ -390,6 +390,78 @@ Agent 发现旧控制面不支持阶段协议时沿用 v1.0 执行行为，记�
 `backend/agent/pipeline_engine.py::PipelineEngine._begin_disarm_tail`、`_refresh_disarm_guard`；
 `backend/agent/device_return.py::run_init_checks`、`ReturnDebtConsumer.receive`。
 依据：ADR-0061 D8 第 8 条、D6 第 1 条；#3723 §3.5 v1.7.15、§5。
+
+---
+
+## 10. ADR-0065 收尾护盾与刷机临界区
+
+以下各条均为要求。执行者包括控制面、Agent 与声明了 `critical_section_guard` 的刷机脚本。
+
+### 10.1 `FinishingGuard` 双类型语义
+
+1. 控制面必须把有界收尾护盾统一承载为 `FinishingGuard`，且 `kind` 只允许
+   `teardown_disarm`（A 类，后置解除）或 `atomic_commit`（B 类，不可中断临界区）。
+2. 控制面必须把 Job 持久化 `status` 保持为 `RUNNING`；`finishing` 只作为只读 UI 投影，
+   任何人不得新增持久化 `PlanRun.status` / `JobInstance.status` 枚举值。
+3. 控制面与 Agent 必须把 `force=true` 视为覆盖普通护盾的强杀强度；任何人不得把旧版
+   Agent 对 `force=true` 的拒绝伪装成强杀成功。
+
+### 10.2 两阶段许可与 UDS 握手
+
+1. Agent 必须在脚本首次不可逆硬件写入之前完成控制面两阶段握手：`pre_register` 成功后，
+   再调用 `activate_permit`；本地租约/宿主心跳/预算余量不足时，Agent 必须拒绝向脚本
+   写出 `grant`。
+2. Agent 必须通过 Unix 域套接字向脚本提供同步门控，并以 `\n` 定界 JSON 行协议交换
+   `enter` → `grant`/`deny` 与 `exit` → `ack`；脚本侧客户端不得把 EOF 半帧、非 JSON 或
+   `request_id` 不匹配的响应当作 `grant`。
+3. 当 Job 已协商 `atomic_commit` 且步骤需要临界区时，Agent 必须向子进程同时注入
+   `STP_CRITICAL_SECTION_SOCK` 与 `STP_CRITICAL_SECTION_REQUIRED=1`。
+4. 声明了 `critical_section_guard` 的脚本在 `STP_CRITICAL_SECTION_REQUIRED=1` 时必须
+   阻塞等待 `grant`；脚本在收到 `deny`、套接字不可达、半帧或 `request_id` 不匹配时，
+   必须零硬件写操作并以失败退出。
+5. 脚本必须在持有宿主机刷机独占锁之后、第一次不可逆设备重启/进下载模式/端口写入之前
+   发起 `enter`；脚本不得在固件缓存准备、`lock-wait`、`dry_run` 或只读预检之前发起
+   `enter`。
+6. 脚本在硬件刷写及必要烧录后校验完成后必须发送 UDS `{"op":"exit","request_id":...}`；
+   若烧写已成功而 `exit` 时套接字断开，脚本必须记录日志且不得把已成功烧写改判失败。
+7. 刷机脚本在发起 `enter` 时不得自行上报 `step_timeout_seconds`，脚本必须省略该字段或传 `None`。
+8. 控制面在 `step_timeout_seconds` 为 `None` 时必须从冻结 `plan_snapshot` 成员的 `timeout_seconds` 取数，控制面必须以该冻结值计算临界区预算。
+
+### 10.3 `atomic_group` 与 `skip_satisfies_delivery`
+
+1. 实施者必须在刷机模板的 `lifecycle.init` 中为刷机步骤与紧随其后的 `oobe_skip` 标注
+   同一 `atomic_group`；实施者不得把前置 `check_device` / `flash_preflight_*` 默认吞入
+   `atomic_group`。
+2. Agent 必须把 `atomic_group` 内返回 `skipped=true` 且未声明 `skip_satisfies_delivery=true`
+   （或缺目标版本证据）的步骤判定为原子交付失败。
+3. `oobe_skip` 默认不得设置 `skip_satisfies_delivery=true`；目标版本交付证据必须由主刷机
+   步骤提供。
+
+### 10.4 混合 Plan 排空与 `flash_integrity` 欠账
+
+1. 对混合 Plan（`atomic_group` 之后仍有 `patrol` 等非原子阶段），Agent 在临界区已获批后
+   收到普通 `abort` 时，必须先完成本机 `atomic_group`，再跳过 `patrol`，推进屏障并执行
+   `teardown_disarm`（若有足迹），最终上报 `ABORTED` 且 `atomic_group_completed=true`。
+2. 控制面必须在批准 `critical_section_enter` 预登记的同一事务内持久化
+   `obligation_kind="flash_integrity"` 欠账；控制面在未取得完整 `atomic_group_evidence`
+   时不得关闭该欠账，也不得绕过同机既有 B6 欠账提前释放设备。
+
+### 10.5 旧 Agent 滚动降级与 `force=true`
+
+1. 当 Job 未协商 `atomic_commit`（脚本未声明 `critical_section_guard`、旧版 Agent 或旧版
+   控制面）时，控制面与 Agent 必须退化为无临界区保护的现行 `abort` 行为，且不得伪造保护窗。
+2. 脚本发布者不得把 `atomic_commit` 写入 `requires_agent_capabilities`；脚本必须在缺少
+   `STP_CRITICAL_SECTION_REQUIRED=1` 时按无护盾旧兼容路径继续运行。
+3. 控制面在下发给未协商 `atomic_commit` 的旧版 Agent 的响应副本中，必须剥离
+   `atomic_group` 与 `skip_satisfies_delivery` 键，且不得改写库内持久化 `pipeline_def` /
+   `plan_snapshot`。
+4. 前端与控制面必须把 `force=true` 作为显式二次确认后的强杀；旧版 Agent 主机必须出现在
+   `force_unsupported_hosts`，任何人不得把这些主机报成强杀成功。
+
+代码入口：`backend/agent/critical_section.py`；`backend/agent/pipeline_engine.py` 环境注入与
+排空分支；刷机脚本族 `flash_firmware_unisoc_bsl@1.0.11`、`flash_firmware_unisoc@1.0.8`、
+`flash_firmware@1.4.7` 与模板 `flash_unisoc_bsl.json` / `flash_unisoc.json`。
+依据：ADR-0065 D3.4–D3.5、D3.10、D3.14–D3.16、D3.23、D3.26、D5.1–D5.6；#4206 v2.0 U6。
 
 ---
 

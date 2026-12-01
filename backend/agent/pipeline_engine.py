@@ -1885,44 +1885,75 @@ class PipelineEngine:
         if tail is not None:
             tail["queue_started_monotonic"] = queue_started
 
+        class _PermitWaitStop(Exception):
+            """Internal signal from on_poll to stop waiting without popping before abort."""
+
+        def _poll_wait_guard() -> None:
+            nonlocal tail, wait_deadline
+            if tail is not None:
+                self._refresh_disarm_guard()
+                tail = self._disarm_tail
+                wait_deadline = (
+                    min(wait_deadline, tail["deadline"])
+                    if tail is not None
+                    else legacy_wait_deadline
+                )
+                if disarm_step:
+                    self._publish_disarm_phase(step, "queue")
+            if wait_deadline is not None and (wait_deadline - time.monotonic()) <= 0:
+                self._last_step_error = "incomplete:permit_wait_exhausted"
+                if disarm_step:
+                    self._record_disarm_for_step(
+                        step,
+                        started=False,
+                        incomplete=True,
+                    )
+                raise _PermitWaitStop()
+            if phase == "teardown":
+                return
+            if self._is_lock_lost() or self._canceled:
+                raise _PermitWaitStop()
+            if self._is_aborted is not None and self._is_aborted():
+                if self._atomic_drain_active():
+                    return
+                raise _PermitWaitStop()
+
         self._update_execution_state("WAITING_EXECUTION_SLOT")
         permit = None
+        supports_on_poll = getattr(scheduler, "_supports_on_poll", False) is True
         try:
             while True:
-                if tail is not None:
-                    self._refresh_disarm_guard()
-                    tail = self._disarm_tail
-                    wait_deadline = min(wait_deadline, tail["deadline"]) if tail is not None else legacy_wait_deadline
-                    if disarm_step:
-                        self._publish_disarm_phase(step, "queue")
                 try:
-                    acquire_timeout = 5.0
-                    if wait_deadline is not None:
-                        remaining = wait_deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._last_step_error = "incomplete:permit_wait_exhausted"
-                            if disarm_step:
-                                self._record_disarm_for_step(
-                                    step,
-                                    started=False,
-                                    incomplete=True,
-                                )
-                            return False
-                        acquire_timeout = min(5.0, max(0.05, remaining))
-                    permit = scheduler.acquire(device_id, timeout=acquire_timeout)
+                    _poll_wait_guard()
+                    if supports_on_poll:
+                        wait_timeout = (
+                            max(0.05, wait_deadline - time.monotonic())
+                            if wait_deadline is not None
+                            else None
+                        )
+                        poll_slice = (
+                            min(5.0, wait_timeout)
+                            if wait_timeout is not None
+                            else 5.0
+                        )
+                        permit = scheduler.acquire(
+                            device_id,
+                            timeout=wait_timeout,
+                            poll_interval=poll_slice,
+                            on_poll=_poll_wait_guard,
+                        )
+                    else:
+                        acquire_timeout = 5.0
+                        if wait_deadline is not None:
+                            acquire_timeout = min(
+                                5.0, max(0.05, wait_deadline - time.monotonic())
+                            )
+                        permit = scheduler.acquire(device_id, timeout=acquire_timeout)
                     break
+                except _PermitWaitStop:
+                    return False
                 except PermitWaitTimeout:
-                    if phase == "teardown":
-                        # Keep waiting — cancel / lease-lost must not drop queued disarm.
-                        continue
-                    if self._is_lock_lost() or self._canceled:
-                        return False
-                    if self._is_aborted is not None and self._is_aborted():
-                        if self._atomic_drain_active():
-                            continue
-                        return False
-                    if self._canceled and self._atomic_drain_active():
-                        continue
+                    continue
                 except SchedulerShutdown as exc:
                     # R1: SchedulerShutdown alone ends immediately as incomplete.
                     self._canceled = True
