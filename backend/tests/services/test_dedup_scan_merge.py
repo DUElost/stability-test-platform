@@ -689,44 +689,70 @@ def test_run_merge_all_platforms_publishes_and_registers_partitioned_uris(
     merge_root = tool_dir / "merge_result"
 
     watermark = datetime.now(timezone.utc) - timedelta(hours=1)
-    db_session.add_all([
-        PlanRunArtifact(
-            plan_run_id=run_id, host_id="host-a",
-            storage_uri=str(center / "dedup" / str(run_id) / "scan" / "mtk" / "pr-a_org.xls"),
+    org_uris = {}
+    for platform, host, name in (
+        ("mtk", "host-a", "pr-a_org.xls"), ("unisoc", "host-b", "pr-b_org.xls"),
+    ):
+        org_path = center / "dedup" / str(run_id) / "scan" / platform / name
+        org_path.parent.mkdir(parents=True, exist_ok=True)
+        wb0 = xlwt.Workbook()
+        ws0 = wb0.add_sheet("S")
+        ws0.write(0, 0, "Path")
+        ws0.write(1, 0, "/mnt/hdd/aee_events/.stp-scan/pr-x/F/S/aee_exp/"
+                        "2026_0916_000000_000_db.00.NE/main.dbg")
+        wb0.save(str(org_path))
+        org_uris[platform] = str(org_path)
+        db_session.add(PlanRunArtifact(
+            plan_run_id=run_id, host_id=host,
+            storage_uri=str(org_path),
             artifact_type=ds.ARTIFACT_TYPE_SCAN, size_bytes=1, created_at=watermark,
-        ),
-        PlanRunArtifact(
-            plan_run_id=run_id, host_id="host-b",
-            storage_uri=str(center / "dedup" / str(run_id) / "scan" / "unisoc" / "pr-b_org.xls"),
-            artifact_type=ds.ARTIFACT_TYPE_SCAN, size_bytes=1, created_at=watermark,
-        ),
-    ])
+        ))
     db_session.commit()
 
+    gt_script = tool_dir / "scan_result.py"
+    gt_script.write_text("# fake gt", encoding="utf-8")
+    gt_tool = {"python": "python", "script": str(gt_script)}
+    seen_argv: list[list[str]] = []
+    seen_listfiles: list[str] = []
+
     def fake_run(argv, **_kwargs):
-        # 工具固定写 cwd/merge_result/{ts}/：按本轮下发的清单区分是哪个平台的产出。
-        listfile = Path(argv[argv.index("-merge_files_list") + 1])
-        platform = "unisoc" if "/unisoc/" in listfile.read_text(encoding="utf-8") else "mtk"
-        out = merge_root / f"2026_09_16_10_00_00_{platform}"
-        out.mkdir(parents=True, exist_ok=True)
+        seen_argv.append(list(argv))
         wb = xlwt.Workbook()
         ws = wb.add_sheet("S")
         ws.write(0, 0, "Path")
         ws.write(1, 0, "/mnt/hdd/aee_events/.stp-scan/pr-x/F/S/aee_exp/"
                        "2026_0916_000000_000_db.00.NE/main.dbg")
-        wb.save(str(out / "Result_MergeFiles.xls"))
         proc = MagicMock()
         proc.returncode = 0
         proc.stderr = ""
         proc.stdout = ""
+        if "-d" in argv:
+            # UNISOC：GT 在 -d 暂存目录内产出合并 xls（ADR-0032 D11）。
+            staging = Path(argv[argv.index("-d") + 1])
+            wb.save(str(staging / "scan_result_org.xls"))
+            return proc
+        # MTK 工具固定写 cwd/merge_result/{ts}/；清单在调用方 finally 里会被删，先存内容。
+        listfile = Path(argv[argv.index("-merge_files_list") + 1])
+        seen_listfiles.append(listfile.read_text(encoding="utf-8"))
+        out = merge_root / "2026_09_16_10_00_00_mtk"
+        out.mkdir(parents=True, exist_ok=True)
+        wb.save(str(out / "Result_MergeFiles.xls"))
         return proc
 
     with patch.object(ds, "resolve_scan_tool", return_value=tool), \
+         patch.object(ds, "resolve_unisoc_merge_tool", return_value=gt_tool), \
          patch.object(ds, "scan_tool_supports_merge_files_list", return_value=True), \
          patch("backend.services.dedup_scan.subprocess.run", side_effect=fake_run):
         assert ds.run_merge_all_platforms_sync(
             run_id, round_started_at=watermark,
         ) == "ok"
+
+    # 平台分工钉死：MTK 只收到 mtk 清单；UNISOC 只走 -d、绝不带 MTK 参数。
+    gt_argv = next(a for a in seen_argv if "-d" in a)
+    assert "-merge_files_list" not in gt_argv
+    assert len(seen_listfiles) == 1
+    assert org_uris["mtk"] in seen_listfiles[0]
+    assert "/unisoc/" not in seen_listfiles[0]
 
     db_session.expire_all()
     uris = db_session.execute(
@@ -743,6 +769,163 @@ def test_run_merge_all_platforms_publishes_and_registers_partitioned_uris(
         assert scan_artifact_uri_platform(uri) == platform
     # 发布后本机中转照常删除（E-3：稳态下 merge_result/ 为空）。
     assert ds._merge_output_dir_names(merge_root) == set()
+
+
+def test_run_merge_sync_unisoc_skips_when_gt_not_configured(
+    db_session, sample_plan_run, monkeypatch,
+):
+    """ADR-0032 D11：UNISOC 工具未配置 → 跳过，且**不得**改走 MTK 工具解析。"""
+    monkeypatch.delenv("STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF", raising=False)
+    with patch.object(
+        ds, "resolve_scan_tool",
+        side_effect=AssertionError("unisoc must not resolve the MTK tool"),
+    ):
+        assert ds.run_merge_sync(sample_plan_run.id, platform="unisoc") == ""
+
+
+_FAKE_GT_SCRIPT = '''
+import sys
+from pathlib import Path
+
+import xlrd
+import xlwt
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    root = Path(argv[argv.index("-d") + 1])
+    groups: dict = {}
+    order: list = []
+    headers: list = []
+    for xls in sorted(root.glob("*_org.xls")):
+        book = xlrd.open_workbook(str(xls))
+        sheet = book.sheet_by_index(0)
+        headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
+        for r in range(1, sheet.nrows):
+            row = {headers[c]: sheet.cell_value(r, c) for c in range(sheet.ncols)}
+            key = (row.get("ExpClass"), row.get("Detail"))
+            if key not in groups:
+                groups[key] = dict(row)
+                groups[key]["Count"] = 0
+                groups[key]["DeviceCount"] = 0
+                order.append(key)
+            groups[key]["Count"] += int(float(row.get("Count") or 0))
+            groups[key]["DeviceCount"] += int(float(row.get("DeviceCount") or 0))
+    wb = xlwt.Workbook()
+    ws = wb.add_sheet("aeeexp")
+    for c, header in enumerate(headers):
+        ws.write(0, c, header)
+    for r, key in enumerate(order, start=1):
+        for c, header in enumerate(headers):
+            ws.write(r, c, groups[key].get(header, ""))
+    wb.save(str(root / "Result_ScanResult_org.xls"))
+
+
+main()
+'''
+
+
+def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
+    db_session, sample_plan_run, tmp_path, monkeypatch,
+):
+    """1750 同类回放（ADR-0032 D11 第 6 条）：跨两 host 的 Assert 同指纹行
+    经已发布 Scan-Result-GT ``-d`` 归并后必须保留——终表 Assert 恰 1 条、
+    Count 合计 572、DeviceCount 合计 9；MTK 工具（终表 Assert 0 条）不得参与。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    import xlrd
+    from sqlalchemy import select
+
+    from backend.models.plan_run_artifact import PlanRunArtifact
+    from backend.tests.script_package_site import Site
+
+    run_id = sample_plan_run.id
+    center = tmp_path / "center"
+    center.mkdir()
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(center))
+    # MTK 工具键刻意不配：UNISOC 成功即证明没有回落 MTK 链。
+    monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_PYTHON", raising=False)
+    monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", raising=False)
+
+    site = Site(tmp_path)
+    site.add(
+        "Scan-Result-GT", "2026.11.20", {"scan_result.py": _FAKE_GT_SCRIPT},
+        script="scan_result.py", kind="tool",
+    )
+    for key, value in site.env().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(
+        "STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF", "Scan-Result-GT/2026.11.20",
+    )
+    monkeypatch.setenv("STP_TOOLS_CACHE_ROOT", str(tmp_path / "tools_cache"))
+
+    assert_row = {
+        "ExpClass": "Assert", "ExpType": "assert",
+        "Detail": "Check failed: mNative == 1", "CurProcess": "system_server",
+        "Package": "android", "Path": "/agent/h/.stp-scan/e/aee_exp/db/main.dbg",
+    }
+    inputs = {
+        "host-a": [
+            dict(assert_row, Count=300, DeviceCount=5),
+            {"ExpClass": "NativeCrash", "Detail": "SIGSEGV in liba",
+             "Count": 3, "DeviceCount": 1},
+        ],
+        "host-b": [
+            dict(assert_row, Count=272, DeviceCount=4),
+            {"ExpClass": "JavaCrash", "Detail": "NPE in app",
+             "Count": 1, "DeviceCount": 1},
+        ],
+    }
+    watermark = datetime.now(timezone.utc) - timedelta(hours=1)
+    original_bytes: dict[str, bytes] = {}
+    for host, rows in inputs.items():
+        org_path = (
+            center / "dedup" / str(run_id) / "scan" / "unisoc" / f"{host}_org.xls"
+        )
+        ds.write_dedup_xls(org_path, rows)
+        original_bytes[host] = org_path.read_bytes()
+        db_session.add(PlanRunArtifact(
+            plan_run_id=run_id, host_id=host,
+            storage_uri=str(org_path),
+            artifact_type=ds.ARTIFACT_TYPE_SCAN,
+            size_bytes=org_path.stat().st_size, created_at=watermark,
+        ))
+    db_session.commit()
+
+    assert ds.run_merge_sync(
+        run_id, platform="unisoc", round_started_at=watermark,
+    ) == "ok"
+
+    # 中心原件未被改写（输入走暂存拷贝）。
+    for host, blob in original_bytes.items():
+        org_path = (
+            center / "dedup" / str(run_id) / "scan" / "unisoc" / f"{host}_org.xls"
+        )
+        assert org_path.read_bytes() == blob
+
+    merge_uris = db_session.execute(
+        select(PlanRunArtifact.storage_uri).where(
+            PlanRunArtifact.plan_run_id == run_id,
+            PlanRunArtifact.artifact_type == ds.ARTIFACT_TYPE_MERGE,
+        )
+    ).scalars().all()
+    assert merge_uris == [
+        str(center / "dedup" / str(run_id) / "merge" / "unisoc" / "Result_MergeFiles.xls")
+    ]
+
+    book = xlrd.open_workbook(merge_uris[0])
+    sheet = book.sheet_by_index(0)
+    headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
+    rows = [
+        {headers[c]: sheet.cell_value(r, c) for c in range(sheet.ncols)}
+        for r in range(1, sheet.nrows)
+    ]
+    assert len(rows) == 3
+    asserts = [r for r in rows if r["ExpClass"] == "Assert"]
+    assert len(asserts) == 1
+    assert int(float(asserts[0]["Count"])) == 572
+    assert int(float(asserts[0]["DeviceCount"])) == 9
 
 
 def test_scan_completeness_scopes_to_since_watermark(

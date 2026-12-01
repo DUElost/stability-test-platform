@@ -1,11 +1,16 @@
-"""控制面 dedup merge 防腐层（ADR-0033 Phase 2 选项 A）。
+"""控制面 dedup merge 防腐层（ADR-0033 / ADR-0032 v1.2 D11）。
 
-样板挂在 **B5**（控制面多 host ``-merge_files_list``），不挂 Scan-Result-GT（B2）。
-两平台共用同一 ``StartLogScanMergeEngine``（ADR-0032 D3）。
+按平台分引擎：MTK 走 ``StartLogScanMergeEngine``（``-merge_files_list``），
+UNISOC（含 ``CURRENT`` 分区）走 ``ScanResultGtMergeEngine``（已发布
+Scan-Result-GT 的 ``scan_result.py -d``）。
 """
 from __future__ import annotations
 
 from backend.services.dedup.base import DedupMergeEngine, MergeArgv
+from backend.services.dedup.scan_result_gt_merge import (
+    ScanResultGtMergeEngine,
+    resolve_unisoc_merge_tool,
+)
 from backend.services.dedup.start_log_scan_merge import (
     StartLogScanMergeEngine,
     get_control_plane_merge_engine,
@@ -15,7 +20,9 @@ from backend.services.dedup.start_log_scan_merge import (
 __all__ = [
     "DedupMergeEngine",
     "MergeArgv",
+    "ScanResultGtMergeEngine",
     "StartLogScanMergeEngine",
     "get_control_plane_merge_engine",
     "reset_merge_capability_cache_for_tests",
+    "resolve_unisoc_merge_tool",
 ]
