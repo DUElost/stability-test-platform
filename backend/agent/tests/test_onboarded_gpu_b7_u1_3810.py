@@ -134,7 +134,7 @@ def test_init_checks_run_registered_gpu_and_no_unonboarded_family(monkeypatch, r
     monkeypatch.setattr(engine, "_report_step_trace_mq", MagicMock())
     result = engine.execute({"lifecycle": {"init": [], "teardown": []}})
     assert result.success
-    assert calls == [("power-cycle", "probe"), ("gpu", "probe")]
+    assert calls == [("power-cycle", "probe"), ("gpu", "probe"), ("usb_net", "probe")]
     assert not result.metadata.get("disarm_results")
     step = agent_return.registered_step("gpu", "probe")
     assert step["action"] == "script:gpu_disarm" and step["version"] == "1.0.0"

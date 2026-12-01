@@ -1,5 +1,13 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
+v1.4.6（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补，顺延于 B12-U6 1.4.5 之后）：
+  - 在 `trigger_mode=vbus_cycle` 取锁后、首次 `usb-power off` 之前，增加本机
+    `usb_net` 残留切电前复核（不影响正常在线 ADB `0e8d:201c` 路径）：
+    ① 调用 `stp-agent-priv usbnet-status` 核验目标槽位物理口与设备序列号在宿主
+       网桥无残留绑定；② 若设备为 ADB `device` 态且 `sys.usb.state` 仍含
+       `rndis`/`ncm`，在 `adb reboot -p` 之前先 `svc usb setFunctions` 切回纯
+       `adb` 并回读确认，失败则立即止损不切电。
+
 v1.4.4（2026-11-23 / #4086 U4 / ADR-0064 D4）：接入 Agent L1 `ensure_firmware`
 （profile=`mtk`）。四段次序：① 零设备访问启动自检 `FIRMWARE_CACHE_API_VERSION==1`；
 ② 保留固件目标解析、V5/V6、`skip_if_current`、取锁前遗留门控恢复（不改 ADR-0063
@@ -2658,6 +2666,105 @@ def _vbus_adb_power_off(serial: str, adb_path: str, gate_port: str, timeout: int
     return report
 
 
+def _vbus_check_usbnet_clear(
+    serial: str,
+    target_port: str,
+    adb_path: str,
+    *,
+    needs_adb_poweroff: bool,
+    usbnet_unverified: bool = False,
+) -> "tuple[bool, dict, str | None]":
+    """ADR-0063 D3.11 / ADR-0066 D4.5: pre-power-off host bridge & device gadget check.
+
+    Runs inside host flash lock before ``adb reboot -p`` / ``usb-power off``:
+    1) Check ``stp-agent-priv usbnet-status`` has zero active binding matching
+       ``target_port`` or ``serial`` (unless host disables usb_net).
+    2) For ADB ``device`` targets, read ``sys.usb.state``; if ``rndis``/``ncm``
+       remains, reset ``svc usb setFunctions`` to pure ``adb`` and read back
+       confirmation before powering off. Normal ``0e8d:201c`` (``adb``) paths
+       are never mutated.
+    """
+    info: dict = {"checked": True, "usbnet_unverified": bool(usbnet_unverified)}
+    try:
+        argv = (
+            [_PRIV_WRAPPER, "usbnet-status"]
+            if os.geteuid() == 0
+            else ["sudo", "-n", _PRIV_WRAPPER, "usbnet-status"]
+        )
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = None
+        info["host_status_error"] = str(exc)[:160]
+        if usbnet_unverified:
+            return False, info, (
+                f"usbnet-status failed during unverified usb_net preflight: {info['host_status_error']}"
+            )
+
+    if proc is not None:
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0 and stdout.startswith("{"):
+            try:
+                status_doc = json.loads(stdout)
+            except ValueError:
+                status_doc = None
+            if isinstance(status_doc, dict):
+                for binding in status_doc.get("active_bindings") or []:
+                    if not isinstance(binding, dict):
+                        continue
+                    if (
+                        (target_port and binding.get("usb_devpath") == target_port)
+                        or (serial and binding.get("device_serial") == serial)
+                    ):
+                        info["residual_binding"] = binding
+                        return False, info, (
+                            f"host bridge still has active usb_net binding for "
+                            f"{serial} at {target_port}; refusing vbus power-off"
+                        )
+                info["host_bridge_clear"] = True
+            elif usbnet_unverified:
+                info["host_status_error"] = "invalid usbnet-status JSON output"
+                return False, info, "invalid usbnet-status JSON during unverified preflight"
+        else:
+            disabled_or_missing = (
+                "STP_USBNET_DISABLED" in stderr
+                or "STP_USBNET_DISABLED" in stdout
+                or "invalid choice" in stderr
+            )
+            info["host_status_rc"] = proc.returncode
+            if disabled_or_missing:
+                info["host_bridge_clear"] = True
+            elif usbnet_unverified:
+                info["host_status_error"] = stderr or stdout or f"rc={proc.returncode}"
+                return False, info, (
+                    f"usbnet-status check failed (rc={proc.returncode}): "
+                    f"{info['host_status_error']}"
+                )
+
+    if needs_adb_poweroff:
+        usb_state = (_adb_getprop("sys.usb.state", adb_path, serial, timeout=6) or "").strip().lower()
+        info["initial_usb_state"] = usb_state or None
+        if "rndis" in usb_state or "ncm" in usb_state:
+            rc, err_txt = _adb_shell_rc(serial, adb_path, ["svc", "usb", "setFunctions"], timeout=10)
+            info["reset_functions_rc"] = rc
+            if rc != 0:
+                return False, info, (
+                    f"failed to clear usb_net gadget on {serial} before power-off: {err_txt}"
+                )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if _adb_device_state(serial, adb_path) == "device":
+                    break
+                time.sleep(0.5)
+            after_state = (_adb_getprop("sys.usb.state", adb_path, serial, timeout=6) or "").strip().lower()
+            info["after_usb_state"] = after_state or None
+            if after_state != "adb":
+                return False, info, (
+                    f"device {serial} sys.usb.state={after_state!r} did not revert to pure adb before power-off"
+                )
+    return True, info, None
+
+
 def _priv_has_usb_power() -> bool:
     """wrapper `capabilities` 是否同时列出 usb-power 与 usb-power/expect-slot。
 
@@ -3418,6 +3525,26 @@ def main() -> None:
 
         try:
             for attempt in range(1, max_attempts + 1):
+                if vbus and attempt == 1:
+                    usbnet_unverified = _as_bool(
+                        _param_or_env(args, "usbnet_unverified", "STP_USBNET_RETURN_UNVERIFIED", ""),
+                        default=False,
+                    )
+                    un_ok, un_info, un_err = _vbus_check_usbnet_clear(
+                        serial,
+                        target_port,
+                        adb_path,
+                        needs_adb_poweroff=needs_adb_poweroff,
+                        usbnet_unverified=usbnet_unverified,
+                    )
+                    identity["usbnet_precheck"] = un_info
+                    vbus_report["stages"]["usbnet_precheck"] = un_info
+                    _emit_progress(seq, stage="vbus-usbnet-precheck", ok=un_ok)
+                    if not un_ok:
+                        attempts_report.append({"attempt": attempt,
+                                                "outcome": "vbus-usbnet-residual"})
+                        final_error = ("vbus-usbnet-residual", un_err or "usb_net residual check failed")
+                        break
                 if vbus and attempt == 1 and needs_adb_poweroff:
                     poweroff = _vbus_adb_power_off(
                         serial, adb_path, target_port,

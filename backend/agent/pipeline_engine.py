@@ -1134,12 +1134,15 @@ class PipelineEngine:
         step_trace_uploader=None,
         # ADR-0065 / B12 U5：activate_permit 需要 host_id（控制面 Query 参数）。
         host_id: Optional[str] = None,
+        # ADR-0066 / B13 U4：认领绑定的 device_network_session 与短期 grant。
+        network_session: Optional[dict] = None,
     ):
         self._adb = adb
         self._serial = serial
         self._run_id = run_id
         self._device_id = device_id
         self._host_id = str(host_id or "")
+        self._network_session = dict(network_session) if isinstance(network_session, dict) else None
         self._scheduler = operation_scheduler
         self._coordinator = coordinator
         self._plan_run_host_id = plan_run_host_id
@@ -2361,6 +2364,18 @@ class PipelineEngine:
         # Agent upload/spill/scan keep STP_AEE_NFS_ROOT as the log root.
         if (os.getenv("STP_CONTROL_PLANE_STORAGE_ROOT") or "").strip():
             env["STP_AEE_NFS_ROOT"] = os.environ["STP_CONTROL_PLANE_STORAGE_ROOT"].strip()
+        device_id = getattr(self, "_device_id", None)
+        if device_id is not None:
+            env["STP_DEVICE_ID"] = str(device_id)
+        host_id = getattr(self, "_host_id", None)
+        if host_id:
+            env["STP_HOST_ID"] = host_id
+        api_url = getattr(self, "_api_url", None)
+        if api_url:
+            env["STP_API_URL"] = str(api_url)
+        network_session = getattr(self, "_network_session", None)
+        if network_session is not None and name in ("setup_network", "teardown_network"):
+            env["STP_NETWORK_SESSION"] = json.dumps(network_session, ensure_ascii=False)
         if self._local_db is not None:
             db_path = getattr(self._local_db, "_db_path", None)
             if db_path:

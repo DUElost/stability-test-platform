@@ -17,6 +17,8 @@ FIRMWARE_CACHE_V1 = "firmware_cache_v1"
 FINISHING_GUARD_V2 = "finishing_guard_v2"
 ATOMIC_COMMIT = "atomic_commit"
 FORCE_ABORT = "force_abort"
+# ADR-0066 / B13：仅当宿主开关启用且 stp-agent-priv usbnet-status 退出码 0 时动态上报。
+USB_NET = "usb_net"
 
 AGENT_CAPABILITIES: tuple[str, ...] = (
     SCAN_ROUND_V1,
@@ -25,6 +27,13 @@ AGENT_CAPABILITIES: tuple[str, ...] = (
     ATOMIC_COMMIT,
     FORCE_ABORT,
 )
+
+
+def capabilities_with_usb_net(usb_net_enabled: bool) -> tuple[str, ...]:
+    """Return Agent capability list optionally including ``usb_net`` (ADR-0066 D6.5)."""
+    if usb_net_enabled:
+        return (*AGENT_CAPABILITIES, USB_NET)
+    return AGENT_CAPABILITIES
 
 
 def finishing_guard_capability_bundle() -> tuple[str, ...]:

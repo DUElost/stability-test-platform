@@ -11,6 +11,7 @@ from .config import get_run_log_dir
 from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
+from .usb_net_manager import UsbNetLedger
 from .watcher.enable import job_wants_watcher
 
 logger = logging.getLogger(__name__)
@@ -486,6 +487,7 @@ def run_task_wrapper(
             barrier_total=run.get("plan_run_host_total_job_count"),
             step_trace_uploader=step_trace_uploader,
             teardown_resume=teardown_resume,
+            network_session=run.get("network_session"),
         )
 
         watcher_summary = None
@@ -531,6 +533,18 @@ def run_task_wrapper(
             local_db=local_db,
             suppress_reason="worker_superseded_after_run",
         ):
+            net_sess = run.get("network_session")
+            usbnet_disarm = (complete_payload.get("disarm_results") or {}).get("usb_net")
+            if (
+                isinstance(net_sess, dict)
+                and net_sess.get("session_id") is not None
+                and isinstance(usbnet_disarm, dict)
+                and usbnet_disarm.get("result") == "confirmed"
+            ):
+                try:
+                    UsbNetLedger().remove_entry(int(net_sess["session_id"]))
+                except Exception:
+                    logger.debug("usbnet_ledger_cleanup_after_complete_failed", exc_info=True)
             logger.info("run_complete", extra={"job_id": job_id, "status": result["status"]})
     except TerminalReportLostError:
         # #1005: 终态双故障（HTTP + outbox 均失败）。complete_job 已记 error
