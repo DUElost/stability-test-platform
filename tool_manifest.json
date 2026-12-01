@@ -677,7 +677,6 @@
           "version": "1.4.4"
         },
         {
-        {
           "artifact": "packages/flash_firmware/1.4.6.tar.gz",
           "package_sha256": "0e9e18d47e079ca7efe25c333ab5c20c64c82d31d49f9dc350d6787ed5a34b7c",
           "python": null,
@@ -687,7 +686,7 @@
         },
         {
           "artifact": "packages/flash_firmware/1.4.7.tar.gz",
-          "package_sha256": "717630c6dc83945301aba50774276266e1590d9118dacd8ff7536f0ee0c455e4",
+          "package_sha256": "3e24e77b756373e7c292fc0194566140e3d817b6e480705a825cd118f1062383",
           "python": null,
           "retired": false,
           "script": "flash_firmware.py",
@@ -764,7 +763,7 @@
         },
         {
           "artifact": "packages/flash_firmware_unisoc/1.0.8.tar.gz",
-          "package_sha256": "26a604fe1ed47e363a149eb917ee941ebfdac0d61b8d3e115a3ced1b820a41b8",
+          "package_sha256": "72fc6b0a79567cfb828f4dfd3b2b0a0aae3a9be5736815359889fbeffea518a1",
           "python": null,
           "retired": false,
           "script": "flash_firmware_unisoc.py",
@@ -865,7 +864,7 @@
         },
         {
           "artifact": "packages/flash_firmware_unisoc_bsl/1.0.11.tar.gz",
-          "package_sha256": "22a7b4ac76e3dd6f07405032f1d8b3270fd690b983c750863f844cca46fffc0d",
+          "package_sha256": "83ab6871725a7bedc6ddbc87d2f02f7e96ee9a33ef13dfedcf80bdce2e3c2334",
           "python": null,
           "retired": false,
           "script": "flash_firmware_unisoc_bsl.py",

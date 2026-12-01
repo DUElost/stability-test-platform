@@ -204,30 +204,37 @@ def _cs_request_exit(
     sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
     if not sock_path:
         return
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.settimeout(float(timeout_seconds))
+    conn: Optional[socket.socket] = None
     try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(float(timeout_seconds))
+        conn.connect(sock_path)
+        conn.sendall(
+            (
+                json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+        )
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
         try:
-            conn.connect(sock_path)
-            conn.sendall(
-                (
-                    json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
-                    + "\n"
-                ).encode("utf-8")
+            sys.stderr.write(
+                f"WARNING: critical_section exit failed (request_id={request_id}): {exc}\n"
             )
-            buf = b""
-            while b"\n" not in buf:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
+            sys.stderr.flush()
         except OSError:
             pass
     finally:
-        try:
-            conn.close()
-        except OSError:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def _env(name: str, default: str = "") -> str:
@@ -821,7 +828,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     progress.stamp(stage="preflight", fastboot=_FASTBOOT_BIN)
     mode, dev, fb0 = probe_device(serial, args, progress, log)
     progress.stamp(stage="mode", mode=mode)
-    root_uid = ensure_root(dev, progress, log) if mode == "adb" else "n/a"
+    root_uid = "n/a"
     fw_dir, manifest = resolve_firmware(args, serial, progress, log)
     entries = load_plan(fw_dir, manifest)
     progress.stamp(stage="route", firmware_dir=fw_dir, version=manifest.get("version"),
@@ -900,6 +907,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
             )
 
             if mode == "adb":
+                root_uid = ensure_root(dev, progress, log)
                 spl = spl_decision(local_fw, entries, serial, args, progress, log)
             else:
                 spl = {"mode": "auto", "action": "skipped",

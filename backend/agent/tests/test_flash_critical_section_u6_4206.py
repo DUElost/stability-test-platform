@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -590,3 +592,372 @@ def test_c11_no_sibling_client_and_bare_spec_load():
         assert callable(mod._cs_request_enter)
         assert callable(mod._cs_request_exit)
         assert issubclass(mod.CriticalSectionDenied, RuntimeError)
+
+
+def _setup_fake_mtk_sysfs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    sysfs = tmp_path / "sysfs_usb"
+    sysfs.mkdir(exist_ok=True)
+    # Target port 1-1: MTK PID 2000, serial SN1
+    p1 = sysfs / "1-1"
+    p1.mkdir(exist_ok=True)
+    (p1 / "idVendor").write_text("0e8d\n", encoding="utf-8")
+    (p1 / "idProduct").write_text("2000\n", encoding="utf-8")
+    (p1 / "serial").write_text("SN1\n", encoding="utf-8")
+    (p1 / "authorized").write_text("1\n", encoding="utf-8")
+    # Neighbor port 1-2: MTK PID 2001 (should be gated after enter, untouched before enter)
+    p2 = sysfs / "1-2"
+    p2.mkdir(exist_ok=True)
+    (p2 / "idVendor").write_text("0e8d\n", encoding="utf-8")
+    (p2 / "idProduct").write_text("2001\n", encoding="utf-8")
+    (p2 / "serial").write_text("SN2\n", encoding="utf-8")
+    (p2 / "authorized").write_text("1\n", encoding="utf-8")
+    gate_state = tmp_path / "gated.json"
+    return sysfs, p2 / "authorized", gate_state
+
+
+def _prepare_mtk_real_gating(
+    mod, monkeypatch, tmp_path: Path, events: list[str], *, gate_other_mtk: bool = True
+) -> tuple[Path, Path, list[bool]]:
+    sysfs, neighbor_auth, gate_state = _setup_fake_mtk_sysfs(tmp_path)
+    fw_dir = tmp_path / "fw"; fw_dir.mkdir(exist_ok=True)
+    tool_dir = tmp_path / "tool"; tool_dir.mkdir(exist_ok=True)
+    exe = tool_dir / "flash_tool"; exe.write_bytes(b"x")
+    da = fw_dir / "da.bin"; da.write_bytes(b"x")
+    scatter = fw_dir / "scatter.txt"; scatter.write_bytes(b"x")
+    route = {"da_file": str(da), "scatter_file": str(scatter), "flash_xml_file": None,
+             "firmware_dir": str(fw_dir), "tool_generation": "v5", "version": "v1"}
+    outputs: list[bool] = []
+    orig_set_auth = mod._set_authorized
+
+    def _tracked_set_auth(port_name: str, val: str, base: str = str(sysfs)):
+        events.append(f"gate:{port_name}={val}")
+        return orig_set_auth(port_name, val, base)
+
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "SN1")
+    monkeypatch.setenv("STP_ADB_PATH", "adb")
+    monkeypatch.setattr(mod, "_SYSFS_USB_BASE", str(sysfs))
+    monkeypatch.setattr(mod, "_GATE_STATE_PATH", str(gate_state))
+    monkeypatch.setattr(mod, "_is_linux", lambda: True)
+    monkeypatch.setattr(mod, "_set_authorized", _tracked_set_auth)
+    monkeypatch.setattr(mod, "_load_firmware_cache_api",
+                        lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None))
+    monkeypatch.setattr(mod, "_step_params", lambda: {
+        "timeout_seconds": 1200, "verify_wait_seconds": 1,
+        "max_attempts": 1, "gate_other_mtk": gate_other_mtk,
+    })
+    monkeypatch.setattr(mod, "_resolve_trigger_mode", lambda args: (mod.TRIGGER_ADB_REBOOT, None))
+    monkeypatch.setattr(mod, "_resolve_route", lambda args: (route, None))
+    monkeypatch.setattr(mod, "_precheck_version", lambda route_, serial, adb: {"skip": False})
+    monkeypatch.setattr(mod, "_locate_flash_tool_dir", lambda _x: str(tool_dir))
+    monkeypatch.setattr(mod, "_pick_flash_tool_exe", lambda d, g: str(exe))
+    monkeypatch.setattr(mod, "_build_subprocess_env", lambda d: {})
+    monkeypatch.setattr(mod, "_precheck_environment", lambda *a, **kw: (True, {"warnings": [], "items": []}))
+    monkeypatch.setattr(mod, "_restore_orphaned_gates", lambda: {})
+    monkeypatch.setattr(mod, "_remap_under_cache", lambda path, src, local: path)
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    monkeypatch.setattr(mod, "_acquire_host_lock", lambda on_wait_tick=None: _open_lock(tmp_path, events))
+    monkeypatch.setattr(mod, "_release_host_lock", lambda fd: _close_fd(fd))
+    monkeypatch.setattr(mod, "_build_flash_argv", lambda *a, **kw: ["flash_tool"])
+    monkeypatch.setattr(mod, "_install_termination_cleanup", lambda fn: None)
+    def _write(*_a, **_kw):
+        events.append("write")
+        return ("All command exec done", 0)
+    monkeypatch.setattr(mod, "_run_flash_tool_with_progress", _write)
+    monkeypatch.setattr(mod, "_wait_device_back", lambda **kw: True)
+    monkeypatch.setattr(mod, "_verify_after_flash", lambda route_, serial, adb, wait, on_tick=None: (True, {}))
+    monkeypatch.setattr(mod, "_wait_boot_stable", lambda **kw: {})
+    monkeypatch.setattr(mod, "_emit_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "_output", lambda success, **kw: outputs.append(success))
+    return neighbor_auth, gate_state, outputs
+
+
+@pytest.mark.parametrize("mode", ["deny", "disconnect", "grant"])
+def test_c11_mtk_gating_only_after_enter_and_zero_sysfs_on_deny_or_disconnect(
+    mode: str, tmp_path: Path, monkeypatch
+):
+    """B3: MTK neighbor USB gating (authorized=0/1 & state file) must run AFTER enter grant."""
+    mod = _load("flash_firmware")
+    events: list[str] = []
+    neighbor_auth, gate_state, outputs = _prepare_mtk_real_gating(
+        mod, monkeypatch, tmp_path, events, gate_other_mtk=True
+    )
+    if mode == "disconnect":
+        monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
+        monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", str(tmp_path / "missing.sock"))
+        mod.main()
+        assert outputs == [False]
+        assert events == ["lock"]
+        assert neighbor_auth.read_text(encoding="utf-8").strip() == "1"
+        assert not gate_state.exists()
+        return
+
+    server = _FlowCsServer(tmp_path, events, grant=(mode == "grant")).start()
+    _flow_env(monkeypatch, server)
+    try:
+        mod.main()
+    finally:
+        server.close()
+
+    if mode == "deny":
+        assert outputs == [False]
+        assert events == ["lock", "enter"]
+        assert neighbor_auth.read_text(encoding="utf-8").strip() == "1"
+        assert not gate_state.exists()
+    else:
+        assert outputs == [True]
+        assert events == ["lock", "enter", "gate:1-2=0", "write", "exit", "gate:1-2=1"]
+        assert neighbor_auth.read_text(encoding="utf-8").strip() == "1"
+        assert not gate_state.exists()
+
+
+@pytest.mark.parametrize("mode", ["deny", "disconnect", "grant"])
+def test_c11_unisoc_adb_root_only_after_enter_and_zero_root_on_deny_or_disconnect(
+    mode: str, tmp_path: Path, monkeypatch
+):
+    """B3: Unisoc fastboot mode='adb' must NOT run `adb root` before critical-section enter."""
+    mod = _load("flash_firmware_unisoc")
+    events: list[str] = []
+    adb_calls: list[list[str]] = []
+
+    class _FakeAdbDev:
+        def run(self, argv, timeout=60, check=False):
+            adb_calls.append(list(argv))
+            if argv[:1] == ["root"]:
+                events.append("adb:root")
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+            if argv[:1] == ["get-state"]:
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout="device\n", stderr="")
+            if argv[:2] == ["shell", "id"]:
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout="0\n", stderr="")
+            if argv[:2] == ["shell", "getprop"]:
+                prop = argv[2]
+                if prop == "ro.build.sw_internal_version":
+                    val = "v1"
+                elif prop == "ro.boot.verifiedbootstate":
+                    val = "green"
+                else:
+                    val = "100"
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout=f"{val}\n", stderr="")
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="1\n", stderr="")
+
+    dev = _FakeAdbDev()
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "_load_firmware_cache_api",
+                        lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None, None))
+    monkeypatch.setattr(mod, "resolve_fastboot", lambda: "fastboot")
+    monkeypatch.setattr(mod, "probe_device", lambda serial, args, progress, log: ("adb", dev, None))
+    monkeypatch.setattr(mod, "resolve_firmware",
+                        lambda args, serial, progress, log: (str(tmp_path / "fw"),
+                                                             {"version": "v1", "version_prop": "ro.build.sw_internal_version"}))
+    monkeypatch.setattr(mod, "load_plan", lambda fw, manifest: [])
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda progress: _open_lock(tmp_path, events))
+    monkeypatch.setattr(mod, "spl_decision", lambda *a, **kw: {"mode": "auto", "action": "skipped"})
+    monkeypatch.setattr(mod, "wait_fastboot", lambda serial, progress, log, timeout: dev)
+    monkeypatch.setattr(mod, "boot_slot", lambda serial, progress, log: "a")
+    def _write(*_a, **_kw):
+        events.append("write")
+        return {}
+    monkeypatch.setattr(mod, "flash_partitions", _write)
+    monkeypatch.setattr(mod, "reboot_out_of_fastboot", lambda fb, progress, log: None)
+    monkeypatch.setattr(mod, "wait_boot", lambda serial, progress, log, timeout: {})
+    monkeypatch.setattr(mod, "adb", lambda serial, progress, log: dev)
+
+    if mode == "disconnect":
+        monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
+        monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", str(tmp_path / "missing.sock"))
+        with pytest.raises(RuntimeError, match="critical_section_enter_denied"):
+            mod.run({"dry_run": False, "force": True, "wipe": False, "verify_version": True},
+                    "SN1", mod.Progress(), [])
+        assert not any(c[:1] == ["root"] for c in adb_calls)
+        assert not any(c[:1] == ["reboot"] for c in adb_calls)
+        assert events == ["lock"]
+        return
+
+    server = _FlowCsServer(tmp_path, events, grant=(mode == "grant")).start()
+    _flow_env(monkeypatch, server)
+    try:
+        if mode == "deny":
+            with pytest.raises(RuntimeError, match="critical_section_enter_denied"):
+                mod.run({"dry_run": False, "force": True, "wipe": False, "verify_version": True},
+                        "SN1", mod.Progress(), [])
+            assert not any(c[:1] == ["root"] for c in adb_calls)
+            assert not any(c[:1] == ["reboot"] for c in adb_calls)
+            assert events == ["lock", "enter"]
+        else:
+            res = mod.run({"dry_run": False, "force": True, "wipe": False, "verify_version": True},
+                          "SN1", mod.Progress(), [])
+            assert res["metrics"]["root_uid"] == "0"
+            assert events == ["lock", "enter", "adb:root", "write", "exit"]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("mode", ["deny", "disconnect"])
+def test_c11_bsl_zero_device_mutation_on_deny_or_disconnect(
+    mode: str, tmp_path: Path, monkeypatch
+):
+    """B3: Unisoc BSL pre-enter path must issue zero adb reboot/root or spd_dump on deny/disconnect."""
+    mod = _load("flash_firmware_unisoc_bsl")
+    events: list[str] = []
+    adb_calls: list[list[str]] = []
+
+    def _fake_run_adb(adb, serial, args, **kw):
+        adb_calls.append(list(args))
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(mod, "run_adb", _fake_run_adb)
+    if mode == "disconnect":
+        monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
+        monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", str(tmp_path / "missing.sock"))
+        with pytest.raises(Exception, match="critical_section_enter_denied"):
+            _drive_bsl(mod, monkeypatch, tmp_path, events)
+        assert events == ["lock"]
+    else:
+        server = _FlowCsServer(tmp_path, events, grant=False).start()
+        _flow_env(monkeypatch, server)
+        try:
+            with pytest.raises(Exception, match="critical_section_enter_denied"):
+                _drive_bsl(mod, monkeypatch, tmp_path, events)
+        finally:
+            server.close()
+        assert events == ["lock", "enter"]
+
+    assert not any(c[:1] in (["root"], ["reboot"]) for c in adb_calls)
+    assert "write" not in events
+
+
+@pytest.mark.parametrize("family", ["flash_firmware_unisoc_bsl", "flash_firmware_unisoc", "flash_firmware"])
+def test_c11_exit_socket_oserror_does_not_abort_cleanup_or_invert_success(
+    family: str, tmp_path: Path, monkeypatch, capsys
+):
+    """B6: EMFILE/OSError during _cs_request_exit logs warning, never raises, and keeps cleanup/verdict."""
+    mod = _load(family)
+    events: list[str] = []
+    server = _FlowCsServer(tmp_path, events, grant=True).start()
+    _flow_env(monkeypatch, server)
+
+    real_socket_cls = socket.socket
+    fail_on_client_socket = {"flag": False}
+
+    def _flaky_socket(family_arg=socket.AF_INET, type_arg=socket.SOCK_STREAM, proto=0, fileno=None):
+        if family_arg == socket.AF_UNIX and fileno is None and fail_on_client_socket["flag"]:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_socket_cls(family_arg, type_arg, proto, fileno=fileno)
+
+    monkeypatch.setattr(mod.socket, "socket", _flaky_socket)
+    try:
+        if family == "flash_firmware":
+            neighbor_auth, gate_state, outputs = _prepare_mtk_real_gating(
+                mod, monkeypatch, tmp_path, events, gate_other_mtk=True
+            )
+            orig_write = mod._run_flash_tool_with_progress
+
+            def _mtk_write_then_fail_exit(*a, **kw):
+                fail_on_client_socket["flag"] = True
+                return orig_write(*a, **kw)
+
+            monkeypatch.setattr(mod, "_run_flash_tool_with_progress", _mtk_write_then_fail_exit)
+            mod.main()
+            assert outputs == [True]
+            assert neighbor_auth.read_text(encoding="utf-8").strip() == "1"
+            assert not gate_state.exists()
+            assert events == ["lock", "enter", "gate:1-2=0", "write", "gate:1-2=1"]
+        else:
+            enter_done = {"flag": False}
+
+            def _flaky_after_enter(family_arg=socket.AF_INET, type_arg=socket.SOCK_STREAM, proto=0, fileno=None):
+                if family_arg == socket.AF_UNIX and fileno is None:
+                    if not enter_done["flag"]:
+                        enter_done["flag"] = True
+                        return real_socket_cls(family_arg, type_arg, proto, fileno=fileno)
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return real_socket_cls(family_arg, type_arg, proto, fileno=fileno)
+
+            monkeypatch.setattr(mod.socket, "socket", _flaky_after_enter)
+            res = _DRIVERS[family](mod, monkeypatch, tmp_path, events)
+            assert isinstance(res, dict) and "metrics" in res
+            assert events == ["lock", "enter", "write"]
+    finally:
+        server.close()
+
+    captured = capsys.readouterr()
+    assert "WARNING: critical_section exit failed" in captured.err
+    assert "Too many open files" in captured.err
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason=(
+        "U5 cross-unit contract defect: backend/agent/pipeline_engine.py:2220 rejects "
+        "in-group oobe_skip with not_executed:lease_lost during atomic drain; "
+        "reproduced against real _run_lifecycle_steps/_execute_step for #4206 round-2"
+    ),
+)
+def test_c11_3_real_execute_step_reproduces_u5_oobe_skip_abort_contract():
+    """C11.3 real-code reproducer: mixed Plan ordinary abort with real _run_lifecycle_steps."""
+    from backend.agent.pipeline_engine import OperationScheduler
+
+    engine = _engine()
+    engine._scheduler = OperationScheduler()
+    gate = engine._critical_section
+    gate.granted = True
+    gate.request_id = "r-real-c11-3"
+    calls: list[tuple[str, str]] = []
+
+    def _fake_run_script(script_name, params, timeout=300, step_key=None, **kw):
+        phase = "teardown" if script_name == "powercycle_disarm" else "init"
+        calls.append((phase, step_key or script_name))
+        if step_key == "flash":
+            engine.cancel(force=False)
+            gate.abort_requested = True
+            gate.hardware_exited = True
+        return StepResult(success=True, metadata={})
+
+    engine._run_script = _fake_run_script
+    engine._check_init_returns = lambda: StepResult(success=True)
+    engine._arrive_phase_barrier = lambda *a, **k: None
+    engine._footprint_families.add("power-cycle")
+
+    pipeline = {
+        "lifecycle": {
+            "timeout_seconds": 30,
+            "init": [
+                {
+                    "step_id": "flash",
+                    "action": "script:flash_firmware_unisoc_bsl",
+                    "atomic_group": "flash_delivery",
+                    "timeout_seconds": 5,
+                    "version": "1.0.11",
+                },
+                {
+                    "step_id": "oobe_skip",
+                    "action": "script:oobe_skip",
+                    "atomic_group": "flash_delivery",
+                    "timeout_seconds": 5,
+                    "version": "1.1.4",
+                },
+            ],
+            "patrol": {
+                "interval_seconds": 1,
+                "steps": [
+                    {"step_id": "patrol", "action": "script:noop_probe", "timeout_seconds": 1},
+                ],
+            },
+            "teardown": [
+                {
+                    "step_id": "disarm",
+                    "action": "script:powercycle_disarm",
+                    "timeout_seconds": 5,
+                    "params": {"role": "teardown_disarm"},
+                },
+            ],
+        }
+    }
+
+    result = engine.execute(pipeline)
+    assert calls == [("init", "flash"), ("init", "oobe_skip"), ("teardown", "disarm")]
+    assert gate.atomic_group_completed is True
+    assert gate.completed_during_abort_drain is True
+    assert result.success is False
+    assert gate.terminal_fields().get("atomic_group_completed") is True

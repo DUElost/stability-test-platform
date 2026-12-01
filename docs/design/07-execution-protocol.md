@@ -412,7 +412,7 @@ Agent 发现旧控制面不支持阶段协议时沿用 v1.0 执行行为，记�
    再调用 `activate_permit`；本地租约/宿主心跳/预算余量不足时，Agent 必须拒绝向脚本
    写出 `grant`。
 2. Agent 必须通过 Unix 域套接字向脚本提供同步门控，并以 `\n` 定界 JSON 行协议交换
-   `enter` → `grant`/`deny` 与 `exit` → `ack`；Agent 不得把 EOF 半帧、非 JSON 或
+   `enter` → `grant`/`deny` 与 `exit` → `ack`；脚本侧客户端不得把 EOF 半帧、非 JSON 或
    `request_id` 不匹配的响应当作 `grant`。
 3. 当 Job 已协商 `atomic_commit` 且步骤需要临界区时，Agent 必须向子进程同时注入
    `STP_CRITICAL_SECTION_SOCK` 与 `STP_CRITICAL_SECTION_REQUIRED=1`。
@@ -460,7 +460,7 @@ Agent 发现旧控制面不支持阶段协议时沿用 v1.0 执行行为，记�
 
 代码入口：`backend/agent/critical_section.py`；`backend/agent/pipeline_engine.py` 环境注入与
 排空分支；刷机脚本族 `flash_firmware_unisoc_bsl@1.0.11`、`flash_firmware_unisoc@1.0.8`、
-`flash_firmware@1.4.5` 与模板 `flash_unisoc_bsl.json` / `flash_unisoc.json`。
+`flash_firmware@1.4.7` 与模板 `flash_unisoc_bsl.json` / `flash_unisoc.json`。
 依据：ADR-0065 D3.4–D3.5、D3.10、D3.14–D3.16、D3.23、D3.26、D5.1–D5.6；#4206 v2.0 U6。
 
 ---

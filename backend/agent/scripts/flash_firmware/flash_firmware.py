@@ -525,30 +525,37 @@ def _cs_request_exit(
     sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
     if not sock_path:
         return
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.settimeout(float(timeout_seconds))
+    conn: Optional[socket.socket] = None
     try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(float(timeout_seconds))
+        conn.connect(sock_path)
+        conn.sendall(
+            (
+                json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+        )
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
         try:
-            conn.connect(sock_path)
-            conn.sendall(
-                (
-                    json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
-                    + "\n"
-                ).encode("utf-8")
+            sys.stderr.write(
+                f"WARNING: critical_section exit failed (request_id={request_id}): {exc}\n"
             )
-            buf = b""
-            while b"\n" not in buf:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
+            sys.stderr.flush()
         except OSError:
             pass
     finally:
-        try:
-            conn.close()
-        except OSError:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 _PASS_TOKENS = (
     "All command exec done",
@@ -3515,7 +3522,7 @@ def main() -> None:
             return
         lock_acquired_at = time.time()
 
-        # ── v1.3.0：门控（必须在 adb reboot 之前反查目标口——BROM 态无 serial）
+        # ── v1.3.0：目标口只读反查（必须在 adb reboot 之前；BROM 态无 serial）
         # v1.3.20：目标口优先取身份判定结果；判定已跑过（V6）时不再二次反查，
         # 避免"判定用一个口、门控用另一个口"的两条真相。
         target_port = identity_port
@@ -3523,21 +3530,14 @@ def main() -> None:
             # 显式传 base：默认参数在定义时绑定，不传就吃不到运行期的基址
             target_port = _port_for_serial(serial, _SYSFS_USB_BASE)
         initial_gate_pids = _BROM_GATE_PIDS if gate_pid_scope == "brom" else None
-        if gate_other_mtk:
-            gating = _gate_other_mtk(target_port, base=_SYSFS_USB_BASE,
-                                     hold_pids=initial_gate_pids)
-        else:
-            gating = {"hidden": [], "errors": {},
-                      "skipped_reason": "disabled by params",
-                      "target_port": target_port}
-        _emit_progress(seq, stage="gating", result=json.dumps(
-            {"hidden": gating.get("hidden", []),
-             "skipped_reason": gating.get("skipped_reason"),
-             "target_port": gating.get("target_port")},
-            ensure_ascii=False))
-        hidden_ports: list = list(gating.get("hidden", []))
-        if hidden_ports:
-            _persist_gated_ports(hidden_ports)
+        gating: dict = {
+            "hidden": [],
+            "errors": {},
+            "skipped_reason": "pending critical section enter",
+            "target_port": target_port,
+        }
+        hidden_ports: list = []
+        gating_executed = False
 
         # require_binding ⇒ 目标口非空：这一点在**抢锁之前**的身份判定里已经是硬
         # 判据（判不出即 fail-closed），这里不再重复检查——在锁内 return 会漏结算。
@@ -3609,8 +3609,11 @@ def main() -> None:
                 vbus_report["isolated"] = echo_ok
 
         def _settle_restore() -> None:
-            gating["restore"] = _restore_gated({"hidden": hidden_ports}, _SYSFS_USB_BASE)
-            _clear_gated_state()
+            if gating_executed:
+                gating["restore"] = _restore_gated({"hidden": hidden_ports}, _SYSFS_USB_BASE)
+                _clear_gated_state()
+            else:
+                gating["restore"] = {"restored": [], "errors": {}}
 
         def _settle_release() -> None:
             settle_done.add("release")  # 先置位：释放锁不重入
@@ -3635,8 +3638,8 @@ def main() -> None:
 
         _install_termination_cleanup(_settle_on_signal)
 
-        # ADR-0065: enter AFTER host lock + gating, BEFORE first irreversible
-        # reboot / VBUS power cycle / flashtool write.
+        # ADR-0065: enter AFTER host lock, BEFORE neighbor USB gating (authorized=0)
+        # and BEFORE first irreversible reboot / VBUS power cycle / flashtool write.
         cs_rid: Optional[str] = None
         try:
             cs_rid = _cs_request_enter(
@@ -3666,6 +3669,29 @@ def main() -> None:
         )
 
         try:
+            gating_executed = True
+            if gate_other_mtk:
+                gating_result = _gate_other_mtk(
+                    target_port, base=_SYSFS_USB_BASE, hold_pids=initial_gate_pids,
+                )
+            else:
+                gating_result = {
+                    "hidden": [],
+                    "errors": {},
+                    "skipped_reason": "disabled by params",
+                    "target_port": target_port,
+                }
+            gating.clear()
+            gating.update(gating_result)
+            _emit_progress(seq, stage="gating", result=json.dumps(
+                {"hidden": gating.get("hidden", []),
+                 "skipped_reason": gating.get("skipped_reason"),
+                 "target_port": gating.get("target_port")},
+                ensure_ascii=False))
+            hidden_ports[:] = list(gating.get("hidden", []))
+            if hidden_ports:
+                _persist_gated_ports(hidden_ports)
+
             for attempt in range(1, max_attempts + 1):
                 if vbus and attempt == 1:
                     usbnet_unverified = _as_bool(
@@ -4029,16 +4055,20 @@ def main() -> None:
                     break
 
         except Exception:
-            if cs_rid is not None:
-                _cs_request_exit(cs_rid)
-            _settle_lock()  # 异常兜底：不能把邻机留在 authorized=0 的隐藏态
+            try:
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
+            finally:
+                _settle_lock()  # 异常兜底：不能把邻机留在 authorized=0 的隐藏态
             raise
 
         if not verdict_ok:
             kind, detail = final_error
-            if cs_rid is not None:
-                _cs_request_exit(cs_rid)
-            _settle_lock()
+            try:
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
+            finally:
+                _settle_lock()
             # v1.3.14（#1591）：失败后尝试恢复设备态（避免停在 BROM → USB 死态）
             # v1.4.0：vbus 已在结算里断电隔离，adb reboot 对断电设备没有意义。
             if vbus:
@@ -4086,9 +4116,11 @@ def main() -> None:
                 vbus_success = verify_ok and verdict_ok and final_rc == 0
                 _emit_progress(seq, stage="done")
             except Exception:
-                if cs_rid is not None:
-                    _cs_request_exit(cs_rid)
-                _settle_lock()
+                try:
+                    if cs_rid is not None:
+                        _cs_request_exit(cs_rid)
+                finally:
+                    _settle_lock()
                 raise
             vbus_keep_power = vbus_success
         else:
@@ -4138,13 +4170,14 @@ def main() -> None:
 
         # Hardware flash + necessary post-burn verify done → best-effort exit.
         # Must not invert an already-successful burn if the exit socket is gone.
-        if cs_rid is not None:
-            _cs_request_exit(cs_rid)
-            _emit_progress(seq, stage="critical-section-exit", request_id=cs_rid)
-
         # v1.3.4 核心改动点：核验完成后才结算锁。此刻自己的手机已稳定
         # （adb 回归或确认卡死），下一任持锁者的门控/扫描不会撞上可捕获态。
-        _settle_lock()
+        try:
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
+                _emit_progress(seq, stage="critical-section-exit", request_id=cs_rid)
+        finally:
+            _settle_lock()
 
         stdout = final_output
         stderr = ""
