@@ -169,7 +169,7 @@
 | `dle-record` | concept | 设备日志事件终态台账 | `docs/adr/ADR-0028-device-log-event-and-continuous-upload.md :: 唯一权威记录` | 改唯一记录主张 |
 | `log-signal-stream` | concept | 异常事件权威流 | `docs/adr/ADR-0018-infrastructure-layer-framework-adoption.md :: \`log_signal\` 是异常事件权威流` | 旁路上报 |
 | `dedup-pipeline-behavior` | concept | 并列 dedup/merge 行为与分区 | `docs/adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md :: ### D1：两条并列流水线，禁止交叉混用` | 混流水线 |
-| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（2026-11-02 由 ADR-0053 改归 ADR-0062；2026-11-04 v1.1：问题归并规则归扫描工具，平台只读工具输出；2026-11-16 v1.2：以登记的 MTK 日志证据、统计和缺口为交付出口，既有报表消费按分区限定；2026-11-23 v2.0 Accepted：UNISOC 并入 `DEDUP_FIRST`、中心挂载强门控与阶段 D 退出 `CURRENT`，按 §9.2 分阶段激活） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）` | 修改上送选择、代表证据或留存边界；B8 阶段二切换上传或 §9.2 各阶段激活后同步现态契约 |
+| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（2026-11-02 由 ADR-0053 改归 ADR-0062；2026-11-04 v1.1：问题归并规则归扫描工具，平台只读工具输出；2026-11-16 v1.2：以登记的 MTK 日志证据、统计和缺口为交付出口，既有报表消费按分区限定；2026-11-23 v2.0 Accepted：UNISOC 并入 `DEDUP_FIRST`、中心挂载强门控与阶段 D 退出 `CURRENT`，按 §9.2 分阶段激活；2026-11-30 v2.1：UNISOC `CURRENT` 控制面 merge 废止 MTK `-merge_files_list`、改走 Scan-Result-GT（D6A，与 ADR-0032 v1.2 D11 同一裁决）） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）` | 修改上送选择、代表证据或留存边界；B8 阶段二切换上传或 §9.2 各阶段激活后同步现态契约 |
 | `log-chain-map` | concept | 日志域全链**地图/路由入口**（Ownership Authority only；**非**第五内容权威） | `docs/design/2026-device-log-chain-contract.md :: ## 3. 阶段 owner 表（四层 + 后半段）` | 把 Contract 升格为内容宪法；与四层 ADR 抢定义权 |
 | `R-merge-locus` | relation | `Merge ─executed_at→ 控制面实例` | `docs/adr/ADR-0027-control-plane-horizontal-scaling.md :: 7. **merge（\`run_merge_sync\`）为实例绑定操作**` | B1/B2/多实例互斥 |
 | `R-merge-consumes-log` | relation | `Merge ─consumes→ scan/日志产物` | `docs/design/2026-scan-upload-merge-contract.md :: ## 控制面 merge` | 改输入集 |
@@ -285,6 +285,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-11-30 | **ADR-0062 v2.1 与 ADR-0032 v1.2（#4280）**：UNISOC `CURRENT` 控制面 merge 废止 MTK `start_log_scan -merge_files_list`，改走已发布的 Scan-Result-GT `scan_result.py -d`（ADR-0062 D6A / ADR-0032 D11）；`center-storage-model` 行补登 v2.1，锚点不变；MTK 路径不变，实现批次另开 |
 | 2026-11-28 | **ADR-0037 v0.9 Accepted（`host-privilege-wrapper`）与 ADR-0066 v1.1 Accepted（`network-supply`）（#4212 / PR #4213）**：Owner 依据 PR #4213 四轮独立复核通过（`fd3b30640`）裁决采纳 ADR-0037 D10（`usbnet-*` 受限提权子命令、禁用全拒与 `usbnet-status` 暴露撤销屏障、仅按 `device_serial` 单调水位与按出口 `min_allowed_iat_by_egress` 屏障、可执行 sysfs 校验、隔离前置两阶段提交与 `usbnet-teardown` 零残留关闭、三层网桥隔离；§4 不变量随 U3 实现合入转正）及 ADR-0066 v1.1 D6 勘误；`host-privilege-wrapper` 与 `network-supply` 锚点不变 |
 | 2026-11-28 | **ADR-0067 入表（Accepted v1.0，归属域 `project-taxonomy`）并同步 ADR-0029 v2.6 / ADR-0060 v1.2**：经 PR #4214 第 2 轮权威独立复核通过（`41810324e`）并由 Owner 同日裁决接受（§7 终裁首批仅 `log_profile`、`timezone` 留于 `sync_device_time`、`#3823`/`#4042` 继续外置）；§5.1「项目 / 套件 / AI」补 `0067`，§5.2 `project-taxonomy` 行补 ADR-0067 `## 2. 决策` 实锚，`plan-param-projection` 行同步 ADR-0060 v1.2（五值 `ParamSource` 与 `stp-l1-v2` 指纹输入） |
 | 2026-11-27 | **ADR-0066 入表（Accepted v1.0，归属域 `network-supply`）**：经 PR #4185 第四轮独立复核通过（`f6e9252e1`）并由 Owner 同日裁决接受（含 Phase 1 允许登记 `wifi+vpn` 池）；§5.1 新增「网络供给 / 资源池」补 `0066`，§5.2 补 `network-supply` 行锚定 `## 2. 决策`（与 `device-lease`、`device-return`、`host-privilege-wrapper`、`finishing-guard` 协同划界） |
