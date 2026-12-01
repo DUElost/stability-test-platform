@@ -329,6 +329,26 @@ def _is_pending_disarm_finishing(
     return True
 
 
+def _in_d16_teardown_stage(
+    job: Any,
+    *,
+    exec_state: object,
+    pure_collection: bool,
+    db: Optional[Session],
+) -> bool:
+    """ADR-0065 D1.6 三情形阶段：解除排队、执行解除、或已进入 teardown 阶段。
+
+    仅收取结果的 ``teardown`` 阶段以真实 teardown 足迹判定（
+    ``_job_has_teardown_started`` 已含纯采集口径）；``PATROL_SLEEP`` 等
+    patrol 稳态不属于任一情形。
+    """
+    if exec_state in ("WAITING_EXECUTION_SLOT", EXECUTING_DISARM):
+        return True
+    if pure_collection:
+        return True
+    return _job_has_teardown_started(job, db)
+
+
 def _resolve_finishing_trigger(
     job: Any,
     guard: Optional[dict[str, Any]],
@@ -449,7 +469,16 @@ def project_job_finishing(
     teardown_active = False
     if exec_state == EXECUTING_DISARM:
         teardown_active = True
-    elif kind == FINISHING_KIND_TEARDOWN_DISARM and guard is not None and not is_clock_regressed(guard):
+    elif (
+        kind == FINISHING_KIND_TEARDOWN_DISARM
+        and guard is not None
+        and not is_clock_regressed(guard)
+        # U8/C12：新鲜 guard 本身不是阶段证据，必须与 D1.6 三情形取合取，
+        # 否则 RUNNING+PATROL_SLEEP 稳态 Job 会被误标 finishing。
+        and _in_d16_teardown_stage(
+            job, exec_state=exec_state, pure_collection=pure_collection, db=db,
+        )
+    ):
         teardown_active = True
     elif pure_collection:
         teardown_active = True
