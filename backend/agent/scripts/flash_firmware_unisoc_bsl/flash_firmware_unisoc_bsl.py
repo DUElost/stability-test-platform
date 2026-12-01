@@ -22,6 +22,15 @@ Implements Scheme 2 flashing inside the STP agent script contract:
 7. Verify positive reboot evidence and read back manifest.version_prop == manifest.version
    after cold boot, plus optional build_type / incremental / root checks.
 
+v1.0.11（2026-11-30 / #4206 B12 U6 / ADR-0065）：接入 UDS `critical_section_guard`
+握手。`capabilities.json` 声明 `critical_section_guard` + `min_critical_section_seconds=300`
++ `default_max_critical_section_seconds=3600`，**不**把 `atomic_commit` 写入
+`requires_agent_capabilities`（D5.6 旧 Agent 滚动兼容）。当
+`STP_CRITICAL_SECTION_REQUIRED=1` 时，在持主机锁且完成下载口门禁之后、首次
+`adb reboot autodloader` / `spd_dump` 写入之前阻塞 `enter`；被拒或通道异常零硬件
+写操作 fail-closed；烧写与必要校验完成后 best-effort 发 UDS `exit`（exit 失败不得
+倒打已成功烧写）。无 `REQUIRED=1` 时按旧兼容路径继续。
+
 v1.0.10（2026-11-26 / #3995）：基于 2026-11-25 P525AAN 批量刷机复盘（PlanRun 1679）两项加固——
 1. 锁内覆盖刷后冷启动稳定窗：新增 `hold_lock_until_boot`（默认 `True`）与
    `boot_stabilize_seconds`（默认 `5.0`，0 关闭），在释放 `/tmp/stp-flash-firmware.lock`
@@ -68,10 +77,12 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Dict, List, Optional, Tuple
 
 _PROGRESS_PREFIX = "PROGRESS "
@@ -86,6 +97,111 @@ _DEFAULT_DOWNLOAD_PORT_CLEAR_WAIT_SECONDS = 5.0
 _POST_FLASH_PORT_CLEAR_WAIT_SECONDS = 10.0
 _DEFAULT_BOOT_STABILIZE_SECONDS = 5.0
 _DOWNLOAD_PORT_POLL_INTERVAL = 0.25
+# Keep in sync with capabilities.json min_critical_section_seconds.
+_MIN_CRITICAL_SECTION_SECONDS = 300
+
+
+class CriticalSectionDenied(RuntimeError):
+    """Raised when a required critical-section enter fails closed."""
+
+    def __init__(self, reason: str, *, request_id: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.request_id = request_id
+
+
+def _cs_request_enter(
+    *,
+    min_critical_section_seconds: int,
+    step_key: str = "",
+    step_timeout_seconds: Optional[int] = None,
+    request_id: Optional[str] = None,
+    timeout_seconds: float = 45.0,
+) -> Optional[str]:
+    """Blocking UDS enter when REQUIRED=1; no-op otherwise (ADR-0065 D5.6).
+
+    Enter reuses Agent ``script_client_request_enter`` (lazy import).
+    No ``__file__`` / sibling module.
+    """
+    if os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return None
+    rid = (request_id or "").strip() or str(uuid.uuid4())
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        raise CriticalSectionDenied("missing_sock", request_id=rid)
+    try:
+        from agent.critical_section import script_client_request_enter  # type: ignore
+    except Exception:
+        try:
+            from backend.agent.critical_section import (  # type: ignore
+                script_client_request_enter,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed
+            raise CriticalSectionDenied(
+                f"import_failed:{type(exc).__name__}", request_id=rid,
+            ) from exc
+    try:
+        msg = script_client_request_enter(
+            sock_path,
+            request_id=rid,
+            min_critical_section_seconds=int(min_critical_section_seconds),
+            step_key=step_key or "",
+            step_timeout_seconds=step_timeout_seconds,
+            timeout_seconds=float(timeout_seconds),
+        )
+    except OSError as exc:
+        raise CriticalSectionDenied(f"connect_failed:{exc}", request_id=rid) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise CriticalSectionDenied(f"socket_error:{exc}", request_id=rid) from exc
+    if not isinstance(msg, dict):
+        raise CriticalSectionDenied("bad_json_type", request_id=rid)
+    if msg.get("op") == "grant" and str(msg.get("request_id") or "") == rid:
+        return rid
+    raise CriticalSectionDenied(
+        str(msg.get("reason") or msg.get("op") or "deny"), request_id=rid,
+    )
+
+
+def _cs_request_exit(
+    request_id: Optional[str], *, timeout_seconds: float = 10.0,
+) -> None:
+    """Best-effort UDS ``op=exit``; never raises to invert a successful flash."""
+    if not request_id or os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        return
+    conn: Optional[socket.socket] = None
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(float(timeout_seconds))
+        conn.connect(sock_path)
+        conn.sendall(
+            (
+                json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+        )
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
+        try:
+            sys.stderr.write(
+                f"WARNING: critical_section exit failed (request_id={request_id}): {exc}\n"
+            )
+            sys.stderr.flush()
+        except OSError:
+            pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 _ALLOWED_ERASE_PARTITIONS = frozenset({
     "metadata",
@@ -1504,6 +1620,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         allow_bypass = _bool(args.get("allow_permit_bypass"), False)
         lock_timeout = int(args.get("lock_timeout_seconds", 7200))
         cache_t0 = time.time()
+        cs_rid: Optional[str] = None
         try:
             # ③ 锁外缓存准备与封包校验；未封包 BSL 在此 fail-closed
             with ensure_firmware(
@@ -1561,6 +1678,23 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         progress=progress,
                     )
                     _assert_live_usb_port("before launching spd_dump")
+                    # ADR-0065: enter AFTER lock + download-port gate, BEFORE first
+                    # irreversible reboot/write (adb reboot autodloader / spd_dump).
+                    try:
+                        cs_rid = _cs_request_enter(
+                            min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                            step_key="flash_firmware_unisoc_bsl",
+                        )
+                    except CriticalSectionDenied as exc:
+                        raise FlashRejectedError(
+                            f"critical_section_enter_denied:{exc.reason}",
+                            route=route,
+                        ) from exc
+                    progress.stamp(
+                        stage="critical-section-enter",
+                        granted=cs_rid is not None,
+                        request_id=cs_rid or "",
+                    )
                     cmd = build_spd_dump_args(
                         spd_dump_bin, local_images, cached_super, spec=spec, usb_port=usb_port
                     )
@@ -1640,6 +1774,11 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                             f"post-flash adb root failed: {root_uid!r}", route=route
                         )
 
+                # Hardware flash + necessary post-burn verify done → best-effort exit.
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
+                    progress.stamp(stage="critical-section-exit", request_id=cs_rid)
+
                 return {
                     "metrics": {
                         "firmware_dir": local_images,
@@ -1672,11 +1811,18 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         "warnings": [entry for entry in log if entry.startswith("WARNING:")],
                         "duration_seconds": round(time.time() - t0, 1),
                         "firmware_cache": fc_metrics,
+                        "critical_section_request_id": cs_rid,
                     }
                 }
         except FirmwareCacheError as exc:
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
             code = getattr(exc, "code", None) or str(exc)
             raise FlashRejectedError(code, route=route) from exc
+        except Exception:
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
+            raise
     except Exception as exc:
         if route is not None and not hasattr(exc, "route"):
             try:
