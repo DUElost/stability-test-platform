@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { Plan, PipelineDef } from '@/utils/api';
+import type { PipelineTemplate, Plan, PipelineDef } from '@/utils/api';
 import {
   EMPTY_LIFECYCLE,
+  buildDraftFromTemplate,
   buildStepsForApi,
   draftSnapshot,
   findStepInLifecycle,
@@ -191,6 +192,119 @@ describe('planEditUtils', () => {
       expect(lc.lifecycle.init![0]).not.toHaveProperty('stall_seconds');
       expect(buildStepsForApi(lc)[0].stall_seconds).toBeNull();
     });
+  });
+
+  // B12-U9 / #4206 C13.1：atomic_group 是刷机临界区保护的唯一承载字段，
+  // 「应用模板 → 保存」与「打开已存 Plan → 保存」两条链路都不得静默丢组。
+  describe('atomic_group 往返（B12-U9）', () => {
+    const planWithAtomic: Plan = {
+      ...basePlan,
+      steps: [
+        {
+          id: 11,
+          step_key: 'flash',
+          script_name: 'flash_firmware_unisoc',
+          script_version: '1.0.8',
+          stage: 'init',
+          sort_order: 0,
+          timeout_seconds: 1800,
+          retry: 0,
+          enabled: true,
+          atomic_group: 'flash_delivery',
+        },
+        {
+          id: 12,
+          step_key: 'oobe_skip',
+          script_name: 'oobe_skip',
+          script_version: '1.0.0',
+          stage: 'init',
+          sort_order: 1,
+          timeout_seconds: 300,
+          retry: 0,
+          enabled: true,
+          atomic_group: 'flash_delivery',
+          skip_satisfies_delivery: true,
+        },
+      ],
+    };
+
+    it('rebuildLifecycleFromPlan 把 atomic_group / skip 读进 lifecycle', () => {
+      const lc = rebuildLifecycleFromPlan(planWithAtomic);
+      expect(lc.lifecycle.init![0].atomic_group).toBe('flash_delivery');
+      expect(lc.lifecycle.init![1].atomic_group).toBe('flash_delivery');
+      expect(lc.lifecycle.init![1].skip_satisfies_delivery).toBe(true);
+    });
+
+    it('保存往返一致：buildStepsForApi 原样发回后端', () => {
+      const steps = buildStepsForApi(rebuildLifecycleFromPlan(planWithAtomic));
+      const flash = steps.find((s) => s.step_key === 'flash');
+      const oobe = steps.find((s) => s.step_key === 'oobe_skip');
+      expect(flash?.atomic_group).toBe('flash_delivery');
+      expect(flash).not.toHaveProperty('skip_satisfies_delivery');
+      expect(oobe?.atomic_group).toBe('flash_delivery');
+      expect(oobe?.skip_satisfies_delivery).toBe(true);
+    });
+
+    it('未配原子组的步骤不往 lifecycle / payload 里塞多余键', () => {
+      const lc = rebuildLifecycleFromPlan(basePlan);
+      expect(lc.lifecycle.init![0]).not.toHaveProperty('atomic_group');
+      expect(lc.lifecycle.init![0]).not.toHaveProperty('skip_satisfies_delivery');
+      const steps = buildStepsForApi(lc);
+      expect(steps[0]).not.toHaveProperty('atomic_group');
+      expect(steps[0]).not.toHaveProperty('skip_satisfies_delivery');
+    });
+
+    // 两份展锐内置模板（U6 起 flash + oobe_skip 同组 flash_delivery）：
+    // 应用 → 保存 → 回读，组名与模板一致。
+    const unisocTemplates: Array<{ name: string; script: string; version: string }> = [
+      { name: 'flash_unisoc', script: 'flash_firmware_unisoc', version: '1.0.8' },
+      { name: 'flash_unisoc_bsl', script: 'flash_firmware_unisoc_bsl', version: '1.0.11' },
+    ];
+    for (const tpl of unisocTemplates) {
+      it(`应用展锐模板 ${tpl.name} → 保存后 atomic_group 与模板一致`, () => {
+        const template: PipelineTemplate = {
+          name: tpl.name,
+          display_name: tpl.name,
+          specialty_key: 'flash',
+          status: 'ready',
+          requires_suite: false,
+          description: '',
+          pipeline_def: {
+            lifecycle: {
+              init: [
+                {
+                  step_id: 'flash',
+                  action: `script:${tpl.script}`,
+                  version: tpl.version,
+                  params: {},
+                  timeout_seconds: 1800,
+                  retry: 0,
+                  enabled: true,
+                  atomic_group: 'flash_delivery',
+                },
+                {
+                  step_id: 'oobe_skip',
+                  action: 'script:oobe_skip',
+                  version: '1.0.0',
+                  params: {},
+                  timeout_seconds: 300,
+                  retry: 0,
+                  enabled: true,
+                  atomic_group: 'flash_delivery',
+                  skip_satisfies_delivery: true,
+                },
+              ],
+              teardown: [],
+            },
+          },
+        };
+        const draft = buildDraftFromTemplate(template);
+        const steps = buildStepsForApi(draft.lifecycle);
+        expect(steps.find((s) => s.step_key === 'flash')?.atomic_group).toBe('flash_delivery');
+        expect(steps.find((s) => s.step_key === 'oobe_skip')?.atomic_group).toBe('flash_delivery');
+        expect(steps.find((s) => s.step_key === 'oobe_skip')?.skip_satisfies_delivery).toBe(true);
+      });
+    }
   });
 
   describe('墙钟未配置往返（#2454）', () => {

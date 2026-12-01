@@ -308,8 +308,9 @@ def _materialize_frozen_108_source(dst: Path) -> Path:
 class FrozenReturnDevice:
     def __init__(self, monkeypatch, tmp_path, *, kind="clear", trusted=True, supported=True):
         # This B6 fixture supplies only the frozen power-cycle package/device.
-        # B7 covers both registered families in its separate init checks.
+        # B7/B13 cover their registered families in their own init checks.
         monkeypatch.delitem(ONBOARDED, "gpu", raising=False)
+        monkeypatch.delitem(ONBOARDED, "usb_net", raising=False)
         self.kind, self.trusted = kind, trusted
         self.alive = kind == "footprint"
         self.writes: list[str] = []

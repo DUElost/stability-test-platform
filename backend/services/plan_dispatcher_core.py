@@ -13,6 +13,10 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.agent.contracts.capabilities import (
+    ATOMIC_COMMIT,
+    normalize_capabilities,
+)
 from backend.agent.contracts.legacy_aee import LEGACY_AEE_SCRIPT_NAMES
 from backend.models.host import Device, Host
 from backend.models.plan import Plan, PlanStep
@@ -29,6 +33,21 @@ from backend.services.resource_pool import (
 from backend.services.script_params import merge_effective_params
 
 
+ATOMIC_PROTECTION_LOST = "atomic_protection_lost"
+# Script-package capability that marks a step as entering a hardware
+# critical section (ADR-0065 D3.5, declared in capabilities.json).
+CRITICAL_SECTION_GUARD = "critical_section_guard"
+# Known flash script family. MTK ``flash_firmware`` has no built-in JSON
+# template, so a hand-built Plan can reference it without any template ever
+# declaring ``atomic_group`` — the gate must recognise it by script name,
+# not only by a ``critical_section_guard`` script-capability declaration.
+FLASH_SCRIPT_NAMES = frozenset({
+    "flash_firmware",
+    "flash_firmware_unisoc",
+    "flash_firmware_unisoc_bsl",
+})
+
+
 class PlanDispatchError(Exception):
     """Unified dispatcher error with optional structured metadata."""
 
@@ -41,9 +60,15 @@ class PlanDispatchError(Exception):
         mixed_watcher_inactive_host_ids: list[str] | None = None,
         disabled_legacy_scripts: list[str] | None = None,
         suite_binding_required: list[str] | None = None,
+        atomic_protection_violations: list[dict] | None = None,
     ) -> None:
         super().__init__(message)
         self.missing_scripts = list(missing_scripts) if missing_scripts else None
+        self.atomic_protection_violations = (
+            list(atomic_protection_violations)
+            if atomic_protection_violations
+            else None
+        )
         self.unavailable_devices = (
             list(unavailable_devices) if unavailable_devices else None
         )
@@ -60,6 +85,12 @@ class PlanDispatchError(Exception):
         )
 
     def detail(self) -> dict | str:
+        if self.atomic_protection_violations:
+            return {
+                "code": ATOMIC_PROTECTION_LOST,
+                "message": str(self),
+                "violations": self.atomic_protection_violations,
+            }
         if self.disabled_legacy_scripts:
             return {
                 "code": "LEGACY_AEE_SCRIPTS_DISABLED",
@@ -242,6 +273,151 @@ def apply_atomic_step_fields(
     if skip_satisfies_delivery is True:
         step_def["skip_satisfies_delivery"] = True
     return step_def
+
+
+def host_supports_atomic_protection(capabilities: object) -> bool:
+    """True when a host heartbeat proves it can run the critical-section guard.
+
+    The Agent capability vocabulary reports ``atomic_commit`` (ADR-0065 /
+    B12 U5); the script-package vocabulary for the same protection is
+    ``critical_section_guard``. Accepting both keeps the gate fail-closed
+    regardless of which vocabulary a host record carries, while a host
+    reporting neither is an old Agent on the rolling-degradation path.
+    """
+    caps = set(normalize_capabilities(capabilities))
+    return ATOMIC_COMMIT in caps or CRITICAL_SECTION_GUARD in caps
+
+
+def _step_script_name(step: Any) -> str:
+    if isinstance(step, Mapping):
+        name = step.get("script_name")
+        if isinstance(name, str) and name:
+            return name
+        action = step.get("action")
+        if isinstance(action, str) and action.startswith("script:"):
+            return action[len("script:"):]
+        return ""
+    return str(getattr(step, "script_name", "") or "")
+
+
+def _step_field(step: Any, name: str) -> Any:
+    if isinstance(step, Mapping):
+        return step.get(name)
+    return getattr(step, name, None)
+
+
+def is_flash_step(
+    step: Any,
+    *,
+    guard_capable_script_keys: Iterable[tuple[str, str]] | None = None,
+    guard_capable_script_names: Iterable[str] | None = None,
+) -> bool:
+    """True for steps that perform an irreversible flash write.
+
+    Recognised by the known flash script family (covering the MTK
+    ``flash_firmware`` no-template path) or by an explicit
+    ``critical_section_guard`` declaration for that script version.
+    """
+    script_name = _step_script_name(step)
+    if not script_name:
+        return False
+    if script_name in FLASH_SCRIPT_NAMES:
+        return True
+    if guard_capable_script_names and script_name in set(guard_capable_script_names):
+        return True
+    if guard_capable_script_keys:
+        version = _step_field(step, "script_version") or _step_field(step, "version")
+        if (script_name, str(version or "")) in set(guard_capable_script_keys):
+            return True
+    return False
+
+
+def find_atomic_protection_violations(
+    steps: Iterable[Any],
+    *,
+    device_host_map: Mapping[int, str | None],
+    host_capabilities_by_host: Mapping[str, object],
+    guard_capable_script_keys: Iterable[tuple[str, str]] | None = None,
+    guard_capable_script_names: Iterable[str] | None = None,
+) -> list[dict]:
+    """Fail-closed gate data: flash steps without ``atomic_group`` on capable hosts.
+
+    A violation is emitted per (flash step, capable host). Hosts without
+    atomic-protection capability produce no violation — they keep the
+    existing rolling-degradation path (atomic keys stripped at claim) and
+    must not be falsely rejected (C13.3).
+    """
+    capable_hosts = {
+        str(host_id)
+        for host_id, caps in host_capabilities_by_host.items()
+        if host_id is not None and host_supports_atomic_protection(caps)
+    }
+    if not capable_hosts:
+        return []
+    devices_by_host: dict[str, list[int]] = {}
+    for device_id, host_id in device_host_map.items():
+        if host_id is not None and str(host_id) in capable_hosts:
+            devices_by_host.setdefault(str(host_id), []).append(int(device_id))
+    if not devices_by_host:
+        return []
+
+    violations: list[dict] = []
+    for step in steps:
+        if _step_field(step, "enabled") is False:
+            continue
+        if not is_flash_step(
+            step,
+            guard_capable_script_keys=guard_capable_script_keys,
+            guard_capable_script_names=guard_capable_script_names,
+        ):
+            continue
+        group = _step_field(step, "atomic_group")
+        if isinstance(group, str) and group.strip():
+            continue
+        step_key = _step_field(step, "step_key") or _step_field(step, "step_id")
+        script_name = _step_script_name(step)
+        script_version = (
+            _step_field(step, "script_version") or _step_field(step, "version")
+        )
+        for host_id in sorted(devices_by_host):
+            violations.append({
+                "code": ATOMIC_PROTECTION_LOST,
+                "step_key": step_key,
+                "script_name": script_name,
+                "script_version": script_version,
+                "host_id": host_id,
+                "device_ids": sorted(devices_by_host[host_id]),
+                "message": (
+                    f"刷机步骤 {step_key or script_name} 缺少 atomic_group，"
+                    f"目标主机 {host_id} 已具备临界区保护能力，"
+                    "拒绝沿无保护路径派发 (atomic_protection_lost)"
+                ),
+            })
+    return violations
+
+
+def check_atomic_protection_gate(
+    steps: Iterable[Any],
+    *,
+    device_host_map: Mapping[int, str | None],
+    host_capabilities_by_host: Mapping[str, object],
+    guard_capable_script_keys: Iterable[tuple[str, str]] | None = None,
+    guard_capable_script_names: Iterable[str] | None = None,
+) -> None:
+    """Raise ``PlanDispatchError`` carrying ``atomic_protection_lost``."""
+    violations = find_atomic_protection_violations(
+        steps,
+        device_host_map=device_host_map,
+        host_capabilities_by_host=host_capabilities_by_host,
+        guard_capable_script_keys=guard_capable_script_keys,
+        guard_capable_script_names=guard_capable_script_names,
+    )
+    if violations:
+        raise PlanDispatchError(
+            "atomic_protection_lost: 刷机步骤缺少 atomic_group，"
+            "目标主机已具备临界区保护能力，拒绝无保护派发",
+            atomic_protection_violations=violations,
+        )
 
 
 def build_lifecycle_from_steps(

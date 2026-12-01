@@ -142,7 +142,7 @@ def _read_paths(family: str) -> set[tuple]:
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     return first.value
             return None
-        if isinstance(func, ast.Name) and func.id == "_param_or_env" and len(call.args) >= 2:
+        if isinstance(func, ast.Name) and func.id in {"_param_or_env", "_resolve_max_seconds"} and len(call.args) >= 2:
             second = call.args[1]
             if isinstance(second, ast.Constant) and isinstance(second.value, str):
                 return second.value

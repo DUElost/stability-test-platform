@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PlanExecutePage from './PlanExecutePage';
+import { formatAtomicProtectionLost } from './atomicProtectionLost';
 import { api, ApiError, fetchAllDevices, fetchAllHosts, fetchAllPlans } from '@/utils/api';
 import { hostKeys } from '@/utils/api/queryKeys';
 import type { ParameterProjection } from '@/utils/api/types';
@@ -2019,4 +2020,26 @@ it('blocks dispatch preview when Plan has conflicting network step types', async
     /usb_net 与 connect_wifi\/monkey_setup 不能混用/,
   );
   expect(screen.getByRole('button', { name: /生成执行预览/ })).toBeDisabled();
+});
+
+describe('formatAtomicProtectionLost (B12-U9)', () => {
+  it('如实展示机读原因码与违规步骤/主机', () => {
+    const err = new ApiError('atomic_protection_lost', 'atomic_protection_lost', {
+      status: 400,
+      details: {
+        code: 'atomic_protection_lost',
+        message: 'atomic_protection_lost',
+        violations: [
+          { step_key: 'flash', script_name: 'flash_firmware', host_id: 'host-a', device_ids: [11] },
+        ],
+      },
+    });
+    const text = formatAtomicProtectionLost(err);
+    expect(text).toContain('atomic_protection_lost');
+    expect(text).toContain('flash @ host-a');
+  });
+
+  it('非该原因码返回 null，不拦截既有错误展示', () => {
+    expect(formatAtomicProtectionLost(new ApiError('OTHER', 'x'))).toBeNull();
+  });
 });

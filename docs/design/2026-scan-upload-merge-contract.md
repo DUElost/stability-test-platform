@@ -22,15 +22,25 @@ Phase A–D 尚未实施。以下执行契约继续描述当前实现；切换�
 
 ## 控制面 merge
 
-> **决策已变更、实现待切换（2026-11-30，#4280）**：[ADR-0032 v1.2 D11](../adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md) 与 [ADR-0062 v2.1 D6A](../adr/ADR-0062-device-log-dedup-before-upload.md) 已废止「UNISOC 控制面 merge = MTK `start_log_scan -merge_files_list`」。UNISOC 分区（含 `CURRENT`）的目标形态是控制面以已发布的 Scan-Result-GT `scan_result.py -d` 产出 legacy merge xls；MTK 分区不变。本节下文描述的是实现批次落地前的现行代码行为，实施者不得把本节当作 UNISOC 工具归属的依据；实现批次合入时必须同步改写本节。
+> **按平台分工（ADR-0032 v1.2 D11 / ADR-0062 v2.1 D6A，#4280 实现批次已落地）**：控制面 merge 必须按分区平台选工具。「UNISOC 控制面 merge = MTK `start_log_scan -merge_files_list`」已废止；UNISOC 分区（含 `CURRENT`）以已发布的 Scan-Result-GT `scan_result.py -d` 产出 legacy merge xls，MTK 分区命令与路径不变。UNISOC 不得把 MTK 工具产出登记为其问题终表（PlanRun 1750 实证：MTK 归并丢失 Assert 行）。
 
-`backend/services/dedup_scan.py:run_merge_sync` 读取中心存储 `dedup/`：
+`backend/services/dedup_scan.py:run_merge_sync` 读取中心存储 `dedup/`，按 `platform` 分流：
+
+**MTK 分区（及未指定平台的历史 flat 调用）**——行为不变：
 
 1. `scan_tool_supports_merge_files_list()` 运行一次 `start_log_scan.py -h` 并缓存结果；
 2. 支持时写同轮临时清单，使用 `-merge_files_list {listfile}`；
 3. 工具过旧、脚本缺失或探测失败时抛 `RuntimeError`，不回退到 `-merge_files`；
 4. `STP_DEDUP_SCAN_TAG` 含 `factory` 时传 `-side factory`，否则传
    `-side shanghai`。
+
+**UNISOC 分区（`platform="unisoc"`，含 `CURRENT`）**——`_run_unisoc_merge_sync`：
+
+1. 工具只认已发布且校验通过的 Scan-Result-GT 包：`STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF`（只接受 `Scan-Result-GT/<version>`）→ `tool_manifest.json` 登记条目（`kind: tool`、未 retired）→ 站点 `packages/Scan-Result-GT/<version>.tar.gz` 整包 sha256 必须等于登记的 `package_sha256`，且成员不得含绝对路径、`..`、符号/硬链接或设备文件 → 解到本机 `tools_cache`（`STP_TOOLS_CACHE_ROOT`，缺省 manifest 旁 `tools_cache/`）并落 `.stp-verified` 标记后才执行；条目 `python` 为 null 时用控制面解释器。任一环失败按「工具未配置」跳过并记 `merge_skip_unisoc_tool_not_configured`，**不得**回落 MTK 工具、Agent 源键或未登记的工作区源码；
+2. 本轮 UNISOC `*_org.xls` 逐份**拷贝**暂存到独立目录（不改写中心原件），执行 `scan_result.py -d <暂存目录>`（cwd 为包内脚本父目录，超时 300s，失败语义与 MTK 链一致）；
+3. 收割暂存目录内本轮新产出的 xls，归一命名为 `Result_MergeFiles.xls`，再走既有发布 → 登记管线落 `dedup/{run_id}/merge/unisoc/`；暂存仅在发布到中心后清理，中心未配置时暂存内的产物目录即登记指向的交付目录。
+
+`stp.issue_match_*` 仍只约束 `DEDUP_FIRST` 分区的问题归并（ADR-0062 D6），与本节两条 merge 链无关。
 
 ### merge 产物表头契约（#2256）
 

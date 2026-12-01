@@ -1,6 +1,9 @@
-"""B5 样板：包现态 ``start_log_scan -merge_files_list``（ADR-0033 Phase 2 选项 A）。
+"""MTK 控制面 merge：包现态 ``start_log_scan -merge_files_list``（ADR-0033 Phase 2 选项 A）。
 
-mtk / unisoc 分区共用本引擎（ADR-0032 D3）。Scan-Result-GT 仍只在 Agent B2。
+仅 MTK 分区走本引擎（ADR-0032 v1.2 D11：命令与路径不变）。UNISOC 分区
+（含 ``CURRENT``）由 ``scan_result_gt_merge.ScanResultGtMergeEngine`` 以已发布
+Scan-Result-GT 的 ``scan_result.py -d`` 归并（同 ADR D11 / ADR-0062 v2.1 D6A）；
+原「两平台同一引擎」（ADR-0032 D3）已废止。
 """
 from __future__ import annotations
 
@@ -10,7 +13,9 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from backend.core.dedup_platform import DEDUP_PLATFORM_UNISOC
 from backend.services.dedup.base import DedupMergeEngine, MergeArgv
+from backend.services.dedup.scan_result_gt_merge import ScanResultGtMergeEngine
 
 logger = logging.getLogger(__name__)
 
@@ -85,16 +90,19 @@ class StartLogScanMergeEngine(DedupMergeEngine):
         return MergeArgv(argv=argv, listfile=listfile)
 
 
-_ENGINE = StartLogScanMergeEngine()
+_MTK_ENGINE = StartLogScanMergeEngine()
+_UNISOC_ENGINE = ScanResultGtMergeEngine()
 
 
 def get_control_plane_merge_engine(platform: str | None = None) -> DedupMergeEngine:
-    """解析控制面 B5 merge 引擎。
+    """按平台解析控制面 merge 引擎（ADR-0032 v1.2 D11）。
 
-    ``platform`` 保留给未来选项 B；选项 A / D3 下 mtk 与 unisoc 返回同一实例。
+    ``unisoc`` → Scan-Result-GT 引擎；``mtk`` 与未指定（历史 flat 调用）→
+    ``start_log_scan -merge_files_list`` 引擎，命令与路径不变。
     """
-    del platform  # D3：两平台同一工具，无分支
-    return _ENGINE
+    if (platform or "").strip().lower() == DEDUP_PLATFORM_UNISOC:
+        return _UNISOC_ENGINE
+    return _MTK_ENGINE
 
 
 def reset_merge_capability_cache_for_tests() -> None:

@@ -370,6 +370,66 @@ class FirmwareCacheSettings(BaseSettings):
         )
 
 
+class UsbNetSettings(BaseSettings):
+    """USB 反向供网 Agent 侧域旋钮（ADR-0066 D5 / D6.1 / #4212 B13-U4）。
+
+    ``STP_USB_NET_ENABLED`` 缺省为 ``false``；即使设为 ``true``，仍必须通过 root 属主
+    ``/etc/stp-usbnet.conf``（``stp-agent-priv usbnet-status`` 退出码 0）才会宣布 ``usb_net``。
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=None,
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    stp_usb_net_enabled: bool = False
+    stp_usb_net_priv_bin: str = "/usr/local/sbin/stp-agent-priv"
+    stp_usb_net_ledger_path: str = ""
+    stp_usb_net_dns_probe_host: str = "www.baidu.com"
+    stp_usb_net_http_probe_url: str = "http://connectivitycheck.gstatic.com/generate_204"
+    stp_usb_net_probe_timeout_seconds: int = 5
+    stp_usb_net_adb_reconnect_timeout_seconds: int = 20
+    stp_usb_net_grant_renew_margin_seconds: int = 180
+    stp_usb_net_heal_max_failures: int = 3
+    stp_usb_net_heal_backoff_base_seconds: float = 10.0
+
+    @field_validator("stp_usb_net_probe_timeout_seconds", mode="before")
+    @classmethod
+    def _v_probe_timeout(cls, value: object) -> int:
+        parsed = _tolerant_seconds(value, 5.0, "STP_USB_NET_PROBE_TIMEOUT_SECONDS")
+        return max(1, int(parsed))
+
+    @field_validator("stp_usb_net_adb_reconnect_timeout_seconds", mode="before")
+    @classmethod
+    def _v_adb_timeout(cls, value: object) -> int:
+        parsed = _tolerant_seconds(
+            value, 20.0, "STP_USB_NET_ADB_RECONNECT_TIMEOUT_SECONDS"
+        )
+        return max(5, int(parsed))
+
+    @field_validator("stp_usb_net_grant_renew_margin_seconds", mode="before")
+    @classmethod
+    def _v_renew_margin(cls, value: object) -> int:
+        parsed = _tolerant_seconds(
+            value, 180.0, "STP_USB_NET_GRANT_RENEW_MARGIN_SECONDS"
+        )
+        return max(30, int(parsed))
+
+    @field_validator("stp_usb_net_heal_max_failures", mode="before")
+    @classmethod
+    def _v_heal_max(cls, value: object) -> int:
+        parsed = _tolerant_seconds(value, 3.0, "STP_USB_NET_HEAL_MAX_FAILURES")
+        return max(1, int(parsed))
+
+    @field_validator("stp_usb_net_heal_backoff_base_seconds", mode="before")
+    @classmethod
+    def _v_heal_backoff(cls, value: object) -> object:
+        return _clamp_positive_seconds(
+            value, "STP_USB_NET_HEAL_BACKOFF_BASE_SECONDS", floor=1.0
+        )
+
+
 @lru_cache(maxsize=1)
 def get_lease_settings() -> LeaseSettings:
     """取租约域 Settings（惰性 + 缓存；不读 `.env` 文件）。"""
@@ -400,6 +460,12 @@ def get_firmware_cache_settings() -> FirmwareCacheSettings:
     return FirmwareCacheSettings()
 
 
+@lru_cache(maxsize=1)
+def get_usb_net_settings() -> UsbNetSettings:
+    """取 USB 反向供网域 Settings（惰性 + 缓存；不读 `.env` 文件）。"""
+    return UsbNetSettings()
+
+
 def reset_agent_settings_caches() -> None:
     """清 Agent 侧**全部** Settings 缓存（ADR-0042 P1 Note 预告的多域扩展）。
 
@@ -411,3 +477,4 @@ def reset_agent_settings_caches() -> None:
     get_heartbeat_settings.cache_clear()
     get_registration_settings.cache_clear()
     get_firmware_cache_settings.cache_clear()
+    get_usb_net_settings.cache_clear()

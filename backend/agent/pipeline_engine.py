@@ -1134,12 +1134,15 @@ class PipelineEngine:
         step_trace_uploader=None,
         # ADR-0065 / B12 U5：activate_permit 需要 host_id（控制面 Query 参数）。
         host_id: Optional[str] = None,
+        # ADR-0066 / B13 U4：认领绑定的 device_network_session 与短期 grant。
+        network_session: Optional[dict] = None,
     ):
         self._adb = adb
         self._serial = serial
         self._run_id = run_id
         self._device_id = device_id
         self._host_id = str(host_id or "")
+        self._network_session = dict(network_session) if isinstance(network_session, dict) else None
         self._scheduler = operation_scheduler
         self._coordinator = coordinator
         self._plan_run_host_id = plan_run_host_id
@@ -1882,44 +1885,75 @@ class PipelineEngine:
         if tail is not None:
             tail["queue_started_monotonic"] = queue_started
 
+        class _PermitWaitStop(Exception):
+            """Internal signal from on_poll to stop waiting without popping before abort."""
+
+        def _poll_wait_guard() -> None:
+            nonlocal tail, wait_deadline
+            if tail is not None:
+                self._refresh_disarm_guard()
+                tail = self._disarm_tail
+                wait_deadline = (
+                    min(wait_deadline, tail["deadline"])
+                    if tail is not None
+                    else legacy_wait_deadline
+                )
+                if disarm_step:
+                    self._publish_disarm_phase(step, "queue")
+            if wait_deadline is not None and (wait_deadline - time.monotonic()) <= 0:
+                self._last_step_error = "incomplete:permit_wait_exhausted"
+                if disarm_step:
+                    self._record_disarm_for_step(
+                        step,
+                        started=False,
+                        incomplete=True,
+                    )
+                raise _PermitWaitStop()
+            if phase == "teardown":
+                return
+            if self._is_lock_lost() or self._canceled:
+                raise _PermitWaitStop()
+            if self._is_aborted is not None and self._is_aborted():
+                if self._atomic_drain_active():
+                    return
+                raise _PermitWaitStop()
+
         self._update_execution_state("WAITING_EXECUTION_SLOT")
         permit = None
+        supports_on_poll = getattr(scheduler, "_supports_on_poll", False) is True
         try:
             while True:
-                if tail is not None:
-                    self._refresh_disarm_guard()
-                    tail = self._disarm_tail
-                    wait_deadline = min(wait_deadline, tail["deadline"]) if tail is not None else legacy_wait_deadline
-                    if disarm_step:
-                        self._publish_disarm_phase(step, "queue")
                 try:
-                    acquire_timeout = 5.0
-                    if wait_deadline is not None:
-                        remaining = wait_deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._last_step_error = "incomplete:permit_wait_exhausted"
-                            if disarm_step:
-                                self._record_disarm_for_step(
-                                    step,
-                                    started=False,
-                                    incomplete=True,
-                                )
-                            return False
-                        acquire_timeout = min(5.0, max(0.05, remaining))
-                    permit = scheduler.acquire(device_id, timeout=acquire_timeout)
+                    _poll_wait_guard()
+                    if supports_on_poll:
+                        wait_timeout = (
+                            max(0.05, wait_deadline - time.monotonic())
+                            if wait_deadline is not None
+                            else None
+                        )
+                        poll_slice = (
+                            min(5.0, wait_timeout)
+                            if wait_timeout is not None
+                            else 5.0
+                        )
+                        permit = scheduler.acquire(
+                            device_id,
+                            timeout=wait_timeout,
+                            poll_interval=poll_slice,
+                            on_poll=_poll_wait_guard,
+                        )
+                    else:
+                        acquire_timeout = 5.0
+                        if wait_deadline is not None:
+                            acquire_timeout = min(
+                                5.0, max(0.05, wait_deadline - time.monotonic())
+                            )
+                        permit = scheduler.acquire(device_id, timeout=acquire_timeout)
                     break
+                except _PermitWaitStop:
+                    return False
                 except PermitWaitTimeout:
-                    if phase == "teardown":
-                        # Keep waiting — cancel / lease-lost must not drop queued disarm.
-                        continue
-                    if self._is_lock_lost() or self._canceled:
-                        return False
-                    if self._is_aborted is not None and self._is_aborted():
-                        if self._atomic_drain_active():
-                            continue
-                        return False
-                    if self._canceled and self._atomic_drain_active():
-                        continue
+                    continue
                 except SchedulerShutdown as exc:
                     # R1: SchedulerShutdown alone ends immediately as incomplete.
                     self._canceled = True
@@ -2361,6 +2395,18 @@ class PipelineEngine:
         # Agent upload/spill/scan keep STP_AEE_NFS_ROOT as the log root.
         if (os.getenv("STP_CONTROL_PLANE_STORAGE_ROOT") or "").strip():
             env["STP_AEE_NFS_ROOT"] = os.environ["STP_CONTROL_PLANE_STORAGE_ROOT"].strip()
+        device_id = getattr(self, "_device_id", None)
+        if device_id is not None:
+            env["STP_DEVICE_ID"] = str(device_id)
+        host_id = getattr(self, "_host_id", None)
+        if host_id:
+            env["STP_HOST_ID"] = host_id
+        api_url = getattr(self, "_api_url", None)
+        if api_url:
+            env["STP_API_URL"] = str(api_url)
+        network_session = getattr(self, "_network_session", None)
+        if network_session is not None and name in ("setup_network", "teardown_network"):
+            env["STP_NETWORK_SESSION"] = json.dumps(network_session, ensure_ascii=False)
         if self._local_db is not None:
             db_path = getattr(self._local_db, "_db_path", None)
             if db_path:

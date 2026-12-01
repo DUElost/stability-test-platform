@@ -255,7 +255,7 @@ MTK 形态**（`ExpType␠` / `DeviceId`）——即工具内部已做列名归�
 - [x] P2 spike（B3）——2026-09-15 执行完毕，五项验收见 §B3
 - [x] 归档端到端（Z2582 真机）：#1998 P1 上送端到端验收达成（2026-09-18：`REMOTE` 660 / `ARCHIVED` 25，推进 7–22s）
 - [ ] Z258 真机：Watcher 冒烟 / 实时性（inotifyd 评估，需真机）—— 跟踪 **#1998**「P2 实时性」
-- [ ] D11 实现批次（另开）：控制面按平台分流 merge 工具（UNISOC 走 Scan-Result-GT `scan_result.py -d`）、工具版本身份/校验对齐、1750 同类输入对拍；跟踪 **#4280**（本修订只锁决策，不关闭 #4280）
+- [x] D11 实现批次：控制面按平台分流 merge 工具（UNISOC 走 Scan-Result-GT `scan_result.py -d`）、工具版本身份/校验对齐（`tool_manifest.json` 登记 + 整包 sha256 + `tools_cache` `.stp-verified`）、1750 同类输入对拍（假已发布 GT 包真实子进程回放 Assert 1 / Count 572）与 MTK 路径不变回归已落地（2026-12-01，见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-control-plane-merge-impl-4280.md`）；生产启用（控制面新增 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF`）与真实工具 1750 对拍完成前 **#4280** 不关闭
 - [x] #463 关闭路径：归档语义裁决完成（§D10，v1.0，落地记录见 Agent Note `2026-09-19-adr0032-d10-archive-semantics-parity-463.md`）；#73 已 CLOSED（采集并入 D4/D8）
 
 ## 关联实现 / Issue
@@ -267,7 +267,7 @@ MTK 形态**（`ExpType␠` / `DeviceId`）——即工具内部已做列名归�
 
 ## Revisit
 
-- **D11 实现批次未落地**（v1.2，#4280）：本修订只废止旧规则并锁定新规则，代码中的 `DedupMergeEngine` / `get_control_plane_merge_engine(platform)` 仍是单引擎形态，属于待收口的不合规存量。实现批次必须完成：按平台分流的引擎与工具解析、UNISOC 工具版本身份与校验载体对齐、`scan_result.py -d` 的控制面输入/产物契约核定、PlanRun 1750 同类输入对拍（Assert 1 / 572）与 MTK 路径不变的回归。实现批次未合入前，任何人不得宣称 UNISOC 控制面 merge 已切换。
+- **D11 实现批次已落地、生产启用待完成**（v1.2，#4280）：`get_control_plane_merge_engine(platform)` 已按平台分流（MTK `StartLogScanMergeEngine` 不变；UNISOC `ScanResultGtMergeEngine` 走已发布 Scan-Result-GT `scan_result.py -d`，工具经 `tool_manifest.json` 登记 + 整包 sha256 校验后解到 `tools_cache` 执行），控制面输入暂存/产物收割契约、1750 同类回放（Assert 1 / 572）与 MTK 回归见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-control-plane-merge-impl-4280.md`。代码合入只完成切换的代码面：控制面 .env 显式新增 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF` 且以真实已发布工具对 1750 同类输入对拍通过前，不得宣称生产已切换，#4280 保持打开。
 - **`stp.issue_match_*` 扩展到 `CURRENT`**：见 D11 第 4 条，后续切片另行立项；其触发条件是已发布的 Scan-Result-GT 提供该契约且 `CURRENT` 侧具备其所需的发生/成员输入，在此之前不构成待决问题。
 - **平台侧发布路径未验证**：B3 spike 验证的是**工具能力**（`-merge_files_list` 消费 15 列
   UNISOC 输入并产出归一表头），**未**经控制面 HTTP 全链路——即 `merge/unisoc/` 在
