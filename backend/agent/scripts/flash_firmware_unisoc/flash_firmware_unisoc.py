@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Flash one Unisoc (SPRD) device to a firmware version prepared from a .pac.
 
+v1.0.8（2026-11-30 / #4206 B12 U6 / ADR-0065）：接入 UDS `critical_section_guard`
+握手。`capabilities.json` 声明 `critical_section_guard` + `min_critical_section_seconds=300`
++ `default_max_critical_section_seconds=1800`，**不**把 `atomic_commit` 写入
+`requires_agent_capabilities`（D5.6）。当 `STP_CRITICAL_SECTION_REQUIRED=1` 时，在
+持主机锁之后、首次 SPL 写入 / `adb reboot bootloader` / fastboot 烧写之前阻塞
+`enter`；被拒或通道异常零硬件写操作 fail-closed；烧写与必要校验完成后
+best-effort 发 UDS `exit`。无 `REQUIRED=1` 时按旧兼容路径继续。
+
 v1.0.7（2026-11-23 / #4086 U4 / ADR-0064 D4）：接入 Agent L1 `ensure_firmware`
 （profile=`unisoc_fastboot`）。四段次序：① 零设备访问启动自检
 `FIRMWARE_CACHE_API_VERSION == 1`；② 保留 `ensure_root` / `resolve_firmware` /
@@ -105,10 +113,13 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from typing import Optional
 
 _PROGRESS_PREFIX = "PROGRESS "
 _MANIFEST = "manifest.json"
@@ -119,6 +130,111 @@ _FASTBOOT_CANDIDATES = (
     "/usr/local/bin/fastboot",
     "/opt/android-sdk/platform-tools/fastboot",
 )
+# Keep in sync with capabilities.json min_critical_section_seconds.
+_MIN_CRITICAL_SECTION_SECONDS = 300
+
+
+class CriticalSectionDenied(RuntimeError):
+    """Raised when a required critical-section enter fails closed."""
+
+    def __init__(self, reason: str, *, request_id: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.request_id = request_id
+
+
+def _cs_request_enter(
+    *,
+    min_critical_section_seconds: int,
+    step_key: str = "",
+    step_timeout_seconds: Optional[int] = None,
+    request_id: Optional[str] = None,
+    timeout_seconds: float = 45.0,
+) -> Optional[str]:
+    """Blocking UDS enter when REQUIRED=1; no-op otherwise (ADR-0065 D5.6).
+
+    Enter reuses Agent ``script_client_request_enter`` (lazy import).
+    No ``__file__`` / sibling module.
+    """
+    if os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return None
+    rid = (request_id or "").strip() or str(uuid.uuid4())
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        raise CriticalSectionDenied("missing_sock", request_id=rid)
+    try:
+        from agent.critical_section import script_client_request_enter  # type: ignore
+    except Exception:
+        try:
+            from backend.agent.critical_section import (  # type: ignore
+                script_client_request_enter,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed
+            raise CriticalSectionDenied(
+                f"import_failed:{type(exc).__name__}", request_id=rid,
+            ) from exc
+    try:
+        msg = script_client_request_enter(
+            sock_path,
+            request_id=rid,
+            min_critical_section_seconds=int(min_critical_section_seconds),
+            step_key=step_key or "",
+            step_timeout_seconds=step_timeout_seconds,
+            timeout_seconds=float(timeout_seconds),
+        )
+    except OSError as exc:
+        raise CriticalSectionDenied(f"connect_failed:{exc}", request_id=rid) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise CriticalSectionDenied(f"socket_error:{exc}", request_id=rid) from exc
+    if not isinstance(msg, dict):
+        raise CriticalSectionDenied("bad_json_type", request_id=rid)
+    if msg.get("op") == "grant" and str(msg.get("request_id") or "") == rid:
+        return rid
+    raise CriticalSectionDenied(
+        str(msg.get("reason") or msg.get("op") or "deny"), request_id=rid,
+    )
+
+
+def _cs_request_exit(
+    request_id: Optional[str], *, timeout_seconds: float = 10.0,
+) -> None:
+    """Best-effort UDS ``op=exit``; never raises to invert a successful flash."""
+    if not request_id or os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        return
+    conn: Optional[socket.socket] = None
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(float(timeout_seconds))
+        conn.connect(sock_path)
+        conn.sendall(
+            (
+                json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+        )
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
+        try:
+            sys.stderr.write(
+                f"WARNING: critical_section exit failed (request_id={request_id}): {exc}\n"
+            )
+            sys.stderr.flush()
+        except OSError:
+            pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def _env(name: str, default: str = "") -> str:
@@ -712,7 +828,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     progress.stamp(stage="preflight", fastboot=_FASTBOOT_BIN)
     mode, dev, fb0 = probe_device(serial, args, progress, log)
     progress.stamp(stage="mode", mode=mode)
-    root_uid = ensure_root(dev, progress, log) if mode == "adb" else "n/a"
+    root_uid = "n/a"
     fw_dir, manifest = resolve_firmware(args, serial, progress, log)
     entries = load_plan(fw_dir, manifest)
     progress.stamp(stage="route", firmware_dir=fw_dir, version=manifest.get("version"),
@@ -757,6 +873,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     allow_nfs = _bool(args.get("allow_nfs_direct_fallback"), False)
     allow_bypass = _bool(args.get("allow_permit_bypass"), False)
     cache_t0 = time.time()
+    cs_rid: Optional[str] = None
     try:
         with ensure_firmware(
             fw_dir,
@@ -771,7 +888,26 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
             # ④ 仅在持有条目 LOCK_SH 后再取主机刷机排他锁
             lock_fd = acquire_host_lock(progress)
 
+            # ADR-0065: enter AFTER host lock, BEFORE first irreversible write/reboot.
+            try:
+                cs_rid = _cs_request_enter(
+                    min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                    step_key="flash_firmware_unisoc",
+                )
+            except CriticalSectionDenied as exc:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                raise RuntimeError(f"critical_section_enter_denied:{exc.reason}") from exc
+            progress.stamp(
+                stage="critical-section-enter",
+                granted=cs_rid is not None,
+                request_id=cs_rid or "",
+            )
+
             if mode == "adb":
+                root_uid = ensure_root(dev, progress, log)
                 spl = spl_decision(local_fw, entries, serial, args, progress, log)
             else:
                 spl = {"mode": "auto", "action": "skipped",
@@ -801,6 +937,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 "fastboot": _FASTBOOT_BIN,
                 "host_lock_fd": lock_fd,
                 "firmware_cache": fc_metrics,
+                "critical_section_request_id": cs_rid,
             }
             metrics.update(flash_partitions(local_fw, entries, serial, args, progress, log))
             if _bool(args.get("wipe"), True):
@@ -829,10 +966,19 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 if state and state != "green":
                     raise RuntimeError(f"verified boot state is {state!r}, expected green")
             metrics["duration_seconds"] = round(time.time() - t0, 1)
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
+                progress.stamp(stage="critical-section-exit", request_id=cs_rid)
             return {"metrics": metrics}
     except FirmwareCacheError as exc:
+        if cs_rid is not None:
+            _cs_request_exit(cs_rid)
         code = getattr(exc, "code", None) or str(exc)
         raise RuntimeError(code) from exc
+    except Exception:
+        if cs_rid is not None:
+            _cs_request_exit(cs_rid)
+        raise
 
 
 def main() -> None:
