@@ -323,4 +323,4 @@
 | 2026-11-10 | ADR-0063 v1.1（claude，15.93 实测 V5 `-p` 可用）：D3 第 4 条订正为 V5 与 V6 都带 `-p` 并核对回显绑定口；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.2（claude，Owner 选甲，#3918）：新增 D7 槽位 USB 在位观测与派发页选择关机设备；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.3（claude，Owner 选方案 1，PlanRun 1255）：D3 第 4 条补写 V5 行缓冲启动与 tty → 口历史核对（`flash_firmware` 1.4.2）；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
-| 2026-12-02 | ADR-0070 v0.2（antigravity，Proposed，#4296，`归属域：n/a`）：响应 PR #4301 合入后独立复核（`#4296#issuecomment-7333221212`）修订 D1–D6 与 ADR-0059 写作约定，确立 `EvidencePublication.root_plan_run_id` 不可变物理锚点与 `chain_role='sequence'` 隔离边界；ADR-0070 仍为 Proposed，转 Accepted 时再按 §7 评估是否登记独立归属行 |
+| 2026-12-02 | ADR-0070 v1.0 转 Accepted（antigravity，Owner 裁决，#4296，`归属域：n/a`）：PR #4313 第 2 轮独立复核通过后转正，并定清 `next_plan_id` / `on_fail_plan_id` 并行独立幂等防环与 `manual_attach` 保留原 `run_type`；`归属域：n/a` 不进 §5.2 域行 |

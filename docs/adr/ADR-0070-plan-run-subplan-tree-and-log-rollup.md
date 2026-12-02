@@ -1,13 +1,14 @@
 # ADR-0070：通用父子 PlanRun 树、子计划终态日志收齐与根级聚合边界
 
-- 状态：**Proposed** v0.2（按 PR #4301 合入后独立复核 `#4296#issuecomment-7333221212` 全面修订阻塞项与 ADR-0059 写作约定，待复核确认与 Owner 裁决转 `Accepted` 后按 ADR-0058 拆批实施）
+- 状态：**Accepted** v1.0（2026-12-02 经 PR #4313 第 2 轮独立复核通过，并由 Owner 同日裁决接受且定清两项非阻塞语义；按 ADR-0058 拆批待实施）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-12-01
 - 版本记录：
+  - v1.0（2026-12-02）：PR #4313 第 2 轮独立复核通过，Owner 同日裁决转 `Accepted`，并吸收两项非阻塞语义定稿：① `PARTIAL_SUCCESS` 下 `next_plan_id` 与 `on_fail_plan_id` 并行各自独立触发与幂等防重（新增 `fallback_plan_triggered`、合并图环路校验与 `uniq_plan_run_chain_child` 按 `chain_role IN ('sequence', 'fallback')` 防重）；② `manual_attach` 保留原 `PlanRun.run_type` 不变。
   - v0.2（2026-12-02）：响应 `#4296#issuecomment-7333221212` 全部 4 项阻塞发现与非阻塞建议：① D4/D5 对齐 `PlanRunStatus`（移除 `ABORTED`）、ADR-0048（设备失败落 `PARTIAL_SUCCESS`、`abort` 才落 `FAILED`）与 ADR-0028/0032（`should_trigger_dedup` 已对 `FAILED` 自动走 `scan → upload`，显式区分 `scan/upload` 与 `run_merge_sync` `merge`）；② D3.2 确立 `EvidencePublication.root_plan_run_id` 为发布期不可变物理锚点，移除不存在的 `primary_folder` 列名，收口一期 `manual_attach` 仅限无子孙的终态孤立 `PlanRun`，并同步约束 `evidence_publication.py`、`compat_rerun.py`、`compat_rerun_supply.py` 与 `evidence_layout.parse_evidence_rel_path`；③ D2 明确列出 `uniq_plan_run_chain_child`、`plan_chain_reconciler.py`、`plan_chain_trigger.py` 与 `plan_run_chain.py` 四处必须收窄至 `chain_role = 'sequence'` 的线性链强假设调用点；④ 按 ADR-0059 逐句重写 `§3 决策` 规则句，并补齐 `run_type` 映射、剩余时长 `<= 0` 拒绝、`manual_attach` 审计/可逆性、独立 retention 与 `#4299` 批量上限衔接。
   - v0.1（2026-12-01）：基于 `#4296` 与 2026-11-26 198 台 7D 长稳战役实证（`#1740–#1761`、`#1749/#1751/#1761` 孤立补跑）及代码基线 `origin/main@0b5e23b4d` 起草（PR #4301）。
-- 决策者：待 Owner 裁决；起草：Antigravity（本地工作面）
+- 决策者：Owner（2026-12-02 裁决接受）；起草：Antigravity（本地工作面）
 - 标签：PlanRun 树, 子计划, 链式执行, 日志收取, 根级聚合
 - 归属域：n/a（PlanRun 执行树与日志收齐边界，不属于 semantic-ownership 域）
 - 关联：
@@ -60,18 +61,18 @@
 2. 控制面创建根 `PlanRun`（`parent_plan_run_id IS NULL`）时，必须将 `chain_role` 设为 `"root"`。
 3. 读路径与树解析器遇到 `root_plan_run_id` 为 `NULL` 的 `PlanRun` 时，必须将其等效根标识解析为该 `PlanRun` 自身的 `id`。
 4. 控制面派生任意子 `PlanRun` 时，必须同步写入 `parent_plan_run_id` 与祖先链的 `root_plan_run_id`，且不得新建孤立的 `root_plan_run_id = self`。
-5. 控制面派发 `catchup`、`append` 或 `manual_attach` 形态的子 `PlanRun` 时，必须将 `PlanRun.run_type` 设为 `"MANUAL"`；调度器自动触发 `sequence` 或 `fallback` 子 `PlanRun` 时，必须将 `PlanRun.run_type` 设为 `"CHAIN"`（保持 `ck_plan_run_type` 约束不变）。
+5. 控制面派发 `catchup` 或 `append` 形态的新子 `PlanRun` 时，必须将 `PlanRun.run_type` 设为 `"MANUAL"`；调度器自动触发 `sequence` 或 `fallback` 子 `PlanRun` 时，必须将 `PlanRun.run_type` 设为 `"CHAIN"`；控制面执行 `manual_attach` 时，必须保留原 `PlanRun.run_type` 不变（不得覆写历史 `"SCHEDULE"` / `"MANUAL"` 来源）。
 6. 控制面不得向任何处于运行中或已终态的 `PlanRun` 原地插入新的 `JobInstance`，也不得修改父 `PlanRun` 或同树其他 `PlanRun` 的 `plan_snapshot`、`PlanRunHost` 或 `PlanRunTargetDevice` 集合。
 
 ### D2. 唯一索引收窄与线性链调用点隔离
 
-1. 实施者必须将数据库部分唯一索引 `uniq_plan_run_chain_child`（`(parent_plan_run_id, plan_id)`）的适用谓词收窄为 `parent_plan_run_id IS NOT NULL AND chain_role = 'sequence'`。
+1. 实施者必须将数据库部分唯一索引 `uniq_plan_run_chain_child` 更新为覆盖 `(parent_plan_run_id, plan_id, chain_role)` 且适用谓词收窄为 `parent_plan_run_id IS NOT NULL AND chain_role IN ('sequence', 'fallback')`。
 2. 实施者必须将以下三处线性顺序链逻辑的查询过滤条件收窄为 `chain_role = 'sequence'`：
    - `backend/scheduler/plan_chain_reconciler.py` 中的 `child_exists` 子查询；
    - `backend/services/plan_chain_trigger.py` 中的 `_rollback_chain_trigger_*` 与 `_chain_missing_segments`；
    - `backend/services/plan_run_chain.py` 中的 `build_plan_run_chain` 线性链尾展开逻辑。
-3. 调度器触发 `chain_role = "sequence"` 自动顺序链时，必须继续遵守单父单 `plan_id` 幂等防重约束。
-4. 控制面派生 `catchup`、`append`、`fallback` 或执行 `manual_attach` 时，可以同一 `parent_plan_run_id` 与同一 `plan_id` 创建或挂载多个子 `PlanRun`。
+3. 调度器触发 `chain_role = "sequence"` 或 `"fallback"` 自动链时，必须各自独立遵守单父单 `chain_role` 幂等防重约束（分别由 `next_plan_triggered` 与 `fallback_plan_triggered` 承载）。
+4. 控制面派生 `catchup`、`append` 或执行 `manual_attach` 时，可以同一 `parent_plan_run_id` 与同一 `plan_id` 创建或挂载多个子 `PlanRun`。
 5. 控制面与 Agent 必须继续以 `device_leases` 作为唯一设备独占事实源；当子计划创建请求包含仍被活跃租约占用的设备时，控制面必须按既有准入或冲突语义拒绝或排队，不得强制剥夺父 `PlanRun` 在跑设备。
 
 ### D3. 子计划派生、事后归并挂载与物理归档不变性
@@ -90,9 +91,9 @@
 
 ### D4. 链式执行策略与设备失败兜底链（`sequence` / `fallback`）
 
-1. 运维在编排 `Plan` 时，可以在保留 `next_plan_id`（顺序链）的同时配置 `on_fail_plan_id`（失败兜底链）及子计划目标设备过滤规则（`all`、`succeeded_only` 或 `failed_only`）。
+1. 运维在编排 `Plan` 时，可以在保留 `next_plan_id`（顺序链）的同时配置 `on_fail_plan_id`（失败兜底链）及子计划目标设备过滤规则（`all`、`succeeded_only` 或 `failed_only`）；控制面在创建或更新 `Plan` 时，必须对 `next_plan_id` 与 `on_fail_plan_id` 组成的有向合并图执行环路校验并拒绝成环配置。
 2. 调度器（`plan_chain_trigger` 与 `plan_chain_reconciler`）在父 `PlanRun` 达到终态并完成 ADR-0052 父终态聚合提交后，如果该父 `PlanRun` 存在人工中止标志（`abort_requested=True` 或 `aborted_job_count > 0`，即 ADR-0048 语义下的 `FAILED`），不得触发 `next_plan_id`（`sequence`）或 `on_fail_plan_id`（`fallback`）。
-3. 当父 `PlanRun` 未发生人工中止且 `failed_job_count > 0`（ADR-0048 语义下的 `PARTIAL_SUCCESS`）并配置了 `on_fail_plan_id` 时，调度器必须针对失败设备子集（`failed_only`）创建 `chain_role = "fallback"` 的子 `PlanRun` 并继承祖先 `root_plan_run_id`。
+3. 当父 `PlanRun` 未发生人工中止且 `failed_job_count > 0`（ADR-0048 语义下的 `PARTIAL_SUCCESS`）时，如果同时配置了 `next_plan_id` 与 `on_fail_plan_id`，调度器必须相互独立地并行评估并触发两者（`next_plan_id` 由 `next_plan_triggered` 承载幂等防重，`on_fail_plan_id` 由 `fallback_plan_triggered` 承载幂等防重且仅针对 `failed_only` 设备子集），两者不得互斥阻塞。
 4. 调度器在执行设备过滤后如果待派发目标设备集为空，必须记录跳过原因并结束本次触发，不得创建空设备集 `PlanRun`。
 
 ### D5. 子计划终态日志 `scan/upload` 与 `merge` 语义（核心原则）
