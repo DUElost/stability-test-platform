@@ -2062,6 +2062,12 @@ export interface Plan {
   barrier_max_wait_seconds?: number | null;
   auto_archive_interval_seconds?: number | null;
   next_plan_id?: number | null;
+  /** ADR-0070 / B15 U1：失败兜底链（与 next_plan_id 合并有向图无环）。 */
+  on_fail_plan_id?: number | null;
+  /** ADR-0070 / B15 U1：兜底链设备过滤；默认 failed_only。 */
+  fallback_device_scope?: 'all' | 'succeeded_only' | 'failed_only';
+  /** ADR-0070 / B15 U1：非人工中止 FAILED 时是否允许自动 merge。 */
+  auto_merge_on_fail?: boolean;
   watcher_policy?: WatcherPolicy | null;
   /** ADR-0029：当前归属项目 key（F2 口径；标签/筛选用） */
   project_key?: string | null;
@@ -2339,6 +2345,24 @@ export interface PlanRunTriggerResult {
   root_plan_run_id?: number | null;
   chain_index?: number;
   next_plan_triggered?: boolean;
+  /** ADR-0070 / B15 U1：父子树角色。 */
+  chain_role?:
+    | 'root'
+    | 'sequence'
+    | 'catchup'
+    | 'fallback'
+    | 'append'
+    | 'manual_attach';
+  /** ADR-0070 / B15 U1：子计划目标设备过滤范围。 */
+  target_device_scope?:
+    | 'all'
+    | 'succeeded_only'
+    | 'failed_only'
+    | 'manual_subset'
+    | 'survivors'
+    | null;
+  /** ADR-0070 / B15 U1：on_fail 兜底链触发幂等标志。 */
+  fallback_plan_triggered?: boolean;
 }
 
 export interface PlanRun {
@@ -2357,6 +2381,24 @@ export interface PlanRun {
   root_plan_run_id?: number | null;
   chain_index?: number;
   next_plan_triggered?: boolean;
+  /** ADR-0070 / B15 U1：父子树角色。 */
+  chain_role?:
+    | 'root'
+    | 'sequence'
+    | 'catchup'
+    | 'fallback'
+    | 'append'
+    | 'manual_attach';
+  /** ADR-0070 / B15 U1：子计划目标设备过滤范围。 */
+  target_device_scope?:
+    | 'all'
+    | 'succeeded_only'
+    | 'failed_only'
+    | 'manual_subset'
+    | 'survivors'
+    | null;
+  /** ADR-0070 / B15 U1：on_fail 兜底链触发幂等标志。 */
+  fallback_plan_triggered?: boolean;
   plan_name?: string | null;
   /** ADR-0029：归属项目 key（plan_run 快照，F2 口径） */
   project_key?: string | null;
