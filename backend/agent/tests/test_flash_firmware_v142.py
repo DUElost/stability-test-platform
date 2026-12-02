@@ -509,7 +509,7 @@ def test_stale_reader_cannot_mark_brom_seen(tmp_path, monkeypatch, capsys):
     assert payload["success"] is False
 
 
-# ── 复核 #3924 第 3 轮（ADR-0063 v1.3 D3 第 4 条「输出完整消费」与信号结算）──────────
+# ── 复核 #3924 第 3 轮（ADR-0063 v1.4 D3 第 4 条「输出完整消费」与信号结算）──────────
 
 def _run_child(tmp_path, script, check, status):
     import sys
@@ -664,7 +664,7 @@ def test_read_error_is_recorded_and_not_eof(tmp_path, monkeypatch):
     assert status["errors"] and "EIO" in status["errors"][0]
 
 
-# ── 复核 #3924 第 4 轮（ADR-0063 v1.3 D3 第 4 条「回显逐次核对」与步骤化结算）──────────
+# ── 复核 #3924 第 4 轮（ADR-0063 v1.4 D3 第 4 条「回显逐次核对」与步骤化结算）──────────
 
 @pytest.mark.parametrize("raw,needle", [
     # 节点名里夹非法字节：替换解码后不得整条跳过

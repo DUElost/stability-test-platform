@@ -185,7 +185,7 @@
         "verify_version"
       ],
       "label": "刷后回读版本核验",
-      "meaning": "刷机完成后回读设备版本与路由给出的目标版本比对，不一致判失败；可用环境变量 STP_FLASH_VERIFY_VERSION 兜底。",
+      "meaning": "刷机完成后回读设备版本与路由给出的目标版本比对，不一致判失败；可用环境变量 STP_FLASH_VERIFY_VERSION 兜底。adb_reboot 路径在跳过 OOBE 之后才核验（1.4.8+）。",
       "unit": "布尔",
       "sensitive": false,
       "version_range": {
@@ -204,7 +204,20 @@
       "version_range": {
         "min_inclusive": "1.2.0"
       },
-      "cautions": "本键只控制版本核验函数内部的 adb-ready 等待：核验因无目标版本被跳过时不消费本键。这不等于整步不观察 adb——刷机工具成功退出后，main 仍先以固定 60 秒窗口做重新枚举观察并记录 reenumerated（观察不到不单独判失败），然后再进入版本核验；核验通过后还会做 boot 稳定等待。"
+      "cautions": "本键只控制版本核验函数内部的 adb-ready 等待：核验因无目标版本被跳过时不消费本键。这不等于整步不观察 adb——刷机工具成功退出后，main 仍先以固定 60 秒窗口做重新枚举观察并记录 reenumerated（观察不到不单独判失败）。1.4.8+ 的 adb_reboot 顺序是：重枚举 → boot 稳定 → 跳过 OOBE → 版本核验；OOBE 未收敛则整步失败且不进入本核验。"
+    },
+    {
+      "path": [
+        "oobe_timeout_seconds"
+      ],
+      "label": "adb_reboot 跳过 OOBE 上限",
+      "meaning": "adb_reboot 刷后在锁内跳过开机向导（写两个 provisioning 标志、停掉 setupwizard、按键 224/82/3）并回读标志位的上限；未收敛则整步失败且不做版本核验。",
+      "unit": "秒（1–3600，缺省 60）",
+      "cautions": "只在 adb_reboot 生效；vbus_cycle 用 vbus_oobe_timeout_seconds。配方与 oobe_skip 1.1.x / `_vbus_skip_oobe` 相同，不读取 oobe_skip 的参数。Plan 后续仍可保留 oobe_skip（标志已为 1 时幂等）。",
+      "sensitive": false,
+      "version_range": {
+        "min_inclusive": "1.4.8"
+      }
     },
     {
       "path": [
@@ -496,7 +509,7 @@
       "label": "跳过 OOBE 上限",
       "meaning": "vbus_cycle 在锁内跳过开机向导（写两个 provisioning 标志、停掉 setupwizard、按键 224/82/3）并回读标志位的上限，未收敛判失败。",
       "unit": "秒（1–3600，缺省 60）",
-      "cautions": "只在 vbus_cycle 生效；与 oobe_skip 脚本同配方，不读取 oobe_skip 的参数。",
+      "cautions": "只在 vbus_cycle 生效；adb_reboot 用 oobe_timeout_seconds。与 oobe_skip 脚本同配方，不读取 oobe_skip 的参数。",
       "sensitive": false,
       "version_range": {
         "min_inclusive": "1.4.0"

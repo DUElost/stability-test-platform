@@ -164,8 +164,12 @@ def test_coordinator_60s_configuration_still_delivers_every_30s(monkeypatch):
     monkeypatch.setattr(module.requests, "post", post)
     coordinator._loop()
     assert len(received) == 4
-    assert received[0] <= 30
-    assert all(b-a <= 30 for a, b in zip(received, received[1:], strict=False))
+    # #4279 引入随机浮点 jittered_interval(30, max_seconds=30) 后，假时钟累加
+    # (a + 10.0) + ((a + 30.0) - (a + 10.0)) 在 IEEE-754 float64 下约 3.3% 概率
+    # 向上舍入 1 ULP（30.000000000000007），放宽 1e-9 浮点容差（不放宽 30s 业务上界）。
+    assert received[0] <= 30 + 1e-9
+    deltas = [b - a for a, b in zip(received, received[1:], strict=False)]
+    assert all(delta <= 30 + 1e-9 for delta in deltas), f"deltas exceeded 30s budget: {deltas}"
 
 
 def interrupted_engine_payload(monkeypatch, tmp_path, kind, family="sleep"):

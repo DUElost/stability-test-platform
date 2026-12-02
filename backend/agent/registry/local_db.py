@@ -152,6 +152,7 @@ class LocalDB:
         self._ensure_dle_register_outbox_schema()
         self._ensure_terminal_outbox_schema()
         self._ensure_active_job_registry_schema()
+        self._ensure_segment_evidence_schema()
         self._backfill_step_trace_tokens()
         conn.commit()
         logger.info(f"LocalDB initialized: {db_path}")
@@ -1394,3 +1395,481 @@ class LocalDB:
                 "event_type": event_type,
             })
         return result
+
+    # ------------------------------------------------------------------
+    # B14 D1: segment_instance_state / segment_action_intent / observation_log
+    # ------------------------------------------------------------------
+
+    def _ensure_segment_evidence_schema(self) -> None:
+        """Create/upgrade B14 segment evidence tables idempotently."""
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS segment_instance_state (
+                job_id               INTEGER NOT NULL,
+                slot_key             TEXT    NOT NULL,
+                segment_id           TEXT    NOT NULL,
+                specialty            TEXT    NOT NULL,
+                binding_status       TEXT    NOT NULL DEFAULT 'bound',
+                baseline_json        TEXT,
+                planned_count        INTEGER,
+                next_observation_seq INTEGER NOT NULL DEFAULT 1,
+                init_completed       INTEGER NOT NULL DEFAULT 0,
+                last_progress_ts     REAL,
+                updated_at           TEXT    NOT NULL,
+                PRIMARY KEY (job_id, slot_key)
+            );
+            CREATE TABLE IF NOT EXISTS segment_action_intent (
+                job_id              INTEGER NOT NULL,
+                slot_key            TEXT    NOT NULL,
+                action_id           TEXT    NOT NULL,
+                segment_id          TEXT    NOT NULL,
+                step_id             TEXT    NOT NULL,
+                fencing_token       TEXT    NOT NULL DEFAULT '',
+                intent_status       TEXT    NOT NULL DEFAULT 'PENDING_ACTION',
+                action_payload_json TEXT,
+                outcome_json        TEXT,
+                observation_seq     INTEGER,
+                trace_event_id      TEXT,
+                created_at          TEXT    NOT NULL,
+                updated_at          TEXT    NOT NULL,
+                PRIMARY KEY (job_id, slot_key, action_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_segment_intent_status
+                ON segment_action_intent(job_id, slot_key, intent_status);
+            CREATE TABLE IF NOT EXISTS segment_observation_log (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id          INTEGER NOT NULL,
+                slot_key        TEXT    NOT NULL,
+                segment_id      TEXT    NOT NULL,
+                trace_event_id  TEXT    NOT NULL,
+                observation_seq INTEGER NOT NULL,
+                content_digest  TEXT    NOT NULL,
+                envelope_json   TEXT    NOT NULL,
+                is_conflict     INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT    NOT NULL,
+                UNIQUE(trace_event_id, content_digest)
+            );
+            CREATE INDEX IF NOT EXISTS idx_segment_obs_job_slot
+                ON segment_observation_log(job_id, slot_key, observation_seq);
+            """
+        )
+
+    def register_segment_state(
+        self,
+        job_id: int,
+        slot_key: str,
+        segment_id: str,
+        specialty: str,
+        *,
+        baseline: Optional[Dict[str, Any]] = None,
+        planned_count: Optional[int] = None,
+        binding_status: str = "bound",
+    ) -> Dict[str, Any]:
+        """Persist (job_id, slot_key, segment_id) and baseline before any device action."""
+        now = datetime.now(timezone.utc).isoformat()
+        baseline_json = (
+            json.dumps(baseline, ensure_ascii=False, sort_keys=True)
+            if baseline is not None else None
+        )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO segment_instance_state
+                    (job_id, slot_key, segment_id, specialty, binding_status,
+                     baseline_json, planned_count, next_observation_seq,
+                     init_completed, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+                    ON CONFLICT(job_id, slot_key) DO UPDATE SET
+                        segment_id = excluded.segment_id,
+                        specialty = excluded.specialty,
+                        binding_status = CASE
+                            WHEN segment_instance_state.binding_status = 'conflict_stopped'
+                            THEN 'conflict_stopped'
+                            ELSE excluded.binding_status
+                        END,
+                        baseline_json = COALESCE(
+                            segment_instance_state.baseline_json,
+                            excluded.baseline_json
+                        ),
+                        planned_count = COALESCE(
+                            segment_instance_state.planned_count,
+                            excluded.planned_count
+                        ),
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        int(job_id),
+                        str(slot_key),
+                        str(segment_id),
+                        str(specialty),
+                        str(binding_status),
+                        baseline_json,
+                        planned_count,
+                        now,
+                    ),
+                )
+        return self.get_segment_state(job_id, slot_key) or {}
+
+    def get_segment_state(self, job_id: int, slot_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM segment_instance_state WHERE job_id = ? AND slot_key = ?",
+                (int(job_id), str(slot_key)),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "slot_key": row["slot_key"],
+            "segment_id": row["segment_id"],
+            "specialty": row["specialty"],
+            "binding_status": row["binding_status"],
+            "baseline": json.loads(row["baseline_json"]) if row["baseline_json"] else None,
+            "planned_count": row["planned_count"],
+            "next_observation_seq": row["next_observation_seq"],
+            "init_completed": bool(row["init_completed"]),
+            "last_progress_ts": row["last_progress_ts"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_segment_states(self, job_id: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM segment_instance_state WHERE job_id = ? ORDER BY slot_key",
+                (int(job_id),),
+            ).fetchall()
+        return [
+            {
+                "job_id": r["job_id"],
+                "slot_key": r["slot_key"],
+                "segment_id": r["segment_id"],
+                "specialty": r["specialty"],
+                "binding_status": r["binding_status"],
+                "baseline": json.loads(r["baseline_json"]) if r["baseline_json"] else None,
+                "planned_count": r["planned_count"],
+                "next_observation_seq": r["next_observation_seq"],
+                "init_completed": bool(r["init_completed"]),
+                "last_progress_ts": r["last_progress_ts"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def mark_segment_init_completed(self, job_id: int, slot_key: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE segment_instance_state
+                    SET init_completed = 1, updated_at = ?
+                    WHERE job_id = ? AND slot_key = ?
+                    """,
+                    (now, int(job_id), str(slot_key)),
+                )
+
+    def mark_segment_conflict_stopped(self, job_id: int, slot_key: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE segment_instance_state
+                    SET binding_status = 'conflict_stopped', updated_at = ?
+                    WHERE job_id = ? AND slot_key = ?
+                    """,
+                    (now, int(job_id), str(slot_key)),
+                )
+
+    def allocate_segment_observation_seq(
+        self,
+        job_id: int,
+        slot_key: str,
+        *,
+        min_next_seq: Optional[int] = None,
+    ) -> int:
+        """Atomically allocate the next durable observation_seq for *(job_id, slot_key)*."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT next_observation_seq FROM segment_instance_state "
+                    "WHERE job_id = ? AND slot_key = ?",
+                    (int(job_id), str(slot_key)),
+                ).fetchone()
+                current = int(row["next_observation_seq"]) if row else 1
+                if min_next_seq is not None and int(min_next_seq) > current:
+                    current = int(min_next_seq)
+                self._conn.execute(
+                    "UPDATE segment_instance_state "
+                    "SET next_observation_seq = ?, updated_at = ? "
+                    "WHERE job_id = ? AND slot_key = ?",
+                    (current + 1, now, int(job_id), str(slot_key)),
+                )
+                return current
+
+    def sync_segment_observation_watermark(
+        self,
+        job_id: int,
+        slot_key: str,
+        min_next_seq: int,
+    ) -> int:
+        """Ensure next_observation_seq is at least *min_next_seq* after takeover."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT next_observation_seq FROM segment_instance_state "
+                    "WHERE job_id = ? AND slot_key = ?",
+                    (int(job_id), str(slot_key)),
+                ).fetchone()
+                current = int(row["next_observation_seq"]) if row else 1
+                target = max(current, int(min_next_seq))
+                if row is not None and target != current:
+                    self._conn.execute(
+                        "UPDATE segment_instance_state "
+                        "SET next_observation_seq = ?, updated_at = ? "
+                        "WHERE job_id = ? AND slot_key = ?",
+                        (target, now, int(job_id), str(slot_key)),
+                    )
+                return target
+
+    def record_segment_action_intent(
+        self,
+        job_id: int,
+        slot_key: str,
+        segment_id: str,
+        action_id: str,
+        step_id: str,
+        fencing_token: str,
+        action_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Durably commit an action intent BEFORE executing a device action (D1)."""
+        now = datetime.now(timezone.utc).isoformat()
+        payload_json = (
+            json.dumps(action_payload, ensure_ascii=False, sort_keys=True)
+            if action_payload is not None else None
+        )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO segment_action_intent
+                    (job_id, slot_key, action_id, segment_id, step_id,
+                     fencing_token, intent_status, action_payload_json,
+                     created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING_ACTION', ?, ?, ?)
+                    ON CONFLICT(job_id, slot_key, action_id) DO NOTHING
+                    """,
+                    (
+                        int(job_id),
+                        str(slot_key),
+                        str(action_id),
+                        str(segment_id),
+                        str(step_id),
+                        str(fencing_token),
+                        payload_json,
+                        now,
+                        now,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM segment_action_intent "
+                    "WHERE job_id = ? AND slot_key = ? AND action_id = ?",
+                    (int(job_id), str(slot_key), str(action_id)),
+                ).fetchone()
+        return self._intent_row_to_dict(row) if row else {}
+
+    def update_segment_action_intent_status(
+        self,
+        job_id: int,
+        slot_key: str,
+        action_id: str,
+        intent_status: str,
+        *,
+        outcome: Optional[Dict[str, Any]] = None,
+        observation_seq: Optional[int] = None,
+        trace_event_id: Optional[str] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        outcome_json = (
+            json.dumps(outcome, ensure_ascii=False, sort_keys=True)
+            if outcome is not None else None
+        )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE segment_action_intent
+                    SET intent_status = ?,
+                        outcome_json = COALESCE(?, outcome_json),
+                        observation_seq = COALESCE(?, observation_seq),
+                        trace_event_id = COALESCE(?, trace_event_id),
+                        updated_at = ?
+                    WHERE job_id = ? AND slot_key = ? AND action_id = ?
+                    """,
+                    (
+                        str(intent_status),
+                        outcome_json,
+                        observation_seq,
+                        trace_event_id,
+                        now,
+                        int(job_id),
+                        str(slot_key),
+                        str(action_id),
+                    ),
+                )
+
+    def list_segment_action_intents(
+        self,
+        job_id: int,
+        slot_key: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            if slot_key is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM segment_action_intent "
+                    "WHERE job_id = ? AND slot_key = ? ORDER BY created_at, action_id",
+                    (int(job_id), str(slot_key)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM segment_action_intent "
+                    "WHERE job_id = ? ORDER BY slot_key, created_at, action_id",
+                    (int(job_id),),
+                ).fetchall()
+        return [self._intent_row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _intent_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "job_id": row["job_id"],
+            "slot_key": row["slot_key"],
+            "action_id": row["action_id"],
+            "segment_id": row["segment_id"],
+            "step_id": row["step_id"],
+            "fencing_token": row["fencing_token"],
+            "intent_status": row["intent_status"],
+            "action_payload": (
+                json.loads(row["action_payload_json"])
+                if row["action_payload_json"] else None
+            ),
+            "outcome": json.loads(row["outcome_json"]) if row["outcome_json"] else None,
+            "observation_seq": row["observation_seq"],
+            "trace_event_id": row["trace_event_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def should_emit_segment_progress(
+        self,
+        job_id: int,
+        slot_key: str,
+        now_ts: float,
+        *,
+        merge_window_seconds: float = 3600.0,
+    ) -> bool:
+        """Enforce 60-minute pure-progress merge window using host monotonic/UTC clock."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT last_progress_ts FROM segment_instance_state "
+                    "WHERE job_id = ? AND slot_key = ?",
+                    (int(job_id), str(slot_key)),
+                ).fetchone()
+                if row is None:
+                    return True
+                last_ts = row["last_progress_ts"]
+                if last_ts is not None and (float(now_ts) - float(last_ts)) < float(merge_window_seconds):
+                    return False
+                self._conn.execute(
+                    "UPDATE segment_instance_state SET last_progress_ts = ?, updated_at = ? "
+                    "WHERE job_id = ? AND slot_key = ?",
+                    (float(now_ts), now_iso, int(job_id), str(slot_key)),
+                )
+                return True
+
+    def record_segment_observation(
+        self,
+        *,
+        job_id: int,
+        slot_key: str,
+        segment_id: str,
+        trace_event_id: str,
+        observation_seq: int,
+        content_digest: str,
+        envelope: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Persist observation envelope; detect same-key-different-content conflicts."""
+        now = datetime.now(timezone.utc).isoformat()
+        envelope_json = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT id, content_digest, envelope_json FROM segment_observation_log "
+                    "WHERE trace_event_id = ?",
+                    (str(trace_event_id),),
+                ).fetchall()
+                if any(r["content_digest"] == content_digest for r in existing):
+                    return {"status": "duplicate_idempotent", "conflict": False}
+                is_conflict = 1 if len(existing) > 0 else 0
+                self._conn.execute(
+                    """
+                    INSERT INTO segment_observation_log
+                    (job_id, slot_key, segment_id, trace_event_id,
+                     observation_seq, content_digest, envelope_json,
+                     is_conflict, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(job_id),
+                        str(slot_key),
+                        str(segment_id),
+                        str(trace_event_id),
+                        int(observation_seq),
+                        str(content_digest),
+                        envelope_json,
+                        is_conflict,
+                        now,
+                    ),
+                )
+        return {
+            "status": "conflict" if is_conflict else "inserted",
+            "conflict": bool(is_conflict),
+        }
+
+    def list_segment_observations(
+        self,
+        job_id: int,
+        slot_key: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            if slot_key is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM segment_observation_log "
+                    "WHERE job_id = ? AND slot_key = ? ORDER BY id",
+                    (int(job_id), str(slot_key)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM segment_observation_log "
+                    "WHERE job_id = ? ORDER BY id",
+                    (int(job_id),),
+                ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "job_id": r["job_id"],
+                "slot_key": r["slot_key"],
+                "segment_id": r["segment_id"],
+                "trace_event_id": r["trace_event_id"],
+                "observation_seq": r["observation_seq"],
+                "content_digest": r["content_digest"],
+                "envelope": json.loads(r["envelope_json"]),
+                "is_conflict": bool(r["is_conflict"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]

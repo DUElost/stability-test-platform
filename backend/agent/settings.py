@@ -387,7 +387,7 @@ class UsbNetSettings(BaseSettings):
     stp_usb_net_priv_bin: str = "/usr/local/sbin/stp-agent-priv"
     stp_usb_net_ledger_path: str = ""
     stp_usb_net_dns_probe_host: str = "www.baidu.com"
-    stp_usb_net_http_probe_url: str = "http://connectivitycheck.gstatic.com/generate_204"
+    stp_usb_net_http_probe_url: str = "http://connect.rom.miui.com/generate_204"
     stp_usb_net_probe_timeout_seconds: int = 5
     stp_usb_net_adb_reconnect_timeout_seconds: int = 20
     stp_usb_net_grant_renew_margin_seconds: int = 180

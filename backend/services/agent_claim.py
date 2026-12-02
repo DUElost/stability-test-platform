@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.agent.contracts.segment_evidence import (
+    extract_frozen_segments_from_pipeline_def,
+)
 from backend.core.metrics import claim_lease_failed_total
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import DeviceStatus, HostStatus, JobStatus, LeaseStatus, LeaseType
@@ -106,6 +109,8 @@ class JobOut(BaseModel):
     # ADR-0066 D2.4 / B13 U1：若本任务绑定了受管网络供给会话，随 JobOut 下发
     # session_id/generation 与（对 usb_net）控制面签名短期 usbnet_grant。
     network_session: Optional[Dict[str, Any]] = None
+    # ADR-0068 D1 / B14 U1：冻结段绑定列表（job_id, slot_key, segment_id 等）。
+    segment_bindings: Optional[List[Dict[str, Any]]] = None
 
 
 async def enrich_job_metadata(
@@ -899,6 +904,9 @@ async def claim_agent_jobs(
                 plan_run_host_total_job_count=prh_info[1] if prh_info else None,
                 started_at=_iso_or_none(j.started_at),
                 network_session=network_session_map.get(j.id),
+                segment_bindings=extract_frozen_segments_from_pipeline_def(
+                    j.id, j.pipeline_def
+                ),
             )
         )
     return out

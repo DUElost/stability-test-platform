@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.job import StepTrace
+from backend.services.segment_evidence import ingest_segment_evidence_from_traces
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,8 @@ async def reconcile_step_traces(
     host_id: str,
     traces: List[dict],
     db: AsyncSession,
+    *,
+    admission_source: str = "step_trace_batch",
 ) -> dict:
     """
     Idempotently insert StepTraces from Agent replay.
@@ -61,6 +64,9 @@ async def reconcile_step_traces(
         if result.rowcount > 0:
             inserted += 1
 
+    await ingest_segment_evidence_from_traces(
+        db, traces, admission_source=admission_source
+    )
     await db.commit()
     logger.info(
         "reconcile: host=%s inserted=%d/%d transitioned=%d",
