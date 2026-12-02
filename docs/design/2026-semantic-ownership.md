@@ -325,5 +325,7 @@
 | 2026-11-10 | ADR-0063 v1.2（claude，Owner 选甲，#3918）：新增 D7 槽位 USB 在位观测与派发页选择关机设备；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.3（claude，Owner 选方案 1，PlanRun 1255）：D3 第 4 条补写 V5 行缓冲启动与 tty → 口历史核对（`flash_firmware` 1.4.2）；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-12-02 | ADR-0063 v1.4（cursor，Accepted，归属域 `flash-tool`）：由 ADR-0069 v1.0 D2.3 修订 D4.6——主机刷机并发上限统一归口 `K-Lane`（默认 `K=1`），`vbus_slots` 降级为离线候选开关门控；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
+| 2026-12-02 | ADR-0063 v1.5（cursor，Accepted，归属域 `flash-tool`，#4339）：D3 允许必要情况下 `verify_version=false`；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-12-02 | ADR-0069 v1.0（cursor，Accepted，#4276，`归属域：n/a`）：经 PR #4288 第 3 轮权威独立复核通过后 Owner 裁决转 Accepted；刷机通道调度跨越控制面 claim、回收器与 Agent 执行引擎，不新增独立语义域，故不登记新归属行 |
 | 2026-12-02 | ADR-0070 v1.0 转 Accepted（antigravity，Owner 裁决，#4296，`归属域：n/a`）：PR #4313 第 2 轮独立复核通过后转正，并定清 `next_plan_id` / `on_fail_plan_id` 并行独立幂等防环与 `manual_attach` 保留原 `run_type`；`归属域：n/a` 不进 §5.2 域行 |
+| 2026-12-02 | ADR-0058 v1.8（D13 双轨规划、Gate-0 入口首审、L4 真实用户入口验收与 #3950–#3953 收口，Owner 2026-12-02 裁决）：`batch-delivery` 行锚点（D8）与分层不变，不新增 Registry 字段或队列门禁，仅登记版本变化与验收主体独立边界 |

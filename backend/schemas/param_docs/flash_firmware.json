@@ -185,13 +185,13 @@
         "verify_version"
       ],
       "label": "刷后回读版本核验",
-      "meaning": "刷机完成后回读设备版本与路由给出的目标版本比对，不一致判失败；可用环境变量 STP_FLASH_VERIFY_VERSION 兜底。adb_reboot 路径在跳过 OOBE 之后才核验（1.4.8+）。",
+      "meaning": "刷机完成后回读设备版本与路由给出的目标版本比对，不一致判失败；可用环境变量 STP_FLASH_VERIFY_VERSION 兜底。adb_reboot 路径在跳过 OOBE 之后才核验（1.4.8+）；vbus_cycle 同样在跳过 OOBE 之后核验。缺省 true；1.4.9+ 允许显式 false，关闭时 vbus 成功收在写包+开机+OOBE（#4339）。",
       "unit": "布尔",
       "sensitive": false,
       "version_range": {
         "min_inclusive": "1.2.0"
       },
-      "cautions": "跳过版本核验的前提是**路由已成功但 route 没有目标版本**（典型是显式指定 firmware_dir、DA/scatter 已齐、目录无 manifest 因而无 version）：此时核验函数以 skipped 返回成功，该函数本身不再等 adb、也不读版本。指纹路由缺 latest/版本会在路由阶段直接失败（success=False），不会走到 skipped。开着本开关不等于一定做了核验。刷成功后 main 仍会先做固定 60 秒重新枚举观察（见 verify_wait_seconds），与本核验是否跳过无关。"
+      "cautions": "跳过版本核验的前提是**路由已成功但 route 没有目标版本**（典型是显式指定 firmware_dir、DA/scatter 已齐、目录无 manifest 因而无 version）：此时核验函数以 skipped 返回成功，该函数本身不再等 adb、也不读版本。指纹路由缺 latest/版本会在路由阶段直接失败（success=False），不会走到 skipped。开着本开关不等于一定做了核验。刷成功后 main 仍会先做固定 60 秒重新枚举观察（见 verify_wait_seconds），与本核验是否跳过无关。1.4.9+：`trigger_mode=vbus_cycle` 时显式 `verify_version=false` 不得在取锁前拒绝；关闭核验只跳过 prop 比对，开机到 ADB 与跳过 OOBE 仍必须通过。开启核验且 route 无目标版本时，vbus 在取锁前失败。"
     },
     {
       "path": [
@@ -431,7 +431,7 @@
       "label": "刷机触发方式",
       "meaning": "选择怎样让设备进入 BROM 被刷机工具捕获：adb_reboot（缺省）在工具就绪后发 adb reboot，与 1.3.20 一致；vbus_cycle 用于已关机、没有 ADB 的设备，经主机上的可控 USB Hub 对该设备的槽位先断电、在工具就绪后上电。",
       "unit": "字符串（adb_reboot 或 vbus_cycle）",
-      "cautions": "去空白并转小写后，其它取值直接失败。vbus_cycle 要求本机 /etc/stp-agent/usb-power-slots.json 登记了该 serial 的槽位、stp-agent-priv 的 capabilities 同时报 usb-power 与 usb-power/expect-slot（只报 usb-power 的旧 wrapper 直接失败），且设备已关机：adb device 态的设备先核对它在映射槽位口上，取锁后、第一次切电前被 adb reboot -p 关机，unauthorized（adb 关机与重启都做不到）直接失败，offline 等其它状态进切电流程，槽位口上有除 BROM/preloader 可刷态与关机态（0e8d:2046）之外的 USB 枚举也直接失败；这些检查不过时失败，不做任何切电。每次切电都把脚本读到的槽位交给 wrapper 比对，映射被改写时 wrapper 在切电之前拒绝；wrapper 回显的槽位仍与脚本读到的不一致时即停手。vbus_cycle 必须开启 verify_version 且固件有目标版本，并且必须开启端口绑定（1.4.0 只支持 V6，V5 直接失败；1.4.1 起 V5 与 V6 在 Linux 上都缺省开启并带 -p；require_port_binding=false 或非 Linux 直接失败）。上电后任何失败或异常都会给该槽位断电隔离。",
+      "cautions": "去空白并转小写后，其它取值直接失败。vbus_cycle 要求本机 /etc/stp-agent/usb-power-slots.json 登记了该 serial 的槽位、stp-agent-priv 的 capabilities 同时报 usb-power 与 usb-power/expect-slot（只报 usb-power 的旧 wrapper 直接失败），且设备已关机：adb device 态的设备先核对它在映射槽位口上，取锁后、第一次切电前被 adb reboot -p 关机，unauthorized（adb 关机与重启都做不到）直接失败，offline 等其它状态进切电流程，槽位口上有除 BROM/preloader 可刷态与关机态（0e8d:2046）之外的 USB 枚举也直接失败；这些检查不过时失败，不做任何切电。每次切电都把脚本读到的槽位交给 wrapper 比对，映射被改写时 wrapper 在切电之前拒绝；wrapper 回显的槽位仍与脚本读到的不一致时即停手。verify_version 缺省 true；步骤可以显式设为 false（1.4.9+，#4339），关闭时不得因此拒绝 vbus_cycle。verify_version 为 true 时必须有固件目标版本。vbus_cycle 必须开启端口绑定（1.4.0 只支持 V6，V5 直接失败；1.4.1 起 V5 与 V6 在 Linux 上都缺省开启并带 -p；require_port_binding=false 或非 Linux 直接失败）。上电后任何失败或异常都会给该槽位断电隔离。",
       "sensitive": false,
       "version_range": {
         "min_inclusive": "1.4.0"

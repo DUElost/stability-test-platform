@@ -140,6 +140,10 @@ async def test_build_recovery_job_payload_marks_teardown_resumed():
         def scalar_one_or_none(self):
             return prh
 
+        def all(self):
+            # #4318 起 build_recovery_job_payload 额外经 get_segment_watermarks_for_job 查询段投影水位。
+            return []
+
     db = AsyncMock()
     db.get = AsyncMock(return_value=plan_run)
     db.execute = AsyncMock(return_value=_PRHResult())
