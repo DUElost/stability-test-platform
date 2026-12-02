@@ -91,6 +91,7 @@ def _seed_running_atomic_job(
         last_heartbeat=now,
         created_at=now,
         boot_id=f"boot-{suffix}",
+        last_agent_instance_id=f"fg-{suffix}",
         agent_capabilities=[FINISHING_GUARD_V2, ATOMIC_COMMIT, FORCE_ABORT],
     )
     device = Device(

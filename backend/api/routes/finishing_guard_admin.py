@@ -15,6 +15,7 @@ from backend.services.finishing_guard import (
     close_admission_sync,
     count_active_atomic_guards_sync,
     is_admission_open_sync,
+    open_admission_sync,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["finishing-guard"])
@@ -29,6 +30,19 @@ def close_finishing_guard_admission_endpoint(
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="admin required")
     out = close_admission_sync(db)
+    db.commit()
+    return ok(out)
+
+
+@router.post("/finishing-guard/admission/open")
+def open_finishing_guard_admission_endpoint(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """ADR-0065 D5.7 / #4206 U12：准入恢复开闸（admission FOR UPDATE → admission_open=true）。"""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="admin required")
+    out = open_admission_sync(db)
     db.commit()
     return ok(out)
 
