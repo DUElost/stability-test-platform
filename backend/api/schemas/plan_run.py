@@ -362,6 +362,8 @@ class DeviceMatrixItem(BaseModel):
     grace_remaining_seconds: Optional[int] = None
     pending_claim_remaining_seconds: Optional[int] = None
     pending_claim_deadline_at: Optional[str] = None
+    # ADR-0069 D4.1 / #4276 U4：PENDING 排队子原因投影（刷机通道排队为 "flash_lane"）。
+    pending_reason: Optional[str] = None
     heartbeat_deadline_at: Optional[str] = None
     is_stuck: bool = False
     busy_reason: Optional[str] = None
