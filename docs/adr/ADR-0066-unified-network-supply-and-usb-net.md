@@ -1,10 +1,11 @@
 # ADR-0066：统一网络供给模块（WiFi 与 USB 反向供网）及出口策略预留
 
-- 状态：**Accepted** v1.1（2026-11-27 Owner 裁决勘误 D6：单调代次水位 `min_allowed_generation` 仅按 `device_serial` 维护并移除按 `usb_devpath` 跨设备比较、补齐可执行 sysfs 校验与 `usbnet-teardown` 关闭语义；v1.0 同日经 PR #4185 第四轮独立复核通过（`f6e9252e1`）并接受，归属域 `network-supply`，按批次 B13 #4212 待实施）
+- 状态：**Accepted** v2.0（2026-12-02 修订草案，待 Owner 裁决并合入转正；未激活前现行实现继续按 v1.1 基线解释——本 PR 保持 draft 直至裁决通过）
 - 优先级：P2
 - 目标里程碑：M7
 - 日期：2026-11-26
 - 版本记录：
+  - v2.0（2026-12-02 修订草案）：依据一线试用复盘与 `/grill-me` 需求对齐修订 D1–D5 / D7 / D8 / §5：① `resource_pool` 收敛为仅管理外部路由器配置差异化的 `wifi` 池，`usb_net` 作为 `Agent host` 固有能力彻底脱离手工建池（以 `resource_type="usb_net"` + `egress` 直选，参数由宿主机 `/etc/stp-usbnet.conf` 与 `Host.usbnet_max_devices` 权威约束，`DeviceDesiredNetwork` 与 `DeviceNetworkSession` 对 `usb_net` 允许 `resource_pool_id = NULL`）；② 新增 `device_desired_network` 表达无 TTL、不占用 `DeviceLease(MAINTENANCE)` 的设备期望网络态作为主体（替代原 4h `manual_network_supply` 独占调试锁，保留强释与专用审计放行兜底），并补齐控制面心跳 `pending_device_network_provisions` 下发与 Agent 后台线程池异步建网及 `provision-report` 回报；③ 确立普通离线与同方式/同池兼容 `PlanRun` 复用设备期望网络（跑完不拆网）、异方式/异池覆盖 `PlanRun` 临时切换并于终态恢复原期望态、`flash_firmware`（含 `vbus_cycle` 与 `adb_reboot`）准入自动清除期望绑定并在认领前等待退网回纯 `adb` 的四路仲裁；④ 将 `/devices`（复用既有「网络」列、项目筛选与跨页 `selection-preview`）设为批量启停网络主操作面（开放给 `普通登录用户` 选用去密池与 `usb_net` 直连），`/network-supply` 聚焦 `wifi` 供给池配置、全网会话监控与高危审计放行（限 `管理员`）。
   - v1.1（2026-11-27）：Owner 依据 PR #4213 / B13 #4212 规划复核裁决勘误 D6.2 / D6.3 / §5 Phase 1b：① 因 `lease_generation` 按设备单调递增、不能跨设备比较，`revocation_state` 单调代次水位收敛为仅按 `device_serial` 索引（`min_allowed_generation_by_serial`），移除按 `usb_devpath` 索引的水位，物理口互斥由 `active_bindings` 单口唯一占用保障；② 明确可执行 sysfs 校验（经 `realpath` 解析内核 `/sys/class/net/<iface>`、`device` 与 `driver` 符号链接并限定目标位于 `/sys/devices/` 与 `/sys/bus/usb/drivers/`，叶子属性经 `dir_fd` + `O_NOFOLLOW` 读取）；③ 补齐 `usbnet-teardown` 无条件推进 `min_allowed_iat_by_egress` 覆盖已签发但尚未挂桥授权、`attaching` 满额重入与预写未入桥 `detached_unbridged` 收敛，以及「先 `down` → 挂桥 → 回读 `brport/isolated == "1"` → `up`」隔离前置判据。
   - v1.0（2026-11-27）：第四轮独立复核通过（`f6e9252e1`），Owner 同日裁决转 `Accepted`（确认采纳全文与 Phase 1 允许登记 `wifi+vpn` 池），同步补入两项非阻塞表述收紧（首签 `usb_devpath` 取自最近心跳 USB 拓扑；已签发 `usbnet_grant` 会话回收撤销义务总则），在 `docs/design/2026-semantic-ownership.md` 登记 `network-supply` 归属域并在 ADR-0063 关联区交叉引用 D4.5 对 D3.11 的受限增补。
   - v0.4（2026-11-27）：按 PR #4185 三轮独立复核（`31a02fd05`）收口三项 P1 阻塞与两项 P2 契约冲突。
@@ -67,77 +68,77 @@ STP 平台中，绝大多数稳定性专项（离线 Monkey、Aging DDR、GPU、
 
 > 以下 D1–D8 节规则句遵循 [ADR-0059](./ADR-0059-contract-and-sop-writing-conventions.md) 写作约定：仅使用「必须 / 不得 / 建议 / 可以」，并明确执行者。
 
-### D1 顶层架构与正交分层（网络供给 × 接入子模块 × 出口策略）
+### D1 顶层架构与正交分层（设备网络主体 × 接入方式 × 出口策略）
 
-1. 控制面与前端必须将既有「WiFi 资源池」升级为统一的「网络供给（Network Supply）」域，并沿用 `resource_pool` 表作为供给池配置的唯一事实源，不得为不同接入方式拆分平行资源池表。
-2. `resource_pool.resource_type` 必须收敛为受控枚举，包含两个平级接入子模块：
-   - `"wifi"`：设备通过 `wlan0` 接入无线 AP；
-   - `"usb_net"`：设备通过 USB RNDIS（`rndis0 → usb0`）接入所属 Agent host 的本地 NAT 网桥。
-3. 出口策略必须作为与接入方式正交的配置属性 `config.egress` 存放于 `resource_pool.config` 中，合法值枚举为 `"direct"`（缺省，普通直连）与 `"vpn"`（预留，YouTube 等海外访问出口）。历史记录缺少 `config.egress` 键时，控制面必须将其等同于 `"direct"` 处理。
-4. Phase 2 启用 `"vpn"` 出口时，平台必须优先采用**网关侧出口分流**（`usb_net` 在 Agent host 侧经独立出口网桥或策略路由导向透明代理/TUN；`wifi` 指向已配置海外旁路由的专属 SSID），控制面与 Agent 不得将「在测试机上安装并分发第三方 VPN 应用及订阅凭据」作为平台主路径。
-5. 未启用网络供给的专项（如离线 Monkey、Aging DDR、PowerCycle、刷机）不得消耗任何网络供给池配额，Agent 也不得为此类设备修改 USB 复合模式或 WiFi 状态。
-6. 参数合并序与项目解耦：网络供给池必须保持与测试项目正交（不隶属于项目实体），派发期参数注入必须遵循 `#4182 Phase 3`（预留 ADR-0067）在 `plan_dispatcher_core.py` 维护的唯一五层合并序。
+1. 控制面与前端必须将「Android 设备的网络状态控制」作为网络供给域的主体，并将 `PlanRun` 内的 `setup_network` / `teardown_network` 收敛为任务周期内的快捷前置与临时覆盖；控制面与前端不得要求 `usb_net` 复用「路由器供给池」的人工建池流程。
+2. 平台网络供给包含两个平级接入方式，并与出口策略 `egress ∈ {"direct", "vpn"}` 正交解耦：
+   - `"wifi"`：设备通过 `wlan0` 接入无线 AP；由于无线路由器存在独立 SSID、密码、带机量与旁路由出口差异，控制面与 `管理员` 必须继续使用 `resource_pool`（`resource_type = "wifi"`）管理 WiFi 供给池，新建与启用供给池接口不得再创建 `resource_type = "usb_net"` 记录（历史存量记录仅保留只读外键兼容）；
+   - `"usb_net"`：设备通过 USB RNDIS（`rndis0 → usb0`）接入所属 `Agent host` 的本地 NAT 网桥；`usb_net` 属于 `Agent host` 固有联网能力，其网桥名、保留子网、上游 DNS 与单机并发硬上限 `usbnet_max_devices` 必须以宿主机 root 属主 `/etc/stp-usbnet.conf` 为唯一参数真源，控制面与用户直接以 `(resource_type = "usb_net", egress)` 选用，不得要求关联 `resource_pool_id`。
+3. 出口策略在 WiFi 池上存放于 `resource_pool.config.egress`，在设备期望态与会话上存放于显式 `egress` 列，合法值枚举为 `"direct"`（缺省，普通直连）与 `"vpn"`（预留，YouTube 等海外访问出口）。历史记录缺少 `config.egress` 键时，控制面必须将其等同于 `"direct"` 处理。
+4. Phase 2 启用 `"vpn"` 出口时，平台必须优先采用**网关侧出口分流**（`usb_net` 在 `Agent host` 侧经独立出口网桥或策略路由导向透明代理/TUN；`wifi` 指向已配置海外旁路由的专属 SSID），控制面与 `Agent` 不得将「在测试机上安装并分发第三方 VPN 应用及订阅凭据」作为平台主路径。
+5. 未启用网络供给的离线 `PlanRun`（如离线 Monkey、Aging DDR、PowerCycle、普通测试）不得消耗额外配额或擅自改动设备既有的期望网络状态；`Agent` 不得对既无设备期望网络又无任务网络分配的设备修改 USB 复合模式或 WiFi 状态。
+6. 参数合并序与项目解耦：网络供给池必须保持与测试项目正交（不隶属于项目实体），派发期参数注入必须遵循 `#4182 Phase 3`（[ADR-0067](./ADR-0067-project-log-profile-and-param-layering.md)）在 `plan_dispatcher_core.py` 维护的唯一五层合并序。
 
-### D2 生命周期、三时点租约交接、原子互斥与单机配额
+### D2 设备期望网络态主体、三时点交接、非阻塞互斥与单机配额
 
-1. 网络供给必须支持「任务级按需启停（主路径）」与「管理员手动调试启停（辅助路径）」两种生命周期入口：
-   - **任务级入口**：PlanRun 在准入物化事务内预留会话与池名额，在 Agent 认领时绑定 `JOB` 租约，在 `init` 开启供给，在 `teardown`（接入 ADR-0065 A 类 `teardown_disarm`）上报解除证据并由 Job 终态统一归还入口裁定释放或转欠账；
-   - **手动调试入口**：管理员可以在「网络供给」管理页对当前空闲的未退役设备手动开启或断开临时调试供网，也可以对异常滞留的供网会话执行强制释放或专用审计放行。
-2. 控制面必须新增设备级受管供网会话表 `device_network_session`（遵循单数表名规范），作为受管供网设备状态追踪的唯一权威；每条记录必须包含 `id`、`device_id`、`host_id`、`resource_pool_id`、`source`（`"job"` | `"manual"`）、`job_instance_id`（`source="job"` 时非空，`source="manual"` 时为空）、`lease_id`（关联 `device_leases.id`）、`generation`（绑定时的 `device.lease_generation` fencing token）、`resource_type`、`egress`、`legacy_path`（布尔值，标识经资源池派发的存量 `connect_wifi`/`monkey_setup` 路径）、`status`（`"RESERVED"` | `"PROVISIONING"` | `"ACTIVE"` | `"RELEASING"` | `"RELEASE_FAILED"` | `"RELEASED"`）、`release_reason`（`"teardown_confirmed"` | `"unclaimed_canceled"` | `"late_confirmed"` | `"debt_discharged"` | `"manual_released"` | `"manual_override"` | `NULL`）、`assigned_ip`、`prior_network_snapshot`（JSONB）、`created_by`、`expires_at`（`source="manual"` 时必填，默认 `now + 4h`）与 `released_at`。
-   - **数据库 `CHECK` 约束**：`lease_id IS NULL AND generation IS NULL` 只可以出现在以下两种任务态：`source = 'job' AND status = 'RESERVED'`，或 `source = 'job' AND status = 'RELEASED' AND release_reason = 'unclaimed_canceled'`；其余全部状态（包括 `source = 'manual'` 全生命周期，以及 `source = 'job'` 在认领绑定后的 `PROVISIONING` / `ACTIVE` / `RELEASING` / `RELEASE_FAILED` 与其他 `release_reason` 的 `RELEASED`）必须满足 `lease_id IS NOT NULL AND generation IS NOT NULL`。
-3. 控制面必须通过部分唯一索引强制同一台设备同一时刻至多持有一条未释放（`status IN ('RESERVED', 'PROVISIONING', 'ACTIVE', 'RELEASING', 'RELEASE_FAILED')`）的 `device_network_session` 记录。
-4. **任务会话三时点租约交接与未认领核销**：
-   - **时点 1（准入物化预留）**：`admission_transaction` 在 `materialize_jobs_and_allocations` 同事务内为每个需要资源池的 `PENDING` `JobInstance`（含新 `setup_network` 与经资源池派发的存量 `connect_wifi`/`monkey_setup`）写入 `device_network_session(source="job", status="RESERVED", lease_id=NULL, generation=NULL)`；
-   - **时点 2（认领绑定租约与首次签发 `usbnet_grant`）**：`agent_claim.py` 在为 `PENDING` Job 获取 `DeviceLease(JOB)` 的同一嵌套事务内，必须查出该 `job_instance_id` 对应的 `"RESERVED"` 会话并原子写入 `lease_id = lease.id`、`generation = lease.lease_generation`、状态推进至 `"PROVISIONING"`，同时向 Agent 随 `JobOut` 下发会话身份与（对 `usb_net`）D6 第 2 条规定的控制面签名短期 `usbnet_grant`（首签 `grant.usb_devpath` 必须取自该设备在目标 Agent host 最近一次心跳上报的 USB 拓扑路径；若挂桥前设备重枚举导致路径变化，Agent 必须先经 D5 第 3 条 `grant-renew` 换取绑定新路径的授权再调用 `usbnet-attach`）；若应有预留会话缺失或已被释放，控制面必须回滚该 Job 的认领嵌套事务；
-   - **时点 3（开启前校验）**：`setup_network` 在执行任何设备状态变更之前，必须核验已拿到有效的 `(session_id, generation)`（且 `usb_net` 具备有效未过期的 `usbnet_grant`），缺失时必须 fail-closed 退出；
-   - **未认领即终态核销**：当 `PENDING` Job 在被 Agent 认领前即因中止、取消或失败进入终态时，控制面必须在将其置为终态的同一数据库事务内将关联的 `"RESERVED"` 会话直接推进为 `"RELEASED"`（`release_reason="unclaimed_canceled"`，`lease_id=NULL`，`generation=NULL`，`released_at=now`），不得遗留未释放预留会话，也不得触碰不存在的 `JOB` 租约。
-5. **手动会话与全类型任务的设备占用原子互斥及首次签发 `usbnet_grant`**：
-   - 手动开启供网必须复用 ADR-0019 `DeviceLease`（`lease_type = MAINTENANCE`，`reason = "manual_network_supply"`，`holder = <admin_username>`）作为设备占用载体，不得仅凭 `device_network_session` 独立表达占用；
-   - 手动开启接口必须按与 `admission_pump.py:admission_transaction` 一致的无死锁锁序（`Host FOR UPDATE` → `Device FOR UPDATE` → 目标 `ResourcePool FOR UPDATE`）开启单个数据库事务，并在锁内原子完成全部校验：① 设备未退役且在线；② 无活跃 `JobInstance`（`PENDING` / `RUNNING` / `UNKNOWN`）；③ 无任意类型的 `ACTIVE` `DeviceLease`（包括运行中 `JOB`/`SCRIPT` 租约、ADR-0061 归还欠账 `MAINTENANCE` 租约及其他维护租约）；④ 无未释放 `device_network_session`；⑤ 满足本条第 7 款的跨池单机与池全局去重配额；
-   - 校验通过后，控制面必须在同一事务内推进 `device.lease_generation`、写入 `DeviceLease(MAINTENANCE)` 并写入绑定该 `lease_id` 与 `generation` 的 `device_network_session(source="manual", status="PROVISIONING")`；事务提交后，控制面必须随下发给 Agent 的手动启网指令为 `usb_net` 会话签发并附带首个短期 `usbnet_grant`（绑定该 `session_id`、`generation` 与该设备最近一次心跳上报的 `usb_devpath`）；
-   - `admission_transaction` 在持有 `Host FOR UPDATE` 与 `Device FOR UPDATE` 锁期间，必须经 `_classify_dispatch_devices_sync` 同步拒绝任意存在 `ACTIVE` `DeviceLease`（自然拦截手动供网 `MAINTENANCE` 租约）或未释放 `device_network_session` 的目标设备；上述互斥必须对联网任务、普通离线任务、普通刷机任务与 `vbus_cycle` 刷机任务同等生效；
-   - PlanRun 触发期（入队前）控制面可以做前置快速提示（明确返回手动调试供网占用人并提示先释放），但最终互斥仲裁必须由上述同事务锁与 `DeviceLease` 唯一索引保障。
-6. **手动调试超时与代次守卫**：
-   - 管理员可以对未释放的 `source="manual"` 会话显式续期（单次续期步长与总时长上限由控制面配置约束）；
-   - 当 `source="manual"` 会话超过 `expires_at` 时，控制面定时巡检必须校验 `(session_id, generation)` 匹配后将其状态推进为 `"RELEASING"` 并下发回收指令；
-   - 在回收未获得确认或经 D4 第 5 条专用审计放行前，控制面不得释放该会话绑定的 `DeviceLease(MAINTENANCE)`，也不得将 `device_network_session` 标记为 `"RELEASED"`。
-7. **跨池单机硬上限与目标池全局去重配额口径**：
-   - 每台 Agent host 的 `usb_net` 绝对并发硬上限 `usbnet_max_devices`（缺省 `8`，范围 `1–32`）必须由该主机 root 属主配置文件权威定义（见 D6 第 1 条），并由 Agent 随心跳上报控制面存入 `Host` 显式列（不得写进 `Host.extra` 裸键）；单个逻辑 `usb_net` 池的 `config.max_devices_per_host` 作为池级软上限，该池在某主机上的生效上限必须取 `min(host.usbnet_max_devices, pool.config.max_devices_per_host)`；
-   - **目标池全局去重口径**：目标资源池的当前全局占用必须按 `device_id` 去重统计并集大小——即同一 `resource_pool_id` 下「持有未释放 `device_network_session`（`RESERVED` / `PROVISIONING` / `ACTIVE` / `RELEASING` / `RELEASE_FAILED`，含任务与手动）的设备集合」与「持有处于 `ACTIVE_JOB_STATUSES` 的 `JobInstance` 对应 `resource_allocation` 的设备集合」之并集基数。该口径必须保证：① 同一设备同时存在会话与分配记录时不重复计数；② `JobInstance` 已进终态但 `device_network_session` 仍处于 `RELEASING` / `RELEASE_FAILED` 未确认回收时继续计入目标池全局占用；
-   - 无论任务准入物化还是手动开启，控制面必须在持有 `Host FOR UPDATE` 与 `ResourcePool FOR UPDATE` 锁的同一事务内，按**分配后的数量**执行三项原子校验：① 本宿主跨全部 `usb_net` 池的未释放会话数加上本次该宿主待新增 `usb_net` 设备数不得超过 `host.usbnet_max_devices`；② 目标池在本宿主的未释放会话数加上本次待新增数不得超过该池在宿主的生效上限；③ 目标池按上述并集去重口径计算的全局当前占用加上本次待新增设备数（跨多主机共享同池时按全部目标设备合计）不得超过 `pool.max_concurrent_devices`。
+1. 网络供给必须以「设备期望网络态（主路径）」为核心，并兼容「`PlanRun` 任务级快捷前置/临时覆盖（辅助路径）」两种入口：
+   - **设备期望网络态入口（主路径）**：`普通登录用户` 或 `管理员` 可以按项目、主机、机型或勾选对一台或多台在线未退役设备批量启用或关闭目标网络（`"usb_net"` 直连或已启用的 `wifi` 池）；该状态无 TTL 自动过期，且**不得占用 `DeviceLease(MAINTENANCE)`**，已启用期望网络的设备必须继续保持对普通离线与兼容联网 `PlanRun` 的可派发能力；
+   - **任务级快捷入口（辅助路径）**：`PlanRun` 可以在准入物化事务内选用 `network_supply_mode = "usb_net"` 或 `network_pool_id`（`wifi` 池），并在任务认领与执行期按需复用设备既有期望态或临时覆盖切换，在 `teardown`（接入 ADR-0065 A 类 `teardown_disarm`）与 Job 终态完成临时会话核销或恢复。
+   - **废弃独占调试锁**：控制面必须用上述无 TTL、非独占的设备期望网络态（`source = "device"`）替代 v1.1 的 4h `manual_network_supply` `DeviceLease(MAINTENANCE)` 独占调试锁，仅保留「强制释放」与「专用审计放行」作为异常失联或残留卡死的运维兜底。
+2. 控制面必须新增设备期望网络表 `device_desired_network`（`device_id` 主键、单数表名），作为设备长期期望连网配置的唯一权威；同时沿用 `device_network_session` 作为运行时受管硬件/网络绑定台账：
+   - `device_desired_network` 必须包含 `device_id`、`resource_type`（`"wifi"` | `"usb_net"`）、`egress`（`"direct"` | `"vpn"`）、`resource_pool_id`（`wifi` 时非空、`usb_net` 时为 `NULL`）、`desired_generation`、`enabled_by`、`enabled_at`、`last_error` 与 `updated_at`；数据库 `CHECK` 约束必须强校验 `(resource_type = 'wifi' AND resource_pool_id IS NOT NULL) OR (resource_type = 'usb_net' AND resource_pool_id IS NULL)`；
+   - `device_network_session` 必须支持 `resource_pool_id` 可空（与上述相同 `CHECK` 规则）、`source ∈ {"device", "job", "manual"}`（其中 `"manual"` 仅作存量过渡兼容）、新增状态 `"PROVISION_FAILED"`（表示异步建网失败但保留期望或待人工介入）、新增 `release_reason`（`"desired_cleared"`、`"pre_flash_cleared"`、`"temp_plan_replaced"`），以及记录被异池 `PlanRun` 临时覆盖前原期望态的 `saved_desired_pool_id` 与 `saved_desired_type`；
+   - **数据库 `CHECK` 约束**：`lease_id IS NULL` 仅可以出现在以下三类会话中：① `source = 'device'`（但 `generation IS NOT NULL`，由控制面在写会话时单调推进 `device.lease_generation` 作为 `usbnet_grant` 与撤销屏障的防重放代次，同时不写 `DeviceLease`）；② `source = 'job' AND status = 'RESERVED'`（`generation IS NULL`）；③ `source = 'job' AND status = 'RELEASED' AND release_reason = 'unclaimed_canceled'`（`generation IS NULL`）；其余状态必须满足 `lease_id IS NOT NULL AND generation IS NOT NULL`。
+3. 控制面必须通过部分唯一索引强制同一台设备同一时刻至多持有一条未释放（`status IN ('RESERVED', 'PROVISIONING', 'ACTIVE', 'PROVISION_FAILED', 'RELEASING', 'RELEASE_FAILED')`）的 `device_network_session` 记录。
+4. **任务会话三时点租约交接、设备期望态复用/覆盖与未认领核销**：
+   - **时点 1（准入物化预留）**：`admission_transaction` 在 `materialize_jobs_and_allocations` 同事务内为需要新开或临时切换网络的 `PENDING` `JobInstance` 写入 `device_network_session(source="job", status="RESERVED", lease_id=NULL, generation=NULL)`（当 `network_supply_mode="usb_net"` 时，`resource_pool_id=NULL` 且不写入虚拟 `resource_allocation`）；若设备已存在匹配的 `device_desired_network`（同 `resource_type`、`egress` 及同 `resource_pool_id`），`PlanRun` 可以直接复用既有设备网络并在步骤参数注入 `desired_network_preserved = true`；若 `PlanRun` 显式要求不同网络方式或不同 `wifi` 池，控制面必须将原 `device_desired_network` 快照记入新会话的 `saved_desired_*` 字段；
+   - **时点 2（认领绑定租约与首次签发 `usbnet_grant`）**：`agent_claim.py` 在为 `PENDING` Job 获取 `DeviceLease(JOB)` 的同一嵌套事务内，若存在关联 `"RESERVED"` 会话，必须原子写入 `lease_id = lease.id`、`generation = lease.lease_generation`、状态推进至 `"PROVISIONING"`（若设备存在尚未退出的旧 `source='device'` 会话，控制面必须在认领前先将其置为 `RELEASING` 并待双侧摘桥确认后再认领新会话），同时向 `Agent` 下发会话身份与（对 `usb_net`）短期 `usbnet_grant`；若应有预留会话缺失或已被释放，控制面必须回滚该 Job 的认领嵌套事务；
+   - **时点 3（开启前校验）**：`setup_network` 在执行任何设备状态变更之前，必须核验已拿到有效的 `(session_id, generation)`（或经控制面标记复用既有设备期望网络且本机校验连通）；缺失时必须 fail-closed 退出；
+   - **未认领即终态核销**：当 `PENDING` Job 在被 `Agent` 认领前即因中止、取消或失败进入终态时，控制面必须在将其置为终态的同一数据库事务内将关联的 `"RESERVED"` 会话直接推进为 `"RELEASED"`（`release_reason="unclaimed_canceled"`，`lease_id=NULL`，`generation=NULL`，`released_at=now`），不得遗留未释放预留会话，也不得触碰不存在的 `JOB` 租约。
+5. **批量设备期望态启用、部分放行与心跳异步收敛（闭合心跳下发链路）**：
+   - 批量启停接口（`POST /api/v1/devices/bulk-network-supply`）必须允许 `普通登录用户`（仅可选用经白名单剥密的活跃 `wifi` 池或 `usb_net` 直连）按 `host_id` 顺序获取 `Host FOR UPDATE` → `Device FOR UPDATE`（`wifi` 再锁 `ResourcePool FOR UPDATE`）锁并逐台判定：① 设备与所属 `Agent host` 未退役且处于 `ONLINE`；② 无活跃 `flash_firmware` 作业、无开放 `usb_net` 归还欠账、无正在进行的 `RELEASING` 会话；③ 满足本条第 7 款的主机与池并发配额；④ 若为 `usb_net`，额外校验 `Host.agent_capabilities` 含 `"usb_net"`、具备最近心跳 `usb_devpath` 且未处于 `usbnet-teardown` 冷却窗；
+   - 批量接口必须采用**部分放行**语义：合格设备原子写入/更新 `device_desired_network`、推进 `device.lease_generation` 并写入 `device_network_session(source="device", status="PROVISIONING", lease_id=NULL, generation=new_gen)`；不合格设备不得阻断同批其他合格设备，控制面必须在响应体返回逐台 `ok` / `skipped` / `failed` 原因明细并记录审计日志（不得在审计明文写入 WiFi 密码）；
+   - **心跳下发与结果回报闭环**：控制面必须在心跳响应中通过 `pending_device_network_provisions` 向所属 `Agent` 下发 `source="device" AND status="PROVISIONING"` 的建网指令（`usb_net` 在每次下发时按控制面真实墙钟实时签发短期 `usbnet_grant`；`wifi` 凭据经已鉴权的 `X-Agent-Secret` 心跳响应信道下发），并通过 `pending_device_network_releases`（兼容保留 `pending_manual_network_releases`）下发 `status="RELEASING"` 退网指令；`Agent` 异步建网完成后必须调用控制面回报接口（`provision-report`），成功则置 `"ACTIVE"` 并落库 `assigned_ip` 与 `prior_network_snapshot`，失败则置 `"PROVISION_FAILED"` 并更新 `device_desired_network.last_error`；
+   - **非阻塞派发**：`admission_transaction` 不得因设备持有 `source="device"` 的 `device_network_session` 或 `device_desired_network` 而拒绝普通离线或兼容联网 `PlanRun`；仅存在活跃 `JOB`/`SCRIPT` 租约、ADR-0061 归还欠账、或未释 `source="job"`/`"manual"` 会话时才拦截派发。
+6. **设备期望态的关闭、强制释放与专用审计放行**：
+   - `普通登录用户` 或 `管理员` 批量关闭设备网络时，控制面必须删除 `device_desired_network` 并将对应 `source="device"` 会话推进为 `"RELEASING"`（若尚未真实建链且未触碰设备，可以直接核销为 `"RELEASED"`/`"desired_cleared"` 并对 `usb_net` 记录待撤销屏障）；
+   - `Agent` 完成双侧退网回读并回调释放确认接口后，控制面将 `device_network_session` 置为 `"RELEASED"`；若设备失联导致回收失败，会话转入 `"RELEASE_FAILED"`（对于 `usb_net`，登记 ADR-0061 欠账并转入隔离待重连清偿；对于 `wifi`，保留会话待重连回调或由 `管理员` 执行专用审计放行）。
+7. **跨池单机硬上限与目标 WiFi 池全局去重配额口径**：
+   - 每台 `Agent host` 的 `usb_net` 绝对并发硬上限 `usbnet_max_devices`（缺省 `8`，范围 `1–32`）必须由该主机 root 属主 `/etc/stp-usbnet.conf` 权威定义，并由 `Agent` 随心跳上报控制面存入 `Host` 显式列（不得写进 `Host.extra` 裸键）；因 `usb_net` 不再建池，控制面在准入物化与批量启用 `usb_net` 时直接统计该主机下全部持有 `device_desired_network(resource_type="usb_net")` 或未释放 `device_network_session(resource_type="usb_net")` 的 `device_id` 并集基数，不得超过 `host.usbnet_max_devices`；
+   - **目标 WiFi 池全局去重口径**：目标 `wifi` 资源池的当前全局占用必须按 `device_id` 去重统计并集大小——即同一 `resource_pool_id` 下「持有 `device_desired_network(resource_pool_id=...)` 或未释放 `device_network_session`（含 `source='device'` / `'job'` / `'manual'`）的设备集合」与「持有处于 `ACTIVE_JOB_STATUSES` 的 `JobInstance` 对应 `resource_allocation` 的设备集合」之并集基数，加上本次待新增设备数不得超过 `pool.max_concurrent_devices`。
 
 ### D3 Plan 编排、API 契约、出口匹配与向后兼容
 
-1. PlanRun 触发接口（`POST /api/v1/plans/{plan_id}/run` 及干跑预览端点）与 `plan_run.run_context` 必须新增 `network_pool_id: Optional[int]`；控制面必须继续接受既有 `wifi_pool_id` 作为兼容别名，当请求同时携带 `network_pool_id` 与 `wifi_pool_id` 且两者不等时，控制面必须返回 `400 Bad Request`。AI 助手派发工具（ADR-0031-A）必须同步兼容两键并沿用「必须显式传 ID、不得自动推断」原则。
-2. 平台必须新增统一脚本族 `setup_network` 与 `teardown_network`（按 ADR-0051 以独立发布单元登记与版本化）：
-   - `setup_network` 的步骤参数必须支持可选能力约束 `required_type`（`""` | `"wifi"` | `"usb_net"`）、`required_egress`（`"direct"` | `"vpn"`，缺省 `"direct"`）、`require_validated`（布尔值，缺省 `false`）、`disable_wifi_on_usb_net`（布尔值，缺省 `true`）与 `required`（布尔值，缺省 `false`）；未指定 `network_pool_id` 且 `required=false` 时，`setup_network` 必须跳过并回报 `skipped=true`；
-   - `setup_network` 必须在同一 Plan 模板下根据派发器注入的池类型自动分派至 WiFi 连接实现或 USB 反向供网实现，使联网 Monkey、在线视频待机等专项在启动时可以通过选择不同资源池切换接入方式，无需按接入方式维护重复 Plan；
-   - `teardown_network` 必须与 `setup_network` 成对出现于 `teardown` 阶段，直接复用 **ADR-0065 A 类 `teardown_disarm`（`FinishingGuard`）**的受保护收尾窗（不另建第二套中止宽限），并支持可选参数 `disconnect_on_teardown`（布尔值，缺省 `false`，仅作用于 `wifi` 子模块；`usb_net` 无论该参数取值如何都必须强制全量回收）。
+1. `PlanRun` 触发接口（`POST /api/v1/plans/{plan_id}/run` 及干跑预览端点）与 `plan_run.run_context` 必须支持 `network_supply_mode: Optional[Literal["usb_net"]]` 与 `network_pool_id: Optional[int]`（`wifi` 池）；控制面必须继续接受既有 `wifi_pool_id` 作为 `network_pool_id` 的兼容别名，当请求同时携带 `network_pool_id` 与 `wifi_pool_id` 且两者不等、或同时携带 `network_supply_mode="usb_net"` 与池 ID 时，控制面必须返回 `400 Bad Request`。AI 助手派发工具（ADR-0031-A）必须同步兼容两键及 `network_supply_mode` 并沿用「必须显式传参、不得自动推断」原则。
+2. 平台必须保留并演进统一脚本族 `setup_network` 与 `teardown_network`（按 ADR-0051 仅通过新增版本演进，不得原地修改已发布版本）：
+   - `setup_network` 的步骤参数必须支持可选能力约束 `required_type`（`""` | `"wifi"` | `"usb_net"`）、`required_egress`（`"direct"` | `"vpn"`，缺省 `"direct"`）、`require_validated`（布尔值，缺省 `false`）、`disable_wifi_on_usb_net`（布尔值，缺省 `true`）与 `required`（布尔值，缺省 `false`）；未指定 `network_pool_id`/`network_supply_mode`、且设备不存在匹配期望网络且 `required=false` 时，`setup_network` 必须跳过并回报 `skipped=true`；
+   - `setup_network` 必须在同一 Plan 模板下根据派发器注入的 `resource_type`（`wifi` 或 `usb_net`）或设备期望网络态自动分派至 WiFi 连接实现或 USB 反向供网实现，且当控制面注入 `desired_network_preserved=true` 时仅核验连通性（断网时补恢复）而不覆盖设备既有期望网络态；
+   - `teardown_network` 必须与 `setup_network` 成对出现于 `teardown` 阶段，直接复用 **ADR-0065 A 类 `teardown_disarm`（`FinishingGuard`）**的受保护收尾窗（不另建第二套中止宽限），并支持可选参数 `disconnect_on_teardown`（布尔值，缺省 `false`）；当控制面注入 `desired_network_preserved=true` 时，`teardown_network` 必须保留设备期望网络态（不得强拆网），仅在异池临时覆盖或纯任务会话场景按需收口（`usb_net` 在非保留任务会话下无论 `disconnect_on_teardown` 取值如何都必须全量回收）。
 3. **Phase 1 出口闸门、双向匹配与旧 Plan 兼容校验**（升级 `backend/services/plan_wifi.py` 为通用网络供给准入模块）：
-   - Phase 1 中，控制面必须拒绝创建、启用或分配 `resource_type="usb_net"` 且 `config.egress="vpn"` 的资源池（该组合留待 Phase 2 宿主网关 VPN 出口验收通过后解锁）；Phase 1 可以登记 `resource_type="wifi"` 且 `config.egress="vpn"` 的资源池（用于已配置海外旁路由的实验室专属 SSID，Owner 已于 2026-11-27 裁决确认）；
-   - **纯存量 Plan 显式选池约束**：仅含存量 `connect_wifi` 或 `monkey_setup`（不含 `setup_network`）的 Plan，无论调用方通过 `network_pool_id` 还是 `wifi_pool_id` 传入池 ID，控制面都必须限定只可以选用 `resource_type="wifi"` 的活跃池；显式传入 `resource_type="usb_net"` 池时，控制面必须返回 `400 Bad Request` 拒绝；
-   - **双向出口匹配**：步骤声明 `required_egress="direct"`（含缺省）时，控制面不得分配 `config.egress="vpn"` 的池；步骤声明 `required_egress="vpn"` 时，控制面不得分配 `config.egress="direct"` 的池；
-   - 存量 `connect_wifi` 未显式传入 `network_pool_id`/`wifi_pool_id` 触发自动选池时，控制面必须仅从 `resource_type="wifi"` 且 `config.egress == "direct"`（缺省视同 `"direct"`）的活跃池中按负载选取，不得误选 `egress="vpn"` 池；
+   - Phase 1 中，控制面必须拒绝 `resource_type="usb_net"` 与 `egress="vpn"` 组合（留待 Phase 2 宿主网关 VPN 出口验收通过后解锁）；Phase 1 可以登记 `resource_type="wifi"` 且 `config.egress="vpn"` 的资源池（用于已配置海外旁路由的实验室专属 SSID，Owner 已于 2026-11-27 裁决确认）；
+   - **纯存量 Plan 显式选网约束**：仅含存量 `connect_wifi` 或 `monkey_setup`（不含 `setup_network`）的 Plan，无论调用方通过 `network_pool_id` 还是 `wifi_pool_id` 传入池 ID，控制面都必须限定只可以选用 `resource_type="wifi"` 的活跃池；显式传入 `network_supply_mode="usb_net"` 或历史 `usb_net` 池时，控制面必须返回 `400 Bad Request` 拒绝；
+   - **双向出口匹配**：步骤声明 `required_egress="direct"`（含缺省）时，控制面不得分配 `egress="vpn"` 的池或模式；步骤声明 `required_egress="vpn"` 时，控制面不得分配 `egress="direct"` 的池或模式；
+   - 存量 `connect_wifi` 未显式传入 `network_pool_id`/`wifi_pool_id` 且设备未持有兼容 `wifi` 期望态时，控制面自动选池必须仅从 `resource_type="wifi"` 且 `config.egress == "direct"`（缺省视同 `"direct"`）的活跃池中按负载选取，不得误选 `egress="vpn"` 池；
    - 存量 `monkey_setup` 未传入池且步骤参数未硬编码 SSID 时，必须保持 v2.0.0 跳过语义；
    - 同一 Plan 同时包含 `setup_network` 与存量 `connect_wifi` 或 `monkey_setup` 启用步骤时，控制面必须对全部启用网络步骤的 `required_type` 与 `required_egress` 取交集（存量 `connect_wifi` 隐含 `required_type="wifi"`，存量 `monkey_setup` 注入池时隐含 `required_type="wifi"`）；若交集为空（例如 `setup_network(required_type="usb_net")` 与 `connect_wifi` 同存），控制面必须在 Plan 保存与触发校验期直接拒绝该非法组合；
-   - 不含任何启用网络消费步骤的 Plan 携带 `network_pool_id` / `wifi_pool_id` 时，控制面必须直接拒绝请求。
-4. **WiFi 变更快照、回收与手动 WiFi 失联闭环（不产生未登记 ADR-0061 欠账）**：
-   - `setup_network`（`wifi` 分支）与手动调试 `wifi` 供网在执行任何 `svc wifi enable` 或 `connect-network` 之前，必须读取并持久化设备原 `wifi_on` 状态与原连接 SSID 到 `device_network_session.prior_network_snapshot`；
-   - 任务级 `teardown_network`（`wifi` 分支）默认仅通过终态归还入口核销 `device_network_session` 并释放池分配，不强制关闭 WiFi；当步骤显式设置 `disconnect_on_teardown=true` 且本次任务确曾开启 WiFi 或切换 SSID 时，`teardown_network` 必须仅撤销自身造成的变更（断开新建连接或恢复 `wifi_on=0`）并回读确认；
-   - **手动调试 `wifi` 闭环**：手动 `wifi` 会话不涉及 USB 复合模式足迹，控制面不得为其创建未登记于 ADR-0061 `ONBOARDED` 的 `device_return_debt` 条目；在到期或管理员释放时：
-     - 设备可达时，Agent 必须按 `prior_network_snapshot` 撤销本次手动会话造成的 WiFi 开启或 SSID 切换、回读确认 `cmd -w wifi status` 与 `settings get global wifi_on` 后，携带 `(session_id, generation)` 回调手动会话释放接口；控制面校验当前活跃 `DeviceLease(MAINTENANCE, reason="manual_network_supply")` 的 `lease_generation == generation` 后，在同一 `Device FOR UPDATE` 事务内将 `device_network_session` 置为 `"RELEASED"`（`release_reason="manual_released"`）并释放该 `MAINTENANCE` 租约（若同设备存在其他专项未关闭 ADR-0061 欠账则原地转为标准欠账租约）；
-     - 设备失联或回读失败时，控制面必须将 `device_network_session` 置为 `"RELEASE_FAILED"` 且**保留原 `DeviceLease(MAINTENANCE, reason="manual_network_supply")`（代次不变）**使设备保持不可派发；设备重连恢复可达后，Agent 必须按心跳下发的待回收手动 `wifi` 会话清单重试上述快照回退与回读，携带 `(session_id, generation)` 回调同一接口完成收口；设备长期不可达时，Owner 或管理员必须经 D4 第 5 条规定的专用审计放行事务（填写 `reason_category` 与 `evidence_ref` 并落审计）在单事务内同时将 `device_network_session` 置为 `"RELEASED"`（`release_reason="manual_override"`）并释放该 `MAINTENANCE` 租约。
-5. 资源池配置剥密与脱敏必须保持 fail-closed 白名单机制：`GET /api/v1/resource-pools/available` 与 `loads` 只可以暴露白名单内的非机密键（`wifi` 延续 `ssid`、`band`、`router_ip`、`mac_filter`，新增通用键 `egress` 与 `usb_net` 公开键 `bridge_name`、`subnet_cidr`、`max_devices_per_host`）；`password` 及未来任何代理凭据不得进入普通用户端点、审计明文或前端可见步骤参数。
+   - 不含任何启用网络消费步骤的 Plan 携带 `network_pool_id` / `wifi_pool_id` / `network_supply_mode` 时，控制面必须直接拒绝请求。
+4. **WiFi 变更快照、回收与失联闭环（不产生未登记 ADR-0061 欠账）**：
+   - `setup_network`（`wifi` 分支）与设备级 `wifi` 供网在执行任何 `svc wifi enable` 或 `connect-network` 之前，必须读取并持久化设备原 `wifi_on` 状态与原连接 SSID 到 `device_network_session.prior_network_snapshot`；
+   - 任务级 `teardown_network`（`wifi` 分支）默认仅通过终态归还入口核销 `device_network_session` 并释放池分配，不强制关闭 WiFi；当步骤显式设置 `disconnect_on_teardown=true`、非设备期望态保留且本次任务确曾开启 WiFi 或切换 SSID 时，`teardown_network` 必须仅撤销自身造成的变更（断开新建连接或恢复 `wifi_on=0`）并回读确认；
+   - **非任务 `wifi` 关闭与失联闭环**：设备级或存量手动 `wifi` 会话不涉及 USB 复合模式足迹，控制面不得为其创建未登记于 ADR-0061 `ONBOARDED` 的 `device_return_debt` 条目；在关闭或管理员强释时：
+     - 设备可达时，`Agent` 必须按 `prior_network_snapshot` 撤销本次会话造成的 WiFi 开启或 SSID 切换、回读确认 `cmd -w wifi status` 与 `settings get global wifi_on` 后，携带 `(session_id, generation)` 回调释放确认接口；控制面校验会话代次匹配后，在同一 `Device FOR UPDATE` 事务内将 `device_network_session` 置为 `"RELEASED"`（`release_reason="desired_cleared"` 或 `"manual_released"`）并按需释放关联旧版 `MAINTENANCE` 租约；
+     - 设备失联或回读失败时，控制面必须将 `device_network_session` 置为 `"RELEASE_FAILED"`（若属存量 `manual_network_supply` 则保留其租约占位；若属 `source="device"` 则该设备已清除期望态但会话未闭环）；设备重连恢复可达后，`Agent` 必须按心跳下发的待回收会话清单重试上述快照回退与回读并回调同一接口完成收口；设备长期不可达时，`管理员` 必须经 D4 第 5 条规定的专用审计放行事务（填写 `reason_category` 与 `evidence_ref` 并落审计）在单事务内将 `device_network_session` 置为 `"RELEASED"`（`release_reason="manual_override"`）。
+5. 资源池配置剥密与脱敏必须保持 fail-closed 白名单机制：`GET /api/v1/resource-pools/available` 与 `loads` 只可以暴露白名单内的非机密键（`wifi` 延续 `ssid`、`band`、`router_ip`、`mac_filter`，通用键 `egress`）；`password` 及未来任何代理凭据不得进入普通用户端点、审计明文或前端可见步骤参数。
 
 ### D4 `usb_net` 准入、真实出口核验、终态统一裁定与欠账/放行闭环
 
 1. Phase 1 的 `usb_net` 仅承诺已 root（设备端 `id -u == 0`）的 Android 设备（MTK 平台先行；展锐机型在完成实机 `svc usb setFunctions rndis/ncm` 与 `EthernetTracker` 探测并登记兼容结论前，实施者不得放开其 `usb_net` 准入）。
-2. 当 PlanRun 或管理员手动调试请求为设备启用 `usb_net` 时，控制面与 Agent 必须依次校验：
-   - 所属 Agent host 已在最近一次心跳的 `Host.agent_capabilities` 中声明 `"usb_net"`（前提见 D6 第 5 条，含 root 属主授权）；
+2. 当 `PlanRun` 或设备期望态请求为设备启用 `usb_net` 时，控制面与 `Agent` 必须依次校验：
+   - 所属 `Agent host` 已在最近一次心跳的 `Host.agent_capabilities` 中声明 `"usb_net"`（前提见 D6 第 5 条，含 root 属主授权）；
    - 目标设备具备 root 权限（`id -u == 0`）且 `dumpsys ethernet` 报告 `Ethernet State: enabled`。
-   任一条件不满足时，控制面或 `setup_network` 脚本必须 fail-closed 并返回可操作错误（提示改选 `wifi` 池或检查主机授权），不得静默降级或挂起等待。
+   任一条件不满足时，控制面、`Agent` 或 `setup_network` 脚本必须 fail-closed 并返回可操作错误（提示改选 `wifi` 池或检查主机授权），不得静默降级或挂起等待。
 3. **先登记回收义务再变更设备，并以真实业务出口与默认路由作为 `ACTIVE` 判据**：
-   - 在向设备下发 `svc usb setFunctions rndis` 之前，任务路径必须已经历 D2 第 4 条认领绑定（控制面已落 `device_network_session(status="PROVISIONING", lease_id=..., generation=...)` 并下发有效 `usbnet_grant`），手动路径已按 D2 第 5 条同事务落库并下发首个 `usbnet_grant`，且 Agent 必须先在本地持久化受控记录（包含 `session_id`、`generation`、`serial`、`usb_devpath`、`recovery_required=true`、`auto_heal_enabled=true`），确保此后任一时刻发生 Agent 崩溃或设备掉线均有回收锚点；
+   - 在向设备下发 `svc usb setFunctions rndis` 之前，任务路径必须已经历 D2 第 4 条认领绑定（控制面已落 `device_network_session(status="PROVISIONING", lease_id=..., generation=...)` 并下发有效 `usbnet_grant`），设备期望态路径已按 D2 第 5 条落库并经心跳下发有效 `usbnet_grant`，且 `Agent` 必须先在本地持久化受控记录（包含 `session_id`、`generation`、`serial`、`usb_devpath`、`source`、`recovery_required=true`、`auto_heal_enabled=true`），确保此后任一时刻发生 `Agent` 崩溃或设备掉线均有回收锚点；
    - `setup_network`（`usb_net` 分支）必须依次执行：经 `stp-agent-priv usbnet-ensure-bridge` 确保目标网桥、隔离规则与 DHCP-only `dnsmasq`（`--port=0`）就绪 → 设备执行 `svc usb setFunctions rndis` 并等待该串号 ADB 重连（默认 `20s` 超时）→ 携带控制面签名 `usbnet_grant` 与物理 USB 路径调用 `stp-agent-priv usbnet-attach` 挂桥 → 设备将 `rndis0` 改名为 `usb0` 并拉起（若固件原生为 `usb0` 则跳过改名）→ 回读 `usb0` 已获派目标子网 IPv4 且能够 `ping` 通宿主网桥网关；
    - **真实出口与默认路径核验（防假阳性 `ACTIVE`）**：仅获派 IP 与网关可达不得判为 `ACTIVE`。脚本必须追加完成以下有界核验后才可以上报成功并将 `device_network_session` 置为 `"ACTIVE"`：
      1. **绑定 `usb0` 的 DNS 与业务出口探测**：经 `usb0` 完成可配置目标的有界 DNS 解析与 HTTP/TCP 连通探测（单次默认超时 `5s`，不经过其他网卡），证明宿主机 NAT、转发链与上游 DNS 全链可用；
@@ -155,21 +156,25 @@ STP 平台中，绝大多数稳定性专项（离线 Monkey、Aging DDR、GPU、
    - **合法迟到 `confirmed` 同步收口会话（闭合 `apply_late_confirmed` 遗漏）**：旧 Job 令牌 `N` 不得充当重连清偿授权（传给 `return-discharge` 必须返回 `DEBT_TOKEN_INVALID`），只可以按 ADR-0061 D5 第 6 条经 `try_apply_late_confirmed → apply_late_confirmed` 核对来源一致（`source_job_id` 与 `source_fencing_token == N`）的迟到终态回报。当 `apply_late_confirmed`（及同步版 `apply_late_confirmed_sync`）凭匹配的原 Job 令牌 `N` 关闭 `usb_net` 欠账条目时，控制面必须在**同一 `Device FOR UPDATE` 事务内**同步将匹配 `(source="job", job_instance_id=job_id, generation=N)` 且尚未释放的 `device_network_session` 置为 `"RELEASED"`（`release_reason="late_confirmed"`，`released_at=now`），然后再判定是否释放欠账租约；同一迟到载荷重复重放时必须保持幂等，且不得影响该设备后续更高代次的新会话；
    - **专用审计放行事务（覆盖 `usb_net` 欠账、未转欠账手动 `usb_net` 及 D3.4 失联手动 `wifi`）**：只有 Owner 或管理员可以发起审计放行（必须填写 `reason_category` 与 `evidence_ref` 并落审计记录）。控制面必须在单个 `Device FOR UPDATE` 事务内原子完成：① 若放行对象涉及 `usb_net`，关闭该设备 `usb_net` 全部未关闭欠账条目并将设备 `usb_net` 归还状态记为 **`「未验证（人工放行）」`**（不得记为「已归还」）；② 将关联的未释放 `device_network_session`（`usb_net` 或失联手动 `wifi`）置为 **`"RELEASED"`**（`release_reason="manual_override"`，`released_at=now`），彻底闭合 D2 第 5 条的未释放会话检查；③ 校验全设备剩余未关闭 ADR-0061 欠账条目——若为零则释放当前活跃 `MAINTENANCE` 租约（同时覆盖标准欠账租约与未转欠账的 `manual_network_supply` 租约），若仍有其他专项未关闭欠账则保留或原地转换为标准欠账租约，不得释放；④ 对涉及 `usb_net` 的会话，控制面必须同步通知所属 Agent 调用 `stp-agent-priv usbnet-revoke` 撤销该 `(session_id, generation)` 的挂桥资格；
    - **撤销义务总则**：任何已签发 `usbnet_grant` 的会话进入回收、清偿或终止路径时，Agent 必须通过 `usbnet-detach` 或 `usbnet-revoke` 将该 `(session_id, generation)` 写入 wrapper 的 `revocation_state`，控制面不得仅依赖 `grant.exp` 自然过期作为失效边界；
+   - **`flash_firmware` 作业对设备期望网络的自动预清与刷机前认领闸门**：
+     - 当 `admission_transaction` 为包含 `flash_firmware` 步骤的 `PlanRun`（无论 `trigger_mode` 为 `vbus_cycle` 或 `adb_reboot`）物化作业时，控制面必须在同一事务内清除目标设备的 `device_desired_network` 记录，并将尚未释放的 `source="device"` 会话置为 `"RELEASING"`（`release_reason="pre_flash_cleared"`）；
+     - `agent_claim.py` 在为 `flash_firmware` 作业获取设备租约前，必须核验目标设备不存在未释放的 `usb_net` 会话（`status IN ('PROVISIONING', 'ACTIVE', 'PROVISION_FAILED', 'RELEASING', 'RELEASE_FAILED')`）且不存在未关闭 `usb_net` 欠账；若设备仍处于 `"RELEASING"` 退网中，控制面必须暂缓认领该刷机作业，待 `Agent` 回报双侧退网回纯 `adb` 确认后再放行认领；
    - **放行后（`usb_net` 未验证态）的任务与 VBUS 刷机准入（受限增补 ADR-0063 D3.11，不动 D7.3）**：
      - **控制面准入与正常在线 VBUS 路径不变**：控制面准入与认领严格沿用 ADR-0063 D4 与 D7.3（心跳 `usb_presence` 保持纯观测，不作为准入依据）；未处于 `usb_net` 人工放行未验证态的正常在线 ADB 设备（如 `0e8d:201c`）进入 `vbus_cycle` 刷机时，完全沿用 ADR-0063 D3.11 第 1 款（取锁前核对槽位、锁内 `adb reboot -p` 关机后切电）；
      - **普通任务**：下一个普通任务执行前，Agent 必须按 ADR-0061 D6 第 1 条在 `init` 执行 `usb_net` 残留核验（确认 `sys.usb.state == adb` 且宿主无挂桥）；
      - **`vbus_cycle` 刷机对 `usb_net`「未验证（人工放行）」设备的切电前本机复核（受限修订 ADR-0063 D3.11）**：当目标设备的 `usb_net` 归还状态为「未验证（人工放行）」且作业走 `trigger_mode=vbus_cycle` 时，刷机脚本在取锁后、第一次 `usb-power off` 之前必须追加两项本机复核：① 调用 `stp-agent-priv usbnet-status` 核验目标槽位物理口在宿主网桥无残留绑定（存在残留时必须立即失败并拒绝切电）；② 若设备当前为 ADB `device` 态且 `sys.usb.state` 仍含 `rndis`（如 `0e8d:2005`），脚本必须在执行 `adb reboot -p` 前先执行 `svc usb setFunctions` 切回纯 `adb` 并回读确认（失败则拒绝切电），再按 ADR-0063 D3.11 完成关机后切电；若设备无 ADB 且槽位口仍枚举非关机态（如 `0e8d:2005`），仍由 ADR-0063 D3.11 第 4 款在首次切电前直接拒绝。刷机成功后，按 ADR-0063 D5 第 3 条由推迟探针完成 `usb_net` 残留核验并将状态推进为「已归还」。
 
-### D5 Agent 常驻轻量自愈（与回收串行、长稳续签及失联清偿）
+### D5 Agent 异步收敛与轻量自愈（不阻塞心跳、与回收串行及长稳续签）
 
-1. Agent 必须在本地运行目录维护持久化的受控 `usb_net` 设备表（每条记录含 `session_id`、`generation`、`serial`、`usb_devpath`、`status`、`auto_heal_enabled`、`recovery_required`），随任务开启/回收及控制面手动会话指令原子落盘更新。Agent 不得对不在该受控表中的任何设备执行 `svc usb setFunctions` 或网卡操作。
-2. **回收与在途自愈串行协议**：
-   - Agent 必须为每台设备维护本地互斥锁，所有自愈动作、任务 `teardown_network`、手动释放与欠账清偿动作在触碰设备或调用 `stp-agent-priv` 前都必须获取该设备锁；
-   - 收到回收触发（`teardown_network`、中止、手动强释、TTL 到期或本地 `recovery_required=true` 的崩溃遗留会话）时，Agent 必须先将该受控表条目的 `auto_heal_enabled` 置为 `false`、`status` 置为 `"RELEASING"` 并持久化（**不得在双侧确认与控制面收口前移出受控表**），再持设备锁等待或终止当前在途自愈，然后执行双侧回收与回读；确认成功并收到控制面释放或清偿确认后，Agent 才可以移出本地受控表。
+1. `Agent` 必须在本地运行目录维护持久化的受控 `usb_net` 设备表（每条记录含 `session_id`、`generation`、`serial`、`usb_devpath`、`source`、`status`、`auto_heal_enabled`、`recovery_required`），随任务开启/回收及控制面心跳指令原子落盘更新。`Agent` 不得对不在该受控表中的任何设备执行 `svc usb setFunctions` 或网卡操作。
+2. **心跳异步收敛与回收串行协议**：
+   - `Agent` 必须将耗时建网（`pending_device_network_provisions`）、退网（`pending_device_network_releases`）及自愈中的 ADB/RNDIS 阻塞操作卸载至按 `serial` 去重的后台有界线程池，`Agent` 不得在心跳主线程内阻塞执行跨设备建网或退网；
+   - `Agent` 必须为每台设备维护本地互斥锁，所有建网、自愈动作、任务 `teardown_network`、设备关闭退网与欠账清偿动作在触碰设备或调用 `stp-agent-priv` 前都必须获取该设备锁；
+   - 收到回收触发（`teardown_network`、中止、关闭期望网络、强释、异池替换或本地 `recovery_required=true` 的崩溃遗留会话）时，`Agent` 必须先将该受控表条目的 `auto_heal_enabled` 置为 `false`、`status` 置为 `"RELEASING"` 并持久化（**不得在双侧确认与控制面收口前移出受控表**），再持设备锁等待或终止当前在途自愈，然后执行双侧回收与回读；确认成功并收到控制面释放或清偿确认后，`Agent` 才可以移出本地受控表。
 3. **长稳自愈与短期 `usbnet_grant` 续签**：
-   - 仅当受控表条目满足 `auto_heal_enabled == true` 且 `status == "ACTIVE"`，且目标设备在长稳运行中重启重连后缺失 `usb0` 或未绑定宿主网桥时，Agent 才可以持设备锁触发恢复流程；
-   - 若本地缓存的短期 `usbnet_grant` 已临近或超过 `exp`，Agent 必须先调用控制面专用续签接口 `POST /api/v1/agent/network-sessions/{session_id}/grant-renew`（`X-Agent-Secret` 鉴权，提交 `host_id`、`generation`、`usb_devpath`）申请新短期 `usbnet_grant`；控制面必须在校验「会话仍为 `PROVISIONING`/`ACTIVE`、代次与 `host_id` 匹配、绑定租约仍 `ACTIVE` 且未过期、（手动会话）`now < expires_at`、（任务会话）`JobInstance` 仍为 `RUNNING` 且未进入中止/收尾」全部通过后才可以签发新短期 `usbnet_grant`；续签被拒绝（`409/410`）时，Agent 必须立即停止自愈并按控制面状态转入回收；
-   - 取得有效 `usbnet_grant` 后，Agent 必须按 D4 第 3 条重走恢复流程（切 `rndis` → 挂桥 → 改名 `usb0` → DNS/出口与默认路径复验），并携带 `(session_id, generation)` 上报恢复事件与新 `assigned_ip`。
+   - 仅当受控表条目满足 `auto_heal_enabled == true` 且 `status == "ACTIVE"`，且目标设备在运行期间（含设备期望态下普通测试跑完或设备重启重连后）缺失 `usb0` 或未绑定宿主网桥时，`Agent` 才可以持设备锁触发恢复流程；
+   - 若本地缓存的短期 `usbnet_grant` 已临近或超过 `exp`，`Agent` 必须先调用控制面专用续签接口 `POST /api/v1/agent/network-sessions/{session_id}/grant-renew`（`X-Agent-Secret` 鉴权，提交 `host_id`、`generation`、`usb_devpath`）申请新短期 `usbnet_grant`；控制面必须在校验「会话仍为 `PROVISIONING`/`ACTIVE`、代次与 `host_id` 匹配、（`source="device"` 时）`device_desired_network` 仍在位、（`source="manual"` 时）绑定租约仍 `ACTIVE` 且 `now < expires_at`、（`source="job"` 时）绑定租约仍 `ACTIVE` 且 `JobInstance` 仍为 `RUNNING` 未进入中止/收尾」全部通过后才可以签发新短期 `usbnet_grant`；续签被拒绝（`409/410`）时，`Agent` 必须立即停止自愈并按控制面状态转入回收；
+   - 取得有效 `usbnet_grant` 后，`Agent` 必须按 D4 第 3 条重走恢复流程（切 `rndis` → 挂桥 → 改名 `usb0` → DNS/出口与默认路径复验），并携带 `(session_id, generation)` 上报恢复事件与新 `assigned_ip`。
 4. Agent 必须对单台设备的连续自愈失败设置指数退避与有界上限（例如连续 3 次失败后停止高频重试并上报告警事件），不得在设备反复重启时形成重枚举风暴或阻塞其他设备心跳。
 5. 当 `usb_net` 设备因失联转入 ADR-0061 欠账并重新恢复可达时，Agent 必须经由 `ReturnDebtConsumer` 持设备锁消费心跳下发的**当前欠账令牌（`N+1`）**，先撤销本地遗留条目的自愈资格，再执行双侧回收（`usbnet-detach` 使用原绑定 `(session_id, generation)` 摘桥，不依赖已过期的 `usbnet_grant`）并调用 `return-discharge` 上报清偿；清偿成功且控制面返回确认后，Agent 必须清理本地对应遗留记录。
 
@@ -201,13 +206,14 @@ STP 平台中，绝大多数稳定性专项（离线 Monkey、Aging DDR、GPU、
    - 只有当主机 root 配置授权 `usbnet_enabled=true`、`STP_USB_NET_ENABLED=true`、内核具备 `rndis_host` 驱动、宿主已安装 `dnsmasq` 且 `stp-agent-priv usbnet-status` 自检通过（退出码 `0`）时，Agent 才可以在心跳 `Host.agent_capabilities` 中声明 `"usb_net"`（常量定义于 `backend/agent/contracts/capabilities.py`，遵守 ADR-0054）并上报 `usbnet_max_devices` 及 `usbnet-status` 返回的 `min_allowed_iat_by_egress`（在 `host_now <= min_allowed_iat_by_egress[egress]` 冷却窗内暂缓该出口挂桥与自愈）；
    - 一个逻辑 `usb_net` 资源池可以服务多台已声明 `"usb_net"` 能力的 Agent host（按 `host_group` 过滤；`host_group=NULL` 表示全部已授权开启主机），各主机使用各自独立的本地私有 NAT 子网（默认 `10.200.0.0/22`）就地桥接本机 USB 设备，使单次跨主机 PlanRun 可以复用同一个逻辑 `usb_net` 池。
 
-### D7 前端「网络供给」管理面与权限边界
+### D7 前端「物理设备」批量控制与「网络供给」管理面及权限边界
 
-1. 前端必须将既有 `/wifi`（「WiFi 资源池」）升级为统一「网络供给」管理页面（建议主路由 `/network-supply`，并保留 `/wifi` 自动重定向以兼容旧链接），页面导航与管理写接口维持 `adminOnly: true`（延续 #2360 权限基线）。
-2. 「网络供给」页必须提供两个主 Tab：
-   - **供给池管理**：按 `resource_type`（`wifi` / `usb_net`）分类型创建、编辑、启停与查看按 D2 第 7 条去重口径计算的并发负载，统一展示出口标签（`普通直连` / `VPN 出口`）、`host_group` 作用域与单机上限；
-   - **已启用供网设备（受管会话视图）**：以 `device_network_session`（`status IN ('RESERVED', 'PROVISIONING', 'ACTIVE', 'RELEASING', 'RELEASE_FAILED')`）为唯一权威数据源，覆盖**本 ADR Phase 1 激活之后**经平台资源池派发的新 `setup_network` 任务、经平台资源池派发的存量 `connect_wifi`/`monkey_setup` 任务（标记 `legacy_path=true` 并在界面标注「存量 WiFi 路径」）以及全部管理员手动调试会话；界面说明栏必须明示本视图**不纳入**两类非受管路径：① 脚本硬编码 SSID 或直接复用设备既有 WiFi 连接、未经过平台资源池分配的任务；② Phase 1 激活前已在运行的存量 WiFi `JobInstance`（不回填历史会话）。视图必须展示设备串号、所属 Host、供网方式、出口策略、分配 IP、实时状态（含 `RESERVED`/`RELEASING`/`RELEASE_FAILED`）、来源（PlanRun 链接 / 手动调试人）与剩余有效期，并提供管理员**一键强制释放**、**调试续期**、**专用审计放行入口**以及**对闲置设备手动开启调试供网**的操作。
-3. PlanRun 发起弹窗中的网络选择器必须从原「WiFi 选择器」升级为「网络供给选择器」：调用 `GET /api/v1/resource-pools/available`，按当前 Plan 全部启用网络步骤的交集约束（`required_type` / `required_egress`）过滤并清晰标注池类型与出口标签，不得向非管理员暴露凭据字段。
+1. 前端必须以 `/devices`（物理设备页）作为设备级网络状态观测与批量启停的主操作面，同时将 `/network-supply`（保留 `/wifi` 重定向、`adminOnly: true`）收敛为「WiFi 供给池配置」与「全网受管会话监控及高危审计放行」管理页：
+   - **权限边界**：`普通登录用户` 可以在 `/devices` 对选中在线设备批量启用或关闭网络（仅可以选用直连 `usb_net` 或经 `/api/v1/resource-pools/available` 脱密后的活跃 `wifi` 池，控制面必须记录审计日志且不得写入密码）；新建、编辑、停用或删除 `wifi` 供给池、查看池明文密码与执行「专用审计放行」必须维持 `管理员` 权限（`require_admin`）。
+2. `/devices` 与 `/network-supply` 的交互契约必须满足以下要求：
+   - **`/devices` 页**：前端必须直接复用既有表格的「网络」列（将列显隐判据扩展为同时覆盖 `network_latency` 与受管网络供给摘要），并在复用项目/主机/机型筛选与跨页 `selection-preview` 的批量工具栏中提供「启用网络 / 关闭网络」入口（直接平级列出「USB 反向供网（直连）」与各已启用 WiFi 池），提交后展示逐台放行/跳过原因明细；
+   - **`/network-supply` 页**：**Tab 1（WiFi 供给池管理）** 仅管理 `resource_type = "wifi"` 资源池（移除新建 `usb_net` 池表单及网桥/网段手工输入，并在页首导览前往 `/devices` 进行批量联网）；**Tab 2（已启用供网设备受管会话视图）** 必须支持按项目、Host、方式（`usb_net` / `wifi`）与状态筛选，以 `device_network_session` 为权威数据源覆盖 `source ∈ {"device", "job", "manual"}`（含 `PROVISION_FAILED` / `RELEASING` / `RELEASE_FAILED`），明示排除非受管硬编码 SSID 与激活前存量 WiFi Job，并保留一键强制断开与专用审计放行兜底入口。
+3. `PlanRun` 发起弹窗中的网络供给选择器必须按当前 Plan 全部启用网络步骤的交集约束（`required_type` / `required_egress`）直接列出「USB 反向供网（直连）」（对应传参 `network_supply_mode="usb_net"`，仅当交集含 `usb_net` 时出现）与各脱密 WiFi 池（对应传参 `network_pool_id`），不得向非管理员暴露凭据字段，并明示「留空时沿用设备既有网络或跳过」。
 
 ### D8 显式不做（Out of Scope）与复议触发器
 
@@ -231,6 +237,7 @@ STP 平台中，绝大多数稳定性专项（离线 Monkey、Aging DDR、GPU、
 | **方案 5：手动供网仅写 `device_network_session`，不持 `DeviceLease`** | 一轮复核已在内存库复现离线/刷机任务与手动会话并发双写；改用 ADR-0019 `DeviceLease(MAINTENANCE)` + 同锁序彻底闭合。 |
 | **方案 6：将手动 WiFi 失联也塞入未注册的 `wifi_manual` ADR-0061 欠账条目** | 三轮复核已在归还函数隔离验证：未在 `ONBOARDED` 登记的专项会被 Agent 过滤、控制面跳过且无法清偿；WiFi 本身无 USB 复合模式足迹，保持 `manual_network_supply` 租约占位 + 独立重连回退与专用审计放行最干净。 |
 | **方案 7：wrapper 仅验 `usbnet_grant` 签名与 `exp`、不设本地撤销水位** | 会话提前释放或换代后，尚未过期的旧 `grant` 仍可在余下 TTL 内重新挂桥；增补 root 属主 `revocation_state`（已撤销集合 + 单调代次水位）与 `usbnet-revoke` 彻底闭合，同时 `usbnet-detach` 仍可安全摘除已登记的旧绑定。 |
+| **方案 8（v2.0 复盘放弃）：继续将 `usb_net` 塞入 `resource_pool`（或系统预置假池）+ `MAINTENANCE` 手动调试锁** | `usb_net` 网桥与子网参数实际固化在宿主机 `/etc/stp-usbnet.conf`，手工建 `usb_net` 池（甚至预置空壳池）只会增加心智负担与配置漂移；`MAINTENANCE` 独占锁会阻断设备在联网后继续运行普通/联网测试任务。v2.0 改为设备期望网络态主体 + `usb_net` 脱离建池直选。 |
 
 ---
 
@@ -255,6 +262,7 @@ STP 平台中，绝大多数稳定性专项（离线 Monkey、Aging DDR、GPU、
 | **Phase 1b（提权边界与 Agent 供网闭环）** | ① `stp-agent-priv` 新增 `usbnet-*`（含 `usbnet-revoke`）白名单子命令、root 属主配置与 `allowed_usb_ports`、`control_plane_verify_pubkey` 验签 `usbnet_grant`、root 属主 `active_bindings` + `revocation_state`（水位仅按 `device_serial`）两阶段台账、可执行 sysfs 身份校验、`usbnet-teardown` 关闭语义及 `INPUT`/`FORWARD`/L2 三层隔离与边界单测；② `backend/agent/settings.py` 收敛 `STP_USB_NET_*`（默认关）与心跳上报 `"usb_net"` + `usbnet_max_devices`；③ 新增脚本族 `setup_network` / `teardown_network`（`teardown_network` 接入 **ADR-0065 A 类 `teardown_disarm` `FinishingGuard`**，含 `wifi` 变更快照回退与 `usb_net` 真实 DNS/出口/默认路由校验）；④ 注册 `usb_net` 到 ADR-0061 `ONBOARDED` 族表，接入 `ReturnDebtConsumer` 重连 `N+1` 清偿、手动 `wifi` 失联重连回调、长稳 `grant-renew` 续签自愈及 ADR-0063 D3.11 受限切电前复核。 | Wrapper 单测 + 在 1–2 台试点主机完成双机真机验收，必须覆盖以下反例：① **root 属主未授权时** wrapper 全拒（含 `usbnet-status` 退出码 `2`）；② **自洽但未在 `allowed_usb_ports` 或缺少合法签名 `usbnet_grant` 的目标**被 `usbnet-attach` 拒绝；③ **手动 `usb_net` 首次启网签发生效**、**长稳超过 `usbnet_grant` 有效期后经 `grant-renew` 自愈恢复**、**同一设备会话释放/调用 `usbnet-revoke`/换代后未过期旧 `usbnet_grant` 被 `usbnet-attach` 拒绝（`STP_USBNET_GRANT_REVOKED`）**，同时成对验证**同一物理 USB 口换入低代次新设备后，新设备合法 `usbnet_grant` 仍可以正常挂桥**，且**在旧授权已过期或撤销状态下 `usbnet-detach` 仍能基于台账安全摘除该旧绑定**；④ **旧会话 `usbnet-detach` 遇到接口名被另一活跃会话复用**（`ifindex`/`usb_devpath` 不符），wrapper 仅清旧台账且绝不摘除新会话网卡；⑤ **`usbnet-teardown` 有活跃绑定默认拒绝、空绑定关闭及 `--force` 关闭均先推进 `min_allowed_iat_by_egress` 并落盘撤销再摘桥/停 `dnsmasq`/清规则/删桥且零残留**，且成对验证 **`usbnet-status` 暴露 `min_allowed_iat_by_egress` 与 `min_allowed_generation_by_serial`（缺席键默认 `0`），冷却窗内控制面拒绝签发（`503 USBNET_EGRESS_COOLDOWN + Retry-After`）且不伪造未来 `iat`，冷却期满后按真实 `iat > barrier` 新签的 `usbnet_grant` 可以正常挂桥，而故意使用 `teardown` 前 `iat`（含已挂桥及「已签发、尚未挂桥」）仍被 `STP_USBNET_GRANT_REVOKED` 拒绝**，以及 **`attaching` 故障收敛与隔离前置**（预写后挂桥前中断由 `usbnet-detach` 返回 `detached_unbridged` 并写撤销；满额时同一 `attaching` 会话重入 `usbnet-attach` 不自阻塞；挂桥前强制 `down` 且 `brport/isolated == "1"` 回读前不得 `up`，隔离失败或回滚未完成时端口保持 `down` 不转发）；⑥ **测试机访问宿主本机端口、宿主内网管理段、同桥另一台测试机**全被阻断；⑦ **网关通而外网/NAT/DNS 断**与 **WiFi 仍为默认网络**均不得报 `ACTIVE`；⑧ **刚切 RNDIS 后模拟 Agent 崩溃 / 回收时拔线失联**，确认保留欠账并阻断 VBUS 刷机，重连经 `ReturnDebtConsumer`（`N+1`）清偿回纯 `adb` 再刷机零冲突；⑨ **在途自愈与回收并发**持锁串行无竞态；⑩ 人工放行后下个普通任务触发 `init` 残留核验；VBUS 刷机对人工放行未验证态设备在首次切电前阻断残留网桥绑定或先切回纯 `adb`，同时回归验证**正常在线 ADB 设备（`0e8d:201c`）VBUS 刷机路径不受破坏**。 |
 | **Phase 1c（前端「网络供给」管理面）** | ① `/wifi` 升级为「网络供给」（`/network-supply` + `/wifi` 重定向），落地「供给池管理」与「已启用供网设备（受管会话视图）」双 Tab（明示排除非受管硬编码 SSID 与激活前存量 WiFi Job，标注 `legacy_path=true`、`RESERVED`/`RELEASING`/`RELEASE_FAILED`、支持手动调试启停/续期/强释/专用审计放行）；② PlanRun 发起弹窗升级为「网络供给选择器」。 | Vitest + 隔离预览实机截图核验（普通用户无凭据泄漏、受管视图口径与界面提示一致、冲突/欠账状态清晰）。 |
 | **Phase 2（按需激活 VPN 出口）** | ① 解锁 `usb_net` 的 `egress="vpn"` 准入并在试点宿主网关侧打通 `br-stpusb-vpn` 透明代理/TUN 出口与隔离策略；② 在线视频待机专项 Plan 声明 `required_egress="vpn"` + `require_validated=true` 跑通 YouTube 定时播放闭环。 | 待机专项真机连续 24h YouTube 播放验收通过，验证 `VALIDATED` 点亮且手机零 VPN App、零宿主本机端口暴露。 |
+| **v2.0 迭代（设备网络主体化 + `usb_net` 解耦建池 + 心跳异步收敛）** | ① **U1（Schema 与模型）**：Alembic 迁移新增 `device_desired_network` 表、`DeviceNetworkSession.resource_pool_id` 可空与 `source='device'`/`PROVISION_FAILED`/`saved_desired_*`；② **U2（控制面 API、心跳与仲裁）**：`resource_pool` 回归纯 `wifi` 池，新增 `POST /api/v1/devices/bulk-network-supply`（普通用户可用、部分放行）、心跳下发 `pending_device_network_provisions` 与 `provision-report` 回报、`PlanRun` 支持 `network_supply_mode="usb_net"`、四路派发仲裁（普通/同池复用不拆网、异池临时切换并恢复、`flash_firmware` 自动预清与认领前等待退网回纯 `adb`）及 `DeviceListItemOut.network_supply_summary`；③ **U3（Agent 异步收敛与脚本新版本）**：`UsbNetRuntimeCoordinator` 建网/退网/自愈卸至按 `serial` 去重的后台 `ThreadPoolExecutor`（不阻塞 5s 心跳），发布 `setup_network@1.1.0` 与 `teardown_network@1.1.0`（支持 `desired_network_preserved`）；④ **U4（前端双入口）**：`/devices` 复用既有「网络」列并接入批量启停弹窗、`/network-supply` 收敛为纯 `wifi` 池管理与全网会话筛选监控、`PlanExecute` 直选 `usb_net` 或 `wifi` 池。 | ① 后端测试覆盖：批量启停部分放行与 `usbnet_max_devices` 限额、普通用户无权建池但可批量启停、普通/同池 `PlanRun` 复用不拆网、异池 `PlanRun` 临时切换与终态恢复、`flash_firmware` 预清期望态并等待 `RELEASING` 退网后认领、`usb_net` 无 `resource_pool_id` 端到端链路；② Agent 测试覆盖：心跳异步建网/线程池不阻塞心跳、断线重连后自愈恢复；③ 前端 Vitest + `ui-preview-review` 截图验收（含按项目筛选批量连网并观察复用「网络」列收敛）；④ 1 台含 `#4297` 的 Debian 13 试点主机真机实测通过。 |
 
 ---
 
