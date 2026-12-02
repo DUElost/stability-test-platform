@@ -43,6 +43,10 @@ _PLAN_FIELDS = (
     "auto_archive_interval_seconds",
     "watcher_policy",
     "next_plan_id",
+    # ADR-0070 / B15 U1：失败兜底链与失败 merge 策略进入 L1 确认指纹。
+    "on_fail_plan_id",
+    "fallback_device_scope",
+    "auto_merge_on_fail",
     "project_id",
     "specialty_id",
     "suite_id",

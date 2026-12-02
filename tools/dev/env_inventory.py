@@ -200,6 +200,8 @@ _INTERNAL_ONLY: dict[str, str] = {
     "SUDO_GID": "sudo 调用时由系统注入（stp_agent_priv）",
     "SUDO_USER": "sudo 调用时由系统注入（stp_agent_priv；SUDO_UID 缺失时的兜底）",
     "UNCONFIRMED_CLAIM_TIMEOUT_SECONDS": "未确认认领快速回收阈值（#3931：reconciler Check 2b 内部防孤儿超时，默认 120s，不属常规运维模板项）",
+    "STP_FLASH_LANE_CONCURRENCY": "同主机刷机流水线通道并发上限 K（ADR-0069 / #4276 首期默认 1，满足 D6 前置验证前不开放界面调参）",
+    "FLASH_LANE_HANDOFF_GRACE_SECONDS": "同主机刷机队列交接期 #3976 pending_timeout 推迟宽限（ADR-0069 D4.3 / #4276 默认 180s，内部调度参数）",
 }
 
 

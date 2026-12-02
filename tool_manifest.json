@@ -699,6 +699,14 @@
           "retired": false,
           "script": "flash_firmware.py",
           "version": "1.4.7"
+        },
+        {
+          "artifact": "packages/flash_firmware/1.4.8.tar.gz",
+          "package_sha256": "54888a4a43876506e7347a4c022a82358b12bc52170664eceda42db1665c213c",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware.py",
+          "version": "1.4.8"
         }
       ]
     },
