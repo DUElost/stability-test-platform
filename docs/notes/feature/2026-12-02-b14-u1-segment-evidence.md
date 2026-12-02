@@ -13,7 +13,7 @@ Class: feature
 2. **Agent 持久记录与运行时 (`backend/agent/registry/local_db.py`、`backend/agent/segment_evidence_runtime.py`、`pipeline_engine.py`、`pipeline_runner.py`、`job_runner.py`)**：
    - `LocalDB` 经幂等 `_ensure_segment_evidence_schema()` 升级新增 `segment_instance_state`、`segment_action_intent`、`segment_observation_log` 三表，独立于 `patrol_checkpoint_store`。
    - 动作前先写 `PENDING_ACTION` 意图；崩溃恢复三窗口按 `init_completed`、可靠回读或不确定停机处理（不确定时不盲目重跑破坏性 setup）；观测序号水位与 60 分钟纯进度合并窗口均不依赖设备时钟；同键异内容在 Agent 与控制面均保留冲突双方。
-3. **控制面模型、迁移、入库与影子读 (`backend/models/segment_evidence.py`、`c3d4e5f6a7b8_add_segment_evidence_tables.py`、`backend/services/segment_evidence.py`、`reconciler.py`、`agent_claim.py`、`agent_recovery.py`、`cron_scheduler.py`、`plan_runs.py`)**：
+3. **控制面模型、迁移、入库与影子读 (`backend/models/segment_evidence.py`、`b14u1e2f3a4b_add_segment_evidence_tables.py`、`backend/services/segment_evidence.py`、`reconciler.py`、`agent_claim.py`、`agent_recovery.py`、`cron_scheduler.py`、`segment_evidence.py` 路由)**：
    - 新增单数表 `segment_projection` 与 `segment_evidence_material`，随 `run_retention_cleanup` 一起清理。
    - 认领与恢复下发冻结 `segment_bindings` 及 `segment_watermarks`；`reconcile_step_traces` 在现有有效租约 409 门禁之后消费 `metadata.segment_evidence`，执行去重、同动作单元归并、60 分钟节流与 1024/4096B 限量。
    - 新增影子只读端点 `GET /api/v1/plan-runs/{run_id}/segment-evidence-shadow`，先全量聚合再分页，不改动既有 Job 终态、MTBF 分母或 `test_case_result`。

@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision = "c3d4e5f6a7b8"
+revision = "b14u1e2f3a4b"
 down_revision = "b84080a1b2c3"
 branch_labels = None
 depends_on = None
