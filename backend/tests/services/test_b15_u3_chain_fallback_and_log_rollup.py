@@ -17,6 +17,7 @@ from backend.services.dedup_scan import (
     resolve_auto_merge_allow_failed,
     should_trigger_dedup,
 )
+from backend.scheduler.plan_chain_reconciler import reconcile_plan_chains
 from backend.services.plan_chain_trigger import (
     reconcile_chain_trigger_sync,
     trigger_fallback_plan_sync,
@@ -386,6 +387,121 @@ class TestB15U3SequenceIsolationFromCatchup:
         assert result.chain_role == PlanRunChainRole.SEQUENCE.value
         db_session.expire_all()
         assert db_session.get(PlanRun, parent2.id).next_plan_triggered is True
+
+
+class TestB15U3ReconcileOnFailBatchFilter:
+    def test_success_and_fallback_skipped_do_not_starve_batch(
+        self, db_session, sample_device, sample_host, sample_script, monkeypatch,
+    ):
+        """SUCCESS / fallback_skipped 不得占满 reconcile 批次饿死待补偿链。
+
+        反例：先写入 batch_size 条带 on_fail_plan_id 的 SUCCESS（failed==0）
+        与 1 条已 skip 的 PARTIAL（flag=True、无子），再写入待补偿 sequence /
+        fallback；修复后 poison 不得进入选中集，待补偿必须仍被选中。
+        """
+        _settle_off(monkeypatch)
+        batch_size = 3
+        monkeypatch.setattr(
+            "backend.scheduler.plan_chain_reconciler.get_scheduler_settings",
+            lambda: SimpleNamespace(chain_reconcile_batch_size=batch_size),
+        )
+
+        now = datetime.now(timezone.utc)
+        poison_ids: list[int] = []
+        for i in range(batch_size):
+            fail_plan = Plan(name=f"b15-u3-poison-fail-{i}")
+            parent_plan = Plan(name=f"b15-u3-poison-parent-{i}")
+            db_session.add_all([parent_plan, fail_plan])
+            db_session.flush()
+            parent_plan.on_fail_plan_id = fail_plan.id
+            poison = PlanRun(
+                plan_id=parent_plan.id,
+                status=PlanRunStatus.SUCCESS.value,
+                plan_snapshot={
+                    "plan": {
+                        "id": parent_plan.id,
+                        "on_fail_plan_id": fail_plan.id,
+                        "fallback_device_scope": "failed_only",
+                    },
+                    "steps": [],
+                },
+                run_type="MANUAL",
+                chain_role=PlanRunChainRole.ROOT.value,
+                triggered_by="test",
+                started_at=now,
+                ended_at=now,
+                failed_job_count=0,
+                completed_job_count=1,
+                total_job_count=1,
+                terminal_job_count=1,
+                fallback_plan_triggered=False,
+            )
+            db_session.add(poison)
+            db_session.flush()
+            poison_ids.append(poison.id)
+
+        # PARTIAL + fallback_skipped：flag 已置、无 fallback 子 —— 旧查询会因
+        # ~fallback_child_exists 永久命中。
+        skipped_parent, _, _, _ = _seed_partial_parent(
+            db_session,
+            sample_device,
+            sample_host,
+            sample_script,
+            with_next=False,
+            with_on_fail=True,
+        )
+        skipped_parent.fallback_plan_triggered = True
+        skipped_parent.result_summary = {
+            "fallback_skipped": {
+                "at": now.isoformat(),
+                "reason": "empty_target_devices",
+                "fallback_device_scope": "failed_only",
+            },
+        }
+        db_session.commit()
+
+        # 待补偿 sequence：next_plan 未触发、无 sequence 子
+        seq_parent, next_plan, _, _ = _seed_partial_parent(
+            db_session,
+            sample_device,
+            sample_host,
+            sample_script,
+            with_next=True,
+            with_on_fail=False,
+        )
+        assert next_plan is not None
+        seq_parent.next_plan_triggered = False
+        db_session.commit()
+
+        # 待补偿 fallback：有失败、flag 未置、无子
+        fb_parent, _, fail_plan, _ = _seed_partial_parent(
+            db_session,
+            sample_device,
+            sample_host,
+            sample_script,
+            with_next=False,
+            with_on_fail=True,
+        )
+        assert fail_plan is not None
+        fb_parent.fallback_plan_triggered = False
+        db_session.commit()
+
+        selected: list[int] = []
+
+        def _record(plan_run_id, db):  # noqa: ARG001
+            selected.append(plan_run_id)
+            return None
+
+        with patch(
+            "backend.scheduler.plan_chain_reconciler.reconcile_chain_trigger_sync",
+            side_effect=_record,
+        ):
+            reconcile_plan_chains()
+
+        assert skipped_parent.id not in selected
+        assert set(poison_ids).isdisjoint(selected)
+        assert seq_parent.id in selected
+        assert fb_parent.id in selected
 
 
 class TestB15U3FailedChildLogRollup:

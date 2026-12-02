@@ -36,13 +36,6 @@ def reconcile_plan_chains() -> int:
             .where(sequence_child.chain_role == PlanRunChainRole.SEQUENCE.value)
             .exists()
         )
-        fallback_child = aliased(PlanRun)
-        fallback_child_exists = (
-            select(fallback_child.id)
-            .where(fallback_child.parent_plan_run_id == PlanRun.id)
-            .where(fallback_child.chain_role == PlanRunChainRole.FALLBACK.value)
-            .exists()
-        )
         parent_ids = list(
             db.execute(
                 select(PlanRun.id)
@@ -58,15 +51,18 @@ def reconcile_plan_chains() -> int:
                             PlanRun.next_plan_triggered.is_(False),
                             ~sequence_child_exists,
                         ),
+                        # on_fail 仅补偿未触发且确有失败的父 Run：
+                        # - failed_job_count > 0：排除 SUCCESS（failed==0）
+                        # - fallback_plan_triggered.is_(False)：排除已触发 /
+                        #   空目标 fallback_skipped（flag 已置、无子 Run）——
+                        #   否则按 ~fallback_child_exists 会永久命中并饿死批次。
                         (
                             PlanRun.plan_snapshot["plan"]["on_fail_plan_id"]
                             .as_integer()
                             .is_not(None)
                         )
-                        & or_(
-                            PlanRun.fallback_plan_triggered.is_(False),
-                            ~fallback_child_exists,
-                        ),
+                        & (PlanRun.failed_job_count > 0)
+                        & PlanRun.fallback_plan_triggered.is_(False),
                     )
                 )
                 .order_by(PlanRun.id)
