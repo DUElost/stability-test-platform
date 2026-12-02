@@ -39,12 +39,14 @@ from backend.core.metrics import (
     task_run_total,
     post_completion_cutoff_jobs,
 )
-from backend.models.enums import JobStatus
+from backend.models.enums import HostStatus, JobStatus, TERMINAL_JOB_STATUSES
+from backend.models.host import Host
 from backend.models.job import JobInstance, StepTrace
 from backend.models.plan_run import PlanRun
 from backend.services.device_return import handle_job_lease_release_sync
 from backend.services.network_supply import release_unclaimed_network_sessions_sync
 from backend.services.post_completion import get_post_completion_persist_failure_count
+from backend.services.vbus_flash_admission import is_flash_lane_pipeline
 
 from backend.core.settings.scheduler import get_scheduler_settings
 
@@ -59,6 +61,7 @@ logger = logging.getLogger(__name__)
 from backend.core.job_timeout_config import (
     DISPATCHED_TIMEOUT_SECONDS,
     EXECUTING_DISARM,
+    HOST_HEARTBEAT_TIMEOUT_SECONDS,
     PATROL_STALL_MULTIPLIER,
     PATROL_RUNNING_HEARTBEAT_TIMEOUT_SECONDS,
     RUNNING_HEARTBEAT_TIMEOUT_SECONDS,
@@ -1166,6 +1169,120 @@ def _disruption_defers(
     return disruption[0] < max(0.0, float(grace_seconds))
 
 
+_FLASH_LANE_TERMINAL_STATUSES = tuple(TERMINAL_JOB_STATUSES) + (JobStatus.UNKNOWN.value,)
+
+
+def _latest_flash_lane_terminal_anchor(db, host_id: str) -> tuple[bool, datetime | None]:
+    """返回 ``(has_terminal_flash_job, anchor_dt)``（ADR-0069 D4.3 / #4276）。
+
+    ``anchor_dt`` 取同主机最近一次已终态 ``is_flash_lane_pipeline`` 作业的
+    ``ended_at``（若为空则取 ``last_progress_at``）。
+    """
+    order_col = func.coalesce(
+        JobInstance.ended_at,
+        JobInstance.last_progress_at,
+        JobInstance.updated_at,
+        JobInstance.created_at,
+    )
+    stmt = (
+        select(
+            JobInstance.pipeline_def,
+            JobInstance.ended_at,
+            JobInstance.last_progress_at,
+        )
+        .where(
+            JobInstance.host_id == host_id,
+            JobInstance.status.in_(_FLASH_LANE_TERMINAL_STATUSES),
+        )
+        .order_by(order_col.desc(), JobInstance.id.desc())
+    )
+    rows = db.execute(stmt.execution_options(yield_per=100))
+    try:
+        for row in rows:
+            if not is_flash_lane_pipeline(row[0]):
+                continue
+            return True, _aware_dt(row[1]) or _aware_dt(row[2])
+    finally:
+        rows.close()
+    return False, None
+
+
+def _earliest_flash_lane_pending_created_at(db, host_id: str) -> datetime | None:
+    """同主机尚无已终态刷机作业时，取最早入队的 PENDING 刷机作业 ``created_at``（#4276 §2.1）。"""
+    rows = db.execute(
+        select(JobInstance.pipeline_def, JobInstance.created_at)
+        .where(
+            JobInstance.host_id == host_id,
+            JobInstance.status == JobStatus.PENDING.value,
+        )
+        .order_by(JobInstance.created_at.asc(), JobInstance.id.asc())
+    ).all()
+    for row in rows:
+        if is_flash_lane_pipeline(row[0]):
+            return _aware_dt(row[1])
+    return None
+
+
+def _should_defer_flash_lane_pending_timeout(
+    db,
+    *,
+    host_id: str,
+    now: datetime,
+    cache: dict[str, bool],
+) -> bool:
+    """覆盖 #3976 的刷机通道加合推迟判据（ADR-0069 D4.3）。
+
+    在 SQL ``~host_has_running_job`` 已成立的前提下，仅当同时满足：
+    1) ``flash_lane_handoff_grace_seconds > 0``；
+    2) 目标主机未退役且 ``status == ONLINE``、``last_heartbeat`` 未超过 ``HOST_HEARTBEAT_TIMEOUT_SECONDS``；
+    3) 宽限起点（最近已终态刷机作业 ``ended_at or last_progress_at``，或尚无终态刷机作业时
+       同主机最早 ``PENDING`` 刷机作业 ``created_at``）距 ``now`` 未超过宽限期
+    时返回 True（推迟 ``pending_timeout``）；其余情况一律放行收口。
+    """
+    cached = cache.get(host_id)
+    if cached is not None:
+        return cached
+
+    grace_seconds = max(0, int(_sched().flash_lane_handoff_grace_seconds))
+    if grace_seconds <= 0:
+        cache[host_id] = False
+        return False
+
+    host_row = db.execute(
+        select(Host.status, Host.retired_at, Host.last_heartbeat).where(Host.id == host_id)
+    ).first()
+    if host_row is None or host_row.retired_at is not None:
+        cache[host_id] = False
+        return False
+    if host_row.status != HostStatus.ONLINE.value:
+        cache[host_id] = False
+        return False
+
+    host_hb = _aware_dt(host_row.last_heartbeat)
+    hb_deadline = now - timedelta(seconds=HOST_HEARTBEAT_TIMEOUT_SECONDS)
+    if host_hb is None or host_hb < hb_deadline:
+        cache[host_id] = False
+        return False
+
+    has_terminal, anchor = _latest_flash_lane_terminal_anchor(db, host_id)
+    if not has_terminal:
+        anchor = _earliest_flash_lane_pending_created_at(db, host_id)
+    if anchor is None:
+        cache[host_id] = False
+        return False
+
+    within_grace = (now - anchor).total_seconds() <= grace_seconds
+    if within_grace:
+        logger.debug(
+            "recycler_flash_lane_handoff_deferred host=%s anchor=%s grace_s=%d",
+            host_id,
+            anchor.isoformat(),
+            grace_seconds,
+        )
+    cache[host_id] = within_grace
+    return within_grace
+
+
 def recycle_once() -> None:
     start_time = time.time()
     now = datetime.now(timezone.utc)
@@ -1179,6 +1296,7 @@ def recycle_once() -> None:
     # PENDING (savepoint rollback) must not be re-selected forever in this
     # while True; otherwise recycle_once never returns and stalls the fleet.
     pending_skip_ids: set[int] = set()
+    flash_handoff_cache: dict[str, bool] = {}
     if _disruption_defers(disruption, DISPATCHED_TIMEOUT_SECONDS):
         assert disruption is not None
         logger.info(
@@ -1220,6 +1338,18 @@ def recycle_once() -> None:
             if not batch:
                 break
             for job in batch:
+                if (
+                    job.host_id is not None
+                    and is_flash_lane_pipeline(job.pipeline_def)
+                    and _should_defer_flash_lane_pending_timeout(
+                        db,
+                        host_id=job.host_id,
+                        now=now,
+                        cache=flash_handoff_cache,
+                    )
+                ):
+                    pending_skip_ids.add(job.id)
+                    continue
                 deferred_aggregate = False
                 try:
                     with db.begin_nested():

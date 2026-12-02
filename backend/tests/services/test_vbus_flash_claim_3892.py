@@ -41,6 +41,10 @@ ADB_FLASH = {"lifecycle": {"init": [{
     "step_id": "flash", "action": "script:flash_firmware", "version": "1.4.0",
     "params": {"trigger_mode": "adb_reboot"}, "retry": 0,
 }], "teardown": []}}
+NORMAL_MONKEY = {"lifecycle": {"init": [{
+    "step_id": "monkey", "action": "script:monkey", "version": "1.0.0",
+    "params": {}, "retry": 0,
+}], "teardown": []}}
 
 
 @pytest.fixture
@@ -133,10 +137,21 @@ async def test_vbus_job_on_offline_device_is_claimed_without_capacity(seeded):
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_vbus_slot_does_not_consume_normal_capacity(seeded):
+    # ADR-0069 D2.3 修订：vbus 名额仍不消耗普通非刷机容量，但与 adb_reboot 共用统一 K=1 通道上限。
     host_id, add, _db = seeded
-    _d1, online_job = add(ADB_FLASH, online=True)
+    _d1, normal_job = add(NORMAL_MONKEY, online=True)
     _d2, vbus_job = add(VBUS)
-    assert sorted(await _claim(host_id, capacity=1, vbus_slots=1)) == sorted([online_job, vbus_job])
+    assert sorted(await _claim(host_id, capacity=1, vbus_slots=1)) == sorted([normal_job, vbus_job])
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_vbus_and_adb_reboot_share_unified_flash_lane_k1(seeded):
+    # ADR-0069 D2.3：同主机 vbus_cycle 与 adb_reboot 统一归口为 K=1 通道，按 FIFO 只放 1 个。
+    host_id, add, _db = seeded
+    _d1, online_flash = add(ADB_FLASH, online=True, offset=0)
+    _d2, vbus_flash = add(VBUS, offset=1)
+    assert await _claim(host_id, capacity=2, vbus_slots=1) == [online_flash]
+    assert vbus_flash
 
 
 @pytest.mark.asyncio(loop_scope="module")
@@ -252,7 +267,7 @@ async def test_online_vbus_job_uses_vbus_slot_only(seeded):
 async def test_vbus_job_does_not_starve_normal_capacity(seeded):
     host_id, add, _db = seeded
     add(VBUS, online=True, offset=0)
-    _d, normal = add(ADB_FLASH, online=True, offset=1)
+    _d, normal = add(NORMAL_MONKEY, online=True, offset=1)
     assert await _claim(host_id, capacity=1, vbus_slots=0) == [normal]
 
 

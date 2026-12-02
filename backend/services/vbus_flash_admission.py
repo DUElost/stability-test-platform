@@ -15,18 +15,31 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.agent.contracts.vbus_flash import is_vbus_flash_lifecycle
+from backend.agent.contracts.vbus_flash import (
+    is_flash_lane_lifecycle,
+    is_flash_lane_pipeline,
+    is_vbus_flash_lifecycle,
+)
+from backend.core.settings.scheduler import get_scheduler_settings
 from backend.services.plan_dispatcher_core import (
     PlanDispatchError,
     build_lifecycle_from_snapshot,
 )
 
 __all__ = [
+    "flash_lane_concurrency",
+    "is_flash_lane_lifecycle",
+    "is_flash_lane_pipeline",
     "is_vbus_flash_lifecycle",
     "is_vbus_flash_pipeline",
     "is_vbus_flash_plan_steps",
     "is_vbus_flash_snapshot",
 ]
+
+
+def flash_lane_concurrency() -> int:
+    """同主机刷机流水线并发通道上限 K（ADR-0069 D1/D2.3；首期默认 1）。"""
+    return max(1, int(get_scheduler_settings().stp_flash_lane_concurrency))
 
 
 def is_vbus_flash_pipeline(pipeline_def: Any) -> bool:
