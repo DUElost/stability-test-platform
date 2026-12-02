@@ -754,6 +754,7 @@ def teardown_usbnet_session(
         if not dev_res["ok"] and dev_res["device_usb_state"] == "unknown":
             readback = "readback_failed"
         return {
+            "mode": "disarm",
             "success": both_ok,
             "readback": readback,
             "kind": "ok" if both_ok else ("transient" if readback == "readback_failed" else "footprint"),
