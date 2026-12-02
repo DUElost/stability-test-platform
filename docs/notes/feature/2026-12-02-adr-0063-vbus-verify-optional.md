@@ -1,5 +1,8 @@
 # Agent Note：ADR-0063 v1.5 — vbus 允许关闭版本核验（#4339）
 
+Status: implemented
+Class: feature
+
 ## Decision
 
 - `verify_version` 缺省保持 true；步骤参数可以显式设为 false。
