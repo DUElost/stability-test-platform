@@ -136,8 +136,8 @@ tool_manifest.json                                # Git 唯一事实源：<name>
 
   ```bash
   ./scripts/project_python.sh scripts/run_pytest.py \
-    backend/tests/services/test_param_docs_content.py \
-    backend/tests/services/test_param_docs_registry.py -q
+    tests/test_param_docs_content.py \
+    tests/test_param_docs_registry.py -q
   ```
 
 - 复核者必须对照该版本发布源码检查含义、单位、缺省、作用条件、风险与版本范围。
@@ -145,7 +145,7 @@ tool_manifest.json                                # Git 唯一事实源：<name>
 - 发布者不得为补说明原地修改已发布包、manifest 条目或该版本的 `default_params` / `param_schema`。
 
 说明登记表位于脚本族树之外；只补说明不涉及脚本新版本、发包、scan 或 PlanStep 重指。
-本段沿用现有测试，不改变 required CI 集合；门禁范围调整另由 Owner 裁定。
+上述两份离线测试位于仓库根 `tests/` 离线子集（#4294），随现有 `pr-agent-tests` 与本地 `repo-tests` 执行，不新增 required CI 检查。
 
 ### 控制面生效
 
