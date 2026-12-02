@@ -681,6 +681,7 @@ jobs:
         run: |
           env -u DATABASE_URL python -m pytest -q \
             backend/tests/core/test_test_db_guard.py \
+            backend/tests/services/test_finishing_patrol_guard_u8_4206.py \
             backend/tests/test_agent_secret_guards.py \
             backend/tests/test_audit_action_retention_guard_3017.py \
             backend/tests/test_audit_read_side_alias_guard.py \
