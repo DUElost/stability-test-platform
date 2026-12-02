@@ -1,13 +1,14 @@
 # ADR-0068：专项测试段的设备执行量与证据归属
 
-- 状态：**Proposed** v0.2，待独立复核与 Owner 裁决
+- 状态：**Accepted** v0.2（2026-12-02 经 PR #4275 第二轮独立复核通过（`c2826853e`）并由 Owner 同日裁决接受 D1–D4；关联 [#4263](https://github.com/DUElost/stability-test-platform/issues/4263) v0.2 裁决范围：首期覆盖开关机 APK STP/R30 与 Aging DDR，宿主 ADB（`powercycle_adb_*`）标为未覆盖，D4 逻辑容量界限与证据损失语义见 [#4263 §5](https://github.com/DUElost/stability-test-platform/issues/4263)）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-11-30 起草，2026-12-01 首轮返修
-- 决策者：Owner（待裁决）
+- 决策者：Owner（2026-12-02 裁决接受）
 - 归属域：n/a（本提案定义跑次内的专项执行量，现行 `run-terminal-semantics` 管执行链终态，`terminal-fact-layer` 管长期事实）
-- 批次：[B14 #4263](https://github.com/DUElost/stability-test-platform/issues/4263)，需求 [#3938](https://github.com/DUElost/stability-test-platform/issues/3938)
-- 证据基线：`af3fe43df`。首期为开关机与 Aging DDR，交付至 PlanRun 详情和导出。
+- 批次：[B14 #4263](https://github.com/DUElost/stability-test-platform/issues/4263)（v0.2，U1 已派单 [#4310](https://github.com/DUElost/stability-test-platform/issues/4310)），需求 [#3938](https://github.com/DUElost/stability-test-platform/issues/3938)
+- 裁决记录：[#4263 issuecomment-7332820480](https://github.com/DUElost/stability-test-platform/issues/4263#issuecomment-7332820480)、[PR #4275 issuecomment-7332825220](https://github.com/DUElost/stability-test-platform/pull/4275#issuecomment-7332825220)
+- 证据基线：`af3fe43df`。首期为开关机 APK（STP/R30）与 Aging DDR，交付至 PlanRun 详情和导出；宿主 ADB 暂记未覆盖。
 
 ## 1. 背景与现有数据通路
 
