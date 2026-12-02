@@ -16,7 +16,9 @@ from .segment_evidence_runtime import SegmentEvidenceRuntime
 from .contracts.vbus_flash import (
     FLASH_PREFLIGHT_ACTION,
     deferred_flash_init_prefix_len,
+    flash_lane_permit_hold_span,
     is_deferred_flash_step,
+    is_flash_lane_init,
 )
 from .critical_section import (
     ENV_CRITICAL_SECTION_REQUIRED,
@@ -1216,6 +1218,11 @@ class PipelineEngine:
         )
         self._atomic_commit_negotiated = ATOMIC_COMMIT in AGENT_CAPABILITIES
         self._step_trace_uploader = step_trace_uploader  # #483
+        # ADR-0069 U3（#4276）：刷机核心步到最小后继集连续持同一 OperationScheduler permit。
+        self._flash_lane_span: Optional[tuple[int, int]] = None
+        self._flash_lane_index_offset: int = 0
+        self._flash_lane_hold_active: bool = False
+        self._flash_lane_hold_permit: Optional[Any] = None
 
     def set_patrol_cycle_resume(self, checkpoint: dict) -> None:
         """Restore patrol loop from a persisted checkpoint (agent crash recovery)."""
@@ -1550,12 +1557,41 @@ class PipelineEngine:
         gate.handle_enter = handle_enter  # type: ignore[method-assign]
         gate._u10_step_key_bound = True  # noqa: SLF001
 
+    def _release_flash_lane_hold_permit(self) -> None:
+        """释放当前持有的刷机通道连续 OperationScheduler permit（ADR-0069 D3.2）。"""
+        self._flash_lane_hold_active = False
+        permit = getattr(self, "_flash_lane_hold_permit", None)
+        self._flash_lane_hold_permit = None
+        if permit is not None:
+            try:
+                permit.release()
+            finally:
+                self._update_execution_state(None)
+
     def _run_lifecycle_steps(self, phase: str, steps: List[dict]) -> StepResult:
         """Execute one lifecycle phase without terminal side effects."""
-        for step in steps or []:
+        flash_span = (
+            getattr(self, "_flash_lane_span", None) if phase == "init" else None
+        )
+        index_offset = (
+            int(getattr(self, "_flash_lane_index_offset", 0) or 0)
+            if phase == "init"
+            else 0
+        )
+        for local_idx, step in enumerate(steps or []):
+            abs_idx = index_offset + local_idx
+            in_flash_span = (
+                flash_span is not None
+                and flash_span[0] <= abs_idx <= flash_span[1]
+            )
+            if flash_span is not None and abs_idx == flash_span[0]:
+                self._flash_lane_hold_active = True
+
             # Check for lock lost (LeaseRenewer removed us from active set)
             draining = self._atomic_drain_active()
             if self._is_lock_lost() or (self._canceled and not draining):
+                if in_flash_span or getattr(self, "_flash_lane_hold_active", False):
+                    self._release_flash_lane_hold_permit()
                 return StepResult(
                     success=False,
                     exit_code=1,
@@ -1563,11 +1599,19 @@ class PipelineEngine:
                 )
             # Drain 中跳过非 atomic_group 成员（不得吞并 init 其余步骤）。
             if draining and phase == "init" and not step.get("atomic_group"):
+                if flash_span is not None and abs_idx >= flash_span[1]:
+                    self._release_flash_lane_hold_permit()
                 continue
 
             # ADR-0026 Step 5b: gate execution through the per-host
             # OperationScheduler (required in production; tests inject via conftest).
-            success = self._run_step_with_permit(phase, step)
+            try:
+                success = self._run_step_with_permit(phase, step)
+            except BaseException:
+                self._release_flash_lane_hold_permit()
+                raise
+            if not success or (flash_span is not None and abs_idx >= flash_span[1]):
+                self._release_flash_lane_hold_permit()
             if not success:
                 if getattr(self, "_atomic_delivery_failed", False):
                     return StepResult(
@@ -1968,72 +2012,98 @@ class PipelineEngine:
                     return
                 raise _PermitWaitStop()
 
-        self._update_execution_state("WAITING_EXECUTION_SLOT")
-        permit = None
+        held_flash_permit = (
+            getattr(self, "_flash_lane_hold_permit", None)
+            if (phase == "init" and getattr(self, "_flash_lane_hold_active", False))
+            else None
+        )
+        reused_permit = held_flash_permit is not None
+        if not reused_permit:
+            self._update_execution_state("WAITING_EXECUTION_SLOT")
+        permit = held_flash_permit
         supports_on_poll = getattr(scheduler, "_supports_on_poll", False) is True
         try:
-            while True:
-                try:
-                    _poll_wait_guard()
-                    if supports_on_poll:
-                        wait_timeout = (
-                            max(0.05, wait_deadline - time.monotonic())
-                            if wait_deadline is not None
-                            else None
-                        )
-                        poll_slice = (
-                            min(5.0, wait_timeout)
-                            if wait_timeout is not None
-                            else 5.0
-                        )
-                        permit = scheduler.acquire(
-                            device_id,
-                            timeout=wait_timeout,
-                            poll_interval=poll_slice,
-                            on_poll=_poll_wait_guard,
-                        )
-                    else:
-                        acquire_timeout = 5.0
-                        if wait_deadline is not None:
-                            acquire_timeout = min(
-                                5.0, max(0.05, wait_deadline - time.monotonic())
-                            )
-                        permit = scheduler.acquire(device_id, timeout=acquire_timeout)
-                    break
-                except _PermitWaitStop:
+            if reused_permit:
+                # 同一刷机临界后继窗口内复用已持 permit：仍须复核租约/中止门控（ADR-0069 D3.2）。
+                if (
+                    self._is_lock_lost()
+                    or (self._canceled and not self._atomic_drain_active())
+                    or (
+                        self._is_aborted is not None
+                        and self._is_aborted()
+                        and not self._atomic_drain_active()
+                    )
+                ):
                     return False
-                except PermitWaitTimeout:
-                    continue
-                except SchedulerShutdown as exc:
-                    # R1: SchedulerShutdown alone ends immediately as incomplete.
-                    self._canceled = True
-                    if phase == "teardown" and disarm_step:
-                        self._last_step_error = f"incomplete:{type(exc).__name__}"
-                        self._record_disarm_for_step(
-                            step,
-                            started=False,
-                            incomplete=True,
-                        )
-                    else:
+            else:
+                while True:
+                    try:
+                        _poll_wait_guard()
+                        if supports_on_poll:
+                            wait_timeout = (
+                                max(0.05, wait_deadline - time.monotonic())
+                                if wait_deadline is not None
+                                else None
+                            )
+                            poll_slice = (
+                                min(5.0, wait_timeout)
+                                if wait_timeout is not None
+                                else 5.0
+                            )
+                            permit = scheduler.acquire(
+                                device_id,
+                                timeout=wait_timeout,
+                                poll_interval=poll_slice,
+                                on_poll=_poll_wait_guard,
+                            )
+                        else:
+                            acquire_timeout = 5.0
+                            if wait_deadline is not None:
+                                acquire_timeout = min(
+                                    5.0, max(0.05, wait_deadline - time.monotonic())
+                                )
+                            permit = scheduler.acquire(device_id, timeout=acquire_timeout)
+                        break
+                    except _PermitWaitStop:
+                        return False
+                    except PermitWaitTimeout:
+                        continue
+                    except SchedulerShutdown as exc:
+                        # R1: SchedulerShutdown alone ends immediately as incomplete.
+                        self._canceled = True
+                        if phase == "teardown" and disarm_step:
+                            self._last_step_error = f"incomplete:{type(exc).__name__}"
+                            self._record_disarm_for_step(
+                                step,
+                                started=False,
+                                incomplete=True,
+                            )
+                        else:
+                            logger.info(
+                                "[Lifecycle] run=%s — SchedulerShutdown during permit wait, "
+                                "stopping worker",
+                                getattr(self, "_run_id", None),
+                            )
+                        return False
+                    except PermitCancelled:
+                        # R1: ordinary abort cancel → re-acquire under the original deadline.
+                        if phase == "teardown" or self._atomic_drain_active():
+                            continue
+                        self._canceled = True
                         logger.info(
-                            "[Lifecycle] run=%s — SchedulerShutdown during permit wait, "
+                            "[Lifecycle] run=%s — PermitCancelled during permit wait, "
                             "stopping worker",
                             getattr(self, "_run_id", None),
                         )
-                    return False
-                except PermitCancelled:
-                    # R1: ordinary abort cancel → re-acquire under the original deadline.
-                    if phase == "teardown" or self._atomic_drain_active():
-                        continue
-                    self._canceled = True
-                    logger.info(
-                        "[Lifecycle] run=%s — PermitCancelled during permit wait, "
-                        "stopping worker",
-                        getattr(self, "_run_id", None),
-                    )
-                    return False
-                except PermitDenied:
-                    return False
+                        return False
+                    except PermitDenied:
+                        return False
+                if (
+                    phase == "init"
+                    and getattr(self, "_flash_lane_hold_active", False)
+                    and permit is not None
+                ):
+                    self._flash_lane_hold_permit = permit
 
             # §3.2.7 / §3.0.4: lease already lost → do not execute disarm.
             if tail is not None:
@@ -2079,7 +2149,13 @@ class PipelineEngine:
                             self._active_phase = None
             return ok
         finally:
-            if permit is not None:
+            keep_held = (
+                phase == "init"
+                and getattr(self, "_flash_lane_hold_active", False)
+                and permit is not None
+                and getattr(self, "_flash_lane_hold_permit", None) is permit
+            )
+            if permit is not None and not keep_held:
                 permit.release()
                 self._update_execution_state(
                     "PATROL_SLEEP" if phase == "patrol" else None
@@ -3007,29 +3083,44 @@ class PipelineEngine:
                         self._report_job_status_mq("INIT_RUNNING")
                         logger.info("[Lifecycle] run=%d — executing init", self._run_id)
 
-                        defer_prefix = deferred_flash_init_prefix_len(init_def)
-                        if defer_prefix > 0:
-                            # ADR-0063 D5 第 3 条 & #4222：vbus_cycle（关机无 ADB）与 adb_reboot 整机刷机
-                            # （如设备卡死开机动画、sys.boot_completed 未就绪）在刷机前拿不到开机回读。
-                            # 残留检查推迟到刷机前缀（[flash_firmware] 或 [flash_preflight, flash_firmware]）
-                            # 成功之后、其余 init 步骤之前；刷机不建立任何专项足迹。
-                            self._init_steps_started = 0
-                            init_result = self._run_lifecycle_steps("init", init_def[:defer_prefix])
-                            if init_result.success:
-                                # 检查期间 teardown 门保持关闭：检查返回失败或抛出异常时，
-                                # 由检查自己承担已尝试的解除（与先查后刷的路径一致）。
+                        flash_hold_span = (
+                            flash_lane_permit_hold_span(init_def)
+                            if is_flash_lane_init(init_def)
+                            else None
+                        )
+                        self._flash_lane_span = flash_hold_span
+                        self._flash_lane_index_offset = 0
+                        self._flash_lane_hold_active = False
+                        self._flash_lane_hold_permit = None
+                        try:
+                            defer_prefix = deferred_flash_init_prefix_len(init_def)
+                            if defer_prefix > 0:
+                                # ADR-0063 D5 第 3 条 & #4222：vbus_cycle（关机无 ADB）与 adb_reboot 整机刷机
+                                # （如设备卡死开机动画、sys.boot_completed 未就绪）在刷机前拿不到开机回读。
+                                # 残留检查推迟到刷机前缀（[flash_firmware] 或 [flash_preflight, flash_firmware]）
+                                # 成功之后、其余 init 步骤之前；刷机不建立任何专项足迹。
+                                self._init_steps_started = 0
+                                init_result = self._run_lifecycle_steps("init", init_def[:defer_prefix])
+                                if init_result.success:
+                                    # 检查期间 teardown 门保持关闭：检查返回失败或抛出异常时，
+                                    # 由检查自己承担已尝试的解除（与先查后刷的路径一致）。
+                                    init_result = self._check_init_returns()
+                                    return_checks_passed = init_result.success
+                                    if init_result.success:
+                                        self._flash_lane_index_offset = defer_prefix
+                                        init_result = self._run_lifecycle_steps("init", init_def[defer_prefix:])
+                                else:
+                                    # 刷机步骤实际启动过才由本 job 承担 teardown；启动前丢租约或仅宿主预检失败时没有本 job 的设备动作。
+                                    return_checks_passed = self._init_steps_started > 0
+                            else:
                                 init_result = self._check_init_returns()
                                 return_checks_passed = init_result.success
                                 if init_result.success:
-                                    init_result = self._run_lifecycle_steps("init", init_def[defer_prefix:])
-                            else:
-                                # 刷机步骤实际启动过才由本 job 承担 teardown；启动前丢租约或仅宿主预检失败时没有本 job 的设备动作。
-                                return_checks_passed = self._init_steps_started > 0
-                        else:
-                            init_result = self._check_init_returns()
-                            return_checks_passed = init_result.success
-                            if init_result.success:
-                                init_result = self._run_lifecycle_steps("init", init_def)
+                                    init_result = self._run_lifecycle_steps("init", init_def)
+                        finally:
+                            self._release_flash_lane_hold_permit()
+                            self._flash_lane_span = None
+                            self._flash_lane_index_offset = 0
 
                     if init_result.success and self._segment_runtime is not None:
                         for slot_key in list(self._segment_runtime._covered_by_slot):
