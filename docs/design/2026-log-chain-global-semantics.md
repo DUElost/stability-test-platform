@@ -62,7 +62,7 @@
 | B2 | **主机汇总去重**（单 host） | **Agent** | MTK：`start_log_scan -dedup_org`；UNISOC：**`scan_result.py -d`（Scan-Result-GT）** ⚠️ | 本机扫描根 / `_org` → host 级 `*_org.xls` | 仍在 Agent 本机 |
 | B3 | **上送 xls** | **Agent** | `UploadManager` | `*_org.xls` → 中心 | 路径：`dedup/{run}/{mtk\|unisoc}/{host_id}_*`；产物登记：`plan_run_artifact` |
 | B4 | **上送事件目录** | **Agent** | `EventUploader`（唯一拷贝者）；控制面 `upload_task` 只标状态 | 精选 / 待传事件 → 中心 | 路径：`devices/{run}/`；DLE：`UPLOAD_PENDING→REMOTE` |
-| B5 | **多 host merge** | **控制面** | `dedup_scan` + **`start_log_scan -merge_files_list`**（两平台同一工具）⚠️ | 中心各 host `*_org.xls` → 分区总表 | 路径：`dedup/{run}/merge/{platform}/`；类型：`merge_result_xls` |
+| B5 | **多 host merge** | **控制面** | `dedup_scan` 按平台分流：MTK `start_log_scan -merge_files_list`；UNISOC 已发布 `Scan-Result-GT` `scan_result.py -merge_files_list`（ADR-0032 v1.3 D11） | 中心各 host `*_org.xls` → 分区总表 | 路径：`dedup/{run}/merge/{platform}/`；类型：`merge_result_xls` |
 | B6 | **extract / 终态归档** | **控制面** | `dedup_extract` → `mark_events_archived` | merge 引用 → jira 束 | 路径：`jira/{run}/`；DLE：`REMOTE→ARCHIVED`（唯一写入点） |
 
 ### 2.C 易混点在流水线上的位置（拍 A/B/C 必看）
@@ -213,7 +213,7 @@ QCOM：无 Reconciler / 无采集实现；控制面标 `reconciler_supported=fal
 | | 内容 |
 |--|------|
 | **执行方** | 控制面 `dedup_scan.run_merge_sync` / `run_merge_all_platforms_sync`（SAQ `merge_task` 或手动 API） |
-| **工具** | **两平台同一**：`STP_BACKEND_DEDUP_SCAN_*` → `start_log_scan.py -merge_files_list {listfile} -side …`（ADR-0032 D3，B3 已验） |
+| **工具** | **按平台分流（ADR-0032 v1.3 D11）**：MTK 走 `STP_BACKEND_DEDUP_SCAN_*` → `start_log_scan.py -merge_files_list {listfile} -side …`；UNISOC 走 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF`（已发布 `Scan-Result-GT/2026.12.01+`）→ `scan_result.py -merge_files_list {listfile} -o <output_dir>` |
 | **输入** | 中心 `dedup/{run}/{mtk|unisoc}/` 下本轮 `*_org.xls`（分平台各一次 merge） |
 | **输出** | 本机工具目录中转 → 发布 `dedup/{run}/merge/{platform}/`；登记 `merge_result_xls` |
 | **事实权威** | 中心路径 + `plan_run_artifact`；`run_context.merge_platforms` 记逐平台 ok/skip |
@@ -248,8 +248,8 @@ scan_task → upload_task → merge_task → extract_task
 | **采集（归档 scan）** | Agent | 扫 HDD/问题包，为汇总准备输入 | MTK 的 `-m 0` ≠ `-dedup_org` ≠ `-merge_files_list` |
 | **导出 / 上送** | Agent UploadManager + EventUploader | xls→`dedup/`；事件→`devices/` | 控制面 `upload_task` 不 copy 文件 |
 | **主机去重 / 汇总** | Agent | MTK `-dedup_org`；UNISOC **Scan-Result-GT `-d`** | **不是**控制面多 host merge |
-| **Scan-Result-GT** | Agent（现态） | `scan_result.py -d <dir>` → host `*_org.xls` | **无**公开多文件 merge argv；≠ DedupMergeEngine 现成 CLI |
-| **控制面 merge** | 控制面 | `-merge_files_list` 合并多 host `_org.xls` | 不是 GT；不是 Watcher；不是 extract |
+| **Scan-Result-GT** | Agent（B2）+ 控制面（B5，`2026.12.01+`） | B2 `scan_result.py -d <dir>` → host `*_org.xls`；B5 控制面 `scan_result.py -merge_files_list <listfile> -o <dir>` → `Result_MergeFiles.xls` | 控制面不得对平铺 `*_org.xls` 调用 `-d`；B2 与 B5 阶段不同 |
+| **控制面 merge** | 控制面 | MTK `start_log_scan -merge_files_list` / UNISOC `Scan-Result-GT` `scan_result.py -merge_files_list` 合并多 host `_org.xls` | 不是 Watcher；不是 extract |
 | **`start_log_scan` 三种用法** | 看 argv | `-m 0` 本机扫描；`-dedup_org` host 再去重；`-merge_files_list` **仅控制面**多文件合并 | 同一二进制、**三种语义** |
 | **dedup（口语）** | 含糊 | 常混指「整条归档链」或「某次去重」 | 精确场合应说：host 汇总 / 控制面 merge / 路径族 `dedup/` |
 | **extract / ARCHIVED** | 控制面 | 按 merge 引用抽事件进 jira 束并标 ARCHIVED | 「上送即归档」已否决（D10） |

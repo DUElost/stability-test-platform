@@ -1,10 +1,10 @@
-"""ADR-0032 v1.2 D11 / ADR-0062 v2.1 D6A：控制面 merge 按平台分引擎。
+"""ADR-0032 v1.3 D11 / ADR-0062 v2.2 D6A：控制面 merge 按平台分引擎。
 
 验收：MTK 与未指定平台仍是 ``StartLogScanMergeEngine``（``-merge_files_list``
 argv 与历史门面等价、命令不变）；UNISOC 是 ``ScanResultGtMergeEngine``
-（``scan_result.py -d <暂存目录>``，绝不出现 ``-merge_files_list``）；UNISOC
-工具只认 ``STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF`` 指向的已发布且
-整包 sha 校验通过的 Scan-Result-GT 包，未登记/已退役/sha 不符一律拒收。
+（``scan_result.py -merge_files_list <listfile> -o <output_dir>``，绝不传
+``-d`` 或 MTK ``-side``）；UNISOC 工具只认 ``STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF``
+指向的已发布且整包 sha 校验通过的 Scan-Result-GT 包，未登记/已退役/sha 不符一律拒收。
 """
 from __future__ import annotations
 
@@ -99,70 +99,88 @@ def test_mtk_engine_module_does_not_build_gt_cli():
     )
 
 
-def test_gt_engine_module_never_builds_merge_files_list_argv():
-    """GT 模块的 argv 构造只有 ``-d`` 一处入口，不得构造 MTK 清单参数。"""
+def test_gt_engine_module_builds_merge_files_list_and_never_d_or_side():
+    """GT 模块的 argv 构造只走 ``-merge_files_list`` + ``-o``，不得传 ``-d`` 或 ``-side``。"""
     import backend.services.dedup.scan_result_gt_merge as mod
 
     from tools.dev.source_anchor import SourceGuard
 
-    SourceGuard.of_module(mod).anchored('"-d"', expect=1)
+    guard = SourceGuard.of_module(mod).anchored('"-merge_files_list"', expect=1)
+    guard.anchored('"-o"', expect=1)
+    guard.assert_absent(
+        '"-d"',
+        why="ADR-0032 v1.3 D11：控制面平铺 *_org.xls 不得再调用 scan_result.py -d",
+    )
+    guard.assert_absent(
+        '"-side"',
+        why="Scan-Result-GT 不接受 MTK -side 参数",
+    )
 
 
-def test_gt_engine_build_merge_argv_stages_inputs(tmp_path: Path):
-    """GT argv = ``scan_result.py -d <staging>``；输入拷贝暂存，原件不动。"""
+def test_gt_engine_build_merge_argv_writes_listfile_and_output_dir(tmp_path: Path):
+    """GT argv = ``scan_result.py -merge_files_list <listfile> -o <output_dir>``。"""
+    import shutil
+
     org_a = tmp_path / "host-a_org.xls"
     org_a.write_bytes(b"aaa")
-    org_b = tmp_path / "host-b_org.xls"
+    org_b = tmp_path / "中文目录" / "host-b_org.xls"
+    org_b.parent.mkdir(parents=True)
     org_b.write_bytes(b"bbb")
     tool = {"python": "/opt/py", "script": "/tools/scan_result.py"}
 
     engine = get_control_plane_merge_engine("unisoc")
-    result = engine.build_merge_argv(tool, [str(org_a), str(org_b)], ["-side", "factory"])
+    result = engine.build_merge_argv(
+        tool, [str(org_a), str(org_b)], ["-side", "factory"]
+    )
+    try:
+        assert result.listfile is not None
+        assert result.staging_dir is not None
+        assert result.argv == [
+            "/opt/py",
+            "/tools/scan_result.py",
+            "-merge_files_list",
+            str(result.listfile),
+            "-o",
+            str(result.staging_dir),
+        ]
+        assert "-d" not in result.argv
+        assert "-side" not in result.argv
+        assert result.listfile.read_text(encoding="utf-8").splitlines() == [
+            str(org_a),
+            str(org_b),
+        ]
+        # 不拷贝输入 *_org.xls 到输出目录
+        assert list(result.staging_dir.iterdir()) == []
+        assert engine.supports_merge_files_list(tool) is True
+    finally:
+        if result.listfile is not None:
+            result.listfile.unlink(missing_ok=True)
+        if result.staging_dir is not None:
+            shutil.rmtree(result.staging_dir, ignore_errors=True)
 
-    assert result.argv == ["/opt/py", "/tools/scan_result.py", "-d", str(result.staging_dir)]
-    assert "-merge_files_list" not in result.argv
-    assert "-side" not in result.argv
-    assert result.listfile is None
-    staging = result.staging_dir
-    assert staging is not None
-    assert (staging / "host-a_org.xls").read_bytes() == b"aaa"
-    assert (staging / "host-b_org.xls").read_bytes() == b"bbb"
-    assert engine.supports_merge_files_list(tool) is False
 
-
-def test_gt_engine_harvest_picks_fresh_output_over_stale_inputs(tmp_path: Path):
-    """收割排除未触碰的输入拷贝，取本轮新产出的 xls。"""
-    import os
-    import time
-
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    stale = staging / "host-a_org.xls"
-    stale.write_bytes(b"old")
-    old = time.time() - 3600
-    os.utime(stale, (old, old))
-    fresh = staging / "merged_org.xls"
-    fresh.write_bytes(b"new")
+def test_gt_engine_harvest_picks_result_merge_files_xls(tmp_path: Path):
+    """收割要求 ``-o <output_dir>`` 内产出 ``Result_MergeFiles.xls``。"""
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    target = output_dir / ScanResultGtMergeEngine.OUTPUT_FILENAME
+    target.write_bytes(b"merged")
 
     engine = ScanResultGtMergeEngine()
-    since = time.time() - 60
-    assert engine.harvest_output(staging, [str(stale)], since=since) == fresh
+    assert engine.harvest_output(output_dir) == target
 
 
 def test_gt_engine_harvest_raises_without_output(tmp_path: Path):
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    (staging / "host-a_org.xls").write_bytes(b"only input")
-    import time
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / "other.xls").write_bytes(b"not target")
 
-    with pytest.raises(RuntimeError, match="produced no merge xls"):
-        ScanResultGtMergeEngine().harvest_output(
-            staging, [str(staging / "host-a_org.xls")], since=time.time() + 60,
-        )
+    with pytest.raises(RuntimeError, match="produced no Result_MergeFiles.xls"):
+        ScanResultGtMergeEngine().harvest_output(output_dir)
 
 
 def test_facade_unisoc_skips_mtk_capability_gate(tmp_path: Path):
-    """门面 platform="unisoc" 不得走 MTK 能力门禁，直接产出 ``-d`` argv。"""
+    """门面 platform="unisoc" 不走 MTK 能力门禁，直接产出 ``-merge_files_list`` argv。"""
     org = tmp_path / "a_org.xls"
     org.write_bytes(b"x")
     tool = {"python": "/opt/py", "script": "/tools/scan_result.py"}
@@ -175,9 +193,20 @@ def test_facade_unisoc_skips_mtk_capability_gate(tmp_path: Path):
             tool, [str(org)], ["-side", "shanghai"], platform="unisoc",
         )
 
-    assert argv[:3] == ["/opt/py", "/tools/scan_result.py", "-d"]
-    assert "-merge_files_list" not in argv
-    assert listfile is None
+    try:
+        assert argv[:3] == ["/opt/py", "/tools/scan_result.py", "-merge_files_list"]
+        assert "-o" in argv
+        assert "-d" not in argv
+        assert "-side" not in argv
+        assert listfile is not None
+        assert listfile.read_text(encoding="utf-8").splitlines() == [str(org)]
+    finally:
+        if listfile is not None:
+            listfile.unlink(missing_ok=True)
+        if "-o" in argv:
+            import shutil
+
+            shutil.rmtree(argv[argv.index("-o") + 1], ignore_errors=True)
 
 
 def test_build_merge_argv_mtk_unchanged(tmp_path: Path):
@@ -210,14 +239,14 @@ def test_build_merge_argv_mtk_unchanged(tmp_path: Path):
 def _gt_site(tmp_path: Path, **add_kw) -> Site:
     site = Site(tmp_path)
     site.add(
-        "Scan-Result-GT", "2026.11.20",
+        "Scan-Result-GT", "2026.12.01",
         {"scan_result.py": "# fake gt\n"},
         script="scan_result.py", kind="tool", **add_kw,
     )
     return site
 
 
-def _gt_env(site: Site, tmp_path: Path, ref: str = "Scan-Result-GT/2026.11.20") -> dict:
+def _gt_env(site: Site, tmp_path: Path, ref: str = "Scan-Result-GT/2026.12.01") -> dict:
     env = dict(site.env())
     env["STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF"] = ref
     env["STP_TOOLS_CACHE_ROOT"] = str(tmp_path / "tools_cache")
@@ -230,7 +259,7 @@ def test_resolve_unisoc_merge_tool_verified_package(tmp_path: Path):
 
     assert tool is not None
     assert tool["name"] == "Scan-Result-GT"
-    assert tool["version"] == "2026.11.20"
+    assert tool["version"] == "2026.12.01"
     assert tool["python"] == sys.executable  # manifest python=null → 宿主解释器
     script = Path(tool["script"])
     assert script.name == "scan_result.py"
