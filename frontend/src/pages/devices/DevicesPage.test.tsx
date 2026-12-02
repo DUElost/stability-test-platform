@@ -1292,3 +1292,83 @@ describe('DevicesPage — clipboard 结构与公式中和（S4 / #3237）', () =
     expect(await copySerialsText()).toBe('ABC-123\nfoo@bar');
   });
 });
+
+describe('DevicesPage — 按 PlanRun 筛选设备', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockProjectsList.mockResolvedValue([]);
+  });
+
+  it('testing 视角下展示 PlanRun 下拉并按 plan_run_id 筛选，切到空闲后自动归一失效的 plan_run', async () => {
+    const user = userEvent.setup();
+    const testingDev1 = dangerousDevice({ id: 1, serial: 'TST-01', status: 'BUSY' });
+    const testingDev2 = dangerousDevice({ id: 2, serial: 'TST-02', status: 'BUSY' });
+    const idleDev = dangerousDevice({ id: 3, serial: 'IDL-01', status: 'ONLINE' });
+    const allItems = [testingDev1, testingDev2, idleDev];
+
+    mockFacets.mockImplementation(async (params: DeviceFilterQueryParams = {}) => {
+      const base = buildMockFacets(allItems, params);
+      return {
+        ...base,
+        options: {
+          ...base.options,
+          plan_runs:
+            params.status === 'ONLINE'
+              ? []
+              : [
+                  { value: '101', label: '#101 Monkey 长稳' },
+                  { value: '102', label: '#102 MTBF 压测' },
+                ],
+        },
+      };
+    });
+
+    mockListPage.mockImplementation(async (params: DeviceListPageQueryParams = {}) => {
+      let filtered = [...allItems];
+      if (params.status) {
+        filtered = filtered.filter((d) => d.status === params.status);
+      }
+      if (params.plan_run_id === 101) {
+        filtered = filtered.filter((d) => d.id === 1);
+      } else if (params.plan_run_id === 102) {
+        filtered = filtered.filter((d) => d.id === 2);
+      }
+      return { items: filtered, total: filtered.length, skip: 0, limit: 50 };
+    });
+
+    const DevicesPage = (await import('./DevicesPage')).default;
+    render(<DevicesPage />, { wrapper: createWrapper(['/devices?status=testing']) });
+    expect(await screen.findByText('TST-01')).toBeInTheDocument();
+    expect(screen.getByText('TST-02')).toBeInTheDocument();
+
+    const planRunTrigger = screen.getByTestId('device-plan-run-filter');
+    await user.click(planRunTrigger);
+    await user.click(await screen.findByText('#101 Monkey 长稳'));
+
+    await waitFor(() => {
+      expect(mockListPage).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'BUSY', plan_run_id: 101 }),
+      );
+    });
+    expect(screen.getByText('TST-01')).toBeInTheDocument();
+    expect(screen.queryByText('TST-02')).not.toBeInTheDocument();
+
+    // 切换到「空闲」状态后，#101 不再存在于 facets.options.plan_runs，应自动归一清理
+    await user.click(screen.getByRole('button', { name: /空闲/ }));
+    await waitFor(() => {
+      expect(screen.getByText('IDL-01')).toBeInTheDocument();
+      const lastCall = mockListPage.mock.calls[mockListPage.mock.calls.length - 1]?.[0] as
+        | DeviceListPageQueryParams
+        | undefined;
+      expect(lastCall?.status).toBe('ONLINE');
+      expect(lastCall?.plan_run_id).toBeUndefined();
+    });
+
+    // 往返切换回「测试中」恢复正常
+    await user.click(screen.getByRole('button', { name: /测试中/ }));
+    await waitFor(() => {
+      expect(screen.getByText('TST-01')).toBeInTheDocument();
+      expect(screen.getByText('TST-02')).toBeInTheDocument();
+    });
+  });
+});

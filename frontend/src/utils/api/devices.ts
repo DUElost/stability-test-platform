@@ -31,6 +31,9 @@ function compactDeviceFilterParams(
   if (params.model && params.model !== 'all') out.model = params.model;
   if (params.product && params.product !== 'all') out.product = params.product;
   if (params.version && params.version !== 'all') out.version = params.version;
+  if (params.plan_run_id !== undefined && params.plan_run_id > 0) {
+    out.plan_run_id = params.plan_run_id;
+  }
   if (params.tags && params.tags.trim()) out.tags = params.tags.trim();
   if (params.has_tags !== undefined) out.has_tags = params.has_tags;
   if (params.project_key) out.project_key = params.project_key;
