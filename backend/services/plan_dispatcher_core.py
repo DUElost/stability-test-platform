@@ -972,6 +972,10 @@ def build_plan_snapshot(
             "barrier_max_wait_seconds": plan.barrier_max_wait_seconds,
             "auto_archive_interval_seconds": plan.auto_archive_interval_seconds,
             "next_plan_id": plan.next_plan_id,
+            # ADR-0070 / B15 U1：派发期冻结失败兜底链与失败 merge 策略。
+            "on_fail_plan_id": plan.on_fail_plan_id,
+            "fallback_device_scope": plan.fallback_device_scope,
+            "auto_merge_on_fail": bool(plan.auto_merge_on_fail),
             "watcher_policy": plan.watcher_policy or {},
         },
         "steps": [

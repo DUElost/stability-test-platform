@@ -21,13 +21,29 @@ key 仍是 `<module>__PlanRunOut`);曾在这里写过那个建议,以此更正�
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from backend.api.schemas.plan_parameter_projection import ParameterProjection
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.api.schemas.dedup import DedupSkippedHostOut
+
+PlanRunChainRoleLiteral = Literal[
+    "root",
+    "sequence",
+    "catchup",
+    "fallback",
+    "append",
+    "manual_attach",
+]
+TargetDeviceScopeLiteral = Literal[
+    "all",
+    "succeeded_only",
+    "failed_only",
+    "manual_subset",
+    "survivors",
+]
 
 
 class StepTraceOut(BaseModel):
@@ -88,6 +104,10 @@ class PlanRunDetailOut(BaseModel):
     root_plan_run_id: Optional[int] = None
     chain_index: int = 0
     next_plan_triggered: bool = False
+    # ADR-0070 / B15 U1：子计划树契约字段（详情装配在 U2 接树读接口时透出真值）。
+    chain_role: PlanRunChainRoleLiteral = "root"
+    target_device_scope: Optional[TargetDeviceScopeLiteral] = None
+    fallback_plan_triggered: bool = False
     plan_name: Optional[str] = None
     # ADR-0029：归属项目（plan_run 快照，F2 口径）。Plan 改归属不影响历史 Run。
     project_key: Optional[str] = None

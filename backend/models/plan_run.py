@@ -27,7 +27,12 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 
 from backend.core.database import Base
-from backend.models.enums import PlanRunStatus
+from backend.models.enums import (
+    PLAN_RUN_CHAIN_ROLES,
+    TARGET_DEVICE_SCOPES,
+    PlanRunChainRole,
+    PlanRunStatus,
+)
 
 PLAN_RUN_STATUS_DB_ENUM = SAEnum(
     *(status.value for status in PlanRunStatus),
@@ -61,6 +66,17 @@ class PlanRun(Base):
     root_plan_run_id    = Column(Integer, ForeignKey("plan_run.id"), nullable=True)
     chain_index         = Column(Integer, nullable=False, default=0, server_default="0")
     next_plan_triggered = Column(Boolean, nullable=False, default=False, server_default="false")
+    # ADR-0070 D1/D2：父子树角色与兜底触发幂等（U1 字段契约；派生/触发在 U2/U3）。
+    chain_role = Column(
+        String(32),
+        nullable=False,
+        default=PlanRunChainRole.ROOT.value,
+        server_default=PlanRunChainRole.ROOT.value,
+    )
+    target_device_scope = Column(String(32), nullable=True)
+    fallback_plan_triggered = Column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
 
     # ── ADR-0026 P1 step 1: admission-queue columns (schema only) ──
     # No code path writes these yet — they activate with the admission-queue
@@ -107,17 +123,35 @@ class PlanRun(Base):
             "run_type IN ('MANUAL','SCHEDULE','CHAIN')",
             name="ck_plan_run_type",
         ),
+        CheckConstraint(
+            "chain_role IN ("
+            + ", ".join(f"'{role}'" for role in sorted(PLAN_RUN_CHAIN_ROLES))
+            + ")",
+            name="ck_plan_run_chain_role",
+        ),
+        CheckConstraint(
+            "target_device_scope IS NULL OR target_device_scope IN ("
+            + ", ".join(f"'{scope}'" for scope in sorted(TARGET_DEVICE_SCOPES))
+            + ")",
+            name="ck_plan_run_target_device_scope",
+        ),
         Index("idx_plan_run_plan", "plan_id"),
         Index("idx_plan_run_status", "status"),
         Index("idx_plan_run_project", "project_id"),
         Index("idx_plan_run_parent", "parent_plan_run_id"),
         Index("idx_plan_run_root", "root_plan_run_id"),
+        # ADR-0070 D2.1：仅 sequence/fallback 保持单父单角色幂等；
+        # catchup/append/manual_attach 允许多子。
         Index(
             "uniq_plan_run_chain_child",
             "parent_plan_run_id",
             "plan_id",
+            "chain_role",
             unique=True,
-            postgresql_where=text("parent_plan_run_id IS NOT NULL"),
+            postgresql_where=text(
+                "parent_plan_run_id IS NOT NULL "
+                "AND chain_role IN ('sequence', 'fallback')"
+            ),
         ),
         # ADR-0026 P2-3: match pump ORDER BY priority DESC, enqueued_at ASC
         # (partial — QUEUED rows are few; next_admission_at is a filter, not sort).
