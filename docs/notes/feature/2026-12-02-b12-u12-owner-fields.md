@@ -22,4 +22,4 @@ Class: feature
 ## Revisit
 
 - `U12` 合入并部署后，调用 `POST /api/v1/finishing-guard/admission/open` 恢复准入并重跑 `#4206` 阶段 3 `Plan #287` 实机冒烟 1/2。
-- 存量跨契约单测若 Host 未填 `last_agent_instance_id`，在 fail-closed 下会于 `pre_register` 被拒；按单元边界不在本 PR 改 U10，由后续跟测或独立修补。
+- 依 `#4206` v2.4 Scope 补充裁定，已在本 PR 同步补齐 `backend/tests/services/test_cross_contract_u10_4206.py` 夹具 `Host.last_agent_instance_id`。
