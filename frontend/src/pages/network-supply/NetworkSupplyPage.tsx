@@ -1,9 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, classifyApiError, toApiError } from '@/utils/api';
 import type {
-  Device,
   NetworkEgressType,
   NetworkResourceType,
   NetworkSession,
@@ -67,29 +66,19 @@ import {
 type ActiveTab = 'pools' | 'sessions';
 
 const DEFAULT_MAX_DEVICES = 30;
-const DEFAULT_USBNET_MAX_PER_HOST = 4;
 const MAX_DEVICES_LIMIT = 1000;
-const DEFAULT_MANUAL_TTL_MINUTES = 240;
 
 const FORM_INITIAL = {
   name: '',
-  resource_type: 'wifi' as NetworkResourceType,
   egress: 'direct' as NetworkEgressType,
   config_ssid: '',
   config_password: '',
   config_router_ip: '',
-  config_bridge_name: 'br-stpusb-dir',
-  config_subnet_cidr: '10.200.0.0/22',
-  config_max_devices_per_host: String(DEFAULT_USBNET_MAX_PER_HOST),
   host_group: '',
 };
 
 function configString(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function configIntString(value: unknown, fallback: string): string {
-  return typeof value === 'number' && Number.isFinite(value) ? String(value) : fallback;
 }
 
 const SESSION_STATUS_META: Record<string, { label: string; chipClass: string }> = {
@@ -108,8 +97,8 @@ const OVERRIDE_CATEGORIES = [
   { value: 'other', label: '其它（需在证据中说明）' },
 ] as const;
 
-function formatRemainingTtl(expiresAt: string | null): string {
-  if (!expiresAt) return '跟随任务';
+function formatRemainingTtl(expiresAt: string | null, source: string): string {
+  if (!expiresAt) return source === 'manual' ? '常驻（手动关闭）' : '跟随任务';
   const diffMs = new Date(expiresAt).getTime() - Date.now();
   if (!Number.isFinite(diffMs)) return '-';
   if (diffMs <= 0) return '已到期（等待回收）';
@@ -138,10 +127,6 @@ export default function NetworkSupplyPage() {
   // ── Tab 2: 受管会话视图状态 ─────────────────────────────────────────────────
   const [includeReleased, setIncludeReleased] = useState(false);
   const [sessionTypeFilter, setSessionTypeFilter] = useState<'all' | NetworkResourceType>('all');
-  const [enableModalOpen, setEnableModalOpen] = useState(false);
-  const [enableDeviceId, setEnableDeviceId] = useState<string>('');
-  const [enablePoolId, setEnablePoolId] = useState<string>('');
-  const [enableTtlMinutes, setEnableTtlMinutes] = useState(String(DEFAULT_MANUAL_TTL_MINUTES));
   const [overrideTarget, setOverrideTarget] = useState<NetworkSession | null>(null);
   const [overrideCategory, setOverrideCategory] = useState<string>('device_unreachable');
   const [overrideEvidenceRef, setOverrideEvidenceRef] = useState<string>('');
@@ -180,51 +165,19 @@ export default function NetworkSupplyPage() {
     refetchInterval: 10_000,
   });
 
-  const { data: onlineDevicesData } = useQuery({
-    queryKey: ['network-supply', 'online-devices'],
-    queryFn: () => api.devices.list(0, 200, 'ONLINE'),
-    enabled: enableModalOpen,
-  });
-
-  const onlineDevices: Device[] = useMemo(
-    () => (onlineDevicesData?.items ?? []).filter((d) => !d.retired_at),
-    [onlineDevicesData],
-  );
-
-  const activePools = useMemo(
-    () => pools.filter((p) => p.is_active),
-    [pools],
-  );
-
-  /** #2456：提交载荷由提交那一刻从表单 DOM 读到的值构造（支持密码管理器 autofill）。 */
+  /** #2456：提交载荷由提交那一刻从表单 DOM 读到的值构造（支持密码管理器 autofill）。USB 直连不再建池（B13-S3）。 */
   const buildPoolPayload = (values: Record<string, string>) => {
-    const resourceType: NetworkResourceType =
-      form.resource_type === 'usb_net' ? 'usb_net' : 'wifi';
-    const egress: NetworkEgressType =
-      resourceType === 'usb_net' ? 'direct' : form.egress === 'vpn' ? 'vpn' : 'direct';
-
-    const config =
-      resourceType === 'usb_net'
-        ? {
-            egress: 'direct',
-            bridge_name: (values.config_bridge_name || 'br-stpusb-dir').trim(),
-            subnet_cidr: (values.config_subnet_cidr || '10.200.0.0/22').trim(),
-            max_devices_per_host: Math.min(
-              32,
-              Math.max(1, Number.parseInt(values.config_max_devices_per_host || '4', 10) || 4),
-            ),
-          }
-        : {
-            egress,
-            ssid: values.config_ssid,
-            password: values.config_password,
-            router_ip: values.config_router_ip,
-          };
+    const egress: NetworkEgressType = form.egress === 'vpn' ? 'vpn' : 'direct';
 
     return {
       name: values.name,
-      resource_type: resourceType,
-      config,
+      resource_type: 'wifi' as NetworkResourceType,
+      config: {
+        egress,
+        ssid: values.config_ssid,
+        password: values.config_password,
+        router_ip: values.config_router_ip,
+      },
       max_concurrent_devices: maxDevicesFrom(values.max_devices),
       host_group: values.host_group || null,
     };
@@ -255,20 +208,6 @@ export default function NetworkSupplyPage() {
     mutationFn: (id: number) => api.resourcePools.delete(id),
     onSuccess: () => {
       toast.success('网络供给池已删除');
-      void queryClient.invalidateQueries({ queryKey: ['resource-pools'] });
-    },
-    onError: (err: unknown) => toast.error(toApiError(err).message),
-  });
-
-  const enableManualMutation = useMutation({
-    mutationFn: (payload: { device_id: number; resource_pool_id: number; ttl_seconds: number }) =>
-      api.networkSupply.enableManual(payload),
-    onSuccess: () => {
-      toast.success('已发起手动调试供网');
-      setEnableModalOpen(false);
-      setEnableDeviceId('');
-      setEnablePoolId('');
-      void queryClient.invalidateQueries({ queryKey: ['network-supply'] });
       void queryClient.invalidateQueries({ queryKey: ['resource-pools'] });
     },
     onError: (err: unknown) => toast.error(toApiError(err).message),
@@ -326,21 +265,17 @@ export default function NetworkSupplyPage() {
   async function startEdit(pool: ResourcePoolLoad) {
     try {
       const full = await api.resourcePools.get(pool.id);
-      const rType: NetworkResourceType = full.resource_type === 'usb_net' ? 'usb_net' : 'wifi';
+      if (full.resource_type === 'usb_net') {
+        toast.error('历史 USB 反向供网池仅保留只读兼容；USB 直连请直接在「物理设备」页使用');
+        return;
+      }
       const egress = poolEgressOf(full.config);
       setForm({
         name: full.name,
-        resource_type: rType,
         egress,
         config_ssid: configString(full.config?.ssid),
         config_password: configString(full.config?.password),
         config_router_ip: configString(full.config?.router_ip),
-        config_bridge_name: configString(full.config?.bridge_name) || 'br-stpusb-dir',
-        config_subnet_cidr: configString(full.config?.subnet_cidr) || '10.200.0.0/22',
-        config_max_devices_per_host: configIntString(
-          full.config?.max_devices_per_host,
-          String(DEFAULT_USBNET_MAX_PER_HOST),
-        ),
         host_group: full.host_group || '',
       });
       setMaxDevicesInput(String(full.max_concurrent_devices ?? DEFAULT_MAX_DEVICES));
@@ -384,22 +319,6 @@ export default function NetworkSupplyPage() {
     if (ok) releaseSessionMutation.mutate(sess.id);
   };
 
-  const handleEnableSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const did = Number.parseInt(enableDeviceId, 10);
-    const pid = Number.parseInt(enablePoolId, 10);
-    const mins = Math.max(5, Number.parseInt(enableTtlMinutes, 10) || DEFAULT_MANUAL_TTL_MINUTES);
-    if (!Number.isFinite(did) || !Number.isFinite(pid)) {
-      toast.error('请选择目标设备与供给池');
-      return;
-    }
-    enableManualMutation.mutate({
-      device_id: did,
-      resource_pool_id: pid,
-      ttl_seconds: mins * 60,
-    });
-  };
-
   const handleAuditOverrideSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!overrideTarget) return;
@@ -421,7 +340,7 @@ export default function NetworkSupplyPage() {
     <PageContainer width="content" className={LAYOUT.pageGap}>
       <PageHeader
         title="网络供给"
-        subtitle="统一管理 WiFi 与 USB 反向供网资源池、出口策略及受管供网设备会话"
+        subtitle="管理 WiFi 资源池与全网受管供网会话（USB 反向供网无需建池，请前往「物理设备」页批量开关或在 Plan 中使用 setup_network）"
         action={
           activeTab === 'pools' ? (
             <Button
@@ -433,7 +352,7 @@ export default function NetworkSupplyPage() {
               disabled={showCreate}
             >
               <Plus className="mr-2 h-4 w-4" />
-              新增供给池
+              新增 WiFi 供给池
             </Button>
           ) : (
             <div className="flex items-center gap-2">
@@ -445,18 +364,12 @@ export default function NetworkSupplyPage() {
                 <RefreshCw className="mr-2 h-4 w-4" />
                 刷新会话
               </Button>
-              <Button
-                type="button"
-                onClick={() => {
-                  setEnableDeviceId(onlineDevices[0]?.id ? String(onlineDevices[0].id) : '');
-                  setEnablePoolId(activePools[0]?.id ? String(activePools[0].id) : '');
-                  setEnableTtlMinutes(String(DEFAULT_MANUAL_TTL_MINUTES));
-                  setEnableModalOpen(true);
-                }}
+              <Link
+                to="/devices"
+                className="inline-flex h-9 items-center justify-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground shadow-sm hover:bg-primary/90"
               >
-                <Plus className="mr-2 h-4 w-4" />
-                手动开启调试供网
-              </Button>
+                前往物理设备页批量开启 USB 供网
+              </Link>
             </div>
           )
         }
@@ -507,38 +420,6 @@ export default function NetworkSupplyPage() {
                 <form onSubmit={handlePoolSubmit} className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
                   <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-6">
                     <div>
-                      <div className={FORM.label}>供网方式</div>
-                      <div className="mt-1 flex items-center gap-4 text-sm">
-                        <label className="flex items-center gap-1.5">
-                          <input
-                            type="radio"
-                            name="resource_type"
-                            value="wifi"
-                            checked={form.resource_type === 'wifi'}
-                            onChange={() => setForm((prev) => ({ ...prev, resource_type: 'wifi' }))}
-                          />
-                          <span>WiFi</span>
-                        </label>
-                        <label className="flex items-center gap-1.5">
-                          <input
-                            type="radio"
-                            name="resource_type"
-                            value="usb_net"
-                            checked={form.resource_type === 'usb_net'}
-                            onChange={() =>
-                              setForm((prev) => ({
-                                ...prev,
-                                resource_type: 'usb_net',
-                                egress: 'direct',
-                              }))
-                            }
-                          />
-                          <span>USB 反向供网</span>
-                        </label>
-                      </div>
-                    </div>
-
-                    <div>
                       <div className={FORM.label}>出口策略</div>
                       <div className="mt-1 flex items-center gap-4 text-sm">
                         <label className="flex items-center gap-1.5">
@@ -556,13 +437,10 @@ export default function NetworkSupplyPage() {
                             type="radio"
                             name="egress"
                             value="vpn"
-                            disabled={form.resource_type === 'usb_net'}
                             checked={form.egress === 'vpn'}
                             onChange={() => setForm((prev) => ({ ...prev, egress: 'vpn' }))}
                           />
-                          <span className={form.resource_type === 'usb_net' ? TEXT.subtitle : undefined}>
-                            VPN 出口（vpn{form.resource_type === 'usb_net' ? ' · Phase 1 仅开放 WiFi' : ''}）
-                          </span>
+                          <span>VPN 出口（vpn）</span>
                         </label>
                       </div>
                     </div>
@@ -576,94 +454,48 @@ export default function NetworkSupplyPage() {
                       value={form.name}
                       onChange={(e) => setForm({ ...form, name: e.target.value })}
                       required
-                      placeholder="例: Lab A - 2.4G / USB-Net Direct"
+                      placeholder="例: Lab A - 2.4G"
                       className={FORM.input}
                     />
                   </div>
 
-                  {form.resource_type === 'wifi' ? (
-                    <>
-                      <div>
-                        <label htmlFor="wifi-ssid" className={FORM.label}>SSID</label>
-                        <input
-                          id="wifi-ssid"
-                          name="config_ssid"
-                          value={form.config_ssid}
-                          onChange={(e) => setForm({ ...form, config_ssid: e.target.value })}
-                          required
-                          placeholder="WiFi SSID"
-                          className={FORM.input}
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="wifi-password" className={FORM.label}>密码</label>
-                        <input
-                          id="wifi-password"
-                          name="config_password"
-                          type="password"
-                          autoComplete="new-password"
-                          value={form.config_password}
-                          onChange={(e) => setForm({ ...form, config_password: e.target.value })}
-                          required
-                          placeholder="WiFi 密码"
-                          className={FORM.input}
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="wifi-router-ip" className={FORM.label}>路由器 IP（可选）</label>
-                        <input
-                          id="wifi-router-ip"
-                          name="config_router_ip"
-                          value={form.config_router_ip}
-                          onChange={(e) => setForm({ ...form, config_router_ip: e.target.value })}
-                          placeholder="192.0.2.1"
-                          className={FORM.input}
-                        />
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div>
-                        <label htmlFor="usbnet-bridge" className={FORM.label}>网桥名</label>
-                        <input
-                          id="usbnet-bridge"
-                          name="config_bridge_name"
-                          value={form.config_bridge_name}
-                          onChange={(e) => setForm({ ...form, config_bridge_name: e.target.value })}
-                          required
-                          placeholder="br-stpusb-dir"
-                          className={FORM.input}
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="usbnet-subnet" className={FORM.label}>网桥子网 CIDR</label>
-                        <input
-                          id="usbnet-subnet"
-                          name="config_subnet_cidr"
-                          value={form.config_subnet_cidr}
-                          onChange={(e) => setForm({ ...form, config_subnet_cidr: e.target.value })}
-                          required
-                          placeholder="10.200.0.0/22"
-                          className={FORM.input}
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="usbnet-per-host" className={FORM.label}>单宿主最大设备数</label>
-                        <input
-                          id="usbnet-per-host"
-                          name="config_max_devices_per_host"
-                          type="number"
-                          min={1}
-                          max={32}
-                          value={form.config_max_devices_per_host}
-                          onChange={(e) =>
-                            setForm({ ...form, config_max_devices_per_host: e.target.value })
-                          }
-                          className={FORM.input}
-                        />
-                      </div>
-                    </>
-                  )}
+                  <div>
+                    <label htmlFor="wifi-ssid" className={FORM.label}>SSID</label>
+                    <input
+                      id="wifi-ssid"
+                      name="config_ssid"
+                      value={form.config_ssid}
+                      onChange={(e) => setForm({ ...form, config_ssid: e.target.value })}
+                      required
+                      placeholder="WiFi SSID"
+                      className={FORM.input}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wifi-password" className={FORM.label}>密码</label>
+                    <input
+                      id="wifi-password"
+                      name="config_password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={form.config_password}
+                      onChange={(e) => setForm({ ...form, config_password: e.target.value })}
+                      required
+                      placeholder="WiFi 密码"
+                      className={FORM.input}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wifi-router-ip" className={FORM.label}>路由器 IP（可选）</label>
+                    <input
+                      id="wifi-router-ip"
+                      name="config_router_ip"
+                      value={form.config_router_ip}
+                      onChange={(e) => setForm({ ...form, config_router_ip: e.target.value })}
+                      placeholder="192.0.2.1"
+                      className={FORM.input}
+                    />
+                  </div>
 
                   <div>
                     <label htmlFor="pool-max-devices" className={FORM.label}>全局最大并发设备数</label>
@@ -811,19 +643,25 @@ export default function NetworkSupplyPage() {
                         </div>
 
                         <div className="mt-3 flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => void startEdit(pool)}
-                            className={cn(
-                              'flex items-center gap-1 rounded px-2 py-1 text-xs',
-                              INTERACTIVE.iconButton,
-                              INTERACTIVE.hover,
-                            )}
-                            aria-label={`编辑 ${pool.name}`}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            编辑
-                          </button>
+                          {!isUsbNet ? (
+                            <button
+                              type="button"
+                              onClick={() => void startEdit(pool)}
+                              className={cn(
+                                'flex items-center gap-1 rounded px-2 py-1 text-xs',
+                                INTERACTIVE.iconButton,
+                                INTERACTIVE.hover,
+                              )}
+                              aria-label={`编辑 ${pool.name}`}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              编辑
+                            </button>
+                          ) : (
+                            <span className={cn('rounded px-1.5 py-0.5 text-[11px]', STATUS_CHIP.muted)}>
+                              历史只读
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDeletePool(pool)}
@@ -922,6 +760,7 @@ export default function NetworkSupplyPage() {
                         };
                         const canManualRenew =
                           sess.source === 'manual' &&
+                          sess.expires_at != null &&
                           (sess.status === 'PROVISIONING' || sess.status === 'ACTIVE');
                         const canManualRelease =
                           sess.source === 'manual' &&
@@ -946,7 +785,12 @@ export default function NetworkSupplyPage() {
                                 <span className={cn('rounded px-1.5 py-0.5 text-[11px]', STATUS_CHIP.primary)}>
                                   {formatNetworkPoolTypeLabel(sess.resource_type)}
                                 </span>
-                                <span className="text-xs">{sess.pool_name ?? `#${sess.resource_pool_id}`}</span>
+                                <span className="text-xs">
+                                  {sess.pool_name ??
+                                    (sess.resource_pool_id != null
+                                      ? `#${sess.resource_pool_id}`
+                                      : '无池直连')}
+                                </span>
                               </div>
                               {sess.legacy_path ? (
                                 <span className={cn('mt-1 inline-block rounded px-1.5 py-0.5 text-[11px]', STATUS_CHIP.warning)}>
@@ -999,7 +843,7 @@ export default function NetworkSupplyPage() {
                               ) : (
                                 <span className="inline-flex items-center gap-1">
                                   <Clock3 className="h-3 w-3 text-muted-foreground" />
-                                  {formatRemainingTtl(sess.expires_at)}
+                                  {formatRemainingTtl(sess.expires_at, sess.source)}
                                 </span>
                               )}
                             </TableCell>
@@ -1055,75 +899,6 @@ export default function NetworkSupplyPage() {
           </Card>
         </div>
       )}
-
-      {/* 手动开启调试供网弹窗 */}
-      <Dialog open={enableModalOpen} onOpenChange={setEnableModalOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>手动开启调试供网</DialogTitle>
-            <DialogDescription>
-              同事务获取 MAINTENANCE 租约并与任务准入互斥；存在运行中任务或归还欠账的设备会被拒绝。
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleEnableSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="manual-enable-device" className={FORM.label}>目标在线设备</label>
-              <select
-                id="manual-enable-device"
-                value={enableDeviceId}
-                onChange={(e) => setEnableDeviceId(e.target.value)}
-                required
-                className={FORM.input}
-              >
-                <option value="">请选择在线设备...</option>
-                {onlineDevices.map((d) => (
-                  <option key={d.id} value={String(d.id)}>
-                    {d.serial} ({d.host_id ?? 'no-host'} · {d.model ?? 'unknown'})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="manual-enable-pool" className={FORM.label}>网络供给池</label>
-              <select
-                id="manual-enable-pool"
-                value={enablePoolId}
-                onChange={(e) => setEnablePoolId(e.target.value)}
-                required
-                className={FORM.input}
-              >
-                <option value="">请选择已启用供给池...</option>
-                {activePools.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name} ({formatNetworkPoolTypeLabel(p.resource_type)} · {formatNetworkEgressLabel(poolEgressOf(p.config))})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="manual-enable-ttl" className={FORM.label}>有效时长（分钟，默认 240）</label>
-              <input
-                id="manual-enable-ttl"
-                type="number"
-                min={5}
-                max={1440}
-                value={enableTtlMinutes}
-                onChange={(e) => setEnableTtlMinutes(e.target.value)}
-                required
-                className={FORM.input}
-              />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEnableModalOpen(false)}>
-                取消
-              </Button>
-              <Button type="submit" disabled={enableManualMutation.isPending}>
-                {enableManualMutation.isPending ? '开启中...' : '确认开启'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
 
       {/* 专用审计放行弹窗 */}
       <Dialog open={overrideTarget != null} onOpenChange={(open) => { if (!open) setOverrideTarget(null); }}>
