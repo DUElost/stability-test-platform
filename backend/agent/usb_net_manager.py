@@ -185,6 +185,7 @@ class UsbNetLedger:
         usbnet_grant_exp: Optional[int] = None,
         disable_wifi_on_usb_net: bool = True,
         prior_wifi_on: Optional[str] = None,
+        require_validated: bool = False,
     ) -> dict[str, Any]:
         """Persist controlled device obligation BEFORE mutating device USB state."""
         now = time.time()
@@ -203,6 +204,7 @@ class UsbNetLedger:
             "usbnet_grant_exp": usbnet_grant_exp,
             "disable_wifi_on_usb_net": bool(disable_wifi_on_usb_net),
             "prior_wifi_on": prior_wifi_on,
+            "require_validated": bool(require_validated),
             "assigned_ip": None,
             "status": "PROVISIONING",
             "auto_heal_enabled": True,
@@ -566,6 +568,78 @@ def _read_device_usb0_ip(adb_path: str, serial: str, subnet_cidr: str) -> Option
     return ip_str
 
 
+def _extract_network_agent_blocks(conn_out: str) -> list[str]:
+    """Extract individual ``NetworkAgentInfo{...}`` blocks from ``dumpsys connectivity``."""
+    section = conn_out
+    if "Current Networks:" in conn_out:
+        section = conn_out.split("Current Networks:", 1)[1]
+    blocks: list[str] = []
+    marker = "NetworkAgentInfo{"
+    idx = 0
+    while True:
+        start = section.find(marker, idx)
+        if start < 0:
+            break
+        depth = 0
+        end = -1
+        for pos in range(start + len("NetworkAgentInfo"), len(section)):
+            ch = section[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos + 1
+                    break
+        if end < 0:
+            next_start = section.find(marker, start + len(marker))
+            end = next_start if next_start >= 0 else len(section)
+        blocks.append(section[start:end])
+        idx = end
+    return blocks
+
+
+def _parse_active_default_network(conn_out: str) -> dict[str, Any]:
+    """Parse the active default network ID and inspect only that network's record."""
+    m = re.search(r"Active default network:\s*([^\s,]+)", conn_out or "")
+    raw_id = m.group(1).strip() if m else ""
+    default_net_id = raw_id if raw_id.isdigit() else None
+    default_record = ""
+    if default_net_id is not None:
+        id_pat = re.compile(rf"(?:\bnetwork\{{{re.escape(default_net_id)}\}}|\bnetId={re.escape(default_net_id)}\b)")
+        for block in _extract_network_agent_blocks(conn_out or ""):
+            if id_pat.search(block):
+                default_record = block
+                break
+
+    transports_m = re.search(r"Transports:\s*([^\]]+)", default_record)
+    transports_str = transports_m.group(1) if transports_m else ""
+    is_ethernet = bool(re.search(r"\bETHERNET\b", transports_str))
+    is_wifi = bool(re.search(r"\bWIFI\b", transports_str))
+    iface_m = re.search(r"\bInterfaceName:\s*([A-Za-z0-9_.-]+)", default_record)
+    iface = iface_m.group(1) if iface_m else None
+    is_validated = bool(re.search(r"\bVALIDATED\b", default_record))
+    return {
+        "default_network_id": default_net_id,
+        "record_found": bool(default_record),
+        "is_ethernet": is_ethernet,
+        "is_wifi": is_wifi,
+        "interface_name": iface,
+        "is_usb0": iface == "usb0",
+        "is_validated": is_validated,
+    }
+
+
+def _is_usb0_default_network(info: Mapping[str, Any]) -> bool:
+    return bool(
+        info.get("default_network_id")
+        and info.get("record_found")
+        and info.get("is_ethernet")
+        and not info.get("is_wifi")
+        and info.get("is_usb0")
+    )
+
+
 def _verify_usb0_real_egress(
     adb_path: str,
     serial: str,
@@ -594,32 +668,31 @@ def _verify_usb0_real_egress(
     prior_wifi_on = w_out.strip() if rc_w == 0 and w_out.strip() in {"0", "1"} else None
     diag["prior_wifi_on"] = prior_wifi_on
 
-    _, conn_out, _ = _run_adb(adb_path, serial, ["shell", "dumpsys", "connectivity"], timeout=8)
-    default_line = ""
-    for line in conn_out.splitlines():
-        if "Active default network" in line:
-            default_line = line
-            break
-    wifi_default = "WIFI" in conn_out and "Active default network: none" not in default_line and "ETHERNET" not in conn_out.split("Active default network", 1)[-1][:300]
-    if "ETHERNET" not in conn_out or wifi_default:
+    rc_c, conn_out, _ = _run_adb(adb_path, serial, ["shell", "dumpsys", "connectivity"], timeout=8)
+    default_info = _parse_active_default_network(conn_out if rc_c == 0 else "")
+    if not _is_usb0_default_network(default_info):
         if disable_wifi_on_usb_net:
             _run_adb(adb_path, serial, ["shell", "svc", "wifi", "disable"], timeout=8)
             deadline = time.monotonic() + 8.0
             while time.monotonic() < deadline:
-                _, conn_out, _ = _run_adb(adb_path, serial, ["shell", "dumpsys", "connectivity"], timeout=8)
-                if "Transports: ETHERNET" in conn_out and "InterfaceName: usb0" in conn_out:
+                rc_c, conn_out, _ = _run_adb(adb_path, serial, ["shell", "dumpsys", "connectivity"], timeout=8)
+                default_info = _parse_active_default_network(conn_out if rc_c == 0 else "")
+                if _is_usb0_default_network(default_info):
                     break
                 time.sleep(1.0)
 
     rc_c, conn_out, _ = _run_adb(adb_path, serial, ["shell", "dumpsys", "connectivity"], timeout=8)
-    if rc_c != 0 or "Transports: ETHERNET" not in conn_out or "InterfaceName: usb0" not in conn_out:
-        return False, diag, "default network did not switch to usb0 (ETHERNET)"
-    # Verify Active default network isn't still pointing to WIFI
-    after_default = conn_out.split("Active default network", 1)[-1][:400] if "Active default network" in conn_out else conn_out
-    if "WIFI" in after_default and "ETHERNET" not in after_default:
-        return False, diag, "wifi still dominates active default network"
+    default_info = _parse_active_default_network(conn_out if rc_c == 0 else "")
+    diag["default_network_id"] = default_info["default_network_id"]
+    diag["default_interface"] = default_info["interface_name"]
+    diag["default_validated"] = default_info["is_validated"]
 
-    if require_validated and "VALIDATED" not in after_default:
+    if rc_c != 0 or not _is_usb0_default_network(default_info):
+        if default_info["is_wifi"]:
+            return False, diag, "wifi still dominates active default network"
+        return False, diag, "default network did not switch to usb0 (ETHERNET)"
+
+    if require_validated and not default_info["is_validated"]:
         return False, diag, "usb0 network lacks VALIDATED capability (require_validated=true)"
 
     # Bound DNS + HTTP/TCP egress probe (must traverse usb0, not fallback NIC)
@@ -656,14 +729,27 @@ def teardown_usbnet_device_side(
     """Reset device USB gadget back to pure ``adb`` and read back ``sys.usb.state``."""
     _run_adb(adb_path, serial, ["shell", "svc", "usb", "setFunctions"], timeout=10)
     _wait_for_adb_device(adb_path, serial, timeout)
-    if prior_wifi_on == "1":
-        _run_adb(adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8)
+    wifi_restore_attempted = prior_wifi_on == "1"
+    wifi_restore_ok = True
+    wifi_restore_error: Optional[str] = None
+    if wifi_restore_attempted:
+        rc_wifi, out_wifi, err_wifi = _run_adb(
+            adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
+        )
+        if rc_wifi != 0:
+            wifi_restore_ok = False
+            wifi_restore_error = (
+                err_wifi or out_wifi or f"svc wifi enable failed rc={rc_wifi}"
+            ).strip()
     rc, state_out, err = _run_adb(adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6)
     state_norm = state_out.strip().lower() if rc == 0 else "unknown"
     return {
-        "ok": rc == 0 and state_norm == "adb",
+        "ok": rc == 0 and state_norm == "adb" and wifi_restore_ok,
         "device_usb_state": state_norm,
-        "error": err or None,
+        "wifi_restore_attempted": wifi_restore_attempted,
+        "wifi_restore_ok": wifi_restore_ok,
+        "wifi_restore_error": wifi_restore_error,
+        "error": err or wifi_restore_error or None,
     }
 
 
@@ -705,12 +791,21 @@ def teardown_usbnet_session(
     store = ledger or UsbNetLedger()
     # Mark RELEASING BEFORE acquiring device lock & touching hardware (ADR-0066 D5.2)
     tracked_entries = store.mark_releasing(session_id=session_id, serial=serial)
-    if session_id is None and tracked_entries:
-        first = tracked_entries[0]
-        session_id = first.get("session_id")
-        generation = first.get("generation")
-        usb_devpath = usb_devpath or first.get("usb_devpath")
-        prior_wifi_on = prior_wifi_on if prior_wifi_on is not None else first.get("prior_wifi_on")
+    if tracked_entries:
+        if session_id is not None:
+            matched_entry = next(
+                (e for e in tracked_entries if e.get("session_id") == int(session_id)),
+                tracked_entries[0],
+            )
+        else:
+            matched_entry = tracked_entries[0]
+            session_id = matched_entry.get("session_id")
+        if generation is None:
+            generation = matched_entry.get("generation")
+        if not usb_devpath:
+            usb_devpath = matched_entry.get("usb_devpath")
+        if prior_wifi_on is None:
+            prior_wifi_on = matched_entry.get("prior_wifi_on")
 
     with device_usbnet_lock(serial, ledger_path=store.path):
         dev_res = teardown_usbnet_device_side(
@@ -749,17 +844,32 @@ def teardown_usbnet_session(
                 if has_binding:
                     host_detail = "active host usbnet binding still present"
 
+        wifi_restore_attempted = bool(dev_res.get("wifi_restore_attempted", False))
+        wifi_restore_ok = bool(dev_res.get("wifi_restore_ok", True))
+        wifi_restore_error = dev_res.get("wifi_restore_error")
         both_ok = bool(dev_res["ok"] and host_ok)
-        readback = "clear" if both_ok else "footprint"
-        if not dev_res["ok"] and dev_res["device_usb_state"] == "unknown":
+        if both_ok:
+            readback = "clear"
+            kind = "ok"
+        elif dev_res["device_usb_state"] == "unknown":
             readback = "readback_failed"
+            kind = "transient"
+        elif not wifi_restore_ok:
+            readback = "readback_failed"
+            kind = "wifi_restore_failed"
+        else:
+            readback = "footprint"
+            kind = "footprint"
         return {
             "success": both_ok,
             "readback": readback,
-            "kind": "ok" if both_ok else ("transient" if readback == "readback_failed" else "footprint"),
+            "kind": kind,
             "device_usb_state": dev_res["device_usb_state"],
             "host_bridge_detached": bool(host_ok),
             "host_detail": host_detail or None,
+            "wifi_restore_attempted": wifi_restore_attempted,
+            "wifi_restore_ok": wifi_restore_ok,
+            "wifi_restore_error": wifi_restore_error,
             "session_id": session_id,
             "generation": generation,
         }
@@ -1109,7 +1219,7 @@ class UsbNetRuntimeCoordinator:
                 http_url=cfg.stp_usb_net_http_probe_url,
                 timeout=cfg.stp_usb_net_probe_timeout_seconds,
                 disable_wifi_on_usb_net=bool(latest.get("disable_wifi_on_usb_net", True)),
-                require_validated=False,
+                require_validated=bool(latest.get("require_validated", False)),
             )
             if not ok_net:
                 return self._record_heal_failure(session_id, err_net or "egress verify failed")

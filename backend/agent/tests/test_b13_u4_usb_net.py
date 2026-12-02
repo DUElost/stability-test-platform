@@ -536,3 +536,406 @@ def test_scan_usb_devpaths_by_serial_skips_hubs_and_interfaces(tmp_path):
         "AT7QNX6B05000018": "1-5.1.1",
         "MSW000000J6AU00057": "1-9",
     }
+
+
+def _make_dumpsys_connectivity(
+    *,
+    default_id: str,
+    wifi_validated: bool = True,
+    usb0_validated: bool = False,
+) -> str:
+    wifi_caps = "INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED" if wifi_validated else "INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN"
+    usb0_caps = "NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED" if usb0_validated else "NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN"
+    return (
+        f"Active default network: {default_id}\n"
+        "Current Networks:\n"
+        f"  NetworkAgentInfo{{network{{101}}  ni{{WIFI[] - WIFI, state: CONNECTED/CONNECTED}}  "
+        f"nc{{[ Transports: WIFI Capabilities: {wifi_caps}]}}  lp{{{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.50/24 ]}}}}}}\n"
+        f"  NetworkAgentInfo{{network{{102}}  ni{{ETHERNET[] - ETHERNET, state: CONNECTED/CONNECTED}}  "
+        f"nc{{[ Transports: ETHERNET Capabilities: {usb0_caps}]}}  lp{{{{InterfaceName: usb0 LinkAddresses: [ 10.200.0.55/22 ]}}}}}}\n"
+    )
+
+
+def test_counterexample1_default_wifi_with_other_usb0_rejected_in_egress_setup_and_self_heal(
+    monkeypatch, tmp_path, capsys,
+):
+    import backend.agent.usb_net_manager as um
+
+    conn_wifi_default = _make_dumpsys_connectivity(default_id="101", wifi_validated=True, usb0_validated=False)
+    conn_usb0_unvalidated = _make_dumpsys_connectivity(default_id="102", wifi_validated=True, usb0_validated=False)
+    conn_usb0_validated = _make_dumpsys_connectivity(default_id="102", wifi_validated=True, usb0_validated=True)
+
+    # 1) Direct _verify_usb0_real_egress: default=101 (WIFI), 102=ETHERNET/usb0, disable_wifi=False
+    def fake_run_adb_wifi_default(_adb, _serial, args, timeout=10):
+        cmd = " ".join(args)
+        if "settings get global wifi_on" in cmd:
+            return 0, "1\n", ""
+        if "dumpsys connectivity" in cmd:
+            return 0, conn_wifi_default, ""
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_run_adb_wifi_default)
+    ok, diag, err = um._verify_usb0_real_egress(
+        "adb",
+        "MTK-CE1",
+        gateway_ip="10.200.0.1",
+        dns_host="example.com",
+        http_url="http://example.com",
+        timeout=5,
+        disable_wifi_on_usb_net=False,
+        require_validated=False,
+    )
+    assert ok is False
+    assert diag["default_network_id"] == "101"
+    assert diag["default_interface"] == "wlan0"
+    assert "wifi" in (err or "").lower()
+
+    # 2) require_validated=True must inspect ONLY default network 102 (not 101's VALIDATED)
+    monkeypatch.setattr(
+        um,
+        "_run_adb",
+        lambda _a, _s, args, timeout=10: (
+            (0, conn_usb0_unvalidated, "")
+            if "dumpsys connectivity" in " ".join(args)
+            else (0, "1\n", "")
+        ),
+    )
+    ok_unval, diag_unval, err_unval = um._verify_usb0_real_egress(
+        "adb",
+        "MTK-CE1",
+        gateway_ip="10.200.0.1",
+        dns_host="example.com",
+        http_url="http://example.com",
+        timeout=5,
+        disable_wifi_on_usb_net=False,
+        require_validated=True,
+    )
+    assert ok_unval is False
+    assert diag_unval["default_network_id"] == "102"
+    assert diag_unval["default_validated"] is False
+    assert "validated" in (err_unval or "").lower()
+
+    monkeypatch.setattr(
+        um,
+        "_run_adb",
+        lambda _a, _s, args, timeout=10: (
+            (0, conn_usb0_validated, "")
+            if "dumpsys connectivity" in " ".join(args)
+            else (0, "1\n", "")
+        ),
+    )
+    ok_val, diag_val, err_val = um._verify_usb0_real_egress(
+        "adb",
+        "MTK-CE1",
+        gateway_ip="10.200.0.1",
+        dns_host="example.com",
+        http_url="http://example.com",
+        timeout=5,
+        disable_wifi_on_usb_net=False,
+        require_validated=True,
+    )
+    assert ok_val is True and err_val is None
+    assert diag_val["default_network_id"] == "102" and diag_val["default_validated"] is True
+
+    # 3) Full setup_network with real _verify_usb0_real_egress rolls back and never marks ACTIVE
+    setup_mod = _load_script("setup_network_ce1", SETUP_SCRIPT_DIR, "setup_network.py")
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+    reset_agent_settings_caches()
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "MTK-CE1")
+    monkeypatch.setenv(
+        "STP_STEP_PARAMS",
+        json.dumps({
+            "resource_type": "usb_net",
+            "egress": "direct",
+            "network_pool_id": 12,
+            "subnet_cidr": "10.200.0.0/22",
+            "disable_wifi_on_usb_net": False,
+        }),
+    )
+    monkeypatch.setenv(
+        "STP_NETWORK_SESSION",
+        json.dumps({
+            "session_id": 144,
+            "generation": 1,
+            "resource_type": "usb_net",
+            "egress": "direct",
+            "usb_devpath": "1-3.2",
+            "usbnet_grant": "signed-grant",
+            "usbnet_grant_exp": 2000000000,
+        }),
+    )
+    monkeypatch.setattr(setup_mod, "_detect_mtk_platform", lambda *_a: (True, "mt6835"))
+    monkeypatch.setattr(setup_mod, "probe_usbnet_host_status", lambda: {"capability": True, "min_allowed_iat_by_egress": {"direct": 0}})
+    monkeypatch.setattr(setup_mod, "is_egress_in_cooldown", lambda *_a, **_k: (False, 0))
+    monkeypatch.setattr(setup_mod, "_wait_for_adb_device", lambda *_a: True)
+    monkeypatch.setattr(setup_mod, "find_usbnet_iface_for_devpath", lambda *_a: "usb9")
+    monkeypatch.setattr(setup_mod, "_ensure_device_usb0_name", lambda *_a: True)
+    monkeypatch.setattr(setup_mod, "_read_device_usb0_ip", lambda *_a: "10.200.0.55")
+    monkeypatch.setattr(
+        setup_mod,
+        "adb_shell_quiet",
+        lambda cmd, **_k: (
+            subprocess.CompletedProcess([], 0, "0\n", "")
+            if cmd == "id -u"
+            else subprocess.CompletedProcess([], 0, "Ethernet State: enabled\n", "")
+            if cmd == "dumpsys ethernet"
+            else subprocess.CompletedProcess([], 0, "1\n", "")
+        ),
+    )
+    priv_calls: list[str] = []
+    monkeypatch.setattr(setup_mod, "run_priv_usbnet", lambda args, **_k: (priv_calls.append(args[0]), {"ok": True, "rc": 0, "stdout": "", "stderr": ""})[1])
+    monkeypatch.setattr(um, "_run_adb", fake_run_adb_wifi_default)
+    monkeypatch.setattr(setup_mod, "teardown_usbnet_device_side", lambda *_a, **_k: {"ok": True, "device_usb_state": "adb"})
+
+    setup_mod.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["success"] is False
+    assert "wifi" in out["error_message"].lower()
+    assert "usbnet-detach" in priv_calls
+    saved = UsbNetLedger(ledger_path).get_entry(144)
+    assert saved is not None and saved["status"] == "RELEASING" and saved["auto_heal_enabled"] is False
+
+    # 4) Self-heal with real _verify_usb0_real_egress also fails & records heal failure
+    heal_ledger = UsbNetLedger(tmp_path / "heal-sessions.json")
+    heal_ledger.register_provisioning(
+        session_id=145,
+        generation=2,
+        serial="MTK-HEAL",
+        usb_devpath="1-3.3",
+        subnet_cidr="10.200.0.0/22",
+        usbnet_grant="valid-grant",
+        usbnet_grant_exp=2000000000,
+        disable_wifi_on_usb_net=False,
+        require_validated=True,
+    )
+    heal_ledger.update_entry(145, status="ACTIVE")
+    coord = um.UsbNetRuntimeCoordinator(
+        api_url="http://cp.invalid",
+        host_id="h1",
+        adb_path="adb",
+        ledger=heal_ledger,
+        priv_runner=lambda *_a, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": ""},
+        clock=lambda: 500.0,
+        wall_clock=lambda: 500.0,
+    )
+    monkeypatch.setattr(um, "_wait_for_adb_device", lambda *_a: True)
+    monkeypatch.setattr(um, "find_usbnet_iface_for_devpath", lambda *_a: "usb9")
+    monkeypatch.setattr(um, "_ensure_device_usb0_name", lambda *_a: True)
+    ip_reads = iter([None, "10.200.0.66"])
+    monkeypatch.setattr(um, "_read_device_usb0_ip", lambda *_a: next(ip_reads, "10.200.0.66"))
+    res_heal = coord.heal_session(145, status={"capability": True, "active_bindings": [], "min_allowed_iat_by_egress": {"direct": 0}})
+    assert res_heal["action"] == "failed"
+    assert heal_ledger.get_entry(145)["consecutive_heal_failures"] == 1
+
+
+def test_verify_usb0_egress_rollback_branches_and_wifi_disable_polling(monkeypatch):
+    import backend.agent.usb_net_manager as um
+
+    conn_wifi_default = _make_dumpsys_connectivity(default_id="101", wifi_validated=True, usb0_validated=False)
+    conn_usb0_default = _make_dumpsys_connectivity(default_id="102", wifi_validated=True, usb0_validated=True)
+
+    # Gateway ping failure branch
+    monkeypatch.setattr(um, "_run_adb", lambda _a, _s, args, timeout=10: (1, "", "unreachable") if "ping" in args else (0, "", ""))
+    ok_gw, diag_gw, _ = um._verify_usb0_real_egress(
+        "adb", "S1", gateway_ip="10.200.0.1", dns_host="example.com", http_url="http://example.com",
+        timeout=2, disable_wifi_on_usb_net=True, require_validated=False,
+    )
+    assert ok_gw is False and diag_gw["gateway_ping_rc"] == 1
+
+    # DNS failure branch
+    def fake_dns_fail(_a, _s, args, timeout=10):
+        cmd = " ".join(args)
+        if "dumpsys connectivity" in cmd:
+            return 0, conn_usb0_default, ""
+        if "getent ahosts" in cmd:
+            return 1, "", "dns err"
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_dns_fail)
+    ok_dns, diag_dns, _ = um._verify_usb0_real_egress(
+        "adb", "S1", gateway_ip="10.200.0.1", dns_host="example.com", http_url="http://example.com",
+        timeout=2, disable_wifi_on_usb_net=False, require_validated=False,
+    )
+    assert ok_dns is False and diag_dns["dns_probe_rc"] == 1
+
+    # HTTP/TCP egress failure branch
+    def fake_http_fail(_a, _s, args, timeout=10):
+        cmd = " ".join(args)
+        if "dumpsys connectivity" in cmd:
+            return 0, conn_usb0_default, ""
+        if "curl -fsS" in cmd:
+            return 1, "", "http err"
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_http_fail)
+    ok_http, diag_http, _ = um._verify_usb0_real_egress(
+        "adb", "S1", gateway_ip="10.200.0.1", dns_host="example.com", http_url="http://example.com",
+        timeout=2, disable_wifi_on_usb_net=False, require_validated=False,
+    )
+    assert ok_http is False and diag_http["egress_probe_rc"] == 1
+
+    # disable_wifi_on_usb_net=True polling: 1st poll still wifi_default, 2nd poll switched to 102
+    monkeypatch.setattr(um.time, "sleep", lambda *_a: None)
+    conn_seq = iter([conn_wifi_default, conn_wifi_default, conn_usb0_default, conn_usb0_default])
+    wifi_disabled: list[str] = []
+
+    def fake_switch(_a, _s, args, timeout=10):
+        cmd = " ".join(args)
+        if "svc wifi disable" in cmd:
+            wifi_disabled.append(cmd)
+            return 0, "", ""
+        if "dumpsys connectivity" in cmd:
+            return 0, next(conn_seq), ""
+        if "settings get global wifi_on" in cmd:
+            return 0, "1\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_switch)
+    ok_sw, diag_sw, err_sw = um._verify_usb0_real_egress(
+        "adb", "S1", gateway_ip="10.200.0.1", dns_host="example.com", http_url="http://example.com",
+        timeout=2, disable_wifi_on_usb_net=True, require_validated=True,
+    )
+    assert ok_sw is True and err_sw is None
+    assert len(wifi_disabled) == 1
+    assert diag_sw["default_network_id"] == "102"
+
+
+def test_counterexample2_setup_to_teardown_merges_prior_wifi_on_and_restore_branches(
+    monkeypatch, tmp_path, capsys,
+):
+    import backend.agent.usb_net_manager as um
+
+    setup_mod = _load_script("setup_network_ce2", SETUP_SCRIPT_DIR, "setup_network.py")
+    td_mod = _load_script("teardown_network_ce2", TEARDOWN_SCRIPT_DIR, "teardown_network.py")
+
+    def _run_setup_then_teardown(
+        *,
+        session_id: int,
+        generation: int,
+        initial_wifi_on: str,
+        wifi_enable_rc: int,
+    ) -> tuple[dict, list[str]]:
+        ledger_path = tmp_path / f"ledger-{session_id}.json"
+        monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+        monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+        reset_agent_settings_caches()
+        monkeypatch.setenv("STP_DEVICE_SERIAL", "MTK-CE2")
+        monkeypatch.setenv(
+            "STP_STEP_PARAMS",
+            json.dumps({
+                "resource_type": "usb_net",
+                "egress": "direct",
+                "network_pool_id": 12,
+                "subnet_cidr": "10.200.0.0/22",
+                "disable_wifi_on_usb_net": True,
+            }),
+        )
+        monkeypatch.setenv(
+            "STP_NETWORK_SESSION",
+            json.dumps({
+                "session_id": session_id,
+                "generation": generation,
+                "resource_type": "usb_net",
+                "egress": "direct",
+                "usb_devpath": "1-3.2",
+                "usbnet_grant": "signed-grant",
+                "usbnet_grant_exp": 2000000000,
+            }),
+        )
+        monkeypatch.setattr(setup_mod, "_detect_mtk_platform", lambda *_a: (True, "mt6835"))
+        monkeypatch.setattr(setup_mod, "probe_usbnet_host_status", lambda: {"capability": True, "min_allowed_iat_by_egress": {"direct": 0}})
+        monkeypatch.setattr(setup_mod, "is_egress_in_cooldown", lambda *_a, **_k: (False, 0))
+        monkeypatch.setattr(setup_mod, "_wait_for_adb_device", lambda *_a: True)
+        monkeypatch.setattr(setup_mod, "find_usbnet_iface_for_devpath", lambda *_a: "usb9")
+        monkeypatch.setattr(setup_mod, "_ensure_device_usb0_name", lambda *_a: True)
+        monkeypatch.setattr(setup_mod, "_read_device_usb0_ip", lambda *_a: "10.200.0.55")
+        monkeypatch.setattr(
+            setup_mod,
+            "adb_shell_quiet",
+            lambda cmd, **_k: (
+                subprocess.CompletedProcess([], 0, "0\n", "")
+                if cmd == "id -u"
+                else subprocess.CompletedProcess([], 0, "Ethernet State: enabled\n", "")
+                if cmd == "dumpsys ethernet"
+                else subprocess.CompletedProcess([], 0, f"{initial_wifi_on}\n", "")
+                if cmd.startswith("settings get")
+                else subprocess.CompletedProcess([], 0, "", "")
+            ),
+        )
+        monkeypatch.setattr(setup_mod, "run_priv_usbnet", lambda *_a, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": ""})
+        monkeypatch.setattr(
+            setup_mod,
+            "_verify_usb0_real_egress",
+            lambda *_a, **_k: (True, {"prior_wifi_on": initial_wifi_on}, None),
+        )
+        setup_mod.main()
+        setup_out = json.loads(capsys.readouterr().out)
+        assert setup_out["success"] is True
+        saved = UsbNetLedger(ledger_path).get_entry(session_id)
+        assert saved is not None and saved["status"] == "ACTIVE" and saved["prior_wifi_on"] == initial_wifi_on
+
+        # Teardown with SAME (session_id, generation) in BOTH step params and network session + ledger
+        monkeypatch.setenv(
+            "STP_STEP_PARAMS",
+            json.dumps({
+                "mode": "disarm",
+                "usbnet_sessions": [{"session_id": session_id, "generation": generation, "usb_devpath": "1-3.2"}],
+            }),
+        )
+        adb_cmds: list[str] = []
+
+        def fake_teardown_adb(_adb, _serial, args, timeout=10):
+            cmd = " ".join(args)
+            adb_cmds.append(cmd)
+            if "svc wifi enable" in cmd:
+                return wifi_enable_rc, "", ("wifi enable error" if wifi_enable_rc != 0 else "")
+            if "getprop sys.usb.state" in cmd:
+                return 0, "adb\n", ""
+            return 0, "", ""
+
+        monkeypatch.setattr(td_mod, "_read_device_usb_state", lambda: "rndis,adb")
+        monkeypatch.setattr(td_mod, "_probe_host_bridge_detached", lambda *_a, **_k: (False, "bound"))
+        monkeypatch.setattr(um, "_run_adb", fake_teardown_adb)
+        monkeypatch.setattr(um, "_wait_for_adb_device", lambda *_a: True)
+        monkeypatch.setattr(um, "run_priv_usbnet", lambda *_a, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": ""})
+        td_mod.main()
+        td_out = json.loads(capsys.readouterr().out)
+        return td_out, adb_cmds
+
+    # Case A: prior_wifi_on="1" -> svc wifi enable issued & confirmed
+    out_on, cmds_on = _run_setup_then_teardown(session_id=201, generation=1, initial_wifi_on="1", wifi_enable_rc=0)
+    assert "shell svc wifi enable" in cmds_on
+    assert out_on["disarm_result"] == "confirmed"
+    assert out_on["evidence"]["wifi_restore_attempted"] is True
+    assert out_on["evidence"]["wifi_restore_ok"] is True
+
+    # Case B: prior_wifi_on="1" & svc wifi enable fails -> checkable failure result
+    out_fail, cmds_fail = _run_setup_then_teardown(session_id=202, generation=1, initial_wifi_on="1", wifi_enable_rc=1)
+    assert "shell svc wifi enable" in cmds_fail
+    assert out_fail["success"] is False
+    assert out_fail["disarm_result"] == "failed"
+    assert out_fail["evidence"]["readback"] == "readback_failed"
+    assert out_fail["evidence"]["kind"] == "wifi_restore_failed"
+    assert out_fail["evidence"]["wifi_restore_attempted"] is True
+    assert out_fail["evidence"]["wifi_restore_ok"] is False
+    assert "wifi enable error" in out_fail["evidence"]["wifi_restore_error"]
+    policy = probe_result_policy(
+        "usb_net",
+        {"evidence": out_fail["evidence"], "exit_code": 0},
+        platform="MTK",
+        model="MLD_NX2",
+        script_name="teardown_network",
+        script_version="1.0.1",
+        package_sha256="0" * 64,
+        token_valid=True,
+    )
+    assert policy["result"] == "failed" and policy["trusted"] is False
+
+    # Case C: prior_wifi_on="0" -> must NOT call svc wifi enable
+    out_off, cmds_off = _run_setup_then_teardown(session_id=203, generation=1, initial_wifi_on="0", wifi_enable_rc=0)
+    assert not any("svc wifi enable" in c for c in cmds_off)
+    assert out_off["disarm_result"] == "confirmed"
+    assert out_off["evidence"]["wifi_restore_attempted"] is False
+    assert out_off["evidence"]["wifi_restore_ok"] is True
