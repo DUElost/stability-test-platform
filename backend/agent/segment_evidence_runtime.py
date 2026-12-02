@@ -179,12 +179,17 @@ class SegmentEvidenceRuntime:
         return True, None
 
     def can_skip_init(self) -> bool:
-        """D1: skip_init is allowed ONLY when all covered segments have init_completed=True."""
+        """D1: block skip_init when a registered segment has not completed init or has open intents.
+
+        If no ``segment_instance_state`` row exists yet (e.g. legacy pre-B14
+        patrol checkpoint), preserve existing ``skip_init`` behavior unless
+        action intents are present.
+        """
         if self._local_db is None or not self._covered_by_slot:
             return True
         for slot_key in self._covered_by_slot:
             state = self._local_db.get_segment_state(self._job_id, slot_key)
-            if not state or not state.get("init_completed"):
+            if state is not None and not state.get("init_completed"):
                 return False
         for intent in self._local_db.list_segment_action_intents(self._job_id):
             if intent.get("intent_status") not in ("CONFIRMED", "NOT_EXECUTED"):
