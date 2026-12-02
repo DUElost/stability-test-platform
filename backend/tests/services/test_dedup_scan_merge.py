@@ -713,7 +713,8 @@ def test_run_merge_all_platforms_publishes_and_registers_partitioned_uris(
     gt_script.write_text("# fake gt", encoding="utf-8")
     gt_tool = {"python": "python", "script": str(gt_script)}
     seen_argv: list[list[str]] = []
-    seen_listfiles: list[str] = []
+    seen_mtk_listfiles: list[str] = []
+    seen_gt_listfiles: list[str] = []
 
     def fake_run(argv, **_kwargs):
         seen_argv.append(list(argv))
@@ -726,14 +727,22 @@ def test_run_merge_all_platforms_publishes_and_registers_partitioned_uris(
         proc.returncode = 0
         proc.stderr = ""
         proc.stdout = ""
-        if "-d" in argv:
-            # UNISOC：GT 在 -d 暂存目录内产出合并 xls（ADR-0032 D11）。
-            staging = Path(argv[argv.index("-d") + 1])
-            wb.save(str(staging / "scan_result_org.xls"))
+        script_name = Path(argv[1]).name
+        listfile = Path(argv[argv.index("-merge_files_list") + 1])
+        content = listfile.read_text(encoding="utf-8")
+        if script_name == "scan_result.py":
+            # UNISOC：GT 必须走 -merge_files_list + -o，绝不走 -d（平铺 *_org.xls 上 RC=1）
+            if "-d" in argv:
+                proc.returncode = 1
+                proc.stderr = "ERROR: -d cannot merge flat *_org.xls"
+                return proc
+            seen_gt_listfiles.append(content)
+            out = Path(argv[argv.index("-o") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            wb.save(str(out / "Result_MergeFiles.xls"))
             return proc
         # MTK 工具固定写 cwd/merge_result/{ts}/；清单在调用方 finally 里会被删，先存内容。
-        listfile = Path(argv[argv.index("-merge_files_list") + 1])
-        seen_listfiles.append(listfile.read_text(encoding="utf-8"))
+        seen_mtk_listfiles.append(content)
         out = merge_root / "2026_09_16_10_00_00_mtk"
         out.mkdir(parents=True, exist_ok=True)
         wb.save(str(out / "Result_MergeFiles.xls"))
@@ -747,12 +756,18 @@ def test_run_merge_all_platforms_publishes_and_registers_partitioned_uris(
             run_id, round_started_at=watermark,
         ) == "ok"
 
-    # 平台分工钉死：MTK 只收到 mtk 清单；UNISOC 只走 -d、绝不带 MTK 参数。
-    gt_argv = next(a for a in seen_argv if "-d" in a)
-    assert "-merge_files_list" not in gt_argv
-    assert len(seen_listfiles) == 1
-    assert org_uris["mtk"] in seen_listfiles[0]
-    assert "/unisoc/" not in seen_listfiles[0]
+    # 平台分工钉死：MTK 只收到 mtk 清单；UNISOC 只走 scan_result.py -merge_files_list -o、绝不带 -d/-side。
+    gt_argv = next(a for a in seen_argv if Path(a[1]).name == "scan_result.py")
+    assert "-merge_files_list" in gt_argv
+    assert "-o" in gt_argv
+    assert "-d" not in gt_argv
+    assert "-side" not in gt_argv
+    assert len(seen_mtk_listfiles) == 1
+    assert org_uris["mtk"] in seen_mtk_listfiles[0]
+    assert "/unisoc/" not in seen_mtk_listfiles[0]
+    assert len(seen_gt_listfiles) == 1
+    assert org_uris["unisoc"] in seen_gt_listfiles[0]
+    assert "/mtk/" not in seen_gt_listfiles[0]
 
     db_session.expire_all()
     uris = db_session.execute(
@@ -793,12 +808,20 @@ import xlwt
 
 def main() -> None:
     argv = sys.argv[1:]
-    root = Path(argv[argv.index("-d") + 1])
+    if "-d" in argv:
+        print("ERROR: -d requires {version}/{device}/ tree, cannot merge flat *_org.xls", file=sys.stderr)
+        sys.exit(1)
+    listfile = Path(argv[argv.index("-merge_files_list") + 1])
+    out_dir = Path(argv[argv.index("-o") + 1]) if "-o" in argv else Path.cwd()
+    out_dir.mkdir(parents=True, exist_ok=True)
     groups: dict = {}
     order: list = []
     headers: list = []
-    for xls in sorted(root.glob("*_org.xls")):
-        book = xlrd.open_workbook(str(xls))
+    for raw_path in listfile.read_text(encoding="utf-8").splitlines():
+        raw_path = raw_path.strip()
+        if not raw_path:
+            continue
+        book = xlrd.open_workbook(raw_path)
         sheet = book.sheet_by_index(0)
         headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
         for r in range(1, sheet.nrows):
@@ -818,7 +841,7 @@ def main() -> None:
     for r, key in enumerate(order, start=1):
         for c, header in enumerate(headers):
             ws.write(r, c, groups[key].get(header, ""))
-    wb.save(str(root / "Result_ScanResult_org.xls"))
+    wb.save(str(out_dir / "Result_MergeFiles.xls"))
 
 
 main()
@@ -828,9 +851,10 @@ main()
 def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
     db_session, sample_plan_run, tmp_path, monkeypatch,
 ):
-    """1750 同类回放（ADR-0032 D11 第 6 条）：跨两 host 的 Assert 同指纹行
-    经已发布 Scan-Result-GT ``-d`` 归并后必须保留——终表 Assert 恰 1 条、
-    Count 合计 572、DeviceCount 合计 9；MTK 工具（终表 Assert 0 条）不得参与。
+    """1750 同类回放（ADR-0032 v1.3 D11 第 6 条）：跨 3 host 的 Assert 同指纹行
+    经已发布 Scan-Result-GT ``-merge_files_list`` 归并后必须保留——终表 37 条、
+    Assert 恰 1 条、Count 合计 572、DeviceCount 合计 9；MTK 工具不得参与，
+    且假 GT 遇到 ``-d`` 会退出码 1。
     """
     from datetime import datetime, timedelta, timezone
 
@@ -850,13 +874,13 @@ def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
 
     site = Site(tmp_path)
     site.add(
-        "Scan-Result-GT", "2026.11.20", {"scan_result.py": _FAKE_GT_SCRIPT},
+        "Scan-Result-GT", "2026.12.01", {"scan_result.py": _FAKE_GT_SCRIPT},
         script="scan_result.py", kind="tool",
     )
     for key, value in site.env().items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv(
-        "STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF", "Scan-Result-GT/2026.11.20",
+        "STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF", "Scan-Result-GT/2026.12.01",
     )
     monkeypatch.setenv("STP_TOOLS_CACHE_ROOT", str(tmp_path / "tools_cache"))
 
@@ -866,17 +890,18 @@ def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
         "Package": "android", "Path": "/agent/h/.stp-scan/e/aee_exp/db/main.dbg",
     }
     inputs = {
-        "host-a": [
-            dict(assert_row, Count=300, DeviceCount=5),
-            {"ExpClass": "NativeCrash", "Detail": "SIGSEGV in liba",
-             "Count": 3, "DeviceCount": 1},
-        ],
-        "host-b": [
-            dict(assert_row, Count=272, DeviceCount=4),
-            {"ExpClass": "JavaCrash", "Detail": "NPE in app",
-             "Count": 1, "DeviceCount": 1},
-        ],
+        "host-a": [dict(assert_row, Count=200, DeviceCount=3)],
+        "host-b": [dict(assert_row, Count=190, DeviceCount=3)],
+        "host-c": [dict(assert_row, Count=182, DeviceCount=3)],
     }
+    hosts = ("host-a", "host-b", "host-c")
+    for idx in range(36):
+        inputs[hosts[idx % 3]].append({
+            "ExpClass": "NativeCrash" if idx % 2 == 0 else "JavaCrash",
+            "Detail": f"Other issue #{idx + 1}",
+            "Count": 1,
+            "DeviceCount": 1,
+        })
     watermark = datetime.now(timezone.utc) - timedelta(hours=1)
     original_bytes: dict[str, bytes] = {}
     for host, rows in inputs.items():
@@ -897,7 +922,7 @@ def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
         run_id, platform="unisoc", round_started_at=watermark,
     ) == "ok"
 
-    # 中心原件未被改写（输入走暂存拷贝）。
+    # 中心原件未被改写（只读打开，无原地修改）。
     for host, blob in original_bytes.items():
         org_path = (
             center / "dedup" / str(run_id) / "scan" / "unisoc" / f"{host}_org.xls"
@@ -921,7 +946,7 @@ def test_run_merge_sync_unisoc_replay_keeps_assert_1_count_572(
         {headers[c]: sheet.cell_value(r, c) for c in range(sheet.ncols)}
         for r in range(1, sheet.nrows)
     ]
-    assert len(rows) == 3
+    assert len(rows) == 37
     asserts = [r for r in rows if r["ExpClass"] == "Assert"]
     assert len(asserts) == 1
     assert int(float(asserts[0]["Count"])) == 572
