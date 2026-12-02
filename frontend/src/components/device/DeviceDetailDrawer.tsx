@@ -14,6 +14,7 @@ import {
   Sparkles,
   Tag,
   Thermometer,
+  Usb,
   Wifi,
   WifiOff,
   X,
@@ -501,12 +502,34 @@ export function DeviceDetailDrawer({
               {/* 网络延迟 */}
               <div className="rounded-lg border border-border bg-card p-3">
                 <div className="mb-2 flex items-center gap-2">
-                  {device.network_latency != null ? (
+                  {device.active_network_type === 'usb_net' ? (
+                    <Usb
+                      className={cn(
+                        'h-4 w-4',
+                        device.active_network_status === 'RELEASING' ||
+                          device.active_network_status === 'RELEASE_FAILED'
+                          ? 'text-warning'
+                          : 'text-success',
+                      )}
+                    />
+                  ) : device.network_latency != null ? (
                     <Wifi className="h-4 w-4 text-success" />
                   ) : (
                     <WifiOff className="h-4 w-4 text-muted-foreground" />
                   )}
-                  <span className="text-sm font-medium text-foreground">网络延迟</span>
+                  <span className="text-sm font-medium text-foreground">
+                    {device.active_network_type === 'usb_net' ? '网络 / USB 供网' : '网络延迟'}
+                  </span>
+                  {device.active_network_type === 'usb_net' && (
+                    <span className="ml-auto rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                      {device.active_network_status === 'RELEASING' ||
+                      device.active_network_status === 'RELEASE_FAILED'
+                        ? '待清理'
+                        : device.active_network_source === 'manual'
+                          ? '手动已连'
+                          : '计划已连'}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-baseline gap-1.5">
                   <span

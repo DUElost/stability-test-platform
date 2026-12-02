@@ -5,6 +5,7 @@ import type {
   ApiResponseEnvelope,
   BulkSkipOobeResult,
   BulkSwipeTrailResult,
+  BulkUsbNetResult,
   Device,
   DeviceFacets,
   DeviceFilterQueryParams,
@@ -127,6 +128,14 @@ export const devices = {
       apiClient.post<ApiResponseEnvelope<BulkSkipOobeResult>>(
         '/devices/bulk-skip-oobe',
         { device_ids: deviceIds },
+        { timeout: NO_TIMEOUT },
+      ),
+    ),
+  bulkUsbNet: (deviceIds: number[], action: 'enable' | 'disable') =>
+    unwrapApiResponse(
+      apiClient.post<ApiResponseEnvelope<BulkUsbNetResult>>(
+        '/devices/bulk-usb-net',
+        { device_ids: deviceIds, action },
         { timeout: NO_TIMEOUT },
       ),
     ),

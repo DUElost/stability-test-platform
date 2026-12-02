@@ -39,6 +39,7 @@ import {
   Layers,
   Smartphone,
   Server,
+  Usb,
   Wifi,
   WifiOff,
   AlertTriangle,
@@ -120,6 +121,10 @@ export interface DeviceTableData {
   active_lease_type?: string | null;
   /** #3904 / #4185：当前 ACTIVE 租约原因（维护占用 tooltip / 副文案）。 */
   active_lease_reason?: string | null;
+  /** B13-S2：当前未释放网络会话投影（区分 usb_net 与 wifi）。 */
+  active_network_type?: 'wifi' | 'usb_net' | string | null;
+  active_network_status?: string | null;
+  active_network_source?: string | null;
 }
 
 const USB_PRESENCE_LABEL: Record<DeviceUsbPresence['state'], { text: string; className: string; hint: string }> = {
@@ -314,7 +319,9 @@ export function ExpandableDeviceTable({
 
   // 网络/存储列：全空时不渲染（B7——生产 515 台无 latency，白占 ~15% 宽）；
   // 标签列恒显示（#3962 #6），避免打标签后表头列集突变。
-  const hasNetworkData = devices.some((d) => d.network_latency != null);
+  const hasNetworkData = devices.some(
+    (d) => d.network_latency != null || d.active_network_type != null,
+  );
   const hasDiskData = devices.some((d) => diskSummary(d) != null);
 
   // 防抖搜索，减少不必要的过滤计算
@@ -1439,13 +1446,49 @@ export function ExpandableDeviceTable({
                     )}
                     {hasNetworkData && (
                       <TableCell className="px-2 py-1.5">
-                        {device.network_latency != null ? (
+                        {device.active_network_type === 'usb_net' ? (
                           <div
-                            className={cn('flex items-center gap-1 font-mono text-xs', latencyTextClass(device.network_latency))}
-                            title="最近一次上报网络延迟"
+                            data-testid={`device-usbnet-indicator-${device.id}`}
+                            className={cn(
+                              'flex items-center gap-1 font-mono text-xs',
+                              device.active_network_status === 'RELEASING' ||
+                                device.active_network_status === 'RELEASE_FAILED'
+                                ? 'text-warning'
+                                : device.network_latency != null
+                                  ? latencyTextClass(device.network_latency)
+                                  : 'text-info',
+                            )}
+                            title={
+                              device.active_network_status === 'RELEASING' ||
+                              device.active_network_status === 'RELEASE_FAILED'
+                                ? 'USB 供网待清理'
+                                : `USB 供网 (${device.active_network_source === 'manual' ? '手动' : '计划'})`
+                            }
+                          >
+                            <Usb className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {device.active_network_status === 'RELEASING' ||
+                              device.active_network_status === 'RELEASE_FAILED'
+                                ? '待清理'
+                                : device.active_network_status === 'PROVISIONING'
+                                  ? '连接中'
+                                  : device.network_latency != null
+                                    ? `${device.network_latency.toFixed(0)}ms`
+                                    : 'USB 供网'}
+                            </span>
+                          </div>
+                        ) : device.network_latency != null || device.active_network_type === 'wifi' ? (
+                          <div
+                            className={cn(
+                              'flex items-center gap-1 font-mono text-xs',
+                              device.network_latency != null
+                                ? latencyTextClass(device.network_latency)
+                                : 'text-info',
+                            )}
+                            title={device.active_network_type === 'wifi' ? 'Wi-Fi 供网已连接' : '最近一次上报网络延迟'}
                           >
                             <Wifi className="h-3.5 w-3.5" />
-                            {device.network_latency.toFixed(0)}ms
+                            {device.network_latency != null ? `${device.network_latency.toFixed(0)}ms` : 'Wi-Fi'}
                           </div>
                         ) : (
                           <div className="flex items-center gap-1 text-xs text-muted-foreground/40">

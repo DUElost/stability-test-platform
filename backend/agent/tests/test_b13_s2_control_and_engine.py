@@ -1,0 +1,268 @@
+"""B13 S2 Agent tests: bulk_usb_net control RPC and manual usb_net preservation in PipelineEngine."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest.mock import MagicMock
+
+from backend.agent.control_handler import ControlHandlerDeps, build_control_handler
+from backend.agent.pipeline_engine import PipelineEngine
+from backend.agent.script_packages import ResolvedScript
+
+
+def _handler():
+    deps = ControlHandlerDeps(
+        job_runner_state=MagicMock(),
+        coordinator=MagicMock(),
+        operation_scheduler=MagicMock(),
+        heartbeat_thread=MagicMock(),
+    )
+    return build_control_handler(
+        deps=deps,
+        mq_producer=MagicMock(),
+        host_id="host-s2-ag",
+        api_url="http://127.0.0.1:8000",
+        agent_secret="sec",
+        adb_path="adb",
+        local_db=MagicMock(),
+        active_jobs_lock=MagicMock(),
+        active_job_ids=set(),
+        ensure_adb_server=MagicMock(return_value=True),
+    )
+
+
+def test_agent_bulk_usb_net_rejects_non_whitelist_script():
+    handle = _handler()
+    assert handle(
+        {
+            "command": "bulk_usb_net",
+            "payload": {
+                "action": "enable",
+                "script": {
+                    "name": "evil_script",
+                    "version": "1.0.0",
+                    "script_type": "python",
+                    "nfs_path": "evil/1.0.0",
+                    "package_sha256": "a" * 64,
+                },
+                "items": [{"serial": "SER1"}],
+            },
+        }
+    ) == {"ok": False, "error": "invalid setup_network script descriptor"}
+
+
+def test_agent_bulk_usb_net_runs_packaged_enable_and_disable(monkeypatch, tmp_path):
+    handle = _handler()
+    setup_file = tmp_path / "setup_network.py"
+    teardown_file = tmp_path / "teardown_network.py"
+    setup_file.write_text("# setup\n", encoding="utf-8")
+    teardown_file.write_text("# teardown\n", encoding="utf-8")
+
+    def fake_resolve(entry):
+        if entry.name == "setup_network":
+            return ResolvedScript(path=str(setup_file), cwd=str(tmp_path))
+        return ResolvedScript(path=str(teardown_file), cwd=str(tmp_path))
+
+    seen_envs: list[dict] = []
+
+    def fake_run(_argv, **kwargs):
+        env = dict(kwargs["env"])
+        seen_envs.append(env)
+        serial = env["STP_DEVICE_SERIAL"]
+        if env["STP_SCRIPT_SOURCE"] and "setup_network" in kwargs["env"].get("STP_STEP_PARAMS", "") or _argv[1].endswith("setup_network.py"):
+            if serial == "SER_OK":
+                return MagicMock(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "success": True,
+                        "metrics": {"assigned_ip": "10.200.0.42", "prior_wifi_on": "1"},
+                    }) + "\n",
+                    stderr="",
+                )
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "success": False,
+                    "error_message": "non-MTK device",
+                    "metrics": {"resource_type": "usb_net", "rollback_clean": True},
+                }) + "\n",
+                stderr="",
+            )
+        return MagicMock(
+            returncode=0,
+            stdout=json.dumps({
+                "success": True,
+                "disarm_result": "confirmed",
+                "readback": "clear",
+                "evidence": {"mode": "disarm", "device_usb_state": "adb", "host_bridge_detached": True},
+            }) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("backend.agent.control_handler.resolve_script_path", fake_resolve)
+    monkeypatch.setattr("backend.agent.control_handler.inject_required_tools", lambda _p, _e: None)
+    monkeypatch.setattr("backend.agent.control_handler.subprocess.run", fake_run)
+
+    ack_en = handle({
+        "command": "bulk_usb_net",
+        "payload": {
+            "action": "enable",
+            "script": {
+                "name": "setup_network",
+                "version": "1.0.0",
+                "script_type": "python",
+                "nfs_path": "setup_network/1.0.0/setup_network.py",
+                "package_sha256": "b" * 64,
+            },
+            "items": [
+                {
+                    "serial": "SER_OK",
+                    "device_id": 11,
+                    "session_id": 101,
+                    "generation": 1,
+                    "params": {"resource_type": "usb_net", "egress": "direct"},
+                    "network_session": {"session_id": 101, "generation": 1, "usbnet_grant": "tok"},
+                },
+                {
+                    "serial": "SER_FAIL",
+                    "device_id": 12,
+                    "session_id": 102,
+                    "generation": 1,
+                    "params": {"resource_type": "usb_net", "egress": "direct"},
+                    "network_session": {"session_id": 102, "generation": 1, "usbnet_grant": "tok2"},
+                },
+            ],
+        },
+    })
+    assert ack_en["ok"] is True
+    by_ser = {r["serial"]: r for r in ack_en["results"]}
+    assert by_ser["SER_OK"]["ok"] is True
+    assert by_ser["SER_OK"]["metrics"]["assigned_ip"] == "10.200.0.42"
+    assert by_ser["SER_FAIL"]["ok"] is False
+    assert by_ser["SER_FAIL"]["rollback_clean"] is True
+    assert "non-MTK" in by_ser["SER_FAIL"]["error"]
+    assert seen_envs[0]["STP_HOST_ID"] == "host-s2-ag"
+    assert json.loads(seen_envs[0]["STP_NETWORK_SESSION"])["usbnet_grant"] == "tok"
+
+    ack_dis = handle({
+        "command": "bulk_usb_net",
+        "payload": {
+            "action": "disable",
+            "script": {
+                "name": "teardown_network",
+                "version": "1.0.0",
+                "script_type": "python",
+                "nfs_path": "teardown_network/1.0.0/teardown_network.py",
+                "package_sha256": "c" * 64,
+            },
+            "items": [
+                {
+                    "serial": "SER_OK",
+                    "device_id": 11,
+                    "session_id": 101,
+                    "generation": 1,
+                    "params": {"mode": "disarm"},
+                    "network_session": {"session_id": 101, "generation": 1, "source": "manual"},
+                },
+            ],
+        },
+    })
+    assert ack_dis["ok"] is True
+    assert ack_dis["results"][0]["ok"] is True
+    assert ack_dis["results"][0]["disarm_result"] == "confirmed"
+
+
+def test_pipeline_engine_preserves_reused_manual_usbnet_without_footprint_or_disarm():
+    mq = MagicMock()
+    engine = PipelineEngine(
+        adb=MagicMock(adb_path="adb"),
+        serial="SER-MAN",
+        run_id=88,
+        mq_producer=mq,
+        host_id="host-s2",
+        nfs_root="/tmp/nfs",
+        network_session={
+            "session_id": 99,
+            "generation": 3,
+            "source": "manual",
+            "reused_manual": True,
+            "resource_type": "usb_net",
+            "egress": "direct",
+        },
+    )
+    ok_init = engine._run_step_with_permit(
+        "init",
+        {"step_id": "net_in", "action": "script:setup_network", "version": "1.0.0", "params": {}},
+    )
+    ok_td = engine._run_step_with_permit(
+        "teardown",
+        {"step_id": "net_td", "action": "script:teardown_network", "version": "1.0.0", "params": {"mode": "disarm"}},
+    )
+    assert ok_init is True
+    assert ok_td is True
+    assert engine._footprint_families == set()
+    assert engine._disarm_results == {}
+
+
+def test_control_handler_bulk_usbnet_timeout_triggers_fallback_rollback(monkeypatch, tmp_path):
+    handle = _handler()
+    setup_file = tmp_path / "setup_network.py"
+    setup_file.write_text("# setup\n", encoding="utf-8")
+
+    def fake_resolve(entry):
+        return ResolvedScript(path=str(setup_file), cwd=str(tmp_path))
+
+    def fake_run(cmd, env=None, cwd=None, capture_output=True, text=True, timeout=None, check=False):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 90)
+
+    td_calls = []
+
+    def fake_teardown(**kwargs):
+        td_calls.append(kwargs)
+        # First call fails rollback, second succeeds.
+        return {"success": len(td_calls) >= 2}
+
+    monkeypatch.setattr("backend.agent.control_handler.resolve_script_path", fake_resolve)
+    monkeypatch.setattr("backend.agent.control_handler.inject_required_tools", lambda _p, _e: None)
+    monkeypatch.setattr("backend.agent.control_handler.subprocess.run", fake_run)
+    monkeypatch.setattr("backend.agent.control_handler.teardown_usbnet_session", fake_teardown)
+
+    ack = handle({
+        "command": "bulk_usb_net",
+        "payload": {
+            "action": "enable",
+            "script": {
+                "name": "setup_network",
+                "version": "1.0.2",
+                "script_type": "python",
+                "nfs_path": "setup_network/1.0.2/setup_network.py",
+                "package_sha256": "d" * 64,
+            },
+            "items": [
+                {
+                    "serial": "SER_TO_FAIL",
+                    "device_id": 21,
+                    "session_id": 201,
+                    "generation": 1,
+                    "params": {"resource_type": "usb_net"},
+                    "network_session": {"session_id": 201, "generation": 1, "usb_devpath": "1-4.1"},
+                },
+                {
+                    "serial": "SER_TO_RECOVER",
+                    "device_id": 22,
+                    "session_id": 202,
+                    "generation": 1,
+                    "params": {"resource_type": "usb_net"},
+                    "network_session": {"session_id": 202, "generation": 1, "usb_devpath": "1-4.2"},
+                },
+            ],
+        },
+    })
+    assert ack["ok"] is True
+    by_ser = {r["serial"]: r for r in ack["results"]}
+    assert by_ser["SER_TO_FAIL"]["ok"] is False
+    assert by_ser["SER_TO_FAIL"]["rollback_clean"] is False
+    assert by_ser["SER_TO_RECOVER"]["ok"] is False
+    assert by_ser["SER_TO_RECOVER"]["rollback_clean"] is True
+    assert len(td_calls) == 2

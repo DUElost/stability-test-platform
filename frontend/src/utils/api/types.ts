@@ -417,6 +417,10 @@ export interface Device {
   active_lease_type?: 'JOB' | 'SCRIPT' | 'MAINTENANCE' | string | null;
   /** #3904 / #4185：当前 ACTIVE 租约原因（如「归还欠账」/ manual_network_supply） */
   active_lease_reason?: string | null;
+  /** B13-S2：当前未释放网络会话投影（区分 usb_net 与 wifi 图标及待清理状态） */
+  active_network_type?: 'wifi' | 'usb_net' | string | null;
+  active_network_status?: string | null;
+  active_network_source?: string | null;
 }
 
 /** ADR-0063 D7：分类与后端共享契约 `backend/agent/contracts/usb_presence.py` 一致。 */
@@ -489,6 +493,38 @@ export interface BulkSkipOobeResult {
   results: BulkSkipOobeResultItem[];
 }
 
+export type BulkUsbNetStatus =
+  | 'enabled'
+  | 'already_enabled'
+  | 'disabled'
+  | 'in_use'
+  | 'skipped'
+  | 'pending_cleanup'
+  | 'failed';
+
+/** `POST /devices/bulk-usb-net` — 批量开关 USB 供网。 */
+export interface BulkUsbNetResultItem {
+  device_id: number;
+  serial: string;
+  status: BulkUsbNetStatus;
+  session_id?: number | null;
+  assigned_ip?: string | null;
+  error?: string | null;
+  metrics?: Record<string, unknown> | null;
+}
+
+export interface BulkUsbNetResult {
+  action: 'enable' | 'disable' | string;
+  script_version: string;
+  ok: number;
+  already_enabled: number;
+  in_use: number;
+  pending_cleanup: number;
+  skipped: number;
+  failed: number;
+  results: BulkUsbNetResultItem[];
+}
+
 /** #496 / #4117 B2-1：物理设备有界列表 DTO（`GET /devices?projection=list`）。 */
 export interface DeviceListItem {
   id: number;
@@ -533,6 +569,9 @@ export interface DeviceListItem {
   active_lease_type?: 'JOB' | 'SCRIPT' | 'MAINTENANCE' | string | null;
   /** #3904 / #4185：当前 ACTIVE 租约原因（如「归还欠账」/ manual_network_supply） */
   active_lease_reason?: string | null;
+  active_network_type?: 'wifi' | 'usb_net' | string | null;
+  active_network_status?: string | null;
+  active_network_source?: string | null;
 }
 
 export type DeviceListSortBy = 'serial' | 'host_id';
