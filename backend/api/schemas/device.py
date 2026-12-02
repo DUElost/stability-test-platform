@@ -476,6 +476,13 @@ class DeviceHostFacetOptionOut(BaseModel):
     label: str
 
 
+class DevicePlanRunFacetOptionOut(BaseModel):
+    """PlanRun 下拉候选项（``value`` 为字符串化 ``plan_run.id``）。"""
+
+    value: str
+    label: str
+
+
 class DeviceFacetOptionsOut(BaseModel):
     """#496 / #4117 B2-1：作用域 H/D 下的下拉候选项（首版不含未消费的 ``tags``）。"""
 
@@ -483,6 +490,7 @@ class DeviceFacetOptionsOut(BaseModel):
     models: List[str] = Field(default_factory=list)
     products: List[str] = Field(default_factory=list)
     versions: List[str] = Field(default_factory=list)
+    plan_runs: List[DevicePlanRunFacetOptionOut] = Field(default_factory=list)
 
 
 class DeviceFacetsOut(BaseModel):
@@ -511,6 +519,7 @@ class DeviceSelectionPreviewIn(BaseModel):
     model: Optional[str] = Field(default=None, max_length=128)
     product: Optional[str] = Field(default=None, max_length=128)
     version: Optional[str] = Field(default=None, max_length=256)
+    plan_run_id: Optional[int] = Field(default=None, ge=1)
     tags: Optional[str] = Field(default=None, max_length=512)
     has_tags: Optional[bool] = None
     project_key: Optional[str] = Field(default=None, max_length=128)
