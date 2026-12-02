@@ -323,3 +323,5 @@
 | 2026-11-10 | ADR-0063 v1.1（claude，15.93 实测 V5 `-p` 可用）：D3 第 4 条订正为 V5 与 V6 都带 `-p` 并核对回显绑定口；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.2（claude，Owner 选甲，#3918）：新增 D7 槽位 USB 在位观测与派发页选择关机设备；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.3（claude，Owner 选方案 1，PlanRun 1255）：D3 第 4 条补写 V5 行缓冲启动与 tty → 口历史核对（`flash_firmware` 1.4.2）；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
+| 2026-12-02 | ADR-0063 v1.4（cursor，Accepted，归属域 `flash-tool`）：由 ADR-0069 v1.0 D2.3 修订 D4.6——主机刷机并发上限统一归口 `K-Lane`（默认 `K=1`），`vbus_slots` 降级为离线候选开关门控；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
+| 2026-12-02 | ADR-0069 v1.0（cursor，Accepted，#4276，`归属域：n/a`）：经 PR #4288 第 3 轮权威独立复核通过后 Owner 裁决转 Accepted；刷机通道调度跨越控制面 claim、回收器与 Agent 执行引擎，不新增独立语义域，故不登记新归属行 |
