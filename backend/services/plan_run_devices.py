@@ -17,7 +17,7 @@ import os
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import DateTime, and_, cast, func, literal, null, select, union_all
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.plan_run import (
@@ -234,21 +234,57 @@ def attach_finishing_trace_hints(db: Optional[Session], jobs: Sequence[Any]) -> 
         int(j.id) for j in pending if getattr(j, "id", None) is not None
     ]
     if db is not None and job_ids:
-        rows = db.execute(
+        # #4306: 按 (job_id, stage) 仅取最新 1 条 STARTED 判阶段先后，
+        # 再单独按 DISTINCT 取 init step_id 集合，避免把数千条巡检历史明细拉回应用层。
+        ranked_stages = (
             select(
-                StepTrace.job_id,
-                StepTrace.step_id,
-                StepTrace.stage,
-                StepTrace.original_ts,
-                StepTrace.id,
-            ).where(
+                StepTrace.job_id.label("job_id"),
+                literal("").label("step_id"),
+                StepTrace.stage.label("stage"),
+                StepTrace.original_ts.label("original_ts"),
+                StepTrace.id.label("trace_id"),
+                func.row_number()
+                .over(
+                    partition_by=(StepTrace.job_id, StepTrace.stage),
+                    order_by=(StepTrace.original_ts.desc(), StepTrace.id.desc()),
+                )
+                .label("rn"),
+            )
+            .where(
                 StepTrace.job_id.in_(job_ids),
                 StepTrace.event_type == "STARTED",
                 StepTrace.stage.in_(("teardown", "init", "patrol")),
             )
-        ).all()
+            .subquery()
+        )
+        latest_stage_stmt = select(
+            ranked_stages.c.job_id,
+            ranked_stages.c.step_id,
+            ranked_stages.c.stage,
+            ranked_stages.c.original_ts,
+            ranked_stages.c.trace_id,
+        ).where(ranked_stages.c.rn == 1)
+        init_steps_stmt = (
+            select(
+                StepTrace.job_id.label("job_id"),
+                StepTrace.step_id.label("step_id"),
+                literal("init_step").label("stage"),
+                cast(null(), DateTime(timezone=True)).label("original_ts"),
+                literal(0).label("trace_id"),
+            )
+            .where(
+                StepTrace.job_id.in_(job_ids),
+                StepTrace.event_type == "STARTED",
+                StepTrace.stage == "init",
+            )
+            .distinct()
+        )
+        rows = db.execute(union_all(latest_stage_stmt, init_steps_stmt)).all()
         for job_id, step_id, stage, original_ts, trace_id in rows:
             jid = int(job_id)
+            if stage == "init_step":
+                init_started_by_job.setdefault(jid, []).append(str(step_id or ""))
+                continue
             ts_key = (aware(original_ts) or _EPOCH_UTC, int(trace_id or 0))
             if stage == "teardown":
                 prev = latest_teardown_by_job.get(jid)
@@ -258,8 +294,6 @@ def attach_finishing_trace_hints(db: Optional[Session], jobs: Sequence[Any]) -> 
                 prev = latest_active_by_job.get(jid)
                 if prev is None or ts_key > prev:
                     latest_active_by_job[jid] = ts_key
-                if stage == "init":
-                    init_started_by_job.setdefault(jid, []).append(str(step_id or ""))
 
     teardown_started_ids = {
         jid

@@ -1,6 +1,6 @@
 # ADR-0069：刷机流水线通道调度与并发隔离契约（#4276）
 
-- 状态：Proposed（v0.3，2026-12-02 依据 PR #4288 第 2 轮独立复核修订，待第 3 轮复核与 Owner 裁决；注：`ADR-0068` 已由在途 PR #4275 / 批次 issue #4263 预留占用）
+- 状态：**Accepted**（v1.0，2026-12-02 经 PR #4288 第 3 轮权威独立复核通过 `158cbd41a` / 评论 `7332606556`，Owner 裁决转 Accepted；按 ADR-0058 D7 走批次规划与交付；注：`ADR-0068` 已由在途 PR #4275 / 批次 issue #4263 预留占用）
 - 归属域：n/a（刷机通道调度跨越控制面 claim、回收器与 Agent 执行引擎，不新增独立语义域）
 - **关联议题**：[#4276](https://github.com/DUElost/stability-test-platform/issues/4276)、[#3995](https://github.com/DUElost/stability-test-platform/issues/3995)、[#4222](https://github.com/DUElost/stability-test-platform/issues/4222)、[#3976](https://github.com/DUElost/stability-test-platform/issues/3976)、[#4206](https://github.com/DUElost/stability-test-platform/issues/4206)
 - **关联 ADR**：[ADR-0026](./ADR-0026-plan-execution-scaling.md)、[ADR-0061](./ADR-0061-device-return-contract.md)、[ADR-0063](./ADR-0063-vbus-cycle-flash-without-adb.md)、[ADR-0065](./ADR-0065-graceful-abort-critical-section-and-finishing-projection.md)
