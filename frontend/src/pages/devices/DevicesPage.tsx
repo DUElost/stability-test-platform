@@ -188,6 +188,11 @@ export default function DevicesPage() {
   const modelFilter = getString('model', 'all');
   const productFilter = getString('product', 'all');
   const versionFilter = getString('version', 'all');
+  const planRunFilter = getString('plan_run', 'all');
+  const parsedPlanRunId =
+    planRunFilter !== 'all' && /^\d+$/.test(planRunFilter) && Number(planRunFilter) > 0
+      ? Number(planRunFilter)
+      : undefined;
   const searchQuery = getString('q', '');
   const debouncedSearch = useDebouncedValue(searchQuery, 300);
   const taggedOnly = getBool('tagged');
@@ -220,6 +225,7 @@ export default function DevicesPage() {
       ...(modelFilter !== 'all' ? { model: modelFilter } : {}),
       ...(productFilter !== 'all' ? { product: productFilter } : {}),
       ...(versionFilter !== 'all' ? { version: versionFilter } : {}),
+      ...(parsedPlanRunId !== undefined ? { plan_run_id: parsedPlanRunId } : {}),
       ...(taggedOnly ? { has_tags: true } : {}),
       ...(effectiveProjectKey ? { project_key: effectiveProjectKey } : {}),
       ...(unassignedOnly ? { unassigned: true } : {}),
@@ -233,6 +239,7 @@ export default function DevicesPage() {
       modelFilter,
       productFilter,
       versionFilter,
+      parsedPlanRunId,
       taggedOnly,
       effectiveProjectKey,
       unassignedOnly,
@@ -331,6 +338,12 @@ export default function DevicesPage() {
     if (versionFilter !== 'all' && !facetsData.options.versions.includes(versionFilter)) {
       patch.version = undefined;
     }
+    if (
+      planRunFilter !== 'all' &&
+      !(facetsData.options.plan_runs ?? []).some((opt) => opt.value === planRunFilter)
+    ) {
+      patch.plan_run = undefined;
+    }
     if (Object.keys(patch).length > 0) {
       updateParams(patch, { resetPage: true });
     }
@@ -341,6 +354,7 @@ export default function DevicesPage() {
     modelFilter,
     productFilter,
     versionFilter,
+    planRunFilter,
     updateParams,
   ]);
 
@@ -761,6 +775,7 @@ export default function DevicesPage() {
     modelFilter !== 'all' ||
     productFilter !== 'all' ||
     versionFilter !== 'all' ||
+    planRunFilter !== 'all' ||
     Boolean(searchQuery.trim()) ||
     taggedOnly;
 
@@ -910,6 +925,10 @@ export default function DevicesPage() {
           onVersionFilterChange={(val) =>
             updateParams({ version: val === 'all' ? undefined : val }, { resetPage: true })
           }
+          planRunFilter={planRunFilter}
+          onPlanRunFilterChange={(val) =>
+            updateParams({ plan_run: val === 'all' ? undefined : val }, { resetPage: true })
+          }
           searchQuery={searchQuery}
           onSearchQueryChange={(val) =>
             updateParams({ q: val || undefined }, { resetPage: true })
@@ -946,6 +965,7 @@ export default function DevicesPage() {
               'model',
               'product',
               'version',
+              'plan_run',
               'q',
               'tagged',
               'page',
