@@ -35,6 +35,8 @@ from .settings import get_usb_net_settings
 logger = logging.getLogger(__name__)
 
 _SYSFS_NET_BASE = "/sys/class/net"
+_SYSFS_USB_DEVICES_BASE = "/sys/bus/usb/devices"
+_USB_PORT_RE = re.compile(r"^\d+-\d+(?:\.\d+)*$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _RNDIS_DRIVERS = frozenset({"rndis_host", "cdc_ncm"})
 
@@ -415,6 +417,35 @@ def is_egress_in_cooldown(
     if barrier > 0 and now_i <= barrier:
         return True, max(1, barrier - now_i + 1)
     return False, 0
+
+
+def scan_usb_devpaths_by_serial(
+    *,
+    sysfs_usb_base: str = _SYSFS_USB_DEVICES_BASE,
+) -> dict[str, str]:
+    """Map USB device serial -> sysfs port ``usb_devpath`` (skipping hubs & interfaces)."""
+    base = Path(sysfs_usb_base)
+    if not base.is_dir():
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        port = entry.name
+        if not _USB_PORT_RE.match(port):
+            continue
+        try:
+            dev_class = (entry / "bDeviceClass").read_text(encoding="utf-8", errors="ignore").strip()
+            if dev_class == "09":
+                continue
+            serial = (entry / "serial").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if serial and serial not in mapping:
+            mapping[serial] = port
+    return mapping
 
 
 def find_usbnet_iface_for_devpath(
