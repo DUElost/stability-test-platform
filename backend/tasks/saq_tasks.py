@@ -974,7 +974,11 @@ async def merge_task(
     scan_round_id: str | None = None,
     round_started_at: str | None = None,
 ) -> None:
-    """ADR-0025 Sprint 4: 归档-2 集中合并（-merge_files 各 agent _org.xls）。"""
+    """ADR-0025 Sprint 4: 归档-2 集中合并（-merge_files 各 agent _org.xls）。
+
+    #4296 U3 / ADR-0070 D5.2：``run_merge_for_partitions_sync`` → ``run_merge_sync``
+    自动读取快照 ``auto_merge_on_fail``（非人工中止 FAILED 等价 ``allow_failed``）。
+    """
     from backend.services.dedup_scan import run_merge_for_partitions_sync
 
     round_dt = None
@@ -991,6 +995,7 @@ async def merge_task(
     try:
         # #1123：merge 是长跑同步段（工具子进程 + 汇总写盘）—— SAQ 超时取消
         # coroutine 后线程会继续跑完，重试必须等它结束而不是叠上去。
+        # allow_failed 默认 False；auto_merge_on_fail 由 run_merge_sync 内解析。
         result = await _run_sync_exclusive(
             f"merge:{plan_run_id}",
             run_merge_for_partitions_sync,

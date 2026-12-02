@@ -296,7 +296,10 @@ async def finalize_parent_run_async(
     """
     if not applied:
         return
-    from backend.services.plan_chain_trigger import trigger_next_plan
+    from backend.services.plan_chain_trigger import (
+        trigger_fallback_plan,
+        trigger_next_plan,
+    )
     from backend.services.dedup_scan import (
         should_trigger_dedup,
         enqueue_dedup_terminal_async,
@@ -305,7 +308,9 @@ async def finalize_parent_run_async(
     announce_parent_terminal(run, no_jobs=no_jobs)
     await db.commit()
     _emit_parent_terminal_status(run)
+    # ADR-0070 D4：sequence 与 fallback 相互独立并行评估。
     await trigger_next_plan(run, db, respect_settle=True)
+    await trigger_fallback_plan(run, db, respect_settle=True)
     if should_trigger_dedup(run.status):
         await enqueue_dedup_terminal_async(run.id)
     # ADR-0052 D4：副作用块完整走完 → 置 'done'（独立提交）。崩溃窗口
@@ -325,7 +330,10 @@ def finalize_parent_run_sync(
     """Sync counterpart of ``finalize_parent_run_async`` (#986)."""
     if not applied:
         return
-    from backend.services.plan_chain_trigger import trigger_next_plan_sync
+    from backend.services.plan_chain_trigger import (
+        trigger_fallback_plan_sync,
+        trigger_next_plan_sync,
+    )
     from backend.services.dedup_scan import (
         should_trigger_dedup,
         enqueue_dedup_terminal_sync,
@@ -334,7 +342,9 @@ def finalize_parent_run_sync(
     announce_parent_terminal(run, no_jobs=no_jobs)
     db.commit()
     _emit_parent_terminal_status(run)
+    # ADR-0070 D4：sequence 与 fallback 相互独立并行评估。
     trigger_next_plan_sync(run, db, respect_settle=True)
+    trigger_fallback_plan_sync(run, db, respect_settle=True)
     if should_trigger_dedup(run.status):
         enqueue_dedup_terminal_sync(run.id)
     # ADR-0052 D4：同 async 版——走完置 'done'，崩溃窗口留给补偿重放。
