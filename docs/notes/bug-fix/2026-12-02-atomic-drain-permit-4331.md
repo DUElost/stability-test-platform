@@ -1,5 +1,8 @@
 # Agent Note: 修复 `atomic_commit` 在 `ordinary_abort_drain` 真实 `device_id` 路径下被 `_poll_wait_guard` 与 `_run_step_with_retry` 误杀（#4331）
 
+Status: implemented
+Class: bug-fix
+
 - **日期**：2026-12-02
 - **关联**：Refs #4331, Refs #4206
 

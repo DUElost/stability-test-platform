@@ -12,6 +12,22 @@ from backend.agent.operation_scheduler import OperationScheduler
 from backend.agent.pipeline_engine import PipelineEngine, StepResult
 
 
+def _patch_advancing_clock(monkeypatch, mod, *, start: float = 1_000_000.0):
+    """Advance fake clock whenever time.sleep is stubbed (#3202)."""
+    state = {"now": start}
+
+    def fake_time() -> float:
+        return state["now"]
+
+    def fake_sleep(seconds: float) -> None:
+        state["now"] += float(seconds)
+
+    monkeypatch.setattr(mod.time, "time", fake_time)
+    monkeypatch.setattr(mod.time, "monotonic", fake_time)
+    monkeypatch.setattr(mod.time, "sleep", fake_sleep)
+    return state
+
+
 def _make_engine(*, device_id: int = 1985, scheduler: OperationScheduler | None = None, **kwargs) -> PipelineEngine:
     """Create a PipelineEngine with a real integer device_id and real OperationScheduler."""
     mq = MagicMock()
@@ -104,7 +120,7 @@ class TestAtomicDrainPermit4331:
 
     def test_mixed_plan_oobe_skip_retry_succeeds_during_ordinary_abort_drain(self, monkeypatch):
         """Positive 2: mixed plan with oobe_skip retry=1 fails once, retries, and completes group."""
-        monkeypatch.setattr(pipeline_engine.time, "sleep", lambda _s: None)
+        _patch_advancing_clock(monkeypatch, pipeline_engine)
         engine = _make_engine()
         gate = _grant_critical_section(engine, "req-4331-p2")
         engine._footprint_families.add("power-cycle")
@@ -184,7 +200,7 @@ class TestAtomicDrainPermit4331:
 
     def test_deferred_return_check_and_oobe_skip_pass_permit_under_ordinary_abort(self, monkeypatch):
         """Positive 3 (defer_prefix > 0): _return_check=True and oobe_skip pass permit & retry."""
-        monkeypatch.setattr(pipeline_engine.time, "sleep", lambda _s: None)
+        _patch_advancing_clock(monkeypatch, pipeline_engine)
         engine = _make_engine()
         gate = _grant_critical_section(engine, "req-4331-p3")
         calls: list[tuple[str, str]] = []
