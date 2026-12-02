@@ -279,3 +279,80 @@ class TestOperationScheduler:
         p1.release()
         p2.release()
         p3.release()
+
+    def test_on_poll_preserves_fifo_order_across_poll_ticks(self):
+        """#4276 Direction C: poll wakes must keep the waiter's FIFO slot."""
+        s = OperationScheduler(max_concurrent=1)
+        holder = s.acquire(10)
+
+        order: list[int] = []
+        poll_hits = {"20": 0}
+        twenty_polled = threading.Event()
+        thirty_queued = threading.Event()
+        forty_queued = threading.Event()
+
+        def wait_20():
+            def on_poll():
+                poll_hits["20"] += 1
+                if poll_hits["20"] >= 2:
+                    twenty_polled.set()
+
+            p = s.acquire(20, poll_interval=0.02, on_poll=on_poll)
+            order.append(20)
+            p.release()
+
+        def wait_30():
+            p = s.acquire(30, poll_interval=0.02, on_poll=lambda: None)
+            order.append(30)
+            p.release()
+
+        def wait_40():
+            p = s.acquire(40, poll_interval=0.02, on_poll=lambda: None)
+            order.append(40)
+            p.release()
+
+        t20 = threading.Thread(target=wait_20)
+        t20.start()
+        _wait_until(lambda: 20 in s.waiting_devices, what="设备 20 先入队")
+        assert twenty_polled.wait(timeout=2)
+
+        t30 = threading.Thread(target=wait_30)
+        t30.start()
+        _wait_until(lambda: 30 in s.waiting_devices, what="设备 30 随后入队")
+        thirty_queued.set()
+
+        t40 = threading.Thread(target=wait_40)
+        t40.start()
+        _wait_until(lambda: 40 in s.waiting_devices, what="设备 40 最后入队")
+        forty_queued.set()
+
+        assert s.waiting_devices == [20, 30, 40]
+        holder.release()
+        for t in (t20, t30, t40):
+            t.join(timeout=3)
+            assert not t.is_alive()
+        assert order == [20, 30, 40]
+
+    def test_on_poll_exception_removes_waiter_without_leaking_slot(self):
+        class _StopPoll(Exception):
+            pass
+
+        s = OperationScheduler(max_concurrent=1)
+        holder = s.acquire(1)
+        seen = []
+
+        def waiter():
+            try:
+                s.acquire(2, poll_interval=0.02, on_poll=lambda: (_ for _ in ()).throw(_StopPoll()))
+            except _StopPoll:
+                seen.append("stopped")
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        t.join(timeout=2)
+        assert not t.is_alive()
+        assert seen == ["stopped"]
+        assert s.waiting_devices == []
+        assert s.held == 1
+        holder.release()
+        assert s.held == 0

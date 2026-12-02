@@ -94,6 +94,7 @@ import {
   type PlanExecuteDraftV2,
 } from '@/components/execution/plan-execute/types';
 import { hostLabel } from '@/utils/hostDisplay';
+import { formatAtomicProtectionLost } from './atomicProtectionLost';
 
 type DeviceSummary = ReadinessDevice;
 
@@ -791,7 +792,8 @@ export default function PlanExecutePage() {
       toast.info('预览已生成，请核对驾驶舱后再次确认发起');
     } catch (err: unknown) {
       if (generation !== previewGenerationRef.current) return;
-      toast.error(err instanceof Error ? err.message : '预览失败');
+      const atomicMessage = err instanceof ApiError ? formatAtomicProtectionLost(err) : null;
+      toast.error(atomicMessage ?? (err instanceof Error ? err.message : '预览失败'));
     } finally {
       setPreviewing(false);
     }
@@ -819,7 +821,10 @@ export default function PlanExecutePage() {
       navigate(`/execution/plan-runs/${run.id}`);
     } catch (err: unknown) {
       const apiError = err instanceof ApiError ? err : null;
-      if (apiError?.code === 'PLAN_CONFIRMATION_CHANGED') {
+      const atomicMessage = apiError ? formatAtomicProtectionLost(apiError) : null;
+      if (atomicMessage) {
+        toast.error(atomicMessage);
+      } else if (apiError?.code === 'PLAN_CONFIRMATION_CHANGED') {
         setPreview(null);
         setConfirmationStale(true);
         toast.error(apiError.message || '计划配置已变化，请重新预览并确认');

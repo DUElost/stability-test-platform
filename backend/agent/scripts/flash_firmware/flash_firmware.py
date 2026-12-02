@@ -1,5 +1,24 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
+v1.4.7（2026-12-01 / #4206 B12 U6 / ADR-0065，因上游 #4267 B13-U4 已先合入 1.4.6 而顺延）：
+  - 接入 UDS `critical_section_guard` 握手（`capabilities.json` 声明
+    `critical_section_guard` + `min_critical_section_seconds=300` +
+    `default_max_critical_section_seconds=3600`，**不**把 `atomic_commit` 写入
+    `requires_agent_capabilities`，D5.6）；
+  - 当 `STP_CRITICAL_SECTION_REQUIRED=1` 时，在持主机锁之后、邻口门控（`authorized=0`）
+    与首次 `adb reboot` / VBUS 切电 / `flashtool` 写入之前阻塞 `enter`；被拒或
+    通道异常零硬件写操作 fail-closed；烧写与必要校验完成后 best-effort 发 UDS `exit`
+    （UDS `OSError` 仅打 warning、不抛异常、不跳过 `_settle_lock()`）。无 `REQUIRED=1`
+    时按旧兼容路径继续。
+
+v1.4.6（2026-11-30 / #4212 B13-U4 / ADR-0066 D4.5 / ADR-0063 D3.11 增补）：
+  - 在 `trigger_mode=vbus_cycle` 取锁后、首次 `usb-power off` 之前，增加本机
+    `usb_net` 残留切电前复核（不影响正常在线 ADB `0e8d:201c` 路径）：
+    ① 调用 `stp-agent-priv usbnet-status` 核验目标槽位物理口与设备序列号在宿主
+       网桥无残留绑定；② 若设备为 ADB `device` 态且 `sys.usb.state` 仍含
+       `rndis`/`ncm`，在 `adb reboot -p` 之前先 `svc usb setFunctions` 切回纯
+       `adb` 并回读确认，失败则立即止损不切电。
+
 v1.4.4（2026-11-23 / #4086 U4 / ADR-0064 D4）：接入 Agent L1 `ensure_firmware`
 （profile=`mtk`）。四段次序：① 零设备访问启动自检 `FIRMWARE_CACHE_API_VERSION==1`；
 ② 保留固件目标解析、V5/V6、`skip_if_current`、取锁前遗留门控恢复（不改 ADR-0063
@@ -424,11 +443,119 @@ import os
 import platform
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from typing import Optional
 
+# Keep in sync with capabilities.json min_critical_section_seconds.
+_MIN_CRITICAL_SECTION_SECONDS = 300
+
+
+class CriticalSectionDenied(RuntimeError):
+    """Raised when a required critical-section enter fails closed."""
+
+    def __init__(self, reason: str, *, request_id: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.request_id = request_id
+
+
+def _cs_request_enter(
+    *,
+    min_critical_section_seconds: int,
+    step_key: str = "",
+    step_timeout_seconds: Optional[int] = None,
+    request_id: Optional[str] = None,
+    timeout_seconds: float = 45.0,
+) -> Optional[str]:
+    """Blocking UDS enter when REQUIRED=1; no-op otherwise (ADR-0065 D5.6).
+
+    Enter reuses Agent ``script_client_request_enter`` (lazy import, same
+    pattern as ``_load_firmware_cache_api``). No ``__file__`` / sibling module.
+    """
+    if os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return None
+    rid = (request_id or "").strip() or str(uuid.uuid4())
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        raise CriticalSectionDenied("missing_sock", request_id=rid)
+    try:
+        from agent.critical_section import script_client_request_enter  # type: ignore
+    except Exception:
+        try:
+            from backend.agent.critical_section import (  # type: ignore
+                script_client_request_enter,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed
+            raise CriticalSectionDenied(
+                f"import_failed:{type(exc).__name__}", request_id=rid,
+            ) from exc
+    try:
+        msg = script_client_request_enter(
+            sock_path,
+            request_id=rid,
+            min_critical_section_seconds=int(min_critical_section_seconds),
+            step_key=step_key or "",
+            step_timeout_seconds=step_timeout_seconds,
+            timeout_seconds=float(timeout_seconds),
+        )
+    except OSError as exc:
+        raise CriticalSectionDenied(f"connect_failed:{exc}", request_id=rid) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise CriticalSectionDenied(f"socket_error:{exc}", request_id=rid) from exc
+    if not isinstance(msg, dict):
+        raise CriticalSectionDenied("bad_json_type", request_id=rid)
+    if msg.get("op") == "grant" and str(msg.get("request_id") or "") == rid:
+        return rid
+    raise CriticalSectionDenied(
+        str(msg.get("reason") or msg.get("op") or "deny"), request_id=rid,
+    )
+
+
+def _cs_request_exit(
+    request_id: Optional[str], *, timeout_seconds: float = 10.0,
+) -> None:
+    """Best-effort UDS ``op=exit``; never raises to invert a successful flash."""
+    if not request_id or os.environ.get("STP_CRITICAL_SECTION_REQUIRED") != "1":
+        return
+    sock_path = (os.environ.get("STP_CRITICAL_SECTION_SOCK") or "").strip()
+    if not sock_path:
+        return
+    conn: Optional[socket.socket] = None
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(float(timeout_seconds))
+        conn.connect(sock_path)
+        conn.sendall(
+            (
+                json.dumps({"op": "exit", "request_id": request_id}, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+        )
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
+        try:
+            sys.stderr.write(
+                f"WARNING: critical_section exit failed (request_id={request_id}): {exc}\n"
+            )
+            sys.stderr.flush()
+        except OSError:
+            pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 _PASS_TOKENS = (
     "All command exec done",
@@ -2658,6 +2785,105 @@ def _vbus_adb_power_off(serial: str, adb_path: str, gate_port: str, timeout: int
     return report
 
 
+def _vbus_check_usbnet_clear(
+    serial: str,
+    target_port: str,
+    adb_path: str,
+    *,
+    needs_adb_poweroff: bool,
+    usbnet_unverified: bool = False,
+) -> "tuple[bool, dict, str | None]":
+    """ADR-0063 D3.11 / ADR-0066 D4.5: pre-power-off host bridge & device gadget check.
+
+    Runs inside host flash lock before ``adb reboot -p`` / ``usb-power off``:
+    1) Check ``stp-agent-priv usbnet-status`` has zero active binding matching
+       ``target_port`` or ``serial`` (unless host disables usb_net).
+    2) For ADB ``device`` targets, read ``sys.usb.state``; if ``rndis``/``ncm``
+       remains, reset ``svc usb setFunctions`` to pure ``adb`` and read back
+       confirmation before powering off. Normal ``0e8d:201c`` (``adb``) paths
+       are never mutated.
+    """
+    info: dict = {"checked": True, "usbnet_unverified": bool(usbnet_unverified)}
+    try:
+        argv = (
+            [_PRIV_WRAPPER, "usbnet-status"]
+            if os.geteuid() == 0
+            else ["sudo", "-n", _PRIV_WRAPPER, "usbnet-status"]
+        )
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = None
+        info["host_status_error"] = str(exc)[:160]
+        if usbnet_unverified:
+            return False, info, (
+                f"usbnet-status failed during unverified usb_net preflight: {info['host_status_error']}"
+            )
+
+    if proc is not None:
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0 and stdout.startswith("{"):
+            try:
+                status_doc = json.loads(stdout)
+            except ValueError:
+                status_doc = None
+            if isinstance(status_doc, dict):
+                for binding in status_doc.get("active_bindings") or []:
+                    if not isinstance(binding, dict):
+                        continue
+                    if (
+                        (target_port and binding.get("usb_devpath") == target_port)
+                        or (serial and binding.get("device_serial") == serial)
+                    ):
+                        info["residual_binding"] = binding
+                        return False, info, (
+                            f"host bridge still has active usb_net binding for "
+                            f"{serial} at {target_port}; refusing vbus power-off"
+                        )
+                info["host_bridge_clear"] = True
+            elif usbnet_unverified:
+                info["host_status_error"] = "invalid usbnet-status JSON output"
+                return False, info, "invalid usbnet-status JSON during unverified preflight"
+        else:
+            disabled_or_missing = (
+                "STP_USBNET_DISABLED" in stderr
+                or "STP_USBNET_DISABLED" in stdout
+                or "invalid choice" in stderr
+            )
+            info["host_status_rc"] = proc.returncode
+            if disabled_or_missing:
+                info["host_bridge_clear"] = True
+            elif usbnet_unverified:
+                info["host_status_error"] = stderr or stdout or f"rc={proc.returncode}"
+                return False, info, (
+                    f"usbnet-status check failed (rc={proc.returncode}): "
+                    f"{info['host_status_error']}"
+                )
+
+    if needs_adb_poweroff:
+        usb_state = (_adb_getprop("sys.usb.state", adb_path, serial, timeout=6) or "").strip().lower()
+        info["initial_usb_state"] = usb_state or None
+        if "rndis" in usb_state or "ncm" in usb_state:
+            rc, err_txt = _adb_shell_rc(serial, adb_path, ["svc", "usb", "setFunctions"], timeout=10)
+            info["reset_functions_rc"] = rc
+            if rc != 0:
+                return False, info, (
+                    f"failed to clear usb_net gadget on {serial} before power-off: {err_txt}"
+                )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if _adb_device_state(serial, adb_path) == "device":
+                    break
+                time.sleep(0.5)
+            after_state = (_adb_getprop("sys.usb.state", adb_path, serial, timeout=6) or "").strip().lower()
+            info["after_usb_state"] = after_state or None
+            if after_state != "adb":
+                return False, info, (
+                    f"device {serial} sys.usb.state={after_state!r} did not revert to pure adb before power-off"
+                )
+    return True, info, None
+
+
 def _priv_has_usb_power() -> bool:
     """wrapper `capabilities` 是否同时列出 usb-power 与 usb-power/expect-slot。
 
@@ -3296,7 +3522,7 @@ def main() -> None:
             return
         lock_acquired_at = time.time()
 
-        # ── v1.3.0：门控（必须在 adb reboot 之前反查目标口——BROM 态无 serial）
+        # ── v1.3.0：目标口只读反查（必须在 adb reboot 之前；BROM 态无 serial）
         # v1.3.20：目标口优先取身份判定结果；判定已跑过（V6）时不再二次反查，
         # 避免"判定用一个口、门控用另一个口"的两条真相。
         target_port = identity_port
@@ -3304,21 +3530,14 @@ def main() -> None:
             # 显式传 base：默认参数在定义时绑定，不传就吃不到运行期的基址
             target_port = _port_for_serial(serial, _SYSFS_USB_BASE)
         initial_gate_pids = _BROM_GATE_PIDS if gate_pid_scope == "brom" else None
-        if gate_other_mtk:
-            gating = _gate_other_mtk(target_port, base=_SYSFS_USB_BASE,
-                                     hold_pids=initial_gate_pids)
-        else:
-            gating = {"hidden": [], "errors": {},
-                      "skipped_reason": "disabled by params",
-                      "target_port": target_port}
-        _emit_progress(seq, stage="gating", result=json.dumps(
-            {"hidden": gating.get("hidden", []),
-             "skipped_reason": gating.get("skipped_reason"),
-             "target_port": gating.get("target_port")},
-            ensure_ascii=False))
-        hidden_ports: list = list(gating.get("hidden", []))
-        if hidden_ports:
-            _persist_gated_ports(hidden_ports)
+        gating: dict = {
+            "hidden": [],
+            "errors": {},
+            "skipped_reason": "pending critical section enter",
+            "target_port": target_port,
+        }
+        hidden_ports: list = []
+        gating_executed = False
 
         # require_binding ⇒ 目标口非空：这一点在**抢锁之前**的身份判定里已经是硬
         # 判据（判不出即 fail-closed），这里不再重复检查——在锁内 return 会漏结算。
@@ -3390,8 +3609,11 @@ def main() -> None:
                 vbus_report["isolated"] = echo_ok
 
         def _settle_restore() -> None:
-            gating["restore"] = _restore_gated({"hidden": hidden_ports}, _SYSFS_USB_BASE)
-            _clear_gated_state()
+            if gating_executed:
+                gating["restore"] = _restore_gated({"hidden": hidden_ports}, _SYSFS_USB_BASE)
+                _clear_gated_state()
+            else:
+                gating["restore"] = {"restored": [], "errors": {}}
 
         def _settle_release() -> None:
             settle_done.add("release")  # 先置位：释放锁不重入
@@ -3416,8 +3638,81 @@ def main() -> None:
 
         _install_termination_cleanup(_settle_on_signal)
 
+        # ADR-0065: enter AFTER host lock, BEFORE neighbor USB gating (authorized=0)
+        # and BEFORE first irreversible reboot / VBUS power cycle / flashtool write.
+        cs_rid: Optional[str] = None
         try:
+            cs_rid = _cs_request_enter(
+                min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                step_key="flash_firmware",
+            )
+        except CriticalSectionDenied as exc:
+            _settle_lock()
+            _output(
+                False,
+                error_message=f"critical_section_enter_denied:{exc.reason}",
+                metrics={
+                    "route": route,
+                    "version_check": version_check,
+                    "env_precheck": env_precheck,
+                    "gating": gating,
+                    "trigger_mode": trigger_mode,
+                    "firmware_cache": fw_cache_metrics,
+                },
+            )
+            return
+        _emit_progress(
+            seq,
+            stage="critical-section-enter",
+            granted=cs_rid is not None,
+            request_id=cs_rid or "",
+        )
+
+        try:
+            gating_executed = True
+            if gate_other_mtk:
+                gating_result = _gate_other_mtk(
+                    target_port, base=_SYSFS_USB_BASE, hold_pids=initial_gate_pids,
+                )
+            else:
+                gating_result = {
+                    "hidden": [],
+                    "errors": {},
+                    "skipped_reason": "disabled by params",
+                    "target_port": target_port,
+                }
+            gating.clear()
+            gating.update(gating_result)
+            _emit_progress(seq, stage="gating", result=json.dumps(
+                {"hidden": gating.get("hidden", []),
+                 "skipped_reason": gating.get("skipped_reason"),
+                 "target_port": gating.get("target_port")},
+                ensure_ascii=False))
+            hidden_ports[:] = list(gating.get("hidden", []))
+            if hidden_ports:
+                _persist_gated_ports(hidden_ports)
+
             for attempt in range(1, max_attempts + 1):
+                if vbus and attempt == 1:
+                    usbnet_unverified = _as_bool(
+                        _param_or_env(args, "usbnet_unverified", "STP_USBNET_RETURN_UNVERIFIED", ""),
+                        default=False,
+                    )
+                    un_ok, un_info, un_err = _vbus_check_usbnet_clear(
+                        serial,
+                        target_port,
+                        adb_path,
+                        needs_adb_poweroff=needs_adb_poweroff,
+                        usbnet_unverified=usbnet_unverified,
+                    )
+                    identity["usbnet_precheck"] = un_info
+                    vbus_report["stages"]["usbnet_precheck"] = un_info
+                    _emit_progress(seq, stage="vbus-usbnet-precheck", ok=un_ok)
+                    if not un_ok:
+                        attempts_report.append({"attempt": attempt,
+                                                "outcome": "vbus-usbnet-residual"})
+                        final_error = ("vbus-usbnet-residual", un_err or "usb_net residual check failed")
+                        break
                 if vbus and attempt == 1 and needs_adb_poweroff:
                     poweroff = _vbus_adb_power_off(
                         serial, adb_path, target_port,
@@ -3760,12 +4055,20 @@ def main() -> None:
                     break
 
         except Exception:
-            _settle_lock()  # 异常兜底：不能把邻机留在 authorized=0 的隐藏态
+            try:
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
+            finally:
+                _settle_lock()  # 异常兜底：不能把邻机留在 authorized=0 的隐藏态
             raise
 
         if not verdict_ok:
             kind, detail = final_error
-            _settle_lock()
+            try:
+                if cs_rid is not None:
+                    _cs_request_exit(cs_rid)
+            finally:
+                _settle_lock()
             # v1.3.14（#1591）：失败后尝试恢复设备态（避免停在 BROM → USB 死态）
             # v1.4.0：vbus 已在结算里断电隔离，adb reboot 对断电设备没有意义。
             if vbus:
@@ -3793,6 +4096,7 @@ def main() -> None:
                              "pre_reboot": pre_reboot,
                              "stdout_tail": final_output[-1500:],
                              "trigger_mode": trigger_mode,
+                             "critical_section_request_id": cs_rid,
                              **({"vbus": vbus_report} if vbus else {}),
                              "duration_seconds":
                                  round(time.time() - started_at, 2)})
@@ -3812,7 +4116,11 @@ def main() -> None:
                 vbus_success = verify_ok and verdict_ok and final_rc == 0
                 _emit_progress(seq, stage="done")
             except Exception:
-                _settle_lock()
+                try:
+                    if cs_rid is not None:
+                        _cs_request_exit(cs_rid)
+                finally:
+                    _settle_lock()
                 raise
             vbus_keep_power = vbus_success
         else:
@@ -3860,9 +4168,16 @@ def main() -> None:
         # v1.3.8：门控保持计数并入 gating（诊断：重枚举逃逸被压制的轮次）
         gating["regate_count"] = regate_count
 
+        # Hardware flash + necessary post-burn verify done → best-effort exit.
+        # Must not invert an already-successful burn if the exit socket is gone.
         # v1.3.4 核心改动点：核验完成后才结算锁。此刻自己的手机已稳定
         # （adb 回归或确认卡死），下一任持锁者的门控/扫描不会撞上可捕获态。
-        _settle_lock()
+        try:
+            if cs_rid is not None:
+                _cs_request_exit(cs_rid)
+                _emit_progress(seq, stage="critical-section-exit", request_id=cs_rid)
+        finally:
+            _settle_lock()
 
         stdout = final_output
         stderr = ""
@@ -3901,8 +4216,10 @@ def main() -> None:
             "boot_stable": boot_stable_report,
             # ── v1.4.0 ──
             "trigger_mode": trigger_mode,
-            # ── v1.4.5 / ADR-0064 D4 ──
+            # ── v1.4.4 / ADR-0064 D4 ──
             "firmware_cache": fw_cache_metrics,
+            # ── v1.4.5 / ADR-0065 ──
+            "critical_section_request_id": cs_rid,
         }
         if vbus:
             metrics["vbus"] = vbus_report

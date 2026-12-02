@@ -19,6 +19,7 @@ from .recovery_executor import trigger_recovery_sync_on_device_reconnect
 from .scan_runner import ScanRunner
 from .self_heal_coordinator import ClaimPauseGate, SelfHealCoordinator
 from .upload_manager import UploadManager
+from .usb_net_manager import UsbNetRuntimeCoordinator
 
 try:
     from .version_info import read_artifact_digest
@@ -114,6 +115,11 @@ def build_heartbeat_thread(
     debt_consumer = ReturnDebtConsumer(api_url=api_url, adb_path=adb_path,
         script_registry=script_registry, local_db=local_db,
         get_scheduler=_get_scheduler, is_active=_device_active, engine_factory=PipelineEngine)
+    usbnet_coordinator = UsbNetRuntimeCoordinator(
+        api_url=api_url,
+        host_id=host_id,
+        adb_path=adb_path,
+    )
 
     def _on_devices_reconnected(serials: Any) -> bool:
         debt_consumer.reconnected(serials)
@@ -176,5 +182,7 @@ def build_heartbeat_thread(
         on_log_rate_limit=mq_producer.set_log_rate_limit,
         on_return_state=debt_consumer.receive,
         self_heal_coordinator=self_heal_coordinator,
+        get_usbnet_heartbeat_fields=usbnet_coordinator.collect_heartbeat_payload,
+        on_usbnet_response=usbnet_coordinator.handle_heartbeat_response,
     )
     return heartbeat

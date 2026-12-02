@@ -54,6 +54,7 @@ from backend.services.plan_confirmation import (
 from backend.services.plan_dispatcher_sync import (
     PlanDispatchError,
     _fetch_script_metadata,
+    assert_atomic_protection_gate,
     initial_dispatch_state,
     prepare_plan_run,
     preview_plan_dispatch_sync,
@@ -1643,6 +1644,8 @@ def preview_plan_run(
     )
     require_network_pool_matches_plan(db, plan_id, pool_id, alias_name=alias_name)
     try:
+        # B12-U11：HTTP 接线钉子——preview 不经 prepare，必须显式调用共享闸。
+        assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         preview = preview_plan_dispatch_sync(
             plan_id=plan_id,
             device_ids=payload.device_ids,
@@ -1695,6 +1698,8 @@ def run_plan(
             run_context["wifi_pool_id"] = pool_id
 
     try:
+        # B12-U11：HTTP 接线钉子——与 preview 对称显式调用；prepare 内亦挂同一闸。
+        assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         pr = prepare_plan_run(
             plan_id=plan_id,
             device_ids=payload.device_ids,

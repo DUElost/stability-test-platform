@@ -1776,6 +1776,13 @@ export interface PipelineStep {
    * 已配好的停滞钟静默清成 NULL。
    */
   stall_seconds?: number | null;
+  /**
+   * 原子组名（B12 / ADR-0065）：刷机临界区步骤经模板/保存链路往返时必须原样
+   * 透传；缺失即「未配置」，编辑器不得静默丢弃已配置的组名。
+   */
+  atomic_group?: string | null;
+  /** 该步骤是否不计入原子组履约判定（delivery 凭证）。 */
+  skip_satisfies_delivery?: boolean;
   retry?: number;
   enabled?: boolean;
 }
@@ -1847,6 +1854,10 @@ export interface PlanStep {
   stall_seconds?: number | null;
   /** 步骤级 params（#508）：执行时覆盖脚本版本 default_params。null/缺省 = 纯默认。 */
   params?: Record<string, unknown> | null;
+  /** 原子组名（B12 / ADR-0065）：后端返回必须透传进编辑器 lifecycle，否则保存会静默清组。 */
+  atomic_group?: string | null;
+  /** 是否不计入原子组履约判定（delivery 凭证）。 */
+  skip_satisfies_delivery?: boolean;
   retry: number;
   enabled: boolean;
 }
@@ -1861,6 +1872,10 @@ export interface PlanStepCreate {
   stall_seconds?: number | null;
   /** 步骤级 params（#508）：执行时覆盖脚本版本 default_params。 */
   params?: Record<string, unknown> | null;
+  /** 原子组名（B12 / ADR-0065）：未配置时省略该键，与后端「未写=未配置」语义一致。 */
+  atomic_group?: string | null;
+  /** 是否不计入原子组履约判定（delivery 凭证）。 */
+  skip_satisfies_delivery?: boolean;
   retry?: number;
   enabled?: boolean;
 }

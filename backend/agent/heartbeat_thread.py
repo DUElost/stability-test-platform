@@ -19,6 +19,7 @@ from .jitter import jittered_interval
 from .kernel_usb_faults import KernelUsbWatch
 from .mount_health_probe import MountHealthProbe, normalize_mount_point
 from .outbound_guard import OutboundDispatchGate, bind_heartbeat_stale_check
+from .usb_net_manager import scan_usb_devpaths_by_serial
 from .usb_power_slots import read_usb_power_presence
 from .settings import get_heartbeat_settings
 from .startup_guards import single_instance_guard_degraded
@@ -75,6 +76,8 @@ class HeartbeatThread:
         on_log_rate_limit: Optional[Callable[[Optional[int]], None]] = None,
         on_return_state: Optional[Callable[[Optional[dict], List[dict]], None]] = None,
         self_heal_coordinator: Optional[Any] = None,
+        get_usbnet_heartbeat_fields: Optional[Callable[[], Dict[str, Any]]] = None,
+        on_usbnet_response: Optional[Callable[[Optional[dict], List[dict]], None]] = None,
     ):
         self._api_url = api_url
         self._host_id = host_id
@@ -104,6 +107,8 @@ class HeartbeatThread:
         self._on_log_rate_limit = on_log_rate_limit
         self._on_return_state = on_return_state
         self._self_heal_coordinator = self_heal_coordinator
+        self._get_usbnet_heartbeat_fields = get_usbnet_heartbeat_fields
+        self._on_usbnet_response = on_usbnet_response
         # Late-bound by main after OperationScheduler is constructed.
         self._get_operation_stats: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         self._stop_event = threading.Event()
@@ -623,10 +628,12 @@ class HeartbeatThread:
             self._disk_due_count = self._maybe_sample_disk(discovered, heartbeat_settings)
             if self._disk_due_count and self._tick_phases is not None:
                 self._tick_phases["disk_sample"] = time.monotonic() - disk_started
+            usb_devpaths = scan_usb_devpaths_by_serial()
             for idx, dev in enumerate(discovered):
                 info = infos[idx]
                 discovered_serials.add(dev["serial"])
                 disk = self._disk_by_serial.get(dev["serial"]) or {}
+                usb_devpath = usb_devpaths.get(dev["serial"])
                 device_data = {
                     "serial": dev["serial"],
                     "model": dev.get("model"),
@@ -644,6 +651,8 @@ class HeartbeatThread:
                     "disk_total": disk.get("disk_total"),
                     "disk_used": disk.get("disk_used"),
                 }
+                if usb_devpath:
+                    device_data["usb_devpath"] = usb_devpath
                 devices_list.append(device_data)
                 previous_connected = self._last_adb_connected_by_serial.get(dev["serial"])
                 current_connected = bool(info.get("adb_connected", False))
@@ -950,6 +959,13 @@ class HeartbeatThread:
                     with self._mount_points_lock:
                         if mount_gen != self._mount_points_generation:
                             continue
+                    usbnet_fields: Dict[str, Any] = {}
+                    if self._get_usbnet_heartbeat_fields is not None:
+                        try:
+                            usbnet_fields = dict(self._get_usbnet_heartbeat_fields() or {})
+                        except Exception as exc:
+                            logger.debug("usbnet_heartbeat_probe_failed: %s", exc)
+                    hb_caps = usbnet_fields.get("capabilities") or AGENT_CAPABILITIES
                     response = send_heartbeat(
                         self._api_url,
                         self._host_id,
@@ -966,7 +982,11 @@ class HeartbeatThread:
                         agent_artifact_digest=artifact_digest,
                         system_stats=system_stats,
                         mount_status=mount_status,
-                        capabilities=AGENT_CAPABILITIES,
+                        capabilities=hb_caps,
+                        usbnet_max_devices=usbnet_fields.get("usbnet_max_devices"),
+                        usbnet_min_allowed_iat_by_egress=usbnet_fields.get(
+                            "usbnet_min_allowed_iat_by_egress"
+                        ),
                     )
             with self._mount_points_lock:
                 if mount_gen != self._mount_points_generation:
@@ -1033,6 +1053,12 @@ class HeartbeatThread:
                 self._on_return_state(response, devices_list)
             except Exception:
                 logger.exception("return_state_callback_failed")
+
+        if self._on_usbnet_response is not None:
+            try:
+                self._on_usbnet_response(response, devices_list)
+            except Exception:
+                logger.exception("usbnet_response_callback_failed")
 
         if response and self._pending_reconnected_serials and self._on_devices_reconnected:
             serials = list(self._pending_reconnected_serials)

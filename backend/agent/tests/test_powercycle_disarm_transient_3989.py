@@ -198,6 +198,7 @@ class TestDeviceReturnTransientRetryAndLogging:
     def test_run_init_checks_retries_disarm_once_on_transient_readback(self, monkeypatch, caplog):
         monkeypatch.setitem(device_return.ONBOARDED, "power-cycle", dict(device_return.ONBOARDED["power-cycle"]))
         monkeypatch.delitem(device_return.ONBOARDED, "gpu", raising=False)
+        monkeypatch.delitem(device_return.ONBOARDED, "usb_net", raising=False)
         engine, traces = self._make_init_engine()
         responses = iter(
             [
@@ -242,6 +243,7 @@ class TestDeviceReturnTransientRetryAndLogging:
     def test_run_init_checks_does_not_retry_non_transient_or_loop(self, monkeypatch):
         monkeypatch.setitem(device_return.ONBOARDED, "power-cycle", dict(device_return.ONBOARDED["power-cycle"]))
         monkeypatch.delitem(device_return.ONBOARDED, "gpu", raising=False)
+        monkeypatch.delitem(device_return.ONBOARDED, "usb_net", raising=False)
         engine, _traces = self._make_init_engine()
 
         # Non-transient failure: no extra disarm attempt
