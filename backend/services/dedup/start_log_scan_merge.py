@@ -1,9 +1,9 @@
 """MTK 控制面 merge：包现态 ``start_log_scan -merge_files_list``（ADR-0033 Phase 2 选项 A）。
 
-仅 MTK 分区走本引擎（ADR-0032 v1.2 D11：命令与路径不变）。UNISOC 分区
+仅 MTK 分区走本引擎（ADR-0032 v1.3 D11：命令与路径不变）。UNISOC 分区
 （含 ``CURRENT``）由 ``scan_result_gt_merge.ScanResultGtMergeEngine`` 以已发布
-Scan-Result-GT 的 ``scan_result.py -d`` 归并（同 ADR D11 / ADR-0062 v2.1 D6A）；
-原「两平台同一引擎」（ADR-0032 D3）已废止。
+Scan-Result-GT 的 ``scan_result.py -merge_files_list`` 归并（同 ADR D11 /
+ADR-0062 v2.2 D6A）；原「两平台同一引擎」（ADR-0032 D3）已废止。
 """
 from __future__ import annotations
 
