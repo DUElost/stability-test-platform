@@ -204,6 +204,24 @@ describe('DeviceDetailDrawer — SLA / BUSY 展示', () => {
     expect(screen.getByText('88s')).toBeInTheDocument();
   });
 
+  it('renders 等待刷机通道 when pending_reason is flash_lane (#4276 U4)', () => {
+    render_(
+      <DeviceDetailDrawer
+        device={makeDevice({
+          ui_status: 'pending',
+          job_status: 'PENDING',
+          job_exec_status: 'pending',
+          pending_claim_remaining_seconds: 0,
+          pending_reason: 'flash_lane',
+        })}
+        {...handlers}
+      />,
+    );
+    expect(screen.getByTestId('device-drawer-pending-reason')).toHaveTextContent('等待刷机通道');
+    expect(screen.getByText('排队状态')).toBeInTheDocument();
+    expect(screen.queryByText('认领 SLA 剩余')).not.toBeInTheDocument();
+  });
+
   it('renders BUSY 来源 and 占用 Job when busy_reason is adb_excluded', () => {
     render_(
       <DeviceDetailDrawer

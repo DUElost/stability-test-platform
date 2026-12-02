@@ -157,6 +157,9 @@ function execTooltip(d: DeviceMatrixItem, now: number): string | undefined {
   }
   if (d.status_reason) return d.status_reason;
   if (exec === 'pending') {
+    if (d.pending_reason === 'flash_lane') {
+      return '等待刷机通道（同主机刷机通道串行排队中）';
+    }
     if (d.pending_claim_remaining_seconds != null) {
       return d.pending_claim_remaining_seconds > 0
         ? `等待 Agent 认领；剩余 ${d.pending_claim_remaining_seconds}s`
@@ -412,6 +415,8 @@ function DeviceTable({
                     .join(' · ') || '收尾中'
                 : d.ui_status === 'unknown' && d.grace_remaining_seconds != null
                 ? `grace ${fmtCountdown(d.grace_remaining_seconds)}`
+                : execStatus === 'pending' && d.pending_reason === 'flash_lane'
+                ? '等待刷机通道'
                 : d.ui_status === 'pending' && d.pending_claim_remaining_seconds != null
                 ? `认领 ${fmtCountdown(d.pending_claim_remaining_seconds)}`
                 : d.busy_reason

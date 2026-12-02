@@ -378,6 +378,45 @@ describe('DeviceOverview', () => {
     expect(screen.getByTestId('device-wait-3010')).toHaveTextContent('认领 90s');
   });
 
+  it('shows 等待刷机通道 instead of 认领 0s when pending_reason is flash_lane (#4276 U4)', () => {
+    const data: PlanRunDevicesPayload = {
+      ...fixture,
+      by_status: { all: 1, pending: 1 },
+      devices: [
+        {
+          device_id: 11,
+          device_serial: 'DEV-FLASH-Q',
+          device_model: 'MTK',
+          host_id: 'host-101',
+          job_id: 3011,
+          job_status: 'PENDING',
+          ui_status: 'pending',
+          job_exec_status: 'pending',
+          device_link_status: 'online',
+          current_stage: 'pending',
+          current_step: null,
+          patrol_cycle_count: 0,
+          patrol_success_cycle_count: 0,
+          patrol_failed_cycle_count: 0,
+          current_failure_streak: 0,
+          next_retry_at: null,
+          manual_action: null,
+          log_signal_count: 0,
+          last_heartbeat_at: null,
+          started_at: null,
+          created_at: new Date(Date.now() - 300_000).toISOString(),
+          ended_at: null,
+          pending_claim_remaining_seconds: 0,
+          pending_reason: 'flash_lane',
+        },
+      ],
+    };
+    renderInTableView({ data });
+    expect(screen.getByTestId('device-wait-3011')).toHaveTextContent('等待刷机通道');
+    expect(screen.getByTestId('device-wait-3011')).not.toHaveTextContent('认领');
+    expect(within(screen.getByTestId('device-row-3011')).getAllByTitle(/等待刷机通道/)).toHaveLength(2);
+  });
+
   it('shows finishing kind in wait column; null deadline 不渲染假倒计时 (#4206 U3)', () => {
     const data: PlanRunDevicesPayload = {
       ...fixture,
