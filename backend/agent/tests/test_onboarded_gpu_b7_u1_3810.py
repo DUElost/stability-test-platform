@@ -32,20 +32,21 @@ def _policy(family, entry, combination, **kwargs):
     )
 
 
-@pytest.mark.parametrize("index", range(5))
+@pytest.mark.parametrize("index", range(6))
 def test_powercycle_four_combinations_keep_identity_and_decisions(index):
     combinations = contract.ONBOARDED["power-cycle"]["verified_device_classes"]
-    assert len(combinations) == 5
+    assert len(combinations) == 6
     combination = combinations[index]
     apks = {
         "MLD_LX2": "f275e1f233e3ac7485469406b3e35a2cf58be0fec0d7e9d60184f180db8a2929",
         "MLD_LX3": "582964aff036cb8785248cd3a149cbf73f13f88bddc51a80c8605b458399e977",
         "P532AA": "e88d013db3276b11ffff58fb64ac20f7592ec283a610bc329215fa7f45c9e7ef",
     }
-    expected_version = "1.0.12" if combination["model"] == "P532AA" else "1.0.8"
+    expected_version = combination["script_version"]
+    assert expected_version in ("1.0.8", "1.0.12")
     expected_pkg = (
         "038c47371010b945d0e4aa0e1849c1fa868086e66a858caf05e66d4456d05100"
-        if combination["model"] == "P532AA"
+        if expected_version == "1.0.12"
         else "98cc16f82fa6c56fe24f37151958f4ad3efd2f5983b1bba36f9340d95cd4a557"
     )
     assert combination["autotesttool_apk_sha256"] == apks[combination["model"]]

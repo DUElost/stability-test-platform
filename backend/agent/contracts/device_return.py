@@ -201,6 +201,16 @@ ONBOARDED: dict[str, Any] = {
                 for permission in ("root", "non-root")
             ],
             {
+                "platform": "MTK", "model": "MLD_LX3", "permission_model": "root",
+                "autotesttool_apk_sha256": "582964aff036cb8785248cd3a149cbf73f13f88bddc51a80c8605b458399e977",
+                "script_name": "powercycle_disarm", "script_version": "1.0.12",
+                "package_sha256": "038c47371010b945d0e4aa0e1849c1fa868086e66a858caf05e66d4456d05100",
+                "report_ref": [
+                    "https://github.com/DUElost/stability-test-platform/pull/4290",
+                    "docs/notes/bug-fix/2026-12-01-powercycle-disarm-1012-p532aa-4254.md",
+                ],
+            },
+            {
                 "platform": "UNISOC", "model": "P532AA", "permission_model": "root",
                 "autotesttool_apk_sha256": "e88d013db3276b11ffff58fb64ac20f7592ec283a610bc329215fa7f45c9e7ef",
                 "script_name": "powercycle_disarm", "script_version": "1.0.12",

@@ -270,15 +270,17 @@ class TestOnboardedContract:
         assert "powercycle_disarm" in spec["min_wall_clock_seconds"]
         assert "powercycle_finish" in spec["min_wall_clock_seconds"]
         assert FAMILY_STEPS["power-cycle"]["disarm_onboarded"] == ("powercycle_disarm",)
-        # #3723 §3.8.1 + #4254: four MTK 1.0.8 combinations + UNISOC P532AA 1.0.12.
-        assert len(spec["verified_device_classes"]) == 5
+        # #3723 §3.8.1 + #4254: four MTK 1.0.8 combinations + MLD_LX3/root 1.0.12 + UNISOC P532AA 1.0.12.
+        assert len(spec["verified_device_classes"]) == 6
         assert {(c["platform"], c["model"], c["permission_model"]) for c in spec["verified_device_classes"]} == (
             {("MTK", model, permission) for model in ("MLD_LX2", "MLD_LX3") for permission in ("root", "non-root")}
             | {("UNISOC", "P532AA", "root")}
         )
-        mtk = [c for c in spec["verified_device_classes"] if c["platform"] == "MTK"]
+        mtk_108 = [c for c in spec["verified_device_classes"] if c["platform"] == "MTK" and c["script_version"] == "1.0.8"]
+        mtk_1012 = [c for c in spec["verified_device_classes"] if c["platform"] == "MTK" and c["script_version"] == "1.0.12"]
         unisoc = [c for c in spec["verified_device_classes"] if c["platform"] == "UNISOC"]
-        assert all(c["script_version"] == "1.0.8" and len(c["report_ref"]) == 3 for c in mtk)
+        assert len(mtk_108) == 4 and all(len(c["report_ref"]) == 3 for c in mtk_108)
+        assert len(mtk_1012) == 1 and mtk_1012[0]["model"] == "MLD_LX3" and mtk_1012[0]["permission_model"] == "root"
         assert len(unisoc) == 1 and unisoc[0]["script_version"] == "1.0.12" and len(unisoc[0]["report_ref"]) == 1
 
     def test_min_wall_clock_formulas(self):
