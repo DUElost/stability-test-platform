@@ -696,11 +696,12 @@ def _verify_usb0_real_egress(
         return False, diag, "usb0 network lacks VALIDATED capability (require_validated=true)"
 
     # Bound DNS + HTTP/TCP egress probe (must traverse usb0, not fallback NIC)
+    probe_timeout = max(1, timeout)
     quoted_host = shlex.quote(dns_host)
     rc_dns, out_dns, err_dns = _run_adb(
         adb_path, serial,
-        ["shell", "sh", "-c", f"getent ahosts {quoted_host} || ping -c 1 -W {max(1, timeout)} -I usb0 {quoted_host}"],
-        timeout=timeout + 3,
+        ["shell", f"getent ahosts {quoted_host} || ping -c 1 -W {probe_timeout} -I usb0 {quoted_host}"],
+        timeout=probe_timeout * 2 + 3,
     )
     diag["dns_probe_rc"] = rc_dns
     if rc_dns != 0:
@@ -709,8 +710,8 @@ def _verify_usb0_real_egress(
     quoted_url = shlex.quote(http_url)
     rc_http, out_http, err_http = _run_adb(
         adb_path, serial,
-        ["shell", "sh", "-c", f"curl -fsS --interface usb0 --max-time {max(1, timeout)} {quoted_url} >/dev/null || toybox nc -w {max(1, timeout)} {quoted_host} 443 </dev/null"],
-        timeout=timeout + 3,
+        ["shell", f"curl -fsS --interface usb0 --max-time {probe_timeout} {quoted_url} >/dev/null || toybox nc -4 -z -w {probe_timeout} {quoted_host} 443"],
+        timeout=probe_timeout * 2 + 4,
     )
     diag["egress_probe_rc"] = rc_http
     if rc_http != 0:
@@ -861,6 +862,7 @@ def teardown_usbnet_session(
             readback = "footprint"
             kind = "footprint"
         return {
+            "mode": "disarm",
             "success": both_ok,
             "readback": readback,
             "kind": kind,

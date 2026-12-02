@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from backend.agent import api_client, device_return
+from backend.agent import api_client, device_return, usb_net_manager as um
 from backend.agent.contracts.capabilities import (
     AGENT_CAPABILITIES,
     USB_NET,
@@ -24,6 +24,7 @@ from backend.agent.usb_net_manager import (
     is_egress_in_cooldown,
     probe_usbnet_host_status,
     scan_usb_devpaths_by_serial,
+    teardown_usbnet_session,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -730,6 +731,21 @@ def test_counterexample1_default_wifi_with_other_usb0_rejected_in_egress_setup_a
     assert heal_ledger.get_entry(145)["consecutive_heal_failures"] == 1
 
 
+def _patch_advancing_clock(monkeypatch, mod, *, start: float = 1_000.0):
+    """Advance monotonic/wall clock on sleep so #3202 clock-stub guard passes."""
+    state = {"now": start}
+
+    def fake_clock() -> float:
+        return state["now"]
+
+    def fake_sleep(seconds: float) -> None:
+        state["now"] += float(seconds)
+
+    monkeypatch.setattr(mod.time, "time", fake_clock)
+    monkeypatch.setattr(mod.time, "monotonic", fake_clock)
+    monkeypatch.setattr(mod.time, "sleep", fake_sleep)
+
+
 def test_verify_usb0_egress_rollback_branches_and_wifi_disable_polling(monkeypatch):
     import backend.agent.usb_net_manager as um
 
@@ -777,11 +793,13 @@ def test_verify_usb0_egress_rollback_branches_and_wifi_disable_polling(monkeypat
     assert ok_http is False and diag_http["egress_probe_rc"] == 1
 
     # disable_wifi_on_usb_net=True polling: 1st poll still wifi_default, 2nd poll switched to 102
-    monkeypatch.setattr(um.time, "sleep", lambda *_a: None)
+    _patch_advancing_clock(monkeypatch, um)
     conn_seq = iter([conn_wifi_default, conn_wifi_default, conn_usb0_default, conn_usb0_default])
     wifi_disabled: list[str] = []
+    probe_calls: list[tuple[list[str], int]] = []
 
     def fake_switch(_a, _s, args, timeout=10):
+        probe_calls.append((list(args), timeout))
         cmd = " ".join(args)
         if "svc wifi disable" in cmd:
             wifi_disabled.append(cmd)
@@ -800,6 +818,19 @@ def test_verify_usb0_egress_rollback_branches_and_wifi_disable_polling(monkeypat
     assert ok_sw is True and err_sw is None
     assert len(wifi_disabled) == 1
     assert diag_sw["default_network_id"] == "102"
+
+    dns_calls = [(args, t) for args, t in probe_calls if any("getent ahosts" in a for a in args)]
+    http_calls = [(args, t) for args, t in probe_calls if any("curl -fsS" in a for a in args)]
+    assert len(dns_calls) == 1
+    assert len(dns_calls[0][0]) == 2 and dns_calls[0][0][0] == "shell"
+    assert not dns_calls[0][0][1].startswith("sh -c ")
+    assert len(http_calls) == 1
+    assert len(http_calls[0][0]) == 2 and http_calls[0][0][0] == "shell"
+    assert "toybox nc -4 -z -w 2 " in http_calls[0][0][1]
+    assert http_calls[0][1] >= 8
+
+    reset_agent_settings_caches()
+    assert get_usb_net_settings().stp_usb_net_http_probe_url == "http://connect.rom.miui.com/generate_204"
 
 
 def test_counterexample2_setup_to_teardown_merges_prior_wifi_on_and_restore_branches(
@@ -939,3 +970,34 @@ def test_counterexample2_setup_to_teardown_merges_prior_wifi_on_and_restore_bran
     assert out_off["disarm_result"] == "confirmed"
     assert out_off["evidence"]["wifi_restore_attempted"] is False
     assert out_off["evidence"]["wifi_restore_ok"] is True
+
+
+def test_teardown_usbnet_session_evidence_passes_probe_result_policy(monkeypatch, tmp_path):
+    """teardown_usbnet_session evidence must include mode='disarm' for probe_result_policy."""
+    monkeypatch.setattr(
+        um,
+        "teardown_usbnet_device_side",
+        lambda *_a, **_k: {"ok": True, "device_usb_state": "adb"},
+    )
+    ledger = UsbNetLedger(tmp_path / "usbnet.json")
+    td_ev = teardown_usbnet_session(
+        adb_path="adb",
+        serial="SER42",
+        session_id=42,
+        generation=3,
+        usb_devpath="1-5.1.1",
+        ledger=ledger,
+        priv_runner=lambda args, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": "", "data": {}},
+    )
+    assert td_ev["mode"] == "disarm"
+    policy = probe_result_policy(
+        "usb_net",
+        {"exit_code": 0, "evidence": td_ev},
+        platform="MTK",
+        model="MLD_NX3",
+        script_name="teardown_network",
+        script_version="1.0.0",
+        package_sha256=None,
+        token_valid=True,
+    )
+    assert policy["trusted"] is True and policy["result"] == "confirmed"
