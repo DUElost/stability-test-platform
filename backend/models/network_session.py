@@ -55,6 +55,7 @@ VALID_NETWORK_RELEASE_REASONS = (
     "debt_discharged",
     "manual_released",
     "manual_override",
+    "pre_flash_cleared",
 )
 
 
@@ -69,7 +70,7 @@ class DeviceNetworkSession(Base):
         nullable=False,
     )
     resource_pool_id = Column(
-        Integer, ForeignKey("resource_pool.id"), nullable=False
+        Integer, ForeignKey("resource_pool.id"), nullable=True
     )
     resource_type = Column(String(32), nullable=False)
     egress = Column(
@@ -131,16 +132,26 @@ class DeviceNetworkSession(Base):
 
     __table_args__ = (
         CheckConstraint(
+            "(resource_type = 'wifi' AND resource_pool_id IS NOT NULL) OR "
+            "(resource_type = 'usb_net')",
+            name="ck_device_network_session_pool_by_type",
+        ),
+        CheckConstraint(
             "(lease_id IS NOT NULL AND generation IS NOT NULL) OR ("
             "lease_id IS NULL AND generation IS NULL AND source = 'job' AND ("
             "status = 'RESERVED' OR "
             "(status = 'RELEASED' AND release_reason = 'unclaimed_canceled')"
-            "))",
+            ")) OR ("
+            "lease_id IS NULL AND generation IS NOT NULL AND generation >= 1 "
+            "AND source = 'manual' AND resource_type = 'usb_net'"
+            ")",
             name="ck_device_network_session_lease_binding",
         ),
         CheckConstraint(
-            "(source = 'job' AND job_instance_id IS NOT NULL) OR "
-            "(source = 'manual' AND job_instance_id IS NULL AND expires_at IS NOT NULL)",
+            "(source = 'job' AND job_instance_id IS NOT NULL) OR ("
+            "source = 'manual' AND job_instance_id IS NULL AND "
+            "(resource_type = 'usb_net' OR expires_at IS NOT NULL)"
+            ")",
             name="ck_device_network_session_source_fields",
         ),
         CheckConstraint(

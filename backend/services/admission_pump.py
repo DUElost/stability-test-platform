@@ -57,6 +57,7 @@ from backend.services.plan_dispatcher_sync import (
     _classify_dispatch_devices_sync,
     materialize_jobs_and_allocations,
     materialize_serial_rejected_jobs,
+    resolve_network_dispatch_policy_from_snapshot,
 )
 from backend.services.state_machine import PlanRunStateMachine
 from backend.services.vbus_flash_admission import is_vbus_flash_snapshot
@@ -713,8 +714,14 @@ def admission_transaction(db: Session, run_id: int, attempt_id: str) -> bool:
 
     # Final re-verification of EVERY target device (all-or-nothing admission).
     # #3892 / ADR-0063 D4：vbus 刷机计划只放行 device_offline（判定同源）。
+    network_policy = resolve_network_dispatch_policy_from_snapshot(
+        db, pr.plan_snapshot, pr.run_context,
+    )
     unavailable, device_host_map = _classify_dispatch_devices_sync(
-        db, device_ids, allow_device_offline=is_vbus_flash_snapshot(pr.plan_snapshot),
+        db,
+        device_ids,
+        allow_device_offline=is_vbus_flash_snapshot(pr.plan_snapshot),
+        network_policy=network_policy,
     )
     fatal = [e for e in unavailable if e["reason"] in _FATAL_DISPATCH_REASONS]
     if fatal:
