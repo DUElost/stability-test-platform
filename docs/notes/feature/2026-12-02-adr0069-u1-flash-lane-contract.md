@@ -1,5 +1,8 @@
 # Agent Note: ADR-0069 U1 — 刷机通道共享契约谓词与最小后继范围（#4276）
 
+Status: implemented
+Class: feature
+
 ## Decision
 
 1. 在 `backend/agent/contracts/vbus_flash.py` 新增主机刷机通道核心动作集 `FLASH_LANE_ACTIONS`（覆盖 `script:flash_firmware`、`script:flash_firmware_unisoc`、`script:flash_firmware_unisoc_bsl`）、刷后最小后继动作集 `FLASH_LANE_POST_ACTIONS`（`script:oobe_skip`、`script:ensure_root`、`script:check_device`）及共用谓词 `is_flash_lane_step` / `is_flash_lane_init` / `is_flash_lane_lifecycle` / `is_flash_lane_pipeline`（扫描 `lifecycle.init` 中全部已启用步骤），供后续控制面 U2（`agent_claim.py` / `recycler.py`）与 Agent U3（`PipelineEngine`）单源复用。
