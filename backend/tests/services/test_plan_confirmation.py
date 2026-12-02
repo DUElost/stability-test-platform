@@ -287,6 +287,9 @@ class TestPrepareConfirmation:
         "created_by",
         "updated_at",
         "next_plan_id",
+        "on_fail_plan_id",
+        "fallback_device_scope",
+        "auto_merge_on_fail",
         "project_id",
         "specialty_id",
         "suite_id",
@@ -333,6 +336,15 @@ class TestPrepareConfirmation:
             db_session.add(nxt)
             db_session.flush()
             plan.next_plan_id = nxt.id
+        elif field == "on_fail_plan_id":
+            fail = Plan(name="fail-plan", created_by="tester")
+            db_session.add(fail)
+            db_session.flush()
+            plan.on_fail_plan_id = fail.id
+        elif field == "fallback_device_scope":
+            plan.fallback_device_scope = "all"
+        elif field == "auto_merge_on_fail":
+            plan.auto_merge_on_fail = True
         elif field == "project_id":
             project = TestProject(project_key="u2-proj", display_name="U2")
             db_session.add(project)

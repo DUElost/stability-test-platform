@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,7 +27,7 @@ from backend.core.database import get_db
 from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.agent.contracts import device_return as _device_return_contract
 from backend.models.device_lease import DeviceLease
-from backend.models.enums import LeaseStatus, LeaseType
+from backend.models.enums import FallbackDeviceScope, LeaseStatus, LeaseType
 from backend.models.host import Device
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun
@@ -69,6 +69,8 @@ router = APIRouter(prefix="/api/v1", tags=["plans"])
 # 加它的同时必须把消费方的请求降到 ≤ 本值：此前 `/plans` 无 `le=`，前端
 # `PlanExecutePage` 请求 500 是合法的，加护栏后即成 HTTP 422（#3147）。
 _PLAN_LIST_MAX_LIMIT = 200
+
+FallbackDeviceScopeLiteral = Literal["all", "succeeded_only", "failed_only"]
 
 def _require_plan_owner_or_admin(plan: Plan, user: User) -> None:
     """Plan 写操作鉴权:admin 或 plan 的 created_by 才放行。
@@ -136,6 +138,12 @@ class PlanCreate(BaseModel):
     barrier_max_wait_seconds: Optional[int] = Field(default=None, ge=1)
     auto_archive_interval_seconds: Optional[int] = Field(default=None, ge=1)
     next_plan_id: Optional[int] = None
+    # ADR-0070 / B15 U1：失败兜底链与失败 merge 策略（Schema 内联于本路由文件）。
+    on_fail_plan_id: Optional[int] = None
+    fallback_device_scope: FallbackDeviceScopeLiteral = (
+        FallbackDeviceScope.FAILED_ONLY.value
+    )
+    auto_merge_on_fail: bool = False
     watcher_policy: Optional[dict] = None
     steps: List[PlanStepIn] = Field(default_factory=list)
     # ADR-0029 D2/D6 + v2.5 D11：归属项目可选（None = 显式「不限」，UI
@@ -162,6 +170,9 @@ class PlanUpdate(BaseModel):
     barrier_max_wait_seconds: Optional[int] = Field(default=None, ge=1)
     auto_archive_interval_seconds: Optional[int] = Field(default=None, ge=1)
     next_plan_id: Optional[int] = None
+    on_fail_plan_id: Optional[int] = None
+    fallback_device_scope: Optional[FallbackDeviceScopeLiteral] = None
+    auto_merge_on_fail: Optional[bool] = None
     watcher_policy: Optional[dict] = None
     steps: Optional[List[PlanStepIn]] = None
     # ADR-0029 D2/D6 + v2.5 D11：归属可选（None = 显式「不限」）；语义随
@@ -228,6 +239,11 @@ class PlanOut(BaseModel):
     barrier_max_wait_seconds: Optional[int] = None
     auto_archive_interval_seconds: Optional[int] = None
     next_plan_id: Optional[int] = None
+    on_fail_plan_id: Optional[int] = None
+    fallback_device_scope: FallbackDeviceScopeLiteral = (
+        FallbackDeviceScope.FAILED_ONLY.value
+    )
+    auto_merge_on_fail: bool = False
     watcher_policy: Optional[dict] = None
     # ADR-0029：当前归属项目（F2 口径，不暴露数字 project_id）
     project_key: Optional[str] = None
@@ -327,6 +343,9 @@ class PlanRunSummaryOut(BaseModel):
     root_plan_run_id: Optional[int] = None
     chain_index: int = 0
     next_plan_triggered: bool = False
+    chain_role: str = "root"
+    target_device_scope: Optional[str] = None
+    fallback_plan_triggered: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -665,6 +684,20 @@ def _raise_if_hidden_next_plan(db: Session, plan: Plan | None, plan_id: int) -> 
         )
 
 
+def _raise_if_hidden_on_fail_plan(db: Session, plan: Plan | None, plan_id: int) -> None:
+    if plan is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"on_fail_plan_id {plan_id} not found",
+        )
+    steps = db.query(PlanStep).filter(PlanStep.plan_id == plan_id).all()
+    if _plan_steps_include_legacy_aee_scripts(steps):
+        raise HTTPException(
+            status_code=404,
+            detail=f"on_fail_plan_id {plan_id} not found",
+        )
+
+
 def _assemble_lifecycle_for_validation(
     steps: list[PlanStepIn],
     patrol_interval_seconds: int | None,
@@ -863,6 +896,11 @@ def _plan_out(plan: Plan, steps: list) -> PlanOut:
         barrier_max_wait_seconds=plan.barrier_max_wait_seconds,
         auto_archive_interval_seconds=plan.auto_archive_interval_seconds,
         next_plan_id=plan.next_plan_id,
+        on_fail_plan_id=plan.on_fail_plan_id,
+        fallback_device_scope=(
+            plan.fallback_device_scope or FallbackDeviceScope.FAILED_ONLY.value
+        ),
+        auto_merge_on_fail=bool(plan.auto_merge_on_fail),
         watcher_policy=plan.watcher_policy,
         project_key=plan.project.project_key if plan.project else None,
         specialty_key=plan.specialty.key if plan.specialty else None,
@@ -877,20 +915,22 @@ def _plan_out(plan: Plan, steps: list) -> PlanOut:
 
 MAX_CHAIN_DEPTH = 20
 _PLAN_DAG_ADVISORY_LOCK_KEY = 0x53545044
+_SYNTHETIC_NEW_PLAN_ID = -1
 
 
-def _validate_plan_dag(db: Session, plan_id: int | None,
-                        next_plan_id: int | None) -> None:
-    """Prevent DAG cycles (ADR-0020 §2).
+def _validate_plan_dag(
+    db: Session,
+    plan_id: int | None,
+    next_plan_id: int | None,
+    on_fail_plan_id: int | None = None,
+) -> None:
+    """Prevent cycles in the merged next/on_fail directed graph (ADR-0070 D4.1).
 
     锁定语义：
-    - 更新已存在 Plan：对 ``plan_id`` 行加 advisory lock。
-    - 创建新 Plan（``plan_id is None``）：若有 ``next_plan_id`` 则锁目标行，
-      避免和"目标 Plan 自身正在被改 next_plan_id"的事务并发产生环。
-      自身尚无 ID，无需锁；插入后由数据库 CHECK + 唯一索引兜底。
-    - 自环：``plan_id is not None and next_plan_id == plan_id`` 直接 422。
-
-    然后顺着 ``next_plan_id`` 走链，最多 ``MAX_CHAIN_DEPTH`` 跳。
+    - 全局 advisory lock，串行化 next/on_fail 边的并发改写。
+    - 自环：``plan_id`` 指向自身的 next/on_fail 直接 422。
+    - 目标存在性：next/on_fail 目标不存在或为隐藏 legacy AEE Plan 时 404。
+    - 环检测：以当前 Plan 的**生效** next/on_fail 覆盖库内边后，从该节点 DFS。
     """
     if not db.get_bind().dialect.name.startswith("sqlite"):
         db.execute(
@@ -898,41 +938,81 @@ def _validate_plan_dag(db: Session, plan_id: int | None,
             {"pid": _PLAN_DAG_ADVISORY_LOCK_KEY},
         )
 
-    if next_plan_id is None:
+    if plan_id is not None:
+        if next_plan_id is not None and next_plan_id == plan_id:
+            raise HTTPException(
+                status_code=422, detail="next_plan_id cannot reference self",
+            )
+        if on_fail_plan_id is not None and on_fail_plan_id == plan_id:
+            raise HTTPException(
+                status_code=422, detail="on_fail_plan_id cannot reference self",
+            )
+
+    if next_plan_id is not None:
+        _raise_if_hidden_next_plan(db, db.get(Plan, next_plan_id), next_plan_id)
+    if on_fail_plan_id is not None:
+        _raise_if_hidden_on_fail_plan(
+            db, db.get(Plan, on_fail_plan_id), on_fail_plan_id,
+        )
+
+    if next_plan_id is None and on_fail_plan_id is None:
         return
 
-    # 自环（仅在 update 场景下有 plan_id）
-    if plan_id is not None and next_plan_id == plan_id:
-        raise HTTPException(status_code=422, detail="next_plan_id cannot reference self")
+    edges: dict[int, list[int]] = {}
+    for row in db.query(Plan.id, Plan.next_plan_id, Plan.on_fail_plan_id).all():
+        pid, stored_next, stored_fail = row
+        if plan_id is not None and pid == plan_id:
+            outs: list[int] = []
+            if next_plan_id is not None:
+                outs.append(next_plan_id)
+            if on_fail_plan_id is not None:
+                outs.append(on_fail_plan_id)
+            edges[pid] = outs
+        else:
+            outs = []
+            if stored_next is not None:
+                outs.append(stored_next)
+            if stored_fail is not None:
+                outs.append(stored_fail)
+            edges[pid] = outs
 
-    target = db.get(Plan, next_plan_id)
-    _raise_if_hidden_next_plan(db, target, next_plan_id)
+    if plan_id is None:
+        synthetic_outs: list[int] = []
+        if next_plan_id is not None:
+            synthetic_outs.append(next_plan_id)
+        if on_fail_plan_id is not None:
+            synthetic_outs.append(on_fail_plan_id)
+        edges[_SYNTHETIC_NEW_PLAN_ID] = synthetic_outs
+        start = _SYNTHETIC_NEW_PLAN_ID
+    else:
+        start = plan_id
 
+    visiting: set[int] = set()
     visited: set[int] = set()
-    if plan_id is not None:
-        visited.add(plan_id)
-    cursor = next_plan_id
-    depth = 0
-    while cursor is not None:
-        if cursor in visited:
+
+    def _dfs(node: int, depth: int) -> None:
+        if node in visiting:
             raise HTTPException(
                 status_code=422,
-                detail=f"Cycle detected: plan {cursor} appears more than once in chain",
+                detail=(
+                    "Cycle detected in next_plan_id/on_fail_plan_id graph "
+                    f"at plan {node}"
+                ),
             )
-        if plan_id is not None and cursor == plan_id:
-            raise HTTPException(
-                status_code=422,
-                detail="next_plan_id creates a cycle back to the current plan",
-            )
-        visited.add(cursor)
-        depth += 1
+        if node in visited:
+            return
         if depth > MAX_CHAIN_DEPTH:
             raise HTTPException(
                 status_code=422,
                 detail=f"Chain exceeds max depth of {MAX_CHAIN_DEPTH}",
             )
-        nxt = db.get(Plan, cursor)
-        cursor = nxt.next_plan_id if nxt else None
+        visiting.add(node)
+        for nxt in edges.get(node, []):
+            _dfs(nxt, depth + 1)
+        visiting.remove(node)
+        visited.add(node)
+
+    _dfs(start, 0)
 
 
 # ── CRUD ─────────────────────────────────────────────────────────────────
@@ -945,7 +1025,7 @@ def create_plan(
     current_user: User = Depends(get_current_active_user),
 ):
     _validate_no_legacy_aee_scripts(payload.steps)
-    _validate_plan_dag(db, None, payload.next_plan_id)
+    _validate_plan_dag(db, None, payload.next_plan_id, payload.on_fail_plan_id)
     _validate_script_refs(db, payload.steps)
     _validate_step_param_values(payload.steps, db)
     _validate_stall_seconds_capability(payload.steps, db)
@@ -969,6 +1049,9 @@ def create_plan(
         barrier_max_wait_seconds=payload.barrier_max_wait_seconds,
         auto_archive_interval_seconds=payload.auto_archive_interval_seconds,
         next_plan_id=payload.next_plan_id,
+        on_fail_plan_id=payload.on_fail_plan_id,
+        fallback_device_scope=payload.fallback_device_scope,
+        auto_merge_on_fail=payload.auto_merge_on_fail,
         watcher_policy=payload.watcher_policy,
         # ADR-0029（#405）：归属在创建时写入——新 Plan 不再恒 NULL
         project_id=_resolve_project_id(db, payload.project_key),
@@ -1387,10 +1470,25 @@ def update_plan(
     if "suite_name" in fields_set:
         plan.suite_id = _resolve_suite_id(db, payload.suite_name)
 
-    # DAG validation for next_plan_id changes
-    if "next_plan_id" in fields_set:
-        _validate_plan_dag(db, plan_id, payload.next_plan_id)
-        plan.next_plan_id = payload.next_plan_id
+    # DAG validation for next_plan_id / on_fail_plan_id changes (merged graph).
+    if "next_plan_id" in fields_set or "on_fail_plan_id" in fields_set:
+        effective_next = (
+            payload.next_plan_id if "next_plan_id" in fields_set else plan.next_plan_id
+        )
+        effective_on_fail = (
+            payload.on_fail_plan_id
+            if "on_fail_plan_id" in fields_set
+            else plan.on_fail_plan_id
+        )
+        _validate_plan_dag(db, plan_id, effective_next, effective_on_fail)
+        if "next_plan_id" in fields_set:
+            plan.next_plan_id = payload.next_plan_id
+        if "on_fail_plan_id" in fields_set:
+            plan.on_fail_plan_id = payload.on_fail_plan_id
+    if "fallback_device_scope" in fields_set and payload.fallback_device_scope is not None:
+        plan.fallback_device_scope = payload.fallback_device_scope
+    if "auto_merge_on_fail" in fields_set and payload.auto_merge_on_fail is not None:
+        plan.auto_merge_on_fail = payload.auto_merge_on_fail
 
     plan.updated_at = datetime.now(timezone.utc)
 
@@ -1507,6 +1605,16 @@ def _assert_plan_deletable(db: Session, plan_id: int) -> None:
         raise HTTPException(
             status_code=409,
             detail=f"cannot delete plan referenced as next_plan by plan {chain_parent[0]}",
+        )
+
+    on_fail_parent = db.query(Plan.id).filter(Plan.on_fail_plan_id == plan_id).first()
+    if on_fail_parent:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "cannot delete plan referenced as on_fail_plan by "
+                f"plan {on_fail_parent[0]}"
+            ),
         )
 
 
@@ -1735,4 +1843,9 @@ def run_plan(
         root_plan_run_id=pr.root_plan_run_id,
         chain_index=pr.chain_index or 0,
         next_plan_triggered=bool(pr.next_plan_triggered),
+        chain_role=getattr(pr, "chain_role", None) or "root",
+        target_device_scope=getattr(pr, "target_device_scope", None),
+        fallback_plan_triggered=bool(
+            getattr(pr, "fallback_plan_triggered", False)
+        ),
     ))
