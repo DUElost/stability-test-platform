@@ -1512,6 +1512,25 @@ class PipelineEngine:
             and not getattr(self, "_force_abort", False)
         )
 
+    def _is_ordinary_abort_drain_step(
+        self,
+        phase: str,
+        step: dict,
+        *,
+        include_return_check: bool = False,
+    ) -> bool:
+        """Return True iff *step* is protected by an active ordinary-abort atomic drain."""
+        return (
+            phase == "init"
+            and not self._is_lock_lost()
+            and bool(getattr(self, "_canceled", False))
+            and self._atomic_drain_active()
+            and (
+                bool(step.get("atomic_group"))
+                or (include_return_check and bool(step.get("_return_check")))
+            )
+        )
+
     @staticmethod
     def _bind_critical_section_step_key(gate: CriticalSectionGate, step_key: str) -> None:
         """Authoritative plan step_key for enter → pre_register (C15.1).
@@ -1961,7 +1980,12 @@ class PipelineEngine:
                 raise _PermitWaitStop()
             if phase == "teardown":
                 return
-            if self._is_lock_lost() or self._canceled:
+            if self._is_lock_lost() or (
+                self._canceled
+                and not self._is_ordinary_abort_drain_step(
+                    phase, step, include_return_check=True
+                )
+            ):
                 raise _PermitWaitStop()
             if self._is_aborted is not None and self._is_aborted():
                 if self._atomic_drain_active():
@@ -2212,7 +2236,15 @@ class PipelineEngine:
                 )
             # #3723 §3.2.1/2: teardown must not abandon on ordinary cancel.
             # Confirmed lease loss is checked again at the next attempt boundary.
-            if phase != "teardown" and (self._is_lock_lost() or self._canceled):
+            if phase != "teardown" and (
+                self._is_lock_lost()
+                or (
+                    self._canceled
+                    and not self._is_ordinary_abort_drain_step(
+                        phase, step, include_return_check=True
+                    )
+                )
+            ):
                 return False
             if attempt < max_retry:
                 sleep_remaining = 5.0 * (attempt + 1)
@@ -2234,7 +2266,13 @@ class PipelineEngine:
                         )
                         return False
                     if phase != "teardown" and (
-                        self._is_lock_lost() or self._canceled
+                        self._is_lock_lost()
+                        or (
+                            self._canceled
+                            and not self._is_ordinary_abort_drain_step(
+                                phase, step, include_return_check=True
+                            )
+                        )
                     ):
                         return False
         return False
@@ -2304,13 +2342,9 @@ class PipelineEngine:
         # #4206 U10 / C14：ordinary abort 进入 atomic_drain 时，同组剩余成员（含 oobe_skip）
         # 必须豁免——否则误判 not_executed:lease_lost，atomic_group_completed 无法置位。
         if phase == "init" and is_deferred_flash_step(step) and (self._is_lock_lost() or self._canceled):
-            ordinary_abort_drain = (
-                self._atomic_drain_active()
-                and bool(self._canceled)
-                and not self._is_lock_lost()
-                and bool(step.get("atomic_group"))
-            )
-            if not ordinary_abort_drain:
+            if not self._is_ordinary_abort_drain_step(
+                phase, step, include_return_check=False
+            ):
                 self._last_step_error = "not_executed:lease_lost"
                 return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
 
