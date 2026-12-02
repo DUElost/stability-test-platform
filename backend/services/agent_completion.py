@@ -48,13 +48,53 @@ from backend.services.device_return import (
     verify_job_results,
 )
 from backend.services.disarm_derive import derive_disarm_results_from_traces
-
-
-def _close_flash_on_atomic_delivery(sync_db, job: JobInstance) -> None:
-    close_flash_integrity_debts_sync(sync_db, device_id=job.device_id)
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 
 logger = logging.getLogger(__name__)
+
+
+def _atomic_group_evidence_verified(evidence: Any) -> tuple[bool, str]:
+    """Return (ok, reason). Empty / unverified evidence must not clear flash_integrity."""
+    if not isinstance(evidence, dict) or not evidence:
+        return False, "atomic_group_evidence_empty"
+    members = evidence.get("members")
+    if not isinstance(members, list) or not members:
+        return False, "atomic_group_evidence_members_missing"
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        if member.get("success") is True and not member.get("skipped"):
+            return True, ""
+        if member.get("success") is True and member.get("skip_satisfies_delivery") is True:
+            return True, ""
+        delivery = member.get("delivery_evidence")
+        if isinstance(delivery, dict) and (
+            delivery.get("target_version") or delivery.get("observed_version")
+        ):
+            return True, ""
+    return False, "atomic_group_evidence_unverified"
+
+
+def _close_flash_on_atomic_delivery(
+    sync_db,
+    job: JobInstance,
+    *,
+    evidence: Any = None,
+) -> str | None:
+    """Close flash_integrity only when atomic_group evidence is verified (C15.2).
+
+    Returns a machine-readable skip reason when the barrier is left open; None
+    when the debt was closed.
+    """
+    ok, reason = _atomic_group_evidence_verified(evidence)
+    if not ok:
+        logger.warning(
+            "flash_integrity_close_skipped job=%s device=%s reason=%s",
+            job.id, job.device_id, reason,
+        )
+        return reason
+    close_flash_integrity_debts_sync(sync_db, device_id=job.device_id)
+    return None
 
 _TERMINAL = {
     JobStatus.COMPLETED.value,
@@ -581,9 +621,13 @@ async def complete_agent_job(
             record_watcher_capability(job.watcher_capability or "unknown")
         # ADR-0061 D5 / #3723 U3：JOB 租约经统一欠账入口处理（可能转换为欠账租约）。
         update_fields = payload.update if isinstance(payload.update, dict) else {}
+        flash_integrity_skip_reason: str | None = None
         if update_fields.get("atomic_group_completed") is True:
-            await db.run_sync(
-                lambda sync_db: _close_flash_on_atomic_delivery(sync_db, job),
+            evidence = update_fields.get("atomic_group_evidence")
+            flash_integrity_skip_reason = await db.run_sync(
+                lambda sync_db, ev=evidence: _close_flash_on_atomic_delivery(
+                    sync_db, job, evidence=ev,
+                ),
             )
         lease_outcome = await handle_job_lease_release(
             db, device_id=job.device_id, job_id=job_id, job=job,
@@ -594,20 +638,24 @@ async def complete_agent_job(
                 job.device_id, job_id, lease_outcome.open_debt_count,
             )
         await db.flush()
+        audit_details: Dict[str, Any] = {
+            "plan_run_id": job.plan_run_id,
+            "from_status": transition_from_status,
+            "to_status": target.value,
+            "payload_digest": payload_digest,
+            "lease_released": bool(lease_outcome.released),
+            "lease_converted_to_debt": bool(lease_outcome.converted_to_debt),
+            "open_debt_count": lease_outcome.open_debt_count,
+        }
+        if flash_integrity_skip_reason:
+            # C15.2：空/未核验 evidence 不得清偿 flash_integrity；原因写入审计可见。
+            audit_details["flash_integrity_close_skipped"] = flash_integrity_skip_reason
         await record_audit_async(
             db,
             action="job_terminalized",
             resource_type="job_instance",
             resource_id=job.id,
-            details={
-                "plan_run_id": job.plan_run_id,
-                "from_status": transition_from_status,
-                "to_status": target.value,
-                "payload_digest": payload_digest,
-                "lease_released": bool(lease_outcome.released),
-                "lease_converted_to_debt": bool(lease_outcome.converted_to_debt),
-                "open_debt_count": lease_outcome.open_debt_count,
-            },
+            details=audit_details,
             username="agent",
         )
         await PlanAggregator.on_job_terminal(job, db)

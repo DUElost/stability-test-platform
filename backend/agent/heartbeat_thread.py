@@ -19,6 +19,7 @@ from .jitter import jittered_interval
 from .kernel_usb_faults import KernelUsbWatch
 from .mount_health_probe import MountHealthProbe, normalize_mount_point
 from .outbound_guard import OutboundDispatchGate, bind_heartbeat_stale_check
+from .usb_net_manager import scan_usb_devpaths_by_serial
 from .usb_power_slots import read_usb_power_presence
 from .settings import get_heartbeat_settings
 from .startup_guards import single_instance_guard_degraded
@@ -627,10 +628,12 @@ class HeartbeatThread:
             self._disk_due_count = self._maybe_sample_disk(discovered, heartbeat_settings)
             if self._disk_due_count and self._tick_phases is not None:
                 self._tick_phases["disk_sample"] = time.monotonic() - disk_started
+            usb_devpaths = scan_usb_devpaths_by_serial()
             for idx, dev in enumerate(discovered):
                 info = infos[idx]
                 discovered_serials.add(dev["serial"])
                 disk = self._disk_by_serial.get(dev["serial"]) or {}
+                usb_devpath = usb_devpaths.get(dev["serial"])
                 device_data = {
                     "serial": dev["serial"],
                     "model": dev.get("model"),
@@ -648,6 +651,8 @@ class HeartbeatThread:
                     "disk_total": disk.get("disk_total"),
                     "disk_used": disk.get("disk_used"),
                 }
+                if usb_devpath:
+                    device_data["usb_devpath"] = usb_devpath
                 devices_list.append(device_data)
                 previous_connected = self._last_adb_connected_by_serial.get(dev["serial"])
                 current_connected = bool(info.get("adb_connected", False))
