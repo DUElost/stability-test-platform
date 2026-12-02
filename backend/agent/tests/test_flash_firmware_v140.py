@@ -443,6 +443,8 @@ def test_default_path_never_touches_usb_power(tmp_path, monkeypatch, capsys) -> 
                         lambda **k: ("1-10", {"checked": True}))
     monkeypatch.setattr(ff, "_wait_device_back", lambda **k: True)
     monkeypatch.setattr(ff, "_wait_boot_stable", lambda **k: {"ok": True})
+    monkeypatch.setattr(ff, "_vbus_skip_oobe",
+                        lambda *a, **k: {"ok": True, "rounds": 1})
     monkeypatch.setattr(ff, "_verify_after_flash", lambda *a, **k: (True, {}))
     monkeypatch.setattr(ff, "_reboot_into_flash_mode",
                         lambda **k: {"attempted": True})
@@ -452,6 +454,79 @@ def test_default_path_never_touches_usb_power(tmp_path, monkeypatch, capsys) -> 
     assert payload["metrics"]["trigger_mode"] == "adb_reboot"
     assert "vbus" not in payload["metrics"]
     assert h.launch_kwargs[-1].get("poll_check") is None
+    assert payload["metrics"]["post_flash_verify"]["oobe"]["ok"] is True
+
+
+def test_adb_reboot_post_flash_order_oobe_before_verify(
+        tmp_path, monkeypatch, capsys) -> None:
+    """adb_reboot：boot 稳定 → OOBE → 版本核验（v1.4.8）。"""
+    h = Harness(monkeypatch, tmp_path, {"trigger_mode": "adb_reboot"})
+    order: list[str] = []
+
+    def _wait_back(**k):
+        order.append("reenumerate")
+        return True
+
+    def _stable(**k):
+        order.append("boot_stable")
+        return {"ok": True}
+
+    def _oobe(*a, **k):
+        order.append("oobe")
+        return {"ok": True, "rounds": 1}
+
+    def _verify(*a, **k):
+        order.append("verify")
+        return True, {"current": "V9", "target": "V9"}
+
+    monkeypatch.setattr(ff, "_resolve_target_identity",
+                        lambda **k: ("1-10", {"checked": True}))
+    monkeypatch.setattr(ff, "_wait_device_back", _wait_back)
+    monkeypatch.setattr(ff, "_wait_boot_stable", _stable)
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", _oobe)
+    monkeypatch.setattr(ff, "_verify_after_flash", _verify)
+    monkeypatch.setattr(ff, "_reboot_into_flash_mode",
+                        lambda **k: {"attempted": True})
+    payload = h.run(monkeypatch, capsys)
+    assert payload["success"] is True, payload
+    assert order == ["reenumerate", "boot_stable", "oobe", "verify"]
+
+
+def test_adb_reboot_oobe_failure_skips_verify(tmp_path, monkeypatch, capsys) -> None:
+    h = Harness(monkeypatch, tmp_path, {"trigger_mode": "adb_reboot"})
+    verify_called = {"n": 0}
+
+    def _verify(*a, **k):
+        verify_called["n"] += 1
+        return True, {}
+
+    monkeypatch.setattr(ff, "_resolve_target_identity",
+                        lambda **k: ("1-10", {"checked": True}))
+    monkeypatch.setattr(ff, "_wait_device_back", lambda **k: True)
+    monkeypatch.setattr(ff, "_wait_boot_stable", lambda **k: {"ok": True})
+    monkeypatch.setattr(ff, "_vbus_skip_oobe",
+                        lambda *a, **k: {"ok": False, "error": "flags not set"})
+    monkeypatch.setattr(ff, "_verify_after_flash", _verify)
+    monkeypatch.setattr(ff, "_reboot_into_flash_mode",
+                        lambda **k: {"attempted": True})
+    payload = h.run(monkeypatch, capsys)
+    assert payload["success"] is False
+    assert "post-flash verify failed" in payload["error_message"]
+    assert payload["metrics"]["post_flash_verify"]["stage"] == "oobe"
+    assert verify_called["n"] == 0
+
+
+def test_adb_reboot_rejects_oobe_timeout_out_of_range(
+        tmp_path, monkeypatch, capsys) -> None:
+    h = Harness(monkeypatch, tmp_path, {
+        "trigger_mode": "adb_reboot",
+        "oobe_timeout_seconds": 0,
+    })
+    monkeypatch.setattr(ff, "_resolve_target_identity",
+                        lambda **k: ("1-10", {"checked": True}))
+    payload = h.run(monkeypatch, capsys)
+    assert payload["success"] is False
+    assert "oobe_timeout_seconds" in payload["error_message"]
 
 
 # ── 5. 刷后阶段 ──────────────────────────────────────────────────────

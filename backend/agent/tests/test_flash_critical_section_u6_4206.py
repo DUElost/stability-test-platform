@@ -387,6 +387,7 @@ def _drive_mtk(mod, monkeypatch, tmp_path: Path, events: list):
     monkeypatch.setattr(mod, "_wait_device_back", lambda **kw: True)
     monkeypatch.setattr(mod, "_verify_after_flash", lambda route_, serial, adb, wait, on_tick=None: (True, {}))
     monkeypatch.setattr(mod, "_wait_boot_stable", lambda **kw: {})
+    monkeypatch.setattr(mod, "_vbus_skip_oobe", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(mod, "_emit_progress", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "_output", lambda success, **kw: outputs.append(success))
     mod.main()
@@ -667,6 +668,7 @@ def _prepare_mtk_real_gating(
     monkeypatch.setattr(mod, "_wait_device_back", lambda **kw: True)
     monkeypatch.setattr(mod, "_verify_after_flash", lambda route_, serial, adb, wait, on_tick=None: (True, {}))
     monkeypatch.setattr(mod, "_wait_boot_stable", lambda **kw: {})
+    monkeypatch.setattr(mod, "_vbus_skip_oobe", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(mod, "_emit_progress", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "_output", lambda success, **kw: outputs.append(success))
     return neighbor_auth, gate_state, outputs

@@ -1,5 +1,10 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
+v1.4.8（2026-12-01）：`trigger_mode=adb_reboot` 刷后顺序与 `vbus_cycle` 对齐——
+  重枚举 → boot 稳定 → 跳过 OOBE（配方同 `_vbus_skip_oobe` / oobe_skip 1.1.x）→
+  版本核验。OOBE 未收敛则失败且不做版本核验；`oobe_timeout_seconds` 缺省 60。
+  Plan 后续 `oobe_skip` 步骤仍可保留（标志已为 1 时幂等）。`vbus_cycle` 路径不变。
+
 v1.4.7（2026-12-01 / #4206 B12 U6 / ADR-0065，因上游 #4267 B13-U4 已先合入 1.4.6 而顺延）：
   - 接入 UDS `critical_section_guard` 握手（`capabilities.json` 声明
     `critical_section_guard` + `min_critical_section_seconds=300` +
@@ -217,8 +222,11 @@ STP_STEP_PARAMS schema:
     allow_nfs_direct_fallback : bool (optional, default false; L1 缓存空间不足时直读 NFS)
     allow_permit_bypass     : bool (optional, default false; 仅许可不可达超限时降级)
     verify_version          : bool (optional, default true; env STP_FLASH_VERIFY_VERSION；
-                          刷后回读版本核验，不一致判失败)
+                          刷后回读版本核验，不一致判失败；adb_reboot 路径在跳过
+                          OOBE 之后才核验)
     verify_wait_seconds     : int  (optional, default 300; 刷后等设备回到 adb 的上限)
+    oobe_timeout_seconds    : int  (optional, default 60, 1..3600; 仅 adb_reboot：
+                          刷后锁内跳过 OOBE 的硬上限；vbus 用 vbus_oobe_timeout_seconds)
     boot_stabilize_seconds  : int  (optional, default 20; 刷后 boot_completed=1 且
                           MTK USB 拓扑稳定的持续窗口——首刷二次重启窗口在锁内
                           消化；拓扑只取 MTK 口（见 _usb_topology_fingerprint）)
@@ -3246,6 +3254,15 @@ def main() -> None:
     except (TypeError, ValueError):
         verify_wait = 300
     try:
+        oobe_timeout = int(args.get("oobe_timeout_seconds", 60))
+    except (TypeError, ValueError):
+        oobe_timeout = 60
+    if not 1 <= oobe_timeout <= _VBUS_STAGE_TIMEOUT_MAX:
+        _output(False, error_message=(
+            f"oobe_timeout_seconds must be an integer in [1, {_VBUS_STAGE_TIMEOUT_MAX}], "
+            f"got {oobe_timeout}"))
+        return
+    try:
         boot_stabilize_seconds = int(args.get("boot_stabilize_seconds", 20))
     except (TypeError, ValueError):
         boot_stabilize_seconds = 20
@@ -4133,35 +4150,43 @@ def main() -> None:
                 on_tick=lambda: _emit_progress(seq, stage="re-enumerate"),
             )
 
-            # ── v1.2.0：刷后版本核验（verify 开启时不一致/等不到设备 → 失败）──
-            if verify_version:
+            # ── v1.3.7 / v1.4.8：锁内 boot 稳定 → 跳过 OOBE → 版本核验 ────────
+            # 与 vbus_cycle 同序：首刷二次重启窗口先在锁内消化，再过 OOBE，最后
+            # 才回读版本。OOBE 未收敛则失败且不做核验（避免在 setup wizard 态
+            # 误读版本，也避免核验通过后设备再掉到 OOBE 关机）。
+            boot_stable_report = _wait_boot_stable(
+                serial=serial, adb_path=adb_path,
+                stable_seconds=boot_stabilize_seconds,
+                max_wait=boot_stabilize_max_wait,
+                on_tick=lambda: _emit_progress(seq, stage="boot-stabilize"),
+            )
+            # boot 稳定超时（ok=False）不判失败——卡死设备不会重启,无窗口可撞。
+
+            oobe_report = _vbus_skip_oobe(serial, adb_path, oobe_timeout)
+            _emit_progress(seq, stage="oobe", ok=bool(oobe_report.get("ok")))
+            if not oobe_report.get("ok"):
+                verify_ok = False
+                verify_report = {
+                    "stage": "oobe",
+                    "error": oobe_report.get("error"),
+                    "oobe": oobe_report,
+                }
+            elif verify_version:
                 verify_ok, verify_report = _verify_after_flash(
                     route, serial, adb_path, verify_wait,
                     on_tick=lambda: _emit_progress(seq, stage="verify-wait"),
                 )
+                verify_report = dict(verify_report)
+                verify_report["oobe"] = oobe_report
                 _emit_progress(seq, stage="verify", ok=verify_ok)
             else:
-                verify_ok, verify_report = True, {"skipped_reason": "verify_version disabled"}
+                verify_ok = True
+                verify_report = {
+                    "skipped_reason": "verify_version disabled",
+                    "oobe": oobe_report,
+                }
 
-            # ── v1.3.7：锁内 boot 稳定等待 ────────────────────────────────────
-            # 实证（2026-08-30 run 258，.68 串行 14 台）：verify 通过（adb 回归 +
-            # 版本一致）≠ 设备完成首次开机——HONOR 首刷后 boot 完成后会再重启一次
-            # （初始化），重启窗口期以 BROM/preloader 可捕获态暴露（新 USB 实例
-            # authorized=1，门控失效），下一任持锁者的工具扫描把新固件刷进上一台。
-            # v1.3.4 持锁穿过 verify 只覆盖 verify 期间；这里把「锁内稳定」延伸
-            # 到 boot_completed=1 且 USB 拓扑稳定（设备不再重启）才交出锁。
-            boot_stable_report: dict = {"skipped_reason": "not reached"}
-            if verify_ok:
-                boot_stable_report = _wait_boot_stable(
-                    serial=serial, adb_path=adb_path,
-                    stable_seconds=boot_stabilize_seconds,
-                    max_wait=boot_stabilize_max_wait,
-                    on_tick=lambda: _emit_progress(seq, stage="boot-stabilize"),
-                )
-            # 失败路径不等待：设备状态已知异常，立即结算（v1.3.4 兜底语义）。
-            # boot 稳定超时（ok=False）不判失败——卡死设备不会重启,无窗口可撞。
-
-            # done 戳必须落在 boot 稳定等待**之后**：在此之前设备还可能再重启一次，
+            # done 戳必须落在 OOBE/核验**之后**：此前设备还可能再重启一次，
             # 称 done 名不副实，会让按 stage 解析终态的下游误判。
             _emit_progress(seq, stage="done")
 

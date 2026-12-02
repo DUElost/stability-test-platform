@@ -139,6 +139,7 @@ def _wire_happy_path(monkeypatch, fw_ver: Path) -> None:
                         poll_interval=5.0:
                         {"ok": True, "boot_completed": True,
                          "stable_seconds_elapsed": 20.0})
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", lambda *a, **k: {"ok": True})
 
 
 def test_main_installs_termination_cleanup(tmp_path, monkeypatch, capsys):

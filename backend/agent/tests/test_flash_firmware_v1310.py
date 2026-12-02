@@ -257,6 +257,7 @@ def _wire_happy_path(monkeypatch, fw_ver: Path, *, boot_stable_ok: bool):
         return orig_emit(seq, **kwargs)
 
     monkeypatch.setattr(ff, "_wait_boot_stable", fake_boot_stable)
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(ff, "_emit_progress", tracking_emit)
     return events, progress_stages
 
@@ -314,7 +315,8 @@ class TestMainBootStabilize:
                             (False, {"error": "mismatch"}))
         _params_env(monkeypatch, fw_ver)
         ff.main()
-        assert events == []
+        # v1.4.8 起 adb_reboot 顺序改为 boot_stable → oobe → verify，verify 失败前已完成 boot_stable。
+        assert events == ["boot-stable"]
         out = capsys.readouterr().out.strip()
         payload = json.loads(out)
         assert payload["success"] is False
