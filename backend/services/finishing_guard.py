@@ -3,7 +3,7 @@
 Lock orders (deadlock-safe, ADR-0065 D4):
   pre_register:     Job FOR UPDATE → PlanRun FOR NO KEY UPDATE → admission FOR SHARE
   activate_permit:  Host FOR SHARE → Job FOR UPDATE → PlanRun FOR NO KEY UPDATE
-  close admission:  admission FOR UPDATE (admission_open=false)
+  close/open admission: admission FOR UPDATE (admission_open false/true)
 """
 
 from __future__ import annotations
@@ -241,6 +241,13 @@ def close_admission_sync(db: Session) -> dict[str, Any]:
     return {"admission_open": False, "active_guards": count_active_atomic_guards_sync(db)}
 
 
+def open_admission_sync(db: Session) -> dict[str, Any]:
+    row = _lock_admission_exclusive(db)
+    row.admission_open = True
+    db.flush()
+    return {"admission_open": True, "active_guards": count_active_atomic_guards_sync(db)}
+
+
 def count_active_atomic_guards_sync(db: Session) -> int:
     """Count RUNNING jobs with atomic_commit guard in pre_registered or granted."""
     rows = db.execute(
@@ -321,6 +328,39 @@ def _active_job_lease(
     if exp <= now:
         return None
     return lease
+
+
+def _resolve_atomic_ownership(
+    db: Session,
+    *,
+    job: JobInstance,
+    host: Host | None,
+    lease: DeviceLease | None,
+    client_boot_id: str | None = None,
+) -> dict[str, str]:
+    """Validate host/device/lease identity consistency and return U12 ownership fields."""
+    if host is None or not job.host_id or host.id != job.host_id:
+        raise FinishingGuardError("host_job_mismatch")
+    if not host.boot_id or not host.last_agent_instance_id:
+        raise FinishingGuardError("host_ownership_incomplete")
+    if client_boot_id and host.boot_id != client_boot_id:
+        raise FinishingGuardError("host_not_online_fresh")
+    if lease is None:
+        raise FinishingGuardError("no_active_lease")
+    if (
+        not lease.fencing_token
+        or lease.host_id != job.host_id
+        or lease.agent_instance_id != host.last_agent_instance_id
+    ):
+        raise FinishingGuardError("lease_ownership_mismatch")
+    device = db.get(Device, job.device_id)
+    if device is None or device.host_id != job.host_id:
+        raise FinishingGuardError("device_host_mismatch")
+    return {
+        "fencing_token": lease.fencing_token,
+        "agent_instance_id": lease.agent_instance_id,
+        "boot_id": host.boot_id,
+    }
 
 
 # Platform reserve folded into PLAN_INIT_WALL_CAP (ADR-0065 D4.9); kept small —
@@ -586,13 +626,21 @@ def pre_register_atomic_commit_sync(
 
     host = db.get(Host, job.host_id) if job.host_id else None
     lease = _active_job_lease(db, device_id=job.device_id, job_id=job.id, now=now)
-    fencing_token = lease.fencing_token if lease else None
+    ownership = _resolve_atomic_ownership(
+        db,
+        job=job,
+        host=host,
+        lease=lease,
+        client_boot_id=payload.client_boot_id or None,
+    )
+    fencing_token = ownership["fencing_token"]
 
     guard: dict[str, Any] = {
         "kind": FINISHING_KIND_ATOMIC_COMMIT,
         "guard_state": GUARD_STATE_PRE_REGISTERED,
         "request_id": payload.request_id,
         "permit_id": payload.request_id,
+        **ownership,
         "seq": int(time.time() * 1000),
         "t0": t_arm,
         "T_arm": t_arm,
@@ -690,6 +738,14 @@ def activate_permit_sync(
     if lease is None:
         raise FinishingGuardError("no_active_lease")
 
+    ownership = _resolve_atomic_ownership(
+        db,
+        job=job,
+        host=host,
+        lease=lease,
+        client_boot_id=payload.client_boot_id or None,
+    )
+
     if _abort_committed_for_job(plan_run, job):
         raise FinishingGuardError("abort_already_committed")
 
@@ -701,6 +757,7 @@ def activate_permit_sync(
         raise FinishingGuardError("pre_register_expired")
 
     updated = deepcopy(guard)
+    updated.update(ownership)
     updated["guard_state"] = GUARD_STATE_GRANTED
     updated["granted_at"] = _epoch(now)
     updated["last_liveness_receipt_at"] = _epoch(now)

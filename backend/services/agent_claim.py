@@ -42,7 +42,11 @@ from backend.services.plan_dispatcher_core import (
     lifecycle_has_setup_network,
 )
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
-from backend.services.vbus_flash_admission import is_vbus_flash_pipeline
+from backend.services.vbus_flash_admission import (
+    flash_lane_concurrency,
+    is_flash_lane_pipeline,
+    is_vbus_flash_pipeline,
+)
 from backend.services.finishing_guard import (
     negotiate_job_capabilities,
     pipeline_def_for_agent,
@@ -311,6 +315,7 @@ async def _recover_unconfirmed_claims(
     now: datetime,
     host_row: Optional[Host] = None,
     network_session_out: Optional[Dict[int, Dict[str, Any]]] = None,
+    flash_lane_limit: Optional[int] = None,
 ) -> tuple[list[JobInstance], Dict[int, str], set[int], int, int, bool]:
     """Re-deliver or release unconfirmed orphan RUNNING claims from the same agent instance (#3931).
 
@@ -356,8 +361,17 @@ async def _recover_unconfirmed_claims(
     if active_set:
         candidate_stmt = candidate_stmt.where(JobInstance.id.notin_(active_set))
     candidate_ids = sorted(row[0] for row in (await db.execute(candidate_stmt)).all())
+    if not candidate_ids:
+        return redelivered, fencing_token_map, claimed_device_ids, normal_slots, vbus_slots, db_mutated
+
+    resolved_lane_limit = (
+        flash_lane_concurrency() if flash_lane_limit is None else max(1, int(flash_lane_limit))
+    )
+    active_lane_ids = await _active_flash_lane_job_ids(db, host_id)
+    unprocessed_candidate_ids = set(candidate_ids)
 
     for job_id in candidate_ids:
+        unprocessed_candidate_ids.discard(job_id)
         try:
             async with db.begin_nested():
                 # Lock order I5: Job -> Device -> DeviceLease
@@ -424,6 +438,7 @@ async def _recover_unconfirmed_claims(
                 plan_run = await db.get(PlanRun, job.plan_run_id) if job.plan_run_id else None
                 run_active = plan_run is not None and plan_run.status == "RUNNING"
                 is_vbus = is_vbus_flash_pipeline(job.pipeline_def)
+                is_flash_lane = is_flash_lane_pipeline(job.pipeline_def)
                 device_ok = (
                     _device_healthy_for_vbus_claim(device)
                     if is_vbus
@@ -439,6 +454,7 @@ async def _recover_unconfirmed_claims(
                     )
                     JobStateMachine.transition(job, JobStatus.UNKNOWN, "claim_unconfirmed")
                     job.ended_at = lock_now
+                    active_lane_ids.discard(job.id)
                     db_mutated = True
                     logger.warning(
                         "claim_unconfirmed_released host=%s job=%s device=%s run_active=%s device_ok=%s",
@@ -448,10 +464,21 @@ async def _recover_unconfirmed_claims(
 
                 if job.device_id in claimed_device_ids:
                     continue
-                if is_vbus:
-                    if vbus_slots <= 0:
+                if is_flash_lane:
+                    # ADR-0069 D2.3：刷机通道作业重投递受同一 K 配额约束，
+                    # 不再让非 vbus_cycle 刷机走 normal_slots 扣减绕过 K。
+                    occupied_others = (active_lane_ids - unprocessed_candidate_ids) - {job.id}
+                    if len(occupied_others) >= resolved_lane_limit:
                         continue
-                    vbus_slots -= 1
+                    if is_vbus:
+                        if vbus_slots <= 0:
+                            continue
+                        vbus_slots -= 1
+                    else:
+                        if normal_slots <= 0:
+                            continue
+                        normal_slots -= 1
+                    active_lane_ids.add(job.id)
                 else:
                     if normal_slots <= 0:
                         continue
@@ -585,6 +612,7 @@ async def claim_jobs_for_host(
 
     # 2. Effective capacity & #3931 self-healing for unconfirmed claims from the same agent instance
     effective_capacity = capacity
+    flash_lane_limit = flash_lane_concurrency()
     redelivered: list[JobInstance] = []
     fencing_token_map: Dict[int, str] = {}
     claimed_device_ids: set[int] = set()
@@ -607,6 +635,7 @@ async def claim_jobs_for_host(
             now=now,
             host_row=host_row,
             network_session_out=network_session_out,
+            flash_lane_limit=flash_lane_limit,
         )
 
     # 4. Get all device IDs for this host (Phase 3c: filter known-unhealthy devices)
@@ -649,10 +678,13 @@ async def claim_jobs_for_host(
     effective_capacity = min(effective_capacity, len(free_device_ids))
 
     # 6. Per-device first PENDING job + FOR UPDATE SKIP LOCKED
+    head_jobs: list[JobInstance] = []
     pending_jobs: list[JobInstance] = []
     claimed: list[JobInstance] = list(redelivered)
+    queried_online_device_ids: set[int] = set()
 
     if effective_capacity > 0 and free_device_ids:
+        queried_online_device_ids = set(free_device_ids)
         rn = func.row_number().over(
             partition_by=JobInstance.device_id,
             order_by=(JobInstance.created_at, JobInstance.id),
@@ -672,25 +704,31 @@ async def claim_jobs_for_host(
             select(JobInstance)
             .join(ranked, JobInstance.id == ranked.c.id)
             .where(ranked.c.rn == 1)
-            .order_by(JobInstance.created_at)
+            .order_by(JobInstance.created_at, JobInstance.id)
             .with_for_update(of=JobInstance.__table__, skip_locked=True)
         )).scalars().all()
-        # #3892 / ADR-0063 D4 第 5 条：vbus 刷机作业不论设备在线与否只走 6b 的
-        # vbus 名额，普通名额不认领它——否则「本 host 已有在跑 vbus 作业」守卫可被
-        # 普通路径绕过（复核 #3901 P1-2）。先过滤再截断：vbus 作业不得挤占普通名额。
-        # 不带 LIMIT 时锁住的是本 host 空闲设备各自的唯一活跃作业（uq_job_active_per_device），
-        # 行数不超过设备数。
+        # ADR-0069 D2.3 / #4276：6a 普通名额段必须过滤掉全部 is_flash_lane_pipeline 作业
+        # （含 MTK adb_reboot、展锐与 vbus_cycle），统一归口 6b 通道配额发放。
         pending_jobs = [
-            job for job in head_jobs if not is_vbus_flash_pipeline(job.pipeline_def)
+            job for job in head_jobs if not is_flash_lane_pipeline(job.pipeline_def)
         ][:effective_capacity]
 
-    # 6b. #3892 / ADR-0063 D4 第 5–6 条：vbus 刷机作业（含关机设备上的，它们被
-    #     第 4 步健康过滤挡掉）单独计数——最多 vbus_slots 个，不占 capacity。旧 Agent
-    #     不带 vbus_slots（=0），这一段整体跳过，vbus 作业保持 PENDING（D6 第 4 条）。
-    if vbus_slots > 0:
-        pending_jobs = list(pending_jobs) + await _claimable_vbus_jobs(
-            db, host_id, vbus_slots,
-        )
+    remaining_normal_capacity = max(0, effective_capacity - len(pending_jobs))
+
+    # 6b. ADR-0069 D2.3：统一刷机通道配额 K（默认 K=1），含 redelivered 在跑计入 active_lanes，
+    #     按 FIFO (created_at, id) 择优发放：在线健康设备非 vbus_cycle 刷机（受 normal capacity 约束）
+    #     及 vbus_slots > 0 时满足 ADR-0063 D4 离线豁免的 vbus_cycle 刷机。
+    lane_jobs = await _claimable_flash_lane_jobs(
+        db,
+        host_id=host_id,
+        flash_lane_limit=flash_lane_limit,
+        remaining_normal_capacity=remaining_normal_capacity,
+        vbus_slots=vbus_slots,
+        online_head_jobs=head_jobs,
+        queried_online_device_ids=queried_online_device_ids,
+    )
+    if lane_jobs:
+        pending_jobs = list(pending_jobs) + lane_jobs
 
     # 7-8. Claim loop (已按 FIFO 截断入选集合；按 (device_id, id) 确定性全序加锁防死锁)
     for job in sorted(pending_jobs, key=lambda j: (j.device_id, j.id)):
@@ -744,80 +782,130 @@ async def claim_jobs_for_host(
     return claimed, fencing_token_map
 
 
-# 不占用主机刷机的运行子状态：作业仍是 RUNNING，但已离开刷机步骤（#3892）。
-_VBUS_IDLE_EXECUTION_STATES = ("WAITING_BARRIER", "PATROL_SLEEP")
+# 不占用主机刷机的运行子状态：作业仍是 RUNNING，但已离开刷机步骤（#3892 / ADR-0069 D3.3）。
+_FLASH_LANE_IDLE_EXECUTION_STATES = ("WAITING_BARRIER", "PATROL_SLEEP")
+_VBUS_IDLE_EXECUTION_STATES = _FLASH_LANE_IDLE_EXECUTION_STATES
+_UTC_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
 
-async def _claimable_vbus_jobs(
-    db: AsyncSession, host_id: str, vbus_slots: int,
-) -> List[JobInstance]:
-    """本 host 上最早 PENDING 作业为 vbus 刷机的作业（ADR-0063 D4），设备在线与否都算。
-
-    与第 5–6 步同形：未退役、无 ACTIVE 租约、每台设备取最早 PENDING 作业并
-    ``FOR UPDATE SKIP LOCKED``；锁内按 :func:`is_vbus_flash_pipeline` 复核，
-    最早作业不是 vbus 刷机的设备不得被认领（它在等设备上线）。
-    """
-    # 单主机严格串行（#3892）：本 host 已有在跑的 vbus 刷机作业时不再发新的——
-    # 否则后续作业只会在脚本的主机锁上排队，空耗步骤超时。
-    # 已停在 INIT→PATROL barrier 或 patrol 间隔里的作业不再刷机，不算「在跑」：
-    # barrier 在等同 PlanRun 的下一台设备到达，把它算进来会让两边互相等到
-    # barrier 超时（阶段 B 真机验收 PlanRun 1242 的死锁）。execution_state 为空
-    # （刚认领、首个心跳未到）仍算在跑。
-    running = await db.execute(
-        select(JobInstance.pipeline_def).where(
+async def _active_flash_lane_job_ids(db: AsyncSession, host_id: str) -> set[int]:
+    """返回同主机当前仍占用刷机通道的 RUNNING 作业 ID 集合（ADR-0069 D2.3/D3.3）。"""
+    rows = await db.execute(
+        select(JobInstance.id, JobInstance.pipeline_def).where(
             JobInstance.host_id == host_id,
             JobInstance.status == JobStatus.RUNNING.value,
             func.coalesce(JobInstance.execution_state, "").notin_(
-                _VBUS_IDLE_EXECUTION_STATES),
+                _FLASH_LANE_IDLE_EXECUTION_STATES
+            ),
         )
     )
-    if any(is_vbus_flash_pipeline(row[0]) for row in running.all()):
+    return {
+        row[0] for row in rows.all() if is_flash_lane_pipeline(row[1])
+    }
+
+
+async def _claimable_flash_lane_jobs(
+    db: AsyncSession,
+    *,
+    host_id: str,
+    flash_lane_limit: int,
+    remaining_normal_capacity: int,
+    vbus_slots: int,
+    online_head_jobs: List[JobInstance],
+    queried_online_device_ids: set[int],
+) -> List[JobInstance]:
+    """在统一 ``K`` 配额内按 FIFO ``(created_at, id)`` 发放刷机通道作业（ADR-0069 D2.3）。
+
+    包含两类候选：
+    1) ``remaining_normal_capacity > 0`` 时，在线健康设备上的非 ``vbus_cycle`` 刷机作业；
+    2) ``vbus_slots > 0`` 时，满足 ADR-0063 D4 豁免（未退役、非 ERROR、非 unauthorized、无 ACTIVE 租约）
+       设备上的 ``vbus_cycle`` 作业。
+    """
+    active_lanes = len(await _active_flash_lane_job_ids(db, host_id))
+    available_lanes = max(0, flash_lane_limit - active_lanes)
+    if available_lanes <= 0:
         return []
-    device_rows = await db.execute(
-        select(Device.id).where(
-            Device.host_id == host_id,
-            Device.retired_at.is_(None),
-            # ADR-0063 D4 第 2 条 / §8 第 4 条：只豁免离线，不豁免 device_error。
-            # unauthorized 设备被心跳置为 ERROR，adb 关机与重启都做不到——健康
-            # 过滤之外它仍不得成为 vbus 候选（复核 #3899 comment 6706217246）。
-            Device.status != DeviceStatus.ERROR.value,
-            func.coalesce(Device.adb_state, "") != "unauthorized",
-        )
-    )
-    candidate_ids = [row[0] for row in device_rows.all()]
-    if not candidate_ids:
+    if remaining_normal_capacity <= 0 and vbus_slots <= 0:
         return []
-    busy_rows = await db.execute(
-        select(DeviceLease.device_id).where(
-            DeviceLease.device_id.in_(candidate_ids),
-            DeviceLease.status == LeaseStatus.ACTIVE.value,
+
+    candidates_by_id: Dict[int, JobInstance] = {}
+    if remaining_normal_capacity > 0:
+        for job in online_head_jobs:
+            if is_flash_lane_pipeline(job.pipeline_def) and not is_vbus_flash_pipeline(job.pipeline_def):
+                candidates_by_id[job.id] = job
+
+    if vbus_slots > 0:
+        device_rows = await db.execute(
+            select(Device.id).where(
+                Device.host_id == host_id,
+                Device.retired_at.is_(None),
+                # ADR-0063 D4 第 2 条 / §8 第 4 条：只豁免离线，不豁免 device_error / unauthorized。
+                Device.status != DeviceStatus.ERROR.value,
+                func.coalesce(Device.adb_state, "") != "unauthorized",
+            )
         )
-    )
-    busy = {row[0] for row in busy_rows.all()}
-    candidate_ids = [did for did in candidate_ids if did not in busy]
-    if not candidate_ids:
-        return []
-    rn = func.row_number().over(
-        partition_by=JobInstance.device_id,
-        order_by=(JobInstance.created_at, JobInstance.id),
-    ).label("rn")
-    ranked = (
-        select(JobInstance.id, rn)
-        .join(PlanRun, PlanRun.id == JobInstance.plan_run_id)
-        .where(
-            JobInstance.device_id.in_(candidate_ids),
-            JobInstance.status == JobStatus.PENDING.value,
-            PlanRun.status == "RUNNING",
-        )
-    ).subquery("vbus_ranked")
-    candidates = (await db.execute(
-        select(JobInstance)
-        .join(ranked, JobInstance.id == ranked.c.id)
-        .where(ranked.c.rn == 1)
-        .order_by(JobInstance.created_at, JobInstance.id)
-        .with_for_update(of=JobInstance.__table__, skip_locked=True)
-    )).scalars().all()
-    return [job for job in candidates if is_vbus_flash_pipeline(job.pipeline_def)][:vbus_slots]
+        vbus_device_ids = [row[0] for row in device_rows.all()]
+        if vbus_device_ids:
+            busy_rows = await db.execute(
+                select(DeviceLease.device_id).where(
+                    DeviceLease.device_id.in_(vbus_device_ids),
+                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                )
+            )
+            busy = {row[0] for row in busy_rows.all()}
+            vbus_free_ids = [did for did in vbus_device_ids if did not in busy]
+            vbus_free_set = set(vbus_free_ids)
+            for job in online_head_jobs:
+                if job.device_id in vbus_free_set and is_vbus_flash_pipeline(job.pipeline_def):
+                    candidates_by_id[job.id] = job
+
+            remaining_vbus_device_ids = [
+                did for did in vbus_free_ids if did not in queried_online_device_ids
+            ]
+            if remaining_vbus_device_ids:
+                rn = func.row_number().over(
+                    partition_by=JobInstance.device_id,
+                    order_by=(JobInstance.created_at, JobInstance.id),
+                ).label("rn")
+                ranked = (
+                    select(JobInstance.id, rn)
+                    .join(PlanRun, PlanRun.id == JobInstance.plan_run_id)
+                    .where(
+                        JobInstance.device_id.in_(remaining_vbus_device_ids),
+                        JobInstance.status == JobStatus.PENDING.value,
+                        PlanRun.status == "RUNNING",
+                    )
+                ).subquery("vbus_ranked")
+                vbus_heads = (await db.execute(
+                    select(JobInstance)
+                    .join(ranked, JobInstance.id == ranked.c.id)
+                    .where(ranked.c.rn == 1)
+                    .order_by(JobInstance.created_at, JobInstance.id)
+                    .with_for_update(of=JobInstance.__table__, skip_locked=True)
+                )).scalars().all()
+                for job in vbus_heads:
+                    if is_vbus_flash_pipeline(job.pipeline_def):
+                        candidates_by_id[job.id] = job
+
+    selected: List[JobInstance] = []
+    rem_norm = remaining_normal_capacity
+    rem_vbus = vbus_slots
+    for job in sorted(
+        candidates_by_id.values(),
+        key=lambda j: (_as_utc(j.created_at) or _UTC_MIN, j.id),
+    ):
+        if len(selected) >= available_lanes:
+            break
+        if is_vbus_flash_pipeline(job.pipeline_def):
+            if rem_vbus <= 0:
+                continue
+            rem_vbus -= 1
+        else:
+            if rem_norm <= 0:
+                continue
+            rem_norm -= 1
+        selected.append(job)
+    return selected
 
 
 async def claim_agent_jobs(

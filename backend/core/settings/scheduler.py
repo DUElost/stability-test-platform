@@ -110,6 +110,9 @@ class SchedulerSettings(DomainSettings):
     coordinator_heartbeat_timeout_seconds: int = 300
     post_completion_grace_seconds: int = 120
     post_completion_max_defer_seconds: int = 6 * 3600
+    # ADR-0069（#4276）：同主机刷机流水线通道并发上限 K（首期默认 1）与交接宽限期（秒）。
+    stp_flash_lane_concurrency: int = Field(default=1, ge=1)
+    flash_lane_handoff_grace_seconds: int = Field(default=180, ge=0)
 
     # ── 对账/重试批处理（P2 迁移：counter / signal_link / plan_chain / precheck）──
     stp_counter_reconcile_lookback_hours: int = 48
