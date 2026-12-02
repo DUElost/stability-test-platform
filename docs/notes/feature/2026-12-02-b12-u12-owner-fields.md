@@ -16,8 +16,8 @@ Class: feature
 
 ## Verification
 
-- `./scripts/project_python.sh scripts/run_pytest.py backend/tests/services/test_atomic_ownership_u12_4206.py backend/tests/integration/test_finishing_atomic_pg_interleaving_u4_4206.py backend/tests/services/test_finishing_job_deadline_u1_4206.py backend/tests/services/test_finishing_projection_u2_4206.py backend/tests/scheduler/test_abort_reaper.py` → 55 passed
-- `STP_GATE_BASE_REF=origin/main ./scripts/project_python.sh scripts/run_gates.py check:quick`
+- `./scripts/project_python.sh scripts/run_pytest.py backend/tests/services/test_cross_contract_u10_4206.py backend/tests/services/test_atomic_ownership_u12_4206.py backend/tests/integration/test_finishing_atomic_pg_interleaving_u4_4206.py backend/tests/services/test_finishing_job_deadline_u1_4206.py backend/tests/services/test_finishing_projection_u2_4206.py backend/tests/scheduler/test_abort_reaper.py` → 67 passed（含 U10 C15 12/12）
+- `STP_GATE_BASE_REF=origin/main ./scripts/project_python.sh scripts/run_gates.py check:quick` → 16/16 OK
 
 ## Revisit
 
