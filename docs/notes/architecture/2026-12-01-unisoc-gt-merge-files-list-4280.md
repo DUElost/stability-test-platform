@@ -14,7 +14,7 @@ Class: architecture
   - `_run_unisoc_merge_sync` 持 `_exclusive_merge_tool_lock(script_parent)` 串行运行子进程，在 `finally` 中删除 `listfile`，检查 `returncode != 0` 与 `merge_stderr_indicates_failure`，再复用 `_publish_merge_to_center(platform="unisoc")` → `_register_merge_artifacts` 写入 `dedup/{run}/merge/unisoc/`；仅当中心未配置且登记成功时保留 `output_dir` 作交付物，其余路径在 `finally` 清理 `output_dir`。
   - `resolve_unisoc_merge_tool()` 保持 fail-closed 校验不变（仅认 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF=Scan-Result-GT/<version>`、`tool_manifest.json`、站点 tarball sha256、安全成员与 `.stp-verified`）。
 - 路由前置门控（`backend/api/routes/dedup.py` `trigger_merge`）：按 `current` 分区平台集合区分工具检查——仅含 `unisoc` 时核验 `resolve_unisoc_merge_tool()`，不再因未配 MTK `STP_BACKEND_DEDUP_SCAN_*` 误报 `503 scan tool not configured`；纯 MTK 与未分区 legacy 行为保持不变。
-- 清单（`tool_manifest.json`）：按 ADR-0051 只增不改，保留 `2026.09.23`、`2026.11.19`、`2026.11.20` 原条目不变，追加 `Scan-Result-GT/2026.12.01`（`package_sha256: 5554e6af613aa00db8d949275d3c6f89cde88df5dae1091cf3ac12b20caf6bbe`，`python: null`，`retired: false`）。
+- 清单（`tool_manifest.json`）：按 ADR-0051 只增不改，保留 `2026.09.23`、`2026.11.19`、`2026.11.20` 原条目不变，追加 `Scan-Result-GT/2026.12.01`（`package_sha256: 8314d4f4fa62af03017cdf7b9d503e055b44c4f3541ceed3491ae706a24dde85`，对齐 `DUElost/automation-toolkit#37` 分支 `cursor/gt-org-merge-cli-05a2` head `1eaae23` 的确定性打包结果；`python: null`，`retired: false`）。
 - 文档同步：更新 ADR-0032（v1.3）、ADR-0062（v2.2）、`docs/adr/README.md`、`docs/design/2026-scan-upload-merge-contract.md`、`docs/design/2026-semantic-ownership.md`、`docs/design/2026-log-chain-global-semantics.md` 与 `backend/.env.example`。
 
 ## Alternatives
