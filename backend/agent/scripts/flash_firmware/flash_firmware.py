@@ -103,8 +103,10 @@ v1.4.0（#3892 / ADR-0063 D3）：新增 `trigger_mode`，缺省 `adb_reboot` �
     不按 serial 反查。上电后 `vbus_brom_timeout_seconds` 内没捕获到 BROM → 杀工具、
     下一次尝试重新切电；绑错口仍立即终止不重试。
   - 刷后锁内：开机到 ADB（boot_completed=1）→ boot 稳定 → 跳过 OOBE（与
-    oobe_skip 同配方，脚本内实现）→ 版本核验，各阶段独立硬超时；
-    `verify_version=false` 或无目标版本时拒绝 vbus。
+    oobe_skip 同配方，脚本内实现）→（`verify_version=true` 时）版本核验，
+    各阶段独立硬超时。`verify_version` 缺省 true；显式 false 时不得因关闭核验
+    拒绝 vbus（ADR-0063 D3；#4339）。`verify_version=true` 且 route 无目标版本时
+    仍在取锁前拒绝。
   - 上电后任一失败、异常或 SIGTERM/SIGINT/SIGHUP，都在交出锁前对本槽位断电
     隔离；只有全链成功才保持供电。结果带 `vbus` 段（槽位、切电记录、阶段耗时、
     是否隔离）。
@@ -222,8 +224,9 @@ STP_STEP_PARAMS schema:
     allow_nfs_direct_fallback : bool (optional, default false; L1 缓存空间不足时直读 NFS)
     allow_permit_bypass     : bool (optional, default false; 仅许可不可达超限时降级)
     verify_version          : bool (optional, default true; env STP_FLASH_VERIFY_VERSION；
-                          刷后回读版本核验，不一致判失败；adb_reboot 路径在跳过
-                          OOBE 之后才核验)
+                          刷后回读版本核验，不一致判失败；adb_reboot / vbus 均在
+                          跳过 OOBE 之后才核验。缺省 true；显式 false 时 vbus 不
+                          拒绝，成功收在写包+开机+OOBE（#4339）)
     verify_wait_seconds     : int  (optional, default 300; 刷后等设备回到 adb 的上限)
     oobe_timeout_seconds    : int  (optional, default 60, 1..3600; 仅 adb_reboot：
                           刷后锁内跳过 OOBE 的硬上限；vbus 用 vbus_oobe_timeout_seconds)
@@ -3047,11 +3050,14 @@ def _vbus_skip_oobe(serial: str, adb_path: str, timeout: int,
 def _vbus_post_flash(
     route: dict, serial: str, adb_path: str, cfg: dict, report: dict,
     boot_stabilize_seconds: int, boot_stabilize_max_wait: int, seq: "list[int]",
+    *, verify_version: bool = True,
 ) -> "tuple[bool, bool, dict, dict]":
     """vbus 刷后阶段，返回 (reenumerated, ok, verify_report, boot_stable_report)。
 
     每个阶段有自己的硬超时；任一不过 → ok=False，verify_report["error"] 写明阶段。
     不在这里断电：断电属于锁结算（成功与否只在一处决定，信号路径同口径）。
+    ``verify_version=false`` 时跳过 prop 版本核验（#4339 / ADR-0063）；开机与 OOBE
+    仍必须通过。声明机型路由的刷后机型回读不因关闭版本核验而跳过。
     """
     stages = report.setdefault("stages", {})
     verify_report: dict = {"stage": None}
@@ -3086,13 +3092,19 @@ def _vbus_post_flash(
         verify_report.update({"stage": "oobe", "error": oobe.get("error")})
         return True, False, verify_report, boot_stable_report
 
-    started = time.monotonic()
-    ok, version_report = _verify_after_flash(
-        route, serial, adb_path, cfg["verify_timeout_seconds"],
-        on_tick=lambda: _emit_progress(seq, stage="verify-wait"),
-    )
-    stages["verify_seconds"] = round(time.monotonic() - started, 1)
-    verify_report.update(version_report)
+    if verify_version:
+        started = time.monotonic()
+        ok, version_report = _verify_after_flash(
+            route, serial, adb_path, cfg["verify_timeout_seconds"],
+            on_tick=lambda: _emit_progress(seq, stage="verify-wait"),
+        )
+        stages["verify_seconds"] = round(time.monotonic() - started, 1)
+        verify_report.update(version_report)
+    else:
+        ok = True
+        verify_report["skipped_reason"] = "verify_version disabled"
+        stages["verify_seconds"] = 0.0
+
     if ok and route.get("decided_by") == "declared_model":
         # 机型是声明的、不是读出来的：刷后必须回读核对，声明错就判失败。
         actual_model = _adb_getprop("ro.product.model", adb_path, serial)
@@ -3163,11 +3175,10 @@ def main() -> None:
         _param_or_env(args, "verify_version", "STP_FLASH_VERIFY_VERSION", ""),
         default=True,
     )
-    if vbus and (not verify_version or not route.get("version")):
-        # ADR-0063 D3 第 3 条：版本核验是 vbus 单台流程的收尾判据——没有它，
-        # 「上电后刷进去的是不是这台」就没有任何回读证据。
+    if vbus and verify_version and not route.get("version"):
+        # ADR-0063 D3（#4339）：开启核验时必须有目标版本；关闭核验不再堵死 vbus。
         _output(False, error_message=(
-            "vbus_cycle requires verify_version=true and a target version "
+            "vbus_cycle with verify_version=true requires a target version "
             "(manifest.json version)"),
             metrics={"trigger_mode": trigger_mode, "route": route})
         return
@@ -4129,7 +4140,7 @@ def main() -> None:
                 reenumerated, verify_ok, verify_report, boot_stable_report = \
                     _vbus_post_flash(route, serial, adb_path, vbus_cfg, vbus_report,
                                      boot_stabilize_seconds, boot_stabilize_max_wait,
-                                     seq)
+                                     seq, verify_version=verify_version)
                 vbus_success = verify_ok and verdict_ok and final_rc == 0
                 _emit_progress(seq, stage="done")
             except Exception:
