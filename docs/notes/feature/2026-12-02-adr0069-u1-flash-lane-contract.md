@@ -16,7 +16,7 @@ Class: feature
 
 ## Verification
 
-- `PYTHONPATH="$PWD" /home/debian13/stability-test-platform/.venv/bin/python -m pytest backend/agent/tests/test_flash_lane_contract.py backend/agent/tests/test_vbus_init_check_order_3892.py backend/agent/tests/test_b12_u5_critical_section_4206.py tests/test_agent_import_boundary.py -v`：`95 passed`（含 `test_contracts_package_imports_only_stdlib_registered_third_party_and_itself`）
+- `PYTHONPATH="$PWD" /home/debian13/stability-test-platform/.venv/bin/python -m pytest backend/agent/tests/test_flash_lane_contract.py backend/agent/tests/test_vbus_init_check_order_3892.py backend/agent/tests/test_b12_u5_critical_section_4206.py tests/test_agent_import_boundary.py -v`：`96 passed`（含 `test_contracts_package_imports_only_stdlib_registered_third_party_and_itself` 与 `enabled=False` 边界双态用例）
 - `/home/debian13/stability-test-platform/scripts/project_python.sh scripts/run_gates.py check:quick`：`16 gates` 全绿
 - `/home/debian13/stability-test-platform/scripts/project_python.sh tools/dev/check-internal-ip-leak.py --check`：通过（4573 个文件无真实内网主机地址）
 

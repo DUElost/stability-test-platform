@@ -128,6 +128,21 @@ class TestFlashLanePermitHoldSpan:
         ]
         assert flash_lane_permit_hold_span(mixed_init) == (0, 3)
 
+    def test_disabled_post_trailing_and_disabled_non_post_gap(self):
+        trailing_disabled_post = [
+            {"action": "script:flash_firmware"},
+            {"action": "script:oobe_skip", "enabled": True},
+            {"action": "script:check_device", "enabled": False},
+        ]
+        assert flash_lane_permit_hold_span(trailing_disabled_post) == (0, 1)
+
+        middle_disabled_non_post = [
+            {"action": "script:flash_firmware"},
+            {"action": "script:monkey_setup", "enabled": False},
+            {"action": "script:oobe_skip", "enabled": True},
+        ]
+        assert flash_lane_permit_hold_span(middle_disabled_non_post) == (0, 2)
+
     def test_action_sets_match_adr0069(self):
         assert FLASH_LANE_ACTIONS == frozenset({
             "script:flash_firmware",
