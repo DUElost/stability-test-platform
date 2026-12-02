@@ -1,6 +1,6 @@
 # ADR-0062：设备日志先汇总去重、再按问题上传代表证据
 
-- 状态：**Accepted** v2.1（2026-11-30 Owner 裁决：废止 UNISOC `CURRENT` 分区控制面 merge 复用 MTK `-merge_files_list`，与 ADR-0032 v1.2 D11 对齐，见 §10.10；v2.0 于 2026-11-23 起草，经第 6 轮独立复核通过，同日 Owner 裁决接受：增补中心存储实时可写门控、UNISOC 并入 `DEDUP_FIRST` 与阶段 D 退出旧链，见 §10.9；**各阶段激活条件未满足前，[v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)与 B8 MTK 交付边界按 §9.2 延续生效——该延续只限 MTK 与未被 v2.1 触及的范围，UNISOC `CURRENT` 分区的控制面 merge 工具归属自 v2.1 起按 D6A 执行，不再沿用 v1.2 基线中的 MTK 工具路径**。v1.2 于 2026-11-16 Accepted：Owner 收窄 B8 交付边界，见 §10.8；v1.0 于 2026-11-02 Accepted，同日 ADR-0053 转 Superseded。实施按 §9 走 ADR-0058 批次）
+- 状态：**Accepted** v2.2（2026-12-01 修订 D6A：UNISOC `CURRENT` 分区控制面 merge 从 `scan_result.py -d` 修订为 `Scan-Result-GT/2026.12.01+` 的 `scan_result.py -merge_files_list <listfile>`，与 ADR-0032 v1.3 D11 对齐，见 §10.11；v2.1 2026-11-30 Owner 裁决：废止 UNISOC `CURRENT` 分区控制面 merge 复用 MTK `-merge_files_list`，与 ADR-0032 v1.2 D11 对齐，见 §10.10；v2.0 于 2026-11-23 起草，经第 6 轮独立复核通过，同日 Owner 裁决接受：增补中心存储实时可写门控、UNISOC 并入 `DEDUP_FIRST` 与阶段 D 退出旧链，见 §10.9；**各阶段激活条件未满足前，[v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)与 B8 MTK 交付边界按 §9.2 延续生效——该延续只限 MTK 与未被 v2.1/v2.2 触及的范围，UNISOC `CURRENT` 分区的控制面 merge 工具归属自 v2.1 起按 D6A 执行，不再沿用 v1.2 基线中的 MTK 工具路径**。v1.2 于 2026-11-16 Accepted：Owner 收窄 B8 交付边界，见 §10.8；v1.0 于 2026-11-02 Accepted，同日 ADR-0053 转 Superseded。实施按 §9 走 ADR-0058 批次）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-10-29
@@ -38,7 +38,8 @@
   - v1.1 2026-11-04 写入 Owner 两项裁定（§10.7）：问题归并规则只由自研扫描工具维护，平台只读工具输出；工具按版本发布后才可部署。修订 D4（新增第 7、8 条）与 D6 第 1 条，D12 第 3 条不变。
   - v1.2 2026-11-16：按 Owner 裁定将 B8 的交付出口收窄到已登记的日志证据、统计和缺口，调整 D10、D14–D16 与阶段二验收（§10.8）。
   - v2.0 2026-11-23（Accepted，经第 1–6 轮独立复核修订并于 2026-11-23 由 Owner 裁决接受）：固定引用 [v1.2 Accepted 全文基线](https://github.com/DUElost/stability-test-platform/blob/71b7ee51682ce1b0bdd11044e78253ba1adc5f4c/docs/adr/ADR-0062-device-log-dedup-before-upload.md)；按 2026-11-22~23 现网测绘与 Owner 三项裁决（§10.9），增补中心存储统一拒陈旧可写守卫（D2.4）、UNISOC 唯一 ADB 采集与基线隔离/完整空证明/命名固化/不可变缓冲/离线扫描（D2.5、D4.8–9、D6.1、D8.2、D9.6）、条件性解除「仅限 MTK」限定与分阶段验收及阶段 D 统一旧链入口冻结+真实写入者排空屏障（§2、§5、D3.1、D11、D12.1、D13.3/6、§9、§11，并对齐 §11.15 影子期 `NOT_READY` 先于 `SCOPE_ONLY` 与 ADR-0059 单规则句拆分）。对应批次未完成 §9.2 分阶段激活前，v1.2 条款继续作为对应未激活范围的现行权威执行。
-  - v2.1 2026-11-30（Accepted，Owner 裁决，#4280）：新增 D6A 并修订 §5 适用范围、§7 与 §10.10——UNISOC `CURRENT` 分区的控制面 merge 不得再复用 MTK `start_log_scan -merge_files_list`，必须按 ADR-0032 v1.2 D11 以已发布的 Scan-Result-GT `scan_result.py -d` 产出 legacy merge xls；该条不等待 §9.2 阶段 C 的 `DEDUP_FIRST` 激活，实现批次另开。D6 第 1 条的 `stp.issue_match_*` 约束仍只适用于 `DEDUP_FIRST` 分区，其向 `CURRENT` 的扩展记为后续切片。
+  - v2.1 2026-11-30（Accepted，Owner 裁决，#4280）：新增 D6A 并修订 §5 适用范围、§7 与 §10.10——UNISOC `CURRENT` 分区的控制面 merge 不得再复用 MTK `start_log_scan -merge_files_list`，必须按 ADR-0032 v1.2 D11 以已发布的 Scan-Result-GT（当时暂定 `scan_result.py -d`，后由 v2.2 修订）产出 legacy merge xls；该条不等待 §9.2 阶段 C 的 `DEDUP_FIRST` 激活。D6 第 1 条的 `stp.issue_match_*` 约束仍只适用于 `DEDUP_FIRST` 分区，其向 `CURRENT` 的扩展记为后续切片。
+  - v2.2 2026-12-01（Accepted，#4280）：修订 D6A 第 2 条并新增 §10.11，与 ADR-0032 v1.3 D11 对齐——控制面 UNISOC `CURRENT` merge 必须写 UTF-8 临时清单并以已发布的 `Scan-Result-GT`（`2026.12.01+`）`scan_result.py -merge_files_list <listfile>`（配合 `-o <output_dir>`）产出 `Result_MergeFiles.xls`，不得调用 `scan_result.py -d` 处理控制面平铺 `*_org.xls`（`-d` 要求 `{version}/{device}/` 目录树，实测 `RC=1` 失败）。
 
 ## 1. 背景与证据
 
@@ -233,12 +234,12 @@ merge 的结果影响下游报表。已经写入 `devices/` 的字节仍保留�
 4. 本条修订 ADR-0053 D7 规则 3。控制面必须在同一实际 PlanRun 内完成签名级归并和累计计数。
 5. ADR-0053 D7 规则 1、2、4、5 对既有下游消费继续有效。
 
-### D6A `CURRENT` 分区的 UNISOC 控制面 merge（v2.1，#4280）
+### D6A `CURRENT` 分区的 UNISOC 控制面 merge（v2.1 起，v2.2 修订于 2026-12-01，#4280）
 
-本条与 [ADR-0032 v1.2 D11](./ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md) 是同一裁决的两个落点；两处表述不一致时，以 D11 的工具归属为准，本条只补本 ADR 的分区口径。
+本条与 [ADR-0032 v1.3 D11](./ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md) 是同一裁决的两个落点；两处表述不一致时，以 D11 的工具归属为准，本条只补本 ADR 的分区口径。
 
 1. 对运行模式为「现行」（`CURRENT`）的 UNISOC 分区，控制面不得调用 MTK `start_log_scan -merge_files_list` 做跨 host merge，也不得把该工具的产出登记为 UNISOC 的 `merge_result_xls` 终表。
-2. 对同一分区，控制面必须以已发布的 Scan-Result-GT 的 `scan_result.py -d` 入口完成控制面 merge，并产出与现行 `CURRENT` 链兼容的 legacy merge xls。控制面必须只运行已发布且校验通过的 Scan-Result-GT 版本；版本身份与校验载体的对齐方式由实施批次核定并登记。
+2. 对同一分区，控制面必须写 UTF-8 临时清单并以已发布的 `Scan-Result-GT`（`2026.12.01` 及后续发布版本）的 `scan_result.py -merge_files_list <listfile>`（配合 `-o <output_dir>`）入口完成控制面 merge，产出与现行 `CURRENT` 链兼容的 `Result_MergeFiles.xls`。控制面不得调用 `scan_result.py -d` 处理控制面平铺 `*_org.xls`（`-d` 要求 `{version}/{device}/` 目录树，实测 `RC=1` 失败），且只得运行已发布并在 `tool_manifest.json` 校验通过的 Scan-Result-GT 版本。
 3. 本条自 v2.1 起生效，不以 §9.2 阶段 C 的 `DEDUP_FIRST` 激活为前置。实施批次未合入前，现行代码的 MTK 工具路径属于待收口的不合规存量；实施者不得把该存量解释为本条的过渡豁免。
 4. D6 第 1 条的 `stp.issue_match_request` / `stp.issue_match_result` 仍只约束 `DEDUP_FIRST` 分区的 S6。实施者不得以该契约尚未扩展到 `CURRENT` 为由推迟第 1、2 条；该扩展属于后续切片，未立项前 `CURRENT` 只认第 2 条。
 5. 本条不改变 MTK 分区的任何 merge 规则、命令与产物路径，也不改变 `CURRENT` 分区的采集、主机汇总、上送、extract 与 `ARCHIVED` 判据（ADR-0032 D10）。
@@ -623,6 +624,15 @@ Owner 裁决（#4280）：PlanRun 1750 实证表明，MTK `start_log_scan -merge
 | 2. 与 `DEDUP_FIRST` 的关系 | D6 第 1 条的 `stp.issue_match_*` 仍只适用于 `DEDUP_FIRST` 分区；其向 `CURRENT` 的扩展记为后续切片，不阻塞第 1 项 | D6A 第 4 条 |
 | 3. MTK 边界 | MTK 的 merge 规则、命令与产物路径不变 | D6A 第 5 条；ADR-0032 D11 第 1 条 |
 | 4. 实施形态 | 本修订只锁决策；引擎按平台分流、工具版本校验对齐与 1750 同类输入对拍由另开的实现批次完成 | ADR-0032 §Revisit；#4280 保持打开 |
+
+### 10.11 v2.2（2026-12-01）
+
+生产环境与本地复现证实，`Scan-Result-GT` 的 `scan_result.py -d` 要求 `{version}/{device}/` 问题包目录树，在控制面平铺 `*_org.xls` 副本上退出码为 `1`（`RC=1`）；`DUElost/automation-toolkit#37` 已为 `Scan-Result-GT`（`2026.12.01`）新增互不兼容 `-d` 的 `-merge_files_list <listfile>`（可选 `-o <output_dir>`）入口。
+
+| 裁决项 | 变更内容 | 落点 |
+|---|---|---|
+| 1. UNISOC `CURRENT` 控制面 merge 的 CLI 入口 | 由 `scan_result.py -d` 修订为 `scan_result.py -merge_files_list <listfile>`（配合 `-o <output_dir>`）；控制面不得对平铺 `*_org.xls` 调用 `-d` 也不得调用 MTK `-merge_files_list` | D6A 第 2 条；ADR-0032 v1.3 D11 第 3 条 |
+| 2. 清单与发布载体 | `tool_manifest.json` 追加 `Scan-Result-GT/2026.12.01`；生产启用前置为 `automation-toolkit#37` 发布到站点 `packages/` 与控制面配置 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF=Scan-Result-GT/2026.12.01` | ADR-0032 §Revisit；#4280 保持打开 |
 
 ## 11. 走查场景（1–13 归 B8 阶段一；14–19 归 v2.0 阶段 A/C/D 分阶段验收）
 
