@@ -1,5 +1,8 @@
 # 2026-12-02: 限制 `attach_finishing_trace_hints` 预取巡检历史行数（#4306）
 
+Status: implemented
+Class: bug-fix
+
 - **Issue**: #4306（关联 #4206 B12-U8、PR #4285）
 - **Scope**: `backend/services/plan_run_devices.py`, `backend/tests/services/test_finishing_trace_hints_bounded_4306.py`
 
