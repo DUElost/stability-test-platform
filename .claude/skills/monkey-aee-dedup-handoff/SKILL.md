@@ -1,6 +1,6 @@
 ---
 name: monkey-aee-dedup-handoff
-description: Monkey 长稳专项的 AEE 事件日志跨 PlanRun 去重汇总、向 Jira 交付共享根导出代表证据、产出或回填厂商格式 Jira 输入表单的 SOP。触发时机：用户给出一个或多个 `plan-runs/<id>` 并要求「日志去重汇总」「把去重后的日志放到 15.4」「出一份可供 Jira 提交的表单」「同步真实 Count/DeviceCount」，或专项完结后需要按 build 拆分交付证据时。本文的「去重」特指按 (串号, 事件目录名) 做跨 run 事件去重、再按问题指纹做问题归并；「表单」特指厂商格式 `Result_None_None_MonkeyAEE_SH_*.xls`。
+description: Monkey 长稳专项的 AEE 事件日志跨 PlanRun 去重汇总、向 Jira 交付共享根导出代表证据、产出或回填厂商格式 Jira 输入表单的 SOP（MTK / aee_exp 路径）。触发时机：用户给出一个或多个 `plan-runs/<id>` 并要求「日志去重汇总」「把去重后的日志放到 15.4」「出一份可供 Jira 提交的表单」「同步真实 Count/DeviceCount」，或专项完结后需要按 build 拆分交付证据时。本文的「去重」特指按 (串号, 事件目录名) 做跨 run 事件去重、再按问题指纹做问题归并；「表单」特指厂商格式 `Result_None_None_MonkeyAEE_SH_*.xls`。展锐（UNISOC）稳定性收取 / Yloginfo / Ngong 交付改走 unisoc-stability-result-collect。
 ---
 
 # Monkey AEE 日志去重汇总与 Jira 交付 SOP
@@ -12,8 +12,10 @@ description: Monkey 长稳专项的 AEE 事件日志跨 PlanRun 去重汇总、�
 > `docs/design/2026-scan-upload-merge-contract.md` 为准。本文只写触发、顺序、命令模板与红线，不重复定义协议。
 > 校准来源：2026-11-05（run 1179/1193/1195/1198、1190/1196、1200）与 2026-11-12（P535AA 四 run、8 个 build）实跑。
 > 参考实现：`scripts/` 收录 `per-build` 管线实跑脚本的清洗版（脱敏、标注 `CONFIG`），见「附录：固化参考脚本」。
+> 展锐（UNISOC）PlanRun / `dedup/<run>/unisoc/` / Yloginfo 布局：停止本流程，改走
+> `unisoc-stability-result-collect`。
 
-适用条件：一个或多个 Monkey 长稳 PlanRun 需要合成一份 Jira 输入；事件日志可能在中心存储、也可能仍留在 Agent host；共享交付根可写。
+适用条件：一个或多个 **MTK** Monkey 长稳 PlanRun 需要合成一份 Jira 输入；事件日志可能在中心存储、也可能仍留在 Agent host；共享交付根可写。
 
 > 警告：本流程会向 Jira 交付共享根写入目录与表单，写错目录会污染下游 Jira 输入且难以从目录反查来源。执行者必须先向 Owner 确认下节「前置检查」的全部四项；执行者不得自行推断目标目录名与日期、不得未备份覆盖既有表单或事件目录、不得沿用其他会话的授权。
 
