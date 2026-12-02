@@ -488,6 +488,8 @@ def run_task_wrapper(
             step_trace_uploader=step_trace_uploader,
             teardown_resume=teardown_resume,
             network_session=run.get("network_session"),
+            segment_bindings=run.get("segment_bindings"),
+            segment_watermarks=run.get("segment_watermarks"),
         )
 
         watcher_summary = None

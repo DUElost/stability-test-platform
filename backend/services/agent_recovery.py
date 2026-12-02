@@ -38,7 +38,11 @@ from backend.services.device_return import (
     _footprint_families_for_job_async,
     handle_job_lease_release,
 )
+from backend.agent.contracts.segment_evidence import (
+    extract_frozen_segments_from_pipeline_def,
+)
 from backend.services.finishing_guard import pipeline_def_for_agent
+from backend.services.segment_evidence import get_segment_watermarks_for_job
 from backend.services.plan_dispatcher_core import (
     apply_dispatch_host_watcher_admin_state_to_policy,
     extract_dispatch_host_watcher_admin_states,
@@ -206,6 +210,11 @@ async def build_recovery_job_payload(
         # ADR-0026 barrier: recovered jobs still need PRH identity + peer count.
         "plan_run_host_id": plan_run_host_id,
         "plan_run_host_total_job_count": plan_run_host_total_job_count,
+        # ADR-0068 D1 / B14 U1: frozen segment bindings & durable watermark.
+        "segment_bindings": extract_frozen_segments_from_pipeline_def(
+            job.id, job.pipeline_def
+        ),
+        "segment_watermarks": await get_segment_watermarks_for_job(db, job.id),
     }
     if in_teardown:
         run_ctx = (

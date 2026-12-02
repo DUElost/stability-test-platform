@@ -1,6 +1,6 @@
 # ADR-0032：展锐与 MTK 并列日志链路（Watcher 实时 + 归档 dedup）（#463 / #73）
 
-- 状态：**Accepted**（v1.2：废止 UNISOC 控制面 merge 复用 MTK `-merge_files_list`，UNISOC 必须走 Scan-Result-GT 自有控制面 merge 链（含 `CURRENT` 分区），#4280，2026-11-30；v1.1：D8 增补展锐 inotifyd 实时唤醒层（opt-in 默认关），#1998，2026-09-19；v1.0：DLE 终态语义两平台同构裁决入 §D10，#463，2026-09-19；v0.9：平台路由收口 R1–R4 已裁决并实施 2026-09-15，R3 条件裁决由 v0.8 的 B3 通过**达成**——该 R3 结论已由 v1.2 废止；v0.8：B3 spike 已执行，D3 转已验证——该结论已由 v1.2 废止；P1 编码已合入 main 2026-08-31）
+- 状态：**Accepted**（v1.3：D11 控制面 UNISOC merge 从 `scan_result.py -d` 修订为已发布 Scan-Result-GT `2026.12.01+` 的 `scan_result.py -merge_files_list <listfile>`（`-d` 要求 `{version}/{device}/` 目录树，在平铺 `*_org.xls` 副本上实测 `RC=1` 失败），#4280，2026-12-01；v1.2：废止 UNISOC 控制面 merge 复用 MTK `-merge_files_list`，UNISOC 必须走 Scan-Result-GT 自有控制面 merge 链（含 `CURRENT` 分区），#4280，2026-11-30；v1.1：D8 增补展锐 inotifyd 实时唤醒层（opt-in 默认关），#1998，2026-09-19；v1.0：DLE 终态语义两平台同构裁决入 §D10，#463，2026-09-19；v0.9：平台路由收口 R1–R4 已裁决并实施 2026-09-15，R3 条件裁决由 v0.8 的 B3 通过**达成**——该 R3 结论已由 v1.2 废止；v0.8：B3 spike 已执行，D3 转已验证——该结论已由 v1.2 废止；P1 编码已合入 main 2026-08-31）
 - 优先级：P1
 - 目标里程碑：M7（方案 C 下补齐展锐 **实时信号 + 终态 dedup** 双覆盖面）
 - 日期：2026-08-31
@@ -20,7 +20,8 @@
 | v0.9 | 2026-09-15 | **平台路由收口**（§D9 / #2192）：R1 完备性单位由 host 改为 **(host, platform) 期望集**，B1 旧函数名同步为 `scan_completeness`；R2 逐平台 merge 结果落 `run_context.merge_platforms`；R3「同一 merge 工具」的条件裁决由 **v0.8（B3 通过）达成**——D3 维持；R4 未支持态与死接口收口（**a1** 删 `PlatformCollector.detect()` / **b1** 控制面派生 `has_collection_impl` / **b3** Agent 留痕）。**注**：v0.8 已被 B3 占用，平台路由修订故取 v0.9，不挤占已发布版本 |
 | v1.0 | 2026-09-19 | **DLE 终态语义两平台同构裁决**（§D10 / #463）：`ARCHIVED` 判定对 MTK/UNISOC **同义同判**（同一 extract 归档链，无平台分支）；否决「上送即归档」（语义分叉）；实现层残余差异（输入来源 / 上送触发源 / 表头归一）登记于契约文档，不构成状态机差异 |
 | v1.1 | 2026-09-19 | **D8 增补：展锐 inotifyd 实时唤醒层**（§D8 / #1998 P2 实时性，opt-in **默认关**）：开启且平台=UNISOC 时 watcher 以 UNIVIEW 分类订阅 uniview 根（`required_categories` 随之换 `["UNIVIEW"]`，否则 MTK AEE 类必败 → watcher 恒不创建）；inotifyd 事件**只作 `reconciler.wake()` 唤醒**（绕过 batch 5s 聚合），信号/DLE 仍由 reconciler 独占产出（无双写）；唤醒带最小间隔地板（默认 2s，未真机校准）。**采纳前置 = 真机探测清单**（inotifyd 在位 / 目录可读性 / mask / 写盘时序，见 #1998），探测通过前不启用 |
-| v1.2 | 2026-11-30 | **废止 UNISOC 控制面 merge 复用 MTK 工具**（§D11 / #4280，Owner 裁决）：D3 的「控制面同一 merge 工具」、D7 的「控制面同一 `-merge_files_list`」、v0.8 §B3 的「同一工具成立」结论与 v0.9 R3 的「条件达成、D3 维持」结论全部废止；B3 实测只保留为「MTK 工具能消费 15 列输入并产出 xls」的历史证据，不得再作为 UNISOC 问题归并等价的证据。新增 D11：UNISOC 控制面 merge 必须走 Scan-Result-GT 自有链；`CURRENT` 分区的调用形态按已发布的 `scan_result.py -d` 定（见 D11 第 3 条），`stp.issue_match_*` 对 `CURRENT` 的扩展记为后续切片；MTK 的 merge 工具、命令与路径不变。实现批次另开，本修订不改代码 |
+| v1.2 | 2026-11-30 | **废止 UNISOC 控制面 merge 复用 MTK 工具**（§D11 / #4280，Owner 裁决）：D3 的「控制面同一 merge 工具」、D7 的「控制面同一 `-merge_files_list`」、v0.8 §B3 的「同一工具成立」结论与 v0.9 R3 的「条件达成、D3 维持」结论全部废止；B3 实测只保留为「MTK 工具能消费 15 列输入并产出 xls」的历史证据，不得再作为 UNISOC 问题归并等价的证据。新增 D11：UNISOC 控制面 merge 必须走 Scan-Result-GT 自有链；`CURRENT` 分区的调用形态按当时已发布的 `scan_result.py -d` 暂定（后由 v1.3 修订），`stp.issue_match_*` 对 `CURRENT` 的扩展记为后续切片；MTK 的 merge 工具、命令与路径不变 |
+| v1.3 | 2026-12-01 | **修订 D11 UNISOC 控制面 CLI 为 `scan_result.py -merge_files_list <listfile>`**（#4280）：生产实测证明 `scan_result.py -d` 要求 `{version}/{device}/` 问题包目录树，在控制面平铺 `*_org.xls` 副本上退出码为 `1`（`RC=1`）；`DUElost/automation-toolkit#37` 已在 `Scan-Result-GT`（`2026.12.01`）新增互不兼容 `-d` 的 `-merge_files_list <listfile>`（可选 `-o <output_dir>`）入口。修订 D11 第 3 条、落地动作与 Revisit：控制面 UNISOC merge 必须写 UTF-8 临时清单并调用已发布 `Scan-Result-GT` 的 `scan_result.py -merge_files_list <listfile> -o <output_dir>`，不得再调用 `scan_result.py -d` 也不得调用 MTK `start_log_scan -merge_files_list` |
 
 ## 背景
 
@@ -178,16 +179,16 @@ scan_now（控制面）→ Agent 按 platform 路由
 - #463 2026-09-14 评论的附带要求（展锐专属告警）已由 **#2394** 满足（两条规则 +
   promtool 场景）。
 
-### D11：UNISOC 控制面 merge 必须走 Scan-Result-GT 自有链（**已裁定**，#4280，2026-11-30）
+### D11：UNISOC 控制面 merge 必须走 Scan-Result-GT 自有链（**已裁定**，#4280，2026-11-30 起，v1.3 修订于 2026-12-01）
 
 本条废止 D3、D7 与 §B3 中「UNISOC 控制面 merge 复用 MTK 工具」的全部表述，并同时关闭 ADR-0062 v2.0 留下的 `CURRENT` 分区调用问题。现行代码仍按废止前的路径执行时，该代码属于待实现批次收口的不合规存量；任何人不得以「代码仍如此运行」为由主张本条未生效。
 
 1. 控制面必须按平台选择 merge 工具。控制面对 MTK 分区必须继续使用 `STP_BACKEND_DEDUP_SCAN_*` 指向的 `start_log_scan -merge_files_list`；MTK 的归并规则、命令与产物路径不得因本条变更。
-2. 控制面对 UNISOC 分区不得调用 `start_log_scan -merge_files_list`，也不得把 MTK 工具产出的 `Result_MergeFiles*.xls` 登记为 UNISOC 问题的终表。控制面必须调用受版本管理的 Scan-Result-GT 完成 UNISOC 的跨 host 问题归并，并把其产出登记为该 UNISOC 分区的 `merge_result_xls`。
-3. 对运行模式为 `CURRENT` 的 UNISOC 分区（ADR-0062 D13 的「现行」分区，下同），控制面必须以已发布的 Scan-Result-GT 的 `scan_result.py -d` 入口完成控制面 merge，并产出与现行 `CURRENT` 链兼容的 legacy merge xls。现网已发布的 Scan-Result-GT 只公开 `scan_result.py -d` 这一入口，且 PlanRun 1750 的跨机回放正是经该入口得到与单机汇总一致的归并结果，故 `CURRENT` 的调用形态就此定为 `scan_result.py -d`，不再保留「待选」状态。实施批次必须把 B1 分区后的 UNISOC 输入集按该入口的已发布契约喂入；工具的输入目录形态、暂存与产物收割细节由实施批次按已发布版本核定，实施者不得为迁就控制面现状自创 `-merge_files_list` 兼容参数，也不得改用未发布的工具形态。
+2. 控制面对 UNISOC 分区不得调用 MTK `start_log_scan -merge_files_list`，也不得把 MTK 工具产出的 `Result_MergeFiles*.xls` 登记为 UNISOC 问题的终表。控制面必须调用受版本管理的 Scan-Result-GT 完成 UNISOC 的跨 host 问题归并，并把其产出登记为该 UNISOC 分区的 `merge_result_xls`。
+3. 对运行模式为 `CURRENT` 的 UNISOC 分区（ADR-0062 D13 的「现行」分区，下同），控制面必须写 UTF-8 临时清单文件，并以已发布的 `Scan-Result-GT`（`2026.12.01` 及后续发布版本）的 `scan_result.py -merge_files_list <listfile>`（配合 `-o <output_dir>`）入口完成控制面 merge，产出与现行 `CURRENT` 链兼容的 legacy `Result_MergeFiles.xls`。控制面不得调用 `scan_result.py -d` 处理控制面平铺 `*_org.xls`（`-d` 要求 `{version}/{device}/` 问题包目录树，在平铺 `*_org.xls` 副本上实测以 `RC=1` 失败），Agent 侧主机汇总（B2）继续使用 `scan_result.py -d`。控制面必须直接向工具提供 B1 分区后的中心 `*_org.xls` 路径清单并由工具只读打开输入文件，不得改写中心原件。
 4. ADR-0062 D6 第 1 条的 `stp.issue_match_request` / `stp.issue_match_result` 只约束 `DEDUP_FIRST` 分区的 S6 问题归并，本条不改变该约束。任何人不得以等待 `stp.issue_match_*` 扩展到 `CURRENT` 为由推迟第 2、3 条的落地；把 `stp.issue_match_*` 扩展为 `CURRENT` 的 legacy xls 产出路径属于后续切片，后续切片立项时必须另行写明其与第 3 条的替代关系，未立项前 `CURRENT` 只认第 3 条。
 5. 控制面必须只运行已发布且校验通过的 Scan-Result-GT 版本。工具版本身份与校验载体（`tool_manifest.json` 包登记与 sha256、工具仓库 tag 与 `release.json`）之间的对齐方式由实施批次核定并登记；对齐完成前，控制面不得运行未登记进现行发布载体的工作区源码，也不得跳过已登记的校验。
-6. UNISOC 终表必须保留 Scan-Result-GT 归并保留的问题类别。实施批次必须以问题数、出现次数与机器数对拍 Scan-Result-GT 的跨机结果作为验收（PlanRun 1750 同类输入的 Assert 基准：问题 1 条、出现次数 572，见 #4280）；对拍不一致时，实施者不得登记该终表为就绪产物。
+6. UNISOC 终表必须保留 Scan-Result-GT 归并保留的问题类别。实施批次必须以问题数、出现次数与机器数对拍 Scan-Result-GT 的跨机结果作为验收（PlanRun 1750 同类输入的基准：问题 37 条、总 Count 572、DeviceCount 9，其中 Assert 1 条、Count 572、DeviceCount 9，见 #4280）；对拍不一致时，实施者不得登记该终表为就绪产物。
 7. 本条只改变 UNISOC 控制面 merge 的工具归属。B1 的路径分区、`merge/{platform}/` 发布形态、D10 的 `ARCHIVED` 同义同判与 ADR-0062 D15 的 FAILED 处理均不变；代表证据与 Jira 交付以 UNISOC 终表为准的下游衔接由实现批次承接，本条不改写已落盘的历史产物。
 
 ### B5：`job_log_signal` 与 G10（**已裁定**）
@@ -255,7 +256,7 @@ MTK 形态**（`ExpType␠` / `DeviceId`）——即工具内部已做列名归�
 - [x] P2 spike（B3）——2026-09-15 执行完毕，五项验收见 §B3
 - [x] 归档端到端（Z2582 真机）：#1998 P1 上送端到端验收达成（2026-09-18：`REMOTE` 660 / `ARCHIVED` 25，推进 7–22s）
 - [ ] Z258 真机：Watcher 冒烟 / 实时性（inotifyd 评估，需真机）—— 跟踪 **#1998**「P2 实时性」
-- [x] D11 实现批次：控制面按平台分流 merge 工具（UNISOC 走 Scan-Result-GT `scan_result.py -d`）、工具版本身份/校验对齐（`tool_manifest.json` 登记 + 整包 sha256 + `tools_cache` `.stp-verified`）、1750 同类输入对拍（假已发布 GT 包真实子进程回放 Assert 1 / Count 572）与 MTK 路径不变回归已落地（2026-12-01，见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-control-plane-merge-impl-4280.md`）；生产启用（控制面新增 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF`）与真实工具 1750 对拍完成前 **#4280** 不关闭
+- [x] D11 实现批次：控制面按平台分流 merge 工具（UNISOC 切换为 `Scan-Result-GT/2026.12.01` 的 `scan_result.py -merge_files_list <listfile> -o <output_dir>`，替换此前在平铺 `*_org.xls` 上 `RC=1` 失败的 `-d` 路径）、工具版本身份/校验对齐（`tool_manifest.json` 追加登记 `2026.12.01` + 整包 sha256 + `tools_cache` `.stp-verified`）、1750 3-host 回放（`37` issues / `Count=572` / `Assert=1` / `DeviceCount=9`）与 MTK 路径不变回归已落地（2026-12-01，见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-gt-merge-files-list-4280.md`，前序记录 `2026-12-01-unisoc-control-plane-merge-impl-4280.md`）；生产启用（`automation-toolkit#37` 发布到站点 `packages/` 并在控制面配置 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF=Scan-Result-GT/2026.12.01`）与真实工具 1750 对拍完成前 **#4280** 不关闭
 - [x] #463 关闭路径：归档语义裁决完成（§D10，v1.0，落地记录见 Agent Note `2026-09-19-adr0032-d10-archive-semantics-parity-463.md`）；#73 已 CLOSED（采集并入 D4/D8）
 
 ## 关联实现 / Issue
@@ -267,7 +268,7 @@ MTK 形态**（`ExpType␠` / `DeviceId`）——即工具内部已做列名归�
 
 ## Revisit
 
-- **D11 实现批次已落地、生产启用待完成**（v1.2，#4280）：`get_control_plane_merge_engine(platform)` 已按平台分流（MTK `StartLogScanMergeEngine` 不变；UNISOC `ScanResultGtMergeEngine` 走已发布 Scan-Result-GT `scan_result.py -d`，工具经 `tool_manifest.json` 登记 + 整包 sha256 校验后解到 `tools_cache` 执行），控制面输入暂存/产物收割契约、1750 同类回放（Assert 1 / 572）与 MTK 回归见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-control-plane-merge-impl-4280.md`。代码合入只完成切换的代码面：控制面 .env 显式新增 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF` 且以真实已发布工具对 1750 同类输入对拍通过前，不得宣称生产已切换，#4280 保持打开。
+- **D11 实现批次已落地、生产启用待完成**（v1.3，#4280）：`get_control_plane_merge_engine(platform)` 已按平台分流（MTK `StartLogScanMergeEngine` 不变；UNISOC `ScanResultGtMergeEngine` 改用已发布 `Scan-Result-GT/2026.12.01+` 的 `scan_result.py -merge_files_list <listfile> -o <output_dir>`，替换在平铺 `*_org.xls` 副本上 `RC=1` 失败的 `-d` 路径，工具经 `tool_manifest.json` 登记 + 整包 sha256 校验后解到 `tools_cache` 执行），UTF-8 listfile / `-o` 收割契约、1750 3-host 回放（`37` issues / `Count=572` / `Assert=1` / `DeviceCount=9`）与 MTK 回归见 Agent Note `docs/notes/architecture/2026-12-01-unisoc-gt-merge-files-list-4280.md`（前序记录 `2026-12-01-unisoc-control-plane-merge-impl-4280.md`）。本 PR 合入只完成切换的代码与清单面：在 `DUElost/automation-toolkit#37` 合入并向站点 `packages/` 发布 `Scan-Result-GT/2026.12.01.tar.gz`、控制面 .env 显式设置 `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF=Scan-Result-GT/2026.12.01` 且以真实已发布工具对 1750 输入对拍通过前，不得宣称生产已切换，#4280 保持打开。
 - **`stp.issue_match_*` 扩展到 `CURRENT`**：见 D11 第 4 条，后续切片另行立项；其触发条件是已发布的 Scan-Result-GT 提供该契约且 `CURRENT` 侧具备其所需的发生/成员输入，在此之前不构成待决问题。
 - **平台侧发布路径未验证**：B3 spike 验证的是**工具能力**（`-merge_files_list` 消费 15 列
   UNISOC 输入并产出归一表头），**未**经控制面 HTTP 全链路——即 `merge/unisoc/` 在

@@ -17,7 +17,7 @@ import os
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import DateTime, and_, cast, func, literal, null, select, union_all
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.plan_run import (
@@ -168,6 +168,20 @@ def _teardown_has_disarm_role_steps(pipeline_def: object) -> bool:
     return False
 
 
+def _teardown_has_collect_role_steps(pipeline_def: object) -> bool:
+    """Version-aware：teardown 是否存在非解除（仅收取结果）的已启用步骤。"""
+    for step in _teardown_steps(pipeline_def):
+        if not isinstance(step, dict) or step.get("enabled") is False:
+            continue
+        name = script_name_from_step(step)
+        if not name:
+            continue
+        role = step_teardown_role(name, step_version_of(step))
+        if not is_disarm_role(role):
+            return True
+    return False
+
+
 def _seed_footprint_families_from_disarm_results(job: Any) -> set[str]:
     families: set[str] = set()
     results = getattr(job, "disarm_results", None)
@@ -200,6 +214,9 @@ def _footprint_families_from_init_traces(
     return families
 
 
+_EPOCH_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
 def attach_finishing_trace_hints(db: Optional[Session], jobs: Sequence[Any]) -> None:
     """一次预取 StepTrace，避免 finishing 投影对每 Job 反复查询（N+1）。"""
     pending: list[Any] = []
@@ -210,35 +227,95 @@ def attach_finishing_trace_hints(db: Optional[Session], jobs: Sequence[Any]) -> 
     if not pending:
         return
 
-    teardown_started_ids: set[int] = set()
+    latest_teardown_by_job: dict[int, tuple[datetime, int]] = {}
+    latest_active_by_job: dict[int, tuple[datetime, int]] = {}
     init_started_by_job: dict[int, list[str]] = {}
     job_ids = [
         int(j.id) for j in pending if getattr(j, "id", None) is not None
     ]
     if db is not None and job_ids:
-        rows = db.execute(
+        # #4306: 按 (job_id, stage) 仅取最新 1 条 STARTED 判阶段先后，
+        # 再单独按 DISTINCT 取 init step_id 集合，避免把数千条巡检历史明细拉回应用层。
+        ranked_stages = (
             select(
-                StepTrace.job_id, StepTrace.step_id, StepTrace.stage, StepTrace.event_type,
-            ).where(
+                StepTrace.job_id.label("job_id"),
+                literal("").label("step_id"),
+                StepTrace.stage.label("stage"),
+                StepTrace.original_ts.label("original_ts"),
+                StepTrace.id.label("trace_id"),
+                func.row_number()
+                .over(
+                    partition_by=(StepTrace.job_id, StepTrace.stage),
+                    order_by=(StepTrace.original_ts.desc(), StepTrace.id.desc()),
+                )
+                .label("rn"),
+            )
+            .where(
                 StepTrace.job_id.in_(job_ids),
                 StepTrace.event_type == "STARTED",
-                StepTrace.stage.in_(("teardown", "init")),
+                StepTrace.stage.in_(("teardown", "init", "patrol")),
             )
-        ).all()
-        for job_id, step_id, stage, _event in rows:
+            .subquery()
+        )
+        latest_stage_stmt = select(
+            ranked_stages.c.job_id,
+            ranked_stages.c.step_id,
+            ranked_stages.c.stage,
+            ranked_stages.c.original_ts,
+            ranked_stages.c.trace_id,
+        ).where(ranked_stages.c.rn == 1)
+        init_steps_stmt = (
+            select(
+                StepTrace.job_id.label("job_id"),
+                StepTrace.step_id.label("step_id"),
+                literal("init_step").label("stage"),
+                cast(null(), DateTime(timezone=True)).label("original_ts"),
+                literal(0).label("trace_id"),
+            )
+            .where(
+                StepTrace.job_id.in_(job_ids),
+                StepTrace.event_type == "STARTED",
+                StepTrace.stage == "init",
+            )
+            .distinct()
+        )
+        rows = db.execute(union_all(latest_stage_stmt, init_steps_stmt)).all()
+        for job_id, step_id, stage, original_ts, trace_id in rows:
             jid = int(job_id)
-            if stage == "teardown":
-                teardown_started_ids.add(jid)
-            elif stage == "init":
+            if stage == "init_step":
                 init_started_by_job.setdefault(jid, []).append(str(step_id or ""))
+                continue
+            ts_key = (aware(original_ts) or _EPOCH_UTC, int(trace_id or 0))
+            if stage == "teardown":
+                prev = latest_teardown_by_job.get(jid)
+                if prev is None or ts_key > prev:
+                    latest_teardown_by_job[jid] = ts_key
+            elif stage in ("init", "patrol"):
+                prev = latest_active_by_job.get(jid)
+                if prev is None or ts_key > prev:
+                    latest_active_by_job[jid] = ts_key
+
+    teardown_started_ids = {
+        jid
+        for jid, td_key in latest_teardown_by_job.items()
+        if (act_key := latest_active_by_job.get(jid)) is None or td_key > act_key
+    }
 
     for job in pending:
         jid = getattr(job, "id", None)
-        started = (
-            getattr(job, "lifecycle_stage", None) == "teardown"
-            or getattr(job, "execution_state", None) == EXECUTING_DISARM
-            or (jid is not None and int(jid) in teardown_started_ids)
-        )
+        exec_state = getattr(job, "execution_state", None)
+        lifecycle_stage = getattr(job, "lifecycle_stage", None)
+        if exec_state in ("PATROL_SLEEP", "WAITING_BARRIER") or lifecycle_stage in (
+            "init",
+            "patrol",
+        ):
+            started = False
+        else:
+            started = (
+                lifecycle_stage == "teardown"
+                or exec_state == EXECUTING_DISARM
+                or (jid is not None and int(jid) in teardown_started_ids)
+            )
         job._finishing_teardown_started = bool(started)
         job._finishing_footprint_families = _footprint_families_from_init_traces(
             job,
@@ -248,7 +325,11 @@ def attach_finishing_trace_hints(db: Optional[Session], jobs: Sequence[Any]) -> 
 
 
 def _job_has_teardown_started(job: Any, db: Optional[Session]) -> bool:
-    """真实阶段：teardown STARTED 足迹，或单元测试 stub ``lifecycle_stage``。"""
+    """真实阶段：当前周期已进入 teardown 且未被后续 init/patrol 足迹覆盖。"""
+    if getattr(job, "execution_state", None) in ("PATROL_SLEEP", "WAITING_BARRIER"):
+        return False
+    if getattr(job, "lifecycle_stage", None) in ("init", "patrol"):
+        return False
     if getattr(job, "_finishing_trace_hints_ready", False):
         return bool(getattr(job, "_finishing_teardown_started", False))
     if getattr(job, "lifecycle_stage", None) == "teardown":
@@ -327,6 +408,80 @@ def _is_pending_disarm_finishing(
     ):
         return False
     return True
+
+
+def _guard_server_timestamp(guard: Mapping[str, Any]) -> Optional[float]:
+    best: Optional[float] = None
+    for key in (
+        "last_server_at",
+        "coordinator_seen_at",
+        "progress_seen_at",
+        "queue_seen_at",
+        "first_server_at",
+        "t0",
+    ):
+        val = guard.get(key)
+        if type(val) in (int, float):
+            fval = float(val)
+            best = fval if best is None else max(best, fval)
+    return best
+
+
+def _patrol_resumed_after_guard(job: Any, guard: Mapping[str, Any]) -> bool:
+    patrol_hb = aware(getattr(job, "last_patrol_heartbeat_at", None))
+    guard_ts = _guard_server_timestamp(guard)
+    return (
+        patrol_hb is not None
+        and guard_ts is not None
+        and patrol_hb.timestamp() > guard_ts
+    )
+
+
+def _ordinary_queue_heartbeat_after_guard(job: Any, guard: Mapping[str, Any]) -> bool:
+    """真实解除排队由 coordinator 随队携带 disarm_evidence 刷新 guard 且不写执行心跳；
+    无解除证据的普通排队心跳只推进 last_execution_heartbeat_at，据此排除过期 queue 相位。
+    """
+    exec_hb = aware(getattr(job, "last_execution_heartbeat_at", None))
+    guard_ts = _guard_server_timestamp(guard)
+    return (
+        exec_hb is not None
+        and guard_ts is not None
+        and exec_hb.timestamp() > guard_ts
+    )
+
+
+def _in_d16_teardown_stage(
+    job: Any,
+    guard: Mapping[str, Any],
+    *,
+    exec_state: object,
+    pure_collection: bool,
+    db: Optional[Session],
+) -> bool:
+    """ADR-0065 D1.6 三情形合取：解除排队、执行解除、或仅收取结果的 teardown 阶段。"""
+    if exec_state == EXECUTING_DISARM:
+        return True
+    if exec_state in ("PATROL_SLEEP", "WAITING_BARRIER"):
+        return False
+    if getattr(job, "lifecycle_stage", None) in ("init", "patrol"):
+        return False
+    if _patrol_resumed_after_guard(job, guard):
+        return False
+    # 情形 1：teardown 解除排队（WAITING_EXECUTION_SLOT 且当前仍为解除 queue 心跳）。
+    if (
+        exec_state == "WAITING_EXECUTION_SLOT"
+        and guard.get("phase") == "queue"
+        and not _ordinary_queue_heartbeat_after_guard(job, guard)
+    ):
+        return True
+    # 情形 3：仅收取结果的 teardown 阶段（纯采集，或含解除计划已进入真实收尾采集步）。
+    if pure_collection:
+        return True
+    if exec_state not in ("EXECUTING_STEP", "WAITING_EXECUTION_SLOT", None):
+        return False
+    if not _teardown_has_collect_role_steps(getattr(job, "pipeline_def", None)):
+        return False
+    return _job_has_teardown_started(job, db)
 
 
 def _resolve_finishing_trigger(
@@ -449,7 +604,20 @@ def project_job_finishing(
     teardown_active = False
     if exec_state == EXECUTING_DISARM:
         teardown_active = True
-    elif kind == FINISHING_KIND_TEARDOWN_DISARM and guard is not None and not is_clock_regressed(guard):
+    elif (
+        kind == FINISHING_KIND_TEARDOWN_DISARM
+        and guard is not None
+        and not is_clock_regressed(guard)
+        # U8/C12：新鲜 guard 本身不是阶段证据，必须与 D1.6 三情形取合取，
+        # 否则 RUNNING+PATROL_SLEEP 稳态 Job 会被误标 finishing。
+        and _in_d16_teardown_stage(
+            job,
+            guard,
+            exec_state=exec_state,
+            pure_collection=pure_collection,
+            db=db,
+        )
+    ):
         teardown_active = True
     elif pure_collection:
         teardown_active = True
@@ -1000,6 +1168,7 @@ def _load_lightweight_plan_run_rows(
             next_retry_at=row.next_retry_at,
             execution_state=row.execution_state,
             last_execution_heartbeat_at=row.last_execution_heartbeat_at,
+            last_patrol_heartbeat_at=row.last_patrol_heartbeat_at,
             disarm_guard=row.disarm_guard,
             finishing_guard=row.finishing_guard,
             pipeline_def=row.pipeline_def if isinstance(row.pipeline_def, dict) else {},

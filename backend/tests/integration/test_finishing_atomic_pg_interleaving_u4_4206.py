@@ -207,6 +207,7 @@ class TestC4PreRegisterAbort:
                 job_id=job.id,
                 payload=PreRegisterIn(
                     request_id="req-pre-first",
+                    current_step_key="flash",
                     min_critical_section_seconds=1,
                 ),
             )
@@ -307,6 +308,7 @@ class TestC5ActivatePermitWatchdog:
                 job_id=job.id,
                 payload=PreRegisterIn(
                     request_id="req-c5-stale",
+                    current_step_key="flash",
                     min_critical_section_seconds=1,
                 ),
             )
@@ -334,6 +336,7 @@ class TestC5ActivatePermitWatchdog:
                 job_id=job.id,
                 payload=PreRegisterIn(
                     request_id="req-c5-boot",
+                    current_step_key="flash",
                     min_critical_section_seconds=1,
                 ),
             )
@@ -361,6 +364,7 @@ class TestC5ActivatePermitWatchdog:
                 job_id=job.id,
                 payload=PreRegisterIn(
                     request_id="req-c5-lease",
+                    current_step_key="flash",
                     min_critical_section_seconds=1,
                 ),
             )
@@ -403,6 +407,7 @@ class TestC5ActivatePermitWatchdog:
                 job_id=job_id,
                 payload=PreRegisterIn(
                     request_id="req-c5-race",
+                    current_step_key="flash",
                     min_critical_section_seconds=1,
                 ),
             )

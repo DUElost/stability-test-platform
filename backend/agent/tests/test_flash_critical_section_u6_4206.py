@@ -889,16 +889,8 @@ def test_c11_exit_socket_oserror_does_not_abort_cleanup_or_invert_success(
     assert "Too many open files" in captured.err
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "U5 cross-unit contract defect: backend/agent/pipeline_engine.py:2220 rejects "
-        "in-group oobe_skip with not_executed:lease_lost during atomic drain; "
-        "reproduced against real _run_lifecycle_steps/_execute_step for #4206 round-2"
-    ),
-)
 def test_c11_3_real_execute_step_reproduces_u5_oobe_skip_abort_contract():
-    """C11.3 real-code reproducer: mixed Plan ordinary abort with real _run_lifecycle_steps."""
+    """C11.3 / C14: mixed Plan ordinary abort with real _run_lifecycle_steps (U10 flip)."""
     from backend.agent.operation_scheduler import OperationScheduler
 
     engine = _engine()
@@ -908,16 +900,19 @@ def test_c11_3_real_execute_step_reproduces_u5_oobe_skip_abort_contract():
     gate.request_id = "r-real-c11-3"
     calls: list[tuple[str, str]] = []
 
-    def _fake_run_script(script_name, params, timeout=300, step_key=None, **kw):
+    def _fake_run_script_action(ctx, step):
+        action = str(step.get("action") or "")
+        script_name = action.split(":", 1)[-1] if action.startswith("script:") else action
+        step_key = str(step.get("step_id") or step.get("step_key") or script_name)
         phase = "teardown" if script_name == "powercycle_disarm" else "init"
-        calls.append((phase, step_key or script_name))
+        calls.append((phase, step_key))
         if step_key == "flash":
             engine.cancel(force=False)
             gate.abort_requested = True
             gate.hardware_exited = True
         return StepResult(success=True, metadata={})
 
-    engine._run_script = _fake_run_script
+    engine._run_script_action = _fake_run_script_action
     engine._check_init_returns = lambda: StepResult(success=True)
     engine._arrive_phase_barrier = lambda *a, **k: None
     engine._footprint_families.add("power-cycle")

@@ -26,6 +26,10 @@ from backend.core.metrics import (
     record_retention_txn,
 )
 from backend.models.enums import EventState, PlanRunStatus
+from backend.models.segment_evidence import (
+    SegmentEvidenceMaterial,
+    SegmentProjection,
+)
 from backend.models.schedule import TaskSchedule, schedule_timestamp
 
 # 中心存储族清单的单一来源（#2188）：purge 桶与只读测量必须同源，否则新增一族
@@ -958,6 +962,18 @@ def run_retention_cleanup() -> None:
             ]
 
             # FK order: child tables first
+            db.query(SegmentEvidenceMaterial).filter(
+                or_(
+                    SegmentEvidenceMaterial.plan_run_id.in_(safe_run_ids),
+                    SegmentEvidenceMaterial.job_id.in_(_stale_job_ids()),
+                )
+            ).delete(synchronize_session=False)
+            db.query(SegmentProjection).filter(
+                or_(
+                    SegmentProjection.plan_run_id.in_(safe_run_ids),
+                    SegmentProjection.job_id.in_(_stale_job_ids()),
+                )
+            ).delete(synchronize_session=False)
             db.query(StepTrace).filter(
                 StepTrace.job_id.in_(_stale_job_ids())
             ).delete(synchronize_session=False)

@@ -378,6 +378,89 @@ class TestMergeEndpoint:
         )
         assert resp.status_code == 503
 
+    def test_merge_unisoc_only_current_allows_without_mtk_tool(
+        self, client, auth_headers, monkeypatch, sample_plan_run, db_session,
+    ):
+        """仅含 unisoc CURRENT 分区时，未配 MTK 工具仍放行、只需 UNISOC GT 工具。"""
+        from backend.models.issue_fact import PartitionMode
+        from backend.models.plan_run_artifact import PlanRunArtifact
+
+        round_id = "2026-12-01T12:00:00+00:00"
+        floor = datetime.fromisoformat(round_id)
+        db_session.add(PartitionMode(
+            plan_run_id=sample_plan_run.id,
+            platform="unisoc",
+            mode="CURRENT",
+        ))
+        db_session.add(PlanRunArtifact(
+            plan_run_id=sample_plan_run.id,
+            host_id="host-u1",
+            storage_uri="/tmp/dedup/1/scan/unisoc/host-u1_org.xls",
+            artifact_type="scan_result_xls",
+            size_bytes=100,
+            scan_round_id=round_id,
+            created_at=floor,
+        ))
+        db_session.commit()
+
+        monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_PYTHON", raising=False)
+        monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", raising=False)
+
+        with patch(
+            "backend.api.routes.dedup.resolve_unisoc_merge_tool",
+            return_value={"python": "/usr/bin/python3", "script": "/tmp/scan_result.py"},
+        ), patch(
+            "backend.services.dedup_scan.run_merge_all_platforms_sync",
+            return_value="ok",
+        ) as merge_all:
+            resp = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/merge",
+                json={},
+                headers=auth_headers,
+            )
+        assert resp.status_code == 200, resp.text
+        merge_all.assert_called_once()
+
+    def test_merge_unisoc_only_current_missing_gt_tool_returns_503(
+        self, client, auth_headers, monkeypatch, sample_plan_run, db_session,
+    ):
+        """仅含 unisoc CURRENT 分区且缺 UNISOC GT 工具时，即使有 MTK 工具也返回 503。"""
+        from backend.models.issue_fact import PartitionMode
+        from backend.models.plan_run_artifact import PlanRunArtifact
+
+        round_id = "2026-12-01T12:00:00+00:00"
+        floor = datetime.fromisoformat(round_id)
+        db_session.add(PartitionMode(
+            plan_run_id=sample_plan_run.id,
+            platform="unisoc",
+            mode="CURRENT",
+        ))
+        db_session.add(PlanRunArtifact(
+            plan_run_id=sample_plan_run.id,
+            host_id="host-u1",
+            storage_uri="/tmp/dedup/1/scan/unisoc/host-u1_org.xls",
+            artifact_type="scan_result_xls",
+            size_bytes=100,
+            scan_round_id=round_id,
+            created_at=floor,
+        ))
+        db_session.commit()
+
+        monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_PYTHON", "/usr/bin/python3")
+        monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", "/tmp/fake_scan.py")
+
+        with patch(
+            "backend.api.routes.dedup.resolve_unisoc_merge_tool",
+            return_value=None,
+        ):
+            resp = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/merge",
+                json={},
+                headers=auth_headers,
+            )
+        assert resp.status_code == 503
+        assert "unisoc merge tool not configured" in resp.json()["detail"].lower()
+
 
 class TestExtractEndpoint:
     """POST /api/v1/plan-runs/{run_id}/dedup/extract"""

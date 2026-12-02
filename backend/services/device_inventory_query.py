@@ -43,13 +43,17 @@ from backend.api.schemas.device import (
     DeviceHostFacetOptionOut,
     DeviceListItemOut,
     DeviceOut,
+    DevicePlanRunFacetOptionOut,
     DeviceSelectionPreviewOut,
 )
 from backend.core.device_lifecycle import is_retire_suggested, is_stale
 from backend.core.job_timeout_config import HOST_HEARTBEAT_TIMEOUT_SECONDS
 from backend.models.device_lease import DeviceLease
-from backend.models.enums import LeaseStatus
+from backend.models.enums import JobStatus, LeaseStatus
 from backend.models.host import Device, Host
+from backend.models.job import JobInstance
+from backend.models.plan import Plan
+from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
 from backend.services.device_lifecycle import not_stale_condition
@@ -115,6 +119,7 @@ class DeviceQueryFilters:
     model: Optional[str] = None
     product: Optional[str] = None
     version: Optional[str] = None
+    plan_run_id: Optional[int] = None
     tags: Optional[str] = None
     has_tags: Optional[bool] = None
     project_key: Optional[str] = None
@@ -499,12 +504,43 @@ def _host_id_condition(host_id: Optional[str]):
     return Device.host_id == stripped
 
 
+ACTIVE_JOB_STATUSES = (
+    JobStatus.PENDING.value,
+    JobStatus.RUNNING.value,
+    JobStatus.UNKNOWN.value,
+)
+
+
+def _device_matches_plan_run_expr(plan_run_id: int):
+    """匹配当前通过 ACTIVE 租约或活跃 Job 关联到指定 PlanRun 的设备。"""
+    active_lease_match = exists(
+        select(literal(1))
+        .select_from(DeviceLease)
+        .join(JobInstance, JobInstance.id == DeviceLease.job_id)
+        .where(
+            DeviceLease.device_id == Device.id,
+            DeviceLease.status == LeaseStatus.ACTIVE.value,
+            JobInstance.plan_run_id == plan_run_id,
+        )
+    )
+    active_job_match = exists(
+        select(literal(1))
+        .select_from(JobInstance)
+        .where(
+            JobInstance.device_id == Device.id,
+            JobInstance.plan_run_id == plan_run_id,
+            JobInstance.status.in_(ACTIVE_JOB_STATUSES),
+        )
+    )
+    return or_(active_lease_match, active_job_match)
+
+
 def _detail_and_search_conditions(
     filters: DeviceQueryFilters,
     *,
     is_pg: bool,
 ) -> List[Any]:
-    """列表全量筛选的剩余条件：host_id + model + product + version + q。"""
+    """列表全量筛选的剩余条件：host_id + model + product + version + plan_run_id + q。"""
     conditions: List[Any] = []
 
     host_cond = _host_id_condition(filters.host_id)
@@ -528,6 +564,9 @@ def _detail_and_search_conditions(
         norm_version = filters.version.strip()
         if norm_version and norm_version.lower() != "all":
             conditions.append(Device.build_display_id == norm_version)
+
+    if filters.plan_run_id is not None and filters.plan_run_id > 0:
+        conditions.append(_device_matches_plan_run_expr(filters.plan_run_id))
 
     if filters.q is not None and filters.q.strip():
         pattern = f"%{_escape_like_literal(filters.q.strip().lower())}%"
@@ -806,6 +845,53 @@ def build_device_facets(
         key=lambda v: v.lower(),
     )
 
+    plan_run_by_id: Dict[int, str] = {}
+    lease_runs_stmt = (
+        select(PlanRun.id, Plan.name)
+        .select_from(Device)
+        .outerjoin(Host, Device.host_id == Host.id)
+        .join(
+            DeviceLease,
+            and_(
+                DeviceLease.device_id == Device.id,
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            ),
+        )
+        .join(JobInstance, JobInstance.id == DeviceLease.job_id)
+        .join(PlanRun, PlanRun.id == JobInstance.plan_run_id)
+        .outerjoin(Plan, Plan.id == PlanRun.plan_id)
+        .group_by(PlanRun.id, Plan.name)
+    )
+    job_runs_stmt = (
+        select(PlanRun.id, Plan.name)
+        .select_from(Device)
+        .outerjoin(Host, Device.host_id == Host.id)
+        .join(
+            JobInstance,
+            and_(
+                JobInstance.device_id == Device.id,
+                JobInstance.status.in_(ACTIVE_JOB_STATUSES),
+            ),
+        )
+        .join(PlanRun, PlanRun.id == JobInstance.plan_run_id)
+        .outerjoin(Plan, Plan.id == PlanRun.plan_id)
+        .group_by(PlanRun.id, Plan.name)
+    )
+    if scope_d:
+        lease_runs_stmt = lease_runs_stmt.where(*scope_d)
+        job_runs_stmt = job_runs_stmt.where(*scope_d)
+    for pr_id, plan_name in (*db.execute(lease_runs_stmt).all(), *db.execute(job_runs_stmt).all()):
+        if pr_id is None:
+            continue
+        rid = int(pr_id)
+        if rid not in plan_run_by_id:
+            clean_name = (plan_name or "").strip()
+            plan_run_by_id[rid] = f"#{rid} {clean_name}" if clean_name else f"#{rid}"
+    plan_runs = [
+        DevicePlanRunFacetOptionOut(value=str(rid), label=label)
+        for rid, label in sorted(plan_run_by_id.items(), key=lambda pair: pair[0], reverse=True)
+    ]
+
     return DeviceFacetsOut(
         status_counts=status_counts,
         options=DeviceFacetOptionsOut(
@@ -813,6 +899,7 @@ def build_device_facets(
             models=models,
             products=products,
             versions=versions,
+            plan_runs=plan_runs,
         ),
     )
 

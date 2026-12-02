@@ -12,6 +12,7 @@ init -> patrol loop -> teardown.
 from .device_discovery import discover_devices
 from .device_platform import detect_device_platform
 from .device_return import run_init_checks
+from .segment_evidence_runtime import SegmentEvidenceRuntime
 from .contracts.vbus_flash import (
     FLASH_PREFLIGHT_ACTION,
     deferred_flash_init_prefix_len,
@@ -26,6 +27,9 @@ from .critical_section import (
     skipped_fails_atomic_delivery,
     step_identity,
 )
+
+# #4206 U10 / C15.1：引擎经 env 向脚本 enter 帧传递 plan step_key（精确匹配冻结成员）。
+ENV_CRITICAL_SECTION_STEP_KEY = "STP_CRITICAL_SECTION_STEP_KEY"
 from .contracts.capabilities import ATOMIC_COMMIT, AGENT_CAPABILITIES
 from .identity import read_boot_id
 from .contracts.device_return import (
@@ -1136,6 +1140,10 @@ class PipelineEngine:
         host_id: Optional[str] = None,
         # ADR-0066 / B13 U4：认领绑定的 device_network_session 与短期 grant。
         network_session: Optional[dict] = None,
+        # ADR-0068 / B14 U1：冻结段绑定与恢复水位。
+        segment_bindings: Optional[list] = None,
+        segment_watermarks: Optional[dict] = None,
+        segment_readback_fn: Optional[Callable] = None,
     ):
         self._adb = adb
         self._serial = serial
@@ -1143,6 +1151,10 @@ class PipelineEngine:
         self._device_id = device_id
         self._host_id = str(host_id or "")
         self._network_session = dict(network_session) if isinstance(network_session, dict) else None
+        self._segment_bindings = list(segment_bindings) if isinstance(segment_bindings, list) else None
+        self._segment_watermarks = dict(segment_watermarks) if isinstance(segment_watermarks, dict) else None
+        self._segment_readback_fn = segment_readback_fn
+        self._segment_runtime = None
         self._scheduler = operation_scheduler
         self._coordinator = coordinator
         self._plan_run_host_id = plan_run_host_id
@@ -1499,6 +1511,44 @@ class PipelineEngine:
             and gate.should_protect_from_ordinary_kill()
             and not getattr(self, "_force_abort", False)
         )
+
+    @staticmethod
+    def _bind_critical_section_step_key(gate: CriticalSectionGate, step_key: str) -> None:
+        """Authoritative plan step_key for enter → pre_register (C15.1).
+
+        Scripts may still hardcode family names into the UDS enter frame; the
+        engine overrides ``handle_enter`` so control-plane matching uses the
+        plan ``step_key``. Also strips ``step_timeout_seconds`` so frozen
+        budgets cannot be overridden from the script side.
+        """
+        key = (step_key or "").strip()
+        gate._u10_engine_step_key = key  # noqa: SLF001 — intentional cross-unit bind
+        if getattr(gate, "_u10_step_key_bound", False):
+            return
+        original = gate.handle_enter
+
+        def handle_enter(
+            *,
+            request_id=None,
+            min_critical_section_seconds: int = 0,
+            step_key: str = "",
+            step_timeout_seconds=None,
+            atomic_group_frozen=None,
+            attempt=None,
+        ):
+            authoritative = (getattr(gate, "_u10_engine_step_key", None) or "").strip()
+            return original(
+                request_id=request_id,
+                min_critical_section_seconds=min_critical_section_seconds,
+                step_key=authoritative or (step_key or ""),
+                # Never forward script-supplied timeouts; frozen snapshot wins.
+                step_timeout_seconds=None,
+                atomic_group_frozen=atomic_group_frozen,
+                attempt=attempt,
+            )
+
+        gate.handle_enter = handle_enter  # type: ignore[method-assign]
+        gate._u10_step_key_bound = True  # noqa: SLF001
 
     def _run_lifecycle_steps(self, phase: str, steps: List[dict]) -> StepResult:
         """Execute one lifecycle phase without terminal side effects."""
@@ -2251,9 +2301,18 @@ class PipelineEngine:
 
         # ADR-0063 D5 第 3 条（复核 #3915 P1）& #4222：紧挨 STARTED 边界判断——许可交接、状态写入之后
         # 已知丢租约或已取消时不得启动推迟残留检查的刷机/预检步骤（不发 STARTED、计数保持 0，本 job 不承担 teardown）。
+        # #4206 U10 / C14：ordinary abort 进入 atomic_drain 时，同组剩余成员（含 oobe_skip）
+        # 必须豁免——否则误判 not_executed:lease_lost，atomic_group_completed 无法置位。
         if phase == "init" and is_deferred_flash_step(step) and (self._is_lock_lost() or self._canceled):
-            self._last_step_error = "not_executed:lease_lost"
-            return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
+            ordinary_abort_drain = (
+                self._atomic_drain_active()
+                and bool(self._canceled)
+                and not self._is_lock_lost()
+                and bool(step.get("atomic_group"))
+            )
+            if not ordinary_abort_drain:
+                self._last_step_error = "not_executed:lease_lost"
+                return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
 
         if trace_step and not suppress_success_trace:
             self._report_step_trace_mq(
@@ -2293,6 +2352,8 @@ class PipelineEngine:
 
         try:
             action_fn = self._resolve_action(action, step)
+            seg_rt = getattr(self, "_segment_runtime", None)
+            seg_slot = seg_rt.slot_for_step(step) if seg_rt is not None else None
             if action_fn is None:
                 result = StepResult(
                     success=False,
@@ -2300,7 +2361,54 @@ class PipelineEngine:
                     error_message=f"Unsupported action: {action}; only script:<name> is supported",
                 )
             else:
+                if seg_rt is not None and seg_slot is not None and phase == "init":
+                    seg_rt.before_device_action(
+                        slot_key=seg_slot,
+                        step_id=step_id,
+                        action_id=f"{phase}:{step_id}",
+                        action_payload={"action": action, "params": params},
+                    )
                 result = self._run_with_timeout(action_fn, ctx, timeout)
+                if seg_rt is not None and seg_slot is not None:
+                    ev_payload = (
+                        result.metadata.get("segment_evidence")
+                        if isinstance(result.metadata, dict)
+                        else None
+                    )
+                    if phase == "init":
+                        seg_rt.after_device_action(
+                            slot_key=seg_slot,
+                            step_id=step_id,
+                            action_id=f"{phase}:{step_id}",
+                            success=result.success,
+                            evidence=ev_payload if isinstance(ev_payload, dict) else None,
+                            source_ref={
+                                "step_id": step_id,
+                                "script_version": step.get("version"),
+                            },
+                        )
+                    elif isinstance(ev_payload, dict):
+                        seg_rt.emit_observation(
+                            slot_key=seg_slot,
+                            stage=phase,
+                            step_id=step_id,
+                            event_type="COMPLETED" if result.success else "FAILED",
+                            evidence_kind=str(
+                                ev_payload.get("evidence_kind")
+                                or (
+                                    "specialty_finish"
+                                    if phase == "teardown"
+                                    else "patrol_observation"
+                                )
+                            ),
+                            source_ref=ev_payload.get("source_ref")
+                            or {
+                                "step_id": step_id,
+                                "script_version": step.get("version"),
+                            },
+                            evidence=ev_payload.get("evidence") or ev_payload,
+                            is_pure_progress=bool(ev_payload.get("is_pure_progress")),
+                        )
         except Exception as e:
             result = StepResult(success=False, exit_code=1, error_message=str(e))
 
@@ -2472,6 +2580,12 @@ class PipelineEngine:
                 frozen = getattr(self, "_atomic_group_frozen", None)
                 if frozen:
                     gate.set_frozen_members(list(frozen))
+            plan_step_key = step_identity(step)
+            # C15.1：把 plan step_key 注入子进程 env，供 enter 帧精确归属冻结成员；
+            # 同时把引擎权威 step_key 绑到 gate，避免脚本硬编码族名导致控制面回退索引 0。
+            if plan_step_key:
+                env[ENV_CRITICAL_SECTION_STEP_KEY] = plan_step_key
+                self._bind_critical_section_step_key(gate, plan_step_key)
             try:
                 cs_sock = gate.start_ipc_server(
                     sock_dir=ctx.log_dir or None,
@@ -2803,6 +2917,25 @@ class PipelineEngine:
         if not skip_init and self._patrol_cycle_resume and self._patrol_cycle_checkpoint is not None:
             patrol_resume = self._patrol_cycle_checkpoint
             skip_init = True
+
+        # ADR-0068 / B14 U1: initialize segment evidence runtime & check recovery safety.
+        if self._local_db is not None:
+            self._segment_runtime = SegmentEvidenceRuntime(
+                job_id=self._run_id,
+                pipeline_def=pipeline_def,
+                local_db=self._local_db,
+                fencing_token=self._fencing_token,
+                mq_producer=self._mq,
+                segment_bindings=self._segment_bindings,
+                server_watermarks=self._segment_watermarks,
+                readback_fn=self._segment_readback_fn,
+            )
+            if skip_init and teardown_resume is None and self._segment_runtime.has_covered_segments:
+                if not self._segment_runtime.can_skip_init():
+                    skip_init = False
+        else:
+            self._segment_runtime = None
+
         return_checks_passed = skip_init
         if teardown_resume is not None:
             termination_reason = str(teardown_resume.get("termination_reason") or "timeout")
@@ -2857,32 +2990,50 @@ class PipelineEngine:
                     )
                     init_result = StepResult(success=True, exit_code=0)
                 else:
-                    self._report_job_status_mq("INIT_RUNNING")
-                    logger.info("[Lifecycle] run=%d — executing init", self._run_id)
+                    if self._segment_runtime is not None:
+                        seg_ok, seg_stop_reason = self._segment_runtime.prepare_before_init()
+                        if not seg_ok:
+                            init_result = StepResult(
+                                success=False,
+                                exit_code=1,
+                                error_message=seg_stop_reason or "segment_recovery_uncertain",
+                            )
+                        else:
+                            init_result = None
+                    else:
+                        init_result = None
 
-                    defer_prefix = deferred_flash_init_prefix_len(init_def)
-                    if defer_prefix > 0:
-                        # ADR-0063 D5 第 3 条 & #4222：vbus_cycle（关机无 ADB）与 adb_reboot 整机刷机
-                        # （如设备卡死开机动画、sys.boot_completed 未就绪）在刷机前拿不到开机回读。
-                        # 残留检查推迟到刷机前缀（[flash_firmware] 或 [flash_preflight, flash_firmware]）
-                        # 成功之后、其余 init 步骤之前；刷机不建立任何专项足迹。
-                        self._init_steps_started = 0
-                        init_result = self._run_lifecycle_steps("init", init_def[:defer_prefix])
-                        if init_result.success:
-                            # 检查期间 teardown 门保持关闭：检查返回失败或抛出异常时，
-                            # 由检查自己承担已尝试的解除（与先查后刷的路径一致）。
+                    if init_result is None:
+                        self._report_job_status_mq("INIT_RUNNING")
+                        logger.info("[Lifecycle] run=%d — executing init", self._run_id)
+
+                        defer_prefix = deferred_flash_init_prefix_len(init_def)
+                        if defer_prefix > 0:
+                            # ADR-0063 D5 第 3 条 & #4222：vbus_cycle（关机无 ADB）与 adb_reboot 整机刷机
+                            # （如设备卡死开机动画、sys.boot_completed 未就绪）在刷机前拿不到开机回读。
+                            # 残留检查推迟到刷机前缀（[flash_firmware] 或 [flash_preflight, flash_firmware]）
+                            # 成功之后、其余 init 步骤之前；刷机不建立任何专项足迹。
+                            self._init_steps_started = 0
+                            init_result = self._run_lifecycle_steps("init", init_def[:defer_prefix])
+                            if init_result.success:
+                                # 检查期间 teardown 门保持关闭：检查返回失败或抛出异常时，
+                                # 由检查自己承担已尝试的解除（与先查后刷的路径一致）。
+                                init_result = self._check_init_returns()
+                                return_checks_passed = init_result.success
+                                if init_result.success:
+                                    init_result = self._run_lifecycle_steps("init", init_def[defer_prefix:])
+                            else:
+                                # 刷机步骤实际启动过才由本 job 承担 teardown；启动前丢租约或仅宿主预检失败时没有本 job 的设备动作。
+                                return_checks_passed = self._init_steps_started > 0
+                        else:
                             init_result = self._check_init_returns()
                             return_checks_passed = init_result.success
                             if init_result.success:
-                                init_result = self._run_lifecycle_steps("init", init_def[defer_prefix:])
-                        else:
-                            # 刷机步骤实际启动过才由本 job 承担 teardown；启动前丢租约或仅宿主预检失败时没有本 job 的设备动作。
-                            return_checks_passed = self._init_steps_started > 0
-                    else:
-                        init_result = self._check_init_returns()
-                        return_checks_passed = init_result.success
-                        if init_result.success:
-                            init_result = self._run_lifecycle_steps("init", init_def)
+                                init_result = self._run_lifecycle_steps("init", init_def)
+
+                    if init_result.success and self._segment_runtime is not None:
+                        for slot_key in list(self._segment_runtime._covered_by_slot):
+                            self._segment_runtime.mark_init_completed(slot_key)
                 if not init_result.success:
                     # Distinguish lock_lost (abort) from genuine init failure
                     if init_result.error_message in ("device_lease_lost", "job_aborted"):

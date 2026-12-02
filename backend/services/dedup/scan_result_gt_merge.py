@@ -1,14 +1,17 @@
-"""UNISOC 控制面 merge：已发布 Scan-Result-GT 的 ``scan_result.py -d``（ADR-0032 v1.2 D11 / ADR-0062 v2.1 D6A）。
+"""UNISOC 控制面 merge：已发布 Scan-Result-GT 的 ``scan_result.py -merge_files_list``（ADR-0032 v1.3 D11 / ADR-0062 v2.2 D6A）。
 
 与 MTK 的 ``StartLogScanMergeEngine`` 分工：
 
 - 本引擎**不得**调用 ``start_log_scan -merge_files_list``，也不得把 MTK 工具的
   ``Result_MergeFiles*.xls`` 登记为 UNISOC 问题终表（PlanRun 1750 实证：MTK 归并
-  会丢 Assert 行——跨机回放 Assert 1 条 / Count 572，MTK 终表 Assert 0 条）；
-- UNISOC 输入是 B1 分区后的本轮 ``*_org.xls`` 清单：先逐份**拷贝**暂存到独立
-  目录（不得改写中心原件），再以 GT 唯一公开入口 ``scan_result.py -d <dir>``
-  跨机归并，收割目录内新产出的 xls 并归一命名为 ``Result_MergeFiles.xls``，
-  交回 ``dedup_scan`` 走既有发布 → 登记管线；
+  会丢 Assert 行——跨机回放 Assert 1 条 / Count 572 / DeviceCount 9，MTK 终表
+  Assert 0 条）；
+- UNISOC 输入是 B1 分区后的本轮 ``*_org.xls`` 中心路径清单：写进 UTF-8 临时
+  listfile 后调用 ``scan_result.py -merge_files_list <listfile> -o <output_dir>``
+  （不得再调用 ``scan_result.py -d``，该入口要求 ``{version}/{device}/`` 问题包
+  目录树，在控制面平铺 ``*_org.xls`` 副本上退化退出码 1；输入 ``*_org.xls`` 原件
+  由工具只读打开、不得改写），收割 ``<output_dir>/Result_MergeFiles.xls`` 交回
+  ``dedup_scan`` 走既有发布 → 登记管线；
 - 工具只认已发布且校验通过的包：``STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF``
   （``Scan-Result-GT/<version>``）→ ``tool_manifest.json`` 登记条目 →
   站点 ``packages/`` tarball 整包 sha256 与登记值一致 → 解到本机
@@ -258,15 +261,15 @@ def resolve_unisoc_merge_tool(
 
 
 class ScanResultGtMergeEngine(DedupMergeEngine):
-    """控制面 UNISOC merge：已发布 Scan-Result-GT ``scan_result.py -d <dir>``。"""
+    """控制面 UNISOC merge：已发布 Scan-Result-GT ``scan_result.py -merge_files_list``。"""
 
-    #: 收割产物时归一的终表文件名（与 MTK 链及下游登记 glob 同名）。
+    #: 终表文件名（``scan_result.py -merge_files_list -o`` 产出，与 MTK 链及下游登记 glob 同名）。
     OUTPUT_FILENAME = "Result_MergeFiles.xls"
 
     def supports_merge_files_list(self, tool: Dict[str, str]) -> bool:
-        """GT 无 ``-merge_files_list`` 模式：恒 False，防 MTK 门禁误放行。"""
+        """Scan-Result-GT（2026.12.01+）提供 ``-merge_files_list``，不与 MTK 共用缓存。"""
         del tool
-        return False
+        return True
 
     def build_merge_argv(
         self,
@@ -274,49 +277,51 @@ class ScanResultGtMergeEngine(DedupMergeEngine):
         org_files: List[str],
         side_argv: List[str],
     ) -> MergeArgv:
-        """把 org 文件逐份拷贝暂存，构造 ``scan_result.py -d <staging>`` argv。
+        """写 UTF-8 临时清单并构造 ``scan_result.py -merge_files_list <listfile> -o <output_dir>``。
 
-        GT 按目录消费输入（Agent B2 同一入口）；``side_argv`` 是 MTK 工具的
-        ``-side`` 概念，GT 无此参数，显式丢弃。同名输入（不同 host 目录下
-        同名文件）按序加数字后缀，避免暂存互相覆盖。暂存目录生命周期由
-        调用方按 ``MergeArgv.staging_dir`` 负责（发布成功才清）。
+        ``side_argv`` 是 MTK 工具的 ``-side`` 概念，GT 无此参数，显式丢弃；
+        输入 ``*_org.xls`` 由 GT 只读打开，不拷贝、不改写原件。``listfile``
+        由调用方在子进程结束后 ``finally`` 删除；``staging_dir`` 为本次隔离的
+        ``-o`` 输出目录，发布到中心后清理、中心未配置时保留作交付物。
         """
         del side_argv
-        staging = Path(tempfile.mkdtemp(prefix="stp_unisoc_merge_"))
-        seen: dict[str, int] = {}
-        for src in org_files:
-            src_path = Path(src)
-            base = src_path.name
-            seen[base] = seen.get(base, 0) + 1
-            if seen[base] > 1:
-                stem, suffix = os.path.splitext(base)
-                base = f"{stem}_{seen[base]}{suffix}"
-            shutil.copy2(src_path, staging / base)
-        argv = [tool["python"], tool["script"], "-d", str(staging)]
-        return MergeArgv(argv=argv, listfile=None, staging_dir=staging)
+        output_dir = Path(tempfile.mkdtemp(prefix="stp_unisoc_merge_"))
+        with tempfile.NamedTemporaryFile(
+            "w",
+            suffix=".txt",
+            prefix="unisoc_merge_list_",
+            dir=str(Path(tempfile.gettempdir())),
+            delete=False,
+            encoding="utf-8",
+        ) as f:
+            f.write("\n".join(org_files))
+            listfile = Path(f.name)
+        argv = [
+            tool["python"],
+            tool["script"],
+            "-merge_files_list",
+            str(listfile),
+            "-o",
+            str(output_dir),
+        ]
+        return MergeArgv(argv=argv, listfile=listfile, staging_dir=output_dir)
 
     def harvest_output(
         self,
-        staging_dir: Path,
-        org_files: Sequence[str],
+        output_dir: Path,
+        org_files: Sequence[str] = (),
         *,
-        since: float,
+        since: float = 0.0,
     ) -> Path:
-        """收割 GT 在暂存目录内新产出的 merge xls。
+        """校验并收割 ``-o <output_dir>`` 产出的 ``Result_MergeFiles.xls``。
 
-        候选 = 目录内 ``*.xls``，排除未被本轮触碰的输入拷贝（按名 + mtime
-        双判据：GT 若原地改写某个输入，其 mtime 必 ≥ ``since``，仍算产出）。
-        无候选视为工具未产出，抛 ``RuntimeError`` 由调用方按 merge 失败处理。
+        缺失或非文件时抛 ``RuntimeError``，由调用方按 merge 失败处理。
         """
-        input_names = {Path(p).name for p in org_files}
-        candidates: list[Path] = []
-        for xls in staging_dir.rglob("*.xls"):
-            if xls.name in input_names and xls.stat().st_mtime < since:
-                continue
-            candidates.append(xls)
-        if not candidates:
-            raise RuntimeError(
-                "scan_result.py -d produced no merge xls "
-                f"(staging={staging_dir})"
-            )
-        return max(candidates, key=lambda p: p.stat().st_mtime)
+        del org_files, since
+        target = output_dir / self.OUTPUT_FILENAME
+        if target.is_file():
+            return target
+        raise RuntimeError(
+            f"scan_result.py -merge_files_list produced no {self.OUTPUT_FILENAME} "
+            f"(output_dir={output_dir})"
+        )
