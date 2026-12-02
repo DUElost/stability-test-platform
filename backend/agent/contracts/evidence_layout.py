@@ -341,6 +341,10 @@ def parse_evidence_rel_path(
 
     返回 (evidence, 主文件夹, SN, 事件目录名)。越根、缺段、多段、反斜杠、
     绝对路径、错误的链根前缀、错误 SN 与错误事件目录都在这里拒绝。
+
+    ``root_plan_run_id`` 若传入，必须是发布期冻结的物理锚点
+    （``EvidencePublication.root_plan_run_id``），不得假定它等于当前
+    ``PlanRun.root_plan_run_id``（ADR-0070 D3.4：事后挂载不搬迁物理目录）。
     """
     raw = str(rel_path or "")
     if not raw or "\\" in raw or raw.startswith("/"):

@@ -668,6 +668,84 @@ class PlanRunLogEventsOut(BaseModel):
     platforms: list[str] = []
 
 
+# ── B15 U2 / ADR-0070：子计划派生、事后归并与根树解析 ─────────────────────────
+
+
+class PlanRunDeriveChildIn(BaseModel):
+    """``POST /plan-runs/{id}/children`` 请求体。"""
+
+    chain_role: Literal["catchup", "append"]
+    device_ids: list[int] = Field(min_length=1)
+    plan_id: Optional[int] = None
+    target_device_scope: Optional[TargetDeviceScopeLiteral] = None
+    # 显式正整数；与 use_root_remaining_timeout 二选一。未给且未要求剩余窗时
+    # 服务层默认按根剩余窗换算，``<= 0`` 拒绝。
+    timeout_seconds: Optional[int] = None
+    use_root_remaining_timeout: bool = False
+
+
+class PlanRunAttachChildIn(BaseModel):
+    """``POST /plan-runs/{id}/attach-child`` 请求体。"""
+
+    child_plan_run_id: int
+
+
+class PlanRunTreeNodeOut(BaseModel):
+    plan_run_id: int
+    plan_id: int
+    parent_plan_run_id: Optional[int] = None
+    root_plan_run_id: int
+    chain_role: PlanRunChainRoleLiteral
+    chain_index: int = 0
+    status: str
+    run_type: str
+    target_device_scope: Optional[TargetDeviceScopeLiteral] = None
+    started_at: Optional[str] = None
+    ended_at: Optional[str] = None
+    scan_status: Optional[str] = None
+    merge_status: Optional[str] = None
+    physical_root_plan_run_id: int
+    is_request_anchor: bool = False
+
+
+class PlanRunTreeDeviceOut(BaseModel):
+    device_id: int
+    plan_run_id: int
+    job_id: int
+    job_status: str
+    ended_at: Optional[str] = None
+
+
+class PlanRunTreeErrorItemOut(BaseModel):
+    plan_run_id: int
+    error: object
+
+
+class PlanRunTreeOut(BaseModel):
+    """``GET /plan-runs/{id}/tree`` 根级聚合。"""
+
+    root_plan_run_id: int
+    request_plan_run_id: int
+    nodes: list[PlanRunTreeNodeOut]
+    root_errors: list[PlanRunTreeErrorItemOut] = Field(default_factory=list)
+    latest_devices: list[PlanRunTreeDeviceOut] = Field(default_factory=list)
+
+
+class PlanRunTreeResolveItemOut(BaseModel):
+    plan_run_id: int
+    parent_plan_run_id: Optional[int] = None
+    chain_role: PlanRunChainRoleLiteral
+    physical_root_plan_run_id: int
+
+
+class PlanRunTreeResolveOut(BaseModel):
+    """``GET /plan-runs/{id}/tree/plan-run-ids`` 拓扑序解析（#4299）。"""
+
+    root_plan_run_id: int
+    plan_run_ids: list[int]
+    items: list[PlanRunTreeResolveItemOut]
+
+
 __all__ = [
     "StepTraceOut",
     "JobInstanceOut",
@@ -698,4 +776,12 @@ __all__ = [
     "WatcherSummaryOut",
     "PlanRunLogEventOut",
     "PlanRunLogEventsOut",
+    "PlanRunDeriveChildIn",
+    "PlanRunAttachChildIn",
+    "PlanRunTreeNodeOut",
+    "PlanRunTreeDeviceOut",
+    "PlanRunTreeErrorItemOut",
+    "PlanRunTreeOut",
+    "PlanRunTreeResolveItemOut",
+    "PlanRunTreeResolveOut",
 ]
