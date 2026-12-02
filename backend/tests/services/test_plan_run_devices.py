@@ -10,6 +10,7 @@ from backend.services.plan_run_devices import (
     current_stage_for_job,
     job_exec_status_for_job,
     pending_claim_deadline,
+    pending_reason_for_job,
     ui_status_for_job,
 )
 
@@ -82,3 +83,36 @@ class TestCurrentStageAndPendingDeadline:
         assert deadline is not None
         assert deadline > created
         assert pending_claim_deadline(_job()) is None
+
+    def test_pending_reason_flash_lane_vs_normal(self):
+        flash_pipeline = {
+            "lifecycle": {
+                "init": [{"action": "script:flash_firmware", "params": {"trigger_mode": "adb_reboot"}}],
+                "teardown": [],
+            }
+        }
+        unisoc_pipeline = {
+            "lifecycle": {
+                "init": [{"action": "script:flash_firmware_unisoc_bsl", "params": {}}],
+                "teardown": [],
+            }
+        }
+        normal_pipeline = {
+            "lifecycle": {"init": [{"action": "script:monkey", "params": {}}], "teardown": []}
+        }
+        assert (
+            pending_reason_for_job(_job(status=JobStatus.PENDING.value, pipeline_def=flash_pipeline))
+            == "flash_lane"
+        )
+        assert (
+            pending_reason_for_job(_job(status=JobStatus.PENDING.value, pipeline_def=unisoc_pipeline))
+            == "flash_lane"
+        )
+        assert (
+            pending_reason_for_job(_job(status=JobStatus.RUNNING.value, pipeline_def=flash_pipeline))
+            is None
+        )
+        assert (
+            pending_reason_for_job(_job(status=JobStatus.PENDING.value, pipeline_def=normal_pipeline))
+            is None
+        )

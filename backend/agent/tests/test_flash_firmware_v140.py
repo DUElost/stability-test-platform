@@ -260,10 +260,13 @@ class Harness:
         return {"action": action, "ok": True, "rc": 0, "tail": "", "seconds": 0.0,
                 "echo": echo}
 
-    def _fake_post_flash(self, route, serial, adb_path, cfg, report, *a):
-        if self.post_flash_ok:
-            return True, True, {"stage": None, "current": route["version"]}, {"ok": True}
-        return True, False, {"stage": "oobe", "error": "OOBE flags not set"}, {"ok": True}
+    def _fake_post_flash(self, route, serial, adb_path, cfg, report, *a, **kw):
+        if not self.post_flash_ok:
+            return True, False, {"stage": "oobe", "error": "OOBE flags not set"}, {"ok": True}
+        verify = kw.get("verify_version", True)
+        if not verify:
+            return True, True, {"skipped_reason": "verify_version disabled"}, {"ok": True}
+        return True, True, {"stage": None, "current": route["version"]}, {"ok": True}
 
     def launch(self, cmd, *a, **k):
         self.launched.append(cmd)
@@ -330,10 +333,34 @@ def test_vbus_requires_model_without_firmware_dir(tmp_path, monkeypatch, capsys)
     assert h.power == []
 
 
-def test_vbus_requires_version_verify(tmp_path, monkeypatch, capsys) -> None:
+def test_vbus_allows_verify_version_false(tmp_path, monkeypatch, capsys) -> None:
+    """#4339 / ADR-0063：必要情况下可以关闭核验，不得在取锁前拒绝 vbus。"""
     h = Harness(monkeypatch, tmp_path, {"verify_version": False})
     payload = h.run(monkeypatch, capsys)
-    assert payload["success"] is False and "verify_version" in payload["error_message"]
+    assert payload["success"] is True, payload
+    assert h.power == ["off", "on"], "关闭核验仍走完整切电成功路径"
+    verify = (payload.get("metrics") or {}).get("post_flash_verify") or {}
+    assert verify.get("skipped_reason") == "verify_version disabled"
+
+
+def test_vbus_verify_true_requires_target_version(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    h = Harness(monkeypatch, tmp_path, {"verify_version": True})
+    # 抹掉路由版本：开启核验时仍必须有目标版本。
+    real_resolve = ff._resolve_route
+
+    def _no_version(args):
+        route, err = real_resolve(args)
+        if route is not None:
+            route = dict(route)
+            route["version"] = None
+        return route, err
+
+    monkeypatch.setattr(ff, "_resolve_route", _no_version)
+    payload = h.run(monkeypatch, capsys)
+    assert payload["success"] is False
+    assert "target version" in payload["error_message"]
     assert h.power == []
 
 
