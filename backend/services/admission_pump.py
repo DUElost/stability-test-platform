@@ -807,7 +807,8 @@ def admission_transaction(db: Session, run_id: int, attempt_id: str) -> bool:
         err_text = str(exc.orig or exc)
         if (
             "uq_job_active_per_device" not in err_text
-            and "uq_device_network_session_active_per_device" not in err_text
+            and "uq_device_network_session_reserved_per_device" not in err_text
+            and "uq_device_network_session_runtime_per_device" not in err_text
         ):
             raise
         db.rollback()

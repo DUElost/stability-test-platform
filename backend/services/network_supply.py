@@ -33,6 +33,7 @@ from backend.models.host import Device, Host
 from backend.models.job import JobInstance
 from backend.models.network_session import (
     ACTIVE_NETWORK_SESSION_STATUSES,
+    DeviceDesiredNetwork,
     DeviceNetworkSession,
 )
 from backend.models.plan_run import PlanRun
@@ -964,3 +965,26 @@ def renew_usbnet_grant_sync(
         "exp": signed.exp,
         "usbnet_grant": signed.token,
     }
+
+
+def get_device_desired_network_sync(
+    db: Session,
+    device_id: int,
+) -> Optional[DeviceDesiredNetwork]:
+    """Return persistent desired network row for a device, if enabled."""
+    return db.get(DeviceDesiredNetwork, device_id)
+
+
+def list_device_desired_networks_sync(
+    db: Session,
+    *,
+    device_ids: Optional[Sequence[int]] = None,
+) -> list[DeviceDesiredNetwork]:
+    """List persistent desired network rows, optionally filtered by device_ids."""
+    stmt = select(DeviceDesiredNetwork).order_by(DeviceDesiredNetwork.device_id.asc())
+    if device_ids is not None:
+        ids = list(device_ids)
+        if not ids:
+            return []
+        stmt = stmt.where(DeviceDesiredNetwork.device_id.in_(ids))
+    return list(db.execute(stmt).scalars().all())
