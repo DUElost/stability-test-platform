@@ -602,7 +602,9 @@ def _execute_compat_rerun(
     copy_fn: Optional[Callable[[Path, Path], None]],
 ) -> CompatRerunOutcome:
     """领取成功后的复制、原生列值装配与登记推进；调用方持有行锁。"""
-    root_plan_run_id = int(plan_run.root_plan_run_id or plan_run.id)
+    # ADR-0070 D3.4：逻辑根仅作无发布记录时的回落；有 EvidencePublication 时
+    # 必须用发布期冻结的物理锚点，不得假定 == PlanRun.root_plan_run_id。
+    logical_root_plan_run_id = int(plan_run.root_plan_run_id or plan_run.id)
     issue_ids = [int(i) for i in (delivery.issue_ids or [])] if delivery else None
     event_ids = [str(e) for e in (delivery.event_ids or [])] if delivery else None
     pairs = facts.list_partition_occurrences_for_scope(
@@ -677,9 +679,14 @@ def _execute_compat_rerun(
         publication = publications.get(dle_id_str)
         spill = facts.get_spill_ledger(db, dle_id=dle.id)
         supply_row = verified_supplies.get(dle_id_str)
+        anchor_root = (
+            int(publication.root_plan_run_id)
+            if publication is not None and publication.root_plan_run_id is not None
+            else logical_root_plan_run_id
+        )
         src_path, source_kind, i4_status = _resolve_dle_compat_source(
             dle=dle,
-            root_plan_run_id=root_plan_run_id,
+            root_plan_run_id=anchor_root,
             nfs_root=nfs_root,
             publication=publication,
             spill_record=spill,

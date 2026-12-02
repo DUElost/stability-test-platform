@@ -30,7 +30,7 @@ from backend.agent.contracts.evidence_layout import (
 )
 from backend.core.storage_root import resolve_shared_storage_root
 from backend.models.device_log_event import DeviceLogEvent
-from backend.models.issue_fact import CompatRerunSupply
+from backend.models.issue_fact import CompatRerunSupply, EvidencePublication
 from backend.models.plan_run import PlanRun
 from backend.services import issue_fact_store as facts
 
@@ -316,7 +316,18 @@ def request_compat_rerun_supply(
             )
         existing_supplies = []
 
-    root_plan_run_id = int(plan_run.root_plan_run_id or plan_run.id)
+    # ADR-0070 D3.4：供给台账上的物理锚点优先沿用已发布 EvidencePublication
+    # 冻结值；无发布记录时才回落逻辑根。
+    frozen_root = db.execute(
+        select(EvidencePublication.root_plan_run_id)
+        .where(EvidencePublication.plan_run_id == plan_run_id)
+        .limit(1)
+    ).scalar_one_or_none()
+    root_plan_run_id = (
+        int(frozen_root)
+        if frozen_root is not None
+        else int(plan_run.root_plan_run_id or plan_run.id)
+    )
     issue_ids = [int(i) for i in (delivery.issue_ids or [])]
     event_ids = [str(e) for e in (delivery.event_ids or [])]
     pairs = facts.list_partition_occurrences_for_scope(
