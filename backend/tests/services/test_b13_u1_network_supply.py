@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
+from backend.agent import stp_agent_priv
 from backend.core.database import AsyncSessionLocal, async_engine
 from backend.core.settings.network_supply import reset_network_supply_settings_cache
 from backend.models.device_lease import DeviceLease
@@ -245,7 +246,7 @@ def test_u1_anticase1_manual_enable_mutual_exclusion_with_job_and_lease(
     assert data["generation"] == 1
     assert data["usbnet_grant"]
     payload = verify_usbnet_grant(data["usbnet_grant"], pub, now_ts=int(time.time()))
-    assert payload["session_id"] == data["id"]
+    assert payload["session_id"] == str(data["id"])
     assert payload["generation"] == 1
     assert payload["device_serial"] == dev.serial
     assert payload["usb_devpath"] == "1-2.1"
@@ -978,3 +979,33 @@ def test_u1_anticase7_cooldown_barrier_blocks_without_forging_iat_and_recovers(
     )
     assert wifi_res["resource_type"] == "wifi"
     assert "usbnet_grant" not in wifi_res
+
+
+def test_signed_grant_verified_by_priv_wrapper():
+    """sign_usbnet_grant output must pass stp_agent_priv.verify_usbnet_grant verbatim."""
+    sk = Ed25519PrivateKey.generate()
+    pub_pem = sk.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    signed = sign_usbnet_grant(
+        session_id=42,
+        generation=3,
+        host_id="h-pilot",
+        device_serial="SER42",
+        usb_devpath="1-5.1.1",
+        egress="direct",
+        private_key=sk,
+        now_ts=1700000100,
+    )
+    conf = {
+        "host_id": "h-pilot",
+        "control_plane_verify_pubkey_bytes": stp_agent_priv.parse_ed25519_pubkey(pub_pem),
+        "allowed_egresses": ["direct"],
+        "allowed_usb_ports": ["1-5.1.1"],
+    }
+    verified = stp_agent_priv.verify_usbnet_grant(
+        signed.token, conf, expect_devpath="1-5.1.1", now=1700000105,
+    )
+    assert verified["session_id"] == "42"
+    assert verified["generation"] == 3

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from backend.agent import api_client, device_return
+from backend.agent import api_client, device_return, usb_net_manager as um
 from backend.agent.contracts.capabilities import (
     AGENT_CAPABILITIES,
     USB_NET,
@@ -24,6 +24,7 @@ from backend.agent.usb_net_manager import (
     is_egress_in_cooldown,
     probe_usbnet_host_status,
     scan_usb_devpaths_by_serial,
+    teardown_usbnet_session,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -536,3 +537,34 @@ def test_scan_usb_devpaths_by_serial_skips_hubs_and_interfaces(tmp_path):
         "AT7QNX6B05000018": "1-5.1.1",
         "MSW000000J6AU00057": "1-9",
     }
+
+
+def test_teardown_usbnet_session_evidence_passes_probe_result_policy(monkeypatch, tmp_path):
+    """teardown_usbnet_session evidence must include mode='disarm' for probe_result_policy."""
+    monkeypatch.setattr(
+        um,
+        "teardown_usbnet_device_side",
+        lambda *_a, **_k: {"ok": True, "device_usb_state": "adb"},
+    )
+    ledger = UsbNetLedger(tmp_path / "usbnet.json")
+    td_ev = teardown_usbnet_session(
+        adb_path="adb",
+        serial="SER42",
+        session_id=42,
+        generation=3,
+        usb_devpath="1-5.1.1",
+        ledger=ledger,
+        priv_runner=lambda args, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": "", "data": {}},
+    )
+    assert td_ev["mode"] == "disarm"
+    policy = probe_result_policy(
+        "usb_net",
+        {"exit_code": 0, "evidence": td_ev},
+        platform="MTK",
+        model="MLD_NX3",
+        script_name="teardown_network",
+        script_version="1.0.0",
+        package_sha256=None,
+        token_valid=True,
+    )
+    assert policy["trusted"] is True and policy["result"] == "confirmed"

@@ -303,7 +303,7 @@ def sign_usbnet_grant(
     key = private_key if private_key is not None else load_ed25519_private_key()
 
     payload: dict[str, Any] = {
-        "session_id": int(session_id),
+        "session_id": str(int(session_id)),
         "generation": int(generation),
         "host_id": str(host_id),
         "device_serial": str(device_serial),
