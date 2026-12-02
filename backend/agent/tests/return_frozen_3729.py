@@ -311,6 +311,7 @@ class FrozenReturnDevice:
         # B7/B13 cover their registered families in their own init checks.
         monkeypatch.delitem(ONBOARDED, "gpu", raising=False)
         monkeypatch.delitem(ONBOARDED, "usb_net", raising=False)
+        monkeypatch.setitem(ONBOARDED["power-cycle"], "disarm_min_version", "1.0.8")
         self.kind, self.trusted = kind, trusted
         self.alive = kind == "footprint"
         self.writes: list[str] = []

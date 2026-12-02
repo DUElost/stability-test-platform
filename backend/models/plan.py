@@ -27,6 +27,10 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 
 from backend.core.database import Base
+from backend.models.enums import (
+    FALLBACK_DEVICE_SCOPES,
+    FallbackDeviceScope,
+)
 
 
 class Plan(Base):
@@ -49,6 +53,17 @@ class Plan(Base):
     barrier_max_wait_seconds = Column(Integer, nullable=True)
     auto_archive_interval_seconds = Column(Integer, nullable=True)
     next_plan_id      = Column(Integer, ForeignKey("plan.id"), nullable=True)
+    # ADR-0070 D4：失败兜底链（与 next_plan_id 合并有向图无环；触发在 U3）。
+    on_fail_plan_id   = Column(Integer, ForeignKey("plan.id"), nullable=True)
+    fallback_device_scope = Column(
+        String(32),
+        nullable=False,
+        default=FallbackDeviceScope.FAILED_ONLY.value,
+        server_default=FallbackDeviceScope.FAILED_ONLY.value,
+    )
+    auto_merge_on_fail = Column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     watcher_policy    = Column(JSONB, nullable=True)
     # ADR-0029 v2.5 D11：归属可空——NULL = 显式「不限」（UI 二选一，存储层
     # 用 NULL 表达）；GENERIC/LEGACY 哨兵已删（migration b1c2d3e4f5a6）。
@@ -69,6 +84,9 @@ class Plan(Base):
     )
 
     next_plan = relationship("Plan", remote_side=[id], foreign_keys=[next_plan_id])
+    on_fail_plan = relationship(
+        "Plan", remote_side=[id], foreign_keys=[on_fail_plan_id],
+    )
     steps     = relationship("PlanStep", back_populates="plan", lazy="dynamic",
                              cascade="all, delete-orphan")
     runs      = relationship("PlanRun", back_populates="plan", lazy="dynamic",
@@ -82,7 +100,18 @@ class Plan(Base):
             "next_plan_id IS NULL OR next_plan_id <> id",
             name="ck_plan_no_self_chain",
         ),
+        CheckConstraint(
+            "on_fail_plan_id IS NULL OR on_fail_plan_id <> id",
+            name="ck_plan_no_self_on_fail",
+        ),
+        CheckConstraint(
+            "fallback_device_scope IN ("
+            + ", ".join(f"'{scope}'" for scope in sorted(FALLBACK_DEVICE_SCOPES))
+            + ")",
+            name="ck_plan_fallback_device_scope",
+        ),
         Index("idx_plan_next_plan", "next_plan_id"),
+        Index("idx_plan_on_fail_plan", "on_fail_plan_id"),
         Index("idx_plan_project", "project_id"),
         Index("idx_plan_suite", "suite_id"),
     )
