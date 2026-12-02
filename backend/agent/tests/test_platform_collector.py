@@ -88,6 +88,57 @@ def test_unisoc_reboot_abnormal_reason_still_reports(tmp_path):
     assert meta.device_timestamp_raw == "2026-09-08_06:00:00.000"
 
 
+def test_unisoc_reboot_dup_key_normal_only_not_reportable(tmp_path):
+    """#4346：重复 reboot_reason 仅含 normalboot / Reboot into normal* 时仍判为不可上报。"""
+    event_dir = tmp_path / "Reboot.103000002"
+    event_dir.mkdir()
+    (event_dir / "unievent_info").write_text(
+        '{"sn":"0010NX26BE009600","event_count":"0"}\n'
+        '{"event_id":"103000002","event_type":"FAULT","event_level":"GENERAL","event_name":"Boot Category"}\n'
+        '{"kick_datetime":"1970-01-01_00:06:02.276","event_time":362276,"reboot_reason":"unknow_reboot",'
+        '"reboot_reason":"Reboot into normal due to download finish"}\n'
+        '{"kick_datetime":"2026-11-28_11:30:42.529","event_time":1795836642529,"reboot_reason":"normalboot",'
+        '"reboot_reason":"Reboot into normal"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(CollectorError, match="normalboot-only"):
+        UnisocPlatformCollector().parse_metadata(event_dir)
+
+
+def test_unisoc_reboot_dup_key_ap_watchdog_timeout_reports(tmp_path):
+    """#4346：重复 reboot_reason 含 ap_watchdog_timeout 时保留主因并正常上报。"""
+    event_dir = tmp_path / "Reboot.103000002"
+    event_dir.mkdir()
+    (event_dir / "unievent_info").write_text(
+        '{"sn":"0010NX26BE009600","event_count":"2"}\n'
+        '{"event_id":"103000002","event_type":"FAULT","event_level":"GENERAL","event_name":"Boot Category"}\n'
+        '{"kick_datetime":"1970-01-01_00:06:02.276","event_time":362276,"reboot_reason":"unknow_reboot",'
+        '"reboot_reason":"Reboot into normal due to download finish"}\n'
+        '{"kick_datetime":"2026-11-20_09:18:36.055","event_options":64,"event_time":1795137516055,'
+        '"file_path":["/data/minidump/1/"],"reboot_reason":" ap_watchdog_timeout",'
+        '"reboot_reason":"Reboot due to sysdump finish"}\n'
+        '{"kick_datetime":"2026-11-28_11:30:42.529","event_time":1795836642529,"reboot_reason":"normalboot",'
+        '"reboot_reason":"Reboot into normal"}\n'
+        '{"kick_datetime":"2026-12-02_21:02:41.333","event_options":64,"event_time":1796216561333,'
+        '"file_path":["/data/minidump/1/"],"reboot_reason":" ap_watchdog_timeout",'
+        '"reboot_reason":"Reboot due to sysdump finish"}\n',
+        encoding="utf-8",
+    )
+    meta = UnisocPlatformCollector().parse_metadata(event_dir)
+    assert meta.event_type == "UNIVIEW"
+    assert meta.event_subtype == "Boot Category"
+    assert meta.device_timestamp_raw == "2026-12-02_21:02:41.333"
+
+    from backend.agent.aee.collectors.unisoc import fold_unievent_info
+
+    folded = fold_unievent_info((event_dir / "unievent_info").read_text(encoding="utf-8"))
+    assert folded["reboot_reason"] == "ap_watchdog_timeout"
+    assert folded["reboot_reasons"] == [
+        "ap_watchdog_timeout",
+        "Reboot due to sysdump finish",
+    ]
+
+
 def test_unisoc_legacy_filename_still_parses(tmp_path):
     """兼容读取旧文件名 `unievent_info.json`（真机从未观测到，仅为不静默失败保留）。"""
     event_dir = tmp_path / "evt-legacy"
