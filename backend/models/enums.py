@@ -46,6 +46,50 @@ PASSING_PLAN_RUN_STATUSES: frozenset[str] = frozenset({
 })
 
 
+class PlanRunChainRole(str, Enum):
+    """ADR-0070 D1：PlanRun 在父子树中的产生来源角色。"""
+
+    ROOT = "root"
+    SEQUENCE = "sequence"
+    CATCHUP = "catchup"
+    FALLBACK = "fallback"
+    APPEND = "append"
+    MANUAL_ATTACH = "manual_attach"
+
+
+PLAN_RUN_CHAIN_ROLES: frozenset[str] = frozenset(role.value for role in PlanRunChainRole)
+
+#: ``uniq_plan_run_chain_child`` 部分唯一索引覆盖的角色（ADR-0070 D2.1）。
+CHAIN_ROLE_UNIQUE_CHILD_ROLES: frozenset[str] = frozenset({
+    PlanRunChainRole.SEQUENCE.value,
+    PlanRunChainRole.FALLBACK.value,
+})
+
+
+class TargetDeviceScope(str, Enum):
+    """子 PlanRun 目标设备过滤范围（ADR-0070）。"""
+
+    ALL = "all"
+    SUCCEEDED_ONLY = "succeeded_only"
+    FAILED_ONLY = "failed_only"
+    MANUAL_SUBSET = "manual_subset"
+    SURVIVORS = "survivors"
+
+
+TARGET_DEVICE_SCOPES: frozenset[str] = frozenset(scope.value for scope in TargetDeviceScope)
+
+
+class FallbackDeviceScope(str, Enum):
+    """Plan.on_fail_plan_id 触发时的设备过滤范围（ADR-0070 D4）。"""
+
+    ALL = "all"
+    SUCCEEDED_ONLY = "succeeded_only"
+    FAILED_ONLY = "failed_only"
+
+
+FALLBACK_DEVICE_SCOPES: frozenset[str] = frozenset(scope.value for scope in FallbackDeviceScope)
+
+
 class HostStatus(str, Enum):
     ONLINE   = "ONLINE"
     OFFLINE  = "OFFLINE"
