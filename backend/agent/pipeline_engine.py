@@ -26,6 +26,9 @@ from .critical_section import (
     skipped_fails_atomic_delivery,
     step_identity,
 )
+
+# #4206 U10 / C15.1：引擎经 env 向脚本 enter 帧传递 plan step_key（精确匹配冻结成员）。
+ENV_CRITICAL_SECTION_STEP_KEY = "STP_CRITICAL_SECTION_STEP_KEY"
 from .contracts.capabilities import ATOMIC_COMMIT, AGENT_CAPABILITIES
 from .identity import read_boot_id
 from .contracts.device_return import (
@@ -1500,6 +1503,44 @@ class PipelineEngine:
             and not getattr(self, "_force_abort", False)
         )
 
+    @staticmethod
+    def _bind_critical_section_step_key(gate: CriticalSectionGate, step_key: str) -> None:
+        """Authoritative plan step_key for enter → pre_register (C15.1).
+
+        Scripts may still hardcode family names into the UDS enter frame; the
+        engine overrides ``handle_enter`` so control-plane matching uses the
+        plan ``step_key``. Also strips ``step_timeout_seconds`` so frozen
+        budgets cannot be overridden from the script side.
+        """
+        key = (step_key or "").strip()
+        gate._u10_engine_step_key = key  # noqa: SLF001 — intentional cross-unit bind
+        if getattr(gate, "_u10_step_key_bound", False):
+            return
+        original = gate.handle_enter
+
+        def handle_enter(
+            *,
+            request_id=None,
+            min_critical_section_seconds: int = 0,
+            step_key: str = "",
+            step_timeout_seconds=None,
+            atomic_group_frozen=None,
+            attempt=None,
+        ):
+            authoritative = (getattr(gate, "_u10_engine_step_key", None) or "").strip()
+            return original(
+                request_id=request_id,
+                min_critical_section_seconds=min_critical_section_seconds,
+                step_key=authoritative or (step_key or ""),
+                # Never forward script-supplied timeouts; frozen snapshot wins.
+                step_timeout_seconds=None,
+                atomic_group_frozen=atomic_group_frozen,
+                attempt=attempt,
+            )
+
+        gate.handle_enter = handle_enter  # type: ignore[method-assign]
+        gate._u10_step_key_bound = True  # noqa: SLF001
+
     def _run_lifecycle_steps(self, phase: str, steps: List[dict]) -> StepResult:
         """Execute one lifecycle phase without terminal side effects."""
         for step in steps or []:
@@ -1885,44 +1926,75 @@ class PipelineEngine:
         if tail is not None:
             tail["queue_started_monotonic"] = queue_started
 
+        class _PermitWaitStop(Exception):
+            """Internal signal from on_poll to stop waiting without popping before abort."""
+
+        def _poll_wait_guard() -> None:
+            nonlocal tail, wait_deadline
+            if tail is not None:
+                self._refresh_disarm_guard()
+                tail = self._disarm_tail
+                wait_deadline = (
+                    min(wait_deadline, tail["deadline"])
+                    if tail is not None
+                    else legacy_wait_deadline
+                )
+                if disarm_step:
+                    self._publish_disarm_phase(step, "queue")
+            if wait_deadline is not None and (wait_deadline - time.monotonic()) <= 0:
+                self._last_step_error = "incomplete:permit_wait_exhausted"
+                if disarm_step:
+                    self._record_disarm_for_step(
+                        step,
+                        started=False,
+                        incomplete=True,
+                    )
+                raise _PermitWaitStop()
+            if phase == "teardown":
+                return
+            if self._is_lock_lost() or self._canceled:
+                raise _PermitWaitStop()
+            if self._is_aborted is not None and self._is_aborted():
+                if self._atomic_drain_active():
+                    return
+                raise _PermitWaitStop()
+
         self._update_execution_state("WAITING_EXECUTION_SLOT")
         permit = None
+        supports_on_poll = getattr(scheduler, "_supports_on_poll", False) is True
         try:
             while True:
-                if tail is not None:
-                    self._refresh_disarm_guard()
-                    tail = self._disarm_tail
-                    wait_deadline = min(wait_deadline, tail["deadline"]) if tail is not None else legacy_wait_deadline
-                    if disarm_step:
-                        self._publish_disarm_phase(step, "queue")
                 try:
-                    acquire_timeout = 5.0
-                    if wait_deadline is not None:
-                        remaining = wait_deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._last_step_error = "incomplete:permit_wait_exhausted"
-                            if disarm_step:
-                                self._record_disarm_for_step(
-                                    step,
-                                    started=False,
-                                    incomplete=True,
-                                )
-                            return False
-                        acquire_timeout = min(5.0, max(0.05, remaining))
-                    permit = scheduler.acquire(device_id, timeout=acquire_timeout)
+                    _poll_wait_guard()
+                    if supports_on_poll:
+                        wait_timeout = (
+                            max(0.05, wait_deadline - time.monotonic())
+                            if wait_deadline is not None
+                            else None
+                        )
+                        poll_slice = (
+                            min(5.0, wait_timeout)
+                            if wait_timeout is not None
+                            else 5.0
+                        )
+                        permit = scheduler.acquire(
+                            device_id,
+                            timeout=wait_timeout,
+                            poll_interval=poll_slice,
+                            on_poll=_poll_wait_guard,
+                        )
+                    else:
+                        acquire_timeout = 5.0
+                        if wait_deadline is not None:
+                            acquire_timeout = min(
+                                5.0, max(0.05, wait_deadline - time.monotonic())
+                            )
+                        permit = scheduler.acquire(device_id, timeout=acquire_timeout)
                     break
+                except _PermitWaitStop:
+                    return False
                 except PermitWaitTimeout:
-                    if phase == "teardown":
-                        # Keep waiting — cancel / lease-lost must not drop queued disarm.
-                        continue
-                    if self._is_lock_lost() or self._canceled:
-                        return False
-                    if self._is_aborted is not None and self._is_aborted():
-                        if self._atomic_drain_active():
-                            continue
-                        return False
-                    if self._canceled and self._atomic_drain_active():
-                        continue
+                    continue
                 except SchedulerShutdown as exc:
                     # R1: SchedulerShutdown alone ends immediately as incomplete.
                     self._canceled = True
@@ -2220,9 +2292,18 @@ class PipelineEngine:
 
         # ADR-0063 D5 第 3 条（复核 #3915 P1）& #4222：紧挨 STARTED 边界判断——许可交接、状态写入之后
         # 已知丢租约或已取消时不得启动推迟残留检查的刷机/预检步骤（不发 STARTED、计数保持 0，本 job 不承担 teardown）。
+        # #4206 U10 / C14：ordinary abort 进入 atomic_drain 时，同组剩余成员（含 oobe_skip）
+        # 必须豁免——否则误判 not_executed:lease_lost，atomic_group_completed 无法置位。
         if phase == "init" and is_deferred_flash_step(step) and (self._is_lock_lost() or self._canceled):
-            self._last_step_error = "not_executed:lease_lost"
-            return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
+            ordinary_abort_drain = (
+                self._atomic_drain_active()
+                and bool(self._canceled)
+                and not self._is_lock_lost()
+                and bool(step.get("atomic_group"))
+            )
+            if not ordinary_abort_drain:
+                self._last_step_error = "not_executed:lease_lost"
+                return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
 
         if trace_step and not suppress_success_trace:
             self._report_step_trace_mq(
@@ -2441,6 +2522,12 @@ class PipelineEngine:
                 frozen = getattr(self, "_atomic_group_frozen", None)
                 if frozen:
                     gate.set_frozen_members(list(frozen))
+            plan_step_key = step_identity(step)
+            # C15.1：把 plan step_key 注入子进程 env，供 enter 帧精确归属冻结成员；
+            # 同时把引擎权威 step_key 绑到 gate，避免脚本硬编码族名导致控制面回退索引 0。
+            if plan_step_key:
+                env[ENV_CRITICAL_SECTION_STEP_KEY] = plan_step_key
+                self._bind_critical_section_step_key(gate, plan_step_key)
             try:
                 cs_sock = gate.start_ipc_server(
                     sock_dir=ctx.log_dir or None,

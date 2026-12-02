@@ -23,6 +23,7 @@ from backend.agent.usb_net_manager import (
     collect_usbnet_heartbeat_fields,
     is_egress_in_cooldown,
     probe_usbnet_host_status,
+    scan_usb_devpaths_by_serial,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -513,3 +514,25 @@ def test_flash_firmware_v145_vbus_usbnet_preflight(monkeypatch):
     assert ok_reset is True and err_reset is None
     assert shell_calls == [["svc", "usb", "setFunctions"]]
     assert info_reset["after_usb_state"] == "adb"
+
+
+def test_scan_usb_devpaths_by_serial_skips_hubs_and_interfaces(tmp_path):
+    usb_base = tmp_path / "bus_usb"
+    # Root hub & intermediate hub (bDeviceClass=09) must be ignored
+    for name, bclass, serial in (
+        ("usb1", "09", "0000:00:14.0"),
+        ("1-5.1", "09", "HUB-SERIAL"),
+        ("1-5.1:1.0", "ff", "INTF-IGNORED"),
+        ("1-5.1.1", "00", "AT7QNX6B05000018"),
+        ("1-9", "00", "MSW000000J6AU00057"),
+    ):
+        d = usb_base / name
+        d.mkdir(parents=True)
+        (d / "bDeviceClass").write_text(bclass + "\n", encoding="utf-8")
+        (d / "serial").write_text(serial + "\n", encoding="utf-8")
+
+    found = scan_usb_devpaths_by_serial(sysfs_usb_base=str(usb_base))
+    assert found == {
+        "AT7QNX6B05000018": "1-5.1.1",
+        "MSW000000J6AU00057": "1-9",
+    }
