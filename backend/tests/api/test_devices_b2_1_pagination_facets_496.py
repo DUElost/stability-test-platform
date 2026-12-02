@@ -643,3 +643,152 @@ class TestDeviceListStrictPayloadBoundQ2:
         detail = resp_detail.json()
         assert detail["tags"] == huge_tags
         assert detail["retire_reason"] == long_reason
+
+
+class TestDevicePlanRunFilterAndFacets:
+    """物理设备列表与 Facets 按 PlanRun 筛选。"""
+
+    def test_plan_run_filter_facets_and_selection_preview(
+        self, client, db_session, auth_headers
+    ):
+        from backend.models.device_lease import DeviceLease
+        from backend.models.enums import JobStatus, LeaseStatus, LeaseType
+        from backend.models.job import JobInstance
+        from backend.models.plan import Plan
+        from backend.models.plan_run import PlanRun
+
+        prefix = f"PR-FLT-{uuid4().hex[:6]}"
+        host = _make_host(
+            db_session,
+            host_id=f"h-{prefix}",
+            name=f"Host-{prefix}",
+            ip=f"10.96.1.{int(uuid4().hex[:2], 16) % 200 + 10}",
+        )
+        dev_run1 = _make_device(
+            db_session, serial=f"{prefix}-R1", host_id=host.id, status="BUSY"
+        )
+        dev_run2 = _make_device(
+            db_session, serial=f"{prefix}-R2", host_id=host.id, status="BUSY"
+        )
+        dev_idle = _make_device(
+            db_session, serial=f"{prefix}-IDLE", host_id=host.id, status="ONLINE"
+        )
+
+        plan1 = Plan(name=f"Monkey-{prefix}")
+        plan2 = Plan(name=f"MTBF-{prefix}")
+        db_session.add_all([plan1, plan2])
+        db_session.flush()
+
+        run1 = PlanRun(
+            plan_id=plan1.id,
+            status="RUNNING",
+            plan_snapshot={"name": plan1.name},
+            run_type="MANUAL",
+        )
+        run2 = PlanRun(
+            plan_id=plan2.id,
+            status="RUNNING",
+            plan_snapshot={"name": plan2.name},
+            run_type="MANUAL",
+        )
+        run_done = PlanRun(
+            plan_id=plan1.id,
+            status="SUCCESS",
+            plan_snapshot={"name": plan1.name},
+            run_type="MANUAL",
+        )
+        db_session.add_all([run1, run2, run_done])
+        db_session.flush()
+
+        job1 = JobInstance(
+            plan_run_id=run1.id,
+            plan_id=plan1.id,
+            device_id=dev_run1.id,
+            host_id=host.id,
+            status=JobStatus.RUNNING.value,
+            pipeline_def={},
+        )
+        job2 = JobInstance(
+            plan_run_id=run2.id,
+            plan_id=plan2.id,
+            device_id=dev_run2.id,
+            host_id=host.id,
+            status=JobStatus.RUNNING.value,
+            pipeline_def={},
+        )
+        job_done = JobInstance(
+            plan_run_id=run_done.id,
+            plan_id=plan1.id,
+            device_id=dev_idle.id,
+            host_id=host.id,
+            status=JobStatus.COMPLETED.value,
+            pipeline_def={},
+        )
+        db_session.add_all([job1, job2, job_done])
+        db_session.flush()
+
+        now = datetime.now(timezone.utc)
+        lease1 = DeviceLease(
+            device_id=dev_run1.id,
+            job_id=job1.id,
+            host_id=host.id,
+            lease_type=LeaseType.JOB.value,
+            status=LeaseStatus.ACTIVE.value,
+            fencing_token=f"tok-1-{prefix}",
+            lease_generation=1,
+            agent_instance_id=f"ag-{prefix}",
+            expires_at=now + timedelta(minutes=10),
+        )
+        db_session.add(lease1)
+        db_session.commit()
+
+        # 1) Facets under status=BUSY + host_id returns run1 and run2, NOT run_done
+        resp_facets = client.get(
+            "/api/v1/devices/facets",
+            params={"status": "BUSY", "host_id": host.id},
+            headers=auth_headers,
+        )
+        assert resp_facets.status_code == 200
+        pr_opts = resp_facets.json()["data"]["options"]["plan_runs"]
+        pr_values = [opt["value"] for opt in pr_opts]
+        assert str(run1.id) in pr_values
+        assert str(run2.id) in pr_values
+        assert str(run_done.id) not in pr_values
+        assert any(opt["value"] == str(run1.id) and f"#{run1.id} {plan1.name}" == opt["label"] for opt in pr_opts)
+
+        # 2) Filter list by plan_run_id=run1.id returns only dev_run1
+        resp_list = client.get(
+            "/api/v1/devices",
+            params={"status": "BUSY", "plan_run_id": run1.id, "projection": "list", "skip": 0, "limit": 50},
+            headers=auth_headers,
+        )
+        assert resp_list.status_code == 200
+        body = resp_list.json()
+        assert body["total"] == 1
+        assert [item["id"] for item in body["items"]] == [dev_run1.id]
+
+        # 3) Filter list by plan_run_id=run2.id (active JobInstance without lease) returns dev_run2
+        resp_list2 = client.get(
+            "/api/v1/devices",
+            params={"status": "BUSY", "plan_run_id": run2.id, "projection": "list", "skip": 0, "limit": 50},
+            headers=auth_headers,
+        )
+        assert resp_list2.status_code == 200
+        assert [item["id"] for item in resp_list2.json()["items"]] == [dev_run2.id]
+
+        # 4) selection-preview respects plan_run_id
+        resp_prev = client.post(
+            "/api/v1/devices/selection-preview",
+            json={"action": "copy", "status": "BUSY", "plan_run_id": run1.id},
+            headers=auth_headers,
+        )
+        assert resp_prev.status_code == 200
+        assert resp_prev.json()["data"]["device_ids"] == [dev_run1.id]
+
+        # 5) Invalid plan_run_id=0 rejected with 422
+        resp_bad = client.get(
+            "/api/v1/devices",
+            params={"plan_run_id": 0},
+            headers=auth_headers,
+        )
+        assert resp_bad.status_code == 422

@@ -546,6 +546,7 @@ export interface DeviceFilterQueryParams {
   model?: string;
   product?: string;
   version?: string;
+  plan_run_id?: number;
   tags?: string;
   has_tags?: boolean;
   project_key?: string;
@@ -577,11 +578,17 @@ export interface DeviceHostFacetOption {
   label: string;
 }
 
+export interface DevicePlanRunFacetOption {
+  value: string;
+  label: string;
+}
+
 export interface DeviceFacetOptions {
   hosts: DeviceHostFacetOption[];
   models: string[];
   products: string[];
   versions: string[];
+  plan_runs?: DevicePlanRunFacetOption[];
 }
 
 /** `GET /devices/facets` 响应模型。 */
