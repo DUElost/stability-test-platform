@@ -20,20 +20,25 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from backend.services.param_docs import (
+# backend.services.parameter_redaction 经由 backend.core 导入期解析 DATABASE_URL
+# （root tests/ 无 conftest 注入，本测试全程纯内存/只读文件，不访问任何数据库）。
+os.environ.setdefault("DATABASE_URL", "sqlite:///./test-param-docs-content.db")
+
+from backend.services.param_docs import (  # noqa: E402
     load_param_docs,
     resolve_doc,
     sensitive_registry_paths,
     validate_param_doc_document,
 )
-from backend.services.parameter_redaction import union_sensitive_paths
-from tools.dev.source_anchor import SourceGuard
+from backend.services.parameter_redaction import union_sensitive_paths  # noqa: E402
+from tools.dev.source_anchor import SourceGuard  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCS_DIR = REPO_ROOT / "backend" / "schemas" / "param_docs"
 SCRIPTS_ROOT = REPO_ROOT / "backend" / "agent" / "scripts"
 MANIFEST = json.loads((REPO_ROOT / "tool_manifest.json").read_text(encoding="utf-8"))
@@ -142,7 +147,7 @@ def _read_paths(family: str) -> set[tuple]:
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     return first.value
             return None
-        if isinstance(func, ast.Name) and func.id == "_param_or_env" and len(call.args) >= 2:
+        if isinstance(func, ast.Name) and func.id in {"_param_or_env", "_resolve_max_seconds"} and len(call.args) >= 2:
             second = call.args[1]
             if isinstance(second, ast.Constant) and isinstance(second.value, str):
                 return second.value

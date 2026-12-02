@@ -59,6 +59,9 @@ def execute_pipeline_run(
     step_trace_uploader: Optional[Any] = None,  # #483: 终态前排空 trace 队列
     teardown_resume: Optional[Dict[str, Any]] = None,
     network_session: Optional[Dict[str, Any]] = None,
+    segment_bindings: Optional[list] = None,
+    segment_watermarks: Optional[Dict[str, int]] = None,
+    segment_readback_fn: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """Execute one claimed job through PipelineEngine and normalize its result."""
     log_dir = get_run_log_dir(run_id)
@@ -97,6 +100,9 @@ def execute_pipeline_run(
         step_trace_uploader=step_trace_uploader,
         host_id=host_id,
         network_session=network_session,
+        segment_bindings=segment_bindings,
+        segment_watermarks=segment_watermarks,
+        segment_readback_fn=segment_readback_fn,
     )
 
     local_row = (

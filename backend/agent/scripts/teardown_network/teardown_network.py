@@ -68,7 +68,7 @@ except ImportError:
         )
 
 _SCRIPT_NAME = "teardown_network"
-_SCRIPT_VERSION = "1.0.0"
+_SCRIPT_VERSION = "1.0.1"
 
 
 def _load_wifi_snapshot() -> Optional[dict[str, Any]]:
@@ -128,6 +128,7 @@ def _emit_usbnet_verdict(
     readback: str,
     kind: str,
     summary: str,
+    extra_evidence: Optional[dict[str, Any]] = None,
 ) -> None:
     disarm_result = "confirmed" if (success and readback == "clear" and device_usb_state == "adb" and host_bridge_detached) else "failed"
     evidence = {
@@ -140,6 +141,10 @@ def _emit_usbnet_verdict(
         "script_name": _SCRIPT_NAME,
         "script_version": _SCRIPT_VERSION,
     }
+    if extra_evidence:
+        for k, v in extra_evidence.items():
+            if k not in evidence:
+                evidence[k] = v
     output_result(
         bool(success),
         disarm_result=disarm_result,
@@ -203,27 +208,54 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
 
     if has_usbnet_footprint:
         progress_stamp({"phase": "usbnet_disarm", "serial": serial})
-        # Collect unique (session_id, generation, usb_devpath, prior_wifi_on) targets
+        # Collect unique (session_id, generation) targets, merging snapshot/devpath across sources
         targets: list[dict[str, Any]] = []
-        seen: set[tuple[Any, Any]] = set()
+        by_key: dict[tuple[int, Optional[int]], dict[str, Any]] = {}
+
+        def _norm_int(val: Any) -> Optional[int]:
+            if val is None or val == "":
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        def _norm_prior_wifi(val: Any) -> Optional[str]:
+            if val in {"0", "1"}:
+                return str(val)
+            if val in {0, 1} and not isinstance(val, bool):
+                return str(val)
+            return None
 
         def _add_target(sid: Any, gen: Any, devpath: Any, prior_wifi: Any) -> None:
-            key = (sid, gen)
-            if sid is not None and key in seen:
-                return
-            seen.add(key)
-            targets.append({
-                "session_id": int(sid) if sid is not None else None,
-                "generation": int(gen) if gen is not None else None,
-                "usb_devpath": str(devpath or "").strip() or None,
-                "prior_wifi_on": prior_wifi,
-            })
+            sid_i = _norm_int(sid)
+            gen_i = _norm_int(gen)
+            devpath_s = str(devpath or "").strip() or None
+            prior_wifi_s = _norm_prior_wifi(prior_wifi)
+            if sid_i is not None:
+                key = (sid_i, gen_i)
+                existing = by_key.get(key)
+                if existing is not None:
+                    if not existing["usb_devpath"] and devpath_s:
+                        existing["usb_devpath"] = devpath_s
+                    if existing["prior_wifi_on"] is None and prior_wifi_s is not None:
+                        existing["prior_wifi_on"] = prior_wifi_s
+                    return
+            entry = {
+                "session_id": sid_i,
+                "generation": gen_i,
+                "usb_devpath": devpath_s,
+                "prior_wifi_on": prior_wifi_s,
+            }
+            if sid_i is not None:
+                by_key[(sid_i, gen_i)] = entry
+            targets.append(entry)
 
         if sess.get("resource_type") == "usb_net" or sess.get("session_id") is not None:
-            _add_target(sess.get("session_id"), sess.get("generation"), sess.get("usb_devpath"), None)
+            _add_target(sess.get("session_id"), sess.get("generation"), sess.get("usb_devpath"), sess.get("prior_wifi_on"))
         for item in param_sessions:
             if isinstance(item, dict):
-                _add_target(item.get("session_id"), item.get("generation"), item.get("usb_devpath"), None)
+                _add_target(item.get("session_id"), item.get("generation"), item.get("usb_devpath"), item.get("prior_wifi_on"))
         for row in tracked_rows:
             _add_target(row.get("session_id"), row.get("generation"), row.get("usb_devpath"), row.get("prior_wifi_on"))
 
@@ -255,14 +287,27 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
                     extra_ok = False
 
         overall_ok = bool(verdict["success"] and extra_ok)
+        wifi_restore_ok = bool(verdict.get("wifi_restore_ok", True))
+        extra_evidence: dict[str, Any] = {
+            "wifi_restore_attempted": bool(verdict.get("wifi_restore_attempted", False)),
+            "wifi_restore_ok": wifi_restore_ok,
+        }
+        if verdict.get("wifi_restore_error"):
+            extra_evidence["wifi_restore_error"] = verdict["wifi_restore_error"]
+        summary = (
+            verdict.get("wifi_restore_error")
+            or verdict.get("host_detail")
+            or ("clear" if overall_ok else f"usb_state={verdict['device_usb_state']}")
+        )
         _emit_usbnet_verdict(
             mode="disarm",
             device_usb_state=verdict["device_usb_state"],
             host_bridge_detached=bool(verdict["host_bridge_detached"] and extra_ok),
             success=overall_ok,
             readback=verdict["readback"] if overall_ok else ("footprint" if verdict["readback"] == "clear" else verdict["readback"]),
-            kind=verdict["kind"] if overall_ok else "footprint",
-            summary=verdict.get("host_detail") or ("clear" if overall_ok else f"usb_state={verdict['device_usb_state']}"),
+            kind=verdict["kind"] if overall_ok else (verdict["kind"] if not wifi_restore_ok else "footprint"),
+            summary=summary,
+            extra_evidence=extra_evidence,
         )
         return
 

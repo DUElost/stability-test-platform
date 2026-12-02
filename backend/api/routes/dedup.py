@@ -67,6 +67,7 @@ from backend.services.artifact_zip import build_directory_zip_response
 from backend.services.dedup_scan import (
     resolve_manual_merge_round,
     resolve_scan_tool,
+    resolve_unisoc_merge_tool,
     run_manual_merge_sync,
 )
 from backend.services.delivery_download import (
@@ -754,8 +755,17 @@ async def trigger_merge(
     scan_round_id = None
     round_started_at = None
     if current or (not partitions and not held):
-        tool = resolve_scan_tool()
-        if tool is None:
+        need_mtk = (not partitions and not held) or ("mtk" in current)
+        need_unisoc = "unisoc" in current
+        has_mtk = resolve_scan_tool() is not None if need_mtk else False
+        has_unisoc = resolve_unisoc_merge_tool() is not None if need_unisoc else False
+        if need_mtk and not need_unisoc and not has_mtk:
+            raise HTTPException(status_code=503, detail="scan tool not configured")
+        if need_unisoc and not need_mtk and not has_unisoc:
+            raise HTTPException(
+                status_code=503, detail="unisoc merge tool not configured",
+            )
+        if need_mtk and need_unisoc and not (has_mtk or has_unisoc):
             raise HTTPException(status_code=503, detail="scan tool not configured")
         scan_round_id, round_started_at = resolve_manual_merge_round(run_id)
         if scan_round_id is None and round_started_at is None:

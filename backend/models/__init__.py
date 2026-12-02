@@ -36,6 +36,7 @@ from backend.models.notification import AlertRule, ChannelType, EventType, Notif
 from backend.models.schedule import TaskSchedule
 from backend.models.script import Script
 from backend.models.script_presence import HostScriptPresence
+from backend.models.segment_evidence import SegmentEvidenceMaterial, SegmentProjection
 from backend.models.token_blacklist import RevokedRefreshToken
 from backend.models.suite import TestCase, TestSuite
 from backend.models.case_result import TestCaseResult
@@ -99,6 +100,8 @@ __all__ = [
     "ScanRound",
     "HostScriptPresence",
     "Script",
+    "SegmentEvidenceMaterial",
+    "SegmentProjection",
     "Specialty",
     "SpillLedger",
     "StepTrace",

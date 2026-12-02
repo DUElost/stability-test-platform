@@ -547,20 +547,18 @@ def pre_register_atomic_commit_sync(
         # cannot freeze D_steps / D_run honestly.
         raise FinishingGuardError("atomic_group_frozen_empty")
 
+    # #4206 U10 / C15.1：按 step_key 精确匹配冻结成员；缺失或不匹配必须 fail-closed，
+    # 不得回退索引 0。冻结预算取自成员 timeout_seconds，step_timeout_seconds 不得覆盖。
     current_key = (payload.current_step_key or "").strip()
-    if current_key:
-        curr_idx = next(
-            (i for i, m in enumerate(frozen_members) if m["step_key"] == current_key),
-            0,
-        )
-    else:
-        curr_idx = 0
-    current_member = frozen_members[curr_idx]
-    e_curr_norm = normalize_atomic_step_timeout(
-        payload.step_timeout_seconds
-        if payload.step_timeout_seconds is not None
-        else current_member.get("timeout_seconds")
-    )
+    if not current_key:
+        raise FinishingGuardError("step_key_required")
+    matched = [
+        (i, m) for i, m in enumerate(frozen_members) if m["step_key"] == current_key
+    ]
+    if not matched:
+        raise FinishingGuardError("step_key_mismatch", step_key=current_key)
+    curr_idx, current_member = matched[0]
+    e_curr_norm = normalize_atomic_step_timeout(current_member.get("timeout_seconds"))
     e_curr_rem = max(0.0, float(e_curr_norm) - float(payload.elapsed_pre_arm_seconds or 0.0))
     subsequent = [
         int(m["timeout_seconds"])

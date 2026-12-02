@@ -28,7 +28,7 @@ from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.agent.contracts import device_return as _device_return_contract
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import LeaseStatus, LeaseType
-from backend.models.host import Device, Host
+from backend.models.host import Device
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun
 from backend.models.project import Specialty, TestProject
@@ -40,7 +40,6 @@ from backend.services.script_params import merge_effective_params
 from backend.services.plan_dispatcher_core import (
     apply_atomic_step_fields,
     apply_step_timing_fields,
-    check_atomic_protection_gate,
 )
 from backend.services.vbus_flash_admission import is_vbus_flash_plan_steps
 from backend.services.plan_wifi import (
@@ -55,6 +54,7 @@ from backend.services.plan_confirmation import (
 from backend.services.plan_dispatcher_sync import (
     PlanDispatchError,
     _fetch_script_metadata,
+    assert_atomic_protection_gate,
     initial_dispatch_state,
     prepare_plan_run,
     preview_plan_dispatch_sync,
@@ -1632,49 +1632,6 @@ def _dispatch_warnings(db: Session, device_ids: list[int]) -> list[dict]:
     return warnings
 
 
-def _assert_atomic_protection_gate(
-    db: Session, plan_id: int, device_ids: list[int]
-) -> None:
-    """B12-U9 / #4206 C13：派发与预检共用同一把原子保护硬闸。
-
-    刷机步骤缺 ``atomic_group`` 且目标主机已上报原子保护能力时 fail-closed
-    （``atomic_protection_lost``）；无能力主机按滚动降级放行，不得误拒。
-    保存链路不因缺组拒绝——能力在派发时才可知，闸只挂在预检/派发入口。
-    """
-    steps = (
-        db.query(PlanStep)
-        .filter(PlanStep.plan_id == plan_id)
-        .order_by(PlanStep.stage, PlanStep.sort_order)
-        .all()
-    )
-    if not steps:
-        return
-    guard_capable_keys: set[tuple[str, str]] = set()
-    script_names = {s.script_name for s in steps if s.script_name}
-    if script_names:
-        for script in db.query(ScriptModel).filter(ScriptModel.name.in_(script_names)).all():
-            caps = script.capabilities or []
-            if isinstance(caps, (list, tuple, set)) and "critical_section_guard" in caps:
-                guard_capable_keys.add((script.name, script.version))
-    device_rows = (
-        db.query(Device.id, Device.host_id).filter(Device.id.in_(device_ids)).all()
-        if device_ids
-        else []
-    )
-    device_host_map = {int(row.id): row.host_id for row in device_rows}
-    host_ids = {h for h in device_host_map.values() if h}
-    host_capabilities: dict[str, object] = {}
-    if host_ids:
-        for host in db.query(Host).filter(Host.id.in_(host_ids)).all():
-            host_capabilities[str(host.id)] = host.agent_capabilities
-    check_atomic_protection_gate(
-        steps,
-        device_host_map=device_host_map,
-        host_capabilities_by_host=host_capabilities,
-        guard_capable_script_keys=guard_capable_keys,
-    )
-
-
 @router.post("/plans/{plan_id}/run/preview", response_model=ApiResponse[dict])
 def preview_plan_run(
     plan_id: int,
@@ -1687,7 +1644,8 @@ def preview_plan_run(
     )
     require_network_pool_matches_plan(db, plan_id, pool_id, alias_name=alias_name)
     try:
-        _assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
+        # B12-U11：HTTP 接线钉子——preview 不经 prepare，必须显式调用共享闸。
+        assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         preview = preview_plan_dispatch_sync(
             plan_id=plan_id,
             device_ids=payload.device_ids,
@@ -1740,7 +1698,8 @@ def run_plan(
             run_context["wifi_pool_id"] = pool_id
 
     try:
-        _assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
+        # B12-U11：HTTP 接线钉子——与 preview 对称显式调用；prepare 内亦挂同一闸。
+        assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         pr = prepare_plan_run(
             plan_id=plan_id,
             device_ids=payload.device_ids,

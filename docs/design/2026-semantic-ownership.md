@@ -285,6 +285,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-01 | **ADR-0032 v1.3 与 ADR-0062 v2.2（#4280）**：UNISOC `CURRENT` 控制面 merge 入口由 `scan_result.py -d` 修订为已发布的 `Scan-Result-GT/2026.12.01+` `scan_result.py -merge_files_list <listfile>`（`-d` 在平铺 `*_org.xls` 上 `RC=1` 失败）；`center-storage-model` 行锚点不变，MTK 路径不变 |
 | 2026-11-30 | **ADR-0062 v2.1 与 ADR-0032 v1.2（#4280）**：UNISOC `CURRENT` 控制面 merge 废止 MTK `start_log_scan -merge_files_list`，改走已发布的 Scan-Result-GT `scan_result.py -d`（ADR-0062 D6A / ADR-0032 D11）；`center-storage-model` 行补登 v2.1，锚点不变；MTK 路径不变，实现批次另开 |
 | 2026-11-28 | **ADR-0037 v0.9 Accepted（`host-privilege-wrapper`）与 ADR-0066 v1.1 Accepted（`network-supply`）（#4212 / PR #4213）**：Owner 依据 PR #4213 四轮独立复核通过（`fd3b30640`）裁决采纳 ADR-0037 D10（`usbnet-*` 受限提权子命令、禁用全拒与 `usbnet-status` 暴露撤销屏障、仅按 `device_serial` 单调水位与按出口 `min_allowed_iat_by_egress` 屏障、可执行 sysfs 校验、隔离前置两阶段提交与 `usbnet-teardown` 零残留关闭、三层网桥隔离；§4 不变量随 U3 实现合入转正）及 ADR-0066 v1.1 D6 勘误；`host-privilege-wrapper` 与 `network-supply` 锚点不变 |
 | 2026-11-28 | **ADR-0067 入表（Accepted v1.0，归属域 `project-taxonomy`）并同步 ADR-0029 v2.6 / ADR-0060 v1.2**：经 PR #4214 第 2 轮权威独立复核通过（`41810324e`）并由 Owner 同日裁决接受（§7 终裁首批仅 `log_profile`、`timezone` 留于 `sync_device_time`、`#3823`/`#4042` 继续外置）；§5.1「项目 / 套件 / AI」补 `0067`，§5.2 `project-taxonomy` 行补 ADR-0067 `## 2. 决策` 实锚，`plan-param-projection` 行同步 ADR-0060 v1.2（五值 `ParamSource` 与 `stp-l1-v2` 指纹输入） |
@@ -322,3 +323,6 @@
 | 2026-11-10 | ADR-0063 v1.1（claude，15.93 实测 V5 `-p` 可用）：D3 第 4 条订正为 V5 与 V6 都带 `-p` 并核对回显绑定口；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.2（claude，Owner 选甲，#3918）：新增 D7 槽位 USB 在位观测与派发页选择关机设备；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
 | 2026-11-10 | ADR-0063 v1.3（claude，Owner 选方案 1，PlanRun 1255）：D3 第 4 条补写 V5 行缓冲启动与 tty → 口历史核对（`flash_firmware` 1.4.2）；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
+| 2026-12-02 | ADR-0063 v1.4（cursor，Accepted，归属域 `flash-tool`）：由 ADR-0069 v1.0 D2.3 修订 D4.6——主机刷机并发上限统一归口 `K-Lane`（默认 `K=1`），`vbus_slots` 降级为离线候选开关门控；`flash-tool` 行锚点与分工不变，仅登记版本变化 |
+| 2026-12-02 | ADR-0069 v1.0（cursor，Accepted，#4276，`归属域：n/a`）：经 PR #4288 第 3 轮权威独立复核通过后 Owner 裁决转 Accepted；刷机通道调度跨越控制面 claim、回收器与 Agent 执行引擎，不新增独立语义域，故不登记新归属行 |
+| 2026-12-02 | ADR-0070 v1.0 转 Accepted（antigravity，Owner 裁决，#4296，`归属域：n/a`）：PR #4313 第 2 轮独立复核通过后转正，并定清 `next_plan_id` / `on_fail_plan_id` 并行独立幂等防环与 `manual_attach` 保留原 `run_type`；`归属域：n/a` 不进 §5.2 域行 |

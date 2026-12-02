@@ -141,6 +141,6 @@ async def update_agent_job_step_status(
         raise NotFound("job not found")
     await require_valid_runtime_lease(db, job, payload.fencing_token)
 
-    result = await reconcile_step_traces("agent", [trace], db)
+    result = await reconcile_step_traces("agent", [trace], db, admission_source="step_status")
     await _broadcast_transitioned_jobs(db, result["transitioned_jobs"])
     return {"job_id": job_id, "step_id": step_id, "status": payload.status}

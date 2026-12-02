@@ -46,6 +46,15 @@
       "cautions": "仅对 sleep/monkey 等纳入离线 fail 策略的专项生效；aging-ddr / power-cycle 等豁免专项不受本键影响。",
       "sensitive": false,
       "version_range": {"min_inclusive": "2.0.4"}
+    },
+    {
+      "path": ["max_monkey_dead_seconds"],
+      "label": "看门狗在位但 Monkey 持续缺失发 fail 阈值",
+      "meaning": "MonkeyTest.sh 看门狗仍在运行但主进程 com.android.commands.monkey 连续缺失（如黑名单恢复后仍未拉起）达到该秒数后，本步以 patrol_fail 结束；默认 1800（30 分钟）。设为 0 关闭该判定。也可被环境变量 STP_MONKEY_MAX_DEAD_SECONDS 覆盖。",
+      "unit": "秒",
+      "cautions": "仅在看门狗存在而 monkey 主进程持续缺失时累计计时；一旦进程恢复存活计时清零。",
+      "sensitive": false,
+      "version_range": {"min_inclusive": "2.0.5"}
     }
   ]
 }

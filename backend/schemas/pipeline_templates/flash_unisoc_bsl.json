@@ -18,9 +18,10 @@
       {
         "step_id": "flash_firmware_unisoc_bsl",
         "action": "script:flash_firmware_unisoc_bsl",
-        "version": "1.0.10",
+        "version": "1.0.11",
         "timeout_seconds": 7200,
         "retry": 0,
+        "atomic_group": "flash_delivery",
         "params": {
           "verify_build_type": "userdebug",
           "verify_root": true,
@@ -34,6 +35,7 @@
         "version": "1.1.4",
         "timeout_seconds": 900,
         "retry": 0,
+        "atomic_group": "flash_delivery",
         "params": {
           "wait_for_device_seconds": 600
         }

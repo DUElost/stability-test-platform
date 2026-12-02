@@ -36,6 +36,7 @@ import {
   ChevronRight,
   Cpu,
   GitBranch,
+  Layers,
   Smartphone,
   Server,
   Wifi,
@@ -162,6 +163,8 @@ interface ExpandableDeviceTableProps {
   onProductFilterChange?: (value: string) => void;
   versionFilter?: string;
   onVersionFilterChange?: (value: string) => void;
+  planRunFilter?: string;
+  onPlanRunFilterChange?: (value: string) => void;
   hostFilter?: string;
   onHostFilterChange?: (value: string) => void;
   searchQuery?: string;
@@ -236,6 +239,8 @@ export function ExpandableDeviceTable({
   onProductFilterChange,
   versionFilter: controlledVersionFilter,
   onVersionFilterChange,
+  planRunFilter: controlledPlanRunFilter,
+  onPlanRunFilterChange,
   hostFilter: controlledHostFilter,
   onHostFilterChange,
   searchQuery: controlledSearchQuery,
@@ -274,6 +279,7 @@ export function ExpandableDeviceTable({
   const [localModelFilter, setLocalModelFilter] = useState('all');
   const [localProductFilter, setLocalProductFilter] = useState('all');
   const [localVersionFilter, setLocalVersionFilter] = useState('all');
+  const [localPlanRunFilter, setLocalPlanRunFilter] = useState('all');
   const [localHostFilter, setLocalHostFilter] = useState('all');
   const [localSearchQuery, setLocalSearchQuery] = useState('');
   const [localTaggedOnly, setLocalTaggedOnly] = useState(false);
@@ -291,6 +297,8 @@ export function ExpandableDeviceTable({
   const setProductFilter = onProductFilterChange ?? setLocalProductFilter;
   const versionFilter = controlledVersionFilter ?? localVersionFilter;
   const setVersionFilter = onVersionFilterChange ?? setLocalVersionFilter;
+  const planRunFilter = controlledPlanRunFilter ?? localPlanRunFilter;
+  const setPlanRunFilter = onPlanRunFilterChange ?? setLocalPlanRunFilter;
   const hostFilter = controlledHostFilter ?? localHostFilter;
   const setHostFilter = onHostFilterChange ?? setLocalHostFilter;
   const searchQuery = controlledSearchQuery ?? localSearchQuery;
@@ -386,6 +394,11 @@ export function ExpandableDeviceTable({
     [devicesInOptionScope, serverFacets?.options.versions, serverMode],
   );
 
+  const planRunOptions = useMemo(
+    () => (serverMode ? (serverFacets?.options.plan_runs ?? []) : []),
+    [serverFacets?.options.plan_runs, serverMode],
+  );
+
   const effectiveModelFilter =
     serverMode
       ? modelFilter
@@ -404,6 +417,12 @@ export function ExpandableDeviceTable({
       : versionFilter !== 'all' && !versionOptions.includes(versionFilter)
         ? 'all'
         : versionFilter;
+  const effectivePlanRunFilter =
+    serverMode
+      ? planRunFilter
+      : planRunFilter !== 'all' && !planRunOptions.some((opt) => opt.value === planRunFilter)
+        ? 'all'
+        : planRunFilter;
 
   // 本地模式：将失效子选项清理放入 effect，禁止在 render 期调用 setSearchParams（#4117 U2-1a）；
   // 服务端分页模式下由父页在匹配且成功返回的 Facets 上严格执行归一（契约 §3.3 规则 7）。
@@ -711,6 +730,7 @@ export function ExpandableDeviceTable({
           effectiveModelFilter !== 'all' ||
           effectiveProductFilter !== 'all' ||
           effectiveVersionFilter !== 'all' ||
+          effectivePlanRunFilter !== 'all' ||
           taggedOnly ||
           Boolean(searchQuery.trim()) ||
           Boolean(projectChipLabel) ||
@@ -727,6 +747,7 @@ export function ExpandableDeviceTable({
           setModelFilter('all');
           setProductFilter('all');
           setVersionFilter('all');
+          setPlanRunFilter('all');
           setTaggedOnly(false);
           setSearchQuery('');
           onClearProjectFilter?.();
@@ -897,7 +918,7 @@ export function ExpandableDeviceTable({
             matchSummary={`匹配 ${effectiveFilteredCount} / ${stats.total} 台设备`}
             chipsTestId="devices-filter-chips"
           >
-            <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center xl:flex-nowrap">
+            <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center 2xl:flex-nowrap">
               <FilterSearchInput
                 id="device-search"
                 value={searchQuery}
@@ -951,6 +972,19 @@ export function ExpandableDeviceTable({
                 className="w-full sm:w-[122px] shrink-0"
                 testId="device-version-filter"
               />
+              {(serverMode || controlledPlanRunFilter !== undefined || onPlanRunFilterChange !== undefined) && (
+                <SearchableSelect
+                  value={effectivePlanRunFilter}
+                  onChange={setPlanRunFilter}
+                  options={planRunOptions}
+                  allLabel="全部 PlanRun"
+                  searchPlaceholder="输入 PlanRun ID 或名称..."
+                  icon={<Layers />}
+                  ariaLabel="按 PlanRun 筛选"
+                  className="w-full sm:w-[156px] shrink-0"
+                  testId="device-plan-run-filter"
+                />
+              )}
               {hasMoreFilters && (
                 <MoreFiltersPopover activeCount={moreActiveCount} testId="devices-more-filters">
                   {onIncludeStaleChange && (
