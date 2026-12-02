@@ -339,6 +339,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         usbnet_grant_exp=int(usbnet_grant_exp) if usbnet_grant_exp else None,
         disable_wifi_on_usb_net=disable_wifi,
         prior_wifi_on=prior_wifi_on,
+        require_validated=require_validated,
     )
 
     with device_usbnet_lock(serial, ledger_path=ledger.path):
@@ -469,7 +470,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
             session_id,
             status="ACTIVE",
             assigned_ip=assigned_ip,
-            prior_wifi_on=diag.get("prior_wifi_on") or prior_wifi_on,
+            prior_wifi_on=diag.get("prior_wifi_on") if diag.get("prior_wifi_on") is not None else prior_wifi_on,
         )
         output_result(
             True,

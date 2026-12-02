@@ -335,6 +335,7 @@ def _stub_common(monkeypatch, tmp_path: Path, fw: Path, serial: str) -> None:
     monkeypatch.setattr(ff, "_release_host_lock", lambda fd: None)
     monkeypatch.setattr(ff, "_set_authorized",
                         lambda port, value, base=None: (False, "fake-denied"))
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", lambda *a, **k: {"ok": True})
 
 
 def test_main_refuses_before_lock_when_target_uncontrollable(
@@ -385,6 +386,7 @@ def test_main_v6_launches_with_bound_port(tmp_path, monkeypatch, capsys) -> None
     monkeypatch.setattr(ff, "_adb_device_state", lambda s, p: "device")
     monkeypatch.setattr(ff, "_wait_device_back", lambda **k: True)
     monkeypatch.setattr(ff, "_wait_boot_stable", lambda **k: {"ok": True})
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", lambda *a, **k: {"ok": True})
 
     def _fake_launch(cmd, *a, **k):
         launched.append(cmd)
@@ -450,6 +452,7 @@ def test_main_v5_path_unchanged_no_port_no_identity(
                         lambda port, value, base=None: (True, "fake"))
     monkeypatch.setattr(ff, "_wait_device_back", lambda **k: True)
     monkeypatch.setattr(ff, "_wait_boot_stable", lambda **k: {"ok": True})
+    monkeypatch.setattr(ff, "_vbus_skip_oobe", lambda *a, **k: {"ok": True})
 
     def _fake_launch(cmd, *a, **k):
         launched.append(cmd)
