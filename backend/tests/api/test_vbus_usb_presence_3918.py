@@ -138,8 +138,9 @@ def test_plan_out_carries_is_vbus_flash():
 
     plan = SimpleNamespace(id=1, name="p", description=None, patrol_interval_seconds=None, timeout_seconds=None,
                            barrier_timeout_seconds=None, barrier_max_wait_seconds=None,
-                           auto_archive_interval_seconds=None, next_plan_id=None, watcher_policy=None,
-                           project=None, specialty=None, suite=None, created_by=None,
+                           auto_archive_interval_seconds=None, next_plan_id=None,
+                           on_fail_plan_id=None, fallback_device_scope=None, auto_merge_on_fail=False,
+                           watcher_policy=None, project=None, specialty=None, suite=None, created_by=None,
                            created_at=_now(), updated_at=_now())
 
     def step(params):
