@@ -34,6 +34,10 @@ import type {
   DedupScanTriggerPayload,
   DedupMergeTriggerPayload,
   DedupExtractPayload,
+  PlanRunTree,
+  PlanRunTreeResolve,
+  PlanRunDeriveChildInput,
+  PlanRunAttachChildInput,
 } from './types';
 
 export interface ListPlanRunEventsParams {
@@ -312,6 +316,28 @@ export const planRuns = {
     unwrapApiResponse<DedupExtractPayload>(
       apiClient.post(`/plan-runs/${runId}/dedup/extract`, {}),
     ),
+
+  // ── ADR-0070 / B15 U2: 子计划树聚合、派生与事后归并 ──
+  getTree: (runId: number) =>
+    unwrapApiResponse<PlanRunTree>(apiClient.get(`/plan-runs/${runId}/tree`)),
+
+  getTreePlanRunIds: (runId: number) =>
+    unwrapApiResponse<PlanRunTreeResolve>(
+      apiClient.get(`/plan-runs/${runId}/tree/plan-run-ids`),
+    ),
+
+  deriveChild: (runId: number, payload: PlanRunDeriveChildInput) =>
+    unwrapApiResponse<PlanRun>(
+      apiClient.post(`/plan-runs/${runId}/children`, payload),
+    ),
+
+  attachChild: (runId: number, payload: PlanRunAttachChildInput) =>
+    unwrapApiResponse<PlanRun>(
+      apiClient.post(`/plan-runs/${runId}/attach-child`, payload),
+    ),
+
+  detachChild: (runId: number) =>
+    unwrapApiResponse<PlanRun>(apiClient.post(`/plan-runs/${runId}/detach`, {})),
 };
 
 /**

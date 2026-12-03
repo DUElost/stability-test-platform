@@ -14,6 +14,7 @@ import PlanRunKpiGrid, {
 } from '@/components/plan-run/PlanRunKpiGrid';
 import AnomalyDashboard from '@/components/plan-run/AnomalyDashboard';
 import PlanChainSidebar from '@/components/plan-run/PlanChainSidebar';
+import PlanRunTreePanel from '@/components/plan-run/PlanRunTreePanel';
 import BusinessFlowStepper from '@/components/plan-run/BusinessFlowStepper';
 import DeviceOverview from '@/components/plan-run/DeviceOverview';
 import { filterMinimapDevices } from '@/components/plan-run/deviceUiStatus';
@@ -168,6 +169,7 @@ export default function PlanRunDetailPage() {
     selectedJobQ,
     watcherQ,
     chainQ,
+    treeQ,
     jobProjectionQ,
     isTerminal,
     isAnyFetching,
@@ -178,6 +180,9 @@ export default function PlanRunDetailPage() {
     retryMut,
     exitMut,
     retryDispatchMut,
+    deriveChildMut,
+    attachChildMut,
+    detachChildMut,
     chainDispatchFailed,
     stuckJobs,
     planName,
@@ -500,6 +505,24 @@ export default function PlanRunDetailPage() {
               onPageSizeChange={setDevicePageSize}
               onSelectJobId={setSelectedJobId}
               selectedJobId={selectedJobId}
+            />
+
+            <PlanRunTreePanel
+              currentRunId={id}
+              tree={treeQ.data}
+              isLoading={treeQ.isLoading}
+              isError={treeQ.isError}
+              devices={minimapQ.data?.devices}
+              isDeriving={deriveChildMut.isPending}
+              isAttaching={attachChildMut.isPending}
+              isDetaching={detachChildMut.isPending}
+              onNavigateRun={(planRunId) => navigate(`/execution/plan-runs/${planRunId}`)}
+              onNavigateLogs={(planRunId) =>
+                navigate(`/execution/plan-runs/${planRunId}?section=delivery`)
+              }
+              onDeriveChild={(payload) => deriveChildMut.mutateAsync(payload)}
+              onAttachChild={(payload) => attachChildMut.mutateAsync(payload)}
+              onDetachChild={(planRunId) => detachChildMut.mutateAsync(planRunId)}
             />
 
             <StateTabs
