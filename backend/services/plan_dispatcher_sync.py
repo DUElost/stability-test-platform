@@ -432,6 +432,16 @@ def _classify_dispatch_devices_sync(
     return unavailable, device_host_map
 
 
+def classify_dispatch_devices_sync(
+    db: Session,
+    device_ids: list[int],
+    *,
+    network_policy: NetworkDispatchPolicy | None = None,
+) -> tuple[list[dict], dict[int, str]]:
+    """Read current admission blockers in dispatcher priority order."""
+    return _classify_dispatch_devices_sync(db, device_ids, network_policy=network_policy)
+
+
 def _validate_dispatch_devices_sync(
     db: Session, device_ids: list[int], *, allow_device_offline: bool = False,
 ) -> None:

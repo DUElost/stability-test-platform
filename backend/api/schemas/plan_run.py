@@ -716,6 +716,8 @@ class PlanRunTreeDeviceOut(BaseModel):
     host_id: str | None
     device_status: str
     has_active_lease: bool
+    is_recoverable_online: bool
+    recovery_blocker: str | None
     plan_run_id: int
     job_id: int
     job_status: str

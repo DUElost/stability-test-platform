@@ -8,6 +8,7 @@ from backend.models.device_lease import DeviceLease
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.host import Device
 from backend.models.job import JobInstance
+from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 
@@ -101,6 +102,19 @@ def test_live_readiness_counts_latest_attempt_and_planned_targets(
     assert rows[busy.id]["device_status"] == "BUSY"
     assert rows[leased.id]["has_active_lease"] is True
     assert rows[free.id]["has_active_lease"] is False
+    assert rows[free.id]["is_recoverable_online"] is True
+    assert rows[free.id]["recovery_blocker"] is None
+    assert tree["recoverable_online_count"] == sum(r["is_recoverable_online"] for r in rows.values())
+    assert {
+        device.id: rows[device.id]["recovery_blocker"]
+        for device in (recovered, running, offline, busy, leased)
+    } == {
+        recovered.id: "job_not_recoverable",
+        running.id: "active_job",
+        offline.id: "device_offline",
+        busy.id: "device_busy",
+        leased.id: "active_lease",
+    }
     assert (rows[free.id]["device_serial"], rows[free.id]["host_id"]) == (free.serial, sample_host.id)
     assert tree["device_log_summary"] == {"total": 0, "by_event_type": {}, "representative_events": []}
 
@@ -108,6 +122,85 @@ def test_live_readiness_counts_latest_attempt_and_planned_targets(
     offline.status = "ONLINE"
     db_session.commit()
     assert get_data(client, auth_headers, root, "tree")["recoverable_online_count"] == 3
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_blocker", "expected_job_status"),
+    [
+        ("device_retired", "device_retired", "FAILED"),
+        ("host_retired", "host_retired", "FAILED"),
+        ("latest_unknown", "active_job", "UNKNOWN"),
+        ("PENDING", "active_job", "FAILED"),
+        ("RUNNING", "active_job", "FAILED"),
+        ("UNKNOWN", "active_job", "FAILED"),
+    ],
+)
+def test_admission_blocks_online_failed_device_without_lease(
+    db_session, client, auth_headers, sample_device, sample_host, new_run,
+    scenario, expected_blocker, expected_job_status,
+):
+    root = new_run()
+    add_job(db_session, root, sample_device, end=NOW - timedelta(days=1))
+    if scenario == "device_retired":
+        sample_device.retired_at = NOW
+    elif scenario == "host_retired":
+        sample_host.retired_at = NOW
+    elif scenario == "latest_unknown":
+        add_job(db_session, new_run(parent=root), sample_device, "UNKNOWN", end=None)
+    else:
+        other_run = new_run(status="RUNNING", end=None)
+        add_job(db_session, other_run, sample_device, scenario, end=None)
+    db_session.commit()
+
+    tree = get_data(client, auth_headers, root, "tree")
+    (device,) = tree["latest_devices"]
+    assert device["job_status"] == expected_job_status
+    assert device["device_status"] == "ONLINE"
+    assert device["has_active_lease"] is False
+    assert device["is_recoverable_online"] is False
+    assert device["recovery_blocker"] == expected_blocker
+    assert tree["failed_device_count"] == 1
+    assert tree["recoverable_online_count"] == 0
+
+
+def test_recovery_network_policy_uses_request_lifecycle_then_root(
+    db_session, client, auth_headers, sample_device, sample_host, new_run,
+):
+    root = new_run()
+    child = new_run(parent=root)
+    add_job(db_session, root, sample_device, "ABORTED")
+    db_session.add(DeviceNetworkSession(
+        device_id=sample_device.id,
+        host_id=sample_host.id,
+        source="manual",
+        status="ACTIVE",
+        resource_type="usb_net",
+        generation=1,
+    ))
+    db_session.commit()
+
+    # 没有 lifecycle 时，分类器按默认策略拒绝已有的网络会话。
+    tree = get_data(client, auth_headers, child, "tree")
+    assert tree["latest_devices"][0]["recovery_blocker"] == "active_network_session"
+    assert tree["recoverable_online_count"] == 0
+
+    # 根快照无网络需求时，准入分类器允许复用活动的手工 USB 网络会话。
+    root.plan_snapshot = {"lifecycle": {"init": []}}
+    db_session.commit()
+    tree = get_data(client, auth_headers, child, "tree")
+    assert tree["latest_devices"][0]["is_recoverable_online"] is True
+    assert tree["latest_devices"][0]["recovery_blocker"] is None
+    assert tree["recoverable_online_count"] == 1
+
+    # 请求节点自己的 lifecycle 优先，Wi-Fi 要求与 USB 网络会话不兼容。
+    child.plan_snapshot = {"lifecycle": {"init": [{
+        "action": "script:connect_wifi",
+        "params": {"network_type": "wifi"},
+    }]}}
+    db_session.commit()
+    tree = get_data(client, auth_headers, child, "tree")
+    assert tree["latest_devices"][0]["recovery_blocker"] == "active_network_session"
+    assert tree["recoverable_online_count"] == 0
 
 
 def test_dle_summary_includes_all_levels_and_excludes_other_trees(

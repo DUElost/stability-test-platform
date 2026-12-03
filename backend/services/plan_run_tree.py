@@ -33,7 +33,16 @@ from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunTargetDevice
 from backend.services.audit_writer import record_audit
 from backend.services.errors import BadRequest, Conflict, NotFound
-from backend.services.plan_dispatcher_sync import PlanDispatchError, prepare_plan_run
+from backend.services.plan_dispatcher_core import (
+    analyze_lifecycle_network_requirements,
+    lifecycle_has_flash_step,
+)
+from backend.services.plan_dispatcher_sync import (
+    PlanDispatchError,
+    classify_dispatch_devices_sync,
+    prepare_plan_run,
+    resolve_network_dispatch_policy_sync,
+)
 from backend.services.plan_run_read_common import TERMINAL_PR_STATUSES, require_plan_run
 
 logger = logging.getLogger(__name__)
@@ -453,6 +462,43 @@ def _latest_tree_devices(db: Session, run_ids: list[int]) -> list[dict[str, Any]
     return [dict(row, ended_at=row["ended_at"].isoformat() if row["ended_at"] else None) for row in rows]
 
 
+def _add_recovery_readiness(
+    db: Session, devices: list[dict[str, Any]], *, anchor: PlanRun, root: PlanRun,
+) -> None:
+    if not devices:
+        return
+
+    network_policy = None
+    for run in (anchor, root):
+        snapshot = run.plan_snapshot
+        lifecycle = snapshot.get("lifecycle") if isinstance(snapshot, dict) else None
+        if isinstance(lifecycle, dict):
+            network_policy = resolve_network_dispatch_policy_sync(
+                db,
+                reqs=analyze_lifecycle_network_requirements(lifecycle),
+                run_context=run.run_context if isinstance(run.run_context, dict) else None,
+                has_flash_steps=lifecycle_has_flash_step(lifecycle),
+            )
+            break
+
+    unavailable, _ = classify_dispatch_devices_sync(
+        db, [device["device_id"] for device in devices], network_policy=network_policy,
+    )
+    blockers = {entry["id"]: entry["reason"] for entry in unavailable}
+    for device in devices:
+        blocker = blockers.get(device["device_id"])
+        if blocker is None and device["device_status"] != DeviceStatus.ONLINE:
+            # BUSY can be visible before a lease or job appears in the classifier.
+            blocker = f"device_{device['device_status'].lower()}"
+        if blocker is None and device["has_active_lease"]:
+            # The lease may have been released between the two reads.
+            blocker = "active_lease"
+        if blocker is None and device["job_status"] not in (JobStatus.FAILED, JobStatus.ABORTED):
+            blocker = "job_not_recoverable"
+        device["recovery_blocker"] = blocker
+        device["is_recoverable_online"] = blocker is None
+
+
 def _tree_log_summary(db: Session, run_ids: list[int]) -> dict[str, Any]:
     # 窗口计数覆盖每一行；每类只传回最近一条代表事件。
     event = DeviceLogEvent
@@ -513,6 +559,7 @@ def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
 
     run_ids = [run.id for run in runs]
     latest_devices = _latest_tree_devices(db, run_ids)
+    _add_recovery_readiness(db, latest_devices, anchor=anchor, root=root)
     planned_ids = set(db.scalars(
         select(PlanRunTargetDevice.device_id).where(PlanRunTargetDevice.plan_run_id.in_(run_ids))
     ))
@@ -531,10 +578,7 @@ def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
         "planned_device_count": len(planned_ids),
         "passed_device_count": sum(device["job_status"] == JobStatus.COMPLETED for device in latest_devices),
         "failed_device_count": len(failed_devices),
-        "recoverable_online_count": sum(
-            device["device_status"] == DeviceStatus.ONLINE and not device["has_active_lease"]
-            for device in failed_devices
-        ),
+        "recoverable_online_count": sum(device["is_recoverable_online"] for device in latest_devices),
         "device_log_summary": _tree_log_summary(db, run_ids),
     }
 

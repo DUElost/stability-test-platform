@@ -2821,6 +2821,8 @@ export interface PlanRunTreeDevice {
   host_id: string | null;
   device_status: string;
   has_active_lease: boolean;
+  is_recoverable_online: boolean;
+  recovery_blocker: string | null;
   plan_run_id: number;
   job_id: number;
   job_status: string;
