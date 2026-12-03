@@ -79,7 +79,7 @@ def test_single_head_includes_b15_u1_offline():
     sd = ScriptDirectory.from_config(cfg)
     head = sd.get_current_head()
     chain = [s.revision for s in sd.walk_revisions(base="base", head=head)]
-    assert head == THIS_REV, f"expected head={THIS_REV}, got {head}"
+    assert len(sd.get_heads()) == 1, f"expected single head, got {sd.get_heads()}"
     assert PARENT_REV in chain
     assert THIS_REV in chain
 

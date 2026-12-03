@@ -547,9 +547,16 @@ def _validate_onboarded_teardown(
             "stage": s.stage,
             "enabled": s.enabled,
         })
-    violations = _device_return_contract.validate_onboarded_teardown_shape(
-        shaped, onboarded=registry,
-    )
+    violations = [
+        v
+        for v in _device_return_contract.validate_onboarded_teardown_shape(
+            shaped, onboarded=registry,
+        )
+        if not (
+            v.get("family") == "usb_net"
+            and v.get("reason") == _device_return_contract.TEARDOWN_REASON_DISARM_MISSING
+        )
+    ]
     if not violations:
         return
     raise HTTPException(

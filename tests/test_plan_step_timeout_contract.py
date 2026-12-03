@@ -151,7 +151,7 @@ def _step_def_literals(tree: ast.Module) -> list[ast.Dict]:
 
 
 def test_no_step_literal_writes_timeout_seconds():
-    """三处组装点都不允许再无条件写 timeout_seconds / stall_seconds。"""
+    """四处组装点都不允许再无条件写 timeout_seconds / stall_seconds。"""
     offenders = []
     scanned = 0
     for rel in ASSEMBLY_FILES:
@@ -161,12 +161,12 @@ def test_no_step_literal_writes_timeout_seconds():
             bad = keys & {"timeout_seconds", "stall_seconds"}
             if bad:
                 offenders.append(f"{rel}:{literal.lineno} 写回了 {sorted(bad)}")
-    assert scanned == 3, f"预期 3 处 step_def 字面量，实扫到 {scanned}——判据需随之更新"
+    assert scanned == 4, f"预期 4 处 step_def 字面量，实扫到 {scanned}——判据需随之更新"
     assert not offenders, offenders
 
 
 def test_all_three_sites_call_the_shared_helper():
-    """helper 调用点数固定为 3：少一处就是「一处修法被另一个字段遗忘」的重演。"""
+    """helper 调用点数固定为 4：少一处就是「一处修法被另一个字段遗忘」的重演。"""
     per_file = {}
     for rel in ASSEMBLY_FILES:
         tree = _tree(rel)
@@ -177,7 +177,7 @@ def test_all_three_sites_call_the_shared_helper():
             and getattr(node.func, "id", getattr(node.func, "attr", None))
             == "apply_step_timing_fields"
         )
-    assert per_file["backend/services/plan_dispatcher_core.py"] == 2, per_file
+    assert per_file["backend/services/plan_dispatcher_core.py"] == 3, per_file
     assert per_file["backend/api/routes/plans.py"] == 1, per_file
 
 
