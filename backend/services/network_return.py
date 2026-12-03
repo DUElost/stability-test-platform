@@ -321,6 +321,29 @@ def _serialize_session(
 # ── Hooks called inside device_return.py transactions ────────────────────────
 
 
+def _usbnet_footprint_decision_from_rows(
+    rows: list[Any],
+    raw_disarm: Any,
+) -> tuple[bool, bool]:
+    if rows:
+        has_usbnet = any(rt == "usb_net" for rt, _ in rows)
+        has_bound_usbnet = any(
+            rt == "usb_net" and st in ("PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED")
+            for rt, st in rows
+        )
+        return has_bound_usbnet, has_usbnet
+    if isinstance(raw_disarm, Mapping) and "usb_net" in raw_disarm:
+        entry = raw_disarm.get("usb_net")
+        if isinstance(entry, Mapping):
+            # A derived "not_executed" placeholder without a teardown step_id when no
+            # job usb_net session existed (e.g. skipped setup_network reusing manual
+            # usb_net) must not fabricate a usb_net footprint/debt.
+            if str(entry.get("result") or "") == "not_executed" and not str(entry.get("step_id") or "").strip():
+                return False, False
+        return False, True
+    return False, False
+
+
 def job_usbnet_footprint_decision_sync(
     db: Session,
     job: JobInstance,
@@ -332,7 +355,8 @@ def job_usbnet_footprint_decision_sync(
       written still establishes a ``usb_net`` footprint (ADR-0066 D4.3–D4.4).
     - ``allow_usbnet``: False when the job's session is ``wifi`` (or absent with
       no explicit ``usb_net`` disarm report), preventing ``setup_network`` used
-      for ``wifi`` from spuriously creating ``usb_net`` footprints or debts.
+      for ``wifi`` (or skipped manual-reuse ``setup_network``) from spuriously
+      creating ``usb_net`` footprints or debts.
     """
     rows = list(
         db.execute(
@@ -343,17 +367,7 @@ def job_usbnet_footprint_decision_sync(
             )
         ).all()
     )
-    if rows:
-        has_usbnet = any(rt == "usb_net" for rt, _ in rows)
-        has_bound_usbnet = any(
-            rt == "usb_net" and st in ("PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED")
-            for rt, st in rows
-        )
-        return has_bound_usbnet, has_usbnet
-    raw_disarm = getattr(job, "disarm_results", None)
-    if isinstance(raw_disarm, Mapping) and "usb_net" in raw_disarm:
-        return False, True
-    return False, False
+    return _usbnet_footprint_decision_from_rows(rows, getattr(job, "disarm_results", None))
 
 
 async def job_usbnet_footprint_decision_async(
@@ -372,17 +386,7 @@ async def job_usbnet_footprint_decision_async(
             )
         ).all()
     )
-    if rows:
-        has_usbnet = any(rt == "usb_net" for rt, _ in rows)
-        has_bound_usbnet = any(
-            rt == "usb_net" and st in ("PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED")
-            for rt, st in rows
-        )
-        return has_bound_usbnet, has_usbnet
-    raw_disarm = getattr(job, "disarm_results", None)
-    if isinstance(raw_disarm, Mapping) and "usb_net" in raw_disarm:
-        return False, True
-    return False, False
+    return _usbnet_footprint_decision_from_rows(rows, getattr(job, "disarm_results", None))
 
 
 def _settle_session_rows(

@@ -153,7 +153,7 @@ def derive_disarm_results_from_traces(
             continue
         if stage == "init":
             fam = _family_for_script(script, "footprint")
-            if fam:
+            if fam and not (fam == "usb_net" and str(status or "").upper() == "SKIPPED"):
                 footprint.add(fam)
         elif stage == "teardown":
             step = teardown_steps.get(str(step_id or ""), {})
