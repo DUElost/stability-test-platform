@@ -1,5 +1,8 @@
 # B15 U5a 设备归队计数、全树测试异常与挂载候选
 
+Status: proposed
+Class: feature
+
 ## Decision
 
 按 #4296 v1.3 §3、§4.2 和 ADR-0070 D3/D6 实施两个只读接口。
