@@ -43,10 +43,14 @@ logger = logging.getLogger(__name__)
 _SWIPE_TRAIL_SETTINGS = (("system", "show_touches"), ("system", "pointer_location"))
 _SWIPE_TRAIL_ADB_TIMEOUT_S = 10
 
-# 设备页批量「快捷跳过 OOBE」与「批量开关 USB 供网」：严格白名单仅允许执行脚本库中的对应包。
+# 设备页批量「快捷跳过 OOBE」/「设备静音」/「批量开关 USB 供网」：严格白名单仅允许执行脚本库中的对应包。
 _SKIP_OOBE_SCRIPT_NAME = "oobe_skip"
 _SKIP_OOBE_SCRIPT_TIMEOUT_S = 90
 _SKIP_OOBE_MAX_WORKERS = 8
+
+_DEVICE_SILENCE_SCRIPT_NAME = "device_silence"
+_DEVICE_SILENCE_SCRIPT_TIMEOUT_S = 90
+_DEVICE_SILENCE_MAX_WORKERS = 8
 
 _USBNET_BULK_SCRIPTS = {
     "enable": "setup_network",
@@ -252,6 +256,108 @@ def _resolve_whitelisted_package(
     if tool_error:
         return None, None, None, tool_error
     return entry, resolved, base_env, None
+
+
+def _set_device_silence(
+    *,
+    adb_path: str,
+    serials: Any,
+    script: Any,
+    params: Any,
+) -> Dict[str, Any]:
+    """Run packaged script-library ``device_silence`` on listed serials (strict whitelist)."""
+    if not isinstance(serials, list) or not serials:
+        return {"ok": False, "error": "serials must be a non-empty list"}
+    if params is None:
+        step_params: Dict[str, Any] = {}
+    elif isinstance(params, dict):
+        step_params = params
+    else:
+        return {"ok": False, "error": "params must be a dict"}
+    if "enabled" not in step_params or not isinstance(step_params.get("enabled"), bool):
+        return {"ok": False, "error": "params.enabled must be a bool"}
+
+    entry, resolved, base_env, resolve_err = _resolve_whitelisted_package(
+        script, expected_name=_DEVICE_SILENCE_SCRIPT_NAME, adb_path=adb_path
+    )
+    if resolve_err or entry is None or resolved is None or base_env is None:
+        return {"ok": False, "error": resolve_err or "script unavailable"}
+
+    base_env["STP_STEP_PARAMS"] = json.dumps(step_params, ensure_ascii=False)
+
+    def _run_one(serial: str) -> Dict[str, Any]:
+        env = dict(base_env)
+        env["STP_DEVICE_SERIAL"] = serial
+        try:
+            completed = subprocess.run(
+                [sys.executable, resolved.path],
+                env=env,
+                cwd=resolved.cwd or None,
+                capture_output=True,
+                text=True,
+                timeout=_DEVICE_SILENCE_SCRIPT_TIMEOUT_S,
+                check=False,
+            )
+            _parsed, ok, err = _parse_packaged_script_json(
+                completed.stdout or "",
+                completed.stderr or "",
+                default_error="invalid device_silence output",
+            )
+            if completed.returncode != 0:
+                if ok:
+                    err = (
+                        completed.stderr or completed.stdout or f"exit {completed.returncode}"
+                    ).strip()[:200]
+                return {
+                    "serial": serial,
+                    "ok": False,
+                    "error": err or f"exit {completed.returncode}",
+                }
+            if ok:
+                return {"serial": serial, "ok": True}
+            return {
+                "serial": serial,
+                "ok": False,
+                "error": err or "device_silence failed",
+            }
+        except subprocess.TimeoutExpired:
+            return {"serial": serial, "ok": False, "error": "timeout"}
+        except Exception as exc:  # noqa: BLE001 — per-serial failure must not abort batch
+            return {"serial": serial, "ok": False, "error": str(exc)[:200]}
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(serials)
+    valid_items: List[tuple[int, str]] = []
+    for idx, raw in enumerate(serials):
+        if not isinstance(raw, str) or not raw.strip():
+            results[idx] = {"serial": raw, "ok": False, "error": "invalid serial"}
+        else:
+            valid_items.append((idx, raw.strip()))
+
+    if len(valid_items) == 1:
+        idx, serial = valid_items[0]
+        results[idx] = _run_one(serial)
+    elif valid_items:
+        workers = min(_DEVICE_SILENCE_MAX_WORKERS, len(valid_items))
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="device-silence"
+        ) as pool:
+            futures = [(idx, pool.submit(_run_one, serial)) for idx, serial in valid_items]
+            for idx, future in futures:
+                results[idx] = future.result()
+
+    final_results: List[Dict[str, Any]] = [r for r in results if r is not None]
+    logger.info(
+        "control_set_device_silence version=%s enabled=%s total=%d ok=%d",
+        entry.version,
+        step_params.get("enabled"),
+        len(final_results),
+        sum(1 for r in final_results if r.get("ok")),
+    )
+    return {
+        "ok": True,
+        "script_version": entry.version,
+        "results": final_results,
+    }
 
 
 def _skip_device_oobe(
@@ -689,6 +795,13 @@ def build_control_handler(
                 adb_path=adb_path,
                 serials=payload.get("serials"),
                 enabled=payload.get("enabled"),
+            )
+        elif command == "set_device_silence":
+            return _set_device_silence(
+                adb_path=adb_path,
+                serials=payload.get("serials"),
+                script=payload.get("script"),
+                params=payload.get("params"),
             )
         elif command == "skip_device_oobe":
             return _skip_device_oobe(

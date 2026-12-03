@@ -772,6 +772,19 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "BulkSkipOobeResultItem",
     ),
+    # 设备页批量静音 / 取消静音响应（复用脚本库 device_silence；键集与后端 Out 逐名一致）。
+    (
+        "backend/api/schemas/device.py",
+        "BulkSilenceOut",
+        "frontend/src/utils/api/types.ts",
+        "BulkSilenceResult",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "BulkSilenceDeviceResult",
+        "frontend/src/utils/api/types.ts",
+        "BulkSilenceResultItem",
+    ),
     # B13-S2（#4212）：设备页批量开关 USB 供网响应（键集与后端 Out 逐名一致）。
     (
         "backend/api/schemas/device.py",
