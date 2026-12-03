@@ -125,7 +125,7 @@ def require_network_pool_matches_plan(
     reqs = validate_plan_steps_network_compatibility(steps, as_unprocessable=False)
 
     if pool_id is None:
-        if reqs.setup_network_required:
+        if reqs.setup_network_required and not reqs.allows_poolless_usbnet:
             raise BadRequest({
                 "code": "NETWORK_POOL_REQUIRED",
                 "message": "network_pool_id is required when setup_network.required=true",

@@ -22,6 +22,7 @@ const mockAssignDevicesToProject = vi.fn();
 const mockCreateDevice = vi.fn();
 const mockBulkSwipeTrail = vi.fn();
 const mockBulkSkipOobe = vi.fn();
+const mockBulkUsbNet = vi.fn();
 const mockRetireBatch = vi.fn();
 const mockUnretireDevice = vi.fn();
 const mockReturnDebts = vi.fn();
@@ -52,6 +53,7 @@ vi.mock('@/utils/api', async (importOriginal) => {
         create: (...args: unknown[]) => mockCreateDevice(...args),
         bulkSwipeTrail: (...args: unknown[]) => mockBulkSwipeTrail(...args),
         bulkSkipOobe: (...args: unknown[]) => mockBulkSkipOobe(...args),
+        bulkUsbNet: (...args: unknown[]) => mockBulkUsbNet(...args),
         retireBatch: (...args: unknown[]) => mockRetireBatch(...args),
         unretire: (...args: unknown[]) => mockUnretireDevice(...args),
         returnDebts: (...args: unknown[]) => mockReturnDebts(...args),
@@ -236,6 +238,25 @@ describe('DevicesPage', () => {
       failed: 0,
       skipped: 0,
       results: [],
+    });
+    mockBulkUsbNet.mockResolvedValue({
+      action: 'enable',
+      script_version: '1.0.0',
+      ok: 1,
+      already_enabled: 0,
+      in_use: 0,
+      pending_cleanup: 0,
+      skipped: 0,
+      failed: 0,
+      results: [
+        {
+          device_id: 1,
+          serial: 'TEST-SERIAL',
+          status: 'enabled',
+          session_id: 501,
+          assigned_ip: '10.200.0.21',
+        },
+      ],
     });
     mockReturnDebts.mockResolvedValue([]);
     mockReturnOverride.mockResolvedValue({
@@ -764,6 +785,64 @@ describe('DevicesPage', () => {
 
     await waitFor(() => {
       expect(mockBulkSkipOobe).toHaveBeenCalledWith([1]);
+    });
+  });
+
+  it('admin can bulk enable/disable USB-Net on selected devices and inspect inline results + usb_net badge', async () => {
+    const user = userEvent.setup();
+    setServerDevices([
+      {
+        id: 1,
+        serial: 'TEST-SERIAL',
+        model: 'TestModel',
+        host_id: '198-51-100-123',
+        host_name: '198.51.100.123',
+        status: 'ONLINE',
+        tags: [],
+        last_seen: '2026-08-05T18:00:00+08:00',
+        active_network_type: 'usb_net',
+        active_network_status: 'ACTIVE',
+        active_network_source: 'manual',
+      },
+    ]);
+    const DevicesPage = (await import('./DevicesPage')).default;
+    render(<DevicesPage />, { wrapper: createWrapper() });
+
+    await waitFor(() => expect(screen.getByText('TEST-SERIAL')).toBeInTheDocument());
+    expect(screen.getByTestId('device-usbnet-indicator-1')).toHaveTextContent('USB 供网');
+
+    fireEvent.click(screen.getByLabelText('选择设备 TEST-SERIAL'));
+    await user.click(await screen.findByTestId('device-bulk-usbnet-enable'));
+
+    await waitFor(() => {
+      expect(mockBulkUsbNet).toHaveBeenCalledWith([1], 'enable');
+      expect(screen.getByTestId('usbnet-bulk-results')).toHaveTextContent('已开启');
+      expect(screen.getByTestId('usbnet-bulk-results')).toHaveTextContent('10.200.0.21');
+    });
+
+    mockBulkUsbNet.mockResolvedValueOnce({
+      action: 'disable',
+      script_version: '1.0.0',
+      ok: 0,
+      already_enabled: 0,
+      in_use: 0,
+      pending_cleanup: 1,
+      skipped: 0,
+      failed: 0,
+      results: [
+        {
+          device_id: 1,
+          serial: 'TEST-SERIAL',
+          status: 'pending_cleanup',
+          session_id: 501,
+          error: 'unplugged',
+        },
+      ],
+    });
+    await user.click(await screen.findByTestId('device-bulk-usbnet-disable'));
+    await waitFor(() => {
+      expect(mockBulkUsbNet).toHaveBeenLastCalledWith([1], 'disable');
+      expect(screen.getByTestId('usbnet-bulk-results')).toHaveTextContent('待清理');
     });
   });
 

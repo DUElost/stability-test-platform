@@ -243,6 +243,430 @@ def release_unclaimed_network_sessions_sync(
     return count
 
 
+def _lock_host_and_device_for_manual_sync(
+    db: Session,
+    device_id: int,
+) -> tuple[Host, Device]:
+    """Acquire ``Host FOR UPDATE`` → ``Device FOR UPDATE`` for manual supply ops."""
+    pre_host_id = db.execute(
+        select(Device.host_id).where(Device.id == device_id)
+    ).scalar_one_or_none()
+    if pre_host_id is None:
+        exists = db.execute(
+            select(Device.id).where(Device.id == device_id)
+        ).scalar_one_or_none()
+        if exists is None:
+            raise NotFound({"code": "DEVICE_NOT_FOUND", "message": f"device {device_id} not found"})
+        raise BadRequest({"code": "DEVICE_NO_HOST", "message": f"device {device_id} has no host"})
+
+    host = db.execute(
+        select(Host)
+        .where(Host.id == pre_host_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if host is None:
+        db.rollback()
+        raise NotFound({"code": "HOST_NOT_FOUND", "message": f"host {pre_host_id} not found"})
+
+    device = db.execute(
+        select(Device)
+        .where(Device.id == device_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if device is None:
+        db.rollback()
+        raise NotFound({"code": "DEVICE_NOT_FOUND", "message": f"device {device_id} not found"})
+    if device.host_id != host.id:
+        db.rollback()
+        raise Conflict({
+            "code": "DEVICE_HOST_CHANGED",
+            "message": "device migrated to another host concurrently; retry",
+        })
+    return host, device
+
+
+def _assert_device_idle_for_manual_enable_sync(
+    db: Session,
+    *,
+    host: Host,
+    device: Device,
+) -> None:
+    if host.retired_at is not None or host.status != HostStatus.ONLINE.value:
+        db.rollback()
+        raise Conflict({
+            "code": "HOST_UNAVAILABLE",
+            "message": f"host {host.id!r} is retired or offline",
+        })
+    if device.retired_at is not None or device.status != DeviceStatus.ONLINE.value:
+        db.rollback()
+        raise Conflict({
+            "code": "DEVICE_UNAVAILABLE",
+            "message": f"device {device.id} is retired or not ONLINE (status={device.status})",
+        })
+
+    active_job = db.execute(
+        select(JobInstance.id, JobInstance.status)
+        .where(
+            JobInstance.device_id == device.id,
+            JobInstance.status.in_(ACTIVE_JOB_STATUSES),
+        )
+        .limit(1)
+    ).first()
+    if active_job is not None:
+        db.rollback()
+        raise Conflict({
+            "code": "DEVICE_BUSY_JOB",
+            "message": f"device {device.id} has an active job #{active_job.id} ({active_job.status})",
+            "job_id": active_job.id,
+        })
+
+    if device.id in devices_with_open_debt_sync(db, [device.id]):
+        db.rollback()
+        raise Conflict({
+            "code": "DEVICE_RETURN_DEBT",
+            "message": f"device {device.id} has open return debt; discharge or override first",
+        })
+
+    active_lease = db.execute(
+        select(DeviceLease)
+        .where(
+            DeviceLease.device_id == device.id,
+            DeviceLease.status == LeaseStatus.ACTIVE.value,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if active_lease is not None:
+        db.rollback()
+        raise Conflict({
+            "code": "DEVICE_LEASE_CONFLICT",
+            "message": (
+                f"device {device.id} already holds an ACTIVE {active_lease.lease_type} lease "
+                f"(id={active_lease.id}, reason={active_lease.reason!r})"
+            ),
+            "lease_id": active_lease.id,
+            "lease_type": active_lease.lease_type,
+            "reason": active_lease.reason,
+        })
+
+
+def _validate_usbnet_prereqs_and_sign_sync(
+    db: Session,
+    *,
+    host: Host,
+    device: Device,
+    egress: str,
+    pool: ResourcePool | None = None,
+    now_ts: float | None = None,
+) -> tuple[str, int]:
+    """Validate host ``usb_net`` capability, ``usb_devpath``, caps, and cooldown."""
+    if not host_supports_usbnet(host):
+        db.rollback()
+        raise BadRequest({
+            "code": "HOST_USBNET_UNSUPPORTED",
+            "message": f"host {host.id!r} has not declared 'usb_net' capability",
+        })
+    usb_devpath = resolve_device_usb_devpath(device, host)
+    if not usb_devpath:
+        db.rollback()
+        raise BadRequest({
+            "code": "USB_DEVPATH_UNAVAILABLE",
+            "message": (
+                f"device {device.serial} has no reported heartbeat usb_devpath on host {host.id!r}"
+            ),
+        })
+
+    host_usb_map, host_pool_map = current_host_usbnet_device_sets_sync(db, [host.id])
+    host_cap = effective_host_usbnet_hard_cap(host)
+    if len(host_usb_map.get(host.id, set()) | {device.id}) > host_cap:
+        db.rollback()
+        raise Conflict({
+            "code": "HOST_USBNET_CAPACITY_EXCEEDED",
+            "message": f"host {host.id!r} reached usbnet_max_devices={host_cap}",
+        })
+    if pool is not None:
+        pool_host_cap = effective_pool_host_cap(host, pool)
+        if len(host_pool_map.get((host.id, pool.id), set()) | {device.id}) > pool_host_cap:
+            db.rollback()
+            raise Conflict({
+                "code": "POOL_HOST_CAPACITY_EXCEEDED",
+                "message": (
+                    f"pool {pool.id} on host {host.id!r} reached per-host cap {pool_host_cap}"
+                ),
+            })
+
+    try:
+        check_egress_cooldown(
+            host_id=host.id,
+            egress=egress,
+            min_allowed_iat_by_egress=host.usbnet_min_allowed_iat_by_egress,
+            now_ts=now_ts,
+        )
+    except UsbnetEgressCooldownError as exc:
+        db.rollback()
+        raise ServiceUnavailable(
+            exc.detail(),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    return usb_devpath, host_cap
+
+
+def _sign_usbnet_session_grant_or_rollback(
+    db: Session,
+    *,
+    session_id: int,
+    generation: int,
+    host: Host,
+    device: Device,
+    usb_devpath: str,
+    egress: str,
+    now_ts: float | None = None,
+) -> tuple[str, int]:
+    try:
+        signed = sign_usbnet_grant(
+            session_id=session_id,
+            generation=generation,
+            host_id=host.id,
+            device_serial=device.serial,
+            usb_devpath=usb_devpath,
+            egress=egress,
+            min_allowed_iat_by_egress=host.usbnet_min_allowed_iat_by_egress,
+            now_ts=now_ts,
+        )
+        return signed.token, signed.exp
+    except UsbnetEgressCooldownError as exc:
+        db.rollback()
+        raise ServiceUnavailable(
+            exc.detail(),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except UsbnetGrantKeyNotConfiguredError as exc:
+        db.rollback()
+        raise ServiceUnavailable({
+            "code": "USBNET_GRANT_KEY_NOT_CONFIGURED",
+            "message": str(exc),
+        }) from exc
+    except UsbnetGrantError as exc:
+        db.rollback()
+        raise BadRequest({
+            "code": "USBNET_GRANT_SIGN_FAILED",
+            "message": str(exc),
+        }) from exc
+
+
+def reserve_manual_usbnet_session_sync(
+    db: Session,
+    *,
+    device_id: int,
+    admin_username: str,
+    admin_user_id: int | None = None,
+    now_ts: float | None = None,
+    request: Any = None,
+) -> dict[str, Any]:
+    """Idempotently reserve a poolless, leaseless manual ``usb_net`` session.
+
+    - If an ``ACTIVE`` manual ``usb_net`` session already exists on the device,
+      returns ``{"already_enabled": True, "session": ...}`` without mutating state.
+    - Otherwise acquires ``Host FOR UPDATE`` → ``Device FOR UPDATE``, validates
+      idle/debt/lease/cap/cooldown, bumps ``device.lease_generation``, inserts
+      ``DeviceNetworkSession(resource_pool_id=None, lease_id=None, expires_at=None,
+      status='PROVISIONING')``, and signs the initial ``usbnet_grant``.
+    """
+    host, device = _lock_host_and_device_for_manual_sync(db, device_id)
+
+    active_session = db.execute(
+        select(DeviceNetworkSession)
+        .where(
+            DeviceNetworkSession.device_id == device.id,
+            DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
+        )
+        .with_for_update()
+        .limit(1)
+    ).scalar_one_or_none()
+    if active_session is not None:
+        if (
+            active_session.source == "manual"
+            and active_session.resource_type == "usb_net"
+            and active_session.status == "ACTIVE"
+        ):
+            pool_name = None
+            if active_session.resource_pool_id is not None:
+                p = db.get(ResourcePool, active_session.resource_pool_id)
+                pool_name = p.name if p else None
+            serialized = _serialize_session(
+                active_session,
+                device_serial=device.serial,
+                pool_name=pool_name,
+            )
+            db.rollback()
+            return {"already_enabled": True, "session": serialized}
+        db.rollback()
+        raise Conflict({
+            "code": "ACTIVE_NETWORK_SESSION_EXISTS",
+            "message": (
+                f"device {device.id} already has an unreleased network session "
+                f"#{active_session.id} ({active_session.status})"
+            ),
+            "session_id": active_session.id,
+            "session_status": active_session.status,
+            "resource_type": active_session.resource_type,
+        })
+
+    _assert_device_idle_for_manual_enable_sync(db, host=host, device=device)
+    usb_devpath, _host_cap = _validate_usbnet_prereqs_and_sign_sync(
+        db,
+        host=host,
+        device=device,
+        egress="direct",
+        pool=None,
+        now_ts=now_ts,
+    )
+
+    now = (
+        datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if now_ts is not None
+        else datetime.now(timezone.utc)
+    )
+    new_gen = int(device.lease_generation or 0) + 1
+    device.lease_generation = new_gen
+
+    session = DeviceNetworkSession(
+        device_id=device.id,
+        host_id=host.id,
+        resource_pool_id=None,
+        resource_type="usb_net",
+        egress="direct",
+        source="manual",
+        plan_run_id=None,
+        job_instance_id=None,
+        lease_id=None,
+        generation=new_gen,
+        legacy_path=False,
+        status="PROVISIONING",
+        usb_devpath=usb_devpath,
+        created_by=admin_username,
+        expires_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(session)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise Conflict({
+            "code": "ACTIVE_NETWORK_SESSION_EXISTS",
+            "message": f"device {device.id} network session created concurrently",
+        }) from exc
+
+    grant_token, grant_exp = _sign_usbnet_session_grant_or_rollback(
+        db,
+        session_id=session.id,
+        generation=new_gen,
+        host=host,
+        device=device,
+        usb_devpath=usb_devpath,
+        egress="direct",
+        now_ts=now_ts,
+    )
+    record_audit(
+        db,
+        action="manual_usbnet_supply_reserve",
+        resource_type="device_network_session",
+        resource_id=session.id,
+        details={
+            "device_id": device.id,
+            "device_serial": device.serial,
+            "host_id": host.id,
+            "resource_type": "usb_net",
+            "egress": "direct",
+            "generation": new_gen,
+            "usb_devpath": usb_devpath,
+        },
+        user_id=admin_user_id,
+        username=admin_username,
+        request=request,
+    )
+    db.commit()
+    return {
+        "already_enabled": False,
+        "session": _serialize_session(
+            session,
+            device_serial=device.serial,
+            pool_name=None,
+            usbnet_grant=grant_token,
+            usbnet_grant_exp=grant_exp,
+        ),
+    }
+
+
+def finalize_manual_usbnet_enable_sync(
+    db: Session,
+    *,
+    session_id: int,
+    host_id: str,
+    generation: int,
+    success: bool,
+    rollback_clean: bool = False,
+    assigned_ip: str | None = None,
+    prior_network_snapshot: Mapping[str, Any] | None = None,
+    error_message: str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Settle a reserved poolless manual ``usb_net`` session after Agent setup RPC."""
+    now = (
+        datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if now_ts is not None
+        else datetime.now(timezone.utc)
+    )
+    session = db.execute(
+        select(DeviceNetworkSession)
+        .where(DeviceNetworkSession.id == session_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if session is None:
+        raise NotFound({"code": "SESSION_NOT_FOUND", "message": f"network session {session_id} not found"})
+    if session.host_id != host_id or session.generation != generation:
+        raise Conflict({"code": "SESSION_MISMATCH", "message": f"session {session_id} host/generation mismatch"})
+
+    if success:
+        if session.status == "PROVISIONING":
+            session.status = "ACTIVE"
+        if assigned_ip:
+            session.assigned_ip = str(assigned_ip)[:64]
+        if isinstance(prior_network_snapshot, Mapping):
+            snap = dict(session.prior_network_snapshot or {})
+            snap.update(dict(prior_network_snapshot))
+            session.prior_network_snapshot = snap
+        session.updated_at = now
+    else:
+        if error_message:
+            snap = dict(session.prior_network_snapshot or {})
+            snap["_last_enable_error"] = str(error_message)[:500]
+            session.prior_network_snapshot = snap
+        if session.status == "PROVISIONING":
+            if rollback_clean:
+                session.status = "RELEASED"
+                session.release_reason = "manual_released"
+                session.released_at = now
+            else:
+                # Timeout / disconnect / unverified rollback: keep RELEASING so
+                # pending_manual_network_releases cleans up or escalates to debt.
+                session.status = "RELEASING"
+                session.release_reason = None
+                session.released_at = None
+            session.updated_at = now
+    db.commit()
+    device = db.get(Device, session.device_id)
+    pool = db.get(ResourcePool, session.resource_pool_id) if session.resource_pool_id is not None else None
+    return _serialize_session(
+        session,
+        device_serial=device.serial if device else None,
+        pool_name=pool.name if pool else None,
+    )
+
+
 def enable_manual_network_supply_sync(
     db: Session,
     *,
@@ -647,6 +1071,11 @@ def renew_manual_network_session_sync(
             "code": "NOT_MANUAL_SESSION",
             "message": "only manual network sessions can be renewed via this endpoint",
         })
+    if session.lease_id is None and session.expires_at is None:
+        raise BadRequest({
+            "code": "SESSION_HAS_NO_TTL",
+            "message": f"manual session {session_id} has no TTL and does not require renewal",
+        })
     if session.status not in ("PROVISIONING", "ACTIVE"):
         raise Conflict({
             "code": "SESSION_NOT_RENEWABLE",
@@ -713,7 +1142,11 @@ def renew_manual_network_session_sync(
     db.commit()
 
     device = db.get(Device, session.device_id)
-    pool = db.get(ResourcePool, session.resource_pool_id)
+    pool = (
+        db.get(ResourcePool, session.resource_pool_id)
+        if session.resource_pool_id is not None
+        else None
+    )
     return _serialize_session(
         session,
         device_serial=device.serial if device else None,
@@ -734,7 +1167,7 @@ def list_network_sessions_sync(
     stmt = (
         select(DeviceNetworkSession, Device.serial, ResourcePool.name)
         .join(Device, Device.id == DeviceNetworkSession.device_id)
-        .join(ResourcePool, ResourcePool.id == DeviceNetworkSession.resource_pool_id)
+        .outerjoin(ResourcePool, ResourcePool.id == DeviceNetworkSession.resource_pool_id)
     )
     if status:
         stmt = stmt.where(DeviceNetworkSession.status == status)
@@ -849,33 +1282,40 @@ def renew_usbnet_grant_sync(
         else datetime.now(timezone.utc)
     )
 
-    lease = (
-        db.get(DeviceLease, session.lease_id)
-        if session.lease_id is not None
-        else None
+    is_leaseless_manual_usbnet = (
+        session.source == "manual"
+        and session.resource_type == "usb_net"
+        and session.lease_id is None
     )
-    lease_exp = _as_utc(lease.expires_at) if lease is not None else None
-    if (
-        lease is None
-        or lease.status != LeaseStatus.ACTIVE.value
-        or lease.lease_generation != session.generation
-        or lease_exp is None
-        or lease_exp <= now
-    ):
-        db.rollback()
-        raise Conflict({
-            "code": "LEASE_INVALID_OR_EXPIRED",
-            "message": f"bound lease for session {session_id} is inactive or expired",
-        })
+    if not is_leaseless_manual_usbnet:
+        lease = (
+            db.get(DeviceLease, session.lease_id)
+            if session.lease_id is not None
+            else None
+        )
+        lease_exp = _as_utc(lease.expires_at) if lease is not None else None
+        if (
+            lease is None
+            or lease.status != LeaseStatus.ACTIVE.value
+            or lease.lease_generation != session.generation
+            or lease_exp is None
+            or lease_exp <= now
+        ):
+            db.rollback()
+            raise Conflict({
+                "code": "LEASE_INVALID_OR_EXPIRED",
+                "message": f"bound lease for session {session_id} is inactive or expired",
+            })
 
     if session.source == "manual":
-        sess_exp = _as_utc(session.expires_at)
-        if sess_exp is None or sess_exp <= now:
-            db.rollback()
-            raise Gone({
-                "code": "MANUAL_SESSION_EXPIRED",
-                "message": f"manual session {session_id} has expired",
-            })
+        if session.expires_at is not None:
+            sess_exp = _as_utc(session.expires_at)
+            if sess_exp is None or sess_exp <= now:
+                db.rollback()
+                raise Gone({
+                    "code": "MANUAL_SESSION_EXPIRED",
+                    "message": f"manual session {session_id} has expired",
+                })
     else:
         job = (
             db.get(JobInstance, session.job_instance_id)

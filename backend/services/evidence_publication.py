@@ -108,6 +108,20 @@ def _is_dedup_first(db: Session, *, plan_run_id: int, platform: str) -> bool:
 
 
 def _root_run_id(db: Session, plan_run_id: int) -> Optional[int]:
+    """解析本 PlanRun 的证据物理锚点（ADR-0070 D3.4）。
+
+    已存在 ``EvidencePublication`` 行时，必须沿用发布期冻结的
+    ``EvidencePublication.root_plan_run_id``，不得因后续 ``attach-child`` /
+    ``detach`` 改写 ``PlanRun.root_plan_run_id`` 而分裂同 Run 物理前缀。
+    尚无发布记录时，才回落到当前逻辑根（``PlanRun.root_plan_run_id or id``）。
+    """
+    frozen = db.execute(
+        select(EvidencePublication.root_plan_run_id)
+        .where(EvidencePublication.plan_run_id == plan_run_id)
+        .limit(1)
+    ).scalar_one_or_none()
+    if frozen is not None:
+        return int(frozen)
     run = db.get(PlanRun, plan_run_id)
     if run is None:
         return None

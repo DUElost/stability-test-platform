@@ -66,6 +66,35 @@ class BulkSkipOobeOut(BaseModel):
     results: List[BulkSkipOobeDeviceResult] = Field(default_factory=list)
 
 
+class BulkUsbNetIn(BaseModel):
+    """设备页批量开关 USB 供网（复用 setup_network / teardown_network 脚本包）。"""
+
+    device_ids: List[int]
+    action: Literal["enable", "disable"]
+
+
+class BulkUsbNetDeviceResult(BaseModel):
+    device_id: int
+    serial: str
+    status: str  # enabled | already_enabled | disabled | in_use | skipped | pending_cleanup | failed
+    session_id: Optional[int] = None
+    assigned_ip: Optional[str] = None
+    error: Optional[str] = None
+    metrics: Optional[Dict[str, Any]] = None
+
+
+class BulkUsbNetOut(BaseModel):
+    action: str
+    script_version: str
+    ok: int = 0
+    already_enabled: int = 0
+    in_use: int = 0
+    pending_cleanup: int = 0
+    skipped: int = 0
+    failed: int = 0
+    results: List[BulkUsbNetDeviceResult] = Field(default_factory=list)
+
+
 class DeviceLeaseReleaseIn(BaseModel):
     """#3646：管理员紧急释放一条终态 job 租约。原因写入审计，不得为空。"""
 
@@ -261,6 +290,10 @@ class DeviceOut(ORMBaseModel):
     # #3904 / #4185：当前 ACTIVE 租约只读投影（不改 Device.status；列表/详情批量填充，零 N+1）。
     active_lease_type: Optional[str] = None
     active_lease_reason: Optional[str] = None
+    # B13-S2：当前未释放网络会话只读投影（用于列表/抽屉区分 USB 供网与 Wi-Fi 图标）。
+    active_network_type: Optional[str] = None
+    active_network_status: Optional[str] = None
+    active_network_source: Optional[str] = None
 
     @model_validator(mode='after')
     def _mark_serial_suspect(self):
@@ -414,6 +447,9 @@ class DeviceListItemOut(ORMBaseModel):
     # #3904 / #4185：当前 ACTIVE 租约只读投影（与 DeviceOut 同源；列表批量填充）。
     active_lease_type: Optional[str] = None
     active_lease_reason: Optional[str] = None
+    active_network_type: Optional[str] = None
+    active_network_status: Optional[str] = None
+    active_network_source: Optional[str] = None
 
     @model_validator(mode="after")
     def _mark_serial_suspect(self):

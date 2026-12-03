@@ -2635,6 +2635,14 @@
           "retired": false,
           "script": "setup_network.py",
           "version": "1.0.1"
+        },
+        {
+          "artifact": "packages/setup_network/1.0.2.tar.gz",
+          "package_sha256": "9be2f52056ad1e3ced9484f070c4120fa66c4daad2d22b77f13f6c8c1a4369df",
+          "python": null,
+          "retired": false,
+          "script": "setup_network.py",
+          "version": "1.0.2"
         }
       ]
     },

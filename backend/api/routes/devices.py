@@ -21,6 +21,8 @@ from backend.api.schemas.device import (
     BulkSkipOobeOut,
     BulkSwipeTrailIn,
     BulkSwipeTrailOut,
+    BulkUsbNetIn,
+    BulkUsbNetOut,
     DeviceFacetsOut,
     DeviceLeaseReleaseIn,
     DeviceLeaseReleaseOut,
@@ -45,6 +47,7 @@ from backend.services.device_inventory_query import (
     build_device_selection_preview,
     enforce_bulk_write_limit,
     fetch_active_lease_fields,
+    fetch_active_network_fields,
     query_filtered_devices_page,
     serialize_device_full_readonly,
     serialize_device_list_item,
@@ -63,6 +66,7 @@ from backend.services.device_retirement import (
 from backend.services.device_rebind import rebind_device
 from backend.services.device_skip_oobe import bulk_skip_device_oobe
 from backend.services.device_swipe_trail import bulk_set_swipe_trail
+from backend.services.device_usbnet_bulk import bulk_manage_device_usbnet
 
 # `GET /devices` 的**单次响应** limit 护栏。它是体积护栏，**不是 fleet 总量**：
 # 48 host × 25 台 = 1200 已把本值压满，而 ADR-0026 的规模目标是 60+ host / 1000+
@@ -88,6 +92,7 @@ def _serialize_device_readonly(
     *,
     now: datetime,
     active_lease=None,
+    active_network=None,
 ) -> DeviceOut:
     """只读构造 DeviceOut：以请求内统一时间基准派生有效状态、陈旧度与在位信息，不改写 ORM。"""
     return serialize_device_full_readonly(
@@ -95,6 +100,7 @@ def _serialize_device_readonly(
         model_to_project,
         now=now,
         active_lease=active_lease,
+        active_network=active_network,
     )
 
 
@@ -356,6 +362,50 @@ async def bulk_skip_oobe(
     return ok(out)
 
 
+@router.post("/bulk-usb-net", response_model=ApiResponse[BulkUsbNetOut])
+async def bulk_usb_net(
+    payload: BulkUsbNetIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+    request: Request = None,
+):
+    """对选中设备批量开启/关闭 USB 供网（复用 setup_network / teardown_network 脚本包）。"""
+    if not payload.device_ids:
+        raise HTTPException(status_code=422, detail="device_ids must not be empty")
+    _enforce_bulk_limit_http(payload.device_ids, action="usb_net")
+
+    out = await bulk_manage_device_usbnet(
+        db,
+        device_ids=payload.device_ids,
+        action=payload.action,
+        admin_username=current_user.username,
+        admin_user_id=current_user.id,
+        request=request,
+    )
+    record_audit(
+        db,
+        action="bulk_usb_net",
+        resource_type="device",
+        resource_id=None,
+        details={
+            "action": payload.action,
+            "script_version": out.script_version,
+            "device_ids": list(payload.device_ids),
+            "ok": out.ok,
+            "already_enabled": out.already_enabled,
+            "in_use": out.in_use,
+            "pending_cleanup": out.pending_cleanup,
+            "skipped": out.skipped,
+            "failed": out.failed,
+        },
+        user_id=current_user.id,
+        username=current_user.username,
+        request=request,
+    )
+    db.commit()
+    return ok(out)
+
+
 def _blank_to_none(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -509,8 +559,10 @@ def list_devices(
     except DeviceQueryError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     model_to_project = _model_to_project_map(db)
+    device_id_list = [d.id for d in devices]
     # #3904：ACTIVE 租约 type/reason 单次批量投影，供首屏徽标分流（零 N+1）。
-    lease_map = fetch_active_lease_fields(db, [d.id for d in devices])
+    lease_map = fetch_active_lease_fields(db, device_id_list)
+    network_map = fetch_active_network_fields(db, device_id_list)
     if norm_projection == "list":
         items = [
             serialize_device_list_item(
@@ -518,6 +570,7 @@ def list_devices(
                 model_to_project,
                 now=now,
                 active_lease=lease_map.get(d.id),
+                active_network=network_map.get(d.id),
             )
             for d in devices
         ]
@@ -528,6 +581,7 @@ def list_devices(
                 model_to_project,
                 now=now,
                 active_lease=lease_map.get(d.id),
+                active_network=network_map.get(d.id),
             )
             for d in devices
         ]
@@ -628,11 +682,13 @@ def get_device(
     if not device:
         raise HTTPException(status_code=404, detail="device not found")
     lease_map = fetch_active_lease_fields(db, [device.id])
+    network_map = fetch_active_network_fields(db, [device.id])
     return _serialize_device_readonly(
         device,
         _model_to_project_map(db),
         now=now,
         active_lease=lease_map.get(device.id),
+        active_network=network_map.get(device.id),
     )
 
 

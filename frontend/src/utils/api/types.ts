@@ -417,6 +417,10 @@ export interface Device {
   active_lease_type?: 'JOB' | 'SCRIPT' | 'MAINTENANCE' | string | null;
   /** #3904 / #4185：当前 ACTIVE 租约原因（如「归还欠账」/ manual_network_supply） */
   active_lease_reason?: string | null;
+  /** B13-S2：当前未释放网络会话投影（区分 usb_net 与 wifi 图标及待清理状态） */
+  active_network_type?: 'wifi' | 'usb_net' | string | null;
+  active_network_status?: string | null;
+  active_network_source?: string | null;
 }
 
 /** ADR-0063 D7：分类与后端共享契约 `backend/agent/contracts/usb_presence.py` 一致。 */
@@ -489,6 +493,38 @@ export interface BulkSkipOobeResult {
   results: BulkSkipOobeResultItem[];
 }
 
+export type BulkUsbNetStatus =
+  | 'enabled'
+  | 'already_enabled'
+  | 'disabled'
+  | 'in_use'
+  | 'skipped'
+  | 'pending_cleanup'
+  | 'failed';
+
+/** `POST /devices/bulk-usb-net` — 批量开关 USB 供网。 */
+export interface BulkUsbNetResultItem {
+  device_id: number;
+  serial: string;
+  status: BulkUsbNetStatus;
+  session_id?: number | null;
+  assigned_ip?: string | null;
+  error?: string | null;
+  metrics?: Record<string, unknown> | null;
+}
+
+export interface BulkUsbNetResult {
+  action: 'enable' | 'disable' | string;
+  script_version: string;
+  ok: number;
+  already_enabled: number;
+  in_use: number;
+  pending_cleanup: number;
+  skipped: number;
+  failed: number;
+  results: BulkUsbNetResultItem[];
+}
+
 /** #496 / #4117 B2-1：物理设备有界列表 DTO（`GET /devices?projection=list`）。 */
 export interface DeviceListItem {
   id: number;
@@ -533,6 +569,9 @@ export interface DeviceListItem {
   active_lease_type?: 'JOB' | 'SCRIPT' | 'MAINTENANCE' | string | null;
   /** #3904 / #4185：当前 ACTIVE 租约原因（如「归还欠账」/ manual_network_supply） */
   active_lease_reason?: string | null;
+  active_network_type?: 'wifi' | 'usb_net' | string | null;
+  active_network_status?: string | null;
+  active_network_source?: string | null;
 }
 
 export type DeviceListSortBy = 'serial' | 'host_id';
@@ -2726,6 +2765,88 @@ export interface PlanChain {
   plan_run_id: number;
   root_plan_run_id: number;
   nodes: ChainNode[];                    // ordered by chain_index ascending
+}
+
+// ─── ADR-0070 / B15 U2/U4: PlanRun 根级树聚合与派生/归并契约 ────────────────
+
+export type PlanRunChainRole =
+  | 'root'
+  | 'sequence'
+  | 'catchup'
+  | 'fallback'
+  | 'append'
+  | 'manual_attach';
+
+export type PlanRunTargetDeviceScope =
+  | 'all'
+  | 'succeeded_only'
+  | 'failed_only'
+  | 'manual_subset'
+  | 'survivors';
+
+export interface PlanRunDeriveChildInput {
+  chain_role: 'catchup' | 'append';
+  device_ids: number[];
+  plan_id?: number | null;
+  target_device_scope?: PlanRunTargetDeviceScope | null;
+  timeout_seconds?: number | null;
+  use_root_remaining_timeout?: boolean;
+}
+
+export interface PlanRunAttachChildInput {
+  child_plan_run_id: number;
+}
+
+export interface PlanRunTreeNode {
+  plan_run_id: number;
+  plan_id: number;
+  parent_plan_run_id?: number | null;
+  root_plan_run_id: number;
+  chain_role: PlanRunChainRole;
+  chain_index: number;
+  status: string;
+  run_type: string;
+  target_device_scope?: PlanRunTargetDeviceScope | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  scan_status?: string | null;
+  merge_status?: string | null;
+  physical_root_plan_run_id: number;
+  is_request_anchor: boolean;
+}
+
+export interface PlanRunTreeDevice {
+  device_id: number;
+  plan_run_id: number;
+  job_id: number;
+  job_status: string;
+  ended_at?: string | null;
+}
+
+export interface PlanRunTreeErrorItem {
+  plan_run_id: number;
+  error: unknown;
+}
+
+export interface PlanRunTree {
+  root_plan_run_id: number;
+  request_plan_run_id: number;
+  nodes: PlanRunTreeNode[];
+  root_errors: PlanRunTreeErrorItem[];
+  latest_devices: PlanRunTreeDevice[];
+}
+
+export interface PlanRunTreeResolveItem {
+  plan_run_id: number;
+  parent_plan_run_id?: number | null;
+  chain_role: PlanRunChainRole;
+  physical_root_plan_run_id: number;
+}
+
+export interface PlanRunTreeResolve {
+  root_plan_run_id: number;
+  plan_run_ids: number[];
+  items: PlanRunTreeResolveItem[];
 }
 
 export type StageStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';

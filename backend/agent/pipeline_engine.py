@@ -1519,6 +1519,25 @@ class PipelineEngine:
             and not getattr(self, "_force_abort", False)
         )
 
+    def _is_ordinary_abort_drain_step(
+        self,
+        phase: str,
+        step: dict,
+        *,
+        include_return_check: bool = False,
+    ) -> bool:
+        """Return True iff *step* is protected by an active ordinary-abort atomic drain."""
+        return (
+            phase == "init"
+            and not self._is_lock_lost()
+            and bool(getattr(self, "_canceled", False))
+            and self._atomic_drain_active()
+            and (
+                bool(step.get("atomic_group"))
+                or (include_return_check and bool(step.get("_return_check")))
+            )
+        )
+
     @staticmethod
     def _bind_critical_section_step_key(gate: CriticalSectionGate, step_key: str) -> None:
         """Authoritative plan step_key for enter → pre_register (C15.1).
@@ -1889,6 +1908,38 @@ class PipelineEngine:
             return ",".join(parts) or "(none)"
         except Exception:
             return "(snapshot failed)"
+    def _maybe_preserve_manual_usbnet(self, phase: str, step: dict) -> bool:
+        """Skip setup/teardown of a reused ``source='manual'`` ``usb_net`` session cleanly."""
+        script_name = script_name_from_step(step)
+        net_sess = getattr(self, "_network_session", None)
+        is_manual_usbnet = (
+            isinstance(net_sess, dict)
+            and net_sess.get("resource_type") == "usb_net"
+            and net_sess.get("source") == "manual"
+        )
+        if not is_manual_usbnet:
+            return False
+        should_skip = (
+            phase == "init" and script_name == "setup_network" and bool(net_sess.get("reused_manual"))
+        ) or (phase == "teardown" and script_name == "teardown_network")
+        if not should_skip:
+            return False
+        if getattr(self, "_footprint_families", None) is None:
+            self._footprint_families = set()
+        if getattr(self, "_disarm_results", None) is None:
+            self._disarm_results = {}
+        skip_reason = "reused_manual_usb_net" if phase == "init" else "preserve_manual_usb_net"
+        step_id = step.get("step_id", "unknown")
+        if bool(step.get("trace", True)):
+            self._report_step_trace_mq(
+                step_id,
+                phase,
+                "COMPLETED",
+                "SKIPPED",
+                output=skip_reason,
+            )
+        return True
+
     def _run_step_with_permit(
         self,
         phase: str,
@@ -1907,6 +1958,8 @@ class PipelineEngine:
         or lease-lost; keep waiting up to the step wall clock. ``SchedulerShutdown``
         still returns immediately and records ``incomplete``.
         """
+        if self._maybe_preserve_manual_usbnet(phase, step):
+            return True
         scheduler = getattr(self, "_scheduler", None)
         if scheduler is None:
             self._last_step_error = "operation_scheduler_required"
@@ -2005,7 +2058,12 @@ class PipelineEngine:
                 raise _PermitWaitStop()
             if phase == "teardown":
                 return
-            if self._is_lock_lost() or self._canceled:
+            if self._is_lock_lost() or (
+                self._canceled
+                and not self._is_ordinary_abort_drain_step(
+                    phase, step, include_return_check=True
+                )
+            ):
                 raise _PermitWaitStop()
             if self._is_aborted is not None and self._is_aborted():
                 if self._atomic_drain_active():
@@ -2288,7 +2346,15 @@ class PipelineEngine:
                 )
             # #3723 §3.2.1/2: teardown must not abandon on ordinary cancel.
             # Confirmed lease loss is checked again at the next attempt boundary.
-            if phase != "teardown" and (self._is_lock_lost() or self._canceled):
+            if phase != "teardown" and (
+                self._is_lock_lost()
+                or (
+                    self._canceled
+                    and not self._is_ordinary_abort_drain_step(
+                        phase, step, include_return_check=True
+                    )
+                )
+            ):
                 return False
             if attempt < max_retry:
                 sleep_remaining = 5.0 * (attempt + 1)
@@ -2310,7 +2376,13 @@ class PipelineEngine:
                         )
                         return False
                     if phase != "teardown" and (
-                        self._is_lock_lost() or self._canceled
+                        self._is_lock_lost()
+                        or (
+                            self._canceled
+                            and not self._is_ordinary_abort_drain_step(
+                                phase, step, include_return_check=True
+                            )
+                        )
                     ):
                         return False
         return False
@@ -2380,13 +2452,9 @@ class PipelineEngine:
         # #4206 U10 / C14：ordinary abort 进入 atomic_drain 时，同组剩余成员（含 oobe_skip）
         # 必须豁免——否则误判 not_executed:lease_lost，atomic_group_completed 无法置位。
         if phase == "init" and is_deferred_flash_step(step) and (self._is_lock_lost() or self._canceled):
-            ordinary_abort_drain = (
-                self._atomic_drain_active()
-                and bool(self._canceled)
-                and not self._is_lock_lost()
-                and bool(step.get("atomic_group"))
-            )
-            if not ordinary_abort_drain:
+            if not self._is_ordinary_abort_drain_step(
+                phase, step, include_return_check=False
+            ):
                 self._last_step_error = "not_executed:lease_lost"
                 return StepResult(success=False, exit_code=1, error_message="not_executed:lease_lost")
 

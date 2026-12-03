@@ -30,6 +30,7 @@ from .script_packages import PackageUnavailable, inject_required_tools, resolve_
 from .settings import reset_agent_settings_caches
 from .unisoc_scan_runner import UnisocScanRunner
 from .upload_manager import UploadManager
+from .usb_net_manager import teardown_usbnet_session
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +43,17 @@ logger = logging.getLogger(__name__)
 _SWIPE_TRAIL_SETTINGS = (("system", "show_touches"), ("system", "pointer_location"))
 _SWIPE_TRAIL_ADB_TIMEOUT_S = 10
 
-# 设备页批量「快捷跳过 OOBE」：严格白名单仅允许执行脚本库中的 oobe_skip 包。
+# 设备页批量「快捷跳过 OOBE」与「批量开关 USB 供网」：严格白名单仅允许执行脚本库中的对应包。
 _SKIP_OOBE_SCRIPT_NAME = "oobe_skip"
 _SKIP_OOBE_SCRIPT_TIMEOUT_S = 90
 _SKIP_OOBE_MAX_WORKERS = 8
+
+_USBNET_BULK_SCRIPTS = {
+    "enable": "setup_network",
+    "disable": "teardown_network",
+}
+_USBNET_BULK_TIMEOUT_S = 90
+_USBNET_BULK_MAX_WORKERS = 2
 
 
 @dataclass
@@ -161,8 +169,10 @@ def _set_device_swipe_trail(
     return {"ok": True, "results": results}
 
 
-def _parse_oobe_skip_output(stdout: str, stderr: str) -> tuple[bool, Optional[str]]:
-    """解析 oobe_skip.py stdout 尾行 JSON；协议约定退出码为 0 时仍以 success 字段判成败。"""
+def _parse_packaged_script_json(
+    stdout: str, stderr: str, *, default_error: str
+) -> tuple[Optional[Dict[str, Any]], bool, Optional[str]]:
+    """Parse stdout tail JSON from a packaged Agent script."""
     for line in reversed((stdout or "").splitlines()):
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -172,12 +182,76 @@ def _parse_oobe_skip_output(stdout: str, stderr: str) -> tuple[bool, Optional[st
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict) and "success" in parsed:
-            if parsed.get("success") is True:
-                return True, None
-            err = parsed.get("error_message") or "oobe_skip failed"
-            return False, str(err)[:200]
-    err = (stderr or stdout or "invalid oobe_skip output").strip()
-    return False, err[:200]
+            ok = parsed.get("success") is True
+            err = None if ok else str(parsed.get("error_message") or default_error)[:200]
+            return parsed, ok, err
+    err = (stderr or stdout or default_error).strip()[:200]
+    return None, False, err
+
+
+def _parse_oobe_skip_output(stdout: str, stderr: str) -> tuple[bool, Optional[str]]:
+    """解析 oobe_skip.py stdout 尾行 JSON；协议约定退出码为 0 时仍以 success 字段判成败。"""
+    _parsed, ok, err = _parse_packaged_script_json(
+        stdout, stderr, default_error="invalid oobe_skip output"
+    )
+    return ok, err
+
+
+def _resolve_whitelisted_package(
+    script: Any,
+    *,
+    expected_name: str,
+    adb_path: str,
+) -> tuple[Optional[SimpleNamespace], Optional[Any], Optional[Dict[str, str]], Optional[str]]:
+    """Validate script descriptor, resolve cached package, and prepare shared subprocess env."""
+    if not isinstance(script, dict):
+        return None, None, None, f"invalid {expected_name} script descriptor"
+
+    name = script.get("name")
+    version = script.get("version")
+    nfs_path = script.get("nfs_path")
+    package_sha256 = script.get("package_sha256")
+    script_type = script.get("script_type") or "python"
+    if (
+        name != expected_name
+        or not isinstance(version, str)
+        or not version.strip()
+        or not isinstance(nfs_path, str)
+        or not nfs_path.strip()
+        or not isinstance(package_sha256, str)
+        or not package_sha256.strip()
+        or script_type != "python"
+    ):
+        return None, None, None, f"invalid {expected_name} script descriptor"
+
+    entry = SimpleNamespace(
+        name=expected_name,
+        version=version.strip(),
+        nfs_path=nfs_path.strip(),
+        package_sha256=package_sha256.strip(),
+    )
+    try:
+        resolved = resolve_script_path(entry)
+    except PackageUnavailable as exc:
+        return None, None, None, f"script package unavailable: {exc}"
+
+    base_env = os.environ.copy()
+    base_env.update(
+        {
+            "STP_ADB_PATH": adb_path,
+            "STP_SCRIPT_SOURCE": resolved.source,
+        }
+    )
+    agent_dir = Path(__file__).resolve().parent
+    dual_prefix = f"{str(agent_dir)}{os.pathsep}{str(agent_dir.parent)}"
+    existing_py = base_env.get("PYTHONPATH", "")
+    base_env["PYTHONPATH"] = (
+        dual_prefix if not existing_py else f"{dual_prefix}{os.pathsep}{existing_py}"
+    )
+    tool_error = inject_required_tools(Path(resolved.cwd), base_env)
+    if tool_error:
+        return None, None, None, tool_error
+    return entry, resolved, base_env, None
 
 
 def _skip_device_oobe(
@@ -190,26 +264,6 @@ def _skip_device_oobe(
     """Run packaged script-library ``oobe_skip`` on listed serials (strict whitelist)."""
     if not isinstance(serials, list) or not serials:
         return {"ok": False, "error": "serials must be a non-empty list"}
-    if not isinstance(script, dict):
-        return {"ok": False, "error": "invalid oobe_skip script descriptor"}
-
-    name = script.get("name")
-    version = script.get("version")
-    nfs_path = script.get("nfs_path")
-    package_sha256 = script.get("package_sha256")
-    script_type = script.get("script_type") or "python"
-    if (
-        name != _SKIP_OOBE_SCRIPT_NAME
-        or not isinstance(version, str)
-        or not version.strip()
-        or not isinstance(nfs_path, str)
-        or not nfs_path.strip()
-        or not isinstance(package_sha256, str)
-        or not package_sha256.strip()
-        or script_type != "python"
-    ):
-        return {"ok": False, "error": "invalid oobe_skip script descriptor"}
-
     if params is None:
         step_params: Dict[str, Any] = {}
     elif isinstance(params, dict):
@@ -217,28 +271,13 @@ def _skip_device_oobe(
     else:
         return {"ok": False, "error": "params must be a dict"}
 
-    entry = SimpleNamespace(
-        name=_SKIP_OOBE_SCRIPT_NAME,
-        version=version.strip(),
-        nfs_path=nfs_path.strip(),
-        package_sha256=package_sha256.strip(),
+    entry, resolved, base_env, resolve_err = _resolve_whitelisted_package(
+        script, expected_name=_SKIP_OOBE_SCRIPT_NAME, adb_path=adb_path
     )
-    try:
-        resolved = resolve_script_path(entry)
-    except PackageUnavailable as exc:
-        return {"ok": False, "error": f"script package unavailable: {exc}"}
+    if resolve_err or entry is None or resolved is None or base_env is None:
+        return {"ok": False, "error": resolve_err or "script unavailable"}
 
-    base_env = os.environ.copy()
-    base_env.update(
-        {
-            "STP_ADB_PATH": adb_path,
-            "STP_STEP_PARAMS": json.dumps(step_params, ensure_ascii=False),
-            "STP_SCRIPT_SOURCE": resolved.source,
-        }
-    )
-    tool_error = inject_required_tools(Path(resolved.cwd), base_env)
-    if tool_error:
-        return {"ok": False, "error": tool_error}
+    base_env["STP_STEP_PARAMS"] = json.dumps(step_params, ensure_ascii=False)
 
     def _run_one(serial: str) -> Dict[str, Any]:
         env = dict(base_env)
@@ -290,6 +329,164 @@ def _skip_device_oobe(
     final_results: List[Dict[str, Any]] = [r for r in results if r is not None]
     logger.info(
         "control_skip_device_oobe version=%s total=%d ok=%d",
+        entry.version,
+        len(final_results),
+        sum(1 for r in final_results if r.get("ok")),
+    )
+    return {"ok": True, "script_version": entry.version, "results": final_results}
+
+
+def _bulk_usb_net(
+    *,
+    adb_path: str,
+    host_id: str,
+    api_url: str,
+    action: Any,
+    script: Any,
+    items: Any,
+) -> Dict[str, Any]:
+    """Run packaged ``setup_network`` / ``teardown_network`` for manual ``usb_net`` batch."""
+    expected_name = _USBNET_BULK_SCRIPTS.get(str(action or "").strip().lower())
+    if not expected_name:
+        return {"ok": False, "error": f"invalid bulk_usb_net action: {action!r}"}
+    if not isinstance(items, list) or not items:
+        return {"ok": False, "error": "items must be a non-empty list"}
+
+    entry, resolved, base_env, resolve_err = _resolve_whitelisted_package(
+        script, expected_name=expected_name, adb_path=adb_path
+    )
+    if resolve_err or entry is None or resolved is None or base_env is None:
+        return {"ok": False, "error": resolve_err or "script unavailable"}
+
+    if host_id:
+        base_env["STP_HOST_ID"] = str(host_id)
+    if api_url:
+        base_env["STP_API_URL"] = str(api_url)
+
+    def _run_item(item: Dict[str, Any]) -> Dict[str, Any]:
+        serial = str(item.get("serial") or "").strip()
+        if not serial:
+            return {"serial": item.get("serial"), "ok": False, "error": "invalid serial"}
+        env = dict(base_env)
+        env["STP_DEVICE_SERIAL"] = serial
+        if item.get("device_id") is not None:
+            env["STP_DEVICE_ID"] = str(item["device_id"])
+        step_params = item.get("params") if isinstance(item.get("params"), dict) else {}
+        env["STP_STEP_PARAMS"] = json.dumps(step_params, ensure_ascii=False)
+        net_sess = item.get("network_session")
+        if isinstance(net_sess, dict):
+            env["STP_NETWORK_SESSION"] = json.dumps(net_sess, ensure_ascii=False)
+
+        def _recover_failed_enable() -> bool:
+            if not serial:
+                return False
+            sess_meta = net_sess if isinstance(net_sess, dict) else {}
+            raw_sid = item.get("session_id") if item.get("session_id") is not None else sess_meta.get("session_id")
+            raw_gen = item.get("generation") if item.get("generation") is not None else sess_meta.get("generation")
+            if raw_sid is None or raw_gen is None:
+                return False
+            try:
+                td = teardown_usbnet_session(
+                    adb_path=adb_path,
+                    serial=serial,
+                    session_id=int(raw_sid),
+                    generation=int(raw_gen),
+                    usb_devpath=str(sess_meta.get("usb_devpath") or "") or None,
+                    prior_wifi_on=str(sess_meta.get("prior_wifi_on")) if sess_meta.get("prior_wifi_on") is not None else None,
+                )
+            except Exception as rec_exc:  # noqa: BLE001 — unverified fallback stays RELEASING
+                logger.warning("control_bulk_usb_net_rollback_failed serial=%s err=%s", serial, rec_exc)
+                return False
+            return bool(isinstance(td, dict) and td.get("success") is True)
+
+        try:
+            completed = subprocess.run(
+                [sys.executable, resolved.path],
+                env=env,
+                cwd=resolved.cwd or None,
+                capture_output=True,
+                text=True,
+                timeout=_USBNET_BULK_TIMEOUT_S,
+                check=False,
+            )
+            parsed, ok, err = _parse_packaged_script_json(
+                completed.stdout or "",
+                completed.stderr or "",
+                default_error=f"{expected_name} failed",
+            )
+            if completed.returncode != 0 and ok:
+                ok = False
+                err = (completed.stderr or completed.stdout or f"exit {completed.returncode}").strip()[:200]
+            res: Dict[str, Any] = {
+                "serial": serial,
+                "device_id": item.get("device_id"),
+                "session_id": item.get("session_id"),
+                "generation": item.get("generation"),
+                "ok": bool(ok),
+            }
+            if not ok:
+                res["error"] = err or f"{expected_name} failed"
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("metrics"), dict):
+                    res["metrics"] = parsed["metrics"]
+                if isinstance(parsed.get("evidence"), dict):
+                    res["evidence"] = parsed["evidence"]
+                if parsed.get("disarm_result") is not None:
+                    res["disarm_result"] = parsed["disarm_result"]
+            if action == "enable" and not ok:
+                parsed_metrics = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+                if parsed_metrics.get("rollback_clean") is True:
+                    res["rollback_clean"] = True
+                else:
+                    res["rollback_clean"] = _recover_failed_enable()
+            return res
+        except subprocess.TimeoutExpired:
+            res = {
+                "serial": serial,
+                "device_id": item.get("device_id"),
+                "session_id": item.get("session_id"),
+                "generation": item.get("generation"),
+                "ok": False,
+                "error": "timeout",
+            }
+            if action == "enable":
+                res["rollback_clean"] = _recover_failed_enable()
+            return res
+        except Exception as exc:  # noqa: BLE001 — per-serial failure must not abort batch
+            res = {
+                "serial": serial,
+                "device_id": item.get("device_id"),
+                "session_id": item.get("session_id"),
+                "generation": item.get("generation"),
+                "ok": False,
+                "error": str(exc)[:200],
+            }
+            if action == "enable":
+                res["rollback_clean"] = _recover_failed_enable()
+            return res
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(items)
+    valid_indices: List[int] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            results[idx] = {"serial": None, "ok": False, "error": "invalid item"}
+        else:
+            valid_indices.append(idx)
+
+    if len(valid_indices) == 1:
+        idx = valid_indices[0]
+        results[idx] = _run_item(items[idx])
+    elif valid_indices:
+        workers = min(_USBNET_BULK_MAX_WORKERS, len(valid_indices))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="usbnet-bulk") as pool:
+            futures = [(idx, pool.submit(_run_item, items[idx])) for idx in valid_indices]
+            for idx, future in futures:
+                results[idx] = future.result()
+
+    final_results = [r for r in results if r is not None]
+    logger.info(
+        "control_bulk_usb_net action=%s version=%s total=%d ok=%d",
+        action,
         entry.version,
         len(final_results),
         sum(1 for r in final_results if r.get("ok")),
@@ -499,6 +696,15 @@ def build_control_handler(
                 serials=payload.get("serials"),
                 script=payload.get("script"),
                 params=payload.get("params"),
+            )
+        elif command == "bulk_usb_net":
+            return _bulk_usb_net(
+                adb_path=adb_path,
+                host_id=str(host_id),
+                api_url=api_url,
+                action=payload.get("action"),
+                script=payload.get("script"),
+                items=payload.get("items"),
             )
         else:
             logger.warning("unknown_control_command: %s", command)
