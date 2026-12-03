@@ -8,7 +8,7 @@ Class: bug-fix
 
 ## Decision
 
-在 `172-21-15-70`（`P535AA` / `MLD_NX3` `userroot`）实机验收 `B13` 时发现两处单元测试未覆盖的边界故障并一并修复：
+在 `172-21-x-x`（`P535AA` / `MLD_NX3` `userroot`）实机验收 `B13` 时发现两处单元测试未覆盖的边界故障并一并修复：
 
 1. **解析带 `stderr` 进度行混排的 disarm 输出（`backend/agent/pipeline_engine.py`）**
    - `_execute_step()` 会将子进程 `stdout` 与 `stderr`（含 `_adb.progress_stamp` 打印的 `PROGRESS: {...}`）拼接到 `StepResult.output`。
@@ -29,8 +29,8 @@ Class: bug-fix
 
 - 目标 `agent` 单元测试（含新增 `PROGRESS:` 混排回归用例）与控制面隔离 PG 测试（含新增 `SKIPPED` `setup_network` + `derive_disarm_results_from_traces` + `verify_job_results` + `handle_job_lease_release_sync` 回归用例）。
 - 仓库静态门禁与收集检查（`ruff`、`compileall`、`layering`、`gov-surface`、`invariant-diff`、`agent-tests-collect`）。
-- 合入并部署/热更新 `172-21-15-70` 后将在 `P535AA` 真机复测 Plan 自动 `teardown_network` 收口与复用手动会话保留。
+- 合入并部署/热更新 `172-21-x-x` 后将在 `P535AA` 真机复测 Plan 自动 `teardown_network` 收口与复用手动会话保留。
 
 ## Revisit
 
-- 复测 `172-21-15-70` 两项修复链路通过后，可确认 `#4212` 首期实机验收全部闭环并回收已合入工作树。
+- 复测 `172-21-x-x` 两项修复链路通过后，可确认 `#4212` 首期实机验收全部闭环并回收已合入工作树。
