@@ -118,6 +118,8 @@ describe('DeviceBulkActionBar', () => {
     expect(screen.queryByTestId('device-bulk-swipe-trail-on')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-swipe-trail-off')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-skip-oobe')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('device-bulk-silence-on')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('device-bulk-silence-off')).not.toBeInTheDocument();
   });
 
   it('renders quick skip OOBE directly below swipe-trail-off and invokes callback', async () => {
@@ -163,6 +165,38 @@ describe('DeviceBulkActionBar', () => {
     const skipOobe = screen.getByTestId('device-bulk-skip-oobe');
     expect(skipOobe).toHaveTextContent('跳过中…');
     expect(skipOobe).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('renders silence on/off below skip OOBE and invokes callbacks', async () => {
+    const user = userEvent.setup();
+    const onSilenceOn = vi.fn();
+    const onSilenceOff = vi.fn();
+    render(
+      <DeviceBulkActionBar
+        selectedCount={2}
+        filteredCount={2}
+        selectedFilteredCount={2}
+        canSkipOobe
+        canSilence
+        {...handlers}
+        onSilenceOn={onSilenceOn}
+        onSilenceOff={onSilenceOff}
+      />,
+    );
+    await user.click(screen.getByTestId('device-bulk-more'));
+    const skipOobe = screen.getByTestId('device-bulk-skip-oobe');
+    const silenceOn = screen.getByTestId('device-bulk-silence-on');
+    const silenceOff = screen.getByTestId('device-bulk-silence-off');
+    expect(silenceOn).toHaveTextContent('设备静音');
+    expect(silenceOff).toHaveTextContent('取消静音');
+    expect(
+      skipOobe.compareDocumentPosition(silenceOn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await user.click(silenceOn);
+    expect(onSilenceOn).toHaveBeenCalledOnce();
+    await user.click(screen.getByTestId('device-bulk-more'));
+    await user.click(screen.getByTestId('device-bulk-silence-off'));
+    expect(onSilenceOff).toHaveBeenCalledOnce();
   });
 
   it('renders bulk USB-Net enable/disable buttons and invokes callbacks', async () => {

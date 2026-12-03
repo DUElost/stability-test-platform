@@ -17,6 +17,8 @@ from backend.api.schemas import DeviceCreate, DeviceOut, PaginatedResponse
 from backend.api.response import ApiResponse, ok
 from backend.api.schemas.device import (
     BulkProjectAssignIn,
+    BulkSilenceIn,
+    BulkSilenceOut,
     BulkSkipOobeIn,
     BulkSkipOobeOut,
     BulkSwipeTrailIn,
@@ -64,6 +66,7 @@ from backend.services.device_retirement import (
     unretire_device,
 )
 from backend.services.device_rebind import rebind_device
+from backend.services.device_silence import bulk_set_device_silence
 from backend.services.device_skip_oobe import bulk_skip_device_oobe
 from backend.services.device_swipe_trail import bulk_set_swipe_trail
 from backend.services.device_usbnet_bulk import bulk_manage_device_usbnet
@@ -348,6 +351,49 @@ async def bulk_skip_oobe(
         resource_type="device",
         resource_id=None,
         details={
+            "script_version": out.script_version,
+            "device_ids": list(payload.device_ids),
+            "ok": out.ok,
+            "failed": out.failed,
+            "skipped": out.skipped,
+        },
+        user_id=current_user.id,
+        username=current_user.username,
+        request=request,
+    )
+    db.commit()
+    return ok(out)
+
+
+@router.post("/bulk-silence", response_model=ApiResponse[BulkSilenceOut])
+async def bulk_silence(
+    payload: BulkSilenceIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+    request: Request = None,
+):
+    """对选中设备批量静音 / 取消静音（复用脚本库 device_silence）。
+
+    控制面选取最新已启用的 device_silence 脚本包，按 host_id 并发下发白名单
+    Agent control ``set_device_silence``；无 host / host 离线计入 skipped；
+    BUSY 设备仍下发；Agent 未连 / RPC 或脚本执行失败计入 failed。
+    """
+    if not payload.device_ids:
+        raise HTTPException(status_code=422, detail="device_ids must not be empty")
+    _enforce_bulk_limit_http(payload.device_ids, action="silence")
+
+    out = await bulk_set_device_silence(
+        db,
+        device_ids=payload.device_ids,
+        enabled=payload.enabled,
+    )
+    record_audit(
+        db,
+        action="bulk_silence",
+        resource_type="device",
+        resource_id=None,
+        details={
+            "enabled": payload.enabled,
             "script_version": out.script_version,
             "device_ids": list(payload.device_ids),
             "ok": out.ok,

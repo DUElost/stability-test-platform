@@ -127,6 +127,7 @@ def test_unisoc_reboot_dup_key_ap_watchdog_timeout_reports(tmp_path):
     meta = UnisocPlatformCollector().parse_metadata(event_dir)
     assert meta.event_type == "UNIVIEW"
     assert meta.event_subtype == "Boot Category"
+    assert meta.package_name == "ap_watchdog_timeout"
     assert meta.device_timestamp_raw == "2026-12-02_21:02:41.333"
 
     from backend.agent.aee.collectors.unisoc import fold_unievent_info

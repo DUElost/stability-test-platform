@@ -493,6 +493,23 @@ export interface BulkSkipOobeResult {
   results: BulkSkipOobeResultItem[];
 }
 
+/** `POST /devices/bulk-silence` — 批量静音 / 取消静音（复用脚本库 device_silence）。 */
+export interface BulkSilenceResultItem {
+  device_id: number;
+  serial: string;
+  status: 'ok' | 'failed' | 'skipped';
+  error?: string | null;
+}
+
+export interface BulkSilenceResult {
+  enabled: boolean;
+  script_version: string;
+  ok: number;
+  failed: number;
+  skipped: number;
+  results: BulkSilenceResultItem[];
+}
+
 export type BulkUsbNetStatus =
   | 'enabled'
   | 'already_enabled'
@@ -641,6 +658,7 @@ export type DeviceBulkPreviewAction =
   | 'assign_project'
   | 'swipe_trail'
   | 'skip_oobe'
+  | 'silence'
   | 'retire'
   | 'unretire'
   | 'copy'
