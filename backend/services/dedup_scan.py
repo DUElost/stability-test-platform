@@ -549,10 +549,13 @@ def run_merge_sync(
         run = db.get(PlanRun, plan_run_id)
     finally:
         db.close()
+    # ADR-0070 D5.2：自动链（saq_tasks.merge_task → run_merge_for_partitions_sync）
+    # 在未显式 allow_failed 时读取快照 auto_merge_on_fail。
+    effective_allow_failed = bool(allow_failed) or resolve_auto_merge_allow_failed(run)
     if (
         run is not None
         and run.status == PlanRunStatus.FAILED.value
-        and not allow_failed
+        and not effective_allow_failed
     ):
         logger.info("merge_skip_failed_plan_run plan_run=%d", plan_run_id)
         metrics.merge_skip_failed_plan_run_total.inc()
@@ -1782,10 +1785,36 @@ def should_trigger_dedup(run_status: str) -> bool:
 
     FAILED 自动链只走到 upload；merge 由 ``run_merge_sync`` 返回
     ``skipped_failed``（#697：手动 API 可 ``allow_failed=True`` 放行）。
+    ADR-0070 D5：任意子计划终态（含 FAILED）仍走本判据触发 scan→upload。
     """
     if os.getenv(_DEDUP_AUTO_ENV, "1") != "1":
         return False
     return run_status in _DEDUP_AUTO_STATUSES
+
+
+def resolve_auto_merge_allow_failed(plan_run) -> bool:
+    """ADR-0070 D5.2：快照 ``auto_merge_on_fail=True`` 且非人工中止的 FAILED
+    自动 merge 放行。
+
+    人工中止（``abort_requested`` / ``aborted_job_count > 0``）即使配置了
+    ``auto_merge_on_fail`` 也不得自动 ``allow_failed``。
+    """
+    if plan_run is None:
+        return False
+    status = getattr(plan_run, "status", None)
+    status_value = getattr(status, "value", status)
+    if str(status_value) != "FAILED":
+        return False
+    if int(getattr(plan_run, "aborted_job_count", 0) or 0) > 0:
+        return False
+    ctx = getattr(plan_run, "run_context", None)
+    if isinstance(ctx, dict) and "abort_requested" in ctx:
+        return False
+    snapshot = getattr(plan_run, "plan_snapshot", None) or {}
+    plan_data = snapshot.get("plan") if isinstance(snapshot, dict) else None
+    if not isinstance(plan_data, dict):
+        return False
+    return bool(plan_data.get("auto_merge_on_fail"))
 
 
 def _manual_window_allowed(run) -> bool:

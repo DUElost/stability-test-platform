@@ -245,6 +245,9 @@ def test_finalize_parent_run_sync_notifies_before_commit_then_chains():
         "backend.services.plan_chain_trigger.trigger_next_plan_sync",
         side_effect=lambda *a, **k: order.append("chain"),
     ), patch(
+        "backend.services.plan_chain_trigger.trigger_fallback_plan_sync",
+        side_effect=lambda *a, **k: order.append("fallback"),
+    ), patch(
         "backend.services.dedup_scan.should_trigger_dedup", return_value=True,
     ), patch(
         "backend.services.dedup_scan.enqueue_dedup_terminal_sync",
@@ -256,7 +259,8 @@ def test_finalize_parent_run_sync_notifies_before_commit_then_chains():
         assert applied is True
         finalize_parent_run_sync(run, db, applied)
 
-    assert order == ["notify", "commit", "chain", "dedup"]
+    # ADR-0070 D4：sequence 与 fallback 在 commit 后独立并行评估。
+    assert order == ["notify", "commit", "chain", "fallback", "dedup"]
 
 
 def test_finalize_parent_run_sync_emits_plan_run_status_after_commit():
@@ -273,6 +277,8 @@ def test_finalize_parent_run_sync_emits_plan_run_status_after_commit():
         "backend.services.notification_service.dispatch_notification_async",
     ), patch(
         "backend.services.plan_chain_trigger.trigger_next_plan_sync",
+    ), patch(
+        "backend.services.plan_chain_trigger.trigger_fallback_plan_sync",
     ), patch(
         "backend.services.dedup_scan.should_trigger_dedup", return_value=False,
     ), patch(
@@ -302,6 +308,8 @@ async def test_finalize_parent_run_async_emits_plan_run_status_after_commit():
         "backend.services.plan_run_finalization.announce_parent_terminal",
     ), patch(
         "backend.services.plan_chain_trigger.trigger_next_plan", new=AsyncMock(),
+    ), patch(
+        "backend.services.plan_chain_trigger.trigger_fallback_plan", new=AsyncMock(),
     ), patch(
         "backend.services.dedup_scan.should_trigger_dedup", return_value=False,
     ), patch(
