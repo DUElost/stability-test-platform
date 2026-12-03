@@ -56,6 +56,14 @@
           "retired": false,
           "script": "scan_result.py",
           "version": "2026.12.01"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2026.12.03.tar.gz",
+          "package_sha256": "02ff2f5b0e3556eb8ef106a5fc2afda8086ae11ca285253e58a9600b23d5ee9c",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2026.12.03"
         }
       ]
     },
