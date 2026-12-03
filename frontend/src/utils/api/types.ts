@@ -2817,6 +2817,10 @@ export interface PlanRunTreeNode {
 
 export interface PlanRunTreeDevice {
   device_id: number;
+  device_serial: string;
+  host_id: string | null;
+  device_status: string;
+  has_active_lease: boolean;
   plan_run_id: number;
   job_id: number;
   job_status: string;
@@ -2828,7 +2832,36 @@ export interface PlanRunTreeErrorItem {
   error: unknown;
 }
 
+export interface PlanRunTreeLogEvent {
+  id: string;
+  plan_run_id: number;
+  device_serial: string;
+  event_type: string;
+  event_subtype: string | null;
+  detected_at: string;
+}
+
+export interface PlanRunTreeLogSummary {
+  total: number;
+  by_event_type: Record<string, number>;
+  representative_events: PlanRunTreeLogEvent[];
+}
+
+export interface PlanRunAttachCandidate {
+  id: number;
+  plan_name: string;
+  status: string;
+  ended_at: string | null;
+  device_count: number;
+  overlap_device_count: number;
+}
+
 export interface PlanRunTree {
+  planned_device_count: number;
+  passed_device_count: number;
+  failed_device_count: number;
+  recoverable_online_count: number;
+  device_log_summary: PlanRunTreeLogSummary;
   root_plan_run_id: number;
   request_plan_run_id: number;
   nodes: PlanRunTreeNode[];
