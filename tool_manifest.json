@@ -367,6 +367,19 @@
         }
       ]
     },
+    "device_silence": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/device_silence/1.0.0.tar.gz",
+          "package_sha256": "f04d6e01713d2569721ab044f9beb82a2a5e70fa90f1ca5937679edc1a79646a",
+          "python": null,
+          "retired": false,
+          "script": "device_silence.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
     "ensure_root": {
       "kind": "script",
       "versions": [

@@ -92,6 +92,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "audit_retention_pruned",  # SUMMARY_ACTION；字面量/常量两条路径都覆盖
     "bulk_assign_project_models",
     "bulk_skip_oobe",
+    "bulk_silence",
     "bulk_swipe_trail",
     "bulk_usb_net",  # B13-S2 #4212 设备页批量开关 USB 供网；business 90d
     "clear_device_intent",  # #3159 host 设备面意图位清除；与 retire/unretire_host 同族

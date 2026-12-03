@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+import json
 import logging
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -229,6 +230,96 @@ def test_set_device_swipe_trail_disable_and_per_serial_failure(monkeypatch):
     assert by_serial["OK"]["ok"] is True
     assert by_serial["BAD"]["ok"] is False
     assert "offline" in by_serial["BAD"]["error"]
+
+
+def test_set_device_silence_rejects_bad_payload_and_non_whitelist_script():
+    handle, _ = _handler()
+    assert handle({"command": "set_device_silence", "payload": {}}) == {
+        "ok": False,
+        "error": "serials must be a non-empty list",
+    }
+    valid_script = {
+        "name": "device_silence",
+        "version": "1.0.0",
+        "script_type": "python",
+        "nfs_path": "device_silence/v1.0.0/device_silence.py",
+        "package_sha256": "a" * 64,
+    }
+    assert handle(
+        {
+            "command": "set_device_silence",
+            "payload": {
+                "serials": ["SER1"],
+                "script": valid_script,
+                "params": {},
+            },
+        }
+    ) == {"ok": False, "error": "params.enabled must be a bool"}
+    assert handle(
+        {
+            "command": "set_device_silence",
+            "payload": {
+                "serials": ["SER1"],
+                "script": {**valid_script, "name": "oobe_skip"},
+                "params": {"enabled": True},
+            },
+        }
+    ) == {"ok": False, "error": "invalid device_silence script descriptor"}
+
+
+def test_set_device_silence_runs_packaged_script(monkeypatch, tmp_path):
+    from backend.agent.script_packages import ResolvedScript
+
+    handle, _ = _handler()
+    script_file = tmp_path / "device_silence.py"
+    script_file.write_text("# stub\n", encoding="utf-8")
+
+    def fake_resolve(entry):
+        assert entry.name == "device_silence"
+        return ResolvedScript(path=str(script_file), cwd=str(tmp_path))
+
+    def fake_run(argv, **kwargs):
+        env = kwargs["env"]
+        params = json.loads(env["STP_STEP_PARAMS"])
+        assert params["enabled"] is True
+        serial = env["STP_DEVICE_SERIAL"]
+        if serial == "SER_OK":
+            return MagicMock(
+                returncode=0,
+                stdout='{"success": true, "skipped": false, "enabled": true}\n',
+                stderr="",
+            )
+        return MagicMock(
+            returncode=1,
+            stdout='{"success": false, "error_message": "volume_verify_fail"}\n',
+            stderr="",
+        )
+
+    monkeypatch.setattr("backend.agent.control_handler.resolve_script_path", fake_resolve)
+    monkeypatch.setattr("backend.agent.control_handler.inject_required_tools", lambda _p, _e: None)
+    monkeypatch.setattr("backend.agent.control_handler.subprocess.run", fake_run)
+
+    ack = handle(
+        {
+            "command": "set_device_silence",
+            "payload": {
+                "serials": ["SER_OK", "SER_BAD"],
+                "script": {
+                    "name": "device_silence",
+                    "version": "1.0.0",
+                    "script_type": "python",
+                    "nfs_path": "device_silence/v1.0.0/device_silence.py",
+                    "package_sha256": "b" * 64,
+                },
+                "params": {"enabled": True},
+            },
+        }
+    )
+    assert ack["ok"] is True
+    assert ack["script_version"] == "1.0.0"
+    by_serial = {row["serial"]: row for row in ack["results"]}
+    assert by_serial["SER_OK"]["ok"] is True
+    assert by_serial["SER_BAD"]["ok"] is False
 
 
 def test_skip_device_oobe_rejects_bad_payload_and_non_whitelist_script():
