@@ -332,6 +332,33 @@ def is_flash_step(
     return False
 
 
+def steps_have_flash_step(steps: Iterable[Any]) -> bool:
+    """True when any enabled PlanStep or step dict invokes a flash script."""
+    for step in steps or ():
+        if _step_field(step, "enabled") is False:
+            continue
+        if is_flash_step(step):
+            return True
+    return False
+
+
+def lifecycle_has_flash_step(lifecycle: Any) -> bool:
+    """True when any lifecycle step invokes a flash script."""
+    if not isinstance(lifecycle, dict):
+        return False
+    for _, step in iter_lifecycle_steps({"lifecycle": lifecycle}):
+        if is_flash_step(step):
+            return True
+    return False
+
+
+def pipeline_has_flash_step(pipeline_def: Any) -> bool:
+    """True when any step in ``pipeline_def['lifecycle']`` invokes a flash script."""
+    if not isinstance(pipeline_def, dict):
+        return False
+    return lifecycle_has_flash_step(pipeline_def.get("lifecycle"))
+
+
 def find_atomic_protection_violations(
     steps: Iterable[Any],
     *,
@@ -622,6 +649,18 @@ class PlanNetworkRequirements:
             and (not self.allowed_types or not self.allowed_egresses)
         )
 
+    @property
+    def allows_poolless_usbnet(self) -> bool:
+        """True when poolless ``usb_net(direct)`` satisfies the Plan's steps."""
+        return (
+            self.has_network_steps
+            and self.has_setup_network
+            and not self.is_legacy_only
+            and not self.is_contradictory
+            and "usb_net" in self.allowed_types
+            and DEFAULT_EGRESS in self.allowed_egresses
+        )
+
 
 def _compute_network_requirements(
     enabled_steps: Iterable[tuple[str, dict[str, Any]]],
@@ -762,6 +801,64 @@ def lifecycle_has_setup_network(lifecycle: dict) -> bool:
     return analyze_lifecycle_network_requirements(lifecycle).has_setup_network
 
 
+def lifecycle_has_teardown_network(lifecycle: dict) -> bool:
+    """True when ``lifecycle.teardown`` already defines ``script:teardown_network``."""
+    for phase, step in iter_lifecycle_steps({"lifecycle": lifecycle}):
+        if phase == "teardown" and _script_name_from_action(step.get("action")) == "teardown_network":
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class NetworkDispatchPolicy:
+    """Arbitration policy for reusing or clearing active manual ``usb_net`` sessions."""
+
+    allow_active_manual_usbnet: bool
+    allowed_network_types: frozenset[str] | None
+    allowed_network_egresses: frozenset[str] | None
+    allow_flash_pre_clear_manual_usbnet: bool
+
+
+def compute_network_dispatch_policy(
+    reqs: PlanNetworkRequirements,
+    *,
+    requested_pool_type: str | None = None,
+    requested_pool_egress: str | None = None,
+    has_flash_steps: bool = False,
+) -> NetworkDispatchPolicy:
+    """Decide whether dispatch reuses manual ``usb_net`` or defers for pre-flash clear."""
+    if has_flash_steps:
+        return NetworkDispatchPolicy(
+            allow_active_manual_usbnet=False,
+            allowed_network_types=None,
+            allowed_network_egresses=None,
+            allow_flash_pre_clear_manual_usbnet=True,
+        )
+    if not reqs.has_network_steps:
+        return NetworkDispatchPolicy(
+            allow_active_manual_usbnet=True,
+            allowed_network_types=None,
+            allowed_network_egresses=None,
+            allow_flash_pre_clear_manual_usbnet=False,
+        )
+    eff_types = (
+        frozenset({requested_pool_type})
+        if requested_pool_type is not None
+        else reqs.allowed_types
+    )
+    eff_egresses = (
+        frozenset({requested_pool_egress})
+        if requested_pool_egress is not None
+        else reqs.allowed_egresses
+    )
+    return NetworkDispatchPolicy(
+        allow_active_manual_usbnet=("usb_net" in eff_types),
+        allowed_network_types=eff_types,
+        allowed_network_egresses=eff_egresses,
+        allow_flash_pre_clear_manual_usbnet=False,
+    )
+
+
 def lifecycle_consumes_wifi(lifecycle: dict) -> bool:
     """True when any lifecycle step action targets a WiFi-consuming script."""
     for _, step in iter_lifecycle_steps({"lifecycle": lifecycle}):
@@ -878,6 +975,56 @@ def inject_network_params(pipeline: dict, network_params: dict | None) -> dict:
                 if network_params.get(key) is not None:
                     params[key] = network_params[key]
         step["params"] = params
+    return pipeline
+
+
+def append_auto_usbnet_teardown(
+    pipeline: dict,
+    auto_teardown_spec: Optional[Mapping[str, Any]],
+) -> dict:
+    """Append ``teardown_network(mode='disarm')`` for Plan-opened ``usb_net`` jobs."""
+    if not isinstance(auto_teardown_spec, Mapping):
+        return pipeline
+    script_name = auto_teardown_spec.get("script_name")
+    script_version = auto_teardown_spec.get("script_version")
+    if not script_name or not script_version:
+        return pipeline
+    lifecycle = pipeline.get("lifecycle")
+    if not isinstance(lifecycle, dict):
+        return pipeline
+    if lifecycle_has_teardown_network(lifecycle):
+        return pipeline
+
+    existing_ids = {
+        step.get("step_id")
+        for _, step in iter_lifecycle_steps(pipeline)
+        if isinstance(step, Mapping)
+    }
+    step_id = "auto_usbnet_teardown"
+    suffix = 1
+    while step_id in existing_ids:
+        step_id = f"auto_usbnet_teardown_{suffix}"
+        suffix += 1
+
+    teardown_steps = list(lifecycle.get("teardown") or [])
+    step_def: dict[str, Any] = {
+        "step_id": step_id,
+        "action": f"script:{script_name}",
+        "version": str(script_version),
+        "params": merge_effective_params(
+            auto_teardown_spec.get("param_schema"),
+            auto_teardown_spec.get("default_params"),
+            {"mode": "disarm"},
+        ),
+        "retry": 0,
+    }
+    apply_step_timing_fields(
+        step_def,
+        timeout_seconds=auto_teardown_spec.get("timeout_seconds"),
+        stall_seconds=auto_teardown_spec.get("stall_seconds"),
+    )
+    teardown_steps.append(step_def)
+    lifecycle["teardown"] = teardown_steps
     return pipeline
 
 

@@ -23,7 +23,10 @@ from backend.models.device_lease import DeviceLease
 from backend.models.enums import DeviceStatus, HostStatus, JobStatus, LeaseStatus, LeaseType
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance, StepTrace
-from backend.models.network_session import DeviceNetworkSession
+from backend.models.network_session import (
+    ACTIVE_NETWORK_SESSION_STATUSES,
+    DeviceNetworkSession,
+)
 from backend.models.plan_run import PlanRun, PlanRunHost
 from backend.models.resource_pool import ResourceAllocation
 from backend.services.device_return import handle_job_lease_release
@@ -37,9 +40,11 @@ from backend.services.network_grant import (
 )
 from backend.services.network_supply import resolve_device_usb_devpath
 from backend.services.plan_dispatcher_core import (
+    analyze_lifecycle_network_requirements,
     apply_dispatch_host_watcher_admin_state_to_policy,
     extract_dispatch_host_watcher_admin_states,
     lifecycle_has_setup_network,
+    pipeline_has_flash_step,
 )
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 from backend.services.vbus_flash_admission import (
@@ -198,6 +203,101 @@ def _device_healthy_for_vbus_claim(device: Device | None) -> bool:
     return True
 
 
+async def _sign_usbnet_session_payload(
+    db: AsyncSession,
+    *,
+    net_session: DeviceNetworkSession,
+    grant_generation: int,
+    host_row: Host,
+    device_id: int,
+    job_id: int,
+    reused_manual: bool = False,
+) -> tuple[Dict[str, Any], Optional[str]]:
+    """Build ``network_session`` claim payload and sign ``usbnet_grant`` when needed."""
+    grant_token: Optional[str] = None
+    grant_exp: Optional[int] = None
+    usb_devpath: Optional[str] = net_session.usb_devpath
+
+    if net_session.resource_type == "usb_net":
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise LockAcquireFailed()
+        usb_devpath = resolve_device_usb_devpath(device, host_row) or net_session.usb_devpath
+        if not usb_devpath:
+            logger.warning(
+                "claim_deferred_missing_usb_devpath host=%s job=%s device=%s serial=%s",
+                host_row.id, job_id, device_id, device.serial,
+            )
+            raise LockAcquireFailed()
+        try:
+            signed = sign_usbnet_grant(
+                session_id=net_session.id,
+                generation=int(grant_generation),
+                host_id=host_row.id,
+                device_serial=device.serial,
+                usb_devpath=usb_devpath,
+                egress=net_session.egress,
+                min_allowed_iat_by_egress=host_row.usbnet_min_allowed_iat_by_egress,
+            )
+            grant_token = signed.token
+            grant_exp = signed.exp
+        except UsbnetEgressCooldownError as exc:
+            logger.info(
+                "claim_deferred_usbnet_egress_cooldown host=%s job=%s session=%s egress=%s retry_after=%ss",
+                host_row.id, job_id, net_session.id, net_session.egress, exc.retry_after_seconds,
+            )
+            raise LockAcquireFailed() from exc
+        except UsbnetGrantError as exc:
+            logger.warning(
+                "claim_rollback_usbnet_grant_failed host=%s job=%s session=%s err=%s",
+                host_row.id, job_id, net_session.id, exc,
+            )
+            raise LockAcquireFailed() from exc
+
+    payload: Dict[str, Any] = {
+        "session_id": net_session.id,
+        "generation": int(grant_generation),
+        "source": net_session.source,
+        "resource_pool_id": net_session.resource_pool_id,
+        "resource_type": net_session.resource_type,
+        "egress": net_session.egress,
+        "usb_devpath": usb_devpath,
+    }
+    if reused_manual:
+        payload["reused_manual"] = True
+    if grant_token is not None:
+        payload["usbnet_grant"] = grant_token
+        payload["usbnet_grant_exp"] = grant_exp
+    return payload, usb_devpath
+
+
+async def _find_reusable_manual_usbnet_session(
+    db: AsyncSession,
+    *,
+    device_id: int,
+    lifecycle: Dict[str, Any],
+) -> Optional[DeviceNetworkSession]:
+    """Return an active manual ``usb_net`` session compatible with ``lifecycle``."""
+    reqs = analyze_lifecycle_network_requirements(lifecycle)
+    if reqs.is_contradictory or "usb_net" not in reqs.allowed_types:
+        return None
+    sess = (await db.execute(
+        select(DeviceNetworkSession)
+        .where(
+            DeviceNetworkSession.device_id == device_id,
+            DeviceNetworkSession.source == "manual",
+            DeviceNetworkSession.resource_type == "usb_net",
+            DeviceNetworkSession.status == "ACTIVE",
+        )
+        .with_for_update()
+    )).scalars().first()
+    if sess is None or sess.generation is None:
+        return None
+    if sess.egress not in reqs.allowed_egresses:
+        return None
+    return sess
+
+
 async def _bind_network_session_on_claim(
     db: AsyncSession,
     *,
@@ -233,6 +333,20 @@ async def _bind_network_session_on_claim(
                     host_row.id, job.id, job.device_id,
                 )
                 raise LockAcquireFailed()
+            manual_sess = await _find_reusable_manual_usbnet_session(
+                db, device_id=job.device_id, lifecycle=lifecycle,
+            )
+            if manual_sess is not None:
+                payload, _ = await _sign_usbnet_session_payload(
+                    db,
+                    net_session=manual_sess,
+                    grant_generation=int(manual_sess.generation),
+                    host_row=host_row,
+                    device_id=job.device_id,
+                    job_id=job.id,
+                    reused_manual=True,
+                )
+                return payload
         return None
 
     if net_session.source != "job" or net_session.status != "RESERVED":
@@ -242,45 +356,14 @@ async def _bind_network_session_on_claim(
         )
         raise LockAcquireFailed()
 
-    grant_token: Optional[str] = None
-    grant_exp: Optional[int] = None
-    usb_devpath: Optional[str] = None
-
-    if net_session.resource_type == "usb_net":
-        device = await db.get(Device, job.device_id)
-        if device is None:
-            raise LockAcquireFailed()
-        usb_devpath = resolve_device_usb_devpath(device, host_row)
-        if not usb_devpath:
-            logger.warning(
-                "claim_deferred_missing_usb_devpath host=%s job=%s device=%s serial=%s",
-                host_row.id, job.id, job.device_id, device.serial,
-            )
-            raise LockAcquireFailed()
-        try:
-            signed = sign_usbnet_grant(
-                session_id=net_session.id,
-                generation=int(lease.lease_generation),
-                host_id=host_row.id,
-                device_serial=device.serial,
-                usb_devpath=usb_devpath,
-                egress=net_session.egress,
-                min_allowed_iat_by_egress=host_row.usbnet_min_allowed_iat_by_egress,
-            )
-            grant_token = signed.token
-            grant_exp = signed.exp
-        except UsbnetEgressCooldownError as exc:
-            logger.info(
-                "claim_deferred_usbnet_egress_cooldown host=%s job=%s session=%s egress=%s retry_after=%ss",
-                host_row.id, job.id, net_session.id, net_session.egress, exc.retry_after_seconds,
-            )
-            raise LockAcquireFailed() from exc
-        except UsbnetGrantError as exc:
-            logger.warning(
-                "claim_rollback_usbnet_grant_failed host=%s job=%s session=%s err=%s",
-                host_row.id, job.id, net_session.id, exc,
-            )
-            raise LockAcquireFailed() from exc
+    payload, usb_devpath = await _sign_usbnet_session_payload(
+        db,
+        net_session=net_session,
+        grant_generation=int(lease.lease_generation),
+        host_row=host_row,
+        device_id=job.device_id,
+        job_id=job.id,
+    )
 
     net_session.lease_id = lease.id
     net_session.generation = lease.lease_generation
@@ -289,19 +372,65 @@ async def _bind_network_session_on_claim(
         net_session.usb_devpath = usb_devpath
     net_session.updated_at = now
     await db.flush()
-
-    payload: Dict[str, Any] = {
-        "session_id": net_session.id,
-        "generation": int(lease.lease_generation),
-        "resource_pool_id": net_session.resource_pool_id,
-        "resource_type": net_session.resource_type,
-        "egress": net_session.egress,
-        "usb_devpath": net_session.usb_devpath,
-    }
-    if grant_token is not None:
-        payload["usbnet_grant"] = grant_token
-        payload["usbnet_grant_exp"] = grant_exp
     return payload
+
+
+async def _apply_pre_flash_usbnet_guard(
+    db: AsyncSession,
+    pending_jobs: List[JobInstance],
+    *,
+    now: datetime,
+) -> tuple[List[JobInstance], bool]:
+    """Defer flash jobs while ``device_network_session`` is unreleased; clear manual ``usb_net``.
+
+    Transitions ``PROVISIONING`` / ``ACTIVE`` manual ``usb_net`` sessions to
+    ``RELEASING`` (marked ``_requested_release_reason='pre_flash_cleared'``)
+    outside per-job savepoints so host heartbeat drives immediate teardown to
+    pure ADB before the next claim poll releases the flash job.
+    """
+    flash_device_ids = sorted({
+        j.device_id for j in pending_jobs if pipeline_has_flash_step(j.pipeline_def)
+    })
+    if not flash_device_ids:
+        return pending_jobs, False
+
+    sessions = list(
+        (
+            await db.execute(
+                select(DeviceNetworkSession)
+                .where(
+                    DeviceNetworkSession.device_id.in_(flash_device_ids),
+                    DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+    )
+    if not sessions:
+        return pending_jobs, False
+
+    blocked_devices: set[int] = set()
+    mutated = False
+    for sess in sessions:
+        blocked_devices.add(sess.device_id)
+        if (
+            sess.source == "manual"
+            and sess.resource_type == "usb_net"
+            and sess.status in ("PROVISIONING", "ACTIVE")
+        ):
+            snap = dict(sess.prior_network_snapshot or {})
+            snap["_requested_release_reason"] = "pre_flash_cleared"
+            sess.prior_network_snapshot = snap
+            sess.status = "RELEASING"
+            sess.updated_at = now
+            mutated = True
+    if mutated:
+        await db.flush()
+    kept = [
+        j for j in pending_jobs
+        if not (j.device_id in blocked_devices and pipeline_has_flash_step(j.pipeline_def))
+    ]
+    return kept, mutated
 
 
 async def _recover_unconfirmed_claims(
@@ -502,45 +631,38 @@ async def _recover_unconfirmed_claims(
                     .with_for_update()
                 )).scalars().first()
                 if net_sess is not None:
-                    redeliver_net: Dict[str, Any] = {
-                        "session_id": net_sess.id,
-                        "generation": int(lease.lease_generation),
-                        "resource_pool_id": net_sess.resource_pool_id,
-                        "resource_type": net_sess.resource_type,
-                        "egress": net_sess.egress,
-                        "usb_devpath": net_sess.usb_devpath,
-                    }
-                    if net_sess.resource_type == "usb_net":
-                        devpath = (
-                            resolve_device_usb_devpath(device, host_row)
-                            or net_sess.usb_devpath
-                        )
-                        if not devpath:
-                            raise LockAcquireFailed()
-                        try:
-                            signed = sign_usbnet_grant(
-                                session_id=net_sess.id,
-                                generation=int(lease.lease_generation),
-                                host_id=host_id,
-                                device_serial=device.serial,
-                                usb_devpath=devpath,
-                                egress=net_sess.egress,
-                                min_allowed_iat_by_egress=(
-                                    host_row.usbnet_min_allowed_iat_by_egress
-                                    if host_row is not None
-                                    else None
-                                ),
-                            )
-                        except UsbnetGrantError as exc:
-                            raise LockAcquireFailed() from exc
-                        net_sess.usb_devpath = devpath
-                        redeliver_net["usb_devpath"] = devpath
-                        redeliver_net["usbnet_grant"] = signed.token
-                        redeliver_net["usbnet_grant_exp"] = signed.exp
+                    redeliver_net, net_devpath = await _sign_usbnet_session_payload(
+                        db,
+                        net_session=net_sess,
+                        grant_generation=int(lease.lease_generation),
+                        host_row=host_row,
+                        device_id=device.id,
+                        job_id=job.id,
+                    )
+                    if net_devpath is not None:
+                        net_sess.usb_devpath = net_devpath
                     net_sess.generation = lease.lease_generation
                     net_sess.updated_at = lock_now
                     if network_session_out is not None:
                         network_session_out[job.id] = redeliver_net
+                elif lifecycle_has_setup_network((job.pipeline_def or {}).get("lifecycle") or {}):
+                    manual_sess = await _find_reusable_manual_usbnet_session(
+                        db,
+                        device_id=device.id,
+                        lifecycle=(job.pipeline_def or {}).get("lifecycle") or {},
+                    )
+                    if manual_sess is not None:
+                        redeliver_net, _ = await _sign_usbnet_session_payload(
+                            db,
+                            net_session=manual_sess,
+                            grant_generation=int(manual_sess.generation),
+                            host_row=host_row,
+                            device_id=device.id,
+                            job_id=job.id,
+                            reused_manual=True,
+                        )
+                        if network_session_out is not None:
+                            network_session_out[job.id] = redeliver_net
 
                 fencing_token_map[job.id] = lease.fencing_token
                 redelivered.append(job)
@@ -729,6 +851,12 @@ async def claim_jobs_for_host(
     )
     if lane_jobs:
         pending_jobs = list(pending_jobs) + lane_jobs
+
+    pending_jobs, preflash_mutated = await _apply_pre_flash_usbnet_guard(
+        db, pending_jobs, now=now,
+    )
+    if preflash_mutated:
+        recovered_db_mutated = True
 
     # 7-8. Claim loop (已按 FIFO 截断入选集合；按 (device_id, id) 确定性全序加锁防死锁)
     for job in sorted(pending_jobs, key=lambda j: (j.device_id, j.id)):

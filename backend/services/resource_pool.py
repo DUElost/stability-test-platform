@@ -231,7 +231,8 @@ def current_host_usbnet_device_sets_sync(
     ).all()
     for host_id, pool_id, device_id in rows:
         host_devices.setdefault(host_id, set()).add(device_id)
-        host_pool_devices.setdefault((host_id, pool_id), set()).add(device_id)
+        if pool_id is not None:
+            host_pool_devices.setdefault((host_id, pool_id), set()).add(device_id)
 
     return host_devices, host_pool_devices
 
