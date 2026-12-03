@@ -37,6 +37,11 @@ from backend.api.schemas.plan_run import (
     WatcherSignalLinkStatsOut,
     WatcherSummaryOut,
 )
+from backend.agent.aee.collectors.unisoc import (
+    UNIVIEW_INFO_FILENAME,
+    UNIVIEW_INFO_LEGACY_FILENAME,
+    fold_unievent_info,
+)
 from backend.agent.contracts.aee_metadata import (
     infer_aee_subtype_from_paths,
     normalize_aee_subtype,
@@ -489,6 +494,11 @@ def _load_deduped_aee_events(
     signal_basenames: set[str] = set()
     for row in rows:
         extra = row.extra if isinstance(row.extra, dict) else {}
+        if row.device_log_event_id is not None:
+            linked_dle_ids.add(row.device_log_event_id)
+        nfs_path = str(extra.get("nfs_path") or "").strip()
+        if nfs_path:
+            signal_basenames.add(Path(nfs_path).name)
         package_name = _infer_dashboard_package_name(
             extra,
             artifact_uri=row.artifact_uri,
@@ -499,6 +509,17 @@ def _load_deduped_aee_events(
             path_on_device=row.path_on_device,
             artifact_uri=row.artifact_uri,
         )
+        is_normal_only, reboot_reason = _inspect_uniview_reboot_event(
+            group,
+            subtype,
+            nfs_path=nfs_path,
+            artifact_uri=row.artifact_uri,
+            path_on_device=row.path_on_device,
+        )
+        if is_normal_only:
+            continue
+        if package_name == "unknown" and reboot_reason:
+            package_name = reboot_reason
         entry_origin = _normalize_entry_origin(extra.get("entry_origin"))
         key = _aee_event_dedup_key(
             row.id, row.category, row.path_on_device, extra,
@@ -516,11 +537,6 @@ def _load_deduped_aee_events(
         existing = deduped.get(key)
         if existing is None or _prefer_deduped_event(candidate, existing):
             deduped[key] = candidate
-        if row.device_log_event_id is not None:
-            linked_dle_ids.add(row.device_log_event_id)
-        nfs_path = str(extra.get("nfs_path") or "").strip()
-        if nfs_path:
-            signal_basenames.add(Path(nfs_path).name)
 
     # #3886（B8 G7）：摘要与详情必须同源同口径。详情列表的真源是 DLE；这里补入
     # 「有 DLE、无对应 signal」的发生（历史上被少计的那类），已链接或有同 basename
@@ -567,15 +583,26 @@ def _load_deduped_aee_events(
             path_on_device=dle.local_path or "",
             artifact_uri=dle.remote_path,
         )
+        is_normal_only, reboot_reason = _inspect_uniview_reboot_event(
+            group,
+            subtype,
+            artifact_uri=dle.remote_path,
+            path_on_device=dle.local_path or "",
+        )
+        if is_normal_only:
+            continue
+        package_name = _infer_dashboard_package_name(
+            extra, artifact_uri=dle.remote_path,
+        )
+        if package_name == "unknown" and reboot_reason:
+            package_name = reboot_reason
         candidate = {
             "key": (
                 f"occ:{dle.occurrence_key}" if dle.occurrence_key else f"dle:{dle.id}"
             ),
             "group": group,
             "subtype": subtype,
-            "package_name": _infer_dashboard_package_name(
-                extra, artifact_uri=dle.remote_path,
-            ),
+            "package_name": package_name,
             "device_serial": dle.serial,
             "detected_at": dle.detected_at,
             # 无 signal 就没有 entry_origin：标 None 让分区页退回单视图，
@@ -741,6 +768,56 @@ def _infer_dashboard_package_name(
                 return candidate
 
     return "unknown"
+
+
+_UNIVIEW_REBOOT_SUBTYPES = frozenset({"boot category", "reboot"})
+
+
+def _inspect_uniview_reboot_event(
+    group: str,
+    subtype: str,
+    *,
+    nfs_path: str = "",
+    artifact_uri: Optional[str] = None,
+    path_on_device: str = "",
+) -> tuple[bool, Optional[str]]:
+    """检查 UNIVIEW Reboot / Boot Category 事件本地 unievent_info（#4346）。
+
+    返回 ``(is_normal_only, reboot_reason)``：
+    - ``is_normal_only=True``：本地 ``unievent_info`` 存在且折叠后全为正常重启 → 仪表盘跳过；
+    - ``reboot_reason``：存在异常重启时提取的主因（如 ``ap_watchdog_timeout``），用于补全 ``package_name``。
+    """
+    if group != "UNIVIEW":
+        return False, None
+    sub_low = (subtype or "").strip().lower()
+    is_reboot = (
+        sub_low in _UNIVIEW_REBOOT_SUBTYPES
+        or "reboot." in (path_on_device or "").lower()
+        or "reboot." in (nfs_path or "").lower()
+    )
+    if not is_reboot:
+        return False, None
+
+    entry_dir = _resolve_dashboard_local_aee_dir(
+        nfs_path=nfs_path, artifact_uri=artifact_uri,
+    )
+    if entry_dir is None or not entry_dir.is_dir():
+        return False, None
+
+    for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
+        info_path = entry_dir / name
+        if not info_path.is_file():
+            continue
+        try:
+            text_content = info_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False, None
+        folded = fold_unievent_info(text_content)
+        if not folded:
+            return True, None
+        reason = str(folded.get("reboot_reason") or "").strip()
+        return False, reason or None
+    return False, None
 
 
 def _resolve_dashboard_local_aee_dir(
