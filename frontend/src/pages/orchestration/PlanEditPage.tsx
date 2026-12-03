@@ -23,11 +23,13 @@ import { PageContainer } from '@/components/layout';
 import { usePlanEditForm } from './usePlanEditForm';
 import { usePlanEditHeaderSlot } from './usePlanEditHeaderSlot';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { ErrorState } from '@/components/ui/error-state';
 import type { PipelinePhase } from '@/utils/api/types';
 
 export default function PlanEditPage() {
   const { id } = useParams<{ id: string }>();
+  const backTarget = useBackTarget('/orchestration/plans');
   // D8：`Number(id) > 0` 对 `/plans/abc` 得到 NaN，比较为假 → 静默当成「新建」，
   // 用户以为在编辑某个 Plan，实际打开的是空白表单。与 PlanRunDetailPage 对齐：
   // 先把非法 id 单独判出来报错，而不是落进新建分支。
@@ -103,7 +105,7 @@ export default function PlanEditPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => navigate('/orchestration/plans')}
+          onClick={() => navigate(backTarget)}
         >
           <ArrowLeft className="mr-1 h-4 w-4" /> 返回 Plan 列表
         </Button>
@@ -129,7 +131,7 @@ export default function PlanEditPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => navigate('/orchestration/plans')}
+          onClick={() => navigate(backTarget)}
         >
           <ArrowLeft className="mr-1 h-4 w-4" /> 返回 Plan 列表
         </Button>
@@ -148,7 +150,7 @@ export default function PlanEditPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => navigate('/orchestration/plans')}
+          onClick={() => navigate(backTarget)}
         >
           <ArrowLeft className="mr-1 h-4 w-4" /> 返回 Plan 列表
         </Button>

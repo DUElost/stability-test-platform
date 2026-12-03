@@ -12,6 +12,7 @@ import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import { LAYOUT, STAT, TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import { useAuthSession } from '@/hooks/useAuthSession';
+import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { useConfirm } from '@/hooks/useConfirm';
 import { useToast } from '@/hooks/useToast';
 import { api, toApiError } from '@/utils/api';
@@ -53,6 +54,7 @@ function facetOptions(projects: ProjectSummary[], field: FacetField): string[] {
 
 export default function ProjectsPage() {
   const navigate = useNavigate();
+  const listNavState = useListNavigationState();
   const toast = useToast();
   const confirmDialog = useConfirm();
   const queryClient = useQueryClient();
@@ -388,11 +390,11 @@ export default function ProjectsPage() {
                 role="button"
                 tabIndex={0}
                 className="cursor-pointer transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => navigate(`/projects/${project.project_key}`)}
+                onClick={() => navigate(`/projects/${project.project_key}`, { state: listNavState })}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
-                    navigate(`/projects/${project.project_key}`);
+                    navigate(`/projects/${project.project_key}`, { state: listNavState });
                   }
                 }}
               >

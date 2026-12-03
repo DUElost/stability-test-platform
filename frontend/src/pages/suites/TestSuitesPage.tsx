@@ -22,6 +22,7 @@ import { ProjectFilterSelect } from '@/components/project/ProjectFilterSelect';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useToast } from '@/hooks/useToast';
 import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { LAYOUT, TEXT } from '@/design-system';
 import { cn } from '@/lib/utils';
 import { api, toApiError } from '@/utils/api';
@@ -36,6 +37,7 @@ function invalidateSuites(queryClient: ReturnType<typeof useQueryClient>) {
 
 export default function TestSuitesPage() {
   const navigate = useNavigate();
+  const listNavState = useListNavigationState();
   const toast = useToast();
   const queryClient = useQueryClient();
   const sessionQ = useAuthSession();
@@ -172,7 +174,7 @@ export default function TestSuitesPage() {
                   key={suite.id}
                   data-testid={`suite-row-${suite.id}`}
                   className="border-b transition-colors last:border-0 hover:bg-muted/50"
-                  onClick={() => navigate(`/test-suites/${suite.id}`)}
+                  onClick={() => navigate(`/test-suites/${suite.id}`, { state: listNavState })}
                   role="button"
                 >
                   <TableCell className="max-w-[280px] px-3 py-2.5">

@@ -25,6 +25,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { LAYOUT, TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useConfirm } from '@/hooks/useConfirm';
 import { useToast } from '@/hooks/useToast';
@@ -83,6 +84,7 @@ class PartialSaveError extends Error {
 export default function ProjectDetailPage() {
   const { projectKey = '' } = useParams<{ projectKey: string }>();
   const navigate = useNavigate();
+  const backTarget = useBackTarget('/projects');
   useDocumentTitle(`项目 ${projectKey}`);
 
   const detailQ = useQuery({
@@ -263,7 +265,7 @@ export default function ProjectDetailPage() {
               : (detailQ.error as Error)?.message || '请检查网络连接或稍后重试'
           }
           action={
-            <Button variant="outline" onClick={() => navigate('/projects')}>
+            <Button variant="outline" onClick={() => navigate(backTarget)}>
               <ArrowLeft className="h-4 w-4 mr-2" />
               返回项目列表
             </Button>
@@ -296,7 +298,7 @@ export default function ProjectDetailPage() {
       <PageHeader
         title={project.display_name}
         subtitle={project.project_key}
-        breadcrumbs={[{ label: '项目登记簿', path: '/projects' }]}
+        breadcrumbs={[{ label: '项目登记簿', path: backTarget }]}
       />
 
       {/* 头部：facet + jira + status */}

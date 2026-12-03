@@ -126,7 +126,9 @@ function HeaderSlotOutlet() {
   return <>{headerSlot}</>;
 }
 
-function renderPage(initialEntries: string[] = ['/execution/plan-runs/12']) {
+function renderPage(
+  initialEntries: Array<string | { pathname: string; state?: unknown }> = ['/execution/plan-runs/12'],
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
   });
@@ -673,6 +675,17 @@ describe('PlanRunDetailPage', () => {
     renderPage();
     fireEvent.click(await screen.findByText(/返回执行列表/));
     expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-runs');
+  });
+
+  it('preserves list filter query when navigating back via state.from', async () => {
+    renderPage([
+      {
+        pathname: '/execution/plan-runs/12',
+        state: { from: '/execution/plan-runs?project=P532AA' },
+      },
+    ]);
+    fireEvent.click(await screen.findByText(/返回执行列表/));
+    expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-runs?project=P532AA');
   });
 
   it('reruns a terminal PlanRun with the recorded device set', async () => {

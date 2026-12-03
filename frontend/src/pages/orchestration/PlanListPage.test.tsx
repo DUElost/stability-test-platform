@@ -89,7 +89,9 @@ describe('PlanListPage', () => {
     const newPlanButtons = screen.getAllByRole('button', { name: /新建 Plan/ });
     fireEvent.click(newPlanButtons[0]);
 
-    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new');
+    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new', {
+      state: { from: '/orchestration/plans' },
+    });
     await waitFor(() => expect(mocks.createPlan).not.toHaveBeenCalled());
   });
 
@@ -300,7 +302,9 @@ describe('PlanListPage grouping', () => {
     expect(screen.getByTestId('template-card-monkey')).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('template-card-monkey'));
-    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?template=monkey');
+    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?template=monkey', {
+      state: { from: '/orchestration/plans' },
+    });
   });
 
   it('navigates to clone-to-draft route when clicking clone button on a plan row (#4182)', async () => {
@@ -318,6 +322,8 @@ describe('PlanListPage grouping', () => {
     renderPage();
     await screen.findByText('线上 Monkey 计划');
     fireEvent.click(screen.getByRole('button', { name: '复制 线上 Monkey 计划 为草稿' }));
-    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?clone=77');
+    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?clone=77', {
+      state: { from: '/orchestration/plans' },
+    });
   });
 });

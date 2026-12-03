@@ -4,6 +4,7 @@ import { ArrowLeft, PanelLeft, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import PlanRunTabs from '@/components/plan-run/PlanRunTabs';
 import { useHeaderSlotSetter } from '@/contexts/HeaderSlotContext';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 
@@ -27,6 +28,7 @@ export function usePlanRunHeaderSlot({
 }: Options) {
   const navigate = useNavigate();
   const { setHeaderSlot } = useHeaderSlotSetter();
+  const backTarget = useBackTarget('/execution/plan-runs');
 
   useEffect(() => () => setHeaderSlot(null), [setHeaderSlot]);
 
@@ -49,7 +51,7 @@ export function usePlanRunHeaderSlot({
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => navigate('/execution/plan-runs')}
+          onClick={() => navigate(backTarget)}
           className="-ml-2 text-xs text-muted-foreground"
         >
           <ArrowLeft className="mr-1 h-3.5 w-3.5" /> 返回执行列表
@@ -84,6 +86,7 @@ export function usePlanRunHeaderSlot({
     runId,
     active,
     navigate,
+    backTarget,
     setHeaderSlot,
     dataUpdatedAt,
     isAnyFetching,
