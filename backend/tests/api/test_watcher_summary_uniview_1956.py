@@ -176,3 +176,132 @@ def test_dashboard_category_source_is_shared_with_risk_summary():
         'category.in_(["AEE", "VENDOR_AEE", "ANR"])',
         why="#1956 曾漏掉 UNIVIEW 的硬编码三元组不得再出现",
     )
+
+
+def test_uniview_reboot_dashboard_filters_normal_and_labels_watchdog(
+    client, auth_headers, db_session, tmp_path, monkeypatch,
+):
+    """#4346：仪表盘细分类型占比与包名榜过滤正常重启，异常重启展示 ap_watchdog_timeout。"""
+    normal_dir = tmp_path / "dev-normal" / "Reboot.103000002"
+    normal_dir.mkdir(parents=True)
+    (normal_dir / "unievent_info").write_text(
+        '{"sn":"DEV-NORM","event_count":"0"}\n'
+        '{"event_id":"103000002","event_type":"FAULT","event_name":"Boot Category"}\n'
+        '{"kick_datetime":"1970-01-01_00:06:02.276","reboot_reason":"unknow_reboot",'
+        '"reboot_reason":"Reboot into normal due to download finish"}\n'
+        '{"kick_datetime":"2026-11-28_11:30:42.529","reboot_reason":"normalboot",'
+        '"reboot_reason":"Reboot into normal"}\n',
+        encoding="utf-8",
+    )
+
+    watchdog_dir = tmp_path / "dev-watchdog" / "Reboot.103000002"
+    watchdog_dir.mkdir(parents=True)
+    (watchdog_dir / "unievent_info").write_text(
+        '{"sn":"DEV-WDG","event_count":"1"}\n'
+        '{"event_id":"103000002","event_type":"FAULT","event_name":"Boot Category"}\n'
+        '{"kick_datetime":"2026-12-02_21:02:41.333","event_options":64,'
+        '"file_path":["/data/minidump/1/"],"reboot_reason":" ap_watchdog_timeout",'
+        '"reboot_reason":"Reboot due to sysdump finish"}\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        watcher_slice_module,
+        "_resolve_dashboard_local_aee_dir",
+        lambda *, nfs_path="", artifact_uri=None: (
+            normal_dir if "dev-normal" in nfs_path else (
+                watchdog_dir if "dev-watchdog" in nfs_path else None
+            )
+        ),
+    )
+
+    host = Host(
+        id="host-reboot-dash", hostname="host-reboot-dash",
+        status="ONLINE", ip="10.9.0.2",
+        ssh_user="root", ssh_port=22, extra={},
+        last_heartbeat=_now(),
+    )
+    db_session.add(host)
+    dev = Device(
+        serial="0010NX26BE009600", host_id="host-reboot-dash", status="BUSY",
+        adb_connected=True, adb_state="device", platform="UNISOC",
+    )
+    db_session.add(dev)
+    db_session.commit()
+
+    plan = Plan(name="#4346 正常与异常重启区分")
+    db_session.add(plan)
+    db_session.commit()
+
+    run = PlanRun(
+        plan_id=plan.id, status=PlanRunStatus.RUNNING.value,
+        plan_snapshot={"plan": {"id": plan.id, "name": plan.name}, "steps": []},
+        run_type="MANUAL", triggered_by="tester",
+        started_at=_now() - timedelta(minutes=10),
+    )
+    db_session.add(run)
+    db_session.commit()
+
+    job = JobInstance(
+        plan_run_id=run.id, plan_id=plan.id,
+        device_id=dev.id, host_id=host.id,
+        status=JobStatus.COMPLETED.value,
+        pipeline_def={"lifecycle": {}},
+        started_at=_now() - timedelta(minutes=8),
+        ended_at=_now() - timedelta(minutes=1),
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    db_session.add_all([
+        JobLogSignal(
+            job_id=job.id,
+            host_id=host.id,
+            device_serial=dev.serial,
+            seq_no=1,
+            category="UNIVIEW",
+            source="reconciler",
+            path_on_device="/data/ylog/uniview_exception/Reboot.103000002",
+            detected_at=_now() - timedelta(minutes=5),
+            extra={
+                "event_type": "UNIVIEW",
+                "event_subtype": "Boot Category",
+                "aee_ts": "2026-11-28_11:30:42.529",
+                "nfs_path": str(normal_dir),
+                "entry_origin": "runtime",
+            },
+        ),
+        JobLogSignal(
+            job_id=job.id,
+            host_id=host.id,
+            device_serial=dev.serial,
+            seq_no=2,
+            category="UNIVIEW",
+            source="reconciler",
+            path_on_device="/data/ylog/uniview_exception/Reboot.103000002",
+            detected_at=_now() - timedelta(minutes=3),
+            extra={
+                "event_type": "UNIVIEW",
+                "event_subtype": "Boot Category",
+                "aee_ts": "2026-12-02_21:02:41.333",
+                "nfs_path": str(watchdog_dir),
+                "entry_origin": "runtime",
+            },
+        ),
+    ])
+    db_session.commit()
+
+    resp = client.get(
+        f"/api/v1/plan-runs/{run.id}/watcher-summary",
+        params={"time_scope": "all"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    section = resp.json()["data"]["current_run"]
+
+    assert section["total_events"] == 1, section
+    dist = {(item["group"], item["subtype"]): item["count"] for item in section["subtype_distribution"]}
+    assert dist == {("UNIVIEW", "Boot Category"): 1}, dist
+    packages = {row["package_name"]: row for row in section["package_ranking"]}
+    assert list(packages.keys()) == ["ap_watchdog_timeout"], packages
+    assert packages["ap_watchdog_timeout"]["total_count"] == 1
