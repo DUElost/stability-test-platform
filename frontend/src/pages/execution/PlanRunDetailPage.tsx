@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, AlertCircle, AlertTriangle, FileText } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PageContainer } from '@/components/layout';
@@ -44,6 +44,7 @@ import { ErrorState } from '@/components/ui/error-state';
 import { normalizeWatcherTimeScope, shouldShowDispatchGate, normalizeDispatchStateForRun } from '@/hooks/plan-run/planRunDetailUtils';
 import { usePlanRunDetailData } from '@/hooks/plan-run/usePlanRunDetailData';
 import { usePlanRunHeaderSlot } from '@/hooks/plan-run/usePlanRunHeaderSlot';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { api, loadErrorCopy } from '@/utils/api';
 import type { WatcherTimeScope } from '@/utils/api/types';
 
@@ -54,12 +55,8 @@ export default function PlanRunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
   const id = Number(runId);
   const navigate = useNavigate();
-  const location = useLocation();
   const toast = useToast();
-  const backTarget = (() => {
-    const from = (location.state as { from?: unknown } | null)?.from;
-    return typeof from === 'string' && from.startsWith('/') ? from : '/execution/plan-runs';
-  })();
+  const backTarget = useBackTarget('/execution/plan-runs');
 
   const [searchParams, setSearchParams] = useSearchParams();
   const deviceStatusFilter = (searchParams.get('status') ?? 'all') as PlanRunDeviceStatusFilter;

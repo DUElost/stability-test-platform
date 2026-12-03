@@ -36,6 +36,7 @@ import { cn } from '@/lib/utils';
 import { formatDateTimeFull, formatDurationSeconds, parseIsoToDate } from '@/utils/format';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { useToast } from '@/hooks/useToast';
 import {
   getPlanRunDisplayStatus,
@@ -138,6 +139,7 @@ function canAbortRun(run: PlanRun): boolean {
 
 export default function PlanRunListPage() {
   const navigate = useNavigate();
+  const listNavState = useListNavigationState();
   const toast = useToast();
   const qc = useQueryClient();
   const { getString, getPositiveInt, updateParams, clearParams } = useUrlFilterParams();
@@ -440,7 +442,7 @@ export default function PlanRunListPage() {
                       <ClickableRow
                         key={run.id}
                         className="border-b transition-colors last:border-0 hover:bg-muted/50"
-                        onClick={() => navigate(`/execution/plan-runs/${run.id}`)}
+                        onClick={() => navigate(`/execution/plan-runs/${run.id}`, { state: listNavState })}
                         role="button"
                       >
                         <TableCell className={cn('px-3 py-2.5 font-mono text-xs', TEXT.subtitle)}>
