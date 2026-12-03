@@ -301,7 +301,98 @@ def test_uniview_reboot_dashboard_filters_normal_and_labels_watchdog(
 
     assert section["total_events"] == 1, section
     dist = {(item["group"], item["subtype"]): item["count"] for item in section["subtype_distribution"]}
-    assert dist == {("UNIVIEW", "Boot Category"): 1}, dist
+    assert dist == {("UNIVIEW", "Reboot"): 1}, dist
     packages = {row["package_name"]: row for row in section["package_ranking"]}
     assert list(packages.keys()) == ["ap_watchdog_timeout"], packages
     assert packages["ap_watchdog_timeout"]["total_count"] == 1
+
+
+def test_uniview_assert_and_jank_dashboard_normalization(client, auth_headers, db_session):
+    """Modem Assert -> Assert/Assert；dmabuf leak (Jank.102200005) -> Jank/dmabuf leak。"""
+    host = Host(
+        id="host-uni-norm", hostname="host-uni-norm",
+        status="ONLINE", ip="10.9.0.3",
+        ssh_user="root", ssh_port=22, extra={},
+        last_heartbeat=_now(),
+    )
+    db_session.add(host)
+    dev = Device(
+        serial="DEV-NORM-1", host_id="host-uni-norm", status="BUSY",
+        adb_connected=True, adb_state="device", platform="UNISOC",
+    )
+    db_session.add(dev)
+    db_session.commit()
+
+    plan = Plan(name="UNIVIEW Assert/Jank 口径")
+    db_session.add(plan)
+    db_session.commit()
+
+    run = PlanRun(
+        plan_id=plan.id, status=PlanRunStatus.RUNNING.value,
+        plan_snapshot={"plan": {"id": plan.id, "name": plan.name}, "steps": []},
+        run_type="MANUAL", triggered_by="tester",
+        started_at=_now() - timedelta(minutes=10),
+    )
+    db_session.add(run)
+    db_session.commit()
+
+    job = JobInstance(
+        plan_run_id=run.id, plan_id=plan.id,
+        device_id=dev.id, host_id=host.id,
+        status=JobStatus.COMPLETED.value,
+        pipeline_def={"lifecycle": {}},
+        started_at=_now() - timedelta(minutes=8),
+        ended_at=_now() - timedelta(minutes=1),
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    db_session.add_all([
+        JobLogSignal(
+            job_id=job.id,
+            host_id=host.id,
+            device_serial=dev.serial,
+            seq_no=1,
+            category="UNIVIEW",
+            source="reconciler",
+            path_on_device="Assert.110000001",
+            detected_at=_now() - timedelta(minutes=5),
+            extra={
+                "event_type": "UNIVIEW",
+                "event_subtype": "Modem Assert",
+                "aee_ts": "2026-11-26_18:05:22.316",
+                "nfs_path": "/mnt/hdd/aee_events/uniview_watcher/1126/DEV-NORM-1/Assert.110000001",
+                "entry_origin": "runtime",
+            },
+        ),
+        JobLogSignal(
+            job_id=job.id,
+            host_id=host.id,
+            device_serial=dev.serial,
+            seq_no=2,
+            category="UNIVIEW",
+            source="reconciler",
+            path_on_device="Jank.102200005",
+            detected_at=_now() - timedelta(minutes=3),
+            extra={
+                "event_type": "UNIVIEW",
+                "event_subtype": "dmabuf leak",
+                "aee_ts": "2026-11-29_21:21:33.862",
+                "nfs_path": "/mnt/hdd/aee_events/uniview_watcher/1126/DEV-NORM-1/Jank.102200005",
+                "entry_origin": "runtime",
+            },
+        ),
+    ])
+    db_session.commit()
+
+    resp = client.get(
+        f"/api/v1/plan-runs/{run.id}/watcher-summary",
+        params={"time_scope": "all"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    section = resp.json()["data"]["current_run"]
+    dist = {(item["group"], item["subtype"]): item["count"] for item in section["subtype_distribution"]}
+    assert dist == {("UNIVIEW", "Assert"): 1, ("UNIVIEW", "Jank"): 1}, dist
+    packages = {row["package_name"]: row["total_count"] for row in section["package_ranking"]}
+    assert packages == {"Assert": 1, "dmabuf leak": 1}, packages

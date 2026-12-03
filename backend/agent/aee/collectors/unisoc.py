@@ -40,6 +40,8 @@ from ...contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
     UNIVIEW_INFO_LEGACY_FILENAME,
     fold_unievent_info,
+    infer_uniview_package_fallback,
+    normalize_uniview_subtype,
 )
 from ..timestamp import parse_timestamp, to_utc
 
@@ -112,14 +114,17 @@ class UnisocPlatformCollector:
             )
 
         device_ts, device_ts_raw = _device_timestamp(folded)
-        event_name = folded.get("event_name")
-        subtype = str(event_name).strip() if event_name else event_type_prefix(event_dir)
+        event_name = str(folded.get("event_name") or "").strip()
+        raw_subtype = event_name or (event_type_prefix(event_dir) or "")
+        subtype = normalize_uniview_subtype(raw_subtype, path_hint=event_dir.name)
         package = folded.get("package_name") or folded.get("proc") or folded.get("package")
-        if not package and (
-            (subtype or "").strip().lower() in {"boot category", "reboot"}
-            or "reboot." in event_dir.name.lower()
-        ):
-            package = folded.get("reboot_reason")
+        if not package:
+            package = infer_uniview_package_fallback(
+                subtype,
+                raw_subtype=raw_subtype,
+                event_name=event_name,
+                reboot_reason=str(folded.get("reboot_reason") or ""),
+            )
 
         return EventMetadata(
             event_type="UNIVIEW",

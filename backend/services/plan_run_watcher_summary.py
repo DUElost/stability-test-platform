@@ -41,6 +41,8 @@ from backend.agent.contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
     UNIVIEW_INFO_LEGACY_FILENAME,
     fold_unievent_info,
+    infer_uniview_package_fallback,
+    normalize_uniview_subtype,
 )
 from backend.agent.contracts.aee_metadata import (
     infer_aee_subtype_from_paths,
@@ -518,8 +520,14 @@ def _load_deduped_aee_events(
         )
         if is_normal_only:
             continue
-        if package_name == "unknown" and reboot_reason:
-            package_name = reboot_reason
+        if group == "UNIVIEW" and package_name == "unknown":
+            fallback_pkg = infer_uniview_package_fallback(
+                subtype,
+                raw_subtype=str(extra.get("event_subtype") or ""),
+                reboot_reason=reboot_reason or str(extra.get("reboot_reason") or ""),
+            )
+            if fallback_pkg:
+                package_name = fallback_pkg
         entry_origin = _normalize_entry_origin(extra.get("entry_origin"))
         key = _aee_event_dedup_key(
             row.id, row.category, row.path_on_device, extra,
@@ -594,8 +602,14 @@ def _load_deduped_aee_events(
         package_name = _infer_dashboard_package_name(
             extra, artifact_uri=dle.remote_path,
         )
-        if package_name == "unknown" and reboot_reason:
-            package_name = reboot_reason
+        if group == "UNIVIEW" and package_name == "unknown":
+            fallback_pkg = infer_uniview_package_fallback(
+                subtype,
+                raw_subtype=str(extra.get("event_subtype") or ""),
+                reboot_reason=reboot_reason or str(extra.get("reboot_reason") or ""),
+            )
+            if fallback_pkg:
+                package_name = fallback_pkg
         candidate = {
             "key": (
                 f"occ:{dle.occurrence_key}" if dle.occurrence_key else f"dle:{dle.id}"
@@ -716,7 +730,8 @@ def _infer_dashboard_event_group_and_subtype(
     # #1956：展锐（UNIVIEW）自成一组，且必须**先**于下面的 ANR / VENDOR 判定，
     # 否则 UNIVIEW 的 ANR 会被并进 MTK 的 AEE/ANR 桶，混平台后分不清来源。
     if category == "UNIVIEW":
-        return "UNIVIEW", subtype
+        path_hint = path_on_device or str(extra.get("nfs_path") or "") or (artifact_uri or "")
+        return "UNIVIEW", normalize_uniview_subtype(subtype, path_hint=path_hint)
     if subtype == "ANR":
         return "AEE", "ANR"
     if category == "VENDOR_AEE":
