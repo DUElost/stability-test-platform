@@ -11,6 +11,8 @@ import {
   SkipForward,
   Tags,
   Usb,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -44,6 +46,9 @@ interface DeviceBulkActionBarProps {
   /** admin：批量快捷跳过 OOBE（复用脚本库 oobe_skip） */
   canSkipOobe?: boolean;
   skipOobePending?: boolean;
+  /** admin：批量静音 / 取消静音（复用脚本库 device_silence） */
+  canSilence?: boolean;
+  silencePending?: boolean;
   /** admin：批量开启/关闭手动 USB 供网（复用 setup_network / teardown_network） */
   canUsbNet?: boolean;
   usbNetPending?: boolean;
@@ -57,6 +62,8 @@ interface DeviceBulkActionBarProps {
   onSwipeTrailOn?: () => void;
   onSwipeTrailOff?: () => void;
   onSkipOobe?: () => void;
+  onSilenceOn?: () => void;
+  onSilenceOff?: () => void;
   onUsbNetEnable?: () => void;
   onUsbNetDisable?: () => void;
   onRetire?: () => void;
@@ -88,6 +95,8 @@ export default function DeviceBulkActionBar({
   swipeTrailPending = false,
   canSkipOobe = false,
   skipOobePending = false,
+  canSilence = false,
+  silencePending = false,
   canUsbNet = false,
   usbNetPending = false,
   canRetire = false,
@@ -99,6 +108,8 @@ export default function DeviceBulkActionBar({
   onSwipeTrailOn = () => {},
   onSwipeTrailOff = () => {},
   onSkipOobe = () => {},
+  onSilenceOn = () => {},
+  onSilenceOff = () => {},
   onUsbNetEnable = () => {},
   onUsbNetDisable = () => {},
   onRetire = () => {},
@@ -292,6 +303,30 @@ export default function DeviceBulkActionBar({
                   >
                     <SkipForward className="h-3.5 w-3.5 text-muted-foreground" />
                     {skipOobePending ? '跳过中…' : '快捷跳过OOBE'}
+                  </DropdownMenuItem>
+                </>
+              )}
+
+              {canSilence && (
+                <>
+                  {!canSwipeTrail && !canSkipOobe && <DropdownMenuSeparator />}
+                  <DropdownMenuItem
+                    data-testid="device-bulk-silence-on"
+                    disabled={silencePending || writeLimitExceeded}
+                    onSelect={onSilenceOn}
+                    className="gap-2 text-xs"
+                  >
+                    <VolumeX className="h-3.5 w-3.5 text-muted-foreground" />
+                    {silencePending ? '处理中…' : '设备静音'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    data-testid="device-bulk-silence-off"
+                    disabled={silencePending || writeLimitExceeded}
+                    onSelect={onSilenceOff}
+                    className="gap-2 text-xs"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-muted-foreground" />
+                    {silencePending ? '处理中…' : '取消静音'}
                   </DropdownMenuItem>
                 </>
               )}

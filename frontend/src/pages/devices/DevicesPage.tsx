@@ -719,6 +719,23 @@ export default function DevicesPage() {
     },
   });
 
+  const silenceMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      api.devices.bulkSilence(effectiveSelectedIds, enabled),
+    onSuccess: (result) => {
+      const verb = result.enabled ? '静音' : '取消静音';
+      const summary = `设备${verb}（v${result.script_version}）：成功 ${result.ok} · 失败 ${result.failed} · 跳过 ${result.skipped}`;
+      if (result.failed > 0 || result.ok === 0) {
+        toast.error(summary);
+      } else {
+        toast.success(summary);
+      }
+    },
+    onError: (error: unknown) => {
+      toast.error(`设备静音下发失败: ${toApiError(error).message}`);
+    },
+  });
+
   const [usbNetResult, setUsbNetResult] = useState<BulkUsbNetResult | null>(null);
 
   const usbNetMutation = useMutation({
@@ -1098,6 +1115,8 @@ export default function DevicesPage() {
         swipeTrailPending={swipeTrailMutation.isPending}
         canSkipOobe={isAdmin}
         skipOobePending={skipOobeMutation.isPending}
+        canSilence={isAdmin}
+        silencePending={silenceMutation.isPending}
         canUsbNet={isAdmin}
         usbNetPending={usbNetMutation.isPending}
         canRetire={isAdmin}
@@ -1109,6 +1128,8 @@ export default function DevicesPage() {
         onSwipeTrailOn={() => swipeTrailMutation.mutate(true)}
         onSwipeTrailOff={() => swipeTrailMutation.mutate(false)}
         onSkipOobe={() => skipOobeMutation.mutate()}
+        onSilenceOn={() => silenceMutation.mutate(true)}
+        onSilenceOff={() => silenceMutation.mutate(false)}
         onUsbNetEnable={() => usbNetMutation.mutate('enable')}
         onUsbNetDisable={() => usbNetMutation.mutate('disable')}
         onRetire={() => setRetireDialog({ open: true, mode: 'retire' })}
