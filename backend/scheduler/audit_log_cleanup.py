@@ -93,6 +93,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "bulk_assign_project_models",
     "bulk_skip_oobe",
     "bulk_swipe_trail",
+    "bulk_usb_net",  # B13-S2 #4212 设备页批量开关 USB 供网；business 90d
     "clear_device_intent",  # #3159 host 设备面意图位清除；与 retire/unretire_host 同族
     "compat_rerun_purge",  # B8 U5 #4045 人工确认回收动作；与 trigger 同族，business 90d
     "compat_rerun_supply_request",  # #4080 本地原件异步供给登记；与 trigger 同族，business 90d

@@ -52,6 +52,10 @@ from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance
+from backend.models.network_session import (
+    ACTIVE_NETWORK_SESSION_STATUSES,
+    DeviceNetworkSession,
+)
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
@@ -93,6 +97,7 @@ BULK_ACTION_MAX_LIMITS: Dict[str, Optional[int]] = {
     "assign_project": DEVICE_BULK_WRITE_MAX_IDS,
     "swipe_trail": DEVICE_BULK_WRITE_MAX_IDS,
     "skip_oobe": DEVICE_BULK_WRITE_MAX_IDS,
+    "usb_net": DEVICE_BULK_WRITE_MAX_IDS,
     "retire": DEVICE_BULK_WRITE_MAX_IDS,
     "unretire": DEVICE_BULK_WRITE_MAX_IDS,
     "copy": None,
@@ -1029,12 +1034,58 @@ def _apply_active_lease_fields(
     out.active_lease_reason = active_lease[1]
 
 
+def fetch_active_network_fields(
+    db: Session,
+    device_ids: Sequence[int],
+) -> Dict[int, Tuple[Optional[str], Optional[str], Optional[str]]]:
+    """批量读取设备当前未释放网络会话的 ``(resource_type, status, source)``（单次查询）。"""
+    ids = [int(device_id) for device_id in device_ids if device_id is not None]
+    if not ids:
+        return {}
+    rows = (
+        db.query(
+            DeviceNetworkSession.device_id,
+            DeviceNetworkSession.resource_type,
+            DeviceNetworkSession.status,
+            DeviceNetworkSession.source,
+        )
+        .filter(
+            DeviceNetworkSession.device_id.in_(ids),
+            DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
+        )
+        .all()
+    )
+    return {
+        int(row.device_id): (
+            str(row.resource_type) if row.resource_type is not None else None,
+            str(row.status) if row.status is not None else None,
+            str(row.source) if row.source is not None else None,
+        )
+        for row in rows
+    }
+
+
+def _apply_active_network_fields(
+    out: DeviceOut | DeviceListItemOut,
+    active_network: Optional[Tuple[Optional[str], Optional[str], Optional[str]]],
+) -> None:
+    if active_network is None:
+        out.active_network_type = None
+        out.active_network_status = None
+        out.active_network_source = None
+        return
+    out.active_network_type = active_network[0]
+    out.active_network_status = active_network[1]
+    out.active_network_source = active_network[2]
+
+
 def serialize_device_list_item(
     device: Device,
     model_to_project: Dict[str, Tuple[int, str]],
     *,
     now: datetime,
     active_lease: Optional[Tuple[Optional[str], Optional[str]]] = None,
+    active_network: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None,
 ) -> DeviceListItemOut:
     """只读构造有界设备列表 DTO（不含无界 ``extra``，附带预关联 ``host_name``）。"""
     eff_status = effective_device_status(device, device.host, now=now)
@@ -1051,6 +1102,7 @@ def serialize_device_list_item(
     else:
         out.host_name = None
     _apply_active_lease_fields(out, active_lease)
+    _apply_active_network_fields(out, active_network)
     return out
 
 
@@ -1060,6 +1112,7 @@ def serialize_device_full_readonly(
     *,
     now: datetime,
     active_lease: Optional[Tuple[Optional[str], Optional[str]]] = None,
+    active_network: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None,
 ) -> DeviceOut:
     """只读构造完整 ``DeviceOut``（供旧版列表与单机详情共用）。"""
     eff_status = effective_device_status(device, device.host, now=now)
@@ -1072,4 +1125,5 @@ def serialize_device_full_readonly(
     out.attribution_source = "mapped" if (device.model and entry is not None) else "unmapped"
     out.usb_presence = usb_presence_for(device.host, device.serial, now=now)
     _apply_active_lease_fields(out, active_lease)
+    _apply_active_network_fields(out, active_network)
     return out

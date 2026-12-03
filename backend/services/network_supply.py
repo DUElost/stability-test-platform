@@ -608,6 +608,7 @@ def finalize_manual_usbnet_enable_sync(
     host_id: str,
     generation: int,
     success: bool,
+    rollback_clean: bool = False,
     assigned_ip: str | None = None,
     prior_network_snapshot: Mapping[str, Any] | None = None,
     error_message: str | None = None,
@@ -640,15 +641,22 @@ def finalize_manual_usbnet_enable_sync(
             session.prior_network_snapshot = snap
         session.updated_at = now
     else:
+        if error_message:
+            snap = dict(session.prior_network_snapshot or {})
+            snap["_last_enable_error"] = str(error_message)[:500]
+            session.prior_network_snapshot = snap
         if session.status == "PROVISIONING":
-            session.status = "RELEASED"
-            session.release_reason = "manual_released"
-            session.released_at = now
+            if rollback_clean:
+                session.status = "RELEASED"
+                session.release_reason = "manual_released"
+                session.released_at = now
+            else:
+                # Timeout / disconnect / unverified rollback: keep RELEASING so
+                # pending_manual_network_releases cleans up or escalates to debt.
+                session.status = "RELEASING"
+                session.release_reason = None
+                session.released_at = None
             session.updated_at = now
-            if error_message:
-                snap = dict(session.prior_network_snapshot or {})
-                snap["_last_enable_error"] = str(error_message)[:500]
-                session.prior_network_snapshot = snap
     db.commit()
     device = db.get(Device, session.device_id)
     pool = db.get(ResourcePool, session.resource_pool_id) if session.resource_pool_id is not None else None

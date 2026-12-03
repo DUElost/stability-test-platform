@@ -210,6 +210,7 @@ def test_setup_network_egress_failure_rolls_back_and_never_reports_active(monkey
     out = json.loads(capsys.readouterr().out)
     assert out["success"] is False
     assert "dns probe failed" in out["error_message"]
+    assert out["metrics"]["rollback_clean"] is True
     assert rollback_calls
     assert "usbnet-detach" in order
     # Ledger remains RELEASING (never deleted until control plane confirms closure)
