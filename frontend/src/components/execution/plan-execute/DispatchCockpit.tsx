@@ -319,7 +319,12 @@ export function DispatchCockpit({
         <div className="rounded-lg border bg-card px-3 py-2.5" data-testid="network-supply-selector">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className={cn('text-xs font-medium', TEXT.subtitle)}>
-                网络供给{networkRequirements?.setupRequired ? '（必选）' : '（选填）'}
+                网络供给
+                {networkRequirements?.setupRequired && !networkRequirements.allowsPoollessUsbnet
+                  ? '（必选 WiFi 池）'
+                  : networkRequirements?.autoPoollessUsbnet
+                    ? '（USB 直连自动供网）'
+                    : '（选填）'}
               </div>
               {networkRequirements?.hasNetworkSteps && !networkRequirements.conflictReason ? (
                 <div className={cn('text-[11px]', TEXT.subtitle)}>
@@ -335,7 +340,11 @@ export function DispatchCockpit({
               ) : null}
             </div>
             <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
-              仅本次执行生效。选择网络供给池后，设备会在初始化阶段按池类型（WiFi 或 USB 反向供网）建立连接；不选则跳过（若 Plan 声明 required=true 则必须选择）。
+              {networkRequirements?.autoPoollessUsbnet
+                ? '仅本次执行生效。含 setup_network 的 Plan 无需为 USB 供网建池或选池，平台自动开启并安排收尾（已手动开网设备会复用并在结束后保留）；如需改走 WiFi，请在下方选择 WiFi 供给池。'
+                : networkRequirements?.allowsPoollessUsbnet
+                  ? '仅本次执行生效。当前 Plan 的 setup_network 为可选配置（未固定 usb_net 且 required=false），选择「不连接（默认）」时本次将跳过新建连接（已手动开网设备会复用并保留）；若需每次执行自动开启 USB 直连供网，请在 Plan 中将 setup_network 设为 required_type="usb_net" 或 required=true；若需走 WiFi，请在下方选择 WiFi 供给池。'
+                  : '仅本次执行生效。选择 WiFi 供给池后，设备会在初始化阶段按池配置接入 WiFi；不选则跳过（若 Plan 强制要求 WiFi 供给则必须选择）。'}
             </p>
             {networkRequirements?.conflictReason ? (
               <div
@@ -355,7 +364,11 @@ export function DispatchCockpit({
                       checked={wifiPoolId == null}
                       onChange={() => onWifiPoolChange(null)}
                     />
-                    <span>不连接（默认）</span>
+                    <span>
+                      {networkRequirements?.autoPoollessUsbnet
+                        ? 'USB 反向供网（直连 · 宿主自动供网，无需选池）（默认）'
+                        : '不连接（默认）'}
+                    </span>
                   </label>
                   {wifiPools.map((pool) => {
                     const egress = poolEgressOf(pool.config);
@@ -390,10 +403,9 @@ export function DispatchCockpit({
                     );
                   })}
                 </div>
-                {wifiPools.length === 0 ? (
+                {wifiPools.length === 0 && networkRequirements?.requiredType !== 'usb_net' ? (
                   <p className={cn('mt-2 text-[11px]', TEXT.subtitle)}>
-                    尚未配置符合当前 Plan 约束的网络供给池。需要供网时，请先在「网络供给」页添加相应池
-                    （WiFi 或 USB 反向供网）。
+                    尚未配置符合当前 Plan 约束的网络供给池。需要 WiFi 供网时，请先在「网络供给」页添加 WiFi 资源池。
                   </p>
                 ) : null}
               </>

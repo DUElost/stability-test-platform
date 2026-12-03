@@ -14,6 +14,10 @@ export interface PlanNetworkRequirements {
   /** Query value for /api/v1/resource-pools/available (`required_egress`) when narrowed to one egress. */
   requiredEgress: RequiredNetworkEgress | null;
   setupRequired: boolean;
+  /** True when poolless usb_net(direct) satisfies the Plan's setup_network steps. */
+  allowsPoollessUsbnet: boolean;
+  /** True when omitting network_pool_id runs poolless usb_net(direct) automatically. */
+  autoPoollessUsbnet: boolean;
   conflictReason: string | null;
 }
 
@@ -34,6 +38,8 @@ export function analyzePlanNetworkRequirements(
       requiredType: null,
       requiredEgress: null,
       setupRequired: false,
+      allowsPoollessUsbnet: false,
+      autoPoollessUsbnet: false,
       conflictReason: null,
     };
   }
@@ -99,6 +105,8 @@ export function analyzePlanNetworkRequirements(
       requiredType: null,
       requiredEgress: null,
       setupRequired: false,
+      allowsPoollessUsbnet: false,
+      autoPoollessUsbnet: false,
       conflictReason: null,
     };
   }
@@ -116,6 +124,15 @@ export function analyzePlanNetworkRequirements(
     }
   }
 
+  const allowsPoollessUsbnet =
+    hasSetupNetwork &&
+    !isLegacyOnly &&
+    !conflictReason &&
+    types.includes('usb_net') &&
+    egresses.includes('direct');
+  const autoPoollessUsbnet =
+    allowsPoollessUsbnet && (setupRequired || (types.length === 1 && types[0] === 'usb_net'));
+
   return {
     hasNetworkSteps: true,
     hasSetupNetwork,
@@ -125,6 +142,8 @@ export function analyzePlanNetworkRequirements(
     requiredType: types.length === 1 ? types[0] : null,
     requiredEgress: egresses.length === 1 ? egresses[0] : null,
     setupRequired,
+    allowsPoollessUsbnet,
+    autoPoollessUsbnet,
     conflictReason,
   };
 }

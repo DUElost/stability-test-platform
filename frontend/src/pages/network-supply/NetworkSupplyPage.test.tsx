@@ -88,7 +88,7 @@ describe('NetworkSupplyPage（ADR-0066 D7）', () => {
     mocks.createPool.mockResolvedValue({ id: 1 });
     renderPage();
 
-    fireEvent.click(await screen.findByRole('button', { name: /新增供给池/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /新增 WiFi 供给池/ }));
 
     const fill = (el: HTMLElement, value: string) => {
       const setter = Object.getOwnPropertyDescriptor(
@@ -113,31 +113,30 @@ describe('NetworkSupplyPage（ADR-0066 D7）', () => {
     });
   });
 
-  it('支持创建 usb_net 池并在 Phase 1 禁用 usb_net + vpn', async () => {
-    mocks.listLoads.mockResolvedValue([]);
-    mocks.createPool.mockResolvedValue({ id: 2 });
+  it('不再允许新建 usb_net 资源池且在会话视图移除独立手动开启弹窗、改为引导前往物理设备页（B13-S3）', async () => {
+    mocks.listLoads.mockResolvedValue([
+      {
+        id: 9,
+        name: 'Legacy-USB-Pool',
+        resource_type: 'usb_net',
+        max_concurrent_devices: 4,
+        current_devices: 0,
+        host_group: null,
+        is_active: true,
+        config: { egress: 'direct', bridge_name: 'br-stpusb-dir', subnet_cidr: '10.200.0.0/22' },
+      },
+    ]);
     renderPage();
 
-    fireEvent.click(await screen.findByRole('button', { name: /新增供给池/ }));
-    fireEvent.click(screen.getByLabelText('USB 反向供网'));
+    fireEvent.click(await screen.findByRole('button', { name: /新增 WiFi 供给池/ }));
+    expect(screen.queryByLabelText('USB 反向供网')).not.toBeInTheDocument();
+    expect(screen.getByText('历史只读')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '编辑 Legacy-USB-Pool' })).not.toBeInTheDocument();
 
-    const vpnRadio = screen.getByLabelText(/VPN 出口/) as HTMLInputElement;
-    expect(vpnRadio).toBeDisabled();
-
-    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'USB Direct Pool' } });
-    fireEvent.click(screen.getByRole('button', { name: '创建' }));
-
-    await waitFor(() => expect(mocks.createPool).toHaveBeenCalled());
-    expect(mocks.createPool.mock.calls[0][0]).toMatchObject({
-      name: 'USB Direct Pool',
-      resource_type: 'usb_net',
-      config: {
-        egress: 'direct',
-        bridge_name: 'br-stpusb-dir',
-        subnet_cidr: '10.200.0.0/22',
-        max_devices_per_host: 4,
-      },
-    });
+    fireEvent.click(screen.getByRole('tab', { name: /已启用供网设备/ }));
+    expect(screen.queryByRole('button', { name: /手动开启调试供网/ })).not.toBeInTheDocument();
+    const devicesLink = await screen.findByRole('link', { name: /前往物理设备页批量开启 USB 供网/ });
+    expect(devicesLink).toHaveAttribute('href', '/devices');
   });
 
   it('受管会话视图明示排除口径，展示 legacy_path/RELEASE_FAILED 与专用审计放行', async () => {
@@ -174,7 +173,7 @@ describe('NetworkSupplyPage（ADR-0066 D7）', () => {
         assigned_ip: '10.200.0.12',
         usb_devpath: '1-2.3',
         created_by: 'admin',
-        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        expires_at: null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
         released_at: null,
