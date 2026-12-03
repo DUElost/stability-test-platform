@@ -37,7 +37,7 @@ from backend.api.schemas.plan_run import (
     WatcherSignalLinkStatsOut,
     WatcherSummaryOut,
 )
-from backend.agent.aee.collectors.unisoc import (
+from backend.agent.contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
     UNIVIEW_INFO_LEGACY_FILENAME,
     fold_unievent_info,
