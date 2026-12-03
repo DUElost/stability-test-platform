@@ -21,6 +21,8 @@ _GENERIC_REBOOT_REASONS = frozenset((
 _NORMAL_REBOOT_EXACT = frozenset((
     _NORMALBOOT,
     "normal",
+    "10s_reset",
+    "7s reset",
     "userrequested",
     "reboot,userrequested",
     "shutdown",
@@ -162,3 +164,34 @@ def fold_unievent_info(text: str) -> dict[str, Any]:
     folded: dict[str, Any] = dict(meta)
     folded.update({k: v for k, v in last.items() if v not in (None, "")})
     return folded
+
+
+def normalize_uniview_subtype(raw_subtype: str, *, path_hint: str = "") -> str:
+    """将 uniview 事件子类型归一为类型名（Reboot / Assert / Jank 等）。"""
+    raw = (raw_subtype or "").strip()
+    low = raw.lower()
+    path_low = (path_hint or "").lower()
+    if low in {"boot category", "reboot"} or "reboot." in path_low:
+        return "Reboot"
+    if low in {"modem assert", "assert"} or "assert." in path_low:
+        return "Assert"
+    if low in {"dmabuf leak", "jank", "focus timeout"} or "jank." in path_low:
+        return "Jank"
+    return raw
+
+
+def infer_uniview_package_fallback(
+    subtype: str,
+    *,
+    raw_subtype: str = "",
+    event_name: str = "",
+    reboot_reason: str = "",
+) -> str | None:
+    """当 UNIVIEW 事件无用户态包名/进程名时，按类型回填可读标识。"""
+    if subtype == "Reboot":
+        return (reboot_reason or "").strip() or None
+    if subtype == "Assert":
+        return "Assert"
+    if subtype == "Jank":
+        return (event_name or raw_subtype or "").strip() or "Jank"
+    return None
