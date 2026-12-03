@@ -25,6 +25,25 @@ def _proc(rc: int = 0, stdout: str = "", stderr: str = ""):
     return SimpleNamespace(returncode=rc, stdout=stdout, stderr=stderr)
 
 
+def _patch_advancing_clock(monkeypatch, mod, *, start: float = 1_000_000.0):
+    """Replace mod.time.sleep/time so sleep advances a fake clock (no wall wait).
+
+    同构自 `test_powercycle_scripts.py`（#3202 守卫：sleep 换 no-op 却不推进时钟
+    = 等待环靠真墙钟判 deadline 的忙等形态）。
+    """
+    state = {"now": start}
+
+    def fake_time() -> float:
+        return state["now"]
+
+    def fake_sleep(seconds: float) -> None:
+        state["now"] += float(seconds)
+
+    monkeypatch.setattr(mod.time, "time", fake_time)
+    monkeypatch.setattr(mod.time, "sleep", fake_sleep)
+    return state
+
+
 @pytest.fixture
 def env_serial(monkeypatch):
     monkeypatch.setenv("STP_DEVICE_SERIAL", "SERIAL1")
@@ -118,7 +137,7 @@ def test_volume_verify_failure(monkeypatch, env_serial, capsys):
         return _proc(0, "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.time, "sleep", lambda *_a, **_k: None)
+    _patch_advancing_clock(monkeypatch, mod)
     assert mod.main() == 1
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["success"] is False
