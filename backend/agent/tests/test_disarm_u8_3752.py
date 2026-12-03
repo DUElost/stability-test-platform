@@ -438,9 +438,11 @@ def test_registry_contains_exactly_four_planner_confirmed_combinations():
     from backend.agent.contracts.device_return import ONBOARDED
     from backend.agent.tests.disarm_real_combinations_3752 import APK, PACKAGE
     combos = ONBOARDED["power-cycle"]["verified_device_classes"]
-    assert len(combos) == 4
-    assert {(c["model"], c["permission_model"]) for c in combos} == set(COMBINATIONS)
-    for combo in combos:
+    assert len(combos) == 6
+    mtk_108 = [c for c in combos if c["platform"] == "MTK" and c["script_version"] == "1.0.8"]
+    assert len(mtk_108) == 4
+    assert {(c["model"], c["permission_model"]) for c in mtk_108} == set(COMBINATIONS)
+    for combo in mtk_108:
         assert combo["platform"] == "MTK"
         assert combo["autotesttool_apk_sha256"] == APK[combo["model"]]
         assert combo["package_sha256"] == PACKAGE
@@ -449,6 +451,21 @@ def test_registry_contains_exactly_four_planner_confirmed_combinations():
         assert "6312583571" in combo["report_ref"][0]
         assert combo["report_ref"][1].endswith("2026-10-21-b6-u5-realdevice-108.md")
         assert "6320738260" in combo["report_ref"][2]
+    mtk_1012 = [c for c in combos if c["platform"] == "MTK" and c["script_version"] == "1.0.12"]
+    assert len(mtk_1012) == 1
+    lx3_root = mtk_1012[0]
+    assert lx3_root["model"] == "MLD_LX3" and lx3_root["permission_model"] == "root"
+    assert lx3_root["autotesttool_apk_sha256"] == APK["MLD_LX3"]
+    assert lx3_root["package_sha256"] == "038c47371010b945d0e4aa0e1849c1fa868086e66a858caf05e66d4456d05100"
+    assert "pull/4290" in lx3_root["report_ref"][0]
+    unisoc_combos = [c for c in combos if c["platform"] == "UNISOC"]
+    assert len(unisoc_combos) == 1
+    p532aa = unisoc_combos[0]
+    assert p532aa["model"] == "P532AA" and p532aa["permission_model"] == "root"
+    assert p532aa["script_name"] == "powercycle_disarm" and p532aa["script_version"] == "1.0.12"
+    assert p532aa["autotesttool_apk_sha256"] == "e88d013db3276b11ffff58fb64ac20f7592ec283a610bc329215fa7f45c9e7ef"
+    assert p532aa["package_sha256"] == "038c47371010b945d0e4aa0e1849c1fa868086e66a858caf05e66d4456d05100"
+    assert "issuecomment-7303094421" in p532aa["report_ref"][0]
 
 
 @pytest.mark.parametrize("wall", [None, 0, -1, True, "660"])

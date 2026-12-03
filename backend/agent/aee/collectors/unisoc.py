@@ -49,6 +49,45 @@ UNIVIEW_INFO_FILENAME = "unievent_info"
 UNIVIEW_INFO_LEGACY_FILENAME = "unievent_info.json"
 
 _NORMALBOOT = "normalboot"
+_GENERIC_REBOOT_REASONS = frozenset((
+    "unknow_reboot",
+    "unknown_reboot",
+    "reboot due to sysdump finish",
+))
+_NORMAL_REBOOT_EXACT = frozenset((
+    _NORMALBOOT,
+    "normal",
+    "userrequested",
+    "reboot,userrequested",
+    "shutdown",
+    "poweroff",
+    "bootloader",
+    "recovery",
+    "fastboot",
+))
+_ABNORMAL_REBOOT_KEYWORDS = (
+    "ap_watchdog",
+    "watchdog",
+    "kernel_crash",
+    "panic",
+    "sysdump",
+    "minidump",
+    "ramdump",
+    "hardlockup",
+    "softlockup",
+    "hung",
+    "crash",
+    "exception",
+    "tz_crash",
+    "modem_crash",
+    "wcn_crash",
+    "fatal",
+    "abort",
+    "thermal",
+    "ocp",
+    "uvlo",
+    "smpl",
+)
 #: B 类行（事件元数据）的判别键
 _EVENT_META_KEYS = ("event_id", "event_name", "event_type", "event_level")
 #: C 类行（事件发生）的判别键；Reboot 类只有 reboot_reason + kick_datetime。
@@ -64,11 +103,70 @@ def event_type_prefix(event_dir: Path) -> Optional[str]:
     return prefix or None
 
 
+def _pick_primary_reboot_reason(reasons: list[str]) -> str:
+    """从重复 reboot_reason 键中选取主因，避免被结尾通用提示覆盖。"""
+    cleaned = [r.strip() for r in reasons if isinstance(r, str) and r.strip()]
+    if not cleaned:
+        return ""
+    for r in cleaned:
+        low = r.lower()
+        if low not in _GENERIC_REBOOT_REASONS and not low.startswith("reboot into normal"):
+            return r
+    for r in cleaned:
+        if r.lower().startswith("reboot into normal"):
+            return r
+    return cleaned[0]
+
+
+def _parse_uniview_json(raw: str) -> Any:
+    """解析单段 JSON，保留重复出现的 reboot_reason 键。"""
+    reboot_reasons: list[str] = []
+
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k == "reboot_reason" and isinstance(v, str):
+                s = v.strip()
+                if s:
+                    reboot_reasons.append(s)
+            obj[k] = v
+        return obj
+
+    obj = json.loads(raw, object_pairs_hook=_hook)
+    if isinstance(obj, dict) and reboot_reasons:
+        obj["reboot_reason"] = _pick_primary_reboot_reason(reboot_reasons)
+        if len(reboot_reasons) > 1:
+            obj["reboot_reasons"] = reboot_reasons
+    return obj
+
+
+def _is_normal_reboot_event(obj: dict[str, Any]) -> bool:
+    """区分正常重启与异常重启（存在异常信号时保留，明确正常重启时过滤）。"""
+    reasons = list(obj.get("reboot_reasons") or [])
+    if obj.get("reboot_reason"):
+        reasons.append(obj["reboot_reason"])
+    for r in reasons:
+        low = str(r).strip().lower()
+        if any(kw in low for kw in _ABNORMAL_REBOOT_KEYWORDS):
+            return False
+    file_paths = obj.get("file_path") or []
+    if isinstance(file_paths, str):
+        file_paths = [file_paths]
+    for fp in file_paths:
+        if any(kw in str(fp).lower() for kw in ("minidump", "sysdump", "ramdump")):
+            return False
+    for r in reasons:
+        low = str(r).strip().lower()
+        if low in _NORMAL_REBOOT_EXACT or low.startswith("reboot into normal"):
+            return True
+    return False
+
+
 def fold_unievent_info(text: str) -> dict[str, Any]:
     """把 ``unievent_info``（JSONL）折叠成**一条事件**。
 
     返回 ``{}`` 表示"没有可上报的事件"：没有发生键行（设备头行 / 仅元数据行 /
-    空文件 / 截断），或发生行**全部**是 normalboot。
+    空文件 / 截断），或发生行**全部**是 normalboot / 正常重启。
 
     行分类见模块 docstring；非 JSON 行与非 dict 行静默跳过（设备文件可能被截断，
     半个 JSON 行不应让整条采集失败）。
@@ -82,8 +180,8 @@ def fold_unievent_info(text: str) -> dict[str, Any]:
                 meta[key] = obj[key]
         if not any(k in obj for k in _OCCURRENCE_KEYS):
             return  # 设备头行 / 仅元数据行：都不是事件发生行（toolkit 同口径）
-        if obj.get("reboot_reason") == _NORMALBOOT:
-            return  # 正常开机：不是异常
+        if _is_normal_reboot_event(obj):
+            return  # 正常重启：不是异常
         occurrences.append(obj)
 
     for line in text.splitlines():
@@ -91,7 +189,7 @@ def fold_unievent_info(text: str) -> dict[str, Any]:
         if not line.startswith("{"):
             continue
         try:
-            obj = json.loads(line)
+            obj = _parse_uniview_json(line)
         except ValueError:
             continue
         if isinstance(obj, dict):
@@ -100,7 +198,7 @@ def fold_unievent_info(text: str) -> dict[str, Any]:
     if not occurrences:
         # 单对象（非 JSONL）的兼容形态：整文解析一次
         try:
-            whole = json.loads(text)
+            whole = _parse_uniview_json(text)
         except ValueError:
             whole = None
         if isinstance(whole, dict):

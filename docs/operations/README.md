@@ -33,6 +33,7 @@
 | [`memleak-monitor-fleet-ops.md`](./memleak-monitor-fleet-ops.md) | 内存泄漏监测工具（automation-toolkit）在 Agent 主机上的批量下发、窗口收口与只读巡检 SOP；含 2026-11-16 至 11-19 机队实证与远程取数的 16 条坑（判据仍以模块 readme 为权威） |
 | [`honor-flash-runbook.md`](./honor-flash-runbook.md) | Honor 刷机：固件上架（manifest/latest.json）、MLD 刷机 Plan、单台验证与放量 |
 | [`powercycle-chain-disarm-runbook.md`](./powercycle-chain-disarm-runbook.md) | 开关机专项设备归还排障：按 §1 读取归还证据、排查清偿与组合核验，执行人工放行及后续 init 检查 |
+| [`powercycle-apk-unexpected-poweroff-triage.md`](./powercycle-apk-unexpected-poweroff-triage.md) | APK 开关机专项设备冷关机失联与人工开机不续跑：三类分型对照、重启掉电/`powercycle_check` 盲区/`AutoTestTool` 机制拆解、只读取证与集中放行 SOP、模板加固与选型 |
 | [`zte-v537a-powercycle-apk-debugging.md`](./zte-v537a-powercycle-apk-debugging.md) | 中兴 V537A 项目自动化测试专项排障与适配手册（ROM 平台签名对齐、ZTE MyOS 自启动拦截、NFC Empty tag 焦点抢占排障及自愈 SOP） |
 | [`07-execution-protocol.md` §9](../design/07-execution-protocol.md#9-b6-执行与设备归还) | 执行与设备归还协议：disarm_results、有界保护、统一核验、欠账生命周期、init 检查及版本交错兼容 |
 | [`linux-agent-ansible-runbook.md`](../linux-agent-ansible-runbook.md) | Ansible 批量 |

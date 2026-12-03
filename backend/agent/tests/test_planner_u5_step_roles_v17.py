@@ -156,7 +156,7 @@ class TestValidateOnboardedTeardownShape:
             {
                 "step_key": "td_d",
                 "script_name": "powercycle_disarm",
-                "script_version": "1.0.8",
+                "script_version": "1.0.12",
                 "stage": "teardown",
                 "enabled": True,
             },

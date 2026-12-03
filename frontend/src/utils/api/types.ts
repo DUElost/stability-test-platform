@@ -2894,6 +2894,8 @@ export interface DeviceMatrixItem {
   pending_claim_remaining_seconds?: number | null;
   /** Absolute server-derived claim deadline, preferred over frontend SLA math. */
   pending_claim_deadline_at?: string | null;
+  /** ADR-0069 D4.1 / #4276 U4：PENDING 排队子原因（如 "flash_lane"）。 */
+  pending_reason?: 'flash_lane' | string | null;
   /** Absolute server-derived RUNNING heartbeat/stall deadline. */
   heartbeat_deadline_at?: string | null;
   /** Authoritative backend projection; avoids duplicating timeout policy. */

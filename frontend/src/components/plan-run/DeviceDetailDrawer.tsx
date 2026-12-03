@@ -314,6 +314,14 @@ function DeviceDetailDrawerInner({
               size="sm"
               spin={execStatus === 'running'}
             />
+            {execStatus === 'pending' && device.pending_reason === 'flash_lane' && (
+              <span
+                className={cn('text-xs font-semibold', TEXT.subtitle)}
+                data-testid="device-drawer-pending-reason"
+              >
+                · 等待刷机通道
+              </span>
+            )}
             {execStatus === 'finishing' && finishingKindLabel(device.finishing_kind) && (
               <span
                 className={cn('text-xs font-semibold', TEXT.subtitle)}
@@ -397,7 +405,9 @@ function DeviceDetailDrawerInner({
               ...(device.grace_remaining_seconds != null
                 ? [['Grace 剩余', `${device.grace_remaining_seconds}s`, false] as KvRow]
                 : []),
-              ...(device.pending_claim_remaining_seconds != null
+              ...(execStatus === 'pending' && device.pending_reason === 'flash_lane'
+                ? [['排队状态', '等待刷机通道', false] as KvRow]
+                : device.pending_claim_remaining_seconds != null
                 ? [['认领 SLA 剩余', `${device.pending_claim_remaining_seconds}s`, false] as KvRow]
                 : []),
               ...(execStatus === 'finishing' && finishingKindLabel(device.finishing_kind)

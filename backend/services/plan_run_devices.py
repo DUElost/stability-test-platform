@@ -49,6 +49,7 @@ from backend.agent.contracts.finishing_guard import (
     finishing_kind_of,
     is_clock_regressed,
 )
+from backend.agent.contracts.vbus_flash import is_flash_lane_pipeline
 from backend.core.job_timeout_config import (
     DISPATCHED_TIMEOUT_SECONDS,
     EXECUTING_DISARM,
@@ -907,6 +908,15 @@ def pending_claim_deadline(j: JobInstance) -> Optional[datetime]:
     return base + timedelta(seconds=DISPATCHED_TIMEOUT_SECONDS)
 
 
+def pending_reason_for_job(j: Any) -> Optional[str]:
+    """PENDING 排队子原因投影（ADR-0069 D4.1 / #4276 U4）：刷机通道排队返回 ``'flash_lane'``。"""
+    if getattr(j, "status", None) != JobStatus.PENDING.value:
+        return None
+    if is_flash_lane_pipeline(getattr(j, "pipeline_def", None)):
+        return "flash_lane"
+    return None
+
+
 def not_reported_liveness_anchor(j: Any) -> Optional[datetime]:
     """Dispatch-time anchor for jobs whose liveness signal never arrived.
 
@@ -1496,6 +1506,7 @@ def build_device_matrix_item(
         grace_remaining_seconds=grace_remaining_seconds(j, now),
         pending_claim_remaining_seconds=pending_claim_remaining_seconds(j, now),
         pending_claim_deadline_at=iso(pending_deadline),
+        pending_reason=pending_reason_for_job(j),
         heartbeat_deadline_at=iso(heartbeat_deadline),
         is_stuck=bool(heartbeat_deadline and now >= heartbeat_deadline),
         busy_reason=busy_reason,
