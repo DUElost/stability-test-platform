@@ -266,3 +266,43 @@ def test_control_handler_bulk_usbnet_timeout_triggers_fallback_rollback(monkeypa
     assert by_ser["SER_TO_RECOVER"]["ok"] is False
     assert by_ser["SER_TO_RECOVER"]["rollback_clean"] is True
     assert len(td_calls) == 2
+
+
+def test_pipeline_engine_record_disarm_parses_json_with_trailing_progress_stderr(monkeypatch):
+    engine = PipelineEngine(
+        adb=MagicMock(adb_path="adb"),
+        serial="SER-DISARM",
+        run_id=99,
+        mq_producer=MagicMock(),
+        host_id="host-s2",
+        nfs_root="/tmp/nfs",
+    )
+    engine._footprint_families = {"usb_net"}
+    monkeypatch.setattr(engine, "_disarm_device_identity", lambda: ("MTK", "MLD_NX3"))
+
+    step_output = (
+        '{"success": true, "disarm_result": "confirmed", "readback": "clear", '
+        '"readback_summary": "clear", "mode": "disarm", '
+        '"evidence": {"mode": "disarm", "readback": "clear", "kind": "ok", "success": true, '
+        '"device_usb_state": "adb", "host_bridge_detached": true, '
+        '"script_name": "teardown_network", "script_version": "1.0.1"}}\n'
+        'PROGRESS: {"phase": "usbnet_disarm", "serial": "SER-DISARM"}'
+    )
+    engine._record_disarm_for_step(
+        {
+            "step_id": "auto_usbnet_teardown",
+            "action": "script:teardown_network",
+            "version": "1.0.1",
+            "params": {"mode": "disarm"},
+        },
+        started=True,
+        success=True,
+        exit_code=0,
+        output=step_output,
+    )
+
+    entry = engine._disarm_results["usb_net"]
+    assert entry["result"] == "confirmed"
+    assert entry["readback_summary"] == "clear"
+    assert entry["evidence"]["mode"] == "disarm"
+    assert entry["evidence"]["success"] is True

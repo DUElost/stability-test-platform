@@ -3,6 +3,7 @@ import { fetchAllPages, type PagedResult } from './paginate';
 import { NO_TIMEOUT } from './timeouts';
 import type {
   ApiResponseEnvelope,
+  BulkSilenceResult,
   BulkSkipOobeResult,
   BulkSwipeTrailResult,
   BulkUsbNetResult,
@@ -128,6 +129,14 @@ export const devices = {
       apiClient.post<ApiResponseEnvelope<BulkSkipOobeResult>>(
         '/devices/bulk-skip-oobe',
         { device_ids: deviceIds },
+        { timeout: NO_TIMEOUT },
+      ),
+    ),
+  bulkSilence: (deviceIds: number[], enabled: boolean) =>
+    unwrapApiResponse(
+      apiClient.post<ApiResponseEnvelope<BulkSilenceResult>>(
+        '/devices/bulk-silence',
+        { device_ids: deviceIds, enabled },
         { timeout: NO_TIMEOUT },
       ),
     ),

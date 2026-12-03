@@ -115,6 +115,11 @@ class UnisocPlatformCollector:
         event_name = folded.get("event_name")
         subtype = str(event_name).strip() if event_name else event_type_prefix(event_dir)
         package = folded.get("package_name") or folded.get("proc") or folded.get("package")
+        if not package and (
+            (subtype or "").strip().lower() in {"boot category", "reboot"}
+            or "reboot." in event_dir.name.lower()
+        ):
+            package = folded.get("reboot_reason")
 
         return EventMetadata(
             event_type="UNIVIEW",
