@@ -24,10 +24,12 @@ describe('analyzePlanNetworkRequirements', () => {
     expect(res.isLegacyOnly).toBe(true);
     expect(res.requiredType).toBe('wifi');
     expect(res.requiredEgress).toBeNull();
+    expect(res.allowsPoollessUsbnet).toBe(false);
+    expect(res.autoPoollessUsbnet).toBe(false);
     expect(res.conflictReason).toBeNull();
   });
 
-  it('derives setup_network direct / vpn and type filters', () => {
+  it('derives setup_network direct / vpn and type filters with poolless usb_net', () => {
     const res = analyzePlanNetworkRequirements([
       makeStep('setup_network', { required_type: 'usb_net', required_egress: 'direct', required: true }),
     ]);
@@ -36,6 +38,8 @@ describe('analyzePlanNetworkRequirements', () => {
     expect(res.requiredType).toBe('usb_net');
     expect(res.requiredEgress).toBe('direct');
     expect(res.setupRequired).toBe(true);
+    expect(res.allowsPoollessUsbnet).toBe(true);
+    expect(res.autoPoollessUsbnet).toBe(true);
     expect(res.conflictReason).toBeNull();
   });
 
@@ -61,6 +65,18 @@ describe('analyzePlanNetworkRequirements', () => {
       makeStep('connect_wifi', {}, false),
     ]);
     expect(res.requiredType).toBe('usb_net');
+    expect(res.allowsPoollessUsbnet).toBe(true);
+    expect(res.autoPoollessUsbnet).toBe(true);
     expect(res.conflictReason).toBeNull();
+  });
+
+  it('keeps wifi-only required setup_network requiring an explicit pool', () => {
+    const res = analyzePlanNetworkRequirements([
+      makeStep('setup_network', { required_type: 'wifi', required_egress: 'direct', required: true }),
+    ]);
+    expect(res.requiredType).toBe('wifi');
+    expect(res.setupRequired).toBe(true);
+    expect(res.allowsPoollessUsbnet).toBe(false);
+    expect(res.autoPoollessUsbnet).toBe(false);
   });
 });

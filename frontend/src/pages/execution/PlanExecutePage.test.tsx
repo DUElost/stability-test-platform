@@ -1024,7 +1024,7 @@ describe('PlanExecutePage', () => {
     expect((api.plans.run as any).mock.calls[0][1]).not.toHaveProperty('wifi_pool_id');
   });
 
-  it('sends the chosen network_pool_id when the operator picks a network pool (wifi or usb_net)', async () => {
+  it('sends the chosen network_pool_id when the operator picks a WiFi network pool and ignores legacy usb_net pools', async () => {
     const MIXED_POOLS = [
       ...WIFI_POOLS,
       {
@@ -1039,16 +1039,16 @@ describe('PlanExecutePage', () => {
     ];
     await goToDispatchWithWifi(MIXED_POOLS);
 
-    expect(screen.getByText('USB 反向供网')).toBeInTheDocument();
-    expect(screen.getAllByText('普通直连').length).toBeGreaterThan(0);
+    expect(screen.queryByLabelText(/usbnet-dir-1/)).not.toBeInTheDocument();
+    expect(screen.getAllByText('WiFi').length).toBeGreaterThan(0);
 
-    fireEvent.click(await screen.findByLabelText(/usbnet-dir-1/));
+    fireEvent.click(await screen.findByLabelText(/office-5G/));
     fireEvent.click(screen.getByRole('button', { name: /生成执行预览/ }));
     await screen.findByText(/预览已生成并冻结 1 台设备/);
     fireEvent.click(screen.getByRole('button', { name: /确认发起/ }));
 
     await waitFor(() => expect(api.plans.run).toHaveBeenCalled());
-    expect((api.plans.run as any).mock.calls[0][1].network_pool_id).toBe(12);
+    expect((api.plans.run as any).mock.calls[0][1].network_pool_id).toBe(3);
   });
 
   it('never asks for a password in the dispatch form', async () => {
@@ -1944,7 +1944,7 @@ it('scopes version, model, and product filter options when readyOnly is enabled'
   expect(screen.queryByRole('option', { name: 'P-OFFLINE' })).not.toBeInTheDocument();
 });
 
-it('passes requiredType and requiredEgress to available pools and blocks preview until required pool is selected', async () => {
+it('runs setup_network required_type=usb_net without querying or requiring a resource pool', async () => {
   renderPage({
     plans: [
       {
@@ -1965,11 +1965,66 @@ it('passes requiredType and requiredEgress to available pools and blocks preview
     hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
     wifiPools: [
       {
-        id: 21,
-        name: 'usbnet-dir-21',
-        resource_type: 'usb_net',
-        config: { egress: 'direct', bridge_name: 'br-stpusb-dir' },
-        max_concurrent_devices: 8,
+        id: 3,
+        name: 'office-5G',
+        resource_type: 'wifi',
+        config: { ssid: 'office-5G' },
+        max_concurrent_devices: 50,
+        host_group: null,
+        is_active: true,
+      },
+    ],
+  });
+
+  await goToDeviceStep();
+  fireEvent.click(await screen.findByRole('checkbox', { name: /DEV-1/ }));
+  fireEvent.click(screen.getByRole('button', { name: /预览发起/ }));
+
+  expect(await screen.findByText('网络供给（USB 直连自动供网）')).toBeInTheDocument();
+  expect(
+    await screen.findByLabelText(/USB 反向供网（直连 · 宿主自动供网，无需选池）（默认）/),
+  ).toBeChecked();
+  expect(api.resourcePools.available).not.toHaveBeenCalledWith(
+    expect.objectContaining({ requiredType: 'usb_net' }),
+  );
+  expect(screen.queryByText(/尚未配置符合当前 Plan 约束的网络供给池/)).not.toBeInTheDocument();
+
+  const previewBtn = screen.getByRole('button', { name: /生成执行预览/ });
+  expect(previewBtn).toBeEnabled();
+  fireEvent.click(previewBtn);
+  await screen.findByText(/预览已生成并冻结 1 台设备/);
+  fireEvent.click(screen.getByRole('button', { name: /确认发起/ }));
+
+  await waitFor(() => expect(api.plans.run).toHaveBeenCalled());
+  expect((api.plans.run as any).mock.calls[0][1]).not.toHaveProperty('network_pool_id');
+});
+
+it('requires selecting a WiFi pool when setup_network explicitly requires wifi', async () => {
+  renderPage({
+    plans: [
+      {
+        id: 7,
+        name: 'WiFi Required Plan',
+        description: null,
+        steps: [
+          {
+            step_key: 'setup_network',
+            script_name: 'setup_network',
+            params: { required_type: 'wifi', required_egress: 'direct', required: true },
+          },
+        ],
+        updated_at: '2026-07-01T00:00:00Z',
+      },
+    ],
+    devices: [{ id: 1, serial: 'DEV-1', host_id: 'h1', status: 'ONLINE', adb_connected: true }],
+    hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    wifiPools: [
+      {
+        id: 3,
+        name: 'office-5G',
+        resource_type: 'wifi',
+        config: { ssid: 'office-5G' },
+        max_concurrent_devices: 50,
         host_group: null,
         is_active: true,
       },
@@ -1978,7 +2033,7 @@ it('passes requiredType and requiredEgress to available pools and blocks preview
 
   await waitFor(() =>
     expect(api.resourcePools.available).toHaveBeenCalledWith({
-      requiredType: 'usb_net',
+      requiredType: 'wifi',
       requiredEgress: 'direct',
     }),
   );
@@ -1987,11 +2042,45 @@ it('passes requiredType and requiredEgress to available pools and blocks preview
   fireEvent.click(await screen.findByRole('checkbox', { name: /DEV-1/ }));
   fireEvent.click(screen.getByRole('button', { name: /预览发起/ }));
 
-  expect(await screen.findByText('网络供给（必选）')).toBeInTheDocument();
+  expect(await screen.findByText('网络供给（必选 WiFi 池）')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /生成执行预览/ })).toBeDisabled();
 
-  fireEvent.click(screen.getByLabelText(/usbnet-dir-21/));
+  fireEvent.click(screen.getByLabelText(/office-5G/));
   expect(screen.getByRole('button', { name: /生成执行预览/ })).toBeEnabled();
+});
+
+it('shows optional skip copy instead of auto-usbnet copy when setup_network has empty required_type and required=false', async () => {
+  renderPage({
+    plans: [
+      {
+        id: 7,
+        name: 'Optional Network Plan',
+        description: null,
+        steps: [
+          {
+            step_key: 'setup_network',
+            script_name: 'setup_network',
+            params: { required_type: '', required_egress: 'direct', required: false },
+          },
+        ],
+        updated_at: '2026-07-01T00:00:00Z',
+      },
+    ],
+    devices: [{ id: 1, serial: 'DEV-1', host_id: 'h1', status: 'ONLINE', adb_connected: true }],
+    hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    wifiPools: [],
+  });
+
+  await goToDeviceStep();
+  fireEvent.click(await screen.findByRole('checkbox', { name: /DEV-1/ }));
+  fireEvent.click(screen.getByRole('button', { name: /预览发起/ }));
+
+  expect(await screen.findByText('网络供给（选填）')).toBeInTheDocument();
+  expect((await screen.findByLabelText(/不连接（默认）/)) as HTMLInputElement).toBeChecked();
+  expect(
+    screen.getByText(/当前 Plan 的 setup_network 为可选配置（未固定 usb_net 且 required=false）/),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/无需为 USB 供网建池或选池，平台自动开启并安排收尾/)).not.toBeInTheDocument();
 });
 
 it('blocks dispatch preview when Plan has conflicting network step types', async () => {
