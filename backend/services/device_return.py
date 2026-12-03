@@ -243,9 +243,10 @@ def _footprint_families_from_traces(
         if str(stage or "") != "init":
             continue
         step_id = getattr(tr, "step_id", None) if not isinstance(tr, Mapping) else tr.get("step_id")
+        status = getattr(tr, "status", None) if not isinstance(tr, Mapping) else tr.get("status")
         script = id_to_script.get(str(step_id or ""), "")
         family = family_for_footprint_script(script)
-        if family:
+        if family and not (family == "usb_net" and str(status or "").upper() == "SKIPPED"):
             families.add(family)
     return families
 

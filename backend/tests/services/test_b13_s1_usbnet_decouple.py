@@ -24,7 +24,7 @@ from backend.models.enums import (
     PlanRunStatus,
 )
 from backend.models.host import Device, Host
-from backend.models.job import JobInstance
+from backend.models.job import JobInstance, StepTrace
 from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRunHost
@@ -34,7 +34,9 @@ from backend.services.agent_claim import ClaimRequest, claim_agent_jobs
 from backend.services.device_return import (
     apply_discharge_sync,
     handle_job_lease_release_sync,
+    verify_job_results,
 )
+from backend.services.disarm_derive import derive_disarm_results_from_traces
 from backend.services.errors import BadRequest, Conflict
 from backend.services.network_grant import verify_usbnet_grant
 from backend.services.network_return import (
@@ -652,3 +654,80 @@ def test_s1_flash_plan_pre_clear_and_leaseless_debt_recovery(
     assert ov["session"]["release_reason"] == "manual_override"
     assert ov["session"]["pool_name"] is None
     assert ov["usbnet_revoke_directive"] is not None
+
+
+def test_s1_skipped_reused_manual_setup_network_trace_does_not_open_usbnet_debt(
+    db_session, ed25519_keypair, admission_ready
+):
+    """Skipped setup_network (reused_manual_usb_net) must not derive usb_net debt or release manual session."""
+    host = _make_host(db_session, "host-s1-skip", usbnet=True, usbnet_max_devices=4)
+    dev = _make_device(db_session, host.id, "SN-S1-SKIP-1", usb_devpath="1-5.3")
+    _ensure_script(db_session, "setup_network", default_params={})
+    _ensure_script(db_session, "teardown_network", default_params={"mode": "disarm"})
+    _ensure_script(db_session, "noop")
+    db_session.commit()
+
+    res = reserve_manual_usbnet_session_sync(db_session, device_id=dev.id, admin_username="op")
+    sess_id = res["session"]["id"]
+    finalize_manual_usbnet_enable_sync(
+        db_session,
+        session_id=sess_id,
+        host_id=host.id,
+        generation=res["session"]["generation"],
+        success=True,
+    )
+
+    plan = _make_plan(
+        db_session,
+        "s1-skip-reuse-plan",
+        [
+            ("init", "setup_network", "setup_network", {"required": True, "required_type": "usb_net"}),
+            ("patrol", "noop", "noop", {}),
+        ],
+    )
+    plan.patrol_interval_seconds = 10
+    db_session.commit()
+
+    pr = prepare_plan_run(plan.id, [dev.id], "pytest", db_session)
+    pr.status = PlanRunStatus.RUNNING.value
+    for row in db_session.query(PlanRunHost).filter_by(plan_run_id=pr.id).all():
+        row.status = "RUNNING"
+    pairs = materialize_jobs_and_allocations(
+        db_session,
+        pr,
+        build_lifecycle_from_snapshot(pr.plan_snapshot),
+        [dev.id],
+        {dev.id: host.id},
+    )
+    job_id = next(iter(pairs))
+    db_session.add(
+        StepTrace(
+            job_id=job_id,
+            step_id="setup_network",
+            stage="init",
+            event_type="COMPLETED",
+            status="SKIPPED",
+            output="reused_manual_usb_net",
+            original_ts=datetime.now(timezone.utc),
+        )
+    )
+    db_session.commit()
+
+    job = db_session.get(JobInstance, job_id)
+    traces = db_session.query(StepTrace).filter_by(job_id=job_id).all()
+    derived = derive_disarm_results_from_traces(job.pipeline_def, traces)
+    assert "usb_net" not in derived
+
+    verified = verify_job_results(db_session, job, {}, derived, token_valid=True)
+    assert "usb_net" not in verified
+
+    # Even if a legacy placeholder {"usb_net": {"result": "not_executed", "step_id": ""}}
+    # is present without any job usb_net session, it must not open a usb_net debt.
+    job.disarm_results = {"usb_net": {"result": "not_executed", "step_id": "", "exit_code": None}}
+    job.status = JobStatus.COMPLETED.value
+    handle_job_lease_release_sync(db_session, device_id=dev.id, job_id=job.id, job=job)
+    db_session.commit()
+    db_session.expire_all()
+
+    assert db_session.query(DeviceReturnDebt).filter_by(device_id=dev.id, family="usb_net", state="open").count() == 0
+    assert db_session.get(DeviceNetworkSession, sess_id).status == "ACTIVE"

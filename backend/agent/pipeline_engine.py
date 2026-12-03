@@ -3894,11 +3894,14 @@ class PipelineEngine:
             raw = (output or "").strip()
             if raw.startswith("{"):
                 try:
-                    parsed = json.loads(raw)
-                    if isinstance(parsed, dict):
+                    # _execute_step appends stderr (e.g. "PROGRESS: {...}") after stdout JSON;
+                    # raw_decode parses the leading JSON object and ignores trailing stderr lines.
+                    parsed_obj, _ = json.JSONDecoder().raw_decode(raw)
+                    if isinstance(parsed_obj, dict):
+                        parsed = parsed_obj
                         structured = parsed.get("disarm_result") or parsed.get("result")
                         readback = parsed.get("readback") or parsed.get("readback_summary")
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError, ValueError):
                     structured = None
         onboarded_family = family in ONBOARDED
         value = map_step_outcome_to_disarm_result(
