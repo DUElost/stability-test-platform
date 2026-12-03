@@ -10,6 +10,7 @@ import {
   Pointer,
   SkipForward,
   Tags,
+  Usb,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -43,6 +44,9 @@ interface DeviceBulkActionBarProps {
   /** admin：批量快捷跳过 OOBE（复用脚本库 oobe_skip） */
   canSkipOobe?: boolean;
   skipOobePending?: boolean;
+  /** admin：批量开启/关闭手动 USB 供网（复用 setup_network / teardown_network） */
+  canUsbNet?: boolean;
+  usbNetPending?: boolean;
   /** ADR-0057 D2（#2962 B）：批量退役 / 解除退役（admin 动作） */
   canRetire?: boolean;
   retirePending?: boolean;
@@ -53,6 +57,8 @@ interface DeviceBulkActionBarProps {
   onSwipeTrailOn?: () => void;
   onSwipeTrailOff?: () => void;
   onSkipOobe?: () => void;
+  onUsbNetEnable?: () => void;
+  onUsbNetDisable?: () => void;
   onRetire?: () => void;
   onUnretire?: () => void;
   onCopySerials: () => void;
@@ -82,6 +88,8 @@ export default function DeviceBulkActionBar({
   swipeTrailPending = false,
   canSkipOobe = false,
   skipOobePending = false,
+  canUsbNet = false,
+  usbNetPending = false,
   canRetire = false,
   retirePending = false,
   exportPending = false,
@@ -91,6 +99,8 @@ export default function DeviceBulkActionBar({
   onSwipeTrailOn = () => {},
   onSwipeTrailOff = () => {},
   onSkipOobe = () => {},
+  onUsbNetEnable = () => {},
+  onUsbNetDisable = () => {},
   onRetire = () => {},
   onUnretire = () => {},
   onCopySerials,
@@ -188,6 +198,35 @@ export default function DeviceBulkActionBar({
             <FolderKanban className="h-3.5 w-3.5" />
             归入项目
           </Button>
+
+          {canUsbNet && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="device-bulk-usbnet-enable"
+                disabled={usbNetPending || writeLimitExceeded}
+                title={writeLimitHint}
+                onClick={onUsbNetEnable}
+                className="gap-1"
+              >
+                <Usb className="h-3.5 w-3.5" />
+                {usbNetPending ? '处理中…' : '开启 USB 供网'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="device-bulk-usbnet-disable"
+                disabled={usbNetPending || writeLimitExceeded}
+                title={writeLimitHint}
+                onClick={onUsbNetDisable}
+                className="gap-1"
+              >
+                <Usb className="h-3.5 w-3.5" />
+                {usbNetPending ? '处理中…' : '关闭 USB 供网'}
+              </Button>
+            </>
+          )}
 
           <Button size="sm" variant="outline" disabled={exportPending} onClick={onExport} className="gap-1">
             <Download className="h-3.5 w-3.5" />

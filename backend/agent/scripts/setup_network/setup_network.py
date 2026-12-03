@@ -212,16 +212,22 @@ def _rollback_usbnet(
     usb_devpath: str,
     prior_wifi_on: Optional[str],
     ledger: UsbNetLedger,
-) -> None:
+) -> bool:
     ledger.mark_releasing(session_id=session_id, serial=serial)
-    teardown_usbnet_device_side(adb, serial, prior_wifi_on=prior_wifi_on)
-    run_priv_usbnet(
+    dev_res = teardown_usbnet_device_side(adb, serial, prior_wifi_on=prior_wifi_on)
+    det_res = run_priv_usbnet(
         [
             "usbnet-detach",
             "--session-id", str(session_id),
             "--generation", str(generation),
             "--expect-devpath", usb_devpath,
         ]
+    )
+    return bool(
+        isinstance(dev_res, dict)
+        and dev_res.get("ok") is True
+        and isinstance(det_res, dict)
+        and det_res.get("ok") is True
     )
 
 
@@ -234,6 +240,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         output_result(
             False,
             error_message=f"usb_net egress={egress!r} is disabled in Phase 1; select a direct usb_net or wifi pool",
+            metrics={"resource_type": "usb_net", "rollback_clean": True},
         )
         return
 
@@ -246,7 +253,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
                 f"usb_net is restricted to verified MTK devices (detected {platform_desc!r}); "
                 "please select a wifi resource pool"
             ),
-            metrics={"resource_type": "usb_net", "platform": platform_desc},
+            metrics={"resource_type": "usb_net", "platform": platform_desc, "rollback_clean": True},
         )
         return
 
@@ -259,7 +266,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
                 f"host does not expose usb_net capability ({host_status.get('reason')}); "
                 "check STP_USB_NET_ENABLED and /etc/stp-usbnet.conf or choose a wifi pool"
             ),
-            metrics={"resource_type": "usb_net"},
+            metrics={"resource_type": "usb_net", "rollback_clean": True},
         )
         return
 
@@ -268,7 +275,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         output_result(
             False,
             error_message=f"usb_net egress {egress!r} is in teardown cooldown (retry after {retry_after}s)",
-            metrics={"resource_type": "usb_net", "retry_after_seconds": retry_after},
+            metrics={"resource_type": "usb_net", "retry_after_seconds": retry_after, "rollback_clean": True},
         )
         return
 
@@ -278,7 +285,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         output_result(
             False,
             error_message="usb_net requires rooted device (id -u == 0); please switch to a wifi resource pool",
-            metrics={"resource_type": "usb_net"},
+            metrics={"resource_type": "usb_net", "rollback_clean": True},
         )
         return
 
@@ -288,7 +295,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         output_result(
             False,
             error_message="device EthernetTracker is not enabled (dumpsys ethernet); please switch to a wifi pool",
-            metrics={"resource_type": "usb_net"},
+            metrics={"resource_type": "usb_net", "rollback_clean": True},
         )
         return
 
@@ -302,7 +309,7 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         output_result(
             False,
             error_message="usb_net session metadata/usbnet_grant missing from job claim payload",
-            metrics={"resource_type": "usb_net"},
+            metrics={"resource_type": "usb_net", "rollback_clean": True},
         )
         return
 
@@ -346,28 +353,28 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
         progress_stamp({"phase": "usbnet_ensure_bridge", "egress": egress, "session_id": session_id})
         br_res = run_priv_usbnet(["usbnet-ensure-bridge", "--egress", egress])
         if not br_res["ok"]:
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message=f"usbnet-ensure-bridge failed: {br_res['stderr'] or br_res['stdout']}",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
         progress_stamp({"phase": "usbnet_set_rndis", "serial": serial})
         adb_shell_quiet("svc usb setFunctions rndis", timeout=10)
         if not _wait_for_adb_device(adb, serial, cfg.stp_usb_net_adb_reconnect_timeout_seconds):
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message="device did not reconnect over ADB after switching to RNDIS",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
@@ -380,14 +387,14 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
                 break
             time.sleep(0.5)
         if not iface:
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message=f"host USB-Net interface not found for usb_devpath={usb_devpath!r}",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
@@ -401,26 +408,26 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
             ]
         )
         if not att_res["ok"]:
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message=f"usbnet-attach failed: {att_res['stderr'] or att_res['stdout']}",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
         if not _ensure_device_usb0_name(adb, serial):
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message="device side usb0/rndis0 interface did not appear",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
@@ -432,14 +439,14 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
                 break
             time.sleep(1.0)
         if not assigned_ip:
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message=f"device usb0 failed to obtain DHCP IP in {subnet_cidr}",
-                metrics={"resource_type": "usb_net", "session_id": session_id},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean},
             )
             return
 
@@ -455,14 +462,14 @@ def _setup_usbnet(args: dict[str, Any], sess: dict[str, Any]) -> None:
             require_validated=require_validated,
         )
         if not ok_net:
-            _rollback_usbnet(
+            rollback_clean = _rollback_usbnet(
                 adb=adb, serial=serial, session_id=session_id, generation=generation,
                 usb_devpath=usb_devpath, prior_wifi_on=prior_wifi_on, ledger=ledger,
             )
             output_result(
                 False,
                 error_message=err_net or "usb0 real egress verification failed",
-                metrics={"resource_type": "usb_net", "session_id": session_id, **diag},
+                metrics={"resource_type": "usb_net", "session_id": session_id, "rollback_clean": rollback_clean, **diag},
             )
             return
 

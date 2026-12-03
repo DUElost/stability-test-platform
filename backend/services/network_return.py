@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +37,7 @@ from backend.agent.contracts.device_return import (
 )
 from backend.models.device_lease import DeviceLease
 from backend.models.device_return_debt import DeviceReturnDebt
-from backend.models.enums import LeaseStatus, LeaseType
+from backend.models.enums import JobStatus, LeaseStatus, LeaseType
 from backend.models.host import Device
 from backend.models.job import JobInstance
 from backend.models.network_session import (
@@ -193,6 +193,35 @@ def _convert_lease_to_debt_sync(
     lease.expires_at = _DEBT_LEASE_EXPIRES_AT
     lease.status = LeaseStatus.ACTIVE.value
     lease.released_at = None
+    db.flush()
+    return lease
+
+
+def _acquire_debt_lease_for_manual_sync(
+    db: Session,
+    device: Device,
+    *,
+    now: datetime,
+) -> DeviceLease:
+    """Create a fresh ADR-0061 debt lease when a leaseless manual ``usb_net`` fails release."""
+    new_gen = _bump_generation_sync(db, device)
+    host_id = device.host_id or ""
+    lease = DeviceLease(
+        device_id=device.id,
+        job_id=None,
+        host_id=host_id,
+        lease_type=LeaseType.MAINTENANCE.value,
+        status=LeaseStatus.ACTIVE.value,
+        fencing_token=f"{device.id}:{new_gen}",
+        lease_generation=new_gen,
+        agent_instance_id=DEBT_LEASE_AGENT_INSTANCE_ID,
+        reason=DEBT_LEASE_REASON,
+        holder=DEBT_LEASE_HOLDER,
+        acquired_at=now,
+        renewed_at=now,
+        expires_at=_DEBT_LEASE_EXPIRES_AT,
+    )
+    db.add(lease)
     db.flush()
     return lease
 
@@ -486,7 +515,6 @@ def close_usbnet_sessions_on_discharge_sync(
             .where(
                 DeviceNetworkSession.device_id == device_id,
                 DeviceNetworkSession.resource_type == "usb_net",
-                DeviceNetworkSession.lease_id.is_not(None),
                 DeviceNetworkSession.generation.is_not(None),
                 DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
             )
@@ -525,7 +553,6 @@ def close_usbnet_sessions_on_override_sync(
             .where(
                 DeviceNetworkSession.device_id == device.id,
                 DeviceNetworkSession.resource_type == "usb_net",
-                DeviceNetworkSession.lease_id.is_not(None),
                 DeviceNetworkSession.generation.is_not(None),
                 DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
             )
@@ -667,7 +694,6 @@ def enrich_open_debts_with_usbnet_sessions_sync(
             .where(
                 DeviceNetworkSession.device_id.in_(usbnet_device_ids),
                 DeviceNetworkSession.resource_type == "usb_net",
-                DeviceNetworkSession.lease_id.is_not(None),
                 DeviceNetworkSession.generation.is_not(None),
                 DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
             )
@@ -702,11 +728,14 @@ def request_manual_network_release_sync(
     admin_user_id: int | None = None,
     request: Any = None,
     now: datetime | None = None,
+    require_idle_device: bool = False,
 ) -> dict[str, Any]:
-    """Admin-initiated force release of a manual session (ADR-0066 D2.6).
+    """Admin-initiated release of a manual session (ADR-0066 D2.6).
 
     Transitions ``PROVISIONING`` / ``ACTIVE`` → ``RELEASING`` without releasing
     the bound ``DeviceLease`` or marking ``RELEASED`` before Agent confirmation.
+    When ``require_idle_device=True``, rejects if an active job or ``JOB`` lease
+    is currently using the device (``DEVICE_IN_USE``).
     """
     ts = _now(now)
     pre_device_id = db.execute(
@@ -735,6 +764,34 @@ def request_manual_network_release_sync(
             "message": "only manual network sessions can be released via this endpoint",
         })
 
+    if require_idle_device and device is not None:
+        active_job_id = db.execute(
+            select(JobInstance.id)
+            .where(
+                JobInstance.device_id == device.id,
+                JobInstance.status.in_(
+                    (JobStatus.PENDING.value, JobStatus.RUNNING.value, JobStatus.UNKNOWN.value)
+                ),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if active_job_id is not None:
+            db.rollback()
+            raise Conflict({
+                "code": "DEVICE_IN_USE",
+                "message": f"device {device.id} is in use by active job #{active_job_id}",
+                "job_id": active_job_id,
+            })
+        active_lease = _active_lease_sync(db, device.id)
+        if active_lease is not None and active_lease.lease_type == LeaseType.JOB.value:
+            db.rollback()
+            raise Conflict({
+                "code": "DEVICE_IN_USE",
+                "message": f"device {device.id} holds an active JOB lease (id={active_lease.id})",
+                "lease_id": active_lease.id,
+                "job_id": active_lease.job_id,
+            })
+
     if session.status in ("PROVISIONING", "ACTIVE"):
         prev_status = session.status
         session.status = "RELEASING"
@@ -757,7 +814,11 @@ def request_manual_network_release_sync(
         )
         db.commit()
 
-    pool = db.get(ResourcePool, session.resource_pool_id)
+    pool = (
+        db.get(ResourcePool, session.resource_pool_id)
+        if session.resource_pool_id is not None
+        else None
+    )
     return _serialize_session(
         session,
         device_serial=device.serial if device else None,
@@ -843,7 +904,18 @@ def report_manual_network_release_sync(
         }
 
     lease = _active_lease_sync(db, device.id)
-    if (
+    is_leaseless_manual_usbnet = (
+        session.source == "manual"
+        and session.resource_type == "usb_net"
+        and session.lease_id is None
+    )
+    if is_leaseless_manual_usbnet:
+        if lease is not None and lease.lease_type == LeaseType.JOB.value:
+            raise Conflict({
+                "code": "DEVICE_IN_USE",
+                "message": f"device {device.id} holds an active JOB lease during manual usb_net release",
+            })
+    elif (
         lease is None
         or not _is_manual_network_lease(lease)
         or lease.id != session.lease_id
@@ -856,7 +928,7 @@ def report_manual_network_release_sync(
 
     lease_released = False
     converted_to_debt = False
-    fencing_token: Optional[str] = lease.fencing_token
+    fencing_token: Optional[str] = lease.fencing_token if lease is not None else None
 
     if session.resource_type == "wifi":
         if confirmed:
@@ -912,8 +984,12 @@ def report_manual_network_release_sync(
                 "reason": policy.get("reason") or "usbnet_dual_readback_incomplete",
                 "observed": policy.get("observed"),
             })
+        snap = session.prior_network_snapshot if isinstance(session.prior_network_snapshot, Mapping) else {}
+        req_reason = str(snap.get("_requested_release_reason") or "").strip()
         session.status = "RELEASED"
-        session.release_reason = "manual_released"
+        session.release_reason = (
+            "pre_flash_cleared" if req_reason == "pre_flash_cleared" else "manual_released"
+        )
         session.released_at = ts
         session.updated_at = ts
         _set_family_return_state(
@@ -925,15 +1001,18 @@ def report_manual_network_release_sync(
             extra={"manual_session_id": session.id, "disarm_result": DISARM_RESULT_CONFIRMED},
         )
         open_rows = _open_debts_sync(db, device.id)
-        if not open_rows:
-            lease.status = LeaseStatus.RELEASED.value
-            lease.released_at = ts
-            lease_released = True
-            fencing_token = None
+        if lease is not None and (_is_manual_network_lease(lease) or _is_debt_lease(lease)):
+            if not open_rows:
+                lease.status = LeaseStatus.RELEASED.value
+                lease.released_at = ts
+                lease_released = True
+                fencing_token = None
+            else:
+                converted = _convert_lease_to_debt_sync(db, device, lease, now=ts)
+                converted_to_debt = True
+                fencing_token = converted.fencing_token
         else:
-            converted = _convert_lease_to_debt_sync(db, device, lease, now=ts)
-            converted_to_debt = True
-            fencing_token = converted.fencing_token
+            fencing_token = None
         _recompute_return_state_from_open_debts(device, open_rows, now=ts)
         db.commit()
         return {
@@ -975,6 +1054,9 @@ def report_manual_network_release_sync(
         "error_message": error_message or "",
         **({"evidence": dict(evidence)} if isinstance(evidence, Mapping) else {}),
     }
+    source_fencing_token = (
+        lease.fencing_token if lease is not None else f"{device.id}:{session.generation}"
+    )
     if existing_debt is not None:
         existing_debt.evidence = debt_evidence
     else:
@@ -984,7 +1066,7 @@ def report_manual_network_release_sync(
                 family="usb_net",
                 source_kind=MANUAL_NETWORK_RETURN_SOURCE_KIND,
                 source_job_id=None,
-                source_fencing_token=lease.fencing_token,
+                source_fencing_token=source_fencing_token,
                 cause=DISARM_RESULT_FAILED,
                 state=DEBT_STATE_OPEN,
                 created_at=ts,
@@ -992,7 +1074,11 @@ def report_manual_network_release_sync(
             )
         )
     db.flush()
-    converted = _convert_lease_to_debt_sync(db, device, lease, now=ts)
+    if lease is not None:
+        converted = _convert_lease_to_debt_sync(db, device, lease, now=ts)
+    else:
+        converted = _acquire_debt_lease_for_manual_sync(db, device, now=ts)
+        session.lease_id = converted.id
     open_rows = _open_debts_sync(db, device.id)
     _recompute_return_state_from_open_debts(device, open_rows, now=ts)
     db.commit()
@@ -1167,7 +1253,11 @@ def audit_override_network_session_sync(
     )
     db.commit()
 
-    pool = db.get(ResourcePool, session.resource_pool_id)
+    pool = (
+        db.get(ResourcePool, session.resource_pool_id)
+        if session.resource_pool_id is not None
+        else None
+    )
     return {
         "session": _serialize_session(
             session,
@@ -1194,7 +1284,7 @@ def pending_manual_network_releases_for_host_sync(
         db.execute(
             select(DeviceNetworkSession, Device, DeviceLease)
             .join(Device, Device.id == DeviceNetworkSession.device_id)
-            .join(
+            .outerjoin(
                 DeviceLease,
                 (DeviceLease.id == DeviceNetworkSession.lease_id)
                 & (DeviceLease.status == LeaseStatus.ACTIVE.value),
@@ -1203,16 +1293,26 @@ def pending_manual_network_releases_for_host_sync(
                 DeviceNetworkSession.host_id == host_id,
                 DeviceNetworkSession.source == "manual",
                 DeviceNetworkSession.status.in_(("RELEASING", "RELEASE_FAILED")),
-                DeviceLease.lease_type == LeaseType.MAINTENANCE.value,
-                DeviceLease.reason == MANUAL_NETWORK_LEASE_REASON,
                 Device.retired_at.is_(None),
+                or_(
+                    and_(
+                        DeviceLease.id.is_not(None),
+                        DeviceLease.lease_type == LeaseType.MAINTENANCE.value,
+                        DeviceLease.reason == MANUAL_NETWORK_LEASE_REASON,
+                    ),
+                    and_(
+                        DeviceNetworkSession.lease_id.is_(None),
+                        DeviceNetworkSession.resource_type == "usb_net",
+                        DeviceNetworkSession.generation.is_not(None),
+                    ),
+                ),
             )
             .order_by(DeviceNetworkSession.id.asc())
         )
     ).all()
     out: list[dict[str, Any]] = []
     for sess, device, lease in rows:
-        if lease.lease_generation != sess.generation:
+        if lease is not None and lease.lease_generation != sess.generation:
             continue
         out.append(
             {

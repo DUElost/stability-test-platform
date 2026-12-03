@@ -8,6 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import aliased
 
 from backend.core.database import SessionLocal
+from backend.models.enums import PlanRunChainRole
 from backend.models.plan_run import PlanRun
 from backend.services.plan_chain_trigger import (
     TRIGGERABLE_TERMINAL_STATUSES,
@@ -21,13 +22,18 @@ logger = logging.getLogger(__name__)
 
 
 def reconcile_plan_chains() -> int:
-    """Repair eligible terminal parents whose child trigger was interrupted."""
+    """Repair eligible terminal parents whose child trigger was interrupted.
+
+    ADR-0070 D2：线性子查询收窄至 ``chain_role=sequence``；同时覆盖
+    ``on_fail_plan_id`` / ``fallback_plan_triggered`` 中断态。
+    """
     repaired = 0
     with SessionLocal() as db:
-        child = aliased(PlanRun)
-        child_exists = (
-            select(child.id)
-            .where(child.parent_plan_run_id == PlanRun.id)
+        sequence_child = aliased(PlanRun)
+        sequence_child_exists = (
+            select(sequence_child.id)
+            .where(sequence_child.parent_plan_run_id == PlanRun.id)
+            .where(sequence_child.chain_role == PlanRunChainRole.SEQUENCE.value)
             .exists()
         )
         parent_ids = list(
@@ -35,14 +41,28 @@ def reconcile_plan_chains() -> int:
                 select(PlanRun.id)
                 .where(PlanRun.status.in_(TRIGGERABLE_TERMINAL_STATUSES))
                 .where(
-                    PlanRun.plan_snapshot["plan"]["next_plan_id"]
-                    .as_integer()
-                    .is_not(None)
-                )
-                .where(
                     or_(
-                        PlanRun.next_plan_triggered.is_(False),
-                        ~child_exists,
+                        (
+                            PlanRun.plan_snapshot["plan"]["next_plan_id"]
+                            .as_integer()
+                            .is_not(None)
+                        )
+                        & or_(
+                            PlanRun.next_plan_triggered.is_(False),
+                            ~sequence_child_exists,
+                        ),
+                        # on_fail 仅补偿未触发且确有失败的父 Run：
+                        # - failed_job_count > 0：排除 SUCCESS（failed==0）
+                        # - fallback_plan_triggered.is_(False)：排除已触发 /
+                        #   空目标 fallback_skipped（flag 已置、无子 Run）——
+                        #   否则按 ~fallback_child_exists 会永久命中并饿死批次。
+                        (
+                            PlanRun.plan_snapshot["plan"]["on_fail_plan_id"]
+                            .as_integer()
+                            .is_not(None)
+                        )
+                        & (PlanRun.failed_job_count > 0)
+                        & PlanRun.fallback_plan_triggered.is_(False),
                     )
                 )
                 .order_by(PlanRun.id)

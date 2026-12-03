@@ -255,6 +255,7 @@ export default function PlanExecutePage() {
     [selectedPlan?.steps],
   );
 
+  const skipPoolQueryForUsbNet = networkRequirements.requiredType === 'usb_net';
   const { data: wifiPoolList, isError: wifiPoolsError, refetch: refetchWifiPools } = useQuery({
     queryKey: [
       'resource-pools',
@@ -262,18 +263,25 @@ export default function PlanExecutePage() {
       networkRequirements.requiredType ?? 'all',
       networkRequirements.requiredEgress ?? 'all',
     ],
-    // #955 / ADR-0066 D3.5 & D7.3: available 端点白名单剥密，按当前 Plan 启用步骤交集过滤。
+    // #955 / ADR-0066 D3.5 & D7.3: available 端点白名单剥密，按当前 Plan 启用步骤交集过滤；
+    // usb_net 脱离建池（#4212 B13-S1/S3），仅 requiredType=usb_net 时无需查询池列表。
     queryFn: () =>
       api.resourcePools.available({
         requiredType: networkRequirements.requiredType,
         requiredEgress: networkRequirements.requiredEgress,
       }),
-    enabled: !networkRequirements.conflictReason,
+    enabled: !networkRequirements.conflictReason && !skipPoolQueryForUsbNet,
   });
   const wifiPools = useMemo(
-    () => (networkRequirements.conflictReason ? [] : (wifiPoolList ?? []).filter((pool) => pool.is_active)),
-    [networkRequirements.conflictReason, wifiPoolList],
+    () =>
+      networkRequirements.conflictReason || skipPoolQueryForUsbNet
+        ? []
+        : (wifiPoolList ?? []).filter(
+            (pool) => pool.is_active && pool.resource_type === 'wifi',
+          ),
+    [networkRequirements.conflictReason, skipPoolQueryForUsbNet, wifiPoolList],
   );
+  const effectiveWifiPoolId = skipPoolQueryForUsbNet ? null : wifiPoolId;
 
   // B1b：一次拉取全平台占用（独立 /jobs 路由，避免 hosts/{id} N+1）
   const {
@@ -742,10 +750,12 @@ export default function PlanExecutePage() {
     });
   };
 
+  const needsWifiPoolSelection =
+    networkRequirements.setupRequired && !networkRequirements.allowsPoollessUsbnet;
   const networkBlockingReason =
     networkRequirements.conflictReason ??
-    (networkRequirements.setupRequired && wifiPoolId == null
-      ? '当前 Plan 包含必选网络供给步骤，请先选择一个网络供给池'
+    (needsWifiPoolSelection && effectiveWifiPoolId == null
+      ? '当前 Plan 包含必选 WiFi 网络供给步骤，请先选择一个 WiFi 资源池'
       : null);
 
   const handlePreview = async (e: React.FormEvent) => {
@@ -765,7 +775,7 @@ export default function PlanExecutePage() {
       const frozenDeviceIds = [...selectedSchedulableDeviceIds];
       const p = await api.plans.previewRun(selectedPlanId, {
         device_ids: frozenDeviceIds,
-        ...(wifiPoolId != null ? { network_pool_id: wifiPoolId } : {}),
+        ...(effectiveWifiPoolId != null ? { network_pool_id: effectiveWifiPoolId } : {}),
       });
 
       // #819：响应返回时若代次已变（改 Plan/改选/重新预览），丢弃本次结果，
@@ -813,7 +823,7 @@ export default function PlanExecutePage() {
       const run = await api.plans.run(selectedPlanId, {
         device_ids: [...preview.device_ids],
         ...(trimmedNote ? { note: trimmedNote } : {}),
-        ...(wifiPoolId != null ? { network_pool_id: wifiPoolId } : {}),
+        ...(effectiveWifiPoolId != null ? { network_pool_id: effectiveWifiPoolId } : {}),
         confirmation_fingerprint: fingerprint,
       });
       toast.success('Plan 已发起执行');
@@ -1546,7 +1556,7 @@ export default function PlanExecutePage() {
             duplicateCheckError={duplicateCheckError}
             onRetryDuplicateCheck={() => void refetchDuplicateCheck()}
             wifiPools={wifiPools}
-            wifiPoolId={wifiPoolId}
+            wifiPoolId={effectiveWifiPoolId}
             onWifiPoolChange={setWifiPoolId}
             networkRequirements={networkRequirements}
             onNoteChange={setRunNote}

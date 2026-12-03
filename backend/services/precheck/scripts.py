@@ -14,6 +14,13 @@ def expected_scripts_for_run(plan_run: PlanRun, db: Session) -> list[dict]:
     snapshot = plan_run.plan_snapshot or {}
     snapshot_steps = snapshot.get("steps") or []
     keys = {(s["script_name"], s["script_version"]) for s in snapshot_steps}
+    auto_td = snapshot.get("auto_teardown_network")
+    if (
+        isinstance(auto_td, dict)
+        and auto_td.get("script_name")
+        and auto_td.get("script_version")
+    ):
+        keys.add((str(auto_td["script_name"]), str(auto_td["script_version"])))
     if not keys:
         return []
 

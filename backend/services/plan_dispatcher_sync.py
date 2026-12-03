@@ -39,8 +39,11 @@ from backend.models.script import Script
 from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_supply import host_supports_usbnet
 from backend.services.plan_dispatcher_core import (
+    NetworkDispatchPolicy,
     PlanDispatchError,
     analyze_lifecycle_network_requirements as _analyze_lifecycle_network_requirements,
+    analyze_plan_steps_network_requirements as _analyze_plan_steps_network_requirements,
+    append_auto_usbnet_teardown as _append_auto_usbnet_teardown,
     build_lifecycle_from_steps as _build_lifecycle_from_steps,
     build_lifecycle_from_snapshot as _build_lifecycle_from_snapshot,
     build_plan_snapshot as _build_plan_snapshot,
@@ -49,11 +52,15 @@ from backend.services.plan_dispatcher_core import (
     check_legacy_aee_script_refs as _check_legacy_aee_script_refs,
     check_script_keys_complete as _check_script_keys_complete,
     check_suite_binding_required as _check_suite_binding_required,
+    compute_network_dispatch_policy as _compute_network_dispatch_policy,
     inject_network_params as _inject_network_params,
     inject_suite_params as _inject_suite_params,
     iter_lifecycle_steps as _iter_lifecycle_steps,
+    lifecycle_has_flash_step as _lifecycle_has_flash_step,
+    lifecycle_has_teardown_network as _lifecycle_has_teardown_network,
     script_defaults as _script_defaults,
     snapshot_dispatch_host_watcher_admin_states,
+    steps_have_flash_step as _steps_have_flash_step,
 )
 from backend.services.resource_pool import (
     DEFAULT_EGRESS,
@@ -104,8 +111,117 @@ ACTIVE_JOB_STATUSES = (
 _FATAL_DISPATCH_REASONS = ("not_found", "no_host", "host_retired", "device_retired")
 
 
+def _manual_usbnet_allowed_for_dispatch(
+    *,
+    sess_status: str,
+    sess_source: str,
+    sess_type: str,
+    sess_egress: str,
+    policy: NetworkDispatchPolicy | None,
+) -> bool:
+    if policy is None or sess_source != "manual" or sess_type != "usb_net":
+        return False
+    if policy.allow_active_manual_usbnet and sess_status == "ACTIVE":
+        types_ok = (
+            policy.allowed_network_types is None
+            or "usb_net" in policy.allowed_network_types
+        )
+        egress_ok = (
+            policy.allowed_network_egresses is None
+            or sess_egress in policy.allowed_network_egresses
+        )
+        return types_ok and egress_ok
+    if (
+        policy.allow_flash_pre_clear_manual_usbnet
+        and sess_status in ("PROVISIONING", "ACTIVE", "RELEASING")
+    ):
+        return True
+    return False
+
+
+def _resolve_active_teardown_network_spec(db: Session) -> dict[str, Any] | None:
+    row = (
+        db.execute(
+            select(
+                Script.name,
+                Script.version,
+                Script.default_params,
+                Script.param_schema,
+            )
+            .where(
+                Script.name == "teardown_network",
+                Script.is_active.is_(True),
+            )
+            .order_by(Script.created_at.desc(), Script.id.desc())
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    return {
+        "script_name": row.name,
+        "script_version": row.version,
+        "default_params": dict(row.default_params or {}),
+        "param_schema": dict(row.param_schema or {}),
+    }
+
+
+def _requested_pool_id_from_context(run_context: dict | None) -> int | None:
+    ctx = run_context or {}
+    net_pool_id = ctx.get("network_pool_id")
+    wifi_pool_id = ctx.get("wifi_pool_id")
+    if net_pool_id is not None and wifi_pool_id is not None and net_pool_id != wifi_pool_id:
+        return int(net_pool_id)
+    val = net_pool_id if net_pool_id is not None else wifi_pool_id
+    return int(val) if val is not None else None
+
+
+def resolve_network_dispatch_policy_sync(
+    db: Session,
+    *,
+    reqs,
+    run_context: dict | None = None,
+    has_flash_steps: bool = False,
+) -> NetworkDispatchPolicy:
+    """Resolve manual ``usb_net`` reuse / pre-flash policy from Plan reqs + run_context."""
+    requested_pool_id = _requested_pool_id_from_context(run_context)
+    pool_type: str | None = None
+    pool_eg: str | None = None
+    if requested_pool_id is not None:
+        pool = db.get(ResourcePool, requested_pool_id)
+        if pool is not None:
+            pool_type = pool.resource_type
+            pool_eg = pool_egress(pool.config)
+    return _compute_network_dispatch_policy(
+        reqs,
+        requested_pool_type=pool_type,
+        requested_pool_egress=pool_eg,
+        has_flash_steps=has_flash_steps,
+    )
+
+
+def resolve_network_dispatch_policy_from_snapshot(
+    db: Session,
+    plan_snapshot: dict | None,
+    run_context: dict | None = None,
+) -> NetworkDispatchPolicy:
+    """Compute the same ``NetworkDispatchPolicy`` inside admission from frozen snapshot."""
+    lifecycle = _build_lifecycle_from_snapshot(plan_snapshot or {})
+    reqs = _analyze_lifecycle_network_requirements(lifecycle)
+    return resolve_network_dispatch_policy_sync(
+        db,
+        reqs=reqs,
+        run_context=run_context,
+        has_flash_steps=_lifecycle_has_flash_step(lifecycle),
+    )
+
+
 def _classify_dispatch_devices_sync(
-    db: Session, device_ids: list[int], *, allow_device_offline: bool = False,
+    db: Session,
+    device_ids: list[int],
+    *,
+    allow_device_offline: bool = False,
+    network_policy: NetworkDispatchPolicy | None = None,
 ) -> tuple[list[dict], dict[int, str]]:
     """Shared device-availability scan for both dispatch modes.
 
@@ -187,13 +303,22 @@ def _classify_dispatch_devices_sync(
             DeviceNetworkSession.id,
             DeviceNetworkSession.status,
             DeviceNetworkSession.source,
+            DeviceNetworkSession.resource_type,
+            DeviceNetworkSession.egress,
         ).where(
             DeviceNetworkSession.device_id.in_(device_ids),
             DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
         )
     ).all()
     active_net_by_device = {
-        row.device_id: (row.id, row.status, row.source) for row in active_net_rows
+        row.device_id: (
+            row.id,
+            row.status,
+            row.source,
+            row.resource_type,
+            row.egress,
+        )
+        for row in active_net_rows
     }
 
     unavailable: list[dict] = []
@@ -287,7 +412,15 @@ def _classify_dispatch_devices_sync(
             })
             continue
         if did in active_net_by_device:
-            sess_id, sess_status, sess_source = active_net_by_device[did]
+            sess_id, sess_status, sess_source, sess_type, sess_egress = active_net_by_device[did]
+            if _manual_usbnet_allowed_for_dispatch(
+                sess_status=sess_status,
+                sess_source=sess_source,
+                sess_type=sess_type,
+                sess_egress=sess_egress,
+                policy=network_policy,
+            ):
+                continue
             unavailable.append({
                 "id": did, "reason": "active_network_session",
                 "session_id": sess_id,
@@ -784,7 +917,15 @@ def prepare_plan_run(
     if not device_ids:
         raise PlanDispatchError("device_ids must not be empty")
 
-    unavailable, device_host_map = _classify_dispatch_devices_sync(db, device_ids)
+    network_policy = resolve_network_dispatch_policy_sync(
+        db,
+        reqs=_analyze_plan_steps_network_requirements(steps),
+        run_context=run_context,
+        has_flash_steps=_steps_have_flash_step(steps),
+    )
+    unavailable, device_host_map = _classify_dispatch_devices_sync(
+        db, device_ids, network_policy=network_policy,
+    )
     fatal = [e for e in unavailable if e["reason"] in _FATAL_DISPATCH_REASONS]
     if fatal:
         raise PlanDispatchError(
@@ -883,6 +1024,25 @@ def prepare_plan_run(
     plan_snapshot = _build_plan_snapshot(
         plan, steps, metadata, project_log_profile=project_log_profile,
     )
+    reqs = _analyze_lifecycle_network_requirements(lifecycle)
+    requested_pool_id = _requested_pool_id_from_context(run_context)
+    pool_is_usbnet = False
+    if requested_pool_id is not None:
+        pool_row = db.get(ResourcePool, requested_pool_id)
+        pool_is_usbnet = pool_row is not None and pool_row.resource_type == "usb_net"
+    may_use_usbnet = pool_is_usbnet or (
+        requested_pool_id is None
+        and reqs.allows_poolless_usbnet
+        and (reqs.setup_network_required or reqs.allowed_types == frozenset({"usb_net"}))
+    )
+    if may_use_usbnet and not _lifecycle_has_teardown_network(lifecycle):
+        auto_td = _resolve_active_teardown_network_spec(db)
+        if auto_td is None:
+            raise PlanDispatchError(
+                f"Plan {plan_id}: scripts unavailable at prepare: teardown_network",
+                missing_scripts=["teardown_network"],
+            )
+        plan_snapshot["auto_teardown_network"] = auto_td
     # #3892 / ADR-0063 D4：vbus 刷机计划的目标设备本来就是关机态，device_offline
     # 不构成排队理由。与准入泵同样按冻结的 Plan 快照判定（D4 第 1 条；复核 #3901）。
     if is_vbus_flash_snapshot(plan_snapshot):
@@ -1328,6 +1488,42 @@ def complete_plan_run_dispatch(
     )
 
 
+def _sync_allocate_poolless_usbnet(
+    db: Session,
+    device_ids: list[int],
+    *,
+    device_host_map: dict[int, str],
+) -> dict[int, dict[str, Any]]:
+    """Allocate poolless ``usb_net(direct)`` quotas against per-host capabilities and caps."""
+    if not device_ids:
+        return {}
+    host_ids_set = {device_host_map[d] for d in device_ids if device_host_map.get(d)}
+    hosts_by_id = _load_hosts_by_id(db, host_ids_set)
+    host_usbnet_sets, _ = current_host_usbnet_device_sets_sync(db, sorted(host_ids_set))
+
+    assignments: dict[int, dict[str, Any]] = {}
+    for device_id in device_ids:
+        host_id = device_host_map.get(device_id)
+        host = hosts_by_id.get(host_id) if host_id else None
+        if host is None or not host_supports_usbnet(host):
+            raise AllocationError(
+                f"host {host_id!r} does not declare 'usb_net' capability"
+            )
+        host_cap = effective_host_usbnet_hard_cap(host)
+        cur_host_usb = host_usbnet_sets.setdefault(host_id, set())
+        if len(cur_host_usb | {device_id}) > host_cap:
+            raise AllocationError(
+                f"host {host_id!r} usb_net hard cap exceeded ({len(cur_host_usb)}/{host_cap})"
+            )
+        cur_host_usb.add(device_id)
+        assignments[device_id] = {
+            "resource_type": "usb_net",
+            "egress": DEFAULT_EGRESS,
+            "max_devices_per_host": host_cap,
+        }
+    return assignments
+
+
 def materialize_jobs_and_allocations(
     db: Session,
     pr: PlanRun,
@@ -1343,7 +1539,9 @@ def materialize_jobs_and_allocations(
          active ``wifi(direct)`` pool when no explicit pool was passed), OR
       2. the operator passed ``network_pool_id`` / ``wifi_pool_id`` and the
          lifecycle has an enabled network consumer step (``setup_network``,
-         ``connect_wifi``, or ``monkey_setup``).
+         ``connect_wifi``, or ``monkey_setup``), OR
+      3. ``setup_network`` uses poolless ``usb_net(direct)`` without requiring
+         ``network_pool_id`` (preserving & reusing already-active ``manual`` ``usb_net``).
     """
     run_ctx = pr.run_context or {}
     net_pool_id = run_ctx.get("network_pool_id")
@@ -1369,14 +1567,45 @@ def materialize_jobs_and_allocations(
         )
         requested_pool_id = None
 
-    needs_network = reqs.has_connect_wifi or (
+    needs_pooled_network = reqs.has_connect_wifi or (
         requested_pool_id is not None and reqs.has_network_steps
     )
-    if not needs_network and reqs.setup_network_required:
+    needs_poolless_usbnet = (
+        not needs_pooled_network
+        and requested_pool_id is None
+        and reqs.allows_poolless_usbnet
+        and (reqs.setup_network_required or reqs.allowed_types == frozenset({"usb_net"}))
+    )
+    if not needs_pooled_network and not needs_poolless_usbnet and reqs.setup_network_required:
         raise AllocationError("network_pool_id is required when setup_network.required=true")
 
+    requested_pool = db.get(ResourcePool, requested_pool_id) if requested_pool_id is not None else None
+    allow_reuse_manual_usbnet = (
+        (needs_poolless_usbnet or (
+            needs_pooled_network
+            and (requested_pool is None or requested_pool.resource_type == "usb_net")
+        ))
+        and "usb_net" in reqs.allowed_types
+    )
+    reused_manual_devices: dict[int, DeviceNetworkSession] = {}
+    if allow_reuse_manual_usbnet and device_ids:
+        manual_rows = db.execute(
+            select(DeviceNetworkSession).where(
+                DeviceNetworkSession.device_id.in_(device_ids),
+                DeviceNetworkSession.source == "manual",
+                DeviceNetworkSession.resource_type == "usb_net",
+                DeviceNetworkSession.status == "ACTIVE",
+            )
+        ).scalars().all()
+        for ms in manual_rows:
+            if ms.egress in reqs.allowed_egresses:
+                reused_manual_devices[ms.device_id] = ms
+
+    alloc_device_ids = [did for did in device_ids if did not in reused_manual_devices]
+
     network_assignments: dict[int, tuple[ResourcePool, dict[str, Any]]] = {}
-    if needs_network:
+    poolless_usbnet_assignments: dict[int, dict[str, Any]] = {}
+    if needs_pooled_network and alloc_device_ids:
         # ADR-0066 D3.3: connect_wifi auto-select MUST strictly pick wifi(direct).
         auto_egress = (
             DEFAULT_EGRESS
@@ -1385,7 +1614,7 @@ def materialize_jobs_and_allocations(
         )
         network_assignments = _sync_allocate_devices(
             db,
-            device_ids,
+            alloc_device_ids,
             resource_type=None,
             pool_id=requested_pool_id,
             device_host_map=device_host_map,
@@ -1394,11 +1623,35 @@ def materialize_jobs_and_allocations(
             egress=auto_egress,
         )
         logger.info(
-            "plan_dispatch_network_allocated: devices=%d pool=%s legacy=%s",
-            len(device_ids),
+            "plan_dispatch_network_allocated: devices=%d pool=%s legacy=%s reused_manual=%d",
+            len(alloc_device_ids),
             requested_pool_id if requested_pool_id is not None else "auto",
             reqs.is_legacy_only,
+            len(reused_manual_devices),
         )
+    elif needs_poolless_usbnet and alloc_device_ids:
+        poolless_usbnet_assignments = _sync_allocate_poolless_usbnet(
+            db,
+            alloc_device_ids,
+            device_host_map=device_host_map,
+        )
+        logger.info(
+            "plan_dispatch_poolless_usbnet_allocated: devices=%d reused_manual=%d",
+            len(alloc_device_ids),
+            len(reused_manual_devices),
+        )
+
+    snapshot = pr.plan_snapshot if isinstance(pr.plan_snapshot, dict) else {}
+    auto_td = snapshot.get("auto_teardown_network")
+    if (
+        auto_td is None
+        and not _lifecycle_has_teardown_network(lifecycle)
+        and (
+            bool(poolless_usbnet_assignments)
+            or any(pool.resource_type == "usb_net" for pool, _ in network_assignments.values())
+        )
+    ):
+        auto_td = _resolve_active_teardown_network_spec(db)
 
     now = datetime.now(timezone.utc)
     # Bulk materialization (reviewer, Step 4.1): build every JobInstance, then
@@ -1412,10 +1665,22 @@ def materialize_jobs_and_allocations(
     suite_params = step_params_for_dispatch(db, suite_ctx) if suite_ctx else {}
     for device_id in device_ids:
         assigned = network_assignments.get(device_id)
+        poolless_params = poolless_usbnet_assignments.get(device_id)
+        reused_manual = reused_manual_devices.get(device_id)
         resolved_pipeline = {"lifecycle": deepcopy(lifecycle)}
-        if assigned is not None:
+        if reused_manual is not None:
+            resolved_pipeline = _inject_network_params(
+                resolved_pipeline,
+                {"resource_type": "usb_net", "egress": reused_manual.egress},
+            )
+        elif assigned is not None:
             _pool, alloc_params = assigned
             resolved_pipeline = _inject_network_params(resolved_pipeline, alloc_params)
+            if _pool.resource_type == "usb_net":
+                resolved_pipeline = _append_auto_usbnet_teardown(resolved_pipeline, auto_td)
+        elif poolless_params is not None:
+            resolved_pipeline = _inject_network_params(resolved_pipeline, poolless_params)
+            resolved_pipeline = _append_auto_usbnet_teardown(resolved_pipeline, auto_td)
         if suite_params:
             resolved_pipeline = _inject_suite_params(resolved_pipeline, suite_params)
 
@@ -1438,27 +1703,38 @@ def materialize_jobs_and_allocations(
     # the fallback full-job scan until P2 — set it here for both paths.
     pr.total_job_count = len(jobs)
 
-    if network_assignments:
-        _sync_create_allocations(db, network_assignments, job_device_pairs)
+    if network_assignments or poolless_usbnet_assignments:
+        if network_assignments:
+            _sync_create_allocations(db, network_assignments, job_device_pairs)
         # ADR-0066 D2.4 Point 1: reserve device_network_session in the same tx.
         reserved_sessions: list[DeviceNetworkSession] = []
         for job in jobs:
             assigned = network_assignments.get(job.device_id)
-            if assigned is None:
+            poolless_params = poolless_usbnet_assignments.get(job.device_id)
+            if assigned is None and poolless_params is None:
                 continue
-            pool, _params = assigned
             host_id = job.host_id or device_host_map.get(job.device_id)
             if not host_id:
                 raise AllocationError(
                     f"device {job.device_id} missing host_id for network session reservation"
                 )
+            if assigned is not None:
+                pool, _params = assigned
+                sess_pool_id = pool.id
+                sess_type = pool.resource_type
+                sess_egress = pool_egress(pool.config)
+            else:
+                assert poolless_params is not None
+                sess_pool_id = None
+                sess_type = "usb_net"
+                sess_egress = str(poolless_params["egress"])
             reserved_sessions.append(
                 DeviceNetworkSession(
                     device_id=job.device_id,
                     host_id=host_id,
-                    resource_pool_id=pool.id,
-                    resource_type=pool.resource_type,
-                    egress=pool_egress(pool.config),
+                    resource_pool_id=sess_pool_id,
+                    resource_type=sess_type,
+                    egress=sess_egress,
                     source="job",
                     plan_run_id=pr.id,
                     job_instance_id=job.id,

@@ -82,4 +82,16 @@ describe('长请求超时豁免（#1199）', () => {
       { timeout: NO_TIMEOUT },
     );
   });
+
+  it('设备批量开关 USB 供网豁免应用层超时', async () => {
+    const { devices } = await import('./devices');
+
+    await devices.bulkUsbNet([1, 2], 'enable');
+
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/devices/bulk-usb-net',
+      { device_ids: [1, 2], action: 'enable' },
+      { timeout: NO_TIMEOUT },
+    );
+  });
 });

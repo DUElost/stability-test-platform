@@ -93,6 +93,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "bulk_assign_project_models",
     "bulk_skip_oobe",
     "bulk_swipe_trail",
+    "bulk_usb_net",  # B13-S2 #4212 设备页批量开关 USB 供网；business 90d
     "clear_device_intent",  # #3159 host 设备面意图位清除；与 retire/unretire_host 同族
     "compat_rerun_purge",  # B8 U5 #4045 人工确认回收动作；与 trigger 同族，business 90d
     "compat_rerun_supply_request",  # #4080 本地原件异步供给登记；与 trigger 同族，business 90d
@@ -128,6 +129,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "manual_network_supply_enable",  # B13-U1 #4212 管理员手动开启受管调试供网；business 90d
     "manual_network_supply_release_requested",  # B13-U2 #4212 管理员触发手动供网强制释放；business 90d
     "manual_network_supply_renew",  # B13-U1 #4212 管理员续期手动调试供网；business 90d
+    "manual_usbnet_supply_reserve",  # B13-S1 #4212 无租约无 TTL 手动开启 USB 供网；business 90d
     "network_session_audit_override",  # B13-U2 #4212 管理员专用审计放行网络供给会话；business 90d
     "patrol_manual_exit",
     "patrol_manual_retry",

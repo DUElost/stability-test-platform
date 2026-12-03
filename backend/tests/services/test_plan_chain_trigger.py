@@ -248,6 +248,7 @@ class TestPlanChainTriggerRollback:
             status="FAILED",
             plan_snapshot={"plan_id": next_plan_id},
             run_type="CHAIN",
+            chain_role="sequence",
             triggered_by="test",
             parent_plan_run_id=pr.id,
             chain_index=1,
@@ -306,6 +307,7 @@ class TestPlanChainInterruptedFlagReconciliation:
             status="RUNNING",
             plan_snapshot={"plan_id": parent_plan.next_plan_id},
             run_type="CHAIN",
+            chain_role="sequence",
             triggered_by="test",
             parent_plan_run_id=parent.id,
             root_plan_run_id=parent.id,
@@ -338,6 +340,7 @@ class TestPlanChainInterruptedFlagReconciliation:
             status="RUNNING",
             plan_snapshot={"plan": {"id": next_plan_id}},
             run_type="CHAIN",
+            chain_role="sequence",
             parent_plan_run_id=parent.id,
             root_plan_run_id=parent.id,
             chain_index=1,
@@ -797,6 +800,7 @@ class TestChainTriggerSettleWindow:
         existing = PlanRun(
             plan_id=child_plan.id, status="QUEUED",
             plan_snapshot=parent.plan_snapshot, run_type="CHAIN",
+            chain_role="sequence",
             triggered_by="test", parent_plan_run_id=parent.id,
             chain_index=(parent.chain_index or 0) + 1,
         )
@@ -1104,6 +1108,7 @@ def test_chain_missing_segments_counts_uncreated_downstream(db_session):
         root_plan_run_id=pr.id,
         chain_index=1,
         run_type="CHAIN",
+        chain_role="sequence",
         triggered_by="chain",
         started_at=now,
     )

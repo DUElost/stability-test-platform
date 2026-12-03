@@ -440,6 +440,42 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "backend/api/schemas/plan_run.py",
+        "PlanRunTreeNodeOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeNode",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeDeviceOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeDevice",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeErrorItemOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeErrorItem",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTree",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeResolveItemOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeResolveItem",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeResolveOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeResolve",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
         "PlanRunDevicesOut",
         "frontend/src/utils/api/types.ts",
         "PlanRunDevicesPayload",
@@ -735,6 +771,19 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "BulkSkipOobeDeviceResult",
         "frontend/src/utils/api/types.ts",
         "BulkSkipOobeResultItem",
+    ),
+    # B13-S2（#4212）：设备页批量开关 USB 供网响应（键集与后端 Out 逐名一致）。
+    (
+        "backend/api/schemas/device.py",
+        "BulkUsbNetOut",
+        "frontend/src/utils/api/types.ts",
+        "BulkUsbNetResult",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "BulkUsbNetDeviceResult",
+        "frontend/src/utils/api/types.ts",
+        "BulkUsbNetResultItem",
     ),
     # #2962 B（ADR-0057 D2）：设备退役（单台 DeviceOut 已由上登记覆盖；批量
     # 端点有独立 Out/结果行，前端 devices.ts 消费，逐名对拍）。

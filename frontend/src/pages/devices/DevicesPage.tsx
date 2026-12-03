@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Smartphone } from 'lucide-react';
+import { Plus, Smartphone, Usb, X } from 'lucide-react';
 import { useToast } from '@/hooks/useToast';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useFleetDeviceUpdates } from '@/hooks/useFleetDeviceUpdates';
@@ -20,6 +20,8 @@ import { AssignProjectDialog } from './components/AssignProjectDialog';
 import { ProjectFilterSelect, UNASSIGNED_FILTER_VALUE } from '@/components/project/ProjectFilterSelect';
 import { api, assignDevicesToProject, toApiError } from '@/utils/api';
 import type {
+  BulkUsbNetResult,
+  BulkUsbNetStatus,
   Device,
   DeviceFilterQueryParams,
   DeviceListItem,
@@ -123,6 +125,9 @@ function toDeviceTableData(device: DeviceListItem | Device): DeviceTableData {
     usb_presence: device.usb_presence ?? null,
     active_lease_type: device.active_lease_type ?? null,
     active_lease_reason: device.active_lease_reason ?? null,
+    active_network_type: device.active_network_type ?? null,
+    active_network_status: device.active_network_status ?? null,
+    active_network_source: device.active_network_source ?? null,
   };
 }
 
@@ -714,6 +719,32 @@ export default function DevicesPage() {
     },
   });
 
+  const [usbNetResult, setUsbNetResult] = useState<BulkUsbNetResult | null>(null);
+
+  const usbNetMutation = useMutation({
+    mutationFn: (action: 'enable' | 'disable') =>
+      api.devices.bulkUsbNet(effectiveSelectedIds, action),
+    onSuccess: (result) => {
+      setUsbNetResult(result);
+      queryClient.invalidateQueries({ queryKey: deviceKeys.allLists() });
+      const verb = result.action === 'enable' ? '开启' : '关闭';
+      const summary =
+        `USB 供网${verb}（v${result.script_version}）：成功 ${result.ok}` +
+        (result.already_enabled > 0 ? ` · 已开启 ${result.already_enabled}` : '') +
+        (result.in_use > 0 ? ` · 使用中 ${result.in_use}` : '') +
+        (result.pending_cleanup > 0 ? ` · 待清理 ${result.pending_cleanup}` : '') +
+        ` · 跳过 ${result.skipped} · 失败 ${result.failed}`;
+      if (result.failed > 0) {
+        toast.error(summary);
+      } else {
+        toast.success(summary);
+      }
+    },
+    onError: (error: unknown) => {
+      toast.error(`USB 供网操作失败: ${toApiError(error).message}`);
+    },
+  });
+
   type RetireOutcome =
     | { kind: 'retire'; batch: Awaited<ReturnType<typeof api.devices.retireBatch>> }
     | { kind: 'unretire'; ok: number; failed: string[] };
@@ -871,9 +902,79 @@ export default function DevicesPage() {
 
   const pageDeviceMap = new Map(formattedDevices.map((d) => [d.id, d]));
 
+  const usbNetStatusBadge: Record<BulkUsbNetStatus, { label: string; className: string }> = {
+    enabled: { label: '已开启', className: 'bg-success/15 text-success' },
+    already_enabled: { label: '已开启(复用)', className: 'bg-info/15 text-info' },
+    disabled: { label: '已关闭', className: 'bg-success/15 text-success' },
+    in_use: { label: '使用中', className: 'bg-warning/20 text-warning' },
+    pending_cleanup: { label: '待清理', className: 'bg-warning/20 text-warning' },
+    skipped: { label: '已跳过', className: 'bg-muted text-muted-foreground' },
+    failed: { label: '失败', className: 'bg-destructive/15 text-destructive' },
+  };
+
   return (
     <PageContainer width="wide" scrollable={false} className="py-2.5 lg:py-2.5">
       <PageHeader title="物理设备" />
+
+      {usbNetResult && (
+        <div
+          data-testid="usbnet-bulk-results"
+          className="mb-2 rounded-lg border border-border bg-card px-3 py-2 text-xs shadow-sm"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+              <Usb className="h-3.5 w-3.5 text-primary" />
+              <span>
+                USB 供网{usbNetResult.action === 'enable' ? '开启' : '关闭'}结果（v{usbNetResult.script_version}）
+              </span>
+              <span className="text-muted-foreground">
+                成功 {usbNetResult.ok} · 复用 {usbNetResult.already_enabled} · 使用中 {usbNetResult.in_use} · 待清理 {usbNetResult.pending_cleanup} · 跳过 {usbNetResult.skipped} · 失败 {usbNetResult.failed}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="关闭 USB 供网结果"
+              onClick={() => setUsbNetResult(null)}
+              className="h-6 w-6 p-0 text-muted-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+          <div className="mt-1.5 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+            {usbNetResult.results.map((item) => {
+              const badge = usbNetStatusBadge[item.status] ?? {
+                label: item.status,
+                className: 'bg-muted text-muted-foreground',
+              };
+              return (
+                <div
+                  key={item.device_id}
+                  data-testid={`usbnet-result-${item.device_id}`}
+                  className="flex items-center gap-1.5 rounded border border-border/70 bg-background px-2 py-1"
+                >
+                  <span className="font-mono text-[11px] font-medium text-foreground">
+                    {item.serial}
+                  </span>
+                  <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium', badge.className)}>
+                    {badge.label}
+                  </span>
+                  {item.assigned_ip ? (
+                    <span className="font-mono text-[10px] text-muted-foreground">
+                      {item.assigned_ip}
+                    </span>
+                  ) : null}
+                  {item.error ? (
+                    <span className="max-w-[220px] truncate text-[10px] text-muted-foreground" title={item.error}>
+                      {item.error}
+                    </span>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Device Table（视口锁高 + 服务端分页 + 独立三级 Facets + 固定分页底栏） */}
       <div className="flex flex-1 min-h-0 flex-col">
@@ -997,6 +1098,8 @@ export default function DevicesPage() {
         swipeTrailPending={swipeTrailMutation.isPending}
         canSkipOobe={isAdmin}
         skipOobePending={skipOobeMutation.isPending}
+        canUsbNet={isAdmin}
+        usbNetPending={usbNetMutation.isPending}
         canRetire={isAdmin}
         retirePending={retireMutation.isPending}
         exportPending={readOnlyExportPending}
@@ -1006,6 +1109,8 @@ export default function DevicesPage() {
         onSwipeTrailOn={() => swipeTrailMutation.mutate(true)}
         onSwipeTrailOff={() => swipeTrailMutation.mutate(false)}
         onSkipOobe={() => skipOobeMutation.mutate()}
+        onUsbNetEnable={() => usbNetMutation.mutate('enable')}
+        onUsbNetDisable={() => usbNetMutation.mutate('disable')}
         onRetire={() => setRetireDialog({ open: true, mode: 'retire' })}
         onUnretire={() => setRetireDialog({ open: true, mode: 'unretire' })}
         onCopySerials={() => void handleCopySerials()}
