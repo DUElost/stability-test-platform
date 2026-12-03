@@ -14,10 +14,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.plan_run import ChainNodeOut, PlanChainOut
-from backend.models.enums import PlanRunStatus
+from backend.models.enums import PlanRunChainRole, PlanRunStatus
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.services.plan_run_read_common import duration_seconds, iso
+
+#: ADR-0070 D2：线性 ``next_plan_id`` 链视图只展开 root + sequence。
+_LINEAR_CHAIN_ROLES = frozenset({
+    PlanRunChainRole.ROOT.value,
+    PlanRunChainRole.SEQUENCE.value,
+})
 
 # Mirror write-side ``backend.api.routes.plans.MAX_CHAIN_DEPTH``（#753）。
 # 不从 routes 反向 import（#1519）。
@@ -59,11 +65,12 @@ def build_plan_run_chain(db: Session, pr: PlanRun) -> PlanChainOut:
         沿 next_plan_id 每个未触发链节一个占位节点;仅链首节点承载
         is_blocked/block_reason,后续节点固定 block_reason="等待前序 Plan 触发"
     """
-    # 1) 沿 chain 收集所有已存在的 PlanRun
+    # 1) 沿 chain 收集线性顺序链 PlanRun（ADR-0070：排除 catchup/fallback/…）
     root_id = pr.root_plan_run_id or pr.id
     chain_runs = db.execute(
         select(PlanRun)
         .where((PlanRun.id == root_id) | (PlanRun.root_plan_run_id == root_id))
+        .where(PlanRun.chain_role.in_(_LINEAR_CHAIN_ROLES))
         .order_by(PlanRun.chain_index.asc(), PlanRun.id.asc())
     ).scalars().all()
 
@@ -81,7 +88,7 @@ def build_plan_run_chain(db: Session, pr: PlanRun) -> PlanChainOut:
         for r in chain_runs
     ]
 
-    # 3) next Plan 完整链:取 chain_runs 末尾 PlanRun 对应 Plan.next_plan_id,
+    # 3) next Plan 完整链:取线性链尾 PlanRun 对应 Plan.next_plan_id,
     #    沿 next_plan_id 展开到链尾——未触发节点全部 pending 占位（2026-09-01
     #    「执行链未显示完整」反馈:原实现只显示 1 跳,后续链节丢失）。
     if chain_runs:
