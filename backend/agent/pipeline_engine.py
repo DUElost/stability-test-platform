@@ -1908,6 +1908,38 @@ class PipelineEngine:
             return ",".join(parts) or "(none)"
         except Exception:
             return "(snapshot failed)"
+    def _maybe_preserve_manual_usbnet(self, phase: str, step: dict) -> bool:
+        """Skip setup/teardown of a reused ``source='manual'`` ``usb_net`` session cleanly."""
+        script_name = script_name_from_step(step)
+        net_sess = getattr(self, "_network_session", None)
+        is_manual_usbnet = (
+            isinstance(net_sess, dict)
+            and net_sess.get("resource_type") == "usb_net"
+            and net_sess.get("source") == "manual"
+        )
+        if not is_manual_usbnet:
+            return False
+        should_skip = (
+            phase == "init" and script_name == "setup_network" and bool(net_sess.get("reused_manual"))
+        ) or (phase == "teardown" and script_name == "teardown_network")
+        if not should_skip:
+            return False
+        if getattr(self, "_footprint_families", None) is None:
+            self._footprint_families = set()
+        if getattr(self, "_disarm_results", None) is None:
+            self._disarm_results = {}
+        skip_reason = "reused_manual_usb_net" if phase == "init" else "preserve_manual_usb_net"
+        step_id = step.get("step_id", "unknown")
+        if bool(step.get("trace", True)):
+            self._report_step_trace_mq(
+                step_id,
+                phase,
+                "COMPLETED",
+                "SKIPPED",
+                output=skip_reason,
+            )
+        return True
+
     def _run_step_with_permit(
         self,
         phase: str,
@@ -1926,6 +1958,8 @@ class PipelineEngine:
         or lease-lost; keep waiting up to the step wall clock. ``SchedulerShutdown``
         still returns immediately and records ``incomplete``.
         """
+        if self._maybe_preserve_manual_usbnet(phase, step):
+            return True
         scheduler = getattr(self, "_scheduler", None)
         if scheduler is None:
             self._last_step_error = "operation_scheduler_required"

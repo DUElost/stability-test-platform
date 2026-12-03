@@ -165,4 +165,29 @@ describe('DeviceBulkActionBar', () => {
     expect(skipOobe).toHaveAttribute('aria-disabled', 'true');
   });
 
+  it('renders bulk USB-Net enable/disable buttons and invokes callbacks', async () => {
+    const user = userEvent.setup();
+    const onEnable = vi.fn();
+    const onDisable = vi.fn();
+    render(
+      <DeviceBulkActionBar
+        selectedCount={2}
+        filteredCount={2}
+        selectedFilteredCount={2}
+        canUsbNet
+        onUsbNetEnable={onEnable}
+        onUsbNetDisable={onDisable}
+        {...handlers}
+      />,
+    );
+    const enableBtn = screen.getByTestId('device-bulk-usbnet-enable');
+    const disableBtn = screen.getByTestId('device-bulk-usbnet-disable');
+    expect(enableBtn).toHaveTextContent('开启 USB 供网');
+    expect(disableBtn).toHaveTextContent('关闭 USB 供网');
+    await user.click(enableBtn);
+    await user.click(disableBtn);
+    expect(onEnable).toHaveBeenCalledOnce();
+    expect(onDisable).toHaveBeenCalledOnce();
+  });
+
 });
