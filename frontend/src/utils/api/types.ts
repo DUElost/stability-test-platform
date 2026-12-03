@@ -2767,6 +2767,88 @@ export interface PlanChain {
   nodes: ChainNode[];                    // ordered by chain_index ascending
 }
 
+// ─── ADR-0070 / B15 U2/U4: PlanRun 根级树聚合与派生/归并契约 ────────────────
+
+export type PlanRunChainRole =
+  | 'root'
+  | 'sequence'
+  | 'catchup'
+  | 'fallback'
+  | 'append'
+  | 'manual_attach';
+
+export type PlanRunTargetDeviceScope =
+  | 'all'
+  | 'succeeded_only'
+  | 'failed_only'
+  | 'manual_subset'
+  | 'survivors';
+
+export interface PlanRunDeriveChildInput {
+  chain_role: 'catchup' | 'append';
+  device_ids: number[];
+  plan_id?: number | null;
+  target_device_scope?: PlanRunTargetDeviceScope | null;
+  timeout_seconds?: number | null;
+  use_root_remaining_timeout?: boolean;
+}
+
+export interface PlanRunAttachChildInput {
+  child_plan_run_id: number;
+}
+
+export interface PlanRunTreeNode {
+  plan_run_id: number;
+  plan_id: number;
+  parent_plan_run_id?: number | null;
+  root_plan_run_id: number;
+  chain_role: PlanRunChainRole;
+  chain_index: number;
+  status: string;
+  run_type: string;
+  target_device_scope?: PlanRunTargetDeviceScope | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  scan_status?: string | null;
+  merge_status?: string | null;
+  physical_root_plan_run_id: number;
+  is_request_anchor: boolean;
+}
+
+export interface PlanRunTreeDevice {
+  device_id: number;
+  plan_run_id: number;
+  job_id: number;
+  job_status: string;
+  ended_at?: string | null;
+}
+
+export interface PlanRunTreeErrorItem {
+  plan_run_id: number;
+  error: unknown;
+}
+
+export interface PlanRunTree {
+  root_plan_run_id: number;
+  request_plan_run_id: number;
+  nodes: PlanRunTreeNode[];
+  root_errors: PlanRunTreeErrorItem[];
+  latest_devices: PlanRunTreeDevice[];
+}
+
+export interface PlanRunTreeResolveItem {
+  plan_run_id: number;
+  parent_plan_run_id?: number | null;
+  chain_role: PlanRunChainRole;
+  physical_root_plan_run_id: number;
+}
+
+export interface PlanRunTreeResolve {
+  root_plan_run_id: number;
+  plan_run_ids: number[];
+  items: PlanRunTreeResolveItem[];
+}
+
 export type StageStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface StageStep {

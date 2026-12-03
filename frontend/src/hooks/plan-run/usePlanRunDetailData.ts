@@ -18,6 +18,8 @@ import { dedupKeys, planRunKeys } from '@/utils/api/queryKeys';
 import { SOCKET_MESSAGE_TYPES } from '@/utils/socketEvents';
 import type {
   ChainDispatchFailed,
+  PlanRunAttachChildInput,
+  PlanRunDeriveChildInput,
   PlanRunMinimapDevice,
   WatcherTimeScope,
 } from '@/utils/api/types';
@@ -146,6 +148,14 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     refetchInterval: isTerminal ? false : refetchInterval,
   });
 
+  // ADR-0070 / B15 U4：根级主/子 PlanRun 树聚合视图
+  const treeQ = useQuery({
+    queryKey: ['plan-runs', 'tree', id] as const,
+    queryFn: () => api.planRuns.getTree(id),
+    enabled: !!id,
+    refetchInterval: isTerminal ? false : refetchInterval,
+  });
+
   // #3653 U4：按具体 Job 读 L3；键含 jobId，切换设备不会串缓存值。
   const jobProjectionQ = useQuery({
     queryKey: planRunKeys.jobParameterProjection(id, projectionJobId ?? 0),
@@ -161,6 +171,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     selectedJobQ.isFetching ||
     watcherQ.isFetching ||
     chainQ.isFetching ||
+    treeQ.isFetching ||
     jobProjectionQ.isFetching;
 
   const invalidateSelectedJob = useCallback(() => {
@@ -175,6 +186,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     for (const key of planRunRefreshKeys(id)) {
       qc.invalidateQueries({ queryKey: key });
     }
+    qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
     invalidateSelectedJob();
   }, [qc, id, invalidateSelectedJob]);
 
@@ -195,6 +207,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
         // Run 级状态变迁低频，保持即时（abort/终态需尽快反映）。
         qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
+        qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
         qc.invalidateQueries({ queryKey: planRunKeys.timeline(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.devicesByRun(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.logsByRun(id) });
@@ -299,6 +312,48 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     },
   });
 
+  const deriveChildMut = useMutation({
+    mutationFn: (payload: PlanRunDeriveChildInput) => api.planRuns.deriveChild(id, payload),
+    onSuccess: (child) => {
+      toast.success(`已派生子计划 PlanRun #${child.id}`);
+      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
+    },
+    onError: (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`派生子计划失败: ${msg}`);
+    },
+  });
+
+  const attachChildMut = useMutation({
+    mutationFn: (payload: PlanRunAttachChildInput) => api.planRuns.attachChild(id, payload),
+    onSuccess: (child) => {
+      toast.success(`已将 PlanRun #${child.id} 归并挂载到当前树`);
+      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
+    },
+    onError: (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`挂载子计划失败: ${msg}`);
+    },
+  });
+
+  const detachChildMut = useMutation({
+    mutationFn: (targetRunId: number) => api.planRuns.detachChild(targetRunId),
+    onSuccess: (child) => {
+      toast.success(`已将 PlanRun #${child.id} 解绑为独立根`);
+      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
+    },
+    onError: (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`解绑子计划失败: ${msg}`);
+    },
+  });
+
   const chainDispatchFailed = useMemo(() => {
     const summary = runQ.data?.result_summary;
     const fail = summary?.chain_dispatch_failed;
@@ -345,6 +400,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     selectedJobQ,
     watcherQ,
     chainQ,
+    treeQ,
     jobProjectionQ,
     isTerminal,
     isAnyFetching,
@@ -355,6 +411,9 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     retryMut,
     exitMut,
     retryDispatchMut,
+    deriveChildMut,
+    attachChildMut,
+    detachChildMut,
     chainDispatchFailed,
     stuckJobs,
     planName,

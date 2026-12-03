@@ -440,6 +440,42 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "backend/api/schemas/plan_run.py",
+        "PlanRunTreeNodeOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeNode",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeDeviceOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeDevice",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeErrorItemOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeErrorItem",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTree",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeResolveItemOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeResolveItem",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeResolveOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeResolve",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
         "PlanRunDevicesOut",
         "frontend/src/utils/api/types.ts",
         "PlanRunDevicesPayload",

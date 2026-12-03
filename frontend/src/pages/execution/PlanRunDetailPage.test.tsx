@@ -28,6 +28,10 @@ const mocks = vi.hoisted(() => ({
     plan_run_id: 12, data_authority: 'device_log_event', total: 0, items: [],
   }),
   getChain: vi.fn(),
+  getTree: vi.fn(),
+  deriveChild: vi.fn(),
+  attachChild: vi.fn(),
+  detachChild: vi.fn(),
   jobParameterProjection: vi.fn(),
   abort: vi.fn(),
   manualRetryJob: vi.fn(),
@@ -76,6 +80,10 @@ vi.mock('@/utils/api', () => ({
       getWatcherSummary: mocks.getWatcherSummary,
       getLogEvents: mocks.getLogEvents,
       getChain: mocks.getChain,
+      getTree: mocks.getTree,
+      deriveChild: mocks.deriveChild,
+      attachChild: mocks.attachChild,
+      detachChild: mocks.detachChild,
       jobParameterProjection: mocks.jobParameterProjection,
       abort: mocks.abort,
       manualRetryJob: mocks.manualRetryJob,
@@ -137,6 +145,34 @@ function renderPage(initialEntries: string[] = ['/execution/plan-runs/12']) {
 beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
+  mocks.getTree.mockResolvedValue({
+    root_plan_run_id: 12,
+    request_plan_run_id: 12,
+    nodes: [
+      {
+        plan_run_id: 12,
+        plan_id: 7,
+        parent_plan_run_id: null,
+        root_plan_run_id: 12,
+        chain_role: 'root',
+        chain_index: 0,
+        status: 'RUNNING',
+        run_type: 'MANUAL',
+        target_device_scope: null,
+        started_at: '2026-12-03T00:00:00Z',
+        ended_at: null,
+        scan_status: null,
+        merge_status: null,
+        physical_root_plan_run_id: 12,
+        is_request_anchor: true,
+      },
+    ],
+    root_errors: [],
+    latest_devices: [],
+  });
+  mocks.deriveChild.mockResolvedValue({ id: 100 });
+  mocks.attachChild.mockResolvedValue({ id: 99 });
+  mocks.detachChild.mockResolvedValue({ id: 99 });
   mocks.jobParameterProjection.mockResolvedValue({
     layer: 'L3',
     context: {
@@ -1525,5 +1561,238 @@ describe('PlanRunDetailPage', () => {
     expect(screen.queryByTestId('device-drawer-next')).not.toBeInTheDocument();
     expect(mocks.getJobTimeline).not.toHaveBeenCalled();
     expect(mocks.getJobWatcherSignals).not.toHaveBeenCalled();
+  });
+
+  it('B15-U4: 含 FAILED 子计划的树视图正常展示扫描状态、根级汇总报错且不禁用日志入口', async () => {
+    mocks.getTree.mockResolvedValueOnce({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'SUCCESS',
+          run_type: 'SCHEDULE',
+          target_device_scope: null,
+          started_at: '2026-12-03T00:00:00Z',
+          ended_at: '2026-12-03T01:00:00Z',
+          scan_status: 'done',
+          merge_status: 'done',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+        {
+          plan_run_id: 15,
+          plan_id: 7,
+          parent_plan_run_id: 12,
+          root_plan_run_id: 12,
+          chain_role: 'catchup',
+          chain_index: 1,
+          status: 'FAILED',
+          run_type: 'MANUAL',
+          target_device_scope: 'failed_only',
+          started_at: '2026-12-03T01:10:00Z',
+          ended_at: '2026-12-03T01:40:00Z',
+          scan_status: 'done',
+          merge_status: 'skipped_failed',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: false,
+        },
+      ],
+      root_errors: [{ plan_run_id: 15, error: 'device_timeout' }],
+      latest_devices: [],
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tree-node-15')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('tree-node-role-15')).toHaveTextContent('补跑');
+    expect(screen.getByTestId('tree-node-status-15')).toHaveTextContent('FAILED');
+    expect(screen.getByTestId('tree-node-15')).toHaveTextContent('Scan: done');
+    expect(screen.getByTestId('tree-node-15')).toHaveTextContent('Merge: skipped_failed');
+    expect(screen.getByTestId('plan-run-tree-root-errors')).toHaveTextContent('PlanRun #15: device_timeout');
+
+    const logsBtn = screen.getByTestId('tree-node-logs-15');
+    expect(logsBtn).toBeEnabled();
+    fireEvent.click(logsBtn);
+    expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-runs/15?section=delivery');
+  });
+
+  it('B15-U4: 非 manual_attach、非终态或含子节点的子 Run 禁用解绑，仅合规叶子节点可解绑', async () => {
+    mocks.getTree.mockResolvedValueOnce({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'SUCCESS',
+          run_type: 'SCHEDULE',
+          target_device_scope: null,
+          started_at: '2026-12-03T00:00:00Z',
+          ended_at: '2026-12-03T01:00:00Z',
+          scan_status: 'done',
+          merge_status: 'done',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+        {
+          plan_run_id: 15,
+          plan_id: 7,
+          parent_plan_run_id: 12,
+          root_plan_run_id: 12,
+          chain_role: 'catchup',
+          chain_index: 1,
+          status: 'FAILED',
+          run_type: 'MANUAL',
+          target_device_scope: 'failed_only',
+          started_at: null,
+          ended_at: null,
+          scan_status: null,
+          merge_status: null,
+          physical_root_plan_run_id: 12,
+          is_request_anchor: false,
+        },
+        {
+          plan_run_id: 16,
+          plan_id: 7,
+          parent_plan_run_id: 12,
+          root_plan_run_id: 12,
+          chain_role: 'manual_attach',
+          chain_index: 0,
+          status: 'RUNNING',
+          run_type: 'MANUAL',
+          target_device_scope: null,
+          started_at: null,
+          ended_at: null,
+          scan_status: null,
+          merge_status: null,
+          physical_root_plan_run_id: 16,
+          is_request_anchor: false,
+        },
+        {
+          plan_run_id: 17,
+          plan_id: 7,
+          parent_plan_run_id: 12,
+          root_plan_run_id: 12,
+          chain_role: 'manual_attach',
+          chain_index: 0,
+          status: 'SUCCESS',
+          run_type: 'SCHEDULE',
+          target_device_scope: null,
+          started_at: null,
+          ended_at: null,
+          scan_status: null,
+          merge_status: null,
+          physical_root_plan_run_id: 17,
+          is_request_anchor: false,
+        },
+        {
+          plan_run_id: 18,
+          plan_id: 7,
+          parent_plan_run_id: 17,
+          root_plan_run_id: 12,
+          chain_role: 'manual_attach',
+          chain_index: 1,
+          status: 'SUCCESS',
+          run_type: 'MANUAL',
+          target_device_scope: null,
+          started_at: null,
+          ended_at: null,
+          scan_status: null,
+          merge_status: null,
+          physical_root_plan_run_id: 18,
+          is_request_anchor: false,
+        },
+      ],
+      root_errors: [],
+      latest_devices: [],
+    });
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('detach-node-18')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('detach-node-12')).not.toBeInTheDocument();
+    expect(screen.getByTestId('detach-node-15')).toBeDisabled();
+    expect(screen.getByTestId('detach-node-16')).toBeDisabled();
+    expect(screen.getByTestId('detach-node-17')).toBeDisabled();
+    expect(screen.getByTestId('detach-node-18')).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId('detach-node-18'));
+    await waitFor(() => {
+      expect(mocks.detachChild).toHaveBeenCalledWith(18);
+    });
+  });
+
+  it('B15-U4: 挂载自身被前端拦截，后端拒绝非孤立/非终态子 Run 时展示明确错误反馈', async () => {
+    mocks.attachChild.mockRejectedValueOnce(
+      new Error('PlanRun 99 is not an orphan root (root_plan_run_id=50)'),
+    );
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('attach-child-btn')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('attach-child-btn'));
+    fireEvent.change(screen.getByTestId('attach-child-id-input'), { target: { value: '12' } });
+    fireEvent.click(screen.getByTestId('attach-child-submit'));
+
+    expect(screen.getByTestId('attach-child-error')).toHaveTextContent('不能将当前 PlanRun 挂载到自身');
+    expect(mocks.attachChild).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId('attach-child-id-input'), { target: { value: '99' } });
+    fireEvent.click(screen.getByTestId('attach-child-submit'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('attach-child-error')).toHaveTextContent('PlanRun 99 is not an orphan root');
+    });
+  });
+
+  it('B15-U4: 派生子计划校验正整数超时并正确提交参数', async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('derive-child-btn')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId('derive-child-btn'));
+    const timeoutToggle = screen.getByLabelText(/沿用主计划剩余时长/);
+    await user.click(timeoutToggle);
+    const timeoutInput = screen.getByLabelText(/自定义超时时长/);
+    await user.clear(timeoutInput);
+    await user.type(timeoutInput, '0');
+    await user.type(screen.getByPlaceholderText('例如：101, 102'), '101');
+    await user.click(screen.getByTestId('derive-child-submit'));
+
+    expect(screen.getByTestId('derive-child-error')).toHaveTextContent('自定义超时时长必须为正整数');
+    expect(mocks.deriveChild).not.toHaveBeenCalled();
+
+    await user.clear(timeoutInput);
+    await user.type(timeoutInput, '600');
+    await user.click(screen.getByTestId('derive-child-submit'));
+
+    await waitFor(() => {
+      expect(mocks.deriveChild).toHaveBeenCalledWith(12, {
+        chain_role: 'catchup',
+        device_ids: [101],
+        target_device_scope: 'failed_only',
+        use_root_remaining_timeout: false,
+        timeout_seconds: 600,
+      });
+    });
   });
 });

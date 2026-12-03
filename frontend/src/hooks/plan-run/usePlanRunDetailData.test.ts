@@ -13,6 +13,10 @@ const mocks = vi.hoisted(() => ({
   getJobDetail: vi.fn(),
   getWatcherSummary: vi.fn(),
   getChain: vi.fn(),
+  getTree: vi.fn(),
+  deriveChild: vi.fn(),
+  attachChild: vi.fn(),
+  detachChild: vi.fn(),
   jobParameterProjection: vi.fn(),
 }));
 
@@ -42,6 +46,10 @@ vi.mock('@/utils/api', () => ({
       getJobDetail: mocks.getJobDetail,
       getWatcherSummary: mocks.getWatcherSummary,
       getChain: mocks.getChain,
+      getTree: mocks.getTree,
+      deriveChild: mocks.deriveChild,
+      attachChild: mocks.attachChild,
+      detachChild: mocks.detachChild,
       jobParameterProjection: mocks.jobParameterProjection,
       abort: vi.fn(),
       triggerExtract: vi.fn(),
@@ -88,6 +96,13 @@ describe('usePlanRunDetailData (#3653 U4)', () => {
     mocks.getJobDetail.mockResolvedValue({ plan_run_id: 12, job_id: 101, device_id: 11, step_trace_count: 0, artifact_count: 0 });
     mocks.getWatcherSummary.mockResolvedValue({ plan_run_id: 12 });
     mocks.getChain.mockResolvedValue({ plan_run_id: 12, items: [] });
+    mocks.getTree.mockResolvedValue({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [],
+      root_errors: [],
+      latest_devices: [],
+    });
     mocks.jobParameterProjection.mockResolvedValue({
       layer: 'L3',
       context: {
