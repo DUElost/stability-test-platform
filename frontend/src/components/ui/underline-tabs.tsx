@@ -7,6 +7,7 @@ export interface UnderlineTabItem {
   key: string;
   label: string;
   to: string;
+  state?: unknown;
   end?: boolean;
   testId?: string;
 }
@@ -39,6 +40,7 @@ export function UnderlineTabs({
         <NavLink
           key={item.key}
           to={item.to}
+          state={item.state}
           end={item.end}
           data-testid={item.testId}
           className={tabLinkClass(activeKey === item.key)}

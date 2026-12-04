@@ -84,7 +84,8 @@ def test_unisoc_reboot_abnormal_reason_still_reports(tmp_path):
     )
     meta = UnisocPlatformCollector().parse_metadata(event_dir)
     assert meta.event_type == "UNIVIEW"
-    assert meta.event_subtype == "Boot Category"
+    assert meta.event_subtype == "Reboot"
+    assert meta.package_name == "kernel_crash"
     assert meta.device_timestamp_raw == "2026-09-08_06:00:00.000"
 
 
@@ -126,7 +127,7 @@ def test_unisoc_reboot_dup_key_ap_watchdog_timeout_reports(tmp_path):
     )
     meta = UnisocPlatformCollector().parse_metadata(event_dir)
     assert meta.event_type == "UNIVIEW"
-    assert meta.event_subtype == "Boot Category"
+    assert meta.event_subtype == "Reboot"
     assert meta.package_name == "ap_watchdog_timeout"
     assert meta.device_timestamp_raw == "2026-12-02_21:02:41.333"
 
@@ -138,6 +139,31 @@ def test_unisoc_reboot_dup_key_ap_watchdog_timeout_reports(tmp_path):
         "ap_watchdog_timeout",
         "Reboot due to sysdump finish",
     ]
+
+
+def test_unisoc_assert_and_jank_dmabuf_leak_normalization(tmp_path):
+    """Modem Assert -> Assert/Assert；Jank.102200005 dmabuf leak -> Jank/dmabuf leak。"""
+    assert_dir = tmp_path / "Assert.110000001"
+    assert_dir.mkdir()
+    (assert_dir / "unievent_info").write_text(
+        '{"event_id":"110000001","event_name":"Modem Assert"}\n'
+        '{"kick_datetime":"2026-11-26_18:05:22.316","event_time":1795687522316}\n',
+        encoding="utf-8",
+    )
+    meta_a = UnisocPlatformCollector().parse_metadata(assert_dir)
+    assert meta_a.event_subtype == "Assert"
+    assert meta_a.package_name == "Assert"
+
+    jank_dir = tmp_path / "Jank.102200005"
+    jank_dir.mkdir()
+    (jank_dir / "unievent_info").write_text(
+        '{"event_id":"102200005","event_name":"dmabuf leak"}\n'
+        '{"kick_datetime":"2026-11-29_21:21:33.862","event_time":1795958493862}\n',
+        encoding="utf-8",
+    )
+    meta_j = UnisocPlatformCollector().parse_metadata(jank_dir)
+    assert meta_j.event_subtype == "Jank"
+    assert meta_j.package_name == "dmabuf leak"
 
 
 def test_unisoc_legacy_filename_still_parses(tmp_path):

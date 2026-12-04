@@ -177,7 +177,9 @@ describe('ProjectsPage', () => {
     await user.click(screen.getByText('荣耀相机').closest('[data-testid="project-card"]')!);
 
     // P2-11：抽屉删除——卡片直接跳详情页
-    expect(mocks.navigate).toHaveBeenCalledWith('/projects/HONOR-CAMERA');
+    expect(mocks.navigate).toHaveBeenCalledWith('/projects/HONOR-CAMERA', {
+      state: { from: '/' },
+    });
     expect(screen.queryByTestId('project-detail-sheet')).not.toBeInTheDocument();
   });
 

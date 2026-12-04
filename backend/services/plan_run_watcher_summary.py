@@ -41,6 +41,8 @@ from backend.agent.contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
     UNIVIEW_INFO_LEGACY_FILENAME,
     fold_unievent_info,
+    infer_uniview_package_fallback,
+    normalize_uniview_subtype,
 )
 from backend.agent.contracts.aee_metadata import (
     infer_aee_subtype_from_paths,
@@ -489,6 +491,20 @@ def _load_deduped_aee_events(
         .where(JobLogSignal.category.in_(ANOMALY_SIGNAL_CATEGORIES))
     ).all()
 
+    dle_ids = [
+        row.device_log_event_id
+        for row in rows
+        if row.device_log_event_id is not None
+    ]
+    dle_remote_paths: dict[Any, str] = {}
+    if dle_ids:
+        for dle_id, remote_path in db.execute(
+            select(DeviceLogEvent.id, DeviceLogEvent.remote_path)
+            .where(DeviceLogEvent.id.in_(set(dle_ids)))
+        ).all():
+            if remote_path:
+                dle_remote_paths[dle_id] = remote_path
+
     deduped: dict[str, dict[str, Any]] = {}
     linked_dle_ids: set[Any] = set()
     signal_basenames: set[str] = set()
@@ -499,27 +515,36 @@ def _load_deduped_aee_events(
         nfs_path = str(extra.get("nfs_path") or "").strip()
         if nfs_path:
             signal_basenames.add(Path(nfs_path).name)
+        dle_remote_path = dle_remote_paths.get(row.device_log_event_id)
+        effective_artifact_uri = row.artifact_uri or dle_remote_path
         package_name = _infer_dashboard_package_name(
             extra,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
         )
         group, subtype = _infer_dashboard_event_group_and_subtype(
             row.category,
             extra,
             path_on_device=row.path_on_device,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
         )
         is_normal_only, reboot_reason = _inspect_uniview_reboot_event(
             group,
             subtype,
             nfs_path=nfs_path,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
+            dle_remote_path=dle_remote_path,
             path_on_device=row.path_on_device,
         )
         if is_normal_only:
             continue
-        if package_name == "unknown" and reboot_reason:
-            package_name = reboot_reason
+        if group == "UNIVIEW" and package_name == "unknown":
+            fallback_pkg = infer_uniview_package_fallback(
+                subtype,
+                raw_subtype=str(extra.get("event_subtype") or ""),
+                reboot_reason=reboot_reason or str(extra.get("reboot_reason") or ""),
+            )
+            if fallback_pkg:
+                package_name = fallback_pkg
         entry_origin = _normalize_entry_origin(extra.get("entry_origin"))
         key = _aee_event_dedup_key(
             row.id, row.category, row.path_on_device, extra,
@@ -594,8 +619,14 @@ def _load_deduped_aee_events(
         package_name = _infer_dashboard_package_name(
             extra, artifact_uri=dle.remote_path,
         )
-        if package_name == "unknown" and reboot_reason:
-            package_name = reboot_reason
+        if group == "UNIVIEW" and package_name == "unknown":
+            fallback_pkg = infer_uniview_package_fallback(
+                subtype,
+                raw_subtype=str(extra.get("event_subtype") or ""),
+                reboot_reason=reboot_reason or str(extra.get("reboot_reason") or ""),
+            )
+            if fallback_pkg:
+                package_name = fallback_pkg
         candidate = {
             "key": (
                 f"occ:{dle.occurrence_key}" if dle.occurrence_key else f"dle:{dle.id}"
@@ -716,7 +747,8 @@ def _infer_dashboard_event_group_and_subtype(
     # #1956：展锐（UNIVIEW）自成一组，且必须**先**于下面的 ANR / VENDOR 判定，
     # 否则 UNIVIEW 的 ANR 会被并进 MTK 的 AEE/ANR 桶，混平台后分不清来源。
     if category == "UNIVIEW":
-        return "UNIVIEW", subtype
+        path_hint = path_on_device or str(extra.get("nfs_path") or "") or (artifact_uri or "")
+        return "UNIVIEW", normalize_uniview_subtype(subtype, path_hint=path_hint)
     if subtype == "ANR":
         return "AEE", "ANR"
     if category == "VENDOR_AEE":
@@ -779,6 +811,7 @@ def _inspect_uniview_reboot_event(
     *,
     nfs_path: str = "",
     artifact_uri: Optional[str] = None,
+    dle_remote_path: Optional[str] = None,
     path_on_device: str = "",
 ) -> tuple[bool, Optional[str]]:
     """检查 UNIVIEW Reboot / Boot Category 事件本地 unievent_info（#4346）。
@@ -801,6 +834,8 @@ def _inspect_uniview_reboot_event(
     entry_dir = _resolve_dashboard_local_aee_dir(
         nfs_path=nfs_path, artifact_uri=artifact_uri,
     )
+    if (entry_dir is None or not entry_dir.is_dir()) and dle_remote_path and dle_remote_path != artifact_uri:
+        entry_dir = _resolve_dashboard_local_aee_dir(artifact_uri=dle_remote_path)
     if entry_dir is None or not entry_dir.is_dir():
         return False, None
 
@@ -825,6 +860,7 @@ def _resolve_dashboard_local_aee_dir(
     nfs_path: str = "",
     artifact_uri: Optional[str] = None,
 ) -> Optional[Path]:
+    fallback: Optional[Path] = None
     for raw_path in (nfs_path, artifact_uri or ""):
         candidate = (raw_path or "").strip()
         if not candidate:
@@ -835,10 +871,9 @@ def _resolve_dashboard_local_aee_dir(
             continue
         if resolved.exists():
             return resolved if resolved.is_dir() else resolved.parent
-        if resolved.suffix:
-            return resolved.parent
-        return resolved
-    return None
+        if fallback is None:
+            fallback = resolved.parent if resolved.suffix else resolved
+    return fallback
 
 
 def _build_dashboard_section(events: list[dict[str, Any]]) -> AeeDashboardSectionOut:

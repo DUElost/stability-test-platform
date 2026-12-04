@@ -34,6 +34,7 @@ import { PageContainer, PageHeader } from '@/components/layout';
 import { ErrorState } from '@/components/ui/error-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useConfirm } from '@/hooks/useConfirm';
 import { useToast } from '@/hooks/useToast';
@@ -98,6 +99,7 @@ export default function TestSuiteDetailPage() {
   const { suiteId: suiteIdParam } = useParams();
   const suiteId = Number(suiteIdParam);
   const navigate = useNavigate();
+  const backTarget = useBackTarget('/test-suites');
   const toast = useToast();
   const confirmDialog = useConfirm();
   const queryClient = useQueryClient();
@@ -191,7 +193,7 @@ export default function TestSuiteDetailPage() {
     onSuccess: () => {
       invalidateSuite(queryClient, suiteId);
       toast.success('套件已停用');
-      navigate('/test-suites');
+      navigate(backTarget);
     },
     onError: (err: unknown) => toast.error(`停用失败: ${toApiError(err).message}`),
   });
@@ -259,7 +261,7 @@ export default function TestSuiteDetailPage() {
         title={suite.name}
         subtitle={suite.display_name || undefined}
         breadcrumbs={[
-          { label: '用例套件', path: '/test-suites' },
+          { label: '用例套件', path: backTarget },
           { label: suite.name },
         ]}
         action={

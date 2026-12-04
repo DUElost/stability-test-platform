@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { Button } from '@/components/ui/button';
 import { FilterSearchInput, FilterWorkbench } from '@/components/ui/filter-bar';
 import { SearchableSelect } from '@/components/ui/searchable-select';
@@ -64,6 +65,7 @@ function SpecialtyFilterSelect({
 
 export default function PlanListPage() {
   const navigate = useNavigate();
+  const listNavState = useListNavigationState();
   const toast = useToast();
   const confirmDialog = useConfirm();
   const queryClient = useQueryClient();
@@ -184,7 +186,7 @@ export default function PlanListPage() {
             >
               <LayoutTemplate className="w-4 h-4 mr-1.5" /> 从模板创建
             </Button>
-            <Button size="sm" onClick={() => navigate('/orchestration/plans/new')} className="shrink-0">
+            <Button size="sm" onClick={() => navigate('/orchestration/plans/new', { state: listNavState })} className="shrink-0">
               <Plus className="w-4 h-4 mr-1.5" /> 新建 Plan
             </Button>
           </div>
@@ -252,7 +254,7 @@ export default function PlanListPage() {
             description="创建您的第一个测试计划"
             icon={<FileText className="w-16 h-16" />}
             action={
-              <Button onClick={() => navigate('/orchestration/plans/new')}>
+              <Button onClick={() => navigate('/orchestration/plans/new', { state: listNavState })}>
                 <Plus className="w-4 h-4 mr-2" /> 新建 Plan
               </Button>
             }
@@ -344,7 +346,7 @@ export default function PlanListPage() {
                             <Button
                               variant="ghost"
                               size="sm"
-                              onClick={() => navigate(`/orchestration/plans/${plan.id}`)}
+                              onClick={() => navigate(`/orchestration/plans/${plan.id}`, { state: listNavState })}
                               title="编辑"
                               aria-label={`编辑 ${plan.name}`}
                             >
@@ -353,7 +355,7 @@ export default function PlanListPage() {
                             <Button
                               variant="ghost"
                               size="sm"
-                              onClick={() => navigate(`/orchestration/plans/new?clone=${plan.id}`)}
+                              onClick={() => navigate(`/orchestration/plans/new?clone=${plan.id}`, { state: listNavState })}
                               title="复制为草稿"
                               aria-label={`复制 ${plan.name} 为草稿`}
                             >
@@ -392,7 +394,7 @@ export default function PlanListPage() {
         specialties={specialties}
         initialSpecialtyKey={specialtyKey}
         onSelectTemplate={(tpl) => {
-          navigate(`/orchestration/plans/new?template=${encodeURIComponent(tpl.name)}`);
+          navigate(`/orchestration/plans/new?template=${encodeURIComponent(tpl.name)}`, { state: listNavState });
         }}
       />
     </PageContainer>

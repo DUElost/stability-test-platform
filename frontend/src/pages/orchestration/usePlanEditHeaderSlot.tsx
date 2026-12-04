@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowLeft, ChevronRight, Code2, Copy, LayoutTemplate, Play, Save } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useHeaderSlotSetter } from '@/contexts/HeaderSlotContext';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { STATUS_CHIP } from '@/design-system/tokens';
 
 interface PlanEditHeaderFormLike {
@@ -30,6 +31,7 @@ interface PlanEditHeaderFormLike {
 export function usePlanEditHeaderSlot(form: PlanEditHeaderFormLike, ready: boolean) {
   const navigate = useNavigate();
   const { setHeaderSlot } = useHeaderSlotSetter();
+  const backTarget = useBackTarget('/orchestration/plans');
   const formRef = useRef(form);
 
   // 每次渲染后同步最新 form（渲染期写 ref 违反 react-hooks/refs）。
@@ -53,7 +55,7 @@ export function usePlanEditHeaderSlot(form: PlanEditHeaderFormLike, ready: boole
           size="sm"
           aria-label="返回 Plan 列表"
           className="h-8 px-2 text-muted-foreground"
-          onClick={() => navigate('/orchestration/plans')}
+          onClick={() => navigate(backTarget)}
         >
           <ArrowLeft className="w-4 h-4" />
         </Button>
@@ -139,5 +141,5 @@ export function usePlanEditHeaderSlot(form: PlanEditHeaderFormLike, ready: boole
         </div>
       </div>,
     );
-  }, [ready, form.name, form.isNew, form.isDirty, form.saving, navigate, setHeaderSlot]);
+  }, [ready, form.name, form.isNew, form.isDirty, form.saving, navigate, backTarget, setHeaderSlot]);
 }

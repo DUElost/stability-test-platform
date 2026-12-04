@@ -89,7 +89,9 @@ describe('TestSuitesPage', () => {
     renderPage();
     await waitFor(() => expect(screen.getByTestId('suite-row-1')).toBeInTheDocument());
     await user.click(screen.getByTestId('suite-row-1'));
-    expect(mocks.navigate).toHaveBeenCalledWith('/test-suites/1');
+    expect(mocks.navigate).toHaveBeenCalledWith('/test-suites/1', {
+      state: { from: '/' },
+    });
   });
 
   it('creates suite and navigates to detail', async () => {
