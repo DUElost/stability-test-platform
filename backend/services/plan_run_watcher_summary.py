@@ -491,6 +491,20 @@ def _load_deduped_aee_events(
         .where(JobLogSignal.category.in_(ANOMALY_SIGNAL_CATEGORIES))
     ).all()
 
+    dle_ids = [
+        row.device_log_event_id
+        for row in rows
+        if row.device_log_event_id is not None and not row.artifact_uri
+    ]
+    dle_remote_paths: dict[Any, str] = {}
+    if dle_ids:
+        for dle_id, remote_path in db.execute(
+            select(DeviceLogEvent.id, DeviceLogEvent.remote_path)
+            .where(DeviceLogEvent.id.in_(set(dle_ids)))
+        ).all():
+            if remote_path:
+                dle_remote_paths[dle_id] = remote_path
+
     deduped: dict[str, dict[str, Any]] = {}
     linked_dle_ids: set[Any] = set()
     signal_basenames: set[str] = set()
@@ -501,21 +515,22 @@ def _load_deduped_aee_events(
         nfs_path = str(extra.get("nfs_path") or "").strip()
         if nfs_path:
             signal_basenames.add(Path(nfs_path).name)
+        effective_artifact_uri = row.artifact_uri or dle_remote_paths.get(row.device_log_event_id)
         package_name = _infer_dashboard_package_name(
             extra,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
         )
         group, subtype = _infer_dashboard_event_group_and_subtype(
             row.category,
             extra,
             path_on_device=row.path_on_device,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
         )
         is_normal_only, reboot_reason = _inspect_uniview_reboot_event(
             group,
             subtype,
             nfs_path=nfs_path,
-            artifact_uri=row.artifact_uri,
+            artifact_uri=effective_artifact_uri,
             path_on_device=row.path_on_device,
         )
         if is_normal_only:
@@ -840,6 +855,7 @@ def _resolve_dashboard_local_aee_dir(
     nfs_path: str = "",
     artifact_uri: Optional[str] = None,
 ) -> Optional[Path]:
+    fallback: Optional[Path] = None
     for raw_path in (nfs_path, artifact_uri or ""):
         candidate = (raw_path or "").strip()
         if not candidate:
@@ -850,10 +866,9 @@ def _resolve_dashboard_local_aee_dir(
             continue
         if resolved.exists():
             return resolved if resolved.is_dir() else resolved.parent
-        if resolved.suffix:
-            return resolved.parent
-        return resolved
-    return None
+        if fallback is None:
+            fallback = resolved.parent if resolved.suffix else resolved
+    return fallback
 
 
 def _build_dashboard_section(events: list[dict[str, Any]]) -> AeeDashboardSectionOut:
