@@ -11,6 +11,8 @@ Class: feature
 - `mtk_sublog_cmd = "set_sublog_4_5_0"`（开启 MTK 子日志）；
 - 保留既有 `mobilelog_size_mb = 4096`、`mtk_auto_start = true` 与展锐 YLog 默认参数。
 
+本 PR **不**追钉 `backend/schemas/pipeline_templates/*.json` 的 `script:log_prepare`（仍为 `1.1.0`）；在 `tests/test_pipeline_template_script_pins_2865.py` `EXCEPTIONS` 登记遮蔽窗口临时豁免，删除条件写明生产 `--publish` + `scan` 激活后再追平 `1.2.0` 并移除（同 ADR-0067 U2→U3 / `#2865` 先例）。
+
 ## Alternatives
 
 1. **原地修改 `log_prepare@1.1.0` 的 `default_params`**：违反 `AGENTS.md` 硬不变量（已存在脚本版本的 `default_params` 不可原地修改）及 ADR-0051 / `#942` 种子迁移守卫，未采纳。
@@ -23,7 +25,8 @@ Class: feature
 - `ruff check` 与 `python -m compileall -q backend`：全部通过。
 - `scripts/run_pytest.py backend/tests/services/test_log_prepare_v120_aee_defaults.py -v`：2 passed（覆盖种子幂等、`--publish` + `scan` 保留默认、`#942` 引用守卫、五层参数合并与 `null` 覆盖）。
 - `scripts/run_pytest.py backend/tests/services/test_adr0067_u2_param_layering_4182.py -q`：15 passed。
+- `tests/test_pipeline_template_script_pins_2865.py` 全 7 例：`EXCEPTIONS` 登记后 `#2865` pin 守卫通过。
 
 ## Revisit
 
-- 本 PR 合入并完成生产 `--publish` 与 `POST /api/v1/scripts/scan` 激活 `log_prepare@1.2.0` 后，再发起模板升级（将 `backend/schemas/pipeline_templates/*.json` 从 `1.1.0` 切至 `1.2.0`）及存量 Plan（如 `Plan #303`）版本切换，避免未发包先引用触发 precheck `script_verify_failed`。
+- 本 PR 合入并完成生产 `--publish` 与 `POST /api/v1/scripts/scan` 激活 `log_prepare@1.2.0` 后：将 `backend/schemas/pipeline_templates/*.json` 的 `script:log_prepare` 从 `1.1.0` 切至 `1.2.0`，并从 `#2865` `EXCEPTIONS` 移除本条；再视需要切换存量 Plan（如 `Plan #303`），避免未发包先引用触发 precheck `script_verify_failed`。
