@@ -494,7 +494,7 @@ def _load_deduped_aee_events(
     dle_ids = [
         row.device_log_event_id
         for row in rows
-        if row.device_log_event_id is not None and not row.artifact_uri
+        if row.device_log_event_id is not None
     ]
     dle_remote_paths: dict[Any, str] = {}
     if dle_ids:
@@ -515,7 +515,8 @@ def _load_deduped_aee_events(
         nfs_path = str(extra.get("nfs_path") or "").strip()
         if nfs_path:
             signal_basenames.add(Path(nfs_path).name)
-        effective_artifact_uri = row.artifact_uri or dle_remote_paths.get(row.device_log_event_id)
+        dle_remote_path = dle_remote_paths.get(row.device_log_event_id)
+        effective_artifact_uri = row.artifact_uri or dle_remote_path
         package_name = _infer_dashboard_package_name(
             extra,
             artifact_uri=effective_artifact_uri,
@@ -531,6 +532,7 @@ def _load_deduped_aee_events(
             subtype,
             nfs_path=nfs_path,
             artifact_uri=effective_artifact_uri,
+            dle_remote_path=dle_remote_path,
             path_on_device=row.path_on_device,
         )
         if is_normal_only:
@@ -809,6 +811,7 @@ def _inspect_uniview_reboot_event(
     *,
     nfs_path: str = "",
     artifact_uri: Optional[str] = None,
+    dle_remote_path: Optional[str] = None,
     path_on_device: str = "",
 ) -> tuple[bool, Optional[str]]:
     """检查 UNIVIEW Reboot / Boot Category 事件本地 unievent_info（#4346）。
@@ -831,6 +834,8 @@ def _inspect_uniview_reboot_event(
     entry_dir = _resolve_dashboard_local_aee_dir(
         nfs_path=nfs_path, artifact_uri=artifact_uri,
     )
+    if (entry_dir is None or not entry_dir.is_dir()) and dle_remote_path and dle_remote_path != artifact_uri:
+        entry_dir = _resolve_dashboard_local_aee_dir(artifact_uri=dle_remote_path)
     if entry_dir is None or not entry_dir.is_dir():
         return False, None
 
