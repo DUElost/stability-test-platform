@@ -1,5 +1,8 @@
 # Agent Note: `log_prepare@1.2.0` 同步旧 `aee_prepare` 默认参数
 
+Status: implemented
+Class: feature
+
 ## Decision
 
 新增脚本版本 `log_prepare@1.2.0`（在 `tool_manifest.json` 登记并通过 Alembic 种子迁移 `c20261204a1b2` 写入 `param_schema` 与 `default_params`），将旧 `aee_prepare@1.0.0` 的 MTK 默认配置完整同步至 `log_prepare`：
