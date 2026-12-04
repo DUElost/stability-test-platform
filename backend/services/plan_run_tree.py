@@ -11,23 +11,36 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, aliased
 
+from backend.models.device_lease import DeviceLease
+from backend.models.device_log_event import DeviceLogEvent
 from backend.models.enums import (
+    DeviceStatus,
+    JobStatus,
+    LeaseStatus,
     PlanRunChainRole,
     TargetDeviceScope,
 )
+from backend.models.host import Device
 from backend.models.issue_fact import EvidencePublication
 from backend.models.job import JobInstance
 from backend.models.plan import Plan
-from backend.models.plan_run import PlanRun
+from backend.models.plan_run import PlanRun, PlanRunTargetDevice
 from backend.services.audit_writer import record_audit
 from backend.services.errors import BadRequest, Conflict, NotFound
-from backend.services.plan_dispatcher_sync import PlanDispatchError, prepare_plan_run
+from backend.services.plan_dispatcher_core import NetworkDispatchPolicy
+from backend.services.plan_dispatcher_sync import (
+    PlanDispatchError,
+    classify_dispatch_devices_sync,
+    prepare_plan_run,
+    resolve_network_dispatch_policy_for_plan_sync,
+    resolve_network_dispatch_policy_from_snapshot,
+)
 from backend.services.plan_run_read_common import TERMINAL_PR_STATUSES, require_plan_run
 
 logger = logging.getLogger(__name__)
@@ -426,9 +439,93 @@ def _node_scan_merge_hint(run: PlanRun) -> dict[str, Any]:
     }
 
 
-def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
+def _latest_tree_devices(db: Session, run_ids: list[int]) -> list[dict[str, Any]]:
+    active_lease = select(DeviceLease.id).where(
+        DeviceLease.device_id == Device.id, DeviceLease.status == LeaseStatus.ACTIVE,
+    ).exists()
+    # 普通终态按结束时间；新一轮尚未结束时用开始/创建时间参与比较。
+    activity_at = func.coalesce(JobInstance.ended_at, JobInstance.started_at, JobInstance.created_at)
+    rows = db.execute(
+        select(
+            JobInstance.device_id, JobInstance.plan_run_id, JobInstance.id.label("job_id"),
+            JobInstance.status.label("job_status"), JobInstance.ended_at,
+            Device.serial.label("device_serial"), Device.host_id, Device.status.label("device_status"),
+            active_lease.label("has_active_lease"),
+        )
+        .join(Device, Device.id == JobInstance.device_id)
+        .where(JobInstance.plan_run_id.in_(run_ids))
+        .distinct(JobInstance.device_id)
+        .order_by(JobInstance.device_id, activity_at.desc(), JobInstance.id.desc())
+    ).mappings()
+    return [dict(row, ended_at=row["ended_at"].isoformat() if row["ended_at"] else None) for row in rows]
+
+
+def _add_recovery_readiness(
+    db: Session, devices: list[dict[str, Any]], network_policy: NetworkDispatchPolicy,
+) -> None:
+    if not devices:
+        return
+
+    unavailable, _ = classify_dispatch_devices_sync(
+        db, [device["device_id"] for device in devices], network_policy=network_policy,
+    )
+    blockers = {entry["id"]: entry["reason"] for entry in unavailable}
+    for device in devices:
+        blocker = blockers.get(device["device_id"])
+        if blocker is None and device["device_status"] != DeviceStatus.ONLINE:
+            # BUSY can be visible before a lease or job appears in the classifier.
+            blocker = f"device_{device['device_status'].lower()}"
+        if blocker is None and device["has_active_lease"]:
+            # The lease may have been released between the two reads.
+            blocker = "active_lease"
+        if blocker is None and device["job_status"] not in (JobStatus.FAILED, JobStatus.ABORTED):
+            blocker = "job_not_recoverable"
+        device["recovery_blocker"] = blocker
+        device["is_recoverable_online"] = blocker is None
+
+
+def _tree_log_summary(db: Session, run_ids: list[int]) -> dict[str, Any]:
+    # 窗口计数覆盖每一行；每类只传回最近一条代表事件。
+    event = DeviceLogEvent
+    rows = db.execute(
+        select(
+            event.id, event.plan_run_id, event.serial, event.event_type, event.event_subtype,
+            event.detected_at, func.count().over(partition_by=event.event_type).label("type_count"),
+        )
+        .where(event.plan_run_id.in_(run_ids))
+        .distinct(event.event_type)
+        .order_by(event.event_type, event.detected_at.desc(), event.id.desc())
+    ).all()
+    by_type = {row.event_type: row.type_count for row in rows}
+    return {
+        "total": sum(by_type.values()),
+        "by_event_type": by_type,
+        "representative_events": [
+            {
+                "id": str(row.id), "plan_run_id": row.plan_run_id, "device_serial": row.serial,
+                "event_type": row.event_type, "event_subtype": row.event_subtype,
+                "detected_at": row.detected_at.isoformat(),
+            }
+            for row in rows
+        ],
+    }
+
+
+def build_plan_run_tree(
+    db: Session, run_id: int, *, target_plan_id: int | None = None,
+) -> dict[str, Any]:
     """根级聚合读：树节点 + 根级汇总报错 + 按 device 最新态。"""
     anchor = require_plan_run(db, run_id)
+    effective_target_plan_id = target_plan_id if target_plan_id is not None else anchor.plan_id
+    # 派生请求不继承历史 run_context 的资源池覆盖配置。
+    network_policy = resolve_network_dispatch_policy_for_plan_sync(db, effective_target_plan_id)
+    if network_policy is None:
+        if target_plan_id is not None:
+            raise NotFound(f"Plan {target_plan_id} not found")
+        network_policy = resolve_network_dispatch_policy_from_snapshot(
+            db, anchor.plan_snapshot, anchor.run_context,
+        )
+
     root = resolve_root_plan_run(db, run_id)
     runs = list_tree_runs(db, root.id)
 
@@ -457,38 +554,30 @@ def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
         for err in hint["errors"]:
             root_errors.append({"plan_run_id": run.id, "error": err})
 
-    # 按 (root, device_id) 取最新 Job 状态：跨树节点，优先 ended_at / id 较大者
-    run_ids = [r.id for r in runs]
-    latest_devices: list[dict[str, Any]] = []
-    if run_ids:
-        jobs = db.execute(
-            select(JobInstance)
-            .where(JobInstance.plan_run_id.in_(run_ids))
-            .order_by(
-                JobInstance.device_id.asc(),
-                JobInstance.ended_at.desc().nullslast(),
-                JobInstance.id.desc(),
-            )
-        ).scalars().all()
-        seen_devices: set[int] = set()
-        for job in jobs:
-            if job.device_id in seen_devices:
-                continue
-            seen_devices.add(job.device_id)
-            latest_devices.append({
-                "device_id": job.device_id,
-                "plan_run_id": job.plan_run_id,
-                "job_id": job.id,
-                "job_status": job.status,
-                "ended_at": job.ended_at.isoformat() if job.ended_at else None,
-            })
-
+    run_ids = [run.id for run in runs]
+    latest_devices = _latest_tree_devices(db, run_ids)
+    _add_recovery_readiness(db, latest_devices, network_policy)
+    planned_ids = set(db.scalars(
+        select(PlanRunTargetDevice.device_id).where(PlanRunTargetDevice.plan_run_id.in_(run_ids))
+    ))
+    planned_ids.update(device["device_id"] for device in latest_devices)
+    # 与详情页的补跑设备口径一致；在跑和待派发的 Job 仍属于规划覆盖。
+    failed_devices = [
+        device for device in latest_devices
+        if device["job_status"] in (JobStatus.FAILED, JobStatus.ABORTED, JobStatus.UNKNOWN)
+    ]
     return {
         "root_plan_run_id": root.id,
         "request_plan_run_id": anchor.id,
+        "target_plan_id": effective_target_plan_id,
         "nodes": nodes,
         "root_errors": root_errors,
         "latest_devices": latest_devices,
+        "planned_device_count": len(planned_ids),
+        "passed_device_count": sum(device["job_status"] == JobStatus.COMPLETED for device in latest_devices),
+        "failed_device_count": len(failed_devices),
+        "recoverable_online_count": sum(device["is_recoverable_online"] for device in latest_devices),
+        "device_log_summary": _tree_log_summary(db, run_ids),
     }
 
 
@@ -535,3 +624,59 @@ def topological_plan_run_ids(db: Session, run_id: int) -> dict[str, Any]:
         "plan_run_ids": [item["plan_run_id"] for item in items],
         "items": items,
     }
+
+
+def list_attach_candidates(db: Session, run_id: int) -> list[dict[str, Any]]:
+    anchor = require_plan_run(db, run_id)
+    root_id = effective_root_id(anchor)
+    tree_ids = select(PlanRun.id).where(or_(PlanRun.id == root_id, PlanRun.root_plan_run_id == root_id))
+    child = aliased(PlanRun)
+    # 时间以请求节点结束（未结束则开始）为中心；缺失的项目或版本不互相匹配。
+    reference_time = anchor.ended_at or anchor.started_at
+    window = timedelta(days=7)
+    nearby = func.coalesce(PlanRun.ended_at, PlanRun.started_at).between(
+        reference_time - window, reference_time + window,
+    )
+    matches = [nearby]
+    if anchor.project_id is not None:
+        matches.append(PlanRun.project_id == anchor.project_id)
+    if anchor.build_version:
+        matches.append(PlanRun.build_version == anchor.build_version)
+    candidates = select(
+        PlanRun.id, PlanRun.plan_id, PlanRun.status, PlanRun.ended_at,
+    ).where(
+        PlanRun.id != root_id,
+        PlanRun.id != run_id,
+        PlanRun.parent_plan_run_id.is_(None),
+        or_(PlanRun.root_plan_run_id.is_(None), PlanRun.root_plan_run_id == PlanRun.id),
+        PlanRun.status.in_(TERMINAL_PR_STATUSES),
+        ~select(child.id).where(child.parent_plan_run_id == PlanRun.id).exists(),
+        or_(*matches),
+    ).cte("candidates")
+
+    def memberships(run_ids):
+        # 派发快照覆盖尚未建 Job 的目标，Job 则覆盖历史 Run。UNION 按 Run / 设备去重。
+        return select(JobInstance.plan_run_id, JobInstance.device_id).where(
+            JobInstance.plan_run_id.in_(run_ids)
+        ).union(
+            select(PlanRunTargetDevice.plan_run_id, PlanRunTargetDevice.device_id).where(
+                PlanRunTargetDevice.plan_run_id.in_(run_ids)
+            )
+        ).subquery()
+
+    tree_members = memberships(tree_ids)
+    members = memberships(select(candidates.c.id))
+    overlap = func.count(members.c.device_id).filter(
+        members.c.device_id.in_(select(tree_members.c.device_id))
+    ).label("overlap_device_count")
+    rows = db.execute(
+        select(
+            candidates.c.id, Plan.name.label("plan_name"), candidates.c.status, candidates.c.ended_at,
+            func.count(members.c.device_id).label("device_count"), overlap,
+        )
+        .join(Plan, Plan.id == candidates.c.plan_id)
+        .outerjoin(members, members.c.plan_run_id == candidates.c.id)
+        .group_by(candidates.c.id, Plan.name, candidates.c.status, candidates.c.ended_at)
+        .order_by(overlap.desc(), candidates.c.ended_at.desc().nullslast(), candidates.c.id.desc())
+    ).mappings()
+    return [dict(row, ended_at=row["ended_at"].isoformat() if row["ended_at"] else None) for row in rows]
