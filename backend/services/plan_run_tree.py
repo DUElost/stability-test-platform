@@ -33,15 +33,13 @@ from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunTargetDevice
 from backend.services.audit_writer import record_audit
 from backend.services.errors import BadRequest, Conflict, NotFound
-from backend.services.plan_dispatcher_core import (
-    analyze_lifecycle_network_requirements,
-    lifecycle_has_flash_step,
-)
+from backend.services.plan_dispatcher_core import NetworkDispatchPolicy
 from backend.services.plan_dispatcher_sync import (
     PlanDispatchError,
     classify_dispatch_devices_sync,
     prepare_plan_run,
-    resolve_network_dispatch_policy_sync,
+    resolve_network_dispatch_policy_for_plan_sync,
+    resolve_network_dispatch_policy_from_snapshot,
 )
 from backend.services.plan_run_read_common import TERMINAL_PR_STATUSES, require_plan_run
 
@@ -463,23 +461,10 @@ def _latest_tree_devices(db: Session, run_ids: list[int]) -> list[dict[str, Any]
 
 
 def _add_recovery_readiness(
-    db: Session, devices: list[dict[str, Any]], *, anchor: PlanRun, root: PlanRun,
+    db: Session, devices: list[dict[str, Any]], network_policy: NetworkDispatchPolicy,
 ) -> None:
     if not devices:
         return
-
-    network_policy = None
-    for run in (anchor, root):
-        snapshot = run.plan_snapshot
-        lifecycle = snapshot.get("lifecycle") if isinstance(snapshot, dict) else None
-        if isinstance(lifecycle, dict):
-            network_policy = resolve_network_dispatch_policy_sync(
-                db,
-                reqs=analyze_lifecycle_network_requirements(lifecycle),
-                run_context=run.run_context if isinstance(run.run_context, dict) else None,
-                has_flash_steps=lifecycle_has_flash_step(lifecycle),
-            )
-            break
 
     unavailable, _ = classify_dispatch_devices_sync(
         db, [device["device_id"] for device in devices], network_policy=network_policy,
@@ -526,9 +511,21 @@ def _tree_log_summary(db: Session, run_ids: list[int]) -> dict[str, Any]:
     }
 
 
-def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
+def build_plan_run_tree(
+    db: Session, run_id: int, *, target_plan_id: int | None = None,
+) -> dict[str, Any]:
     """根级聚合读：树节点 + 根级汇总报错 + 按 device 最新态。"""
     anchor = require_plan_run(db, run_id)
+    effective_target_plan_id = target_plan_id if target_plan_id is not None else anchor.plan_id
+    # 派生请求不继承历史 run_context 的资源池覆盖配置。
+    network_policy = resolve_network_dispatch_policy_for_plan_sync(db, effective_target_plan_id)
+    if network_policy is None:
+        if target_plan_id is not None:
+            raise NotFound(f"Plan {target_plan_id} not found")
+        network_policy = resolve_network_dispatch_policy_from_snapshot(
+            db, anchor.plan_snapshot, anchor.run_context,
+        )
+
     root = resolve_root_plan_run(db, run_id)
     runs = list_tree_runs(db, root.id)
 
@@ -559,7 +556,7 @@ def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
 
     run_ids = [run.id for run in runs]
     latest_devices = _latest_tree_devices(db, run_ids)
-    _add_recovery_readiness(db, latest_devices, anchor=anchor, root=root)
+    _add_recovery_readiness(db, latest_devices, network_policy)
     planned_ids = set(db.scalars(
         select(PlanRunTargetDevice.device_id).where(PlanRunTargetDevice.plan_run_id.in_(run_ids))
     ))
@@ -572,6 +569,7 @@ def build_plan_run_tree(db: Session, run_id: int) -> dict[str, Any]:
     return {
         "root_plan_run_id": root.id,
         "request_plan_run_id": anchor.id,
+        "target_plan_id": effective_target_plan_id,
         "nodes": nodes,
         "root_errors": root_errors,
         "latest_devices": latest_devices,

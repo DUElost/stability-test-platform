@@ -758,6 +758,7 @@ class PlanRunTreeOut(BaseModel):
 
     root_plan_run_id: int
     request_plan_run_id: int
+    target_plan_id: int | None = None
     planned_device_count: int
     passed_device_count: int
     failed_device_count: int

@@ -9,8 +9,10 @@ from backend.models.device_log_event import DeviceLogEvent
 from backend.models.host import Device
 from backend.models.job import JobInstance
 from backend.models.network_session import DeviceNetworkSession
-from backend.models.plan import Plan
+from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
+from backend.models.script import Script
+from backend.services.plan_dispatcher_sync import prepare_plan_run
 
 
 NOW = datetime(2026, 12, 3, tzinfo=timezone.utc)
@@ -163,12 +165,31 @@ def test_admission_blocks_online_failed_device_without_lease(
     assert tree["recoverable_online_count"] == 0
 
 
-def test_recovery_network_policy_uses_request_lifecycle_then_root(
-    db_session, client, auth_headers, sample_device, sample_host, new_run,
-):
-    root = new_run()
-    child = new_run(parent=root)
-    add_job(db_session, root, sample_device, "ABORTED")
+@pytest.fixture
+def network_recovery_run(db_session, sample_device, sample_host, monkeypatch):
+    monkeypatch.setenv("STP_PLAN_ADMISSION_QUEUE_ENABLED", "1")
+    monkeypatch.setattr("backend.core.admission_queue.is_queue_pump_ready", lambda: True)
+    plan = Plan(name="b15_u5a_network_recovery")
+    db_session.add(plan)
+    for name in ("adb_work", "connect_wifi"):
+        db_session.add(Script(
+            name=name, version="1.0.0", script_type="python",
+            nfs_path=f"{name}/1.0.0", content_sha256="a" * 64,
+        ))
+    db_session.flush()
+    step = PlanStep(
+        plan_id=plan.id, stage="init", step_key="recovery",
+        script_name="adb_work", script_version="1.0.0",
+    )
+    db_session.add(step)
+    db_session.commit()
+
+    root = prepare_plan_run(plan.id, [sample_device.id], "pytest", db_session)
+    assert "lifecycle" not in root.plan_snapshot
+    assert root.plan_snapshot["steps"][0]["script_name"] == "adb_work"
+    root.status = "PARTIAL_SUCCESS"
+    root.ended_at = NOW
+    add_job(db_session, root, sample_device, "FAILED")
     db_session.add(DeviceNetworkSession(
         device_id=sample_device.id,
         host_id=sample_host.id,
@@ -178,29 +199,89 @@ def test_recovery_network_policy_uses_request_lifecycle_then_root(
         generation=1,
     ))
     db_session.commit()
+    return root, step
 
-    # 没有 lifecycle 时，分类器按默认策略拒绝已有的网络会话。
-    tree = get_data(client, auth_headers, child, "tree")
-    assert tree["latest_devices"][0]["recovery_blocker"] == "active_network_session"
-    assert tree["recoverable_online_count"] == 0
 
-    # 根快照无网络需求时，准入分类器允许复用活动的手工 USB 网络会话。
-    root.plan_snapshot = {"lifecycle": {"init": []}}
+@pytest.mark.parametrize("scenario", ["default", "edited", "edited_legacy_snapshot", "selected"])
+def test_recovery_network_policy_matches_child_dispatch(
+    db_session, client, auth_headers, sample_device, network_recovery_run, scenario,
+):
+    root, step = network_recovery_run
+    expected_plan_id = root.plan_id
+    tree_endpoint = "tree"
+    payload = {"chain_role": "catchup", "device_ids": [sample_device.id], "timeout_seconds": 120}
+    if scenario in ("edited", "edited_legacy_snapshot"):
+        step.script_name = "connect_wifi"
+        if scenario == "edited_legacy_snapshot":
+            root.plan_snapshot = {
+                **root.plan_snapshot,
+                "lifecycle": {"init": [{"action": "script:adb_work"}]},
+            }
+    elif scenario == "selected":
+        wifi_plan = Plan(name="b15_u5a_wifi")
+        db_session.add(wifi_plan)
+        db_session.flush()
+        db_session.add(PlanStep(
+            plan_id=wifi_plan.id, stage="init", step_key="wifi",
+            script_name="connect_wifi", script_version="1.0.0",
+        ))
+        expected_plan_id = wifi_plan.id
+        tree_endpoint = f"tree?target_plan_id={wifi_plan.id}"
+        payload["plan_id"] = wifi_plan.id
     db_session.commit()
-    tree = get_data(client, auth_headers, child, "tree")
+
+    tree = get_data(client, auth_headers, root, tree_endpoint)
+    (device,) = tree["latest_devices"]
+    recoverable = scenario == "default"
+    assert tree["target_plan_id"] == expected_plan_id
+    assert device["job_status"] == "FAILED"
+    assert device["device_status"] == "ONLINE"
+    assert device["has_active_lease"] is False
+    assert device["is_recoverable_online"] is recoverable
+    expected_blocker = None if recoverable else "active_network_session"
+    assert device["recovery_blocker"] == expected_blocker
+    assert tree["recoverable_online_count"] == int(recoverable)
+
+    response = client.post(f"/api/v1/plan-runs/{root.id}/children", headers=auth_headers, json=payload)
+    assert response.status_code == 200, response.text
+    child = response.json()["data"]
+    assert child["plan_id"] == expected_plan_id
+    assert child["status"] == "QUEUED"
+    assert child["queue_reason"] == (None if recoverable else "DEVICE_BUSY")
+    blockers = child["run_context"].get("queue_blockers", [])
+    assert [blocker["reason"] for blocker in blockers] == ([] if recoverable else [expected_blocker])
+
+    if scenario == "selected":
+        # 请求节点为子 Run 时，缺省目标跟随该节点的 Plan。
+        child_run = db_session.get(PlanRun, child["id"])
+        child_tree = get_data(client, auth_headers, child_run, "tree")
+        assert child_tree["target_plan_id"] == expected_plan_id
+        assert child_tree["latest_devices"][0]["recovery_blocker"] == expected_blocker
+
+
+def test_unknown_target_plan_is_404_even_without_devices(client, auth_headers, new_run):
+    root = new_run()
+    response = client.get(f"/api/v1/plan-runs/{root.id}/tree?target_plan_id=999999", headers=auth_headers)
+    assert response.status_code == 404, response.text
+
+
+def test_recovery_snapshot_fallback_requires_missing_default_plan(
+    client, auth_headers, network_recovery_run, monkeypatch,
+):
+    root, _ = network_recovery_run
+    # 现行外键禁止保留已硬删 Plan 的 Run，用缺失的加载结果验证存量兼容分支。
+    monkeypatch.setattr(
+        "backend.services.plan_dispatcher_sync.load_plan_graph_for_confirmation",
+        lambda db, plan_id: (None, []),
+    )
+    tree = get_data(client, auth_headers, root, "tree")
+    assert tree["target_plan_id"] == root.plan_id
     assert tree["latest_devices"][0]["is_recoverable_online"] is True
-    assert tree["latest_devices"][0]["recovery_blocker"] is None
     assert tree["recoverable_online_count"] == 1
-
-    # 请求节点自己的 lifecycle 优先，Wi-Fi 要求与 USB 网络会话不兼容。
-    child.plan_snapshot = {"lifecycle": {"init": [{
-        "action": "script:connect_wifi",
-        "params": {"network_type": "wifi"},
-    }]}}
-    db_session.commit()
-    tree = get_data(client, auth_headers, child, "tree")
-    assert tree["latest_devices"][0]["recovery_blocker"] == "active_network_session"
-    assert tree["recoverable_online_count"] == 0
+    response = client.get(
+        f"/api/v1/plan-runs/{root.id}/tree?target_plan_id={root.plan_id}", headers=auth_headers,
+    )
+    assert response.status_code == 404, response.text
 
 
 def test_dle_summary_includes_all_levels_and_excludes_other_trees(

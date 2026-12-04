@@ -200,6 +200,31 @@ def resolve_network_dispatch_policy_sync(
     )
 
 
+def _resolve_network_dispatch_policy_for_steps_sync(
+    db: Session,
+    steps: list[PlanStep],
+    run_context: dict | None = None,
+) -> NetworkDispatchPolicy:
+    return resolve_network_dispatch_policy_sync(
+        db,
+        reqs=_analyze_plan_steps_network_requirements(steps),
+        run_context=run_context,
+        has_flash_steps=_steps_have_flash_step(steps),
+    )
+
+
+def resolve_network_dispatch_policy_for_plan_sync(
+    db: Session,
+    plan_id: int,
+    run_context: dict | None = None,
+) -> NetworkDispatchPolicy | None:
+    """Read the current Plan policy used at prepare time, or None for a missing Plan."""
+    plan, steps = load_plan_graph_for_confirmation(db, plan_id)
+    if plan is None:
+        return None
+    return _resolve_network_dispatch_policy_for_steps_sync(db, steps, run_context)
+
+
 def resolve_network_dispatch_policy_from_snapshot(
     db: Session,
     plan_snapshot: dict | None,
@@ -927,12 +952,7 @@ def prepare_plan_run(
     if not device_ids:
         raise PlanDispatchError("device_ids must not be empty")
 
-    network_policy = resolve_network_dispatch_policy_sync(
-        db,
-        reqs=_analyze_plan_steps_network_requirements(steps),
-        run_context=run_context,
-        has_flash_steps=_steps_have_flash_step(steps),
-    )
+    network_policy = _resolve_network_dispatch_policy_for_steps_sync(db, steps, run_context)
     unavailable, device_host_map = _classify_dispatch_devices_sync(
         db, device_ids, network_policy=network_policy,
     )

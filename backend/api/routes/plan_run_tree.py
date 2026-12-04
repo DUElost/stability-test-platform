@@ -122,11 +122,13 @@ def post_plan_run_detach(
 )
 def get_plan_run_tree(
     run_id: int,
+    target_plan_id: int | None = None,
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_active_user),
 ):
     """根级树聚合：节点 / chain_role / 扫描·merge 提示 / 设备最新态。"""
-    return ok(PlanRunTreeOut.model_validate(build_plan_run_tree(db, run_id)))
+    tree = build_plan_run_tree(db, run_id, target_plan_id=target_plan_id)
+    return ok(PlanRunTreeOut.model_validate(tree))
 
 
 @router.get(

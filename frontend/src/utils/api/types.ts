@@ -2884,6 +2884,7 @@ export interface PlanRunTree {
   device_log_summary: PlanRunTreeLogSummary;
   root_plan_run_id: number;
   request_plan_run_id: number;
+  target_plan_id?: number | null;
   nodes: PlanRunTreeNode[];
   root_errors: PlanRunTreeErrorItem[];
   latest_devices: PlanRunTreeDevice[];
