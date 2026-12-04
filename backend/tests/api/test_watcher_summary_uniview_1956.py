@@ -485,6 +485,7 @@ def test_uniview_reboot_falls_back_to_linked_dle_remote_path(
             category="UNIVIEW",
             source="reconciler",
             path_on_device="/data/ylog/uniview_exception/Reboot.103000002",
+            artifact_uri="/mnt/hdd/aee_events/uniview_watcher/1202/DEV-1904/Reboot.103000002",
             detected_at=_now() - timedelta(minutes=5),
             extra={
                 "event_type": "UNIVIEW",
