@@ -805,6 +805,17 @@ def _infer_dashboard_package_name(
 _UNIVIEW_REBOOT_SUBTYPES = frozenset({"boot category", "reboot"})
 
 
+def _has_tar_gz_file(entry_dir: Path) -> bool:
+    """检查事件目录下是否实际生成了 .tar.gz 压缩包。"""
+    try:
+        return any(
+            child.is_file() and child.name.lower().endswith(".tar.gz")
+            for child in entry_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def _inspect_uniview_reboot_event(
     group: str,
     subtype: str,
@@ -817,7 +828,7 @@ def _inspect_uniview_reboot_event(
     """检查 UNIVIEW Reboot / Boot Category 事件本地 unievent_info（#4346）。
 
     返回 ``(is_normal_only, reboot_reason)``：
-    - ``is_normal_only=True``：本地 ``unievent_info`` 存在且折叠后全为正常重启 → 仪表盘跳过；
+    - ``is_normal_only=True``：本地目录缺少 ``.tar.gz`` 转储包，或 ``unievent_info`` 折叠后全为正常重启 → 仪表盘跳过；
     - ``reboot_reason``：存在异常重启时提取的主因（如 ``ap_watchdog_timeout``），用于补全 ``package_name``。
     """
     if group != "UNIVIEW":
@@ -838,6 +849,9 @@ def _inspect_uniview_reboot_event(
         entry_dir = _resolve_dashboard_local_aee_dir(artifact_uri=dle_remote_path)
     if entry_dir is None or not entry_dir.is_dir():
         return False, None
+
+    if not _has_tar_gz_file(entry_dir):
+        return True, None
 
     for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
         info_path = entry_dir / name
