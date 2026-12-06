@@ -9,7 +9,7 @@
 
 ## 背景
 
-`172-21-15-53` 的 Agent 代码已对齐，但缺少 USB 供网主机配置。运维补齐依赖后，第一次开启仍因主机尚未上报能力而被拒绝。收到新心跳后，设备 2269 通过网关、DNS、外网连通和关闭验证。该次验收覆盖手工配置路径。用户希望所有主机均可通过普通热更新完成同一准备过程。
+`172-21-x-x` 的 Agent 代码已对齐，但缺少 USB 供网主机配置。运维补齐依赖后，第一次开启仍因主机尚未上报能力而被拒绝。收到新心跳后，设备 2269 通过网关、DNS、外网连通和关闭验证。该次验收覆盖手工配置路径。用户希望所有主机均可通过普通热更新完成同一准备过程。
 
 [ADR-0040 D8](./ADR-0040-deployment-artifact-digest-protocol.md) 已退役通用主机资源包。[B13 原方案 Q2](https://github.com/DUElost/stability-test-platform/issues/4212) 采用按需启用。本提案扩大全机群分发范围，沿用 [ADR-0037](./ADR-0037-agent-host-privilege-boundary.md) 的管理权限边界和 [ADR-0066](./ADR-0066-unified-network-supply-and-usb-net.md) 的逐主机授权与设备会话模型。
 
