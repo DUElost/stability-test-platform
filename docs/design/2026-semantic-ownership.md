@@ -136,13 +136,13 @@
 | 日志 / 存储 / merge | 0025, 0028, 0032 + design 契约；全链地图 [`2026-device-log-chain-contract.md`](./2026-device-log-chain-contract.md) | 已填 X2/X3；Contract = 路由入口 |
 | 后处理 / Jira | 0012 | 已填（深嵌口径见 §3） |
 | 会话 / 安全 | 0024 | 已填 |
-| 主机身份 / 提权 / 退役 / 安装 | 0035, 0037, 0038, 0040, 0044 | 已填关键行 |
+| 主机身份 / 提权 / 退役 / 安装 | 0035, 0037, 0038, 0040, 0044, 0071 | 已填关键行（ADR-0071 在 `network-supply` / `host-privilege-wrapper` 增补主机能力前置收敛与全入口窗口互斥锚） |
 | 可观测 / 通知 | 0011, 0036 | 已填关键行 |
 | 项目 / 套件 / AI | 0029, 0030, 0031, 0067 | 已填（ADR-0067 项目级日志预设与五层参数合并序 = §5.2 `project-taxonomy` 增补锚） |
 | 配置 / 词表 / 站点 | 0042, 0045, 0041 | 已填 |
 | 多 Harness 执行 | 0034, 0058；细则 `execution-contract` | 已填 |
 | Schema / 审计 / 前端扩展 | 0008, 0015, 0013 | 0008/0015 已填；0013 见 TBD 触发 |
-| 网络供给 / 资源池 | 0066 | 已填（ADR-0066 统一网络供给模块 WiFi + USB 反向供网与出口策略 = §5.2 的 `network-supply`） |
+| 网络供给 / 资源池 | 0066, 0071 | 已填（ADR-0066 + ADR-0071 统一主机能力前置与 DB 即时准入锚定 §5.2 `network-supply`） |
 
 > **不是**全量名词 Inventory：只登记「会影响架构决策或已出现双标风险」的概念/关系。其余 Accepted ADR 以矩阵 **TBD** 占位，增补纪律见 §7。
 
@@ -165,7 +165,7 @@
 | `plan-param-projection` | concept | 计划参数的生效值分层投影（L1 计划基线 / L2 冻结设计 / L3 逐 Job 下发 / L4 运行期解析）、显示状态与服务端安全投影、五值来源与确认指纹输入（ADR-0060 v1.2），以及参数说明与 Plan 级设置登记表；参数值的五层合并序本身仍归 `project-taxonomy`（ADR-0029 / ADR-0067） | `docs/adr/ADR-0060-plan-parameter-meaning-and-effective-values.md :: ## 2. 决策` | 说明需由非开发人员高频编辑（重议 ADR-0060 方案丙）；出现新的派发期决定类型；新增 Agent 回报运行期取值的通路 |
 | `device-return` | concept | 设备归还状态（设备 × 专项）、六值解除结果、欠账条目与占用不变量：任何结束路径后设备是否回到受控状态以经验证的设备侧回读为准，与 job 终态和租约状态正交；欠账由 `MAINTENANCE` 租约承载（租约机制本身仍归 `device-lease`） | `docs/adr/ADR-0061-device-return-contract.md :: ## 3. 决策` | 出现绕过统一入口释放 ACTIVE 租约的路径；专项接入不再要求设备侧回读；设备侧工具普遍支持执行体到期；人工放行或回读失败比例持续偏高 |
 | `finishing-guard` | concept | 统一「收尾中（`finishing`）」过渡态投影集合（持久化 `status` 维持 `RUNNING`）、双子类型（`teardown_disarm` / `atomic_commit`）、`FinishingGuard` 两段同步许可仲裁与有界保护、两层冻结 `atomic_group` 及 `flash_integrity` 欠账隔离不变量（与 `device-return`、`run-terminal-semantics` 协同划界） | `docs/adr/ADR-0065-graceful-abort-critical-section-and-finishing-projection.md :: ## 2. 决策` | 在数据库 `status` 枚举新增过渡状态值；出现绕过 `FinishingGuard` 同步许可仲裁的刷机临界区；`#4198` 裁决引入机器级全进程树停止证明或宿主内核重启替代证明 |
-| `network-supply` | concept | 统一网络供给模块（`wifi` 沿用 `resource_pool` 路由器池，`usb_net` 作为 `Agent host` 原生能力脱离建池直选（`resource_pool_id=NULL`）；正交 `egress` 出口策略）、首期收窄后的双入口控制（Plan 内置 `setup_network` 无池直连与自动 `teardown_network(mode='disarm')` 收尾、`/devices` 复用筛选+批量开关 `POST /api/v1/devices/bulk-usb-net`；`source="manual"` `usb_net` 无 TTL/不占 `MAINTENANCE` 租约且由兼容 `PlanRun` 复用不拆网、`flash_firmware` 认领前自动触发 `pre_flash_cleared` 清绑退网；`v2.0` 的 `device_desired_network` 与跨池策略自动恢复首期后置）、受管供网会话 `device_network_session`（`source ∈ {device, job, manual}`）、`usbnet_grant` 签发/续签/撤销屏障与宿主网桥三层隔离（与 `device-lease`、`device-return`、`host-privilege-wrapper`、`finishing-guard` 协同划界） | `docs/adr/ADR-0066-unified-network-supply-and-usb-net.md :: ## 2. 决策` | Phase 1 非 root 设备引入本地 `VpnService` 回退；Phase 2 激活 `usb_net` 的 `vpn` 出口透明代理链路；出现绕过 `stp-agent-priv`、任务态 `DeviceLease` 互斥或允许带未退网 `usb_net` 刷机的路径 |
+| `network-supply` | concept | 统一网络供给模块（`wifi` 沿用 `resource_pool` 路由器池，`usb_net` 作为 `Agent host` 原生能力脱离建池直选（`resource_pool_id=NULL`）；正交 `egress` 出口策略）、首期收窄后的双入口控制（Plan 内置 `setup_network` 无池直连与自动 `teardown_network(mode='disarm')` 收尾、`/devices` 复用筛选+批量开关 `POST /api/v1/devices/bulk-usb-net`；`source="manual"` `usb_net` 无 TTL/不占 `MAINTENANCE` 租约且由兼容 `PlanRun` 复用不拆网、`flash_firmware` 认领前自动触发 `pre_flash_cleared` 清绑退网；`v2.0` 的 `device_desired_network` 与跨池策略自动恢复首期后置）、受管供网会话 `device_network_session`（`source ∈ {device, job, manual}`）、`usbnet_grant` 签发/续签/撤销屏障与宿主网桥三层隔离（与 `device-lease`、`device-return`、`host-privilege-wrapper`、`finishing-guard` 协同划界） | `docs/adr/ADR-0066-unified-network-supply-and-usb-net.md :: ## 2. 决策`；主机能力前置收敛、DB 策略即时准入与 `/hosts` 能力矩阵 `docs/adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md :: ## 决策` | Phase 1 非 root 设备引入本地 `VpnService` 回退；Phase 2 激活 `usb_net` 的 `vpn` 出口透明代理链路；出现绕过 `stp-agent-priv`、任务态 `DeviceLease` 互斥或允许带未退网 `usb_net` 刷机的路径 |
 | `dle-record` | concept | 设备日志事件终态台账 | `docs/adr/ADR-0028-device-log-event-and-continuous-upload.md :: 唯一权威记录` | 改唯一记录主张 |
 | `log-signal-stream` | concept | 异常事件权威流 | `docs/adr/ADR-0018-infrastructure-layer-framework-adoption.md :: \`log_signal\` 是异常事件权威流` | 旁路上报 |
 | `dedup-pipeline-behavior` | concept | 并列 dedup/merge 行为与分区 | `docs/adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md :: ### D1：两条并列流水线，禁止交叉混用` | 混流水线 |
@@ -174,10 +174,10 @@
 | `R-merge-locus` | relation | `Merge ─executed_at→ 控制面实例` | `docs/adr/ADR-0027-control-plane-horizontal-scaling.md :: 7. **merge（\`run_merge_sync\`）为实例绑定操作**` | B1/B2/多实例互斥 |
 | `R-merge-consumes-log` | relation | `Merge ─consumes→ scan/日志产物` | `docs/design/2026-scan-upload-merge-contract.md :: ## 控制面 merge` | 改输入集 |
 | `R-tool-hosted-by-tier` | relation | `工具实现 ─hosted_by→ Tier` | `docs/adr/ADR-0033-tool-kit-ecosystem-integration.md :: ### D1：确立严格的三层工具宿主分类与生命周期隔离` | 新宿主层 |
-| `flash-tool` | concept | 刷机工具族（0033 D1 已补登记） | `docs/adr/ADR-0033-tool-kit-ecosystem-integration.md :: 刷机补登记（v1.3 / #2546）`；提权 `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: D5 flash 链运行时提权收敛`；USB 切电刷机（v1.0 / #3892）`docs/adr/ADR-0063-vbus-cycle-flash-without-adb.md :: ## 2. 决策`；主机固件本地缓存与全局传输限流（v1.0 / #4076）`docs/adr/ADR-0064-host-firmware-cache-and-transfer-pacing.md :: ## 2. 决策` | 新刷机二进制入仓；再改 Tier |
+| `flash-tool` | concept | 刷机工具族（0033 D1 已补登记） | `docs/adr/ADR-0033-tool-kit-ecosystem-integration.md :: 刷机补登记（v1.3 / #2546）`；提权 `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: D5 flash 链运行时提权收敛`；USB 切电刷机（v1.0 / #3892）`docs/adr/ADR-0063-vbus-cycle-flash-without-adb.md :: ## 2. 决策`；主机固件本地缓存与全局传输限流（v1.0 / #4076）`docs/adr/ADR-0064-host-firmware-cache-and-transfer-pacing.md :: ## 2. 决策`；刷机前置收敛收编与共享契约探针（v1.0）`docs/adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md :: ### 5. 心跳能力探针、`/hosts` 能力矩阵投影与统一前端承接` | 新刷机二进制入仓；再改 Tier |
 | `jira-post-completion` | concept | 后处理/Jira **平台核心闭环**（深嵌） | `docs/adr/ADR-0012-post-completion-pipeline-jira-automation.md :: 第 1 层（✅ 已实现）` | 第 2–3 层；客户方言回渗主干 |
 | `session-cookie-csrf` | concept | Web 会话 / CSRF / refresh 吊销 | `docs/adr/ADR-0024-browser-session-security-hardening.md :: ## 决策` | 改 Secure/SameSite 边界 |
-| `host-privilege-wrapper` | concept | Agent 主机单一提权入口 | `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: ## 2. 决策` | 宽 sudoers 回流 |
+| `host-privilege-wrapper` | concept | Agent 主机单一提权入口 | `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: ## 2. 决策`；热更新集成授权管理通道与受控配置回退（v1.0）`docs/adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md :: ### 3. 逐 `Agent host` 策略权威源、授权边界与禁用即时准入阻断` | 宽 sudoers 回流 |
 | `host-retirement` | concept | 主机退役终态语义 | `docs/adr/ADR-0038-host-retirement-semantics.md :: ## 2. 决策` | DELETE 与 retire 再混 |
 | `device-retirement` | concept | 设备退役终态语义（与主机退役正交） | `docs/adr/ADR-0057-device-retirement-semantics.md :: ## 7. 裁决记录（2026-09-26，owner 授权 Claude 裁决）；## 8. 实施记录（2026-09-27，#2962：A 陈旧度 + B 退役）` | 在 `DeviceStatus` 增退役值；出现送修 / 外借等第二种设备意图 |
 | `terminal-fact-layer` | concept | 平台库长期事实层（签名 / 发生 / DLE 摘要 / 运行时长） | `docs/adr/ADR-0056-terminal-fact-layer.md :: ## 8. 裁决记录（2026-09-26，owner 授权 Claude 裁决）` | 事实行随 run 级联删除；单库事实表超出体量基线 |
@@ -285,6 +285,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-07 | **ADR-0071 入表（Accepted v1.0，归属域 `network-supply`，协同 `host-privilege-wrapper` / `flash-tool`）**：经 PR #4381 独立复核通过（`93ca05471`）并由 Owner 同日裁决接受；§5.1「主机身份 / 提权 / 退役 / 安装」与「网络供给 / 资源池」补 `0071`，§5.2 `network-supply`、`host-privilege-wrapper` 与 `flash-tool` 行补 ADR-0071 实锚（按 ADR-0058 拆批待实施） |
 | 2026-12-02 | **ADR-0066 v2.1 首期收窄裁定（`network-supply`，#4212 `issuecomment-7338548399`）**：将 v2.0 收敛为直接可落地的 `B13-S1`/`B13-S2`/`B13-S3` 首期范围——保留 `usb_net` 脱离建池（`resource_pool_id=NULL`）、`/devices` 批量开关（`source="manual"` 无租约无 TTL，兼容 `PlanRun` 复用不拆网）与 `flash_firmware` `pre_flash_cleared` 自动退网，去掉独立选机弹窗并后置 `device_desired_network` 与跨池策略自动恢复；`network-supply` 行锚点不变 |
 | 2026-12-02 | **ADR-0066 v2.0 修订草案（`network-supply`）**：确立 `device_desired_network` 设备期望网络态为主体（替代 4h `MAINTENANCE` 独占调试锁）并将 `usb_net` 脱离手工 `resource_pool` 建池直选（`resource_pool` 回归纯 `wifi` 池），同步补充刷机前自动清绑退网与心跳异步收敛契约；`network-supply` 行锚点不变 |
 | 2026-12-01 | **ADR-0032 v1.3 与 ADR-0062 v2.2（#4280）**：UNISOC `CURRENT` 控制面 merge 入口由 `scan_result.py -d` 修订为已发布的 `Scan-Result-GT/2026.12.01+` `scan_result.py -merge_files_list <listfile>`（`-d` 在平铺 `*_org.xls` 上 `RC=1` 失败）；`center-storage-model` 行锚点不变，MTK 路径不变 |
