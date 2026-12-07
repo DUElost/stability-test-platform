@@ -11,6 +11,7 @@ import {
 
 import { cn } from '@/lib/utils';
 import { useAuthSession } from '@/hooks/useAuthSession';
+import { rememberRouteSearch, resolveNavLinkTarget } from '@/hooks/useListBackNavigation';
 import { api } from '@/utils/api';
 import { aiAssistantKeys } from '@/utils/api/queryKeys';
 import { BrandLogo } from '@/components/brand/BrandLogo';
@@ -111,6 +112,13 @@ export default function Sidebar({
         .filter((group) => group.items.length > 0),
     [isAdmin],
   );
+
+  useEffect(() => {
+    const matched = visibleGroups.some((g) => g.items.some((item) => item.path === location.pathname));
+    if (matched) {
+      rememberRouteSearch(location.pathname, location.search);
+    }
+  }, [location.pathname, location.search, visibleGroups]);
 
   const toggleGroup = (label: string) =>
     setCollapsedGroups((prev) => ({ ...prev, [label]: !prev[label] }));
@@ -239,7 +247,7 @@ export default function Sidebar({
                   const linkContent = (
                     <NavLink
                       key={item.path}
-                      to={item.path}
+                      to={resolveNavLinkTarget(item.path, location)}
                       onClick={onNavigate}
                       aria-label={collapsed ? item.label : undefined}
                       className={navLinkClass(isActive)}

@@ -41,3 +41,44 @@ export function useBackTarget(fallback: string): string {
   const location = useLocation();
   return resolveBackTarget(location.state, fallback);
 }
+
+const NAV_SEARCH_STORAGE_PREFIX = 'stp_nav_search:';
+
+/**
+ * 记录侧边栏列表路由最近一次的查询参数（不含敏感状态，仅 `sessionStorage` 会话级保留）。
+ */
+export function rememberRouteSearch(pathname: string, search: string): void {
+  try {
+    const key = `${NAV_SEARCH_STORAGE_PREFIX}${pathname}`;
+    if (search && search.startsWith('?')) {
+      window.sessionStorage.setItem(key, search);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // 隐私模式或测试环境存储不可用时静默降级
+  }
+}
+
+export function getRememberedRouteSearch(pathname: string): string {
+  try {
+    const saved = window.sessionStorage.getItem(`${NAV_SEARCH_STORAGE_PREFIX}${pathname}`);
+    return saved && saved.startsWith('?') ? saved : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 解析侧边栏导航目标：若当前正处于该列表路由则保留当前 search，
+ * 否则还原该路由最近一次记录的筛选/分页 search。
+ */
+export function resolveNavLinkTarget(
+  basePath: string,
+  currentLocation: { pathname: string; search: string },
+): string {
+  if (currentLocation.pathname === basePath) {
+    return `${basePath}${currentLocation.search}`;
+  }
+  return `${basePath}${getRememberedRouteSearch(basePath)}`;
+}
