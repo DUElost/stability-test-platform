@@ -65,11 +65,8 @@ _PROTECTED_NV_PARTITIONS = frozenset(
         "calinv",
         "miscdata",
         "persist",
-        "spl",
-        "splloader",
         "nr_factorynv",
         "nr_downloadnv",
-        "nr_deltanv",
         "nr_runtimenv1",
         "nr_runtimenv2",
         "l_fixnv1",
@@ -80,13 +77,14 @@ _PROTECTED_NV_PARTITIONS = frozenset(
 )
 _PROTECTED_NV_PREFIXES: Tuple[str, ...] = (
     "nr_downloadnv_",
-    "nr_deltanv_",
     "nr_factorynv",
     "nr_runtimenv",
     "l_factorynv",
     "l_runtimenv",
-    "l_deltanv",
 )
+_SPL_LOADER_IDS = frozenset({"SPLLoaderUFS", "SPLLoaderEMMC"})
+_DELTANV_IDS = frozenset({"Modem_LTE_DELTANV", "Modem_NR_DELTANV"})
+_DELTANV_PREFIXES: Tuple[str, ...] = ("l_deltanv", "nr_deltanv")
 _SKIP_PLAN_IDS = frozenset({"FDL", "FDL2"})
 _SKIP_PLAN_TYPES = frozenset({"FDL", "NAND_FDL", "EraseFlash2"})
 _TAIL_PARTITIONS = frozenset({"cache", "blackbox"})
@@ -411,6 +409,14 @@ def _load_bsl_flash_spec(plan: Mapping[str, Any]) -> Dict[str, Any]:
         preserve = bool(item.get("preserve"))
         for part in parts:
             if part == "userdata":
+                continue
+            if part == "splloader" or fid in _SPL_LOADER_IDS:
+                if fid in _SPL_LOADER_IDS:
+                    head_parts.append((f"{part}:{fid}", rel_path))
+                continue
+            if fid in _DELTANV_IDS or part.strip().lower().startswith(_DELTANV_PREFIXES):
+                if not _is_protected_partition(part):
+                    head_parts.append((part, rel_path))
                 continue
             if preserve or _is_protected_partition(part):
                 continue

@@ -22,6 +22,20 @@ Implements Scheme 2 flashing inside the STP agent script contract:
 7. Verify positive reboot evidence and read back manifest.version_prop == manifest.version
    after cold boot, plus optional build_type / incremental / root checks.
 
+v1.0.12（2026-12-07）：对齐 Windows ResearchDownload 默认刷写策略，支持刷写 `splloader`
+（`spl_a`）与 `*_deltanv*`（`Modem_LTE_DELTANV` / `Modem_NR_DELTANV`）：
+1. 基于 P525AAN（`rfhw.id=41008`）72 小时同机对照实验：仅补刷 `spl_a` 或 `spl_a` +
+   `l_deltanv_a` 均零触发 `layer1_adx_dsp.c:675` Modem Assert，未更新 `spl_a` 的对照组
+   2/2 在约 10 小时内稳定复现。
+2. 新增 `flash_spl`（`"auto"|"always"|"never"`，默认 `"auto"`）：从 `/proc/cmdline`
+   `sprdboot.flash` / `ro.boot.boot_devices` 识别 `ufs`/`emmc` 以只选 `SPLLoaderUFS` 或
+   `SPLLoaderEMMC`；`"auto"` 下回读 `spl_a` 头部 sha256，与目标镜像一致则跳过、不一致或
+   无权限回读时写入 `splloader`（不提前 `erase_part splloader`，直接覆盖写入）。
+3. 新增 `flash_deltanv`（默认 `True`）：即使 `plan.json` 仍标 `preserve=true`，仍写入
+   `Modem_LTE_DELTANV` / `Modem_NR_DELTANV`；同时支持对旧版已封包缓存从 NFS `fw_dir`
+   回退读取这几个小镜像。`prodnv`、`calinv`、`miscdata`、`persist`、`*_fixnv*`、
+   `*_runtimenv*`、`nr_factorynv`、`nr_downloadnv*` 仍保持严格保护。
+
 v1.0.11（2026-11-30 / #4206 B12 U6 / ADR-0065）：接入 UDS `critical_section_guard`
 握手。`capabilities.json` 声明 `critical_section_guard` + `min_critical_section_seconds=300`
 + `default_max_critical_section_seconds=3600`，**不**把 `atomic_commit` 写入
@@ -73,6 +87,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -216,11 +231,8 @@ PROTECTED_NV_PARTITIONS = frozenset({
     "calinv",
     "miscdata",
     "persist",
-    "spl",
-    "splloader",
     "nr_factorynv",
     "nr_downloadnv",
-    "nr_deltanv",
     "nr_runtimenv1",
     "nr_runtimenv2",
     "l_fixnv1",
@@ -231,13 +243,15 @@ PROTECTED_NV_PARTITIONS = frozenset({
 
 _PROTECTED_NV_PREFIXES: Tuple[str, ...] = (
     "nr_downloadnv_",
-    "nr_deltanv_",
     "nr_fixnv",
     "nr_runtimenv",
     "l_fixnv",
     "l_runtimenv",
-    "l_deltanv",
 )
+
+_SPL_LOADER_IDS = frozenset({"SPLLoaderUFS", "SPLLoaderEMMC", "SPLLoader"})
+_DELTANV_IDS = frozenset({"Modem_LTE_DELTANV", "Modem_NR_DELTANV"})
+_DELTANV_PREFIXES: Tuple[str, ...] = ("l_deltanv", "nr_deltanv")
 
 _TAIL_PARTITIONS = frozenset({"cache", "blackbox"})
 _SKIP_PLAN_IDS = frozenset({"FDL", "FDL2"})
@@ -401,7 +415,19 @@ def _load_json_dict(path: str, label: str, route: Optional[dict] = None) -> dict
     return data
 
 
-def _load_flash_spec(fw_dir: str, route: Optional[dict] = None) -> Dict[str, object]:
+def _is_deltanv_entry(fid: str, part: str) -> bool:
+    p = part.strip().lower()
+    return fid in _DELTANV_IDS or p.startswith(_DELTANV_PREFIXES)
+
+
+def _load_flash_spec(
+    fw_dir: str,
+    route: Optional[dict] = None,
+    *,
+    storage_type: str = "ufs",
+    include_spl: bool = True,
+    include_deltanv: bool = True,
+) -> Dict[str, object]:
     """Load strict FDL, erase, and write-partition specification from images/plan.json without defaults."""
     plan_path = os.path.join(fw_dir, "plan.json")
     plan = _load_json_dict(plan_path, "plan.json", route=route)
@@ -508,11 +534,18 @@ def _load_flash_spec(fw_dir: str, route: Optional[dict] = None) -> Dict[str, obj
         if not parts:
             continue
         preserve = bool(item.get("preserve"))
+        want_spl_id = "SPLLoaderUFS" if storage_type == "ufs" else "SPLLoaderEMMC"
 
         for part in parts:
             if part == "userdata":
                 continue
-            if preserve or is_protected_partition(part):
+            if part == "splloader" or fid in _SPL_LOADER_IDS:
+                if not include_spl or fid != want_spl_id:
+                    continue
+            elif _is_deltanv_entry(fid, part):
+                if not include_deltanv or is_protected_partition(part):
+                    continue
+            elif preserve or is_protected_partition(part):
                 continue
             if part == "super":
                 has_super = True
@@ -1072,6 +1105,7 @@ def build_spd_dump_args(
     spec: Optional[Dict[str, object]] = None,
     *,
     usb_port: Optional[str] = None,
+    fallback_fw_dir: Optional[str] = None,
 ) -> List[str]:
     """Build Scheme 2 spd_dump command line from plan.json, asserting no protected NV partitions are touched."""
     if spec is None:
@@ -1083,8 +1117,16 @@ def build_spd_dump_args(
     fdl2 = os.path.join(fw_dir, fdl2_rel)
     userdata = os.path.join(fw_dir, str(spec["userdata_rel"]))
 
+    def _resolve_part_path(rel: str) -> str:
+        primary = os.path.join(fw_dir, rel)
+        if fallback_fw_dir and not os.path.isfile(primary):
+            fb = os.path.join(fallback_fw_dir, rel)
+            if os.path.isfile(fb):
+                return fb
+        return primary
+
     parts_to_flash: List[Tuple[str, str]] = [
-        (part, os.path.join(fw_dir, rel))
+        (part, _resolve_part_path(rel))
         for part, rel in spec["rel_parts"]  # type: ignore[attr-defined]
     ]
     if spec["has_super"]:
@@ -1438,6 +1480,69 @@ def _verify_post_reboot_evidence(
     }
 
 
+def _detect_storage_type(adb_bin: str, serial: str) -> str:
+    rc, out, _ = run_adb(adb_bin, serial, ["shell", "cat /proc/cmdline"], timeout=15)
+    if rc == 0 and out:
+        m = re.search(r"sprdboot\.flash=(\w+)", out)
+        if m:
+            val = m.group(1).strip().lower()
+            if val in ("ufs", "emmc"):
+                return val
+    boot_devs = getprop(adb_bin, serial, "ro.boot.boot_devices").lower()
+    if "emmc" in boot_devs or "sdhci" in boot_devs:
+        return "emmc"
+    return "ufs"
+
+
+def _parse_flash_spl_mode(raw, route: Optional[dict] = None) -> str:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return "auto"
+    if isinstance(raw, bool):
+        return "always" if raw else "never"
+    mode = str(raw).strip().lower()
+    if mode not in ("auto", "always", "never"):
+        raise FlashRejectedError(
+            f"flash_spl={raw!r} must be one of 'auto', 'always', 'never'",
+            route=route,
+        )
+    return mode
+
+
+def _should_flash_spl(
+    adb_bin: str,
+    serial: str,
+    spl_path: str,
+    mode: str,
+) -> Tuple[bool, str]:
+    if mode == "never":
+        return False, "never"
+    if mode == "always":
+        return True, "always"
+    if not os.path.isfile(spl_path):
+        return True, "auto_missing_local"
+    size = os.path.getsize(spl_path)
+    if size <= 0:
+        return True, "auto_empty_local"
+    h = hashlib.sha256()
+    with open(spl_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    expected_sha = h.hexdigest()
+    rc, out, _ = run_adb(
+        adb_bin,
+        serial,
+        ["shell", f"head -c {size} /dev/block/by-name/spl_a | sha256sum"],
+        timeout=30,
+    )
+    remote_sha = out.strip().split()[0].lower() if rc == 0 and out.strip() else ""
+    if len(remote_sha) == 64 and remote_sha == expected_sha:
+        return False, "auto_match"
+    return True, ("auto_mismatch" if len(remote_sha) == 64 else "auto_unreadable")
+
+
 def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     t0 = time.time()
     # ① 零设备访问启动自检（任何 getprop / 主机锁之前）
@@ -1453,7 +1558,30 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         # L2 (#4006 v1.3): 工具路径解析放在路由建立之后——找不到工具的拒绝结果必须带路由。
         spd_dump_bin = resolve_spd_dump(route)
         progress.stamp(stage="preflight", serial=serial, spd_dump=spd_dump_bin)
-        spec = _load_flash_spec(fw_dir, route=route)
+        flash_spl_mode = _parse_flash_spl_mode(args.get("flash_spl"), route=route)
+        flash_deltanv = _bool(args.get("flash_deltanv"), True)
+        storage_type = _detect_storage_type(adb_bin, serial)
+        spec = _load_flash_spec(
+            fw_dir,
+            route=route,
+            storage_type=storage_type,
+            include_spl=(flash_spl_mode != "never"),
+            include_deltanv=flash_deltanv,
+        )
+        spl_action = "never" if flash_spl_mode == "never" else "none_in_plan"
+        spl_rel = dict(spec["rel_parts"]).get("splloader")  # type: ignore[arg-type]
+        if spl_rel and flash_spl_mode != "never":
+            write_spl, spl_action = _should_flash_spl(
+                adb_bin, serial, os.path.join(fw_dir, spl_rel), flash_spl_mode
+            )
+            if not write_spl:
+                spec = _load_flash_spec(
+                    fw_dir,
+                    route=route,
+                    storage_type=storage_type,
+                    include_spl=False,
+                    include_deltanv=flash_deltanv,
+                )
 
         skip_battery = _bool(args.get("skip_battery"), False)
         min_battery_raw = args.get("battery_min_level")
@@ -1594,6 +1722,10 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                     "spd_dump_cmd_len": len(cmd),
                     "hold_lock_until_boot": hold_lock_until_boot,
                     "boot_stabilize_seconds": boot_stabilize_seconds,
+                    "storage_type": storage_type,
+                    "flash_spl": flash_spl_mode,
+                    "spl_action": spl_action,
+                    "flash_deltanv": flash_deltanv,
                     "non_target_download_ports_ignored": dry_ignored_ports,
                     "warnings": [entry for entry in log if entry.startswith("WARNING:")],
                 }
@@ -1696,7 +1828,12 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         request_id=cs_rid or "",
                     )
                     cmd = build_spd_dump_args(
-                        spd_dump_bin, local_images, cached_super, spec=spec, usb_port=usb_port
+                        spd_dump_bin,
+                        local_images,
+                        cached_super,
+                        spec=spec,
+                        usb_port=usb_port,
+                        fallback_fw_dir=fw_dir,
                     )
                     reboot_anchor = time.monotonic()
                     _LAST_REBOOT_SENT_AT["value"] = None
@@ -1807,6 +1944,10 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         "boot_duration_seconds": boot_seconds,
                         "lock_held_until_boot": hold_lock_until_boot,
                         "boot_stabilize_seconds": stabilize_actual,
+                        "storage_type": storage_type,
+                        "flash_spl": flash_spl_mode,
+                        "spl_action": spl_action,
+                        "flash_deltanv": flash_deltanv,
                         "non_target_download_ports_ignored": ignored_download_ports,
                         "warnings": [entry for entry in log if entry.startswith("WARNING:")],
                         "duration_seconds": round(time.time() - t0, 1),
