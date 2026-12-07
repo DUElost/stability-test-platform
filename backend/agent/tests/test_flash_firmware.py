@@ -182,7 +182,7 @@ class TestRebootIntoFlashMode:
 
 
 # ---------------------------------------------------------------------------
-# _scan_output_for_verdict: fail-token wins over pass-token
+# _scan_output_for_verdict: 专用状态码压 pass；裸 FAIL/ERROR 仅在无 pass 时算失败（v1.4.10）
 # ---------------------------------------------------------------------------
 
 
@@ -191,11 +191,28 @@ class TestScanOutputForVerdict:
         ok, evidence = flash_firmware._scan_output_for_verdict("All command exec done", "")
         assert ok is True and "pass token hit" in evidence
 
-    def test_fail_token_overrides_pass(self, flash_firmware):
+    def test_critical_fail_token_overrides_pass(self, flash_firmware):
         ok, evidence = flash_firmware._scan_output_for_verdict(
             "All command exec done", "S_DA_HANDSHAKE_FAILED"
         )
         assert ok is False and "fail token" in evidence
+
+    def test_bare_fail_does_not_override_pass(self, flash_firmware):
+        # PlanRun 2083 实证形态：抢口窗口打印 "open VID device failed!" 后工具完成
+        # 全部烧写并打出 pass token——必须判成功，否则重试环会把成功设备再整机刷一遍。
+        ok, evidence = flash_firmware._scan_output_for_verdict(
+            "open VID device failed!\nDownloading images...\n"
+            "Download Succeeded.\nAll command exec done!\n",
+            "",
+        )
+        assert ok is True and evidence == "pass token hit: All command exec done"
+
+    def test_bare_fail_without_pass_still_fails(self, flash_firmware):
+        # 11-13 类 SLA/BROM 瞬态：输出中断、没有 pass token——裸 FAIL 仍是失败信号。
+        ok, evidence = flash_firmware._scan_output_for_verdict(
+            "open VID device failed!\nscan device com port failed\n", ""
+        )
+        assert ok is False and evidence == "fail token hit: FAIL"
 
     def test_no_token_means_fail(self, flash_firmware):
         ok, evidence = flash_firmware._scan_output_for_verdict("...random output...", "")
