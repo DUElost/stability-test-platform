@@ -258,7 +258,7 @@ def test_stability_templates_pin_log_prepare_after_cleanup_and_exclude_flash():
         idx = actions.index("script:log_prepare")
         step = init[idx]
         assert step["step_id"] == "log_prepare"
-        assert step["version"] == "1.1.0"
+        assert step["version"] == "1.2.0"
         assert idx > actions.index("script:sync_device_time")
         assert idx > actions.index("script:unisoc_sysdump_config")
 
