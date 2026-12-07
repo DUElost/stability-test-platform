@@ -1,6 +1,6 @@
 # 契约类文档与 SOP 的写作约定
 
-> **最后更新**：2026-10-09
+> **最后更新**：2026-12-07
 > **决策出处**：[ADR-0059](../adr/ADR-0059-contract-and-sop-writing-conventions.md)（Accepted v1.0）。
 > 为什么这样定、备选方案与复议条件见 ADR；本文只写怎么写。
 
@@ -29,7 +29,7 @@
    | 存储与部署角色（控制面、中心存储、Agent host 等） | [`design/2026-storage-roles-and-aliases.md`](../design/2026-storage-roles-and-aliases.md) |
    | 设备日志链（采集、主机汇总、控制面 merge、dedup 等） | [`design/2026-log-chain-global-semantics.md`](../design/2026-log-chain-global-semantics.md) §4 |
    | 两个 `lifecycle`（Execution 生命周期 / `pipeline_def.lifecycle`） | [`ai/execution-contract.md`](./ai/execution-contract.md) 开头说明 |
-   | 界面「任务」与 PlanRun | [`design/05-data-model.md`](../design/05-data-model.md) PlanRun 节 |
+   | 核心执行实体界面术语（测试方案 / `Plan`、专项任务 / `PlanRun`、单机作业 / `JobInstance` 等） | [`design/05-data-model.md`](../design/05-data-model.md) PlanRun 节 |
 
    反引号内的代码标识符不受此限。
 2. 一个词可能指多个概念，且误读会改变规则的解释或操作的结果时，作者必须加限定语写明指哪一个。
