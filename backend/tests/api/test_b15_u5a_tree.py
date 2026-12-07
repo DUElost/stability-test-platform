@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from backend.models.device_lease import DeviceLease
 from backend.models.device_log_event import DeviceLogEvent
@@ -13,6 +15,7 @@ from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 from backend.services.plan_dispatcher_sync import prepare_plan_run
+from backend.services.plan_run_tree import build_plan_run_tree
 
 
 NOW = datetime(2026, 12, 3, tzinfo=timezone.utc)
@@ -259,10 +262,64 @@ def test_recovery_network_policy_matches_child_dispatch(
         assert child_tree["latest_devices"][0]["recovery_blocker"] == expected_blocker
 
 
-def test_unknown_target_plan_is_404_even_without_devices(client, auth_headers, new_run):
+@pytest.mark.parametrize("target_plan_id", [999999, 0, -1, 2**31, -(2**31) - 1, 2**63])
+def test_unknown_target_plan_is_404_even_without_devices(client, auth_headers, new_run, target_plan_id):
     root = new_run()
-    response = client.get(f"/api/v1/plan-runs/{root.id}/tree?target_plan_id=999999", headers=auth_headers)
+    response = client.get(
+        f"/api/v1/plan-runs/{root.id}/tree?target_plan_id={target_plan_id}", headers=auth_headers,
+    )
     assert response.status_code == 404, response.text
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_legacy_aee_plan_is_hidden_as_target_but_history_stays_browsable(
+    db_session, client, auth_headers, sample_device, sample_offline_device, new_run, enabled,
+):
+    root = new_run()
+    db_session.add(PlanStep(
+        plan_id=root.plan_id, stage="init", step_key="legacy",
+        script_name="scan_aee", script_version="1.0.0", enabled=enabled,
+    ))
+    add_job(db_session, root, sample_device)
+    add_job(db_session, root, sample_offline_device, "COMPLETED")
+    db_session.commit()
+
+    response = client.get(f"/api/v1/plans/{root.plan_id}", headers=auth_headers)
+    assert response.status_code == 404, response.text
+    response = client.get(
+        f"/api/v1/plan-runs/{root.id}/tree?target_plan_id={root.plan_id}", headers=auth_headers,
+    )
+    assert response.status_code == 404, response.text
+
+    tree = get_data(client, auth_headers, root, "tree")
+    assert tree["target_plan_id"] == root.plan_id
+    assert tree["recoverable_online_count"] == 0
+    assert len(tree["latest_devices"]) == 2
+    for device in tree["latest_devices"]:
+        assert device["is_recoverable_online"] is False
+        assert device["recovery_blocker"] == "legacy_aee_scripts_disabled"
+
+
+def test_tree_resolves_network_policy_in_read_only_transaction(engine, network_recovery_run):
+    root, _ = network_recovery_run
+    with Session(engine) as reader:
+        reader.execute(text("SET TRANSACTION READ ONLY"))
+        tree = build_plan_run_tree(reader, root.id, target_plan_id=root.plan_id)
+        assert tree["target_plan_id"] == root.plan_id
+        assert tree["recoverable_online_count"] == 1
+
+
+def test_tree_reads_target_plan_while_editor_holds_row_lock(engine, network_recovery_run):
+    root, _ = network_recovery_run
+    with Session(engine) as editor, Session(engine) as reader:
+        locked_id = editor.execute(
+            select(Plan.id).where(Plan.id == root.plan_id).with_for_update()
+        ).scalar_one()
+        assert locked_id == root.plan_id
+        reader.execute(text("SET LOCAL lock_timeout = '250ms'"))
+        tree = build_plan_run_tree(reader, root.id, target_plan_id=root.plan_id)
+        assert tree["target_plan_id"] == root.plan_id
+        assert tree["recoverable_online_count"] == 1
 
 
 def test_recovery_snapshot_fallback_requires_missing_default_plan(
@@ -271,8 +328,8 @@ def test_recovery_snapshot_fallback_requires_missing_default_plan(
     root, _ = network_recovery_run
     # 现行外键禁止保留已硬删 Plan 的 Run，用缺失的加载结果验证存量兼容分支。
     monkeypatch.setattr(
-        "backend.services.plan_dispatcher_sync.load_plan_graph_for_confirmation",
-        lambda db, plan_id: (None, []),
+        "backend.services.plan_run_tree.resolve_network_dispatch_policy_for_plan_sync",
+        lambda db, plan_id: None,
     )
     tree = get_data(client, auth_headers, root, "tree")
     assert tree["target_plan_id"] == root.plan_id

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.core.device_serial import is_placeholder_serial
+from backend.agent.contracts.legacy_aee import LEGACY_AEE_SCRIPT_NAMES
 from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.services.vbus_flash_admission import (
     is_vbus_flash_lifecycle,
@@ -36,6 +37,7 @@ from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
 from backend.models.resource_pool import ResourceAllocation, ResourcePool
 from backend.models.script import Script
+from backend.services.errors import NotFound
 from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_supply import host_supports_usbnet
 from backend.services.plan_dispatcher_core import (
@@ -213,15 +215,30 @@ def _resolve_network_dispatch_policy_for_steps_sync(
     )
 
 
+class LegacyAeePlanNotFound(NotFound):
+    """The dispatcher policy is unavailable for a hidden Legacy AEE Plan."""
+
+
 def resolve_network_dispatch_policy_for_plan_sync(
     db: Session,
     plan_id: int,
     run_context: dict | None = None,
 ) -> NetworkDispatchPolicy | None:
-    """Read the current Plan policy used at prepare time, or None for a missing Plan."""
-    plan, steps = load_plan_graph_for_confirmation(db, plan_id)
-    if plan is None:
+    """Read the current policy without confirmation locks. Return None for a missing Plan."""
+    rows = db.execute(
+        select(Plan.id, PlanStep)
+        .outerjoin(PlanStep, PlanStep.plan_id == Plan.id)
+        .where(Plan.id == plan_id)
+        .execution_options(populate_existing=True)
+    ).all()
+    if not rows:
         return None
+    steps = [step for _, step in rows if step is not None]
+    # Plan visibility also hides legacy references in disabled steps.
+    if _check_legacy_aee_script_refs(steps) or any(
+        step.enabled is False and step.script_name in LEGACY_AEE_SCRIPT_NAMES for step in steps
+    ):
+        raise LegacyAeePlanNotFound(f"Plan {plan_id} not found")
     return _resolve_network_dispatch_policy_for_steps_sync(db, steps, run_context)
 
 

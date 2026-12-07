@@ -35,6 +35,7 @@ from backend.services.audit_writer import record_audit
 from backend.services.errors import BadRequest, Conflict, NotFound
 from backend.services.plan_dispatcher_core import NetworkDispatchPolicy
 from backend.services.plan_dispatcher_sync import (
+    LegacyAeePlanNotFound,
     PlanDispatchError,
     classify_dispatch_devices_sync,
     prepare_plan_run,
@@ -461,9 +462,17 @@ def _latest_tree_devices(db: Session, run_ids: list[int]) -> list[dict[str, Any]
 
 
 def _add_recovery_readiness(
-    db: Session, devices: list[dict[str, Any]], network_policy: NetworkDispatchPolicy,
+    db: Session,
+    devices: list[dict[str, Any]],
+    network_policy: NetworkDispatchPolicy | None,
+    *,
+    plan_blocker: str | None = None,
 ) -> None:
     if not devices:
+        return
+    if plan_blocker is not None:
+        for device in devices:
+            device.update(is_recoverable_online=False, recovery_blocker=plan_blocker)
         return
 
     unavailable, _ = classify_dispatch_devices_sync(
@@ -515,16 +524,26 @@ def build_plan_run_tree(
     db: Session, run_id: int, *, target_plan_id: int | None = None,
 ) -> dict[str, Any]:
     """根级聚合读：树节点 + 根级汇总报错 + 按 device 最新态。"""
+    if target_plan_id is not None and not 0 < target_plan_id <= 2_147_483_647:
+        raise NotFound(f"Plan {target_plan_id} not found")
     anchor = require_plan_run(db, run_id)
     effective_target_plan_id = target_plan_id if target_plan_id is not None else anchor.plan_id
-    # 派生请求不继承历史 run_context 的资源池覆盖配置。
-    network_policy = resolve_network_dispatch_policy_for_plan_sync(db, effective_target_plan_id)
-    if network_policy is None:
+    plan_blocker = None
+    try:
+        # 派生请求不继承历史 run_context 的资源池覆盖配置。
+        network_policy = resolve_network_dispatch_policy_for_plan_sync(db, effective_target_plan_id)
+    except LegacyAeePlanNotFound:
         if target_plan_id is not None:
-            raise NotFound(f"Plan {target_plan_id} not found")
-        network_policy = resolve_network_dispatch_policy_from_snapshot(
-            db, anchor.plan_snapshot, anchor.run_context,
-        )
+            raise
+        network_policy = None
+        plan_blocker = "legacy_aee_scripts_disabled"
+    else:
+        if network_policy is None:
+            if target_plan_id is not None:
+                raise NotFound(f"Plan {target_plan_id} not found")
+            network_policy = resolve_network_dispatch_policy_from_snapshot(
+                db, anchor.plan_snapshot, anchor.run_context,
+            )
 
     root = resolve_root_plan_run(db, run_id)
     runs = list_tree_runs(db, root.id)
@@ -556,7 +575,7 @@ def build_plan_run_tree(
 
     run_ids = [run.id for run in runs]
     latest_devices = _latest_tree_devices(db, run_ids)
-    _add_recovery_readiness(db, latest_devices, network_policy)
+    _add_recovery_readiness(db, latest_devices, network_policy, plan_blocker=plan_blocker)
     planned_ids = set(db.scalars(
         select(PlanRunTargetDevice.device_id).where(PlanRunTargetDevice.plan_run_id.in_(run_ids))
     ))
