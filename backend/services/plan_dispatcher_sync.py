@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.core.device_serial import is_placeholder_serial
+from backend.agent.contracts.legacy_aee import LEGACY_AEE_SCRIPT_NAMES
 from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.services.vbus_flash_admission import (
     is_vbus_flash_lifecycle,
@@ -36,6 +37,7 @@ from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
 from backend.models.resource_pool import ResourceAllocation, ResourcePool
 from backend.models.script import Script
+from backend.services.errors import NotFound
 from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_supply import host_supports_usbnet
 from backend.services.plan_dispatcher_core import (
@@ -198,6 +200,46 @@ def resolve_network_dispatch_policy_sync(
         requested_pool_egress=pool_eg,
         has_flash_steps=has_flash_steps,
     )
+
+
+def _resolve_network_dispatch_policy_for_steps_sync(
+    db: Session,
+    steps: list[PlanStep],
+    run_context: dict | None = None,
+) -> NetworkDispatchPolicy:
+    return resolve_network_dispatch_policy_sync(
+        db,
+        reqs=_analyze_plan_steps_network_requirements(steps),
+        run_context=run_context,
+        has_flash_steps=_steps_have_flash_step(steps),
+    )
+
+
+class LegacyAeePlanNotFound(NotFound):
+    """The dispatcher policy is unavailable for a hidden Legacy AEE Plan."""
+
+
+def resolve_network_dispatch_policy_for_plan_sync(
+    db: Session,
+    plan_id: int,
+    run_context: dict | None = None,
+) -> NetworkDispatchPolicy | None:
+    """Read the current policy without confirmation locks. Return None for a missing Plan."""
+    rows = db.execute(
+        select(Plan.id, PlanStep)
+        .outerjoin(PlanStep, PlanStep.plan_id == Plan.id)
+        .where(Plan.id == plan_id)
+        .execution_options(populate_existing=True)
+    ).all()
+    if not rows:
+        return None
+    steps = [step for _, step in rows if step is not None]
+    # Plan visibility also hides legacy references in disabled steps.
+    if _check_legacy_aee_script_refs(steps) or any(
+        step.enabled is False and step.script_name in LEGACY_AEE_SCRIPT_NAMES for step in steps
+    ):
+        raise LegacyAeePlanNotFound(f"Plan {plan_id} not found")
+    return _resolve_network_dispatch_policy_for_steps_sync(db, steps, run_context)
 
 
 def resolve_network_dispatch_policy_from_snapshot(
@@ -430,6 +472,16 @@ def _classify_dispatch_devices_sync(
             continue
 
     return unavailable, device_host_map
+
+
+def classify_dispatch_devices_sync(
+    db: Session,
+    device_ids: list[int],
+    *,
+    network_policy: NetworkDispatchPolicy | None = None,
+) -> tuple[list[dict], dict[int, str]]:
+    """Read current admission blockers in dispatcher priority order."""
+    return _classify_dispatch_devices_sync(db, device_ids, network_policy=network_policy)
 
 
 def _validate_dispatch_devices_sync(
@@ -917,12 +969,7 @@ def prepare_plan_run(
     if not device_ids:
         raise PlanDispatchError("device_ids must not be empty")
 
-    network_policy = resolve_network_dispatch_policy_sync(
-        db,
-        reqs=_analyze_plan_steps_network_requirements(steps),
-        run_context=run_context,
-        has_flash_steps=_steps_have_flash_step(steps),
-    )
+    network_policy = _resolve_network_dispatch_policy_for_steps_sync(db, steps, run_context)
     unavailable, device_host_map = _classify_dispatch_devices_sync(
         db, device_ids, network_policy=network_policy,
     )

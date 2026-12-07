@@ -458,6 +458,24 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "backend/api/schemas/plan_run.py",
+        "PlanRunTreeLogEventOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeLogEvent",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunTreeLogSummaryOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunTreeLogSummary",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
+        "PlanRunAttachCandidateOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanRunAttachCandidate",
+    ),
+    (
+        "backend/api/schemas/plan_run.py",
         "PlanRunTreeOut",
         "frontend/src/utils/api/types.ts",
         "PlanRunTree",
