@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.api.response import ApiResponse, ok
 from backend.api.routes.auth import User, get_current_active_user, require_admin
 from backend.api.schemas.plan_run import (
+    PlanRunAttachCandidateOut,
     PlanRunAttachChildIn,
     PlanRunDeriveChildIn,
     PlanRunDetailOut,
@@ -26,6 +27,7 @@ from backend.services.plan_run_tree import (
     create_child_plan_run,
     detach_child_plan_run,
     build_plan_run_tree,
+    list_attach_candidates,
     topological_plan_run_ids,
 )
 
@@ -120,11 +122,13 @@ def post_plan_run_detach(
 )
 def get_plan_run_tree(
     run_id: int,
+    target_plan_id: int | None = None,
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_active_user),
 ):
     """根级树聚合：节点 / chain_role / 扫描·merge 提示 / 设备最新态。"""
-    return ok(PlanRunTreeOut.model_validate(build_plan_run_tree(db, run_id)))
+    tree = build_plan_run_tree(db, run_id, target_plan_id=target_plan_id)
+    return ok(PlanRunTreeOut.model_validate(tree))
 
 
 @router.get(
@@ -138,3 +142,16 @@ def get_plan_run_tree_plan_run_ids(
 ):
     """拓扑序 ``plan_run_ids`` + 物理锚点（供 #4299 消费）。"""
     return ok(PlanRunTreeResolveOut.model_validate(topological_plan_run_ids(db, run_id)))
+
+
+@router.get(
+    "/plan-runs/{run_id}/attach-candidates",
+    response_model=ApiResponse[list[PlanRunAttachCandidateOut]],
+)
+def get_plan_run_attach_candidates(
+    run_id: int,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """推荐可事后归并的独立终态 Run，按与根树的设备重合数、结束时间排序。"""
+    return ok(list_attach_candidates(db, run_id))
