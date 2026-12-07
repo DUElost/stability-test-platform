@@ -1,11 +1,10 @@
 # ADR-0067：项目级日志预设（`TestProject.log_profile`）与五层参数合并序
 
-- 状态：**Accepted** v1.1（v1.1 修订草案待独立复核与 Owner 裁决——拟放行通用 `Plan(project_id IS NULL)` 在 100% 有效设备单归属 `USER+ACTIVE` 项目时自动命中 `log_profile`，未裁决前继续按 v1.0 生效基线执行；v1.0 于 2026-11-28 经 PR #4214 第 2 轮权威独立复核通过（`41810324e`）并由 Owner 同日裁决接受；归属域 `project-taxonomy`）
+- 状态：**Accepted** v1.0（2026-11-28 经 PR #4214 第 2 轮权威独立复核通过（`41810324e`）并由 Owner 同日裁决接受——采纳 D1–D6 全文，§7 终裁维持最小边界（首批仅 `log_profile`，`timezone` 继续由 `sync_device_time` 显式配置；`#3823` 与 `#4042` 继续外置承接）；归属域 `project-taxonomy`；按 ADR-0058 批次待实施；2026-12-07 附 §8 待裁决修订草案，未裁决前继续按 v1.0 生效基线执行）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-11-27
 - 版本记录：
-  - v1.1（2026-12-07 修订草案，待独立复核与 Owner 裁决，对应 `#4388` B16 W1-U3）：针对「通用测试方案（`plan.project_id IS NULL`）跨项目复用」诉求，最小修订 D3 / D4 / D5：① 当 `plan.project_id IS NULL` 且 `evaluated_device_ids` 非空时，若 **100%** 有效目标设备经 `device.model ⋈ project_model(is_active=TRUE)` 唯一映射至同一个 `USER+ACTIVE` 项目且 `log_profile` 非空，控制面在预览与派发时必须自动命中并冻结该项目的 `log_profile`（`status = "applied"`，新增 `resolution_source = "device_derived"`，显式绑定路径记为 `resolution_source = "plan_bound"`）；② 若 `evaluated_device_ids` 存在任意一台未映射设备或跨多个项目，必须 fail-closed 返回 `status = "skipped_device_mismatch"`（绝不复用 `_infer_frozen_project_id` 的众数推断，零跨项目串扰）；③ 锁序保持 `Plan (FOR SHARE) → TestProject (FOR SHARE)` 无环（先持 `Plan` 共享锁，完成唯一项目推导后再对推导出的 `TestProject` 行加 `FOR SHARE` 锁并重验 `source`/`status`/`log_profile`）；④ `stp-l1-v2:` 确认指纹与 `plan_snapshot["project_log_profile"]` 纳入 `resolution_source`。
   - v1.0（2026-11-28）：PR #4214 第 2 轮权威独立复核通过（`41810324e`），Owner 同日裁决转 `Accepted`（§7 终裁确认首批仅 `log_profile`、`timezone` 留于 `sync_device_time`、`#3823`/`#4042` 继续由各自关联单外置承接）；同步吸收第 2 轮两项非阻塞措辞收紧（D2.6 明确 `scan` 永不覆写已有 `default_params` 且 `changed_from_empty` 补齐包校验字段，U2 共享夹具钉死 `param_schema` 容量上限），并在同 PR 完成 §6 传播清单（ADR-0029 v2.6、ADR-0060 v1.2、`docs/design/2026-semantic-ownership.md` 与 `docs/adr/README.md`）。
   - v0.2（2026-11-28）：按 PR #4214 第 1 轮权威独立复核（`07bea96d`）全面收口 5 项 P1/P2 阻塞项与 1 项非阻塞建议：① D3/D4 统一预览与 `prepare_plan_run` 的 `#2649` `serial_conflict` 有效目标集口径，区分请求设备集与判定设备集并保持 `PlanRunTrigger.device_ids` `min_length=1`（`pending_devices` 仅限无设备静态投影）；② 纠偏 §1.2.3 与 D2.5——`script_catalog` 扫描新建写入空 `param_schema`/`default_params`，改由新版本 `log_prepare@1.1.0` + Alembic 种子迁移建立可冻结控制面默认后再清理 9 套常规模板冗余 `4096`，明确 U2→U3 激活序与存量 Plan/复制草稿保留语义；③ 校准 D1.2 `mobilelog_size_mb` 下限至 `256`（与 `log_prepare.py` 一致），规定 `ylog_required_streams` 必含 `{"android", "kernel"}` 且仅允许追加已实证子流（`uboot`、`lastlog`），堵死 A57 静默漏采回退口；④ D2 细化第 5 层各消费方（WiFi / 套件 / ADR-0066）缺键/`null`/`""`/`0`/`false` 填空契约与 `#975` 冲突硬拒优先序；⑤ D3.4 补齐服务端 `DraftParameterProjectionIn.project_key` 严格 schema 契约与前端防旧响应覆盖规则；⑥ D4/D5 明确单次解析复用与归属判定冻结时点（`READ COMMITTED` 读快照边界），并新增 §7 登记 `timezone` 待 Owner 终裁项及 `#3823`/`#4042` 外置边界。
   - v0.1（2026-11-27）：初稿，基于 `#4182` Owner 确认决策基线、Phase 2（PR #4191）与 Phase 1（PR #4209 / PR #4211）生产实证及代码基线 `origin/main@cccb0d6a0` 起草。
@@ -141,31 +140,25 @@
      - `evaluated_device_ids`：剔除 `serial_conflict` 后剩余的有效目标设备 ID 升序列表。
    - 若 `evaluated_device_ids` 为空（全部请求设备均命中 `serial_conflict`），`preview_plan_dispatch_sync` 与 `prepare_plan_run` 必须统一抛出 `PlanDispatchError` 拒绝（与 `prepare_plan_run` 既有行为一致）；
    - 若 `evaluated_device_ids` 非空：`preview["device_ids"]` 必须继续回传原始 `requested_device_ids`（保持 `PlanExecutePage.tsx` 既有集合一致性校验不被破坏），`prepare_plan_run` 必须继续为 `excluded_serial_conflict_device_ids` 写 `run_context["dispatch_rejected_devices"]` 并物化 `#2649` `FAILED` job，同时两处均**唯一使用 `evaluated_device_ids`** 执行第 2 条的项目归属一致性判定。
-2. 在 `preview_plan_dispatch_sync` 与 `prepare_plan_run` 中，控制面必须按以下两条互斥路径解析目标项目并判定第 3 层 `project_preset`（满足全部条件时记 `status = "applied"`）：
-   - **路径 A（Plan 显式绑定项目：`plan.project_id IS NOT NULL`，`resolution_source = "plan_bound"`）**：仅在以下五项条件同时满足时生效：
-     1. 绑定的 `TestProject` 满足 `source = 'USER'` 且 `status = 'ACTIVE'`；
-     2. 该项目的 `log_profile` 至少包含一个非 `null` 白名单键；
-     3. 该 Plan 至少包含一个 `enabled = TRUE` 的 `script:log_prepare` 步骤；
-     4. `evaluated_device_ids` 非空；
-     5. `evaluated_device_ids` 中**每一台设备**经 ADR-0029 v2.5 D10 派生出的项目归属（`device.model ⋈ project_model`，`is_active = TRUE`）均精确等于 `plan.project_id`。
-   - **路径 B（v1.1 修订：通用测试方案：`plan.project_id IS NULL`，`resolution_source = "device_derived"`）**：仅在以下全部条件同时满足时生效：
-     1. 该 Plan 至少包含一个 `enabled = TRUE` 的 `script:log_prepare` 步骤；
-     2. `evaluated_device_ids` 非空；
-     3. `evaluated_device_ids` 中**每一台设备**经 `device.model ⋈ project_model(is_active = TRUE)` 恰好映射至非空且**唯一相同**的 `project_id`（零未映射设备、零多项目混选）；
-     4. 该唯一派生出的 `TestProject`（按 D4.3 加 `FOR SHARE` 锁重验后）满足 `source = 'USER'`、`status = 'ACTIVE'` 且 `log_profile` 至少包含一个非 `null` 白名单键。
+2. 在 `preview_plan_dispatch_sync` 与 `prepare_plan_run` 中，控制面必须仅在以下**五项条件同时满足**时应用第 3 层 `project_preset`（状态记为 `applied`）：
+   1. `plan.project_id IS NOT NULL`（Plan 显式绑定了项目）；
+   2. 绑定的 `TestProject` 满足 `source = 'USER'` 且 `status = 'ACTIVE'`；
+   3. 该项目的 `log_profile` 至少包含一个非 `null` 白名单键；
+   4. 该 Plan 至少包含一个 `enabled = TRUE` 的 `script:log_prepare` 步骤；
+   5. `evaluated_device_ids` 非空，且其中**每一台设备**经 ADR-0029 v2.5 D10 派生出的项目归属（`device.model ⋈ project_model`，`is_active = TRUE`）均精确等于 `plan.project_id`。
 3. 任一条件不满足时，控制面**不得**将 `project_preset` 注入步骤参数，也**不得**因此拒绝派发（ADR-0029 D5 仍保持挂起），而必须回退为 Plan 自身的第 1、2、4 层配置，并按以下受控枚举产出确定性判定状态 `project_log_profile.status`：
 
    | `status` 值 | 触发条件与适用接口 | 对参数合并的影响 |
    |---|---|---|
-   | `applied` | `preview` / `prepare_plan_run` 中满足路径 A 或路径 B 全部条件（`resolution_source` 分别为 `"plan_bound"` 或 `"device_derived"`） | 应用对应 `TestProject.log_profile` 到所有启用的 `log_prepare` 步骤 |
+   | `applied` | `preview` / `prepare_plan_run` 中满足全部 5 项条件 | 应用 `TestProject.log_profile` 到所有启用的 `log_prepare` 步骤 |
    | `not_applicable` | Plan 无启用的 `script:log_prepare` 步骤（全入口通用） | 不应用 |
-   | `skipped_unbound_plan` | 无目标设备的静态投影入口中 `plan.project_id IS NULL` 且草稿未传入 `project_key`；或 `preview`/`prepare_plan_run` 无有效目标设备可推导时 | 不应用 |
-   | `skipped_project_inactive` | 绑定项目或路径 B 唯一派生项目不存在、非 `USER` 或处于 `ARCHIVED`（全入口通用） | 不应用 |
-   | `skipped_empty_profile` | 绑定项目或路径 B 唯一派生项目的 `log_profile` 为空或全 `null`（全入口通用） | 不应用 |
-   | `skipped_device_mismatch` | `preview` / `prepare_plan_run` 中 `evaluated_device_ids` 存在至少一台未映射项目或归属其他项目的设备（含路径 B 跨项目混选或部分未映射） | 不应用，并附不匹配摘要（未映射台数与涉及的 `project_key` 列表） |
-   | `pending_devices` | **仅限无目标设备的静态投影入口**（`GET /plans/{id}/parameter-projection` 与 `POST /plans/parameter-projection`），且满足显式绑定或草稿 `project_key` 条件；不得出现在 `preview`、`prepare_plan_run` 或确认指纹中 | 见第 5 条 |
+   | `skipped_unbound_plan` | `plan.project_id IS NULL`（或草稿未选项目；全入口通用） | 不应用（不得从目标设备反推项目预设） |
+   | `skipped_project_inactive` | 绑定项目不存在、非 `USER` 或处于 `ARCHIVED`（全入口通用） | 不应用 |
+   | `skipped_empty_profile` | 绑定项目 `log_profile` 为空或全 `null`（全入口通用） | 不应用 |
+   | `skipped_device_mismatch` | `preview` / `prepare_plan_run` 中 `evaluated_device_ids` 存在至少一台未映射项目或归属其他项目的设备 | 不应用，并附不匹配摘要（未映射台数与涉及的 `project_key` 列表） |
+   | `pending_devices` | **仅限无目标设备的静态投影入口**（`GET /plans/{id}/parameter-projection` 与 `POST /plans/parameter-projection`），且满足条件 1–4；不得出现在 `preview`、`prepare_plan_run` 或确认指纹中 | 见第 5 条 |
 
-4. 控制面不得在 `plan.project_id IS NULL` 时复用 `_infer_frozen_project_id` 的**众数**推断结果来激活 `log_profile`；`_infer_frozen_project_id` 继续只用于 `plan_run.project_id` 的报表归因，而路径 B 必须要求 `evaluated_device_ids` **100%** 一致映射至单一 `USER+ACTIVE` 项目，跨项目混选或含任意未映射设备必须回落 `skipped_device_mismatch`。
+4. 控制面不得在 `plan.project_id IS NULL` 时复用 `_infer_frozen_project_id` 的众数推断结果来激活 `log_profile`；`_infer_frozen_project_id` 继续只用于 `plan_run.project_id` 的报表归因。
 5. **静态与未保存草稿投影契约（含 `project_key` 传输与防乱序覆盖）**：
    - 控制面必须在 `DraftParameterProjectionIn`（`backend/api/routes/plans.py`，维持 `ConfigDict(extra="forbid")`）与前端 `DraftParameterProjectionRequest`（`frontend/src/utils/api/types.ts`）新增可选可空字段 `project_key: Optional[str] = None`；
    - `GET /api/v1/plans/{id}/parameter-projection` 读取 `plan.project_id` 对应项目，`POST /api/v1/plans/parameter-projection` 按入参 `project_key`（空白按 `None` 归一）解析项目；若满足条件 1–4，控制面必须产出 `status = "pending_devices"`、以 `source = "project_preset"` 展示计划基线预估，并在 `dispatch_decisions` 中输出 `kind = "project_log_profile"`、`state = "pending_dispatch"` 的说明（标明「仅在全部有效目标设备归属该项目时生效；混跑或含未映射设备时回退为脚本默认与步骤显式配置」）；若草稿传入的 `project_key` 对应项目不存在、为 `SEED` 或已 `ARCHIVED`，控制面不得返回 404/409 中断编辑，而必须返回 `status = "skipped_project_inactive"` 并回退至第 1、2、4 层；
@@ -175,17 +168,15 @@
 ### D4 执行前确认指纹修订（对 ADR-0060 D5 的扩展）、并发锁序与归属冻结时点
 
 1. 控制面必须将确认指纹协议升级至 `stp-l1-v2:`（域分隔符 `stp-plan-confirmation-v2`，同步更新 `fingerprint_format_ok` 及 `PlanRunTrigger` 校验提示），在 `canonical_confirmation_document`（`backend/services/plan_confirmation.py`）中纳入受控的 `project_log_profile` 块：
-   - 必含键：`status`（仅取 D3.3 中适用于 `preview`/`prepare_plan_run` 的六态之一，不含 `pending_devices`）、`project_id`、`project_key`、`resolution_source`（v1.1 新增：`"plan_bound"` / `"device_derived"` / `null`）；
+   - 必含键：`status`（仅取 D3.3 中适用于 `preview`/`prepare_plan_run` 的六态之一，不含 `pending_devices`）、`project_id`、`project_key`；
    - 当 `status == "applied"` 时，必须同时包含 `log_profile_version` 与规范化后的 `effective_profile`（仅非 `null` 白名单键，键序确定）；
    - 当 `status != "applied"` 时，`effective_profile` 必须规范化为空对象 `{}`、`log_profile_version` 置 `null`，避免对未启用或因不匹配而未生效的 Plan 造成无关指纹失效。
 2. 预览与派发之间发生以下任一变化时，若请求携带了 `confirmation_fingerprint`，`assert_confirmation_matches` 必须抛出 `PlanConfirmationChanged` 拒绝本次派发并要求重新预览确认，不得静默沿用新配置派发：
-   - 绑定项目或路径 B 唯一派生项目的 `log_profile` 或 `log_profile_version` 发生变化（且在预览或派发任一侧处于 `applied`）；
-   - 项目状态（`ACTIVE ↔ ARCHIVED`）或目标设备型号归属（`project_model` / `device.model`）在 `prepare_plan_run` 读取前发生变化，导致判定状态在 `applied` 与 `skipped_*` 之间翻转，或导致派生出的目标项目发生切换；
+   - 绑定项目的 `log_profile` 或 `log_profile_version` 发生变化（且在预览或派发任一侧处于 `applied`）；
+   - 项目状态（`ACTIVE ↔ ARCHIVED`）或目标设备型号归属（`project_model` / `device.model`）在 `prepare_plan_run` 读取前发生变化，导致判定状态在 `applied` 与 `skipped_*` 之间翻转；
    - 提交派发时的目标 `device_ids` 与预览时不同，导致有效设备归属一致性判定结果变化。
 3. **单次解析复用、无环锁序与归属冻结时点**：
-   - 在 PostgreSQL 事务中，控制面必须始终维持固定无环锁序 **`Plan (FOR SHARE)` → `TestProject (FOR SHARE)`**，与 `update_project_log_profile` 的 `TestProject (FOR UPDATE)` 配对；任何写路径不得反向按 `TestProject → Plan` 取锁：
-     - 路径 A（`plan.project_id IS NOT NULL`）：`load_plan_graph_for_confirmation` 先锁 `Plan (FOR SHARE)`，随后锁对应 `TestProject (FOR SHARE)`；
-     - 路径 B（v1.1，`plan.project_id IS NULL`）：`load_plan_graph_for_confirmation` 先锁 `Plan (FOR SHARE)`；随后在单次 D3 解析中执行 `READ COMMITTED` 归属读快照，若 100% `evaluated_device_ids` 唯一映射至单一 `derived_project_id`，控制面必须在同一事务内对 `test_project(id = derived_project_id)` 追加 `FOR SHARE` 行锁，并基于该已锁定行重新核验 `source = 'USER'`、`status = 'ACTIVE'` 与非空 `log_profile`（不得沿用未加锁前读到的项目内容）。
+   - 在 PostgreSQL 事务中，当 `plan.project_id IS NOT NULL` 时，`load_plan_graph_for_confirmation`（供 `preview_plan_dispatch_sync` 与 `prepare_plan_run` 共用）必须按固定无环锁序 **`Plan (FOR SHARE)` → `TestProject (FOR SHARE)`** 锁定对应项目行，与 `update_project_log_profile` 的 `TestProject (FOR UPDATE)` 配对；任何写路径不得反向按 `TestProject → Plan` 取锁。
    - **单次解析复用**：在单次 `preview_plan_dispatch_sync` 调用内，控制面必须只执行一次 D3 解析，并将同一解析结果复用于 `lifecycle` 构建、`parameter_projection` 与 `confirmation_fingerprint`；在单次 `prepare_plan_run` 事务内，控制面必须在获取 `Plan → TestProject` 行锁之后只执行一次 D3 解析，并将同一解析结果复用于 `assert_confirmation_matches`、`validate_pipeline_def` 与 `build_plan_snapshot`，不得在同一调用或事务内二次回读归属表。
    - **设备归属冻结时点（并发语义）**：为避免与心跳高频更新 `device.model`（`heartbeat.py`）产生热行锁争用并保持 ADR-0029 v2.5 D10 非阻塞型号解绑语义（`project_mapping.py`），`prepare_plan_run` 不对 `project_model` 与 `device` 行加跨表排他锁；本次 `PlanRun` 的设备归属冻结时点定义为 `prepare_plan_run` 在 PostgreSQL `READ COMMITTED` 下执行上述单次 D3 解析时的读取快照：
      - 在该读取之前已提交的型号解绑/重映射或 `device.model` 变更，属于**冻结前变更**——`prepare_plan_run` 必然读取到新归属，若与预览判定分歧则抛出 `PlanConfirmationChanged`；
@@ -194,7 +185,7 @@
 
 ### D5 `plan_snapshot` 不可变冻结与四层投影对齐（ADR-0023 D2 / ADR-0060 D1）
 
-1. `prepare_plan_run` 在构造 `plan_snapshot`（`build_plan_snapshot`）时，必须将 D3 单次解析得到的 `project_log_profile` 块作为顶层不可变字段写入 `plan_snapshot["project_log_profile"]`（包含 `status`、`resolution_source`、`project_id`、`project_key`、`log_profile_version`、`effective_profile`、`evaluated_device_ids`、`excluded_serial_conflict_device_ids` 及 `mismatch_summary`），**不得**将 `effective_profile` 覆盖写回 `plan_snapshot["steps"][i]["params"]`。
+1. `prepare_plan_run` 在构造 `plan_snapshot`（`build_plan_snapshot`）时，必须将 D3 单次解析得到的 `project_log_profile` 块作为顶层不可变字段写入 `plan_snapshot["project_log_profile"]`（包含 `status`、`project_id`、`project_key`、`log_profile_version`、`effective_profile`、`evaluated_device_ids`、`excluded_serial_conflict_device_ids` 及 `mismatch_summary`），**不得**将 `effective_profile` 覆盖写回 `plan_snapshot["steps"][i]["params"]`。
 2. `build_lifecycle_from_snapshot` 必须只消费 `plan_snapshot["project_log_profile"]`（仅当 `status == "applied"` 时作为第 3 层输入传入 `merge_effective_params`），**不得**在准入物化、重放、`#2649` 失败占位 Job 物化或 L2/L3 投影期间回读活表 `test_project`、`project_model` 或 `device.model`。
 3. 缺少 `project_log_profile` 键的历史 `plan_snapshot` 必须按「未启用项目预设」处理，控制面不得对历史 PlanRun 执行数据回填迁移。
 4. 后端（`backend/api/schemas/plan_parameter_projection.py`）与前端（`frontend/src/utils/api/types.ts`）必须将 `ParamSource` 枚举扩展为五值：`schema_default`、`script_default`、`project_preset`、`step_override`、`dispatch_injection`。
@@ -280,10 +271,9 @@
 6. **白名单边界与展锐基础子流防漏采**：
    - 写入 `mobilelog_size_mb=64` 或 `255` 返回 422；写入 `256`、`20480` 通过；
    - 写入 `ylog_required_streams=["sysinfo"]` 或 `["android"]`（缺 `kernel`）返回 422；写入 `["android", "kernel", "uboot"]` 通过；在 `android`/`kernel` 为 `Close`、`sysinfo` 为 `Open` 的 A57 仿真态下，`log_prepare` 回读必须判定未收敛并触发恢复或报错，不得假成功。
-7. **混跑 / 含未映射设备安全回退与通用 Plan 自动派生（v1.1 修订）**：
+7. **混跑 / 含未映射设备安全回退与未绑定 Plan 不反推**：
    - Plan 绑定项目 A，有效目标设备含 1 台项目 B 或 1 台未映射设备 → 不拒绝派发，`status == "skipped_device_mismatch"`，`effective_profile == {}`，回退至第 1/2/4 层；
-   - **v1.1 通用 Plan 单归属命中**：`plan.project_id IS NULL`，且 100% `evaluated_device_ids` 均映射到同一个 `USER+ACTIVE` 项目 A（非空 `log_profile`）→ `status == "applied"`、`resolution_source == "device_derived"`，应用并冻结项目 A 的 `log_profile`；若项目 A 为 `ARCHIVED`/`SEED` → `skipped_project_inactive`；若项目 A `log_profile` 为空 → `skipped_empty_profile`；
-   - **v1.1 通用 Plan 混选 / 未映射 fail-closed**：`plan.project_id IS NULL`，有效目标设备跨项目 A+B 或含至少 1 台未映射设备 → 不拒绝派发、`status == "skipped_device_mismatch"`、`effective_profile == {}`（绝不沿用 `_infer_frozen_project_id` 众数套用项目 A 预设）。
+   - `plan.project_id IS NULL`，即使目标设备全归属项目 A → `status == "skipped_unbound_plan"`，不应用项目 A 的 `log_profile`（`plan_run.project_id` 仍按 `_infer_frozen_project_id` 记为项目 A 供报表使用）。
 8. **确认指纹防漂移与并发归属冻结时点**：
    - 预览得 `stp-l1-v2:...`（`applied`，v1）后，管理员修改 `log_profile` 至 v2，或改写目标设备 `project_model` 导致 `applied → skipped_device_mismatch`（提交于 `prepare_plan_run` 读取前）→ 携带旧指纹派发时必须抛出 `PlanConfirmationChanged`；
    - **判定后、快照写入前并发解绑型号**（PostgreSQL 并发交错测试）：若型号解绑在 `prepare_plan_run` 单次 D3 读快照之后提交，本次 `PlanRun` 按冻结后语义完成 `applied` 快照落库，紧随其后的新预览立即看到 `skipped_device_mismatch`；
@@ -312,3 +302,55 @@
 1. **`timezone` 归属终裁（已采纳最小边界）**：针对 `#4182` 历史记录中的两条口径（`#7188172814`「首批仅 `log_profile`，`timezone` 留于 `sync_device_time`」vs `#7197113409`「`log_profile + timezone`」），Owner 于 2026-11-28 终裁**维持最小边界**——首批仅包含 `log_profile`，`timezone` 继续由 `sync_device_time` 步骤显式配置，不纳入 `TestProject.log_profile`。
 2. **`#3823` 与 `#4042` 边界终裁（确认外置）**：Owner 同日确认 `#3823`（`AutoTestTool.apk` 走冻结 `project_key` 上下文 + 脚本侧路由 + `step_trace` sha256，不存 NFS 路径进项目预设）与 `#4042`（`version_prop` 真源归固件包 `manifest.json`）继续由各自关联单独立承接，不并入 `TestProject.log_profile`。
 3. **转 `Accepted` 裁决**：Owner 同日裁决接受 ADR-0067 v1.0 全文，按 §6 完成传播同步并将 PR #4214 翻为 Ready；代码实施按 §5 批次规划（U1–U3）在日志参数稳定后推进。
+
+---
+
+## 8. 修订草案（拟升 v1.1，待独立复核与 Owner 裁决，未生效）
+
+> **生效约束**：本节为批次 B16（`#4388` W1-U1 / W1-U3，基于 `origin/main@a40f9684c`）起草的拟修订条款，**尚未获得 Owner 裁决**。未裁决前，实施者必须继续以 §2（Accepted v1.0）为现行基线；待独立复核通过且 Owner 明确裁决接受后，规划者或实施者方可将本节合入 §2 并把头部与 `- 版本记录：` 正式升至 `v1.1`。本节规则句按 [ADR-0059](./ADR-0059-contract-and-sop-writing-conventions.md) 书写。
+
+### 8.1 动机与问题收口
+
+在现行 v1.0 D3.2 下，任何通用测试方案（`plan.project_id IS NULL`）即使所有有效目标设备 100% 归属于同一个 `USER+ACTIVE` 项目，也会被直接短路为 `skipped_unbound_plan`，迫使工程师按项目复制大量同构 Plan。本修订草案在不放松跨项目安全边界、不复用众数推断的前提下，放行通用方案在「100% 有效设备单归属」时自动命中并冻结该项目 `log_profile`，同时收口第 1 轮复核（`PR #4389#issuecomment-7475370113`）经隔离 PostgreSQL 实证发现的「双次归属读分裂」「全冲突设备语义冲突」与「同前缀 HMAC 升级窗」三项边界问题。
+
+### 8.2 拟修订条款（裁决接受后替换 D3.2–D3.6、D4.1–D4.4 与 D5.1 对应内容）
+
+1. **双路径判定与严格 fail-closed（拟替换 D3.2–D3.4）**：
+   - 在派发预览（`POST /api/v1/plans/{id}/run/preview`）与派发执行（`POST /api/v1/plans/{id}/run`）中，若剔除 `#2649` `serial_conflict` 后的有效判定集 `evaluated_device_ids` 为空，控制面必须继续统一抛出 `PlanDispatchError` 拒绝请求（维持 D3.1 既有硬拒行为，不得返回 `skipped_unbound_plan`）。
+   - 当 `evaluated_device_ids` 非空时，控制面必须按以下两条互斥路径判定第 3 层 `project_preset`：
+     - **路径 A（Plan 显式绑定项目：`plan.project_id IS NOT NULL`）**：沿用 v1.0 D3.2 全部五项条件；命中时控制面必须记录 `status = "applied"` 与 `resolution_source = "plan_bound"`。
+     - **路径 B（通用测试方案：`plan.project_id IS NULL`）**：控制面必须仅在以下全部条件同时满足时应用第 3 层预设，并记录 `status = "applied"` 与 `resolution_source = "device_derived"`：
+       1. 该 Plan 至少包含一个 `enabled = TRUE` 的 `script:log_prepare` 步骤；
+       2. `evaluated_device_ids` 中**每一台设备**经单次 `READ COMMITTED` 归属读快照（`device.model ⋈ project_model(is_active = TRUE)`）恰好映射至非空且**唯一相同**的 `derived_project_id`（零未映射设备、零多项目混选）；
+       3. 控制面在已持 `Plan (FOR SHARE)` 锁下对 `test_project(id = derived_project_id)` 追加 `FOR SHARE` 行锁后，基于该已锁定行核验其满足 `source = 'USER'`、`status = 'ACTIVE'` 且 `log_profile` 至少包含一个非 `null` 白名单键。
+   - 当上述条件不满足时，控制面不得注入 `project_preset`，也不得拒绝派发，而必须按以下无歧义口径返回状态：
+     - `not_applicable`：Plan 无启用的 `script:log_prepare` 步骤（全入口通用）；
+     - `skipped_unbound_plan`：**仅限无目标设备的静态投影入口**（`GET /api/v1/plans/{id}/parameter-projection` 与 `POST /api/v1/plans/parameter-projection`）中 `plan.project_id IS NULL` 且草稿未传入有效 `project_key`；不得出现在 `run/preview` 或 `run` 响应中；
+     - `skipped_device_mismatch`：`run/preview` 或 `run` 中 `evaluated_device_ids` 存在至少一台未映射项目或归属其他项目的设备（含路径 B 跨项目混选、部分未映射或全部未映射），并附 `mismatch_summary`；
+     - `skipped_project_inactive`：绑定项目（路径 A）或唯一派生项目（路径 B）不存在、非 `USER` 或处于 `ARCHIVED`（含静态投影传入无效/非活跃 `project_key`）；
+     - `skipped_empty_profile`：绑定项目（路径 A）或唯一派生项目（路径 B）的 `log_profile` 为空或全 `null`；
+     - `pending_devices`：**仅限无目标设备的静态投影入口**，当 Plan 含启用的 `script:log_prepare` 步骤、且显式绑定项目或草稿 `project_key` 解析为 `USER+ACTIVE` 项目且 `log_profile` 非空时产出（不依赖目标设备集）。
+   - 控制面不得在任何路径中复用众数推断结果来激活 `log_profile`；跨项目混选时，即使众数项目存在 `log_profile`，控制面也必须返回 `skipped_device_mismatch`。
+
+2. **单次归属读快照、统一报表归因与无环锁序（拟替换 D4.3）**：
+   - 在单次 `prepare_plan_run` 事务内，控制面必须在获取 `Plan (FOR SHARE)` 行锁后，对本次 `target_ids` 执行**唯一一次** `READ COMMITTED` 归属读快照（`Device.model ⋈ ProjectModel(is_active = TRUE) ⋈ TestProject`），并在内存中同时派生以下两份结果，**不得**在同一事务内对 `project_model` 执行二次查询：
+     1. **日志预设归属判定**（输入为 `evaluated_device_ids` 切片）：执行上文路径 A / 路径 B 严格 100% 一致性判定；
+     2. **报表与项目矩阵归属冻结**（输入为完整 `target_ids`）：沿用既有 `PlanRun.project_id` / `run_context["project_inferred"]` / `run_context["project_mixed"]` 口径（显式绑定优先，未绑定按同一快照内设备计数众数冻结）。
+   - 控制面必须严格维持无环行锁序 **`Plan (FOR SHARE)` → `TestProject (FOR SHARE)`**，与 `backend/services/project_registry.py::update_project_facets` 的 `TestProject (FOR UPDATE)` 配对；任何写路径不得反向按 `TestProject → Plan` 取锁：
+     - 路径 A 在 `load_plan_graph_for_confirmation` 中连续获取 `Plan (FOR SHARE)` 与 `TestProject(id = plan.project_id) (FOR SHARE)`；
+     - 路径 B 在 `load_plan_graph_for_confirmation` 获取 `Plan (FOR SHARE)` 并完成上述唯一归属读快照后，仅当推导出唯一 `derived_project_id` 时追加 `TestProject(id = derived_project_id) (FOR SHARE)` 行锁，并基于该已锁定行重验 `source`、`status`、`log_profile` 与 `log_profile_version`（不得沿用未加锁前读到的 `TestProject` 列值）。
+   - **明确冻结时点语义**：
+     - 本次 `PlanRun` 的**设备归属冻结时点**定义为 `prepare_plan_run` 执行上述唯一一次 `READ COMMITTED` 归属读快照的时刻；该时刻之前已提交的型号解绑/重映射在读取中可见（与预览分歧时触发 `PlanConfirmationChanged`），该时刻之后才提交的型号解绑属于冻结后变更——因为预设判定与 `PlanRun.project_id` 消费同一内存快照，当 `status == "applied"` 时，`PlanRun.project_id` 与 `plan_snapshot["project_log_profile"]["project_id"]` 必然相等，不会出现预设冻结为项目 A 而报表/项目矩阵落成 `NULL` 的分裂。
+     - 本次 `PlanRun` 的**项目配置内容冻结时点**定义为获取 `TestProject (FOR SHARE)` 行锁后的刷新读取时刻（与 `update_project_facets` 互斥串行）。
+
+3. **确认指纹协议升级至 `stp-l1-v3:` 与快照字段扩展（拟替换 D4.1 / D4.2 / D4.4 / D5.1）**：
+   - 鉴于线上已部署的 v1.0 确认协议已使用 `stp-l1-v2:`，在 canonical 文档新增 `resolution_source` 会改变同前缀 HMAC，控制面必须将确认指纹协议前缀明确升级为 **`stp-l1-v3:`**（域分隔符 `stp-plan-confirmation-v3`，区分 ADR 版本 `v1.1` 与指纹协议版本 `v3`），在 `project_log_profile` canonical 块与 `plan_snapshot["project_log_profile"]` 顶层快照中均纳入 `resolution_source`（`"plan_bound"` / `"device_derived"` / `null`）。
+   - 升级窗口内，控制面必须拒绝携带旧 `stp-l1-v1:` 或 `stp-l1-v2:` 指纹的交互式派发请求（返回 HTTP 409 `PLAN_CONFIRMATION_CHANGED`，由前端触发用户重新预览获取 `v3` 指纹），不得降级跳过校验；未携带指纹（`None`）的非交互 API 调用维持 ADR-0060 D5 既有契约。
+   - 所有非交互与派生派发入口——包括定时调度（ADR-0055 `fixed` 与 `selector` 实际选机集）、顺序链与失败兜底链（`next_plan_id` / `on_fail_plan_id`）、B15 子计划派生（`plan_run_tree.py` `catchup` / `append`，子 Run 必须独立按自身 Plan 与设备集解析，不得继承父 Run 的指纹或预设）及 AI 助手派发（`ai_assistant/dispatch.py`）——均经 `prepare_plan_run` 执行同一判定，控制面不得为任一入口开设旁路。
+
+### 8.3 修订后必须新增或更新的验收反例（承接 `#4388` W1-U3）
+
+1. **全冲突设备统一硬拒**：通用 Plan 与绑定 Plan 传入的 `device_ids` 全部命中 `#2649` `serial_conflict` 时，`run/preview` 与 `run` 均抛出 `PlanDispatchError`（不返回 `skipped_unbound_plan`）。
+2. **通用 Plan 单归属命中与全类安全回退**：`plan.project_id IS NULL` + 100% `evaluated_device_ids` 属同一 `USER+ACTIVE` 项目 A（非空 `log_profile`）→ `status="applied"`、`resolution_source="device_derived"`；混选项目 A+B 或含 1 台未映射设备 → `skipped_device_mismatch`（绝不用众数套用项目 A）；唯一派生项目为 `ARCHIVED`/`SEED` → `skipped_project_inactive`；空 `log_profile` → `skipped_empty_profile`。
+3. **隔离 PG 并发解绑单快照一致性**：`prepare_plan_run` 完成单次归属读快照（全部设备属项目 A）并锁住项目 A 后、另一事务立即解绑该型号并提交，首事务继续完成入队 → `plan_snapshot["project_log_profile"]["project_id"] == A.id` 且 `PlanRun.project_id == A.id`（二者不再分裂）；紧随其后的新预览立即看到 `skipped_device_mismatch`。
+4. **`stp-l1-v3:` 协议升级拒绝旧指纹**：携带 `stp-l1-v1:` 或旧 `stp-l1-v2:` 指纹调用 `POST /api/v1/plans/{id}/run` 必须返回 409 `PLAN_CONFIRMATION_CHANGED`；无指纹非交互调用与 B15 `catchup` 子计划均独立按自身目标设备解析。

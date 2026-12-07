@@ -62,7 +62,7 @@
 |---|---|---|
 | `Plan` | 界面「测试方案」（菜单 `/orchestration/plans` 与编辑器；证据：`plan` / `plan_step` 表，API `/api/v1/plans`） | `PlanRun`（专项任务）、`JobInstance`（单机作业）、`TestSuite`（用例套件） |
 | `PlanRun` | 界面「专项任务」（菜单 `/execution/plan-runs` 与详情根任务树）、通知页事件名称中的「任务」（指 `PlanRun`；证据：`RUN_COMPLETED` / `RUN_FAILED` 在 `frontend/src/pages/notifications/NotificationsPage.tsx` 显示为「任务完成 / 任务失败」，事件由 `plan_run_finalization` 发出；表 `plan_run`，API `/api/v1/plan-runs`） | `SAQ` 后台队列任务、定时调度规则（`task_schedules`）、`systemd timer`、`JobInstance` |
-| `JobInstance` | 界面「单机作业」（`PlanRun` 扇出到单台设备的执行行；表 `job_instance`，API `/api/v1/plan-runs/{id}/jobs`） | `PlanRun`（专项任务）、`SAQ` 任务 |
+| `JobInstance` | 界面「单机作业」（证据：表 `job_instance`，API `/api/v1/plan-runs/{id}/jobs`） | `PlanRun`（专项任务）、`SAQ` 后台队列任务 |
 | `TestSuite` | 界面「用例套件」（MTBF 专用，归入 `/orchestration/plans?specialty=mtbf&tab=suites`；表 `test_suite` / `test_case`，API `/api/v1/test-suites`） | `Plan`（测试方案）、`Script`（脚本库） |
 | `Script` | 界面「脚本库 / 测试脚本」（`kind=script`，菜单 `/script-management`；表 `script`，API `/api/v1/scripts`） | 外部工具依赖包（`kind=tool`，`tool_manifest.json` 中不入 `script` 表）、`Plan` |
 
