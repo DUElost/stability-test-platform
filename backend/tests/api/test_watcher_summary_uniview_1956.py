@@ -196,6 +196,7 @@ def test_uniview_reboot_dashboard_filters_normal_and_labels_watchdog(
 
     watchdog_dir = tmp_path / "dev-watchdog" / "Reboot.103000002"
     watchdog_dir.mkdir(parents=True)
+    (watchdog_dir / "001-2026-12-02_21-02-41.tar.gz").write_bytes(b"")
     (watchdog_dir / "unievent_info").write_text(
         '{"sn":"DEV-WDG","event_count":"1"}\n'
         '{"event_id":"103000002","event_type":"FAULT","event_name":"Boot Category"}\n'
@@ -506,3 +507,39 @@ def test_uniview_reboot_falls_back_to_linked_dle_remote_path(
     assert resp.status_code == 200, resp.text
     section = resp.json()["data"]["current_run"]
     assert section["total_events"] == 0, section
+
+
+def test_uniview_reboot_without_tar_gz_is_filtered_out(tmp_path, monkeypatch):
+    """Reboot.103000002 目录未生成 .tar.gz 时（如仅记录 unknow_reboot），应视为无效并跳过。"""
+    reboot_dir = tmp_path / "Reboot.103000002"
+    reboot_dir.mkdir(parents=True)
+    (reboot_dir / "unievent_info").write_text(
+        '{"sn":"NA","event_count":"NA"}\n'
+        '{"event_id":"103000002","event_type":"FAULT","event_name":"Boot Category"}\n'
+        '{"kick_datetime":"2026-11-18_14:35:11.562","reboot_reason":"unknow_reboot",'
+        '"pmic_info":"pwroff_reason = &write-pwroff,reboot_reason = Charger connected"}\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        watcher_slice_module,
+        "_resolve_dashboard_local_aee_dir",
+        lambda *, nfs_path="", artifact_uri=None: (
+            reboot_dir if artifact_uri == str(reboot_dir) else None
+        ),
+    )
+
+    assert watcher_slice_module._inspect_uniview_reboot_event(
+        "UNIVIEW",
+        "Boot Category",
+        dle_remote_path=str(reboot_dir),
+        path_on_device="/data/ylog/uniview_exception/Reboot.103000002",
+    ) == (True, None)
+
+    (reboot_dir / "001-2026-11-18_14-35-11.tar.gz").write_bytes(b"")
+    assert watcher_slice_module._inspect_uniview_reboot_event(
+        "UNIVIEW",
+        "Boot Category",
+        dle_remote_path=str(reboot_dir),
+        path_on_device="/data/ylog/uniview_exception/Reboot.103000002",
+    ) == (False, "unknow_reboot")
