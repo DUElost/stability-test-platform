@@ -712,6 +712,12 @@ class PlanRunTreeNodeOut(BaseModel):
 
 class PlanRunTreeDeviceOut(BaseModel):
     device_id: int
+    device_serial: str
+    host_id: str | None
+    device_status: str
+    has_active_lease: bool
+    is_recoverable_online: bool
+    recovery_blocker: str | None
     plan_run_id: int
     job_id: int
     job_status: str
@@ -723,11 +729,41 @@ class PlanRunTreeErrorItemOut(BaseModel):
     error: object
 
 
+class PlanRunTreeLogEventOut(BaseModel):
+    id: str
+    plan_run_id: int
+    device_serial: str
+    event_type: str
+    event_subtype: str | None
+    detected_at: str
+
+
+class PlanRunTreeLogSummaryOut(BaseModel):
+    total: int
+    by_event_type: dict[str, int]
+    representative_events: list[PlanRunTreeLogEventOut]
+
+
+class PlanRunAttachCandidateOut(BaseModel):
+    id: int
+    plan_name: str
+    status: str
+    ended_at: str | None
+    device_count: int
+    overlap_device_count: int
+
+
 class PlanRunTreeOut(BaseModel):
     """``GET /plan-runs/{id}/tree`` 根级聚合。"""
 
     root_plan_run_id: int
     request_plan_run_id: int
+    target_plan_id: int | None = None
+    planned_device_count: int
+    passed_device_count: int
+    failed_device_count: int
+    recoverable_online_count: int
+    device_log_summary: PlanRunTreeLogSummaryOut
     nodes: list[PlanRunTreeNodeOut]
     root_errors: list[PlanRunTreeErrorItemOut] = Field(default_factory=list)
     latest_devices: list[PlanRunTreeDeviceOut] = Field(default_factory=list)
@@ -784,6 +820,9 @@ __all__ = [
     "PlanRunTreeDeviceOut",
     "PlanRunTreeErrorItemOut",
     "PlanRunTreeOut",
+    "PlanRunTreeLogEventOut",
+    "PlanRunTreeLogSummaryOut",
+    "PlanRunAttachCandidateOut",
     "PlanRunTreeResolveItemOut",
     "PlanRunTreeResolveOut",
 ]
