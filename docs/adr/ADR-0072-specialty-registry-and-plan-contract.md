@@ -1,13 +1,14 @@
 # ADR-0072：稳定性专项分类注册表与测试方案软契约校验（`specialty_registry`）
 
-- 状态：**Proposed** v0.2（2026-12-07 响应 PR #4389 第 1 轮权威复核修订，待第 2 轮复核与 Owner 裁决；归属域 `project-taxonomy`；批次 B16 `#4388`）
+- 状态：**Accepted** v1.0（2026-12-07 经 PR #4389 第 2 轮权威独立复核（`83308b549`）与 R1 增量闭合（`89e579c3a`）通过，Owner 同日裁决接受全文；归属域 `project-taxonomy`；按批次 B16 `#4388` W1-U2 实施）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-12-07
 - 版本记录：
+  - v1.0（2026-12-07）：PR `#4389` 第 2 轮权威独立复核（`issuecomment-7476522762`）与 R1 增量核对（`issuecomment-7477250804`）全部闭合，Owner 同日裁决转 `Accepted`（`#4388`）；同步完成 §6 传播清单（`docs/design/2026-semantic-ownership.md` 在 `project-taxonomy` 行补齐本 ADR 实锚、`docs/adr/README.md` 主表与 M7 看板翻为 `Accepted` v1.0）。
   - v0.2（2026-12-07）：按 PR `#4389` 第 1 轮权威复核（`issuecomment-7475370113`）全面收口 U2a / U2b / N1 / N2 与 ADR-0059 规则句：① 明确「专项分类标签」与「执行安全足迹」解耦——ADR-0030 v1.8（按启用 `mtbf_*` 脚本硬拒无套件）、ADR-0061（`validate_onboarded_teardown_shape` 按启用 init 足迹硬拒缺 `disarm` 并保留 `powercycle_adb` 无 APK 足迹与 `usb_net` 既有例外）及 ADR-0068（按 setup/finish 动作判段级覆盖）继续保持唯一安全与覆盖权威，本 ADR 不以专项标签触发安全硬拒；② 补齐 `pipeline.py`、`aging_ddr`/`flash_unisoc`/`flash_unisoc_bsl` 模板 JSON、`script_tags.py` 消费方对齐，`plan_run_offline_policy.py` 保留任意标签下的脚本回退（如 `monkey + flash_firmware`）与巡检 `max_offline_seconds`（含 `0`）覆写，并在 `build_plan_snapshot` 冻结 `plan["specialty_key"]`；③ 修正 `/api/v1/specialties` 既有出参为 3 字段（`key`、`display_name`、`sort_order`，不含 `id`）；④ 将前置一键补齐收敛为纯无状态草稿合成接口 `POST /api/v1/plans/sync-standard-presteps-draft`（零 DB 写入，落库复用既有 `PUT /api/v1/plans/{id}` 的鉴权、锁与乐观并发），明确尊重 `clean_env` 顺序且排除 `flash`/`ops`；⑤ 同步基线至 `origin/main@a40f9684c` 并消除第 6 节重复标题串。
   - v0.1（2026-12-07）：初稿，基于 `#4388`、`#4182` 与基线 `origin/main@70eb82017` 起草。
-- 决策者：待 Owner 裁决；起草：Antigravity（本地工作面）
+- 决策者：Owner（2026-12-07 裁决接受）；起草：Antigravity（本地工作面）
 - 标签：专项注册表, 共享契约, 测试方案, 前置校验
 - 归属域：semantic-ownership project-taxonomy
 - 关联：
@@ -138,7 +139,7 @@
 
 ## 5. 落地规划与边界反例（承接批次 B16 `#4388` W1-U2）
 
-本 ADR 经独立复核通过并由 Owner 裁决转 `Accepted` 后，按批次 B16（`#4388`）**W1-U2** 单元落地，实施者必须覆盖以下边界反例测试：
+本 ADR 已于 2026-12-07 经独立复核通过并由 Owner 裁决转 `Accepted` v1.0，按批次 B16（`#4388`）**W1-U2** 单元落地，实施者必须覆盖以下边界反例测试：
 
 1. **C6 纯度守卫**：AST 静态测试证实 `backend/agent/contracts/specialty_registry.py` 零 ORM/服务/网络导入；
 2. **DB 种子、模板与标签等价**：空库执行 `alembic upgrade head` 后，`specialty` 表全量 `key` 集合精确等于 `set(SPECIALTY_REGISTRY.keys())`；13 套模板 JSON 与 `script_tags.py` 所有声明的专项键均属于 `SPECIALTY_REGISTRY`；
@@ -161,6 +162,6 @@
 
 - 批次载体：[#4388](https://github.com/DUElost/stability-test-platform/issues/4388)（B16 Track B Wave 1）、[#4182](https://github.com/DUElost/stability-test-platform/issues/4182)
 - 领域与前端 IA 重构总纲：[`docs/design/2026-12-07-domain-and-frontend-ia-redesign.md`](../design/2026-12-07-domain-and-frontend-ia-redesign.md)
-- 转 `Accepted` 时同步传播清单：
-  1. [`docs/design/2026-semantic-ownership.md`](../design/2026-semantic-ownership.md)：在 `project-taxonomy` 表行补齐本 ADR 第 2 节决策正文实锚（遵循 S15②/⑤，确保锚定标题在全文唯一命中）；
-  2. [`docs/adr/README.md`](./README.md)：将本 ADR 状态翻转为 `Accepted` v1.0 并更新 M7 看板。
+- 转 `Accepted` 同步传播清单（2026-12-07 已在同 PR `#4389` 完成）：
+  1. [`docs/design/2026-semantic-ownership.md`](../design/2026-semantic-ownership.md)：已在 `project-taxonomy` 表行补齐本 ADR 第 2 节决策正文实锚（遵循 S15②/⑤，锚定标题在全文唯一命中）；
+  2. [`docs/adr/README.md`](./README.md)：已将本 ADR 主表与 M7 看板状态翻转为 `Accepted` v1.0。
