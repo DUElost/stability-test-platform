@@ -102,11 +102,20 @@ PINNED_SCRIPTS: dict[str, str] = {
 #: 12-04 #4363 登记 log_prepare@1.2.0（同步旧 aee_prepare 默认），生产尚未
 #: `--publish` + `scan` 激活；同批钉模板会让新建 Plan 触发 `script_verify_failed`。
 #: pin 停在已激活的 1.1.0；激活后追平 1.2.0 并移除此条。
+#:
+#: 12-07 #4387 登记 flash_firmware_unisoc_bsl@1.0.12（新增 splloader 与 deltanv
+#: 刷写），生产尚未 `--publish` + `scan` 激活；pin 停在已激活的 1.0.11，激活后追平
+#: 1.0.12 并移除此条。
 EXCEPTIONS: dict[str, tuple[str, str]] = {
     "script:log_prepare": (
         "1.1.0",
         "#4363 生产 --publish + POST /api/v1/scripts/scan 激活 log_prepare@1.2.0 后，"
         "将稳定性模板 pin 追平至 1.2.0 并移除此例外",
+    ),
+    "script:flash_firmware_unisoc_bsl": (
+        "1.0.11",
+        "#4387 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl@1.0.12 后，"
+        "将 flash_unisoc_bsl.json 模板 pin 追平至 1.0.12 并移除此例外",
     ),
 }
 
