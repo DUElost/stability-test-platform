@@ -1,5 +1,8 @@
 # Agent Note: Unisoc BSL Flash `splloader` (`spl_a`) & `*_deltanv*` Support (`v1.0.12`)
 
+Status: implemented
+Class: feature
+
 ## Decision
 
 - Update `backend/agent/scripts/flash_firmware_unisoc_bsl/flash_firmware_unisoc_bsl.py` to support flashing `splloader` (`spl_a`, selecting `SPLLoaderUFS` or `SPLLoaderEMMC` from `/proc/cmdline` `sprdboot.flash` / `ro.boot.boot_devices`) and `*_deltanv*` (`Modem_LTE_DELTANV` / `Modem_NR_DELTANV`) by default, aligning with Windows ResearchDownload's default `.pac` scheme.
@@ -10,12 +13,12 @@
 
 ## Alternatives
 
-1. **Keep `splloader` and `l_deltanv_a` skipped and require Windows manual flashing**: Rejected; 72-hour controlled A/B testing on `172.21.15.81` (`rfhw.id=41008`, `MLY-LX2-16-261130V372TMP`) showed 2/2 unmodified controls reproduced `layer1_adx_dsp.c:675` (`LTEDSP: unknown LTE DSP`) within ~10 hours, while 0/2 `spl_a`-updated devices reproduced over 73–87 hours.
+1. **Keep `splloader` and `l_deltanv_a` skipped and require Windows manual flashing**: Rejected; 72-hour controlled A/B testing on `172.21.x.x` (`rfhw.id=41008`, `MLY-LX2-16-261130****TMP`) showed 2/2 unmodified controls reproduced `layer1_adx_dsp.c:675` (`LTEDSP: unknown LTE DSP`) within ~10 hours, while 0/2 `spl_a`-updated devices reproduced over 73–87 hours.
 2. **Pre-erase `splloader` before `write_part splloader`**: Rejected; direct `write_part splloader` avoids leaving the device without a valid SPL on mid-flash USB drop and avoids `SPRD4:AutoD` `LIBUSB_ERROR_IO` observed when `erase_part splloader` was included.
 
 ## Verification
 
-- Real-device 72h A/B experiment on `172.21.15.81` (`0008NX26B8008052` / `0008NX26B8007975` vs `0008NX26B8008006` / `0008NX26B8008013`).
+- Real-device 72h A/B experiment on `172.21.x.x` (`0008NX26****8052` / `0008NX26****7975` vs `0008NX26****8006` / `0008NX26****8013`).
 - `venv/bin/python scripts/run_pytest.py backend/agent/tests/test_flash_firmware_unisoc_bsl.py backend/agent/tests/test_firmware_manifest_b10_u1.py -q`: `119 passed in 38.42s`.
 - `venv/bin/python tools/dev/check_script_packages.py`: passed (`56` families match `tool_manifest.json`).
 - `venv/bin/python tools/dev/check_tool_manifest.py --base origin/main`: passed (`append-only`).
