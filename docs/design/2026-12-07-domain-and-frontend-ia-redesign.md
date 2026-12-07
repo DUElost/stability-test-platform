@@ -2,7 +2,7 @@
 
 > **最后更新**：2026-12-07  
 > **状态**：Proposed v1.1（响应 PR `#4389` 第 1 轮权威复核修订；Wave 1 批次载体 [#4388](https://github.com/DUElost/stability-test-platform/issues/4388) 已同步至 v1.1，待第 2 轮复核与 Owner 裁决）  
-> **代码基线**：`origin/main@a40f9684c`（`#4357` B15 U5a 已合入 `a11dc0dd2`、`#4382` 已合入 `70eb82017`、`#4369` 11 模板 `log_prepare@1.2.0` 已合入 `f18f597a2`、`#4370` UX 巡检器已合入 `631bc501d`、`#4381` ADR-0071 占位仍 open）  
+> **代码基线**：`origin/main@a40f9684c`（`#4357` B15 U5a 已合入 `a11dc0dd2`、`#4382` 已合入 `70eb82017`、`#4369` 11 模板 `log_prepare@1.2.0` 已合入 `f18f597a2`、`#4370` UX 巡检器已合入 `631bc501d`、`#4381` ADR-0071 Accepted v1.0 已合入 `daf5f59d2`）  
 > **关联载体与原型**：[#4388](https://github.com/DUElost/stability-test-platform/issues/4388)（批次 B16 Wave 1）、[#4182](https://github.com/DUElost/stability-test-platform/issues/4182)、[#4296](https://github.com/DUElost/stability-test-platform/issues/4296)、[#4299](https://github.com/DUElost/stability-test-platform/issues/4299)、[#4117](https://github.com/DUElost/stability-test-platform/issues/4117)；本地交互预览原型目录 `docs/design/ia-redesign-preview/`  
 > **关联契约**：[`05-data-model.md`](./05-data-model.md)、[`2026-11-23-frontend-ui-governance-contract.md`](./2026-11-23-frontend-ui-governance-contract.md)、[`writing-conventions.md`](../development/writing-conventions.md)（ADR-0059）、[`batch-planning.md`](../development/ai/batch-planning.md)（ADR-0058 v1.8）
 
@@ -135,7 +135,7 @@ flowchart LR
 
 ## 4. ADR 修订与新立清单
 
-> **编号核查（2026-12-07 实查开放 PR）**：`ADR-0070` 已 Accepted 合入 `main`；开放草案 PR `#4381` 占位 **`ADR-0071`**。本总纲拟新立的专项分类注册表 ADR 使用 **`ADR-0072`**（提交前再次复查开放 PR）。
+> **编号核查（2026-12-07；rebase 后）**：`ADR-0070` / `ADR-0071` 均已 Accepted 合入 `main`（`#4381` 合入 `daf5f59d2`）。本总纲拟新立的专项分类注册表 ADR 使用 **`ADR-0072`**（仍为 Proposed，待独立复核与 Owner 裁决）。
 
 | 文档 / ADR | 动作 | 归属域 (`2026-semantic-ownership.md`) | 核心变更摘要 | 落地 Wave |
 |---|---|---|---|---|
@@ -153,7 +153,7 @@ flowchart LR
 
 ### 5.1 基线与外部依赖（截至 `origin/main@a40f9684c`）
 - **已合入基线**：`#4357`（B15 U5a 树详情与候选接口，`a11dc0dd2`）、`#4382`（`log_prepare@1.2.0` seed-face 登记，`70eb82017`）、`#4369`（11 套模板升级 `log_prepare@1.2.0`，`f18f597a2`）、`#4370`（`stp-ui-review` 通用 UX 巡检器，`631bc501d`，Wave 2/3 B 轨预览验收可以直接复用）。
-- **仍在途依赖**：`#4381`（`ADR-0071`，仍 open，触及 `docs/adr/README.md`，按 FIFO 串行集成）；`#4299`（按根树展开 Jira Handoff，Wave 3-U3 对接其后端契约）。
+- **仍在途依赖**：`#4299`（按根树展开 Jira Handoff，Wave 3-U3 对接其后端契约）。`#4381`（`ADR-0071`）已合入 `main`（Accepted v1.0）。
 
 ### 5.2 Wave 1（载体 `#4388`）：领域真源、通用方案预设命中与跨实体读接口
 
@@ -161,7 +161,7 @@ flowchart LR
 
 | 单元 | 覆盖范围 | 关键判据与不变量 | 实施档位 | 合入前复核 |
 |---|---|---|---|---|
-| **W1-U1** | 新立 **ADR-0072**（v0.2）+ **ADR-0067 §8** 拟升 v1.1 草案（保持 `Accepted v1.0` 头部）+ 更新 `05-data-model.md` / `writing-conventions.md` / `2026-semantic-ownership.md` / `adr/README.md` / 本总纲 + Agent Note | 避开 `#4381`（ADR-0071）；`ADR-0067` 原日期与 v1.0 生效态不动；ADR-0059 自查与 S1–S15/S5x 全绿。 | 高阶 | **必须** |
+| **W1-U1** | 新立 **ADR-0072**（v0.2）+ **ADR-0067 §8** 拟升 v1.1 草案（保持 `Accepted v1.0` 头部）+ 更新 `05-data-model.md` / `writing-conventions.md` / `2026-semantic-ownership.md` / `adr/README.md` / 本总纲 + Agent Note | `#4381`/`ADR-0071` 已合入；`ADR-0067` 原日期与 v1.0 生效态不动；ADR-0059 自查与 S1–S15/S5x 全绿。 | 高阶 | **必须** |
 | **W1-U2** | `backend/agent/contracts/specialty_registry.py` + Alembic 种子迁移（`aging-ddr`/`flash`）+ 对齐 `pipeline.py` / 3 份模板 JSON / `script_tags.py` / `plan_run_offline_policy.py` + `GET /api/v1/specialties`（保留 3 字段加 `contract`）+ `POST /api/v1/plans/sync-standard-presteps-draft` 与软警告 + `build_plan_snapshot` 冻结 `plan["specialty_key"]` | C6 纯度；不改 ADR-0030/0061/0068 安全门禁（`powercycle_adb` 保持合法）；离线策略保留任意标签脚本回退与 `max_offline_seconds` 覆写；草稿合成零 DB 写且尊重 `clean_env` 顺序。 | 高阶 | **必须** |
 | **W1-U3** | `project_log_profile.py` + `plan_dispatcher_sync.py` + `plan_confirmation.py` + `plan_parameter_projection.py` + `plans.py` + 前端 `types.ts` 与指纹常量（落地 ADR-0067 §8，须待 Owner 裁决后转 ready） | 全 `serial_conflict` 抛 `PlanDispatchError`；`prepare_plan_run` 用单次 `READ COMMITTED` 归属读快照同时产预设与 `PlanRun.project_id`；保持 `Plan → TestProject` `FOR SHARE` 无环锁序；指纹协议升 `stp-l1-v3:`。 | 高阶 | **必须** |
 | **W1-U4** | `shadow_merge.py`（仅新首见 `IssueOccurrence` 按最佳可得上下文传可空 4 列，不回填历史）+ `GET /api/v1/projects/{key}/matrix` + `GET /api/v1/devices/{id}/runs`（仅近期历史，复用 `jobs/active-by-device`）+ `frontend/src/utils/api/types.ts` | 严守 ADR-0056 D1 与 ADR-0062 I1；可证明输入落盘对应列，缺失/混 Build/无风险源合法落 `NULL`；矩阵按冻结 `PlanRun.project_id` 与根树聚合；`devices/{id}/runs` 索引查询无 N+1。 | 高阶 | **必须** |
@@ -214,7 +214,7 @@ flowchart LR
   3. 迁移或写路径对既有生产数据或 `IssueOccurrence` 事实表造成覆盖、改写或重复发生计数；
   4. Jira / 15.4 导出流程在预检未通过时向共享根写入副作用。
 - **【判据不符】**（规划者核实事实、写明依据后可以裁定续行并通知 Owner，不得扩大范围）：
-  1. 在途 PR `#4381` 合入引起 `docs/adr/README.md` 正常 rebase 顺延；
+  1. `#4381`（`ADR-0071` Accepted）已合入后引起的 `docs/adr/README.md` 正常 rebase 顺延（本分支已完成）；
   2. `#4299` 后端字段命名微调引起 Wave 3-U3 类型适配调整。
 
 ---
