@@ -1,5 +1,17 @@
 """Flash firmware via SP Flash Tool (MTK platform).
 
+v1.4.10（2026-12-07 / V552AB MOD V777 canary PlanRun 2083 / Job 212908 实证）：
+  **verdict 判序修正**——工具抢口窗口会打印良性行（如 `open VID device failed!`，
+  随后正常捕获 BROM 并完成全部烧写），而旧判序把裸 `FAIL`/`ERROR` 子串与专用状态码
+  （`S_DA_HANDSHAKE_FAILED` 等）同权、且优先于 pass token，导致 exit 0 +
+  `All command exec done!` + 100% 写入的成功刷机被误判失败，重试环再整机烧写一遍
+  （真烧 2 次），job 终态仍 FAILED、设备带归还欠账（PlanRun 2058 的 `2555` 与
+  2083 的 `2588` 均为该形态：设备实际已刷到目标版本）。
+  新判序：① 专用 `S_*` 状态码命中任意位置 → 失败（保持 #4367 前的「fail 压 pass」
+  契约与 11-13 的 SLA 瞬态判据不变）；② pass token 命中 → 成功；③ 无 pass token 时
+  裸 `FAIL`/`ERROR` 仍按失败信号（11-13 类「烧写中断」形态不受影响——其输出没有
+  pass token）；④ 两者皆无 → `no pass token found`。不改参数面、不改命令行为。
+
 v1.4.8（2026-12-01）：`trigger_mode=adb_reboot` 刷后顺序与 `vbus_cycle` 对齐——
   重枚举 → boot 稳定 → 跳过 OOBE（配方同 `_vbus_skip_oobe` / oobe_skip 1.1.x）→
   版本核验。OOBE 未收敛则失败且不做版本核验；`oobe_timeout_seconds` 缺省 60。
@@ -572,12 +584,17 @@ _PASS_TOKENS = (
     "All command exec done",
     "All commands are executed successfully",
 )
-_FAIL_TOKENS = (
+# v1.4.10：失败 token 分两级——专用状态码在任何位置命中都判失败（可压 pass token，
+# 维持原「fail-token wins」契约）；裸 FAIL/ERROR 只在**无 pass token** 时算失败信号，
+# 否则抢口窗口的良性重试行（`open VID device failed!`）会把整机成功的刷机误判失败。
+_CRITICAL_FAIL_TOKENS = (
     "S_DA_HANDSHAKE_FAILED",
     "S_FT_DOWNLOAD_FAIL",
     "S_NOT_ENOUGH_STORAGE_SPACE",
     "S_FT_FORMAT_FAIL",
     "S_FT_GET_DEV_INFO_FAIL",
+)
+_BARE_FAIL_TOKENS = (
     "FAIL",
     "ERROR",
 )
@@ -1857,14 +1874,22 @@ def _output_caught_brom(output: str) -> bool:
 
 
 def _scan_output_for_verdict(stdout: str, stderr: str):
+    """按两级失败 token 判刷机结果（v1.4.10 判序，见族树头部）。
+
+    返回 (ok, evidence)：专用 `S_*` 状态码 → 失败（优先于 pass token）；
+    pass token → 成功；无 pass 时裸 FAIL/ERROR → 失败；都没有 → no pass token found。
+    """
     combined = "\n".join(s for s in (stdout, stderr) if s)
     upper = combined.upper()
-    for tok in _FAIL_TOKENS:
-        if tok.upper() in upper:
+    for tok in _CRITICAL_FAIL_TOKENS:
+        if tok in upper:
             return False, f"fail token hit: {tok}"
     for tok in _PASS_TOKENS:
         if tok in combined:
             return True, f"pass token hit: {tok}"
+    for tok in _BARE_FAIL_TOKENS:
+        if tok in upper:
+            return False, f"fail token hit: {tok}"
     return False, "no pass token found"
 
 
