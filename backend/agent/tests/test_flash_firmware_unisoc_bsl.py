@@ -508,22 +508,30 @@ def test_is_protected_partition_blocks_lte_and_nr_nv() -> None:
         "calinv",
         "miscdata",
         "persist",
-        "splloader",
         "nr_factorynv",
         "nr_runtimenv1",
         "nr_downloadnv_a",
-        "nr_deltanv_a",
         "l_fixnv1_a",
         "l_fixnv2_a",
         "l_fixnv1_b",
         "l_runtimenv1",
         "l_runtimenv2",
-        "l_deltanv_a",
-        "l_deltanv_b",
     ):
         assert mod.is_protected_partition(protected) is True, protected
 
-    for writable in ("boot_a", "userdata", "super", "logo", "fbootlogo", "uboot_log", "metadata"):
+    for writable in (
+        "boot_a",
+        "userdata",
+        "super",
+        "logo",
+        "fbootlogo",
+        "uboot_log",
+        "metadata",
+        "splloader",
+        "l_deltanv_a",
+        "l_deltanv_b",
+        "nr_deltanv_a",
+    ):
         assert mod.is_protected_partition(writable) is False, writable
 
 
@@ -580,8 +588,104 @@ def test_build_spd_dump_args_reads_p525aa_plan_json(tmp_path: Path) -> None:
 
     assert "keep_charge" in cmd
     assert cmd[-1] == "reset"
-    for protected in ("splloader", "l_fixnv1_a", "l_runtimenv1", "l_deltanv_a", "prodnv", "persist", "miscdata"):
+    assert ("splloader", str(fw_dir / "u-boot-spl-16k-ufs-sign.bin")) in written
+    assert ("l_deltanv_a", str(fw_dir / "lte_deltanv.bin")) in written
+    assert "splloader" not in erased
+    for protected in ("l_fixnv1_a", "l_runtimenv1", "prodnv", "persist", "miscdata"):
         assert protected not in written_parts
+
+
+def test_load_flash_spec_spl_storage_and_deltanv_toggles(tmp_path: Path) -> None:
+    mod = _load_module()
+    fw_dir = tmp_path / "P525AA" / "v36" / "images"
+    fw_dir.mkdir(parents=True)
+    plan = {
+        "fdl": {
+            "fdl1": {"file": "fdl1-sign.bin", "base": "0x65000800"},
+            "fdl2": {"file": "lk-fdl2-sign.bin", "base": "0x9EFFFE00"},
+        },
+        "erases": ["splloader", "misc"],
+        "entries": [
+            {"id": "SPLLoaderUFS", "file": "u-boot-spl-16k-ufs-sign.bin", "sparse": False, "partitions": ["splloader"]},
+            {"id": "SPLLoaderEMMC", "file": "u-boot-spl-16k-emmc-sign.bin", "sparse": False, "partitions": ["splloader"]},
+            {"id": "SPLLoader", "file": "u-boot-spl-16k-sign.bin", "sparse": False, "partitions": []},
+            {"id": "Modem_LTE_DELTANV", "file": "lte_deltanv.bin", "sparse": False, "partitions": ["l_deltanv_a"], "preserve": True},
+            {"id": "UserData", "file": "userdata.img", "sparse": False, "partitions": ["userdata"], "preserve": True},
+            {"id": "BOOT", "file": "boot.img", "sparse": False, "partitions": ["boot_a"]},
+        ],
+    }
+    (fw_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+    spec_ufs = mod._load_flash_spec(str(fw_dir), storage_type="ufs", include_spl=True, include_deltanv=True)
+    assert ("splloader", "u-boot-spl-16k-ufs-sign.bin") in spec_ufs["rel_parts"]
+    assert ("splloader", "u-boot-spl-16k-emmc-sign.bin") not in spec_ufs["rel_parts"]
+    assert ("l_deltanv_a", "lte_deltanv.bin") in spec_ufs["rel_parts"]
+    assert spec_ufs["erases"] == ["misc"]
+
+    spec_emmc = mod._load_flash_spec(str(fw_dir), storage_type="emmc", include_spl=True, include_deltanv=False)
+    assert ("splloader", "u-boot-spl-16k-emmc-sign.bin") in spec_emmc["rel_parts"]
+    assert ("splloader", "u-boot-spl-16k-ufs-sign.bin") not in spec_emmc["rel_parts"]
+    assert all(p != "l_deltanv_a" for p, _ in spec_emmc["rel_parts"])
+
+    spec_no_spl = mod._load_flash_spec(str(fw_dir), storage_type="ufs", include_spl=False, include_deltanv=True)
+    assert all(p != "splloader" for p, _ in spec_no_spl["rel_parts"])
+
+
+def test_should_flash_spl_auto_matches_or_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    mod = _load_module()
+    spl_file = tmp_path / "u-boot-spl-16k-ufs-sign.bin"
+    spl_file.write_bytes(b"spl-payload-v2")
+    expected_sha = hashlib.sha256(b"spl-payload-v2").hexdigest()
+
+    monkeypatch.setattr(mod, "run_adb", lambda *a, **kw: (0, f"{expected_sha}  -", ""))
+    assert mod._should_flash_spl("adb", "SN1", str(spl_file), "auto") == (False, "auto_match")
+
+    monkeypatch.setattr(mod, "run_adb", lambda *a, **kw: (0, f"{'0' * 64}  -", ""))
+    assert mod._should_flash_spl("adb", "SN1", str(spl_file), "auto") == (True, "auto_mismatch")
+
+    monkeypatch.setattr(mod, "run_adb", lambda *a, **kw: (1, "", "Permission denied"))
+    assert mod._should_flash_spl("adb", "SN1", str(spl_file), "auto") == (True, "auto_unreadable")
+    assert mod._should_flash_spl("adb", "SN1", str(spl_file), "never") == (False, "never")
+    assert mod._should_flash_spl("adb", "SN1", str(spl_file), "always") == (True, "always")
+
+
+def test_build_spd_dump_args_fallback_fw_dir(tmp_path: Path) -> None:
+    mod = _load_module()
+    cache_imgs = tmp_path / "cache" / "images"
+    nfs_imgs = tmp_path / "nfs" / "images"
+    cache_imgs.mkdir(parents=True)
+    nfs_imgs.mkdir(parents=True)
+    (cache_imgs / "boot.img").write_bytes(b"boot")
+    (nfs_imgs / "u-boot-spl-16k-ufs-sign.bin").write_bytes(b"spl")
+    (nfs_imgs / "lte_deltanv.bin").write_bytes(b"dnv")
+    plan = {
+        "fdl": {
+            "fdl1": {"file": "fdl1-sign.bin", "base": "0x65000800"},
+            "fdl2": {"file": "lk-fdl2-sign.bin", "base": "0x9EFFFE00"},
+        },
+        "erases": ["misc"],
+        "entries": [
+            {"id": "SPLLoaderUFS", "file": "u-boot-spl-16k-ufs-sign.bin", "sparse": False, "partitions": ["splloader"]},
+            {"id": "Modem_LTE_DELTANV", "file": "lte_deltanv.bin", "sparse": False, "partitions": ["l_deltanv_a"], "preserve": True},
+            {"id": "UserData", "file": "userdata.img", "sparse": False, "partitions": ["userdata"], "preserve": True},
+            {"id": "BOOT", "file": "boot.img", "sparse": False, "partitions": ["boot_a"]},
+        ],
+    }
+    (cache_imgs / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    spec = mod._load_flash_spec(str(cache_imgs))
+    cmd = mod.build_spd_dump_args(
+        "/usr/local/bin/spd_dump",
+        str(cache_imgs),
+        str(tmp_path / "s.img"),
+        spec=spec,
+        fallback_fw_dir=str(nfs_imgs),
+    )
+    written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
+    assert ("boot_a", str(cache_imgs / "boot.img")) in written
+    assert ("splloader", str(nfs_imgs / "u-boot-spl-16k-ufs-sign.bin")) in written
+    assert ("l_deltanv_a", str(nfs_imgs / "lte_deltanv.bin")) in written
 
 
 
@@ -784,26 +888,27 @@ def test_u2_08_erase_whitelist_excludes_non_whitelist_and_reports_skipped(
     assert res["metrics"]["skipped_erases"] == ["splloader", "l_runtimenv1"]
 
 
-def test_u2_09_protected_partition_strips_slot_suffix_and_blocks_spl_a(tmp_path: Path) -> None:
+def test_u2_09_protected_partition_strips_slot_suffix_and_blocks_nv(tmp_path: Path) -> None:
     mod = _load_module()
-    assert mod.is_protected_partition("spl") is True
-    assert mod.is_protected_partition("spl_a") is True
-    assert mod.is_protected_partition("spl_b") is True
-    assert mod.is_protected_partition("splloader_a") is True
-    assert mod.is_protected_partition("splloader_b") is True
     assert mod.is_protected_partition("prodnv_a") is True
+    assert mod.is_protected_partition("prodnv_b") is True
+    assert mod.is_protected_partition("l_fixnv1_a") is True
+    assert mod.is_protected_partition("l_fixnv1_b") is True
+    assert mod.is_protected_partition("l_runtimenv1") is True
+    assert mod.is_protected_partition("spl") is False
+    assert mod.is_protected_partition("splloader_a") is False
 
     plan = _p525aa_plan()
-    plan["erases"].append("spl_a")
+    plan["erases"].append("prodnv_a")
     plan["entries"].append(
-        {"id": "SPL_A", "file": "spl_a.bin", "sparse": False, "partitions": ["spl_a"], "flush_type": "CODE2"}
+        {"id": "PRODNV_A", "file": "prodnv_a.bin", "sparse": False, "partitions": ["prodnv_a"], "flush_type": "CODE2"}
     )
     ver_dir = _create_firmware_dir(tmp_path, plan=plan)
     cmd = mod.build_spd_dump_args("/usr/local/bin/spd_dump", str(ver_dir / "images"), str(tmp_path / "s.img"))
     erased = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "erase_part"]
     written = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "write_part"]
-    assert "spl_a" not in erased
-    assert "spl_a" not in written
+    assert "prodnv_a" not in erased
+    assert "prodnv_a" not in written
 
 
 def test_u2_10_battery_gate_rejects_low_or_unreadable_and_allows_skip_battery(
@@ -1132,7 +1237,7 @@ def test_u2_19_dry_run_returns_fdl_erases_skipped_partitions_and_route(
     assert m["fdl"]["fdl2"] == {"file": "lk-fdl2-sign.bin", "base": "0x9EFFFE00"}
     assert m["erases"] == ["uboot_log", "misc", "sysdumpdb", "metadata"]
     assert m["skipped_erases"] == ["splloader", "l_runtimenv1"]
-    assert len(m["partitions"]) == 25  # userdata + 23 writable + super
+    assert len(m["partitions"]) == 27  # userdata + 25 writable (incl. splloader + l_deltanv_a) + super
     assert {"partition": "super", "image": "bsl/super_trimmed.img"} in m["partitions"]
     assert m["route"]["decided_by"] == "params"
     assert m["route"]["model"] == "MLY-LX2"
@@ -1143,18 +1248,19 @@ def test_u2_19_dry_run_returns_fdl_erases_skipped_partitions_and_route(
 
 _P532AA_WRITABLE_PARTITIONS = frozenset({
     "blackbox", "boot_a", "cache", "ch_sys_a", "dtbo_a", "fbootlogo_a",
-    "init_boot_a", "l_agdsp_a", "logo_a", "nr_modem_a", "nr_phy_a", "pm_sys_a",
-    "sml_a", "teecfg_a", "trustos_a", "uboot_a", "vbmeta_a", "vbmeta_odm_a",
-    "vbmeta_product_a", "vbmeta_system_a", "vbmeta_system_ext_a",
-    "vbmeta_vendor_a", "vendor_boot_a",
+    "init_boot_a", "l_agdsp_a", "logo_a", "nr_deltanv_a", "nr_modem_a",
+    "nr_phy_a", "pm_sys_a", "sml_a", "splloader", "teecfg_a", "trustos_a",
+    "uboot_a", "vbmeta_a", "vbmeta_odm_a", "vbmeta_product_a",
+    "vbmeta_system_a", "vbmeta_system_ext_a", "vbmeta_vendor_a",
+    "vendor_boot_a",
 })
 
 _P525AA_WRITABLE_PARTITIONS = frozenset({
     "blackbox", "boot_a", "cache", "dtbo_a", "fbootlogo", "init_boot_a",
-    "l_agdsp_a", "l_gdsp_a", "l_ldsp_a", "l_modem_a", "logo", "pm_sys_a",
-    "sml_a", "teecfg_a", "trustos_a", "uboot_a", "vbmeta_a", "vbmeta_odm_a",
-    "vbmeta_product_a", "vbmeta_system_a", "vbmeta_system_ext_a",
-    "vbmeta_vendor_a", "vendor_boot_a",
+    "l_agdsp_a", "l_deltanv_a", "l_gdsp_a", "l_ldsp_a", "l_modem_a", "logo",
+    "pm_sys_a", "sml_a", "splloader", "teecfg_a", "trustos_a", "uboot_a",
+    "vbmeta_a", "vbmeta_odm_a", "vbmeta_product_a", "vbmeta_system_a",
+    "vbmeta_system_ext_a", "vbmeta_vendor_a", "vendor_boot_a",
 })
 
 
@@ -1179,7 +1285,7 @@ def test_u2_20_regression_p532aa_and_p525aa_match_section_3_3_facts(tmp_path: Pa
     assert written_532[0] == "userdata"
     assert written_532[-1] == "super"
     assert set(written_532) == _P532AA_WRITABLE_PARTITIONS | {"userdata", "super"}
-    assert len(written_532) == 25
+    assert len(written_532) == 27
 
     p525 = _create_firmware_dir(tmp_path / "fw2", family="P525AA", version="v36", models=["MLY-LX2", "MLY-LX2-CA"], plan=_p525aa_plan())
     cmd_525 = mod.build_spd_dump_args("/usr/local/bin/spd_dump", str(p525 / "images"), str(tmp_path / "s2.img"))
@@ -1197,7 +1303,7 @@ def test_u2_20_regression_p532aa_and_p525aa_match_section_3_3_facts(tmp_path: Pa
     assert written_525[0] == "userdata"
     assert written_525[-1] == "super"
     assert set(written_525) == _P525AA_WRITABLE_PARTITIONS | {"userdata", "super"}
-    assert len(written_525) == 25
+    assert len(written_525) == 27
 
 
 def test_u2_j9_version_readback_cannot_be_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2069,7 +2175,7 @@ def test_u2_35_dry_run_takes_precedence_over_skip_if_current(
     assert m["fdl"]["fdl1"] == {"file": "fdl1-sign.bin", "base": "0x65000800"}
     assert m["erases"] == ["uboot_log", "misc", "sysdumpdb", "metadata"]
     assert m["skipped_erases"] == ["splloader", "l_runtimenv1"]
-    assert len(m["partitions"]) == 25
+    assert len(m["partitions"]) == 27
     assert m["route"]["version"] == "v36"
 
 

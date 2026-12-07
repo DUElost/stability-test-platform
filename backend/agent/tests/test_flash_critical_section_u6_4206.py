@@ -281,19 +281,31 @@ def _fake_ensure_cm(local_dir: str):
     return _ensure
 
 
-def _drive_bsl(mod, monkeypatch, tmp_path: Path, events: list, *, dry_run: bool = False):
+def _drive_bsl(
+    mod,
+    monkeypatch,
+    tmp_path: Path,
+    events: list,
+    *,
+    dry_run: bool = False,
+    mock_run_adb: bool = True,
+):
     monkeypatch.setattr(mod, "_load_firmware_cache_api",
                         lambda: (_fake_ensure_cm(str(tmp_path / "cache")), _FakeCacheError, None))
     monkeypatch.setattr(mod, "resolve_adb", lambda: "adb")
+    if mock_run_adb:
+        monkeypatch.setattr(mod, "run_adb", lambda *a, **kw: (0, "", ""))
     monkeypatch.setattr(mod, "resolve_firmware_target",
                         lambda args, adb, serial: (str(tmp_path / "ver"), str(tmp_path / "fw"),
                                                    {"version_prop": "ro.build.sw_internal_version", "version": "v36"},
                                                    {"version": "v36"}))
     monkeypatch.setattr(mod, "resolve_spd_dump", lambda route=None: "/bin/spd_dump")
     monkeypatch.setattr(mod, "_load_flash_spec",
-                        lambda fw_dir, route=None: {"fdl1": ("f1", "0x1"), "fdl2": ("f2", "0x2"),
-                                                    "userdata_rel": "userdata.img", "rel_parts": [],
-                                                    "has_super": False, "erases": [], "skipped_erases": []})
+                        lambda fw_dir, route=None, **_kw: {
+                            "fdl1": ("f1", "0x1"), "fdl2": ("f2", "0x2"),
+                            "userdata_rel": "userdata.img", "rel_parts": [],
+                            "has_super": False, "erases": [], "skipped_erases": [],
+                        })
     monkeypatch.setattr(mod, "resolve_device_usb_port",
                         lambda serial, require_port_binding=True, route=None: "1-1")
     monkeypatch.setattr(mod, "getprop",
@@ -807,21 +819,21 @@ def test_c11_bsl_zero_device_mutation_on_deny_or_disconnect(
 
     def _fake_run_adb(adb, serial, args, **kw):
         adb_calls.append(list(args))
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        return 0, "", ""
 
     monkeypatch.setattr(mod, "run_adb", _fake_run_adb)
     if mode == "disconnect":
         monkeypatch.setenv("STP_CRITICAL_SECTION_REQUIRED", "1")
         monkeypatch.setenv("STP_CRITICAL_SECTION_SOCK", str(tmp_path / "missing.sock"))
         with pytest.raises(Exception, match="critical_section_enter_denied"):
-            _drive_bsl(mod, monkeypatch, tmp_path, events)
+            _drive_bsl(mod, monkeypatch, tmp_path, events, mock_run_adb=False)
         assert events == ["lock"]
     else:
         server = _FlowCsServer(tmp_path, events, grant=False).start()
         _flow_env(monkeypatch, server)
         try:
             with pytest.raises(Exception, match="critical_section_enter_denied"):
-                _drive_bsl(mod, monkeypatch, tmp_path, events)
+                _drive_bsl(mod, monkeypatch, tmp_path, events, mock_run_adb=False)
         finally:
             server.close()
         assert events == ["lock", "enter"]
