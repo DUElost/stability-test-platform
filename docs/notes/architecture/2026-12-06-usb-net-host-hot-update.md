@@ -1,11 +1,11 @@
-# 统一主机能力前置收敛与热更新集成契约（ADR-0071 v0.5）
+# 统一主机能力前置收敛与热更新集成契约（ADR-0071 v1.0（Accepted））
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision
 
-依据 PR #4381 独立复核（`b6401a318`）的 4 项阻塞反馈将 [ADR-0071](../../adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md) 修订至 v0.5：明确 `host_upgrade_gate` 在异步 `RunConsole`/取消清理/回退期间的租约续期与进程退出释锁边界；将 `source="manual"` 会话与维护窗口保护补齐至 `precheck/sync.py`、Ansible `update_agent.yml` 与委托 `flash-prereqs/ensure`；将控制面 DB 禁用策略即时接入 `host_supports_usbnet` 等全链路供网准入；并冻结 `hot-update` 同步返回字段（`ok` / `converged` / `code_status` / `capability_status` / `capability_outcomes`）及无 `RunConsole` ID 部分失败的兼容聚合规则。
+依据 PR #4381 独立复核（`b6401a318`）的 4 项阻塞反馈将 [ADR-0071](../../adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md) 转正为 Accepted v1.0（基于 `93ca05471` 经 PR #4381 独立复核通过并由 Owner 裁决接受）：明确 `host_upgrade_gate` 在异步 `RunConsole`/取消清理/回退期间的租约续期与进程退出释锁边界；将 `source="manual"` 会话与维护窗口保护补齐至 `precheck/sync.py`、Ansible `update_agent.yml` 与委托 `flash-prereqs/ensure`；将控制面 DB 禁用策略即时接入 `host_supports_usbnet` 等全链路供网准入；并冻结 `hot-update` 同步返回字段（`ok` / `converged` / `code_status` / `capability_status` / `capability_outcomes`）及无 `RunConsole` ID 部分失败的兼容聚合规则。
 
 ## Alternatives
 

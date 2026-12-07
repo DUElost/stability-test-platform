@@ -1,10 +1,11 @@
 # ADR-0071：统一主机能力前置收敛与热更新集成契约
 
-- 状态：Proposed v0.5
+- 状态：**Accepted** v1.0（2026-12-07 Owner 依据 PR #4381 独立复核通过（`93ca05471`）裁决接受；按 ADR-0058 待立项拆批实施）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-12-06
 - 版本记录：
+  - v1.0（2026-12-07）：PR #4381 独立复核通过（`93ca05471`），Owner 同日裁决转 `Accepted` 并授权将 PR #4381 转为 Ready；同步在 `docs/design/2026-semantic-ownership.md` 登记 `network-supply` / `host-privilege-wrapper` / `flash-tool` 跨边界锚点（拆批细化时同步明确 `_recover_unconfirmed_claims` 重投与在跑会话 `grant-renew` 在禁用切换瞬间的口径）。
   - v0.5（2026-12-07 修订）：回应 PR #4381 独立复核（`b6401a318`）提出的 4 项阻塞问题：① 维护窗口实行运行期租约续期并绑定进程退出及回调释放，`RunConsole.cancel()` 不提前置终态或释锁；② 将 `source="manual"` 会话保护与维护窗口扩展至 `precheck/sync.py`、Ansible `update_agent.yml`（含 opt-in 依赖段）与 `flash-prereqs/ensure`；③ 将控制面 DB 禁用策略即时接入 `host_supports_usbnet` 及全链路供网准入，阻止旧心跳放行新会话与新授权；④ 冻结 `hot-update` 同步返回字段（`ok` / `converged` / `code_status` / `capability_status` / `capability_outcomes`）及无 `RunConsole` ID 部分失败的兼容与聚合规则，并补齐对应验收反例。
   - v0.4（2026-12-07 修订）：明确同步热更新向异步 `RunConsole` 移交 `host_upgrade_gate` 维护窗口所有权及前端/批量脚本等待终态口径，补充 `flash-prereqs/status` 兼容端点、`MISSING_MANAGEMENT_CREDS` 双入口响应与 `flash` 探针共享契约约束。
   - v0.3（2026-12-07 修订）：补充双轨道接口、控制面 DB 逐主机策略真源、与 ADR-0040 D3/D5 及 `agent_env_sync` 边界、离线与 `abort_running_jobs` 语义、`flash` 心跳探针与旧按钮收编、回退边界及 ADR-0059 格式对齐。
@@ -13,7 +14,7 @@
 - 决策者：Owner
 - 标签：热更新, 主机能力, 前置依赖, 提权边界, 前端运维面
 - 归属域：semantic-ownership network-supply
-- 协同域：host-privilege-wrapper（ADR-0037）、flash-tool（ADR-0033/0063）；转 Accepted 前于 docs/design/2026-semantic-ownership.md 复核跨边界锚点
+- 协同域：host-privilege-wrapper（ADR-0037）、flash-tool（ADR-0033/0063）；已在 [2026-semantic-ownership.md](../design/2026-semantic-ownership.md) 登记跨边界锚点
 
 ## 背景
 
@@ -24,7 +25,7 @@
 
 本提案在不恢复已退役通用资源包、不扩大 Agent 运行时权限、不破坏 B13（`#4212`）设备会话模型的前提下，确立声明式主机能力前置模型、全入口并发窗口与 `/hosts` 前端承接契约。
 
-## 决策（拟议）
+## 决策
 
 ### 1. 声明式主机能力注册表与 `flash` / `usb_net` 收编
 
@@ -101,7 +102,7 @@
 
 ## 影响、落地与验收
 
-本提案当前处于规划阶段，按 [ADR-0058](./ADR-0058-planned-batch-execution.md) 先经独立复核与 Owner 裁决，再拆分为可独立验收的实施单元（`Host` 策略真源与 `host_upgrade_gate`/续期/`precheck`/`update_agent` 门禁补齐 → 声明式能力引擎与双轨道收敛及返回口径 → `/hosts` 能力矩阵与统一收敛前端及存量 `flash` 收编）。
+本 ADR 已于 2026-12-07 经 PR #4381 独立复核通过（`93ca05471`）并由 Owner 裁决转 `Accepted`，按 [ADR-0058](./ADR-0058-planned-batch-execution.md) 拆分为可独立验收的实施单元推进（优先落地 `Host` 策略真源、`host_upgrade_gate`/续期、`RunConsole.cancel()` 释锁及 `precheck/sync.py` / `update_agent.yml` 门禁前置切片，再到声明式能力引擎与双轨道收敛，最后落地 `/hosts` 能力矩阵与存量 `flash` 前端按钮收编；拆批细化时同步明确 `_recover_unconfirmed_claims` 重投与在跑会话 `grant-renew` 在禁用切换瞬间的口径）。
 
 - **`.53` 历史故障回归验收**：在可恢复空闲测试主机构造「代码已 `matched`、主机 `usb_net` 依赖缺失且控制面策略已批准启用」的初态；管理员在 `/hosts` 触发一次普通热更新，核对 `agent-code` 跳过同步传输、RunConsole 前置任务在持锁维护窗口内补齐 `stp-agent-priv` / 依赖 / `/etc/stp-usbnet.conf` / 开关并收到变更后 `usb_net` 心跳断言，随后在 `/devices` 开启一台支持设备的 USB 供网，验证网关、DNS、外网连通与关闭零残留。
 - **能力矩阵、禁用即时准入阻断与无 ID 部分失败口径**：验证 `/hosts` 列表与详情准确呈现各能力状态；验证「DB 禁用目标已落库、主机旧心跳仍报 `usb_net`、远端回写因缺凭据失败」时，`/devices/bulk-usb-net`、新 `usb_net` `PlanRun` 准入派发及此前已物化 `RESERVED` 待认领 `JobInstance` 在 `agent_claim` 阶段均立即被阻止绑定或签发 `usbnet_grant`，而既有在跑供网会话经原归还路径收口、不依赖 `usb_net` 的普通 `JobInstance` 仍可正常认领且普通热更新代码层独立完成；验证「无 `capability_console_run_id` 的 HTTP 200 部分失败（`ok=true, converged=false, capability_status="blocked", MISSING_MANAGEMENT_CREDS`）」、「异步执行完成但心跳尚未确认（`capability_status="pending_verify", converged=false`）」及「无配置/无需动作主机返回 `capability_status="converged", converged=true`」下，前端批量、CLI 汇总与退出码及存量 `seed_and_smoke.py` 各自表现符合 2.1/2.3/2.5。
