@@ -100,11 +100,12 @@ PINNED_SCRIPTS: dict[str, str] = {
 #: 并移除三项。清单回到空。
 #:
 #: 12-04 #4363 登记 log_prepare@1.2.0（同步旧 aee_prepare 默认）时曾临时留 1.1.0 例外；
-#: #4369 确认生产 --publish + scan 激活后将 11 套稳定性模板 pin 追平至 1.2.0 并移除此条。
+#: #4369 确认生产 --publish + scan 激活后将 11 套稳定性模板 pin 追平至 1.2.0 并移除此条，
+#: 清单回到空。
 #:
 #: 12-07 #4387 登记 flash_firmware_unisoc_bsl@1.0.12（新增 splloader 与 deltanv
 #: 刷写），生产尚未 `--publish` + `scan` 激活；pin 停在已激活的 1.0.11，激活后追平
-#: 1.0.12 并移除此条。当前清单仅保留本条 pin 滞后例外。
+#: 1.0.12 并移除此条。
 EXCEPTIONS: dict[str, tuple[str, str]] = {
     "script:flash_firmware_unisoc_bsl": (
         "1.0.11",
