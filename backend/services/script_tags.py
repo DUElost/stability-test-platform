@@ -85,17 +85,17 @@ SCRIPT_TAG_REGISTRY: dict[str, ScriptTagSpec] = {
     "sleep_adb_setup": ScriptTagSpec(role="specialty_init", specialties=("sleep",)),
     "sleep_adb_patrol": ScriptTagSpec(role="patrol", specialties=("sleep",)),
     "sleep_adb_finish": ScriptTagSpec(role="teardown", specialties=("sleep",)),
-    # Aging DDR (mapped to ops until dedicated specialty is seeded)
-    "aging_ddr_setup": ScriptTagSpec(role="specialty_init", specialties=("ops",)),
-    "aging_ddr_check": ScriptTagSpec(role="patrol", specialties=("ops",)),
-    "aging_ddr_disarm": ScriptTagSpec(role="teardown", specialties=("ops",)),
-    "aging_ddr_finish": ScriptTagSpec(role="teardown", specialties=("ops",)),
-    # Flashing & ops diagnostics
-    "flash_preflight": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("mtk",)),
-    "flash_firmware": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("mtk",)),
-    "flash_preflight_unisoc": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
-    "flash_firmware_unisoc": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
-    "flash_firmware_unisoc_bsl": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
+    # Aging DDR (ADR-0072 D2.1)
+    "aging_ddr_setup": ScriptTagSpec(role="specialty_init", specialties=("aging-ddr",)),
+    "aging_ddr_check": ScriptTagSpec(role="patrol", specialties=("aging-ddr",)),
+    "aging_ddr_disarm": ScriptTagSpec(role="teardown", specialties=("aging-ddr",)),
+    "aging_ddr_finish": ScriptTagSpec(role="teardown", specialties=("aging-ddr",)),
+    # Flashing (ADR-0072 D2.1) & ops diagnostics
+    "flash_preflight": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("mtk",)),
+    "flash_firmware": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("mtk",)),
+    "flash_preflight_unisoc": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
+    "flash_firmware_unisoc": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
+    "flash_firmware_unisoc_bsl": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
     "aee_signal_trigger": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("mtk",)),
     "unisoc_probe": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
     "unisoc_signal_trigger": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
