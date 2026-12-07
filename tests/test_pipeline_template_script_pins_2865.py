@@ -99,16 +99,10 @@ PINNED_SCRIPTS: dict[str, str] = {
 #: 追 pin 并同 PR 删除。10-10 G1b（#3603）按该条件追到 1.2.4 / 1.2.9 / 1.0.6
 #: 并移除三项。清单回到空。
 #:
-#: 12-04 #4363 登记 log_prepare@1.2.0（同步旧 aee_prepare 默认），生产尚未
-#: `--publish` + `scan` 激活；同批钉模板会让新建 Plan 触发 `script_verify_failed`。
-#: pin 停在已激活的 1.1.0；激活后追平 1.2.0 并移除此条。
-EXCEPTIONS: dict[str, tuple[str, str]] = {
-    "script:log_prepare": (
-        "1.1.0",
-        "#4363 生产 --publish + POST /api/v1/scripts/scan 激活 log_prepare@1.2.0 后，"
-        "将稳定性模板 pin 追平至 1.2.0 并移除此例外",
-    ),
-}
+#: 12-04 #4363 登记 log_prepare@1.2.0（同步旧 aee_prepare 默认）时曾临时留 1.1.0 例外；
+#: #4369 确认生产 --publish + scan 激活后将 11 套稳定性模板 pin 追平至 1.2.0 并移除此条，
+#: 清单回到空。
+EXCEPTIONS: dict[str, tuple[str, str]] = {}
 
 
 def _exception_lag_reason(version: str, reason: str, head: str) -> str | None:
