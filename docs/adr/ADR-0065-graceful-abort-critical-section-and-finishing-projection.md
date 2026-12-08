@@ -64,7 +64,7 @@
                    混合 Plan（含未执行 patrol）完成本机原子闭环后跳过 patrol→ABORTED；显式 force 强杀→ABORTED
         • 硬件完整性欠账不变量：预登记持久化 flash_integrity 待核验义务；未产生完整实证 atomic_group_evidence 时（含刷机组阶段强杀、步骤失败、超期、失租、未验证停机 outbox 或 UNKNOWN 落 FAILED）保留义务并转 MAINTENANCE 隔离；
                    刷机组已完整实证成功时（含后续 teardown_disarm 被强杀的混合 Job）核销 flash_integrity 并由统一归还入口按全设备未关闭欠账（含实际 B6 解除欠账）裁定租约；
-                   未关闭的 flash_integrity 仅经授权回读探针清偿或 Owner/管理员人工放行（记 unverified）后方可关闭（深度停止证明与宿主重启替代证明拆至 #4198）
+                   未关闭的 flash_integrity 仅经授权回读探针清偿、满足 ADR-0061 D5.12 的受控原子重刷接管并在终态通过 D4.27 实证核销、或 Owner/管理员完成 D6.5 残留进程确认后执行显式人工放行（记 unverified）后方可关闭（深度停止证明与宿主重启替代证明拆至 #4198）
         • 排队隔离：未获批进入临界区的作业（PENDING / return_check / 缓存拉取 / lock-wait）不进入本集合，立即中止为 ABORTED
 ```
 
@@ -161,7 +161,7 @@
     - 在收到控制面 `activate_permit` 成功确认（含未过期 `lease_expires_at` 与 `host_heartbeat_remaining_seconds`）并完成本地租约余量、宿主心跳余量与预算复核之前，Agent 不得向脚本回复 `grant`；
     - 收到控制面拒绝预登记、拒绝激活、任一响应超时、许可已过期、或激活响应扣除本地往返耗时后 `JOB` 租约剩余有效期、宿主心跳剩余有效期或剩余预算（含 60s 存活窗余量）任一项不足安全余量时，Agent 必须向脚本回复 `deny`；
     - 当预登记或激活请求因响应丢失而超时、Agent 从未向脚本投递 `grant` 且脚本子进程已回收时，Agent 可以携带客户端生成的 `request_id`（以及可选 `permit_id`）与 `(job_id, attempt_id, step_id, fencing_token)` 向控制面提交显式 `cancel_pre_registration`；
-    - 控制面收到上述合法 `cancel_pre_registration` 后，必须按 `request_id` 与 `source_job_id == job.id` 精确撤销本 Job 未触碰硬件的 `flash_integrity` 待核验义务，不得关闭同一设备上其他历史 Job 遗留的未关闭 `flash_integrity` 欠账条目；仅当该设备已无任何剩余未关闭 `flash_integrity` 条目时，控制面才可以清除 `device.return_state["flash_integrity"]` 中的欠账标记；
+    - 控制面收到上述合法 `cancel_pre_registration` 后，必须按 `request_id` 与 `source_job_id == job.id` 精确撤销本 `JobInstance` 未触碰硬件的 `flash_integrity` 待核验义务。控制面不得因此关闭同一设备上其他历史 `JobInstance` 遗留的未关闭 `flash_integrity` 欠账条目。仅当该设备已无任何剩余未关闭 `flash_integrity` 条目时，控制面才可以清除 `device.return_state["flash_integrity"]` 中的欠账标记；
     - 若 Agent 在证明未投递 `grant` 前崩溃或失租，控制面必须保留该未关闭的 `flash_integrity` 义务并按 D4 第 28 条隔离设备；
     - 仅当控制面返回 `activate_permit` 成功确认（`guard_state="granted"` 已落库）、Agent 复算本地未过期 `JOB` 租约余量、宿主心跳余量、存活窗余量与剩余预算均充足且仲裁点仍无中止信号时，Agent 必须将本 Job 原子置为 `critical_section_granted=true` 并向脚本回复 `grant`。
 22. 在 `critical_section_granted=true` 生效后、统一 `FinishingGuard` 截止 `D_atomic` 到达之前且存活心跳新鲜期间，Agent 的步骤墙钟定时器与停滞 watchdog 不得独立杀死该子进程树。
@@ -207,11 +207,11 @@
 24. 若控制面检测到服务器时钟回拨，控制面必须向该 Job 的保护记录持久化写入单向失效标记 `guard_invalidated_reason="clock_regressed"` 并立即停用保护。
 25. 对已写入 `guard_invalidated_reason="clock_regressed"` 的 Job，控制面不得在后续轮询中恢复推迟回收。
 26. 控制面在批准 `critical_section_enter` 预登记的同一事务内，必须经 `OBLIGATION_FAMILIES` 已登记义务族 `flash_integrity` 在数据库中持久化一条与 `(device_id, job_id, request_id, permit_id)` 绑定的待核验硬件完整性义务，纳入统一的设备归还欠账机制。
-27. 当已登记 `flash_integrity` 义务或经受控原子重刷认领的 Job 通过合法 `/complete` 上报完整且经核验的 `atomic_group_evidence`（证明冻结 `atomic_group` 全部成员步骤均已实证成功；即使该混合 Job 随后在 `teardown_disarm` 阶段被 `force=true` 中断亦同）时，控制面必须在终态事务内关闭该设备全部未关闭的 `flash_integrity` 义务条目，并在同一事务内将 `device.return_state["flash_integrity"]` 更新为 `returned`（来源 `job`）。
+27. 当已登记 `flash_integrity` 义务或经受控原子重刷认领的 `JobInstance` 通过合法 `/complete` 上报完整且经核验的 `atomic_group_evidence`（证明冻结 `atomic_group` 全部成员步骤均已实证成功；即使该混合 `JobInstance` 随后在 `teardown_disarm` 阶段被 `force=true` 中断亦同）时，控制面必须在终态事务内关闭该设备全部未关闭的 `flash_integrity` 义务条目并同时将 `device.return_state["flash_integrity"]` 更新为 `returned`（来源 `job`）。
 28. 当已登记 `flash_integrity` 义务的 Job 在未产生完整实证 `atomic_group_evidence` 的情况下发生以下任一情形——在 `atomic_group` 阶段内被 `force=true` 强杀、`atomic_group` 步骤失败或保护窗超期、`extend_lock` 或 `/complete` 返回 `409` 失租、优雅停机未收敛、或 `UNKNOWN` 到期落 `FAILED`——控制面必须在统一归还租约事务内保留未关闭的 `flash_integrity` 义务并将本 Job 的 `JOB` 租约转为 `MAINTENANCE` 欠账租约。
 29. 在按第 27 条关闭 `flash_integrity` 义务条目后，控制面不得直接释放本 Job 的 `JOB` 租约，必须统一调用同步或异步归还租约入口（`handle_job_lease_release_sync` / `handle_job_lease_release`）检查该设备全部未关闭欠账条目（含同一混合 Job 因 `teardown_disarm` 被强杀或失败产生的 B6 欠账）：仅当全设备未关闭欠账数为 `0` 时释放本 Job 的 `JOB` 租约，仍有任一未关闭欠账时必须转为或保留 `MAINTENANCE` 欠账租约。
-30. 凡存在未关闭 `flash_integrity` 欠账条目的设备，在以下三种合法出口之一达成之前，控制面不得关闭该条目或释放对应的 `MAINTENANCE` 欠账租约：经由授权的设备开机与固件一致性回读探针清偿；经由满足 ADR-0061 D5 第 12 条全部六项条件的受控原子重刷 PlanRun 原地接管并在完成时通过第 27 条实证核销；或经由 Owner 或管理员完成 D6 第 5 条残留进程确认后执行显式人工放行。
-31. 当 Owner 或管理员经 `POST /api/v1/devices/{device_id}/return-override` 人工放行包含 `flash_integrity` 的未关闭欠账条目时，控制面必须校验调用方已显式提交宿主机无残留刷机进程确认标记（`#4198` 深度停止证明落地前），在同一事务内关闭所选 `flash_integrity` 欠账条目，仅将 `device.return_state["flash_integrity"]` 更新为 `unverified`（不得置为 `returned`），写入含确认标记的审计记录，并按全设备全部已登记义务族重算聚合归还状态与 `MAINTENANCE` 欠账租约去留。
+30. 当设备存在未关闭 `flash_integrity` 欠账条目时，控制面仅可以在以下三种终态出口之一达成时关闭该条目并在全设备零剩余欠账时释放租约，在此之前控制面不得关闭该条目：经由授权的设备开机与固件一致性回读探针清偿；经由受控原子重刷 `JobInstance` 在终态通过第 27 条 `atomic_group_evidence` 实证核销；或经由 Owner 或管理员完成 D6 第 5 条残留进程确认后执行显式人工放行。当满足 ADR-0061 D5 第 12 条全部六项条件的受控原子重刷 `PlanRun` 认领该设备时，控制面可以在认领事务内将 `MAINTENANCE` 欠账租约原地转换为 `ACTIVE JOB` 租约，但控制面在认领期必须保持原 `flash_integrity` 欠账条目为未关闭状态，直到第 27 条实证核销达成为止；若该 `JobInstance` 发生合法 `cancel_pre_registration`，控制面必须按 D3 第 21 条第 8 款仅撤销本 `JobInstance` 自身未触碰硬件的预登记条目。
+31. 当 Owner 或管理员经 `POST /api/v1/devices/{device_id}/return-override` 人工放行包含 `flash_integrity` 的未关闭欠账条目时，控制面在 `#4198` 深度停止证明落地前必须校验调用方已显式提交目标 Agent host 无残留刷机进程确认标记。通过上述校验后，控制面必须在同一事务内关闭所选 `flash_integrity` 欠账条目、将 `device.return_state["flash_integrity"]` 更新为 `unverified`、写入含确认标记的审计记录，并按全设备全部已登记义务族重算聚合归还状态与 `MAINTENANCE` 欠账租约去留。控制面不得将经人工放行更新的 `device.return_state["flash_integrity"]` 置为 `returned`。
 32. 终态租约转换完成后，控制面对 `/complete` 重放与迟到回报必须保持以下区分：
     - 若目标 Job 已处于终态且来访载荷摘要与已接受的 `terminal_payload_digest` 一致，控制面必须返回只读幂等 `200` 且不得改变任何欠账或租约状态；
     - 若载荷摘要不一致且原 `JOB` 租约已转换为欠账租约，控制面必须先对 B6 解除结果执行现行同源可信迟到确认（匹配未关闭欠账行记录的原 `fencing_token`），不得一刀切覆盖该兼容路径；
@@ -231,7 +231,7 @@
 
 1. 控制面与 Agent 必须按收尾子类型本质分别判定 Job 终态，不得混用两类口径：
    - 对 `teardown_disarm`（A 类），控制面与 Agent 必须保持 ADR-0061 契约：由主体测试的 `termination_reason` 决定 Job 终态（手动中止落 `ABORTED`，自然到点落 `COMPLETED`），且不得因解除成败改写该测试终态；
-   - 对 `teardown_disarm`（A 类）中的解除异常，控制面必须按 ADR-0061 过渡与接入规则处置：已接入专项的解除失败/`incomplete`/`not_executed`/`readback_failed` 必须记为设备欠账，未接入专项的普通 `failed` 必须按既有过渡规则记为 `unverified`；
+   - 对 `teardown_disarm`（A 类）中的解除异常，控制面必须按 ADR-0061 D2 第 11 条与 D8 第 4 条处置：对于未接入专项的普通 `failed` 以及已接入专项中实际执行未拆分旧 `finish` 脚本的 `failed`，控制面必须按过渡规则记为 `unverified`；对于已接入专项中已拆分独立解除脚本的 `failed` 以及全部专项的 `incomplete`/`not_executed`/`readback_failed`，控制面必须记为设备欠账；
    - 对 `atomic_commit`（B 类）且属于纯原子交付的 Job（冻结计划在当前 `atomic_group` 之后不存在未执行的必需非原子阶段，例如无 `patrol`），若收到普通 `abort` 后冻结 `atomic_group` 内全部成员步骤均产生真实完成证据并执行成功，Agent 必须上报 Job 终态 `COMPLETED`；
    - 对上述在普通中止排空中成功的纯原子交付 Job，Agent 必须在 `/complete` 载荷中标记 `completed_during_abort_drain=true` 与 `atomic_group_completed=true` 并附可核验的 `atomic_group_evidence`；
    - 对冻结 `atomic_group` 内任一成员步骤返回 `success=true, skipped=true` 的情形，除非该步骤契约显式声明 `skip_satisfies_delivery=true` 并附目标版本核验证据，否则 Agent 必须将其判定为该步骤原子交付失败（覆盖引擎通用 `skipped && success` 放行分支）；

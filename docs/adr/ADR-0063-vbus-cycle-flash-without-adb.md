@@ -201,7 +201,7 @@ Agent 代码，会改变控制面的期望 digest，而 #3875 的影子能力守
    - 准入泵终检 `admission_pump.admission_transaction`（用 `pr.plan_snapshot`）；
    - legacy `complete_plan_run_dispatch` → `_validate_dispatch_devices_sync`。
    认领侧按作业的 `pipeline_def` 判定。
-2. 普通 `vbus_cycle` 刷机作业的放行只豁免 `device_offline` 与认领侧的 ADB 状态过滤；`not_found`、`no_host`、`host_retired`、`device_retired`、`serial_conflict`、`device_error`、`host_offline`、`host_maintenance`、`device_return_debt`、`active_lease` 必须照常拒绝。当该 `vbus_cycle` 刷机 PlanRun 同时满足 ADR-0061 D5 第 12 条全部六项受控原子重刷条件时，控制面可以额外放行纯 `flash_integrity` 洁净失败欠账及其承载的 `MAINTENANCE` 欠账租约，并在认领事务内执行原地 `MAINTENANCE → JOB` 租约交接；对含任何其他义务族欠账、非洁净失败欠账或非欠账 `ACTIVE` 租约的设备，控制面必须照常拒绝。认领侧豁免 ADB 过滤后，控制面必须在 vbus 候选查询中继续显式排除 `status=ERROR` 与 `adb_state=unauthorized`。
+2. 对普通 `vbus_cycle` 刷机作业，控制面在放行时仅可以豁免 `device_offline` 与认领侧的 ADB 状态过滤；控制面必须对 `not_found`、`no_host`、`host_retired`、`device_retired`、`serial_conflict`、`device_error`、`host_offline`、`host_maintenance`、`device_return_debt`、`active_lease` 照常拒绝。当该 `vbus_cycle` 刷机 `PlanRun` 同时满足 ADR-0061 D5 第 12 条全部六项受控原子重刷条件时，控制面可以额外放行纯 `flash_integrity` 洁净失败欠账及其承载的 `MAINTENANCE` 欠账租约。在上述受控原子重刷 `JobInstance` 被认领时，控制面必须在认领事务内执行原地 `MAINTENANCE → JOB` 租约交接。对含任何其他义务族欠账、非洁净失败欠账或非欠账 `ACTIVE` 租约的设备，控制面必须照常拒绝。认领侧豁免 ADB 过滤后，控制面必须在 vbus 候选查询中继续显式排除 `status=ERROR` 与 `adb_state=unauthorized`。
 3. 被放行的设备必须已有设备行且绑定到某台主机；第一期控制面不得为从未上线的设备自动建行。
 4. 不满足第 1 条的作业，控制面的准入与认领行为必须与现行完全一致。
 5. Agent 在本机存在 D1 映射文件时，必须在认领请求中带 `vbus_slots=1`，并且在 `available_slots ≤ 0` 时也调用认领接口；
@@ -215,14 +215,13 @@ Agent 代码，会改变控制面的期望 digest，而 #3875 的影子能力守
    或 `PATROL_SLEEP`；子状态为空（刚认领、首个心跳未到）也算仍在刷机。停在 INIT→PATROL barrier 的作业在等同 PlanRun 的
    下一台设备到达，控制面不得把它算作仍在刷机（阶段 B 真机验收 PlanRun 1242：算进来会让两台互相等到 barrier 超时）。
    vbus 刷机作业不论设备是否在线，控制面都必须只经 vbus 名额认领：控制面必须先从普通候选中滤掉 vbus 刷机作业，再按 `capacity` 截断，
-   使 vbus 作业既不被普通名额认领、也不挤占普通名额（复核 #3901：否则普通路径可绕过上一句的守卫）。vbus 名额的候选是本 host
-   上未退役、非 `ERROR`、非 `unauthorized`、无 ACTIVE 租约的设备，在线与关机设备都在内。未带 `vbus_slots` 的请求
+   使 vbus 作业既不被普通名额认领、也不挤占普通名额（复核 #3901：否则普通路径可绕过上一句的守卫）。控制面必须将 vbus 名额的候选限定为目标 Agent host 上未退役、非 `ERROR`、非 `unauthorized` 且满足以下租约条件之一的在线或关机设备：当前无 `ACTIVE` 租约，或仅持有 `MAINTENANCE` 欠账租约且该待认领 `vbus_cycle` `JobInstance` 满足本节第 2 条与 ADR-0061 D5 第 12 条全部受控原子重刷条件。控制面必须继续维持 `K` 并发上限与 `vbus_slots` 门控限制。未带 `vbus_slots` 的请求
    （旧 Agent）认领不到任何 vbus 作业，作业保持 PENDING（D6 第 4 条）。
 
 ### D5 与设备归还契约的关系
 
 1. `vbus_cycle` 失败后槽位处于断电态，设备不会回到在线；这一结果按 ADR-0061 进入欠账，本 ADR 不新增例外。
-2. 除满足 ADR-0061 D5 第 12 条全部六项条件的受控原子重刷 PlanRun 外，控制面不得将有欠账的设备派发给 `vbus_cycle` 刷机作业；不满足该条件的欠账设备必须由 Owner 或管理员按 ADR-0061 清偿或人工放行后方可派发。
+2. 除满足 ADR-0061 D5 第 12 条全部六项条件的受控原子重刷 `PlanRun` 外，控制面不得将有欠账的设备派发给 `vbus_cycle` 刷机作业。对不满足该条件的欠账设备，控制面必须在 Owner 或管理员按 ADR-0061 完成清偿或人工放行后才可以允许派发。
 3. ADR-0061 D6 第 1 条要求 Agent host 在每个 job 跑 init 步骤之前做残留检查，探针走 adb；派发时已关机的设备在刷机前
    必然得不到探针结果（阶段 B 真机验收 PlanRun 1242：设备 B 等满 600s 后 `init_return_check:failed`，并记成欠账）。
    对满足 D4 第 1 条的作业，Agent host 必须先执行 `lifecycle.init` 的第一个步骤（vbus 刷机），该步骤成功后再做残留检查，

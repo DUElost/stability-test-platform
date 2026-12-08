@@ -289,9 +289,9 @@ init/清偿包身份来自回报的脚本名、版本经 manifest 派生。缺�
 专项归还状态为 `returned/debt/unverified`；来源为 `job/init_check/discharge/override/stock`。
 可写入 `device_return_debt` 的义务族由 `backend/agent/contracts/device_return.py::OBLIGATION_FAMILIES` 唯一登记，并区分为常驻足迹族与事件屏障族（如 `flash_integrity`）。
 控制面不得为未在 `OBLIGATION_FAMILIES` 中登记的义务族写入 `device_return_debt` 条目。
-已接入专项的 failed、readback_failed、not_executed、incomplete 均为欠账；未接入专项的 failed 暂记未验证。
-控制面判定已接入专项的 `failed` 是否记为欠账时，必须按该 Job 冻结的实际 `teardown` 步骤角色区分已拆分独立解除脚本与未拆分旧 `finish` 脚本（未拆分旧 `finish` 脚本报 `failed` 记为 `unverified`，`not_executed` 与 `incomplete` 仍记为欠账）。
-设备聚合优先级为欠账＞未验证＞已归还：任一已登记义务族（含常驻足迹族与事件屏障族）为欠账时，控制面必须将设备聚合归还状态判定为欠账；否则任一常驻足迹族为未验证或无记录、或任一已记录事件屏障族为未验证时，控制面必须判定为未验证；全部常驻足迹族与全部已记录事件屏障族均为已确认时，控制面才可以将设备聚合归还状态判定为已归还。
+控制面必须将全部专项的 `not_executed`、`incomplete`、已接入专项的 `readback_failed` 以及已接入专项中已拆分独立解除脚本的 `failed` 记为欠账。
+对于未接入专项的 `failed` 以及已接入专项中实际执行未拆分旧 `finish` 脚本的 `failed`（ADR-0061 D2 第 11 条、D8 第 4 条），控制面必须将其记为 `unverified`，不得记为欠账。
+设备聚合优先级为欠账＞未验证＞已归还。当任一已登记义务族（含常驻足迹族与事件屏障族）为欠账时，控制面必须将设备聚合归还状态判定为欠账。当不存在欠账且任一常驻足迹族为未验证或无记录、或任一已记录事件屏障族为未验证时，控制面必须将设备聚合归还状态判定为未验证。仅当全部常驻足迹族与全部已记录事件屏障族均为已确认时，控制面才可以将设备聚合归还状态判定为已归还。
 归还状态只表示回读时刻的事实，派发时另有 init 检查。
 
 欠账条目 `device_return_debt` 的 `source_kind` 只有 `job` 与 `stock`（阶段 B 初始化），与专项状态 source 的五种取值不同。
@@ -304,8 +304,8 @@ init 失败建立的条目仍来源于本 job。条目为 `open/closed`，关闭
 （holder=`platform`、reason=`归还欠账`），无自动到期回收。正在运行的其它占用继续持有原租约，释放时统一处理。
 欠账租约的 `expires_at` 固定为 `datetime(9999, 1, 1, tzinfo=timezone.utc)`，只填充非空列，不作为回收依据。
 该值在 UTC-12 至 UTC+14 的会话时区中都能解码，避免本地时间越过 Python 的年份上界（U9，#3793）。
-控制面在通过任何路径（清偿、人工放行、迟到确认、原子交付核销或预登记撤销）关闭某义务族的最后一条未关闭欠账条目时，必须在同一数据库事务内更新 `device.return_state` 中该义务族的状态，不得在无未关闭条目的情况下残留 `state="debt"`。
-控制面必须为每条未关闭欠账条目计算可清偿能力 `discharge_capability`（取值为 `auto_discharge`、`disarm_only_unverified`、`remediation_flash` 或 `manual_override_only`），并在监控指标中按 `OBLIGATION_FAMILIES` 全部已登记义务族输出 `stp_device_return_debt_open{family}` 与停摆指标 `stp_device_return_debt_stalled{family, reason}`。
+控制面在通过任何路径（清偿、人工放行、迟到确认、原子交付核销或预登记撤销）关闭某义务族的最后一条未关闭欠账条目时，必须在同一数据库事务内更新 `device.return_state` 中该义务族的状态。控制面不得在某义务族已无未关闭欠账条目的情况下在 `device.return_state` 中残留 `state="debt"`。
+控制面必须为每条未关闭欠账条目计算可清偿能力 `discharge_capability`（取值为 `auto_discharge`、`disarm_only_unverified`、`remediation_flash` 或 `manual_override_only`）。控制面必须在监控指标中按 `OBLIGATION_FAMILIES` 全部已登记义务族输出 `stp_device_return_debt_open{family}` 与停摆指标 `stp_device_return_debt_stalled{family, reason}`。
 控制面在终态同一事务内经 `handle_job_lease_release` 或 `handle_job_lease_release_sync` 原地转换 JOB 租约并推进代次，
 使旧 token 失效；没有欠账时才释放。reconciler 与紧急释放不得释放欠账租约。
 
@@ -316,19 +316,24 @@ init 失败建立的条目仍来源于本 job。条目为 `open/closed`，关闭
 `backend/services/device_lease_emergency_release.py` 的 `release_terminal_job_lease`。
 依据：ADR-0061 D1 第 3–8、10–11 条、D2 第 10–11 条、D3 第 5 条、D5 第 2–4、10 条、D7 第 4 条；#3723 §3.4.4；#4406 / #4407。
 
-- **阻断派发**：控制面必须以 `device_return_debt` 原因拒绝欠账设备进入派发或链式继承；claim 的 ACTIVE 租约互斥继续有效。唯一例外是满足 ADR-0061 D5 第 12 条与 ADR-0065 D4 第 30 条全部前提的受控原子重刷修复 PlanRun。
+- **阻断派发**：控制面必须以 `device_return_debt` 原因拒绝欠账设备进入派发或链式继承；claim 的 ACTIVE 租约互斥继续有效。控制面仅可以对满足 ADR-0061 D5 第 12 条全部六项受控原子重刷前提的人工 `PlanRun` 豁免本阻断。
   入口：`backend/services/plan_dispatcher_sync.py::_classify_dispatch_devices_sync`、
   `backend/services/agent_claim.py::claim_jobs_for_host`；依据：ADR-0061 D5 第 1、9、12 条。
-- **受控原子重刷原地交接**：仅当同时满足纯 `flash_integrity` 欠账、全部未关闭欠账来源 Job 均以洁净脚本失败 `FAILED` 结束（不含 `force=true`、`UNKNOWN`、失租 `409` 或停机中断）、人工触发 `run_type="MANUAL"` 且显式声明 `remediate_flash_integrity=true`、冻结 `plan_snapshot` 为纯原子交付刷机计划（含 `vbus_cycle`）且目标 Agent host 协商支持 `atomic_commit` 与 `finishing_guard_v2` 时，控制面可以在 `PENDING` 期间保持 `MAINTENANCE` 欠账租约不变，并在 Agent host 认领时于无环锁序 `Host → JobInstance → Device → DeviceLease` 事务内复核全部前提后原地将 `MAINTENANCE` 欠账租约转换为 `ACTIVE JOB` 租约且单调递增 `device.lease_generation`。若修复 Job 通过合法 `/complete` 上报经核验的 `atomic_group_evidence`，控制面必须在终态事务内关闭全部 `flash_integrity` 条目并更新 `device.return_state["flash_integrity"]` 为 `returned`；若未通过核验而结束（含 `cancel_pre_registration` 按 `source_job_id == job.id` 仅撤销本 Job 预登记义务），控制面必须保留前任欠账并经统一归还租约入口将 `JOB` 租约原地转回 `MAINTENANCE` 欠账租约。
-  依据：ADR-0061 D5 第 1、4、12 条；ADR-0063 D4 第 2 条、D5 第 2 条；ADR-0065 D3 第 21 条、D4 第 26、27、30 条；#4406 / #4407。
+- **受控原子重刷原地交接**：控制面必须以 ADR-0061 D5 第 12 条全部六项条件作为受控原子重刷的唯一准入与认领门槛（设备未退役、未关闭欠账义务族严格等于 `{"flash_integrity"}`、唯一 `ACTIVE` 租约为 `MAINTENANCE` 欠账租约、来源 `JobInstance` 均以洁净脚本失败 `FAILED` 结束且不含 `force=true`/`UNKNOWN`/失租 `409`/优雅停机中断、人工触发 `run_type="MANUAL"` 且显式声明 `remediate_flash_integrity=true`、冻结 `plan_snapshot` 为纯原子交付刷机计划含 `vbus_cycle`，且目标 Agent host 协商支持 `atomic_commit` 与 `finishing_guard_v2`）。
+  派发与准入期控制面必须确认该设备无任何活跃 `JobInstance`。
+  在该修复 `JobInstance` 处于 `PENDING` 期间，控制面必须保持该设备的 `MAINTENANCE` 欠账租约不变。
+  若该 `JobInstance` 在认领前被中止或取消，控制面必须保持原 `MAINTENANCE` 欠账租约零变动（此时不存在 `JOB` 租约，也不发生 `JOB → MAINTENANCE` 转换）。
+  在 Agent host 认领该修复 `JobInstance` 时，控制面必须在无环锁序 `Host → JobInstance → Device → DeviceLease` 事务内复核上述全部条件以及「无除本条待认领 `PENDING` `JobInstance` 外的其他活跃 `JobInstance`」，并在同一事务内原地将该 `MAINTENANCE` 欠账租约原子转换为本 `JobInstance` 的 `ACTIVE JOB` 租约且单调递增 `device.lease_generation` 使原欠账租约令牌失效。
+  原地转换完成之后，若该修复 `JobInstance` 通过合法 `/complete` 上报经核验的 `atomic_group_evidence`，控制面必须在终态事务内关闭该设备全部未关闭 `flash_integrity` 欠账条目并将 `device.return_state["flash_integrity"]` 更新为 `returned`（来源 `job`）。
+  原地转换完成之后，若该修复 `JobInstance` 在未通过 C15.2 原子交付核验前以任何路径结束（含 `cancel_pre_registration` 按 `(request_id, source_job_id == job.id)` 仅撤销本 `JobInstance` 预登记义务），控制面必须保留前任未关闭欠账条目并经统一归还租约入口将该 `JOB` 租约原地转回 `MAINTENANCE` 欠账租约。
+  依据：ADR-0061 D5 第 1、4、12 条；ADR-0063 D4 第 2、6 条、D5 第 2 条；ADR-0065 D3 第 21 条、D4 第 26、27、30 条；#4406 / #4407。
 - **清偿**：可信 `confirmed` 关闭该专项全部未关闭条目；部分清偿保留共用租约，最后一个条目关闭才释放。
-  `executed_unverified` 不关闭条目（§9.7）。控制面在心跳 `return_debts` 中不得下发自动清偿模式为 `none` 的义务族，但必须保留 `disarm_only_unverified` 义务族的下发；Agent host 收到未支持义务族时必须去重记录 `return_debt_family_not_supported`，清偿遇到 HTTP `422` 时必须记录 `unverified_rejected` 并输出 `return_debt_discharge_unverified_stalled`。
+  `executed_unverified` 不关闭条目（§9.7）。控制面在心跳 `return_debts` 中不得下发自动清偿模式为 `none` 的义务族。控制面在心跳 `return_debts` 中必须保留 `disarm_only_unverified` 义务族的下发。Agent host 收到未支持义务族时必须去重记录 `return_debt_family_not_supported`。Agent host 清偿遇到 HTTP `422` 时必须记录 `unverified_rejected` 并输出 `return_debt_discharge_unverified_stalled`。
   入口：`backend/services/device_return.py::apply_discharge_sync`；依据：ADR-0061 D5 第 4、5 条。
 - **迟到确认**：控制面只凭原 job、原 token 与可信 confirmed 关闭同源条目，不改 job 终态；重放不新增同源条目。
   入口：`backend/services/device_return.py::try_apply_late_confirmed`、`apply_late_confirmed`；依据：ADR-0061 D5 第 6 条。
-- **人工放行**：Owner 或管理员可以经 `POST /api/v1/devices/{device_id}/return-override` 指定专项（省略或空列表为全部常驻足迹族及当前存在未关闭欠账的事件屏障族），覆盖 `OBLIGATION_FAMILIES` 中全部允许人工放行的义务族。
-  执行者必须填写 `reason_category` 与 `evidence_ref`；放行范围包含未关闭 `flash_integrity` 欠账时，调用方必须额外显式提交宿主机无残留刷机进程确认标记，否则控制面必须拒绝放行请求。控制面关闭所选条目，在同一事务内将对应 `device.return_state` 记为 `unverified`（来源 `override`）并写 `device_return_override` 审计，
-  不得置为 `returned`；最后一个条目关闭才释放租约。API 使用 `require_admin`。
+- **人工放行**：Owner 或管理员可以经 `POST /api/v1/devices/{device_id}/return-override` 指定放行义务族（省略或空列表表示覆盖全部常驻足迹族及该设备当前存在未关闭欠账的事件屏障族），覆盖 `OBLIGATION_FAMILIES` 中全部允许人工放行的义务族。
+  执行者必须填写 `reason_category` 与 `evidence_ref`。当放行范围包含未关闭 `flash_integrity` 欠账时，调用方必须额外显式提交目标 Agent host 无残留刷机进程确认标记，否则控制面必须拒绝放行请求。控制面必须在同一事务内关闭所选条目、将对应 `device.return_state` 记为 `unverified`（来源 `override`）并写 `device_return_override` 审计。控制面不得将人工放行结果记为 `returned`，且仅可以在最后一个未关闭条目关闭时释放欠账租约。API 使用 `require_admin`。
   入口：`backend/api/routes/devices.py::return_override_endpoint`、`backend/services/device_return.py::apply_override_sync`；依据：ADR-0061 D5 第 7 条、ADR-0065 D4 第 31 条、D6 第 5 条。
 - **带欠账退役与取消退役**：只有欠账租约且无活跃 job/其它 ACTIVE 租约时，控制面可以执行退役，在同一事务内释放欠账租约，条目仍 open。
   取消退役时有 open 条目则同一事务重建欠账租约；退役状态本身阻断派发。
@@ -451,9 +456,10 @@ Agent 发现旧控制面不支持阶段协议时沿用 v1.0 执行行为，记�
 1. 对混合 Plan（`atomic_group` 之后仍有 `patrol` 等非原子阶段），Agent 在临界区已获批后
    收到普通 `abort` 时，必须先完成本机 `atomic_group`，再跳过 `patrol`，推进屏障并执行
    `teardown_disarm`（若有足迹），最终上报 `ABORTED` 且 `atomic_group_completed=true`。
-2. 控制面必须在批准 `critical_section_enter` 预登记的同一事务内持久化
-   `obligation_kind="flash_integrity"` 欠账；控制面在未取得完整 `atomic_group_evidence`
-   时不得关闭该欠账，也不得绕过同机既有 B6 欠账提前释放设备。
+2. 控制面必须在批准 `critical_section_enter` 预登记的同一事务内经 `OBLIGATION_FAMILIES` 持久化 `flash_integrity` 欠账条目。控制面不得绕过同机既有 B6 欠账提前释放设备。控制面仅可以在以下三种合法出口之一达成时关闭或撤销 `flash_integrity` 欠账条目，在此之前控制面不得关闭该条目：
+   - 终态事务内取得完整且经核验的 `atomic_group_evidence` 后，控制面必须关闭该设备全部未关闭 `flash_integrity` 条目并更新 `device.return_state["flash_integrity"]` 为 `returned`（ADR-0065 D4 第 27 条）；
+   - 收到合法 `cancel_pre_registration` 时，控制面必须按 `(request_id, source_job_id == job.id)` 仅撤销本 `JobInstance` 未触碰硬件的预登记条目，不得误清历史 `JobInstance` 欠账（ADR-0065 D3 第 21 条第 8 款）；
+   - Owner 或管理员完成目标 Agent host 无残留刷机进程确认后执行显式人工放行时，控制面必须关闭所选 `flash_integrity` 条目并仅将 `device.return_state["flash_integrity"]` 更新为 `unverified`（ADR-0065 D4 第 31 条、D6 第 5 条）。
 
 ### 10.5 旧 Agent 滚动降级与 `force=true`
 
