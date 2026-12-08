@@ -719,6 +719,21 @@ export default function DevicesPage() {
     },
   });
 
+  const shutdownMutation = useMutation({
+    mutationFn: () => api.devices.bulkShutdown(effectiveSelectedIds),
+    onSuccess: (result) => {
+      const summary = `快捷设备关机：成功 ${result.ok} · 失败 ${result.failed} · 跳过 ${result.skipped}`;
+      if (result.failed > 0 || result.ok === 0) {
+        toast.error(summary);
+      } else {
+        toast.success(summary);
+      }
+    },
+    onError: (error: unknown) => {
+      toast.error(`快捷设备关机下发失败: ${toApiError(error).message}`);
+    },
+  });
+
   const silenceMutation = useMutation({
     mutationFn: (enabled: boolean) =>
       api.devices.bulkSilence(effectiveSelectedIds, enabled),
@@ -1115,6 +1130,8 @@ export default function DevicesPage() {
         swipeTrailPending={swipeTrailMutation.isPending}
         canSkipOobe={isAdmin}
         skipOobePending={skipOobeMutation.isPending}
+        canShutdown={isAdmin}
+        shutdownPending={shutdownMutation.isPending}
         canSilence={isAdmin}
         silencePending={silenceMutation.isPending}
         canUsbNet={isAdmin}
@@ -1128,6 +1145,7 @@ export default function DevicesPage() {
         onSwipeTrailOn={() => swipeTrailMutation.mutate(true)}
         onSwipeTrailOff={() => swipeTrailMutation.mutate(false)}
         onSkipOobe={() => skipOobeMutation.mutate()}
+        onShutdown={() => shutdownMutation.mutate()}
         onSilenceOn={() => silenceMutation.mutate(true)}
         onSilenceOff={() => silenceMutation.mutate(false)}
         onUsbNetEnable={() => usbNetMutation.mutate('enable')}

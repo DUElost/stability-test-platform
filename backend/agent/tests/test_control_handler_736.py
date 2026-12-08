@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -469,3 +470,49 @@ def test_skip_device_oobe_runs_packaged_script_and_parses_json_result(
         assert call["cwd"] == str(tmp_path)
         assert call["env"]["STP_ADB_PATH"] == "adb"
         assert '"wait_for_device_seconds": 5' in call["env"]["STP_STEP_PARAMS"]
+
+
+def test_shutdown_devices_rejects_bad_payload():
+    handle, _ = _handler()
+    assert handle({"command": "shutdown_devices", "payload": {}}) == {
+        "ok": False,
+        "error": "serials must be a non-empty list",
+    }
+    assert handle({"command": "shutdown_devices", "payload": {"serials": "SER1"}}) == {
+        "ok": False,
+        "error": "serials must be a non-empty list",
+    }
+
+
+def test_shutdown_devices_executes_powerctl_and_handles_failures(monkeypatch):
+    handle, _ = _handler()
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        serial = argv[2]
+        if serial == "BAD":
+            return MagicMock(returncode=1, stdout="", stderr="device offline")
+        if serial == "SLOW":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend.agent.control_handler.subprocess.run", fake_run)
+    ack = handle(
+        {
+            "command": "shutdown_devices",
+            "payload": {"serials": ["OK1", "", "BAD", "SLOW"]},
+        }
+    )
+    assert ack["ok"] is True
+    assert len(calls) == 3
+    assert sorted(calls) == sorted([
+        ["adb", "-s", "OK1", "shell", "setprop", "sys.powerctl", "shutdown"],
+        ["adb", "-s", "BAD", "shell", "setprop", "sys.powerctl", "shutdown"],
+        ["adb", "-s", "SLOW", "shell", "setprop", "sys.powerctl", "shutdown"],
+    ])
+    assert ack["results"][0] == {"serial": "OK1", "ok": True}
+    assert ack["results"][1] == {"serial": "", "ok": False, "error": "invalid serial"}
+    assert ack["results"][2]["ok"] is False
+    assert "offline" in ack["results"][2]["error"]
+    assert ack["results"][3] == {"serial": "SLOW", "ok": False, "error": "timeout"}
