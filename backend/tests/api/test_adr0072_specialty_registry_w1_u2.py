@@ -164,20 +164,28 @@ class TestSpecialtyRegistryPurityAndSeedEquivalence:
 
         # Python 3.10/3.11 dataclass compatibility guard: unhashable defaults
         # (e.g., MappingProxyType) raise ValueError at class creation time in
-        # Python 3.11 unless declared via default_factory.
+        # Python 3.11 unless declared via default_factory. Calling hash() also
+        # catches MappingProxyType({}) on Python 3.13 where __hash__ is not None.
         from dataclasses import MISSING, fields
+        from types import MappingProxyType
         from backend.agent.contracts.specialty_registry import (
             SpecialtySpec,
             StandardPrestepSpec,
         )
 
+        with pytest.raises(TypeError):
+            hash(MappingProxyType({}))
+
         for cls in (StandardPrestepSpec, SpecialtySpec):
             for f in fields(cls):
                 if f.default is not MISSING:
-                    assert getattr(f.default, "__hash__", None) is not None, (
-                        f"{cls.__name__}.{f.name} uses unhashable default "
-                        f"{type(f.default)!r}; use field(default_factory=...)"
-                    )
+                    try:
+                        hash(f.default)
+                    except TypeError as exc:
+                        pytest.fail(
+                            f"{cls.__name__}.{f.name} uses unhashable default "
+                            f"{type(f.default)!r}; use field(default_factory=...): {exc}"
+                        )
 
     def test_db_specialty_table_matches_registry_keys_after_migrations(self, db_session):
         rows = db_session.query(Specialty).order_by(Specialty.sort_order, Specialty.id).all()
