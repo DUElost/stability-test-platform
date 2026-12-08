@@ -10,8 +10,9 @@
 2. ``backend/services/`` 与 ``backend/api/``（排除 ``tests/``）中对
    ``_upsert_open_debt_sync``、``_upsert_open_debt_async``、``DeviceReturnDebt(...)``
    的直接 AST 调用里 ``family=`` 关键字参数为字符串字面量、同模块顶层字符串常量赋值、
-   或从 ``backend.agent.contracts.device_return`` 导入的字符串常量的形态；其余动态
-   表达式（含缺少 ``family=`` 关键字）除下述精确白名单外一律 fail-closed；
+   或从精确绝对模块 ``backend.agent.contracts.device_return`` 导入的字符串常量的形态；
+   其余动态表达式（含同后缀外部模块、被非受信导入/赋值覆盖的别名、缺少 ``family=`` 关键字）
+   除下述精确白名单外一律 fail-closed；
 3. ``frontend/src/components/device/deviceReturn.ts`` 中 ``FAMILY_LABELS`` /
    ``OBLIGATION_FAMILY_LABELS`` 导出字典键的静态文本解析形态。
 """
@@ -167,18 +168,34 @@ def _module_string_constants(
     *,
     contract_constants: Mapping[str, str],
 ) -> dict[str, str]:
-    """Resolve top-level module string constants and imported contract constants."""
+    """Resolve top-level module string constants and trusted contract imports."""
     constants: dict[str, str] = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom):
-            mod = stmt.module or ""
-            if mod == "backend.agent.contracts.device_return" or mod.endswith(
-                ".contracts.device_return"
-            ):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                constants.pop(bound, None)
+        elif isinstance(stmt, ast.ImportFrom):
+            is_trusted_contract = (
+                stmt.level == 0
+                and stmt.module == "backend.agent.contracts.device_return"
+            )
+            if is_trusted_contract:
                 for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
                     if alias.name in contract_constants:
-                        bound = alias.asname or alias.name
                         constants[bound] = contract_constants[alias.name]
+                    else:
+                        constants.pop(bound, None)
+            else:
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        constants.clear()
+                    else:
+                        bound = alias.asname or alias.name
+                        constants.pop(bound, None)
         elif isinstance(stmt, ast.Assign):
             if (
                 len(stmt.targets) == 1
@@ -189,6 +206,11 @@ def _module_string_constants(
                     constants[target_id] = stmt.value.value
                 else:
                     constants.pop(target_id, None)
+            else:
+                for target in stmt.targets:
+                    for node in ast.walk(target):
+                        if isinstance(node, ast.Name):
+                            constants.pop(node.id, None)
         elif isinstance(stmt, ast.AnnAssign):
             if isinstance(stmt.target, ast.Name):
                 target_id = stmt.target.id
@@ -576,6 +598,49 @@ def test_r2_unresolved_dynamic_expression_fail_closed(tmp_path: Path) -> None:
     sample.write_text(
         "def bad_dynamic():\n"
         "    return DeviceReturnDebt(family=get_dynamic_family())\n",
+        encoding="utf-8",
+    )
+    count, violations = scan_debt_write_call_sites(
+        [sample],
+        repo_root=tmp_path,
+        known_families=dr_contract.OBLIGATION_FAMILIES,
+    )
+    assert count == 1
+    assert len(violations) == 1
+    assert "fail-closed" in violations[0]
+
+
+def test_r2a_suffix_spoofed_contract_import_rejected(tmp_path: Path) -> None:
+    """R2 反例 A: 伪造同后缀外部模块导入常量不得误信为共享契约 → G4 必红。"""
+    sample = tmp_path / "backend" / "services" / "bad_suffix_import.py"
+    sample.parent.mkdir(parents=True)
+    sample.write_text(
+        "from backend.services.review_fixture.contracts.device_return import (\n"
+        "    FLASH_INTEGRITY_FAMILY,\n"
+        ")\n"
+        "def bad_call(db):\n"
+        "    return _upsert_open_debt_sync(db, family=FLASH_INTEGRITY_FAMILY)\n",
+        encoding="utf-8",
+    )
+    count, violations = scan_debt_write_call_sites(
+        [sample],
+        repo_root=tmp_path,
+        known_families=dr_contract.OBLIGATION_FAMILIES,
+    )
+    assert count == 1
+    assert len(violations) == 1
+    assert "fail-closed" in violations[0]
+
+
+def test_r2b_overwritten_contract_alias_by_untrusted_import_rejected(tmp_path: Path) -> None:
+    """R2 反例 B: 先合法导入共享契约常量，随后被外部普通模块同名导入覆盖 → G4 必红。"""
+    sample = tmp_path / "backend" / "services" / "bad_shadowed_import.py"
+    sample.parent.mkdir(parents=True)
+    sample.write_text(
+        "from backend.agent.contracts.device_return import FLASH_INTEGRITY_FAMILY\n"
+        "from backend.services.other_mod import FLASH_INTEGRITY_FAMILY\n"
+        "def bad_call(db):\n"
+        "    return _upsert_open_debt_sync(db, family=FLASH_INTEGRITY_FAMILY)\n",
         encoding="utf-8",
     )
     count, violations = scan_debt_write_call_sites(
