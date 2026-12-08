@@ -493,6 +493,21 @@ export interface BulkSkipOobeResult {
   results: BulkSkipOobeResultItem[];
 }
 
+/** `POST /devices/bulk-shutdown` — 批量快捷设备关机（`adb shell setprop sys.powerctl shutdown`）。 */
+export interface BulkShutdownResultItem {
+  device_id: number;
+  serial: string;
+  status: 'ok' | 'failed' | 'skipped';
+  error?: string | null;
+}
+
+export interface BulkShutdownResult {
+  ok: number;
+  failed: number;
+  skipped: number;
+  results: BulkShutdownResultItem[];
+}
+
 /** `POST /devices/bulk-silence` — 批量静音 / 取消静音（复用脚本库 device_silence）。 */
 export interface BulkSilenceResultItem {
   device_id: number;
@@ -658,6 +673,7 @@ export type DeviceBulkPreviewAction =
   | 'assign_project'
   | 'swipe_trail'
   | 'skip_oobe'
+  | 'shutdown'
   | 'silence'
   | 'retire'
   | 'unretire'

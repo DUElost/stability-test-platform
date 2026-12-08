@@ -790,6 +790,19 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "BulkSkipOobeResultItem",
     ),
+    # 设备页批量快捷设备关机响应（键集与后端 Out 逐名一致）。
+    (
+        "backend/api/schemas/device.py",
+        "BulkShutdownOut",
+        "frontend/src/utils/api/types.ts",
+        "BulkShutdownResult",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "BulkShutdownDeviceResult",
+        "frontend/src/utils/api/types.ts",
+        "BulkShutdownResultItem",
+    ),
     # 设备页批量静音 / 取消静音响应（复用脚本库 device_silence；键集与后端 Out 逐名一致）。
     (
         "backend/api/schemas/device.py",

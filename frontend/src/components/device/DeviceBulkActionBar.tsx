@@ -8,6 +8,7 @@ import {
   FolderKanban,
   MoreHorizontal,
   Pointer,
+  Power,
   SkipForward,
   Tags,
   Usb,
@@ -46,6 +47,9 @@ interface DeviceBulkActionBarProps {
   /** admin：批量快捷跳过 OOBE（复用脚本库 oobe_skip） */
   canSkipOobe?: boolean;
   skipOobePending?: boolean;
+  /** admin：批量快捷设备关机（setprop sys.powerctl shutdown） */
+  canShutdown?: boolean;
+  shutdownPending?: boolean;
   /** admin：批量静音 / 取消静音（复用脚本库 device_silence） */
   canSilence?: boolean;
   silencePending?: boolean;
@@ -62,6 +66,7 @@ interface DeviceBulkActionBarProps {
   onSwipeTrailOn?: () => void;
   onSwipeTrailOff?: () => void;
   onSkipOobe?: () => void;
+  onShutdown?: () => void;
   onSilenceOn?: () => void;
   onSilenceOff?: () => void;
   onUsbNetEnable?: () => void;
@@ -76,7 +81,7 @@ interface DeviceBulkActionBarProps {
 /**
  * 设备批量操作条（#4117 U2-1a 收敛）：
  * 主区保留 3 个高频动作（批量标签 / 归入项目 / 导出 CSV），
- * 复制序列号、滑动留痕、快捷跳过OOBE 与退役/解除退役收拢至「更多操作」DropdownMenu，
+ * 复制序列号、滑动留痕、快捷跳过OOBE、快捷设备关机与退役/解除退役收拢至「更多操作」DropdownMenu，
  * 避免平铺按钮在 1280×800 折行撑高底栏。
  */
 export default function DeviceBulkActionBar({
@@ -95,6 +100,8 @@ export default function DeviceBulkActionBar({
   swipeTrailPending = false,
   canSkipOobe = false,
   skipOobePending = false,
+  canShutdown = false,
+  shutdownPending = false,
   canSilence = false,
   silencePending = false,
   canUsbNet = false,
@@ -108,6 +115,7 @@ export default function DeviceBulkActionBar({
   onSwipeTrailOn = () => {},
   onSwipeTrailOff = () => {},
   onSkipOobe = () => {},
+  onShutdown = () => {},
   onSilenceOn = () => {},
   onSilenceOff = () => {},
   onUsbNetEnable = () => {},
@@ -307,9 +315,24 @@ export default function DeviceBulkActionBar({
                 </>
               )}
 
-              {canSilence && (
+              {canShutdown && (
                 <>
                   {!canSwipeTrail && !canSkipOobe && <DropdownMenuSeparator />}
+                  <DropdownMenuItem
+                    data-testid="device-bulk-shutdown"
+                    disabled={shutdownPending || writeLimitExceeded}
+                    onSelect={onShutdown}
+                    className="gap-2 text-xs"
+                  >
+                    <Power className="h-3.5 w-3.5 text-muted-foreground" />
+                    {shutdownPending ? '关机中…' : '快捷设备关机'}
+                  </DropdownMenuItem>
+                </>
+              )}
+
+              {canSilence && (
+                <>
+                  {(canSwipeTrail || canSkipOobe || canShutdown) && <DropdownMenuSeparator />}
                   <DropdownMenuItem
                     data-testid="device-bulk-silence-on"
                     disabled={silencePending || writeLimitExceeded}
