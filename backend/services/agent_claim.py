@@ -38,7 +38,10 @@ from backend.services.network_grant import (
     UsbnetGrantError,
     sign_usbnet_grant,
 )
-from backend.services.network_supply import resolve_device_usb_devpath
+from backend.services.network_supply import (
+    host_supports_usbnet_async,
+    resolve_device_usb_devpath,
+)
 from backend.services.plan_dispatcher_core import (
     analyze_lifecycle_network_requirements,
     apply_dispatch_host_watcher_admin_state_to_policy,
@@ -219,6 +222,12 @@ async def _sign_usbnet_session_payload(
     usb_devpath: Optional[str] = net_session.usb_devpath
 
     if net_session.resource_type == "usb_net":
+        if not await host_supports_usbnet_async(db, host_row):
+            logger.warning(
+                "claim_blocked_usbnet_policy_disabled host=%s job=%s session=%s source=%s reused_manual=%s",
+                host_row.id, job_id, net_session.id, net_session.source, reused_manual,
+            )
+            raise LockAcquireFailed()
         device = await db.get(Device, device_id)
         if device is None:
             raise LockAcquireFailed()
@@ -591,6 +600,40 @@ async def _recover_unconfirmed_claims(
                     )
                     continue
 
+                net_sess = (await db.execute(
+                    select(DeviceNetworkSession)
+                    .where(
+                        DeviceNetworkSession.job_instance_id == job.id,
+                        DeviceNetworkSession.status == "PROVISIONING",
+                    )
+                    .with_for_update()
+                )).scalars().first()
+                lifecycle = (job.pipeline_def or {}).get("lifecycle") or {}
+                manual_sess = (
+                    await _find_reusable_manual_usbnet_session(
+                        db, device_id=device.id, lifecycle=lifecycle,
+                    )
+                    if net_sess is None and lifecycle_has_setup_network(lifecycle)
+                    else None
+                )
+                needs_usbnet_sign = (
+                    (net_sess is not None and net_sess.resource_type == "usb_net")
+                    or (manual_sess is not None and manual_sess.resource_type == "usb_net")
+                )
+                if needs_usbnet_sign and not await host_supports_usbnet_async(db, host_row):
+                    await handle_job_lease_release(
+                        db, device_id=job.device_id, job_id=job.id, job=job,
+                    )
+                    JobStateMachine.transition(job, JobStatus.UNKNOWN, "claim_unconfirmed")
+                    job.ended_at = lock_now
+                    active_lane_ids.discard(job.id)
+                    db_mutated = True
+                    logger.warning(
+                        "claim_unconfirmed_usbnet_policy_disabled_released host=%s job=%s device=%s",
+                        host_id, job.id, job.device_id,
+                    )
+                    continue
+
                 if job.device_id in claimed_device_ids:
                     continue
                 if is_flash_lane:
@@ -622,14 +665,6 @@ async def _recover_unconfirmed_claims(
                 lease.expires_at = lock_now + timedelta(seconds=_DEFAULT_LEASE_SECONDS)
                 job.started_at = lock_now
 
-                net_sess = (await db.execute(
-                    select(DeviceNetworkSession)
-                    .where(
-                        DeviceNetworkSession.job_instance_id == job.id,
-                        DeviceNetworkSession.status == "PROVISIONING",
-                    )
-                    .with_for_update()
-                )).scalars().first()
                 if net_sess is not None:
                     redeliver_net, net_devpath = await _sign_usbnet_session_payload(
                         db,
@@ -645,24 +680,18 @@ async def _recover_unconfirmed_claims(
                     net_sess.updated_at = lock_now
                     if network_session_out is not None:
                         network_session_out[job.id] = redeliver_net
-                elif lifecycle_has_setup_network((job.pipeline_def or {}).get("lifecycle") or {}):
-                    manual_sess = await _find_reusable_manual_usbnet_session(
+                elif manual_sess is not None:
+                    redeliver_net, _ = await _sign_usbnet_session_payload(
                         db,
+                        net_session=manual_sess,
+                        grant_generation=int(manual_sess.generation),
+                        host_row=host_row,
                         device_id=device.id,
-                        lifecycle=(job.pipeline_def or {}).get("lifecycle") or {},
+                        job_id=job.id,
+                        reused_manual=True,
                     )
-                    if manual_sess is not None:
-                        redeliver_net, _ = await _sign_usbnet_session_payload(
-                            db,
-                            net_session=manual_sess,
-                            grant_generation=int(manual_sess.generation),
-                            host_row=host_row,
-                            device_id=device.id,
-                            job_id=job.id,
-                            reused_manual=True,
-                        )
-                        if network_session_out is not None:
-                            network_session_out[job.id] = redeliver_net
+                    if network_session_out is not None:
+                        network_session_out[job.id] = redeliver_net
 
                 fencing_token_map[job.id] = lease.fencing_token
                 redelivered.append(job)

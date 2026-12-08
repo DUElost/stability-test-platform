@@ -16,14 +16,16 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.models.host import Host
+from backend.models.host import Host, HostCapabilityPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,183 @@ def release_maintenance_window(db: Session, host_id: str, holder: str) -> None:
     row.maintenance_until = None
     row.maintenance_holder = ""
     db.commit()
+
+
+def renew_maintenance_window(
+    db: Session,
+    host_id: str,
+    holder: str,
+    ttl_seconds: Optional[int] = None,
+    *,
+    now: Optional[datetime] = None,
+) -> bool:
+    """延长当前 holder 持有的维护窗口截止时间（B17-U1 / ADR-0071 §2.2）。
+
+    仅在 ``row.maintenance_holder == holder`` 且当前窗口尚未被清空/接管时续期，
+    防止异步长耗时安装/清理/回退跨过静态 900s TTL 提前恢复任务认领。
+    """
+    if not holder:
+        return False
+    row = db.execute(
+        select(Host).where(Host.id == host_id).with_for_update().execution_options(populate_existing=True)
+    ).scalars().first()
+    if row is None or row.maintenance_holder != holder or row.maintenance_until is None:
+        return False
+    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    if not in_maintenance_window(row.maintenance_until, now=now_utc):
+        return False
+    effective_ttl = max(1, min(int(ttl_seconds or _ttl()), _MAX_TTL_SECONDS))
+    row.maintenance_until = now_utc + timedelta(seconds=effective_ttl)
+    db.commit()
+    return True
+
+
+def reconcile_orphan_maintenance_window(
+    db: Session,
+    host_id: str,
+    expected_holder: str,
+    *,
+    reason: str = "control_plane_restart_orphan",
+) -> bool:
+    """控制面崩溃恢复或孤儿清扫路径在释放前先标记未确认能力再凭 matching holder 释放。"""
+    if not expected_holder:
+        return False
+    row = db.execute(
+        select(Host).where(Host.id == host_id).with_for_update().execution_options(populate_existing=True)
+    ).scalars().first()
+    if row is None or row.maintenance_holder != expected_holder:
+        return False
+
+    in_progress_policies = (
+        db.execute(
+            select(HostCapabilityPolicy)
+            .where(
+                HostCapabilityPolicy.host_id == host_id,
+                HostCapabilityPolicy.convergence_stage == "in_progress",
+            )
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    now_utc = datetime.now(timezone.utc)
+    for pol in in_progress_policies:
+        pol.convergence_stage = "pending_verify"
+        pol.last_error = reason[:500]
+        pol.updated_at = now_utc
+
+    row.maintenance_until = None
+    row.maintenance_holder = ""
+    db.commit()
+    return True
+
+
+class MaintenanceWindowLeaseKeeper:
+    """后台按低于 TTL 的周期为 RunConsole / 长耗时收敛续期维护窗口（B17-U1）。"""
+
+    def __init__(
+        self,
+        *,
+        host_id: str,
+        holder: str,
+        session_factory: Callable[[], Session],
+        ttl_seconds: Optional[int] = None,
+        interval_seconds: Optional[float] = None,
+        max_duration_seconds: float = float(_MAX_TTL_SECONDS),
+        max_renewals: int = 200,
+    ) -> None:
+        self.host_id = host_id
+        self.holder = holder
+        self._session_factory = session_factory
+        self._ttl_seconds = ttl_seconds or _ttl()
+        default_interval = max(5.0, min(60.0, float(self._ttl_seconds) / 3.0))
+        self._interval_seconds = max(0.05, float(interval_seconds or default_interval))
+        self._max_duration_seconds = max(self._interval_seconds, float(max_duration_seconds))
+        self._max_renewals = max(1, int(max_renewals))
+        self._stop_event = threading.Event()
+        self._started_at: Optional[float] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "MaintenanceWindowLeaseKeeper":
+        self._started_at = time.monotonic()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"maint-renew-{self.host_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _run_loop(self) -> None:
+        renewals = 0
+        while renewals < self._max_renewals:
+            if self._stop_event.wait(self._interval_seconds):
+                return
+            if (
+                self._started_at is not None
+                and (time.monotonic() - self._started_at) >= self._max_duration_seconds
+            ):
+                logger.warning(
+                    "host_maintenance_lease_max_duration_reached host=%s holder=%s",
+                    self.host_id,
+                    self.holder,
+                )
+                return
+            renewals += 1
+            db: Optional[Session] = None
+            try:
+                db = self._session_factory()
+                renewed = renew_maintenance_window(
+                    db,
+                    self.host_id,
+                    self.holder,
+                    ttl_seconds=self._ttl_seconds,
+                )
+                if not renewed:
+                    return
+            except Exception:
+                logger.warning(
+                    "host_maintenance_renew_failed host=%s holder=%s",
+                    self.host_id,
+                    self.holder,
+                    exc_info=True,
+                )
+                if db is not None:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+            finally:
+                if db is not None:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+
+
+def start_maintenance_lease_keeper(
+    *,
+    host_id: str,
+    holder: str,
+    session_factory: Callable[[], Session],
+    ttl_seconds: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+    max_duration_seconds: float = float(_MAX_TTL_SECONDS),
+) -> MaintenanceWindowLeaseKeeper:
+    """Create and start a periodic maintenance window lease keeper."""
+    return MaintenanceWindowLeaseKeeper(
+        host_id=host_id,
+        holder=holder,
+        session_factory=session_factory,
+        ttl_seconds=ttl_seconds,
+        interval_seconds=interval_seconds,
+        max_duration_seconds=max_duration_seconds,
+    ).start()
 
 
 @contextmanager

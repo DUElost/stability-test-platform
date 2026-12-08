@@ -1,0 +1,777 @@
+"""B17-U1 PG & RunConsole regression tests (#4392 / ADR-0071).
+
+Covers:
+1. Maintenance window periodic renewal, cross-TTL lease keeper, Agent renew endpoint,
+   and orphan restart reconciliation.
+2. RunConsole cancel()/on_complete() ordering: status & run_key stay active until
+   cleanup/rollback completes and maintenance gate is ready to release.
+3. Full-entry host_upgrade_gate protection against active source="manual"/"device"
+   network sessions across install, flash-prereqs/ensure, hot-update (including
+   abort_running_jobs=True BEFORE job abort), and precheck/sync.py.
+4. Immediate DB HostCapabilityPolicy ("disabled" / "unconfigured") enforcement
+   even with stale Host.agent_capabilities=["usb_net"]: blocks manual supply,
+   PlanRun allocation & reused_manual, _bind_network_session_on_claim,
+   _recover_unconfirmed_claims, and PROVISIONING manual/device grant renewal,
+   while preserving in-flight RUNNING source="job" & ACTIVE manual sessions AND
+   never blocking unrelated non-usb_net JobInstances.
+5. Maintenance window mutual exclusion for device_usbnet_bulk enable/disable and
+   manual usb_net reservation; Host deletion cascading cleanly to policy rows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from backend.core.agent_secret import get_agent_secret
+from backend.core.database import AsyncSessionLocal, SessionLocal, async_engine
+from backend.core.settings.network_supply import reset_network_supply_settings_cache
+from backend.models.device_lease import DeviceLease
+from backend.models.enums import (
+    DeviceStatus,
+    HostStatus,
+    JobStatus,
+    LeaseStatus,
+    LeaseType,
+    PlanRunStatus,
+)
+from backend.models.host import Device, Host, HostCapabilityPolicy
+from backend.models.job import JobInstance
+from backend.models.network_session import DeviceNetworkSession
+from backend.models.plan import Plan
+from backend.models.plan_run import PlanRun, PlanRunHost
+from backend.models.script import Script
+from backend.services.agent_claim import ClaimRequest, claim_agent_jobs
+from backend.services.device_usbnet_bulk import bulk_manage_device_usbnet
+from backend.services.errors import Conflict
+from backend.services.host_maintenance import (
+    acquire_maintenance_window,
+    in_maintenance_window,
+    reconcile_orphan_maintenance_window,
+    renew_maintenance_window,
+    start_maintenance_lease_keeper,
+)
+from backend.services.host_upgrade_gate import (
+    HostHasActiveManualNetworkSessionError,
+    begin_host_upgrade,
+    end_host_upgrade,
+    wrap_runconsole_with_upgrade_gate,
+)
+from backend.services.network_supply import (
+    host_supports_usbnet,
+    renew_usbnet_grant_sync,
+    reserve_manual_usbnet_session_sync,
+)
+from backend.services.plan_dispatcher_sync import AllocationError, materialize_jobs_and_allocations
+from backend.services.precheck.sync import sync_host_via_hot_update
+from backend.services.run_console import RunConsole, RunKeyBusyError
+
+
+@pytest.fixture()
+def ed25519_keypair(monkeypatch):
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    monkeypatch.setenv("STP_USBNET_GRANT_SIGNING_KEY", priv_pem)
+    monkeypatch.setenv("STP_USBNET_GRANT_TTL_SECONDS", "900")
+    reset_network_supply_settings_cache()
+    yield
+    reset_network_supply_settings_cache()
+
+
+def _seed_host_device(
+    db,
+    *,
+    host_id: str,
+    serial: str,
+    policy_state: str | None = "enabled",
+    usb_devpath: str = "1-2.1",
+) -> tuple[Host, Device]:
+    now = datetime.now(timezone.utc)
+    host = Host(
+        id=host_id,
+        name=host_id,
+        hostname=host_id,
+        ip=f"10.217.{(abs(hash(host_id)) // 200) % 200}.{(abs(hash(host_id)) % 200) + 10}",
+        status=HostStatus.ONLINE.value,
+        last_heartbeat=now,
+        last_agent_instance_id=f"inst-{host_id}",
+        agent_capabilities=["usb_net"],
+        usbnet_max_devices=4,
+    )
+    db.add(host)
+    db.flush()
+    if policy_state is not None:
+        db.add(
+            HostCapabilityPolicy(
+                host_id=host.id,
+                capability_id="usb_net",
+                target_state=policy_state,
+                convergence_stage="ready" if policy_state == "enabled" else policy_state,
+            )
+        )
+        db.flush()
+    dev = Device(
+        serial=serial,
+        host_id=host.id,
+        status=DeviceStatus.ONLINE.value,
+        adb_connected=True,
+        adb_state="device",
+        extra={"usb_devpath": usb_devpath},
+    )
+    db.add(dev)
+    db.flush()
+    return host, dev
+
+
+def _seed_manual_session(
+    db,
+    *,
+    host: Host,
+    device: Device,
+    source: str = "manual",
+    status: str = "ACTIVE",
+    resource_type: str = "usb_net",
+    generation: int = 1,
+) -> DeviceNetworkSession:
+    now = datetime.now(timezone.utc)
+    sess = DeviceNetworkSession(
+        device_id=device.id,
+        host_id=host.id,
+        resource_pool_id=None if resource_type == "usb_net" else 1,
+        resource_type=resource_type,
+        egress="direct",
+        source=source,
+        plan_run_id=None,
+        job_instance_id=None,
+        lease_id=None,
+        generation=generation,
+        status=status,
+        usb_devpath="1-2.1" if resource_type == "usb_net" else None,
+        expires_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(sess)
+    db.flush()
+    return sess
+
+
+def _run_claim_sync(host_id: str) -> list:
+    async def _claim():
+        try:
+            async with AsyncSessionLocal() as adb:
+                return await claim_agent_jobs(
+                    adb,
+                    ClaimRequest(
+                        host_id=host_id,
+                        agent_instance_id=f"agent-{host_id}",
+                        capacity=10,
+                        active_job_ids=[],
+                    ),
+                )
+        finally:
+            await async_engine.dispose()
+
+    return asyncio.run(_claim())
+
+
+# ── 1. Maintenance Window Renewal, Keeper, Agent API & Orphan Reconcile ────
+
+
+def test_maintenance_window_renewal_and_keeper_extends_beyond_ttl(db_session, sample_host):
+    now = datetime.now(timezone.utc)
+    assert acquire_maintenance_window(db_session, sample_host.id, holder="h-keep", ttl_seconds=10)
+    db_session.refresh(sample_host)
+    first_until = sample_host.maintenance_until
+    assert first_until is not None
+
+    # Wrong holder never extends
+    assert renew_maintenance_window(
+        db_session, sample_host.id, "wrong-holder", ttl_seconds=60, now=now + timedelta(milliseconds=200),
+    ) is False
+    db_session.refresh(sample_host)
+    assert sample_host.maintenance_until == first_until
+
+    keeper = start_maintenance_lease_keeper(
+        host_id=sample_host.id,
+        holder="h-keep",
+        session_factory=SessionLocal,
+        ttl_seconds=60,
+        interval_seconds=0.05,
+    )
+    try:
+        deadline = time.time() + 3.0
+        extended = False
+        while time.time() < deadline:
+            db_session.rollback()
+            db_session.expire_all()
+            h = db_session.get(Host, sample_host.id)
+            if h and h.maintenance_until and h.maintenance_until > first_until + timedelta(seconds=10):
+                extended = True
+                break
+            time.sleep(0.05)
+        assert extended, "MaintenanceWindowLeaseKeeper should extend maintenance_until"
+    finally:
+        keeper.stop()
+        end_host_upgrade(db_session, sample_host.id, "h-keep")
+
+
+def test_agent_upgrade_gate_renew_endpoint(client, db_session, sample_host):
+    headers = {"X-Agent-Secret": get_agent_secret()}
+    assert acquire_maintenance_window(db_session, sample_host.id, holder="ansible-1", ttl_seconds=30)
+    db_session.refresh(sample_host)
+    initial_until = sample_host.maintenance_until
+    assert initial_until is not None
+
+    bad_resp = client.post(
+        f"/api/v1/agent/hosts/{sample_host.id}/upgrade-gate/renew",
+        json={"holder": "other-holder", "ttl_seconds": 300},
+        headers=headers,
+    )
+    assert bad_resp.status_code == 409
+
+    ok_resp = client.post(
+        f"/api/v1/agent/hosts/{sample_host.id}/upgrade-gate/renew",
+        json={"holder": "ansible-1", "ttl_seconds": 300},
+        headers=headers,
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()["data"]
+    assert body["renewed"] is True
+    db_session.refresh(sample_host)
+    assert sample_host.maintenance_until > initial_until
+
+    end_host_upgrade(db_session, sample_host.id, "ansible-1")
+
+
+def test_reconcile_orphan_maintenance_window_marks_pending_verify(db_session, sample_host):
+    pol = HostCapabilityPolicy(
+        host_id=sample_host.id,
+        capability_id="usb_net",
+        target_state="enabled",
+        convergence_stage="in_progress",
+    )
+    db_session.add(pol)
+    db_session.commit()
+    assert acquire_maintenance_window(db_session, sample_host.id, holder="orphan:1", ttl_seconds=120)
+
+    # Holder mismatch must not disturb window or policy
+    assert reconcile_orphan_maintenance_window(db_session, sample_host.id, "other") is False
+    db_session.refresh(sample_host)
+    db_session.refresh(pol)
+    assert in_maintenance_window(sample_host.maintenance_until)
+    assert pol.convergence_stage == "in_progress"
+
+    assert reconcile_orphan_maintenance_window(db_session, sample_host.id, "orphan:1") is True
+    db_session.refresh(sample_host)
+    db_session.refresh(pol)
+    assert not in_maintenance_window(sample_host.maintenance_until)
+    assert pol.convergence_stage == "pending_verify"
+    assert pol.last_error == "control_plane_restart_orphan"
+
+
+# ── 2. RunConsole cancel() & _finalize() Ordering ──────────────────────────
+
+
+def test_run_console_cancel_waits_for_on_complete_before_terminal_and_key_release(tmp_path):
+    RunConsole._reset_for_tests()
+    events: list[tuple] = []
+    cleanup_entered = threading.Event()
+    cleanup_allow_exit = threading.Event()
+    cleanup_order: list[str] = []
+
+    rc = RunConsole.instance().configure(
+        log_root=str(tmp_path / "rc"),
+        cancel_grace_seconds=0.5,
+        emit=lambda ev, data, room: events.append((ev, data, room)),
+    )
+
+    def slow_cleanup(_run):
+        cleanup_entered.set()
+        assert cleanup_allow_exit.wait(timeout=5.0)
+        cleanup_order.append("cleaned")
+
+    try:
+        run_id = rc.start(
+            run_key="b17-cancel-order",
+            cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+            label="cancel-order",
+            on_complete=slow_cleanup,
+        )
+        assert rc.cancel(run_id) is True
+        assert cleanup_entered.wait(timeout=5.0), "on_complete should begin after process terminates"
+
+        # BEFORE on_complete returns: status MUST still be RUNNING, run_key STILL locked, no terminal status event
+        mid_status = rc.status(run_id)
+        assert mid_status is not None and mid_status["status"] == "RUNNING"
+        with pytest.raises(RunKeyBusyError):
+            rc.start(run_key="b17-cancel-order", cmd=[sys.executable, "-c", "print(1)"], label="dup")
+        assert not any(
+            ev == "console_status" and data.get("status") == "CANCELED"
+            for ev, data, _ in events
+        )
+
+        # Unblock cleanup -> terminal status & key release happen cleanly AFTER on_complete
+        cleanup_allow_exit.set()
+        deadline = time.time() + 5.0
+        final_status = None
+        while time.time() < deadline:
+            st = rc.status(run_id)
+            if st and st["status"] == "CANCELED":
+                final_status = st
+                break
+            time.sleep(0.02)
+        assert final_status is not None
+        assert cleanup_order == ["cleaned"]
+        run_id2 = rc.start(
+            run_key="b17-cancel-order",
+            cmd=[sys.executable, "-c", "print('ok')"],
+            label="after",
+        )
+        assert run_id2 != run_id
+    finally:
+        cleanup_allow_exit.set()
+        RunConsole._reset_for_tests()
+
+
+def test_wrap_runconsole_with_upgrade_gate_releases_only_after_inner_callback(db_session, sample_host):
+    holder = "wrap:test:1"
+    acquire_maintenance_window(db_session, sample_host.id, holder=holder, ttl_seconds=60)
+    observed_in_window: list[bool] = []
+
+    def inner(_run):
+        with SessionLocal() as s:
+            h = s.get(Host, sample_host.id)
+            observed_in_window.append(in_maintenance_window(h.maintenance_until if h else None))
+
+    wrapped, _abort = wrap_runconsole_with_upgrade_gate(
+        sample_host.id,
+        holder,
+        inner,
+        session_factory=SessionLocal,
+    )
+    wrapped(object())
+    assert observed_in_window == [True], "gate must remain held while inner on_complete runs"
+    db_session.expire_all()
+    assert not in_maintenance_window(db_session.get(Host, sample_host.id).maintenance_until)
+
+
+# ── 3. Full-Entry Gate & Manual Session Protection ─────────────────────────
+
+
+def test_begin_host_upgrade_abort_true_checks_manual_session_before_aborting_jobs(
+    db_session, sample_host, sample_device, sample_running_job
+):
+    _seed_manual_session(db_session, host=sample_host, device=sample_device, source="manual", status="ACTIVE")
+    db_session.commit()
+
+    with pytest.raises(HostHasActiveManualNetworkSessionError):
+        begin_host_upgrade(
+            db_session,
+            sample_host.id,
+            holder="hot:abort-manual",
+            abort_running_jobs=True,
+        )
+
+    db_session.refresh(sample_running_job)
+    assert sample_running_job.status == JobStatus.RUNNING.value, "running job must NOT be aborted"
+    db_session.refresh(sample_host)
+    assert not in_maintenance_window(sample_host.maintenance_until)
+
+
+def test_install_and_flash_prereqs_block_manual_sessions_and_hold_gate(
+    client, admin_headers, db_session, sample_host, sample_device, monkeypatch
+):
+    monkeypatch.setenv("STP_AGENT_INSTALL_API_URL", "http://127.0.0.1:8000")
+    _seed_manual_session(db_session, host=sample_host, device=sample_device, source="manual", status="PROVISIONING")
+    db_session.commit()
+
+    with patch("shutil.which", return_value="/usr/bin/ansible-playbook"):
+        r_inst = client.post(
+            f"/api/v1/hosts/{sample_host.id}/install",
+            headers=admin_headers,
+        )
+        r_flash = client.post(f"/api/v1/hosts/{sample_host.id}/flash-prereqs/ensure", headers=admin_headers)
+    assert r_inst.status_code == 409
+    assert r_flash.status_code == 409
+    assert r_inst.json()["detail"]["code"] == "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+    assert r_flash.json()["detail"]["code"] == "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+
+    # Release session -> launch succeeds and passes gate_holder; busy/error releases gate
+    db_session.query(DeviceNetworkSession).filter_by(device_id=sample_device.id).update({"status": "RELEASED"})
+    db_session.commit()
+
+    captured_holders: list[str | None] = []
+
+    def fake_flash_start(host_id, *, initiated_by=None, gate_holder=None):
+        captured_holders.append(gate_holder)
+        return {"ok": False, "message": "prepare failed"}
+
+    with patch("shutil.which", return_value="/usr/bin/ansible-playbook"), patch(
+        "backend.api.routes.hosts.start_ensure_flash_prereqs_runconsole",
+        side_effect=fake_flash_start,
+    ):
+        r_fail = client.post(f"/api/v1/hosts/{sample_host.id}/flash-prereqs/ensure", headers=admin_headers)
+    assert r_fail.status_code == 400
+    assert len(captured_holders) == 1 and captured_holders[0]
+    db_session.refresh(sample_host)
+    assert not in_maintenance_window(sample_host.maintenance_until)
+
+
+def test_precheck_sync_blocks_active_job_and_manual_network_session(db_session, sample_host, sample_device):
+    _seed_manual_session(db_session, host=sample_host, device=sample_device, source="manual", status="ACTIVE")
+    db_session.commit()
+
+    with patch(
+        "backend.services.precheck.sync.resolve_host_ssh_credentials",
+        return_value=(type("Creds", (), {"user": "u", "password": "p", "key_path": "", "known_hosts_path": ""})(), False),
+    ), patch("backend.services.precheck.sync.execute_hot_update") as hot_mock:
+        ok_sync, err = sync_host_via_hot_update(sample_host.id, db_session)
+
+    assert ok_sync is False
+    assert err == "host_has_active_manual_network_sessions"
+    hot_mock.assert_not_called()
+    db_session.refresh(sample_host)
+    assert not in_maintenance_window(sample_host.maintenance_until)
+
+
+# ── 4. Immediate DB Policy Enforcement & Normal Job Isolation ──────────────
+
+
+@pytest.mark.parametrize("policy_state", ["disabled", "unconfigured", None])
+def test_non_enabled_usbnet_policy_blocks_all_new_usbnet_but_allows_normal_jobs(
+    db_session, ed25519_keypair, policy_state
+):
+    host, dev = _seed_host_device(
+        db_session,
+        host_id=f"h-pol-{policy_state or 'missing'}",
+        serial=f"SN-POL-{policy_state or 'missing'}",
+        policy_state=policy_state,
+    )
+    dev_normal = Device(
+        serial=f"SN-NORM-{policy_state or 'missing'}",
+        host_id=host.id,
+        status=DeviceStatus.ONLINE.value,
+        adb_connected=True,
+        adb_state="device",
+    )
+    db_session.add(dev_normal)
+    db_session.commit()
+
+    assert host_supports_usbnet(host, db=db_session) is False
+
+    # 1) Manual reserve rejected even though heartbeat says ["usb_net"]
+    with pytest.raises(Exception) as excinfo:
+        reserve_manual_usbnet_session_sync(db_session, device_id=dev.id, admin_username="ops")
+    assert "HOST_USBNET_UNSUPPORTED" in str(excinfo.value)
+
+    # 2) Existing ACTIVE manual session cannot be reused by PlanRun dispatch OR agent_claim
+    manual_active = _seed_manual_session(db_session, host=host, device=dev, source="manual", status="ACTIVE")
+    plan = Plan(name=f"p-usb-{policy_state}")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.RUNNING.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    lifecycle_usb = {
+        "init": [
+            {
+                "id": "net1",
+                "action": "script:setup_network",
+                "params": {"resource_type": "usb_net", "egress": "direct", "required": True},
+            }
+        ],
+        "run": [],
+        "finally": [],
+    }
+    with pytest.raises(AllocationError):
+        materialize_jobs_and_allocations(
+            db_session, pr, lifecycle_usb, [dev.id], {dev.id: host.id},
+        )
+
+    # 3) _bind_network_session_on_claim blocks both manual_sess reuse AND RESERVED job session
+    job_manual_reuse = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=host.id,
+        device_id=dev.id,
+        status=JobStatus.PENDING.value,
+        pipeline_def={"lifecycle": lifecycle_usb},
+    )
+    db_session.add(job_manual_reuse)
+    # Also a normal non-usb_net job on dev_normal MUST be claimed cleanly!
+    normal_plan_run = PlanRun(plan_id=plan.id, status=PlanRunStatus.RUNNING.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(normal_plan_run)
+    db_session.flush()
+    normal_job = JobInstance(
+        plan_run_id=normal_plan_run.id,
+        plan_id=plan.id,
+        host_id=host.id,
+        device_id=dev_normal.id,
+        status=JobStatus.PENDING.value,
+        pipeline_def={"lifecycle": {"init": [], "run": [{"id": "r1", "action": "script:noop", "params": {}}], "finally": []}},
+    )
+    db_session.add(normal_job)
+    db_session.commit()
+
+    claimed_jobs = _run_claim_sync(host.id)
+    claimed_ids = {j.id for j in claimed_jobs}
+    assert normal_job.id in claimed_ids, "normal offline job must NOT be blocked by usb_net policy"
+    assert job_manual_reuse.id not in claimed_ids, "usb_net manual reuse must be blocked"
+
+    # Also test RESERVED job session blocking
+    db_session.expire_all()
+    manual_active = db_session.get(DeviceNetworkSession, manual_active.id)
+    manual_active.status = "RELEASED"
+    reserved_sess = DeviceNetworkSession(
+        device_id=dev.id,
+        host_id=host.id,
+        resource_pool_id=None,
+        resource_type="usb_net",
+        egress="direct",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_manual_reuse.id,
+        lease_id=None,
+        generation=None,
+        status="RESERVED",
+        usb_devpath="1-2.1",
+    )
+    db_session.add(reserved_sess)
+    db_session.commit()
+    claimed_jobs2 = _run_claim_sync(host.id)
+    assert job_manual_reuse.id not in {j.id for j in claimed_jobs2}
+
+
+def test_grant_renew_and_unconfirmed_claim_recovery_under_disabled_policy(db_session, ed25519_keypair):
+    host, dev = _seed_host_device(db_session, host_id="h-renew-rec", serial="SN-RENEW-REC", policy_state="enabled")
+    plan = Plan(name="p-renew-rec")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.RUNNING.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    prh = PlanRunHost(plan_run_id=pr.id, host_id=host.id, status="ACTIVE")
+    db_session.add(prh)
+
+    now = datetime.now(timezone.utc)
+    # (a) In-flight RUNNING source="job" PROVISIONING session
+    job_running = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=host.id,
+        device_id=dev.id,
+        status=JobStatus.RUNNING.value,
+        pipeline_def={"lifecycle": {"init": [{"id": "n", "action": "script:setup_network", "params": {"resource_type": "usb_net", "egress": "direct"}}], "run": [], "finally": []}},
+        started_at=now - timedelta(minutes=2),
+    )
+    db_session.add(job_running)
+    db_session.flush()
+    dev.lease_generation = 1
+    lease_run = DeviceLease(
+        device_id=dev.id,
+        host_id=host.id,
+        job_id=job_running.id,
+        lease_type=LeaseType.JOB.value,
+        status=LeaseStatus.ACTIVE.value,
+        lease_generation=1,
+        fencing_token=f"{dev.id}:1",
+        agent_instance_id=f"agent-{host.id}",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(seconds=10),
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(lease_run)
+    db_session.flush()
+    sess_job = DeviceNetworkSession(
+        device_id=dev.id,
+        host_id=host.id,
+        resource_pool_id=None,
+        resource_type="usb_net",
+        egress="direct",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_running.id,
+        lease_id=lease_run.id,
+        generation=1,
+        status="PROVISIONING",
+        usb_devpath="1-2.1",
+    )
+    db_session.add(sess_job)
+
+    # (b) Unconfirmed RUNNING job with un-renewed lease and PROVISIONING usb_net session on dev2
+    dev2 = Device(
+        serial="SN-UNCONF-2",
+        host_id=host.id,
+        status=DeviceStatus.ONLINE.value,
+        adb_connected=True,
+        adb_state="device",
+        extra={"usb_devpath": "1-2.2"},
+        lease_generation=1,
+    )
+    db_session.add(dev2)
+    db_session.flush()
+    job_unconf = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=host.id,
+        device_id=dev2.id,
+        status=JobStatus.RUNNING.value,
+        pipeline_def={"lifecycle": {"init": [{"id": "n", "action": "script:setup_network", "params": {"resource_type": "usb_net", "egress": "direct"}}], "run": [], "finally": []}},
+        started_at=now - timedelta(seconds=30),
+    )
+    db_session.add(job_unconf)
+    db_session.flush()
+    lease_unconf = DeviceLease(
+        device_id=dev2.id,
+        host_id=host.id,
+        job_id=job_unconf.id,
+        lease_type=LeaseType.JOB.value,
+        status=LeaseStatus.ACTIVE.value,
+        lease_generation=1,
+        fencing_token=f"{dev2.id}:1",
+        agent_instance_id=f"agent-{host.id}",
+        acquired_at=now - timedelta(seconds=30),
+        renewed_at=now - timedelta(seconds=30),
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(lease_unconf)
+    db_session.flush()
+    sess_unconf = DeviceNetworkSession(
+        device_id=dev2.id,
+        host_id=host.id,
+        resource_pool_id=None,
+        resource_type="usb_net",
+        egress="direct",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_unconf.id,
+        lease_id=lease_unconf.id,
+        generation=1,
+        status="PROVISIONING",
+        usb_devpath="1-2.2",
+    )
+    db_session.add(sess_unconf)
+
+    # (c) Manual sessions on dev3 (PROVISIONING) & dev4 (ACTIVE)
+    dev3 = Device(serial="SN-MAN-PROV", host_id=host.id, status=DeviceStatus.ONLINE.value, extra={"usb_devpath": "1-2.3"})
+    dev4 = Device(serial="SN-MAN-ACT", host_id=host.id, status=DeviceStatus.ONLINE.value, extra={"usb_devpath": "1-2.4"})
+    db_session.add_all([dev3, dev4])
+    db_session.flush()
+    sess_man_prov = _seed_manual_session(db_session, host=host, device=dev3, source="manual", status="PROVISIONING", generation=1)
+    sess_man_act = _seed_manual_session(db_session, host=host, device=dev4, source="manual", status="ACTIVE", generation=1)
+
+    # Now flip DB policy to "disabled"
+    db_session.query(HostCapabilityPolicy).filter_by(host_id=host.id).update({"target_state": "disabled"})
+    db_session.commit()
+
+    # 1. Running source="job" STILL renews grant cleanly (never forcibly torn down)
+    renewed_job = renew_usbnet_grant_sync(
+        db_session, session_id=sess_job.id, host_id=host.id, generation=1, usb_devpath="1-2.1",
+    )
+    assert renewed_job["usbnet_grant"]
+
+    # 2. ACTIVE manual STILL renews grant cleanly; PROVISIONING manual is REJECTED
+    renewed_act = renew_usbnet_grant_sync(
+        db_session, session_id=sess_man_act.id, host_id=host.id, generation=1, usb_devpath="1-2.4",
+    )
+    assert renewed_act["usbnet_grant"]
+    with pytest.raises(Conflict) as exc_man_prov:
+        renew_usbnet_grant_sync(
+            db_session, session_id=sess_man_prov.id, host_id=host.id, generation=1, usb_devpath="1-2.3",
+        )
+    assert "HOST_USBNET_UNSUPPORTED" in str(exc_man_prov.value)
+
+    # 3. _recover_unconfirmed_claims stops redelivering job_unconf & escalates via handle_job_lease_release
+    claimed_jobs = _run_claim_sync(host.id)
+    assert job_unconf.id not in {j.id for j in claimed_jobs}
+    db_session.expire_all()
+    assert db_session.get(JobInstance, job_unconf.id).status == JobStatus.UNKNOWN.value
+    assert db_session.get(DeviceNetworkSession, sess_unconf.id).status == "RELEASE_FAILED"
+    assert db_session.get(Device, dev2.id).lease_generation == 2
+
+
+def test_maintenance_window_blocks_bulk_usbnet_rpc_and_reserve(db_session, ed25519_keypair):
+    host, dev = _seed_host_device(db_session, host_id="h-maint-net", serial="SN-MAINT-NET", policy_state="enabled")
+    for sname in ("setup_network", "teardown_network"):
+        if not db_session.query(Script).filter_by(name=sname, version="1.0.0").first():
+            db_session.add(
+                Script(
+                    name=sname,
+                    version="1.0.0",
+                    script_type="python",
+                    category="network",
+                    nfs_path=f"{sname}/1.0.0",
+                    content_sha256="a" * 64,
+                    package_sha256="b" * 64,
+                    is_active=True,
+                    default_params={},
+                    param_schema={},
+                )
+            )
+    db_session.commit()
+    assert acquire_maintenance_window(db_session, host.id, holder="maint:net", ttl_seconds=60)
+
+    with pytest.raises(Conflict) as excinfo:
+        reserve_manual_usbnet_session_sync(db_session, device_id=dev.id, admin_username="ops")
+    assert "HOST_IN_MAINTENANCE" in str(excinfo.value)
+
+    with patch("backend.services.device_usbnet_bulk._dispatch_host_usbnet_rpc") as rpc_mock:
+        out_enable = asyncio.run(
+            bulk_manage_device_usbnet(
+                db_session, device_ids=[dev.id], action="enable", admin_username="ops",
+            )
+        )
+        rpc_mock.assert_not_called()
+    assert out_enable.results[0].status == "failed"
+    assert "维护窗口" in (out_enable.results[0].error or "")
+
+    # Active manual session on disable goes straight to pending_cleanup without RPC
+    sess = _seed_manual_session(db_session, host=host, device=dev, source="manual", status="ACTIVE")
+    db_session.commit()
+    with patch("backend.services.device_usbnet_bulk._dispatch_host_usbnet_rpc") as rpc_mock:
+        out_disable = asyncio.run(
+            bulk_manage_device_usbnet(
+                db_session, device_ids=[dev.id], action="disable", admin_username="ops",
+            )
+        )
+        rpc_mock.assert_not_called()
+    assert out_disable.results[0].status == "pending_cleanup"
+    db_session.refresh(sess)
+    assert sess.status == "RELEASING"
+
+
+def test_host_delete_endpoint_cascades_capability_policy(client, admin_headers, db_session):
+    host = Host(
+        id="h-del-pol",
+        name="h-del-pol",
+        hostname="h-del-pol",
+        ip="10.217.99.99",
+        status=HostStatus.OFFLINE.value,
+        agent_capabilities=["usb_net"],
+    )
+    db_session.add(host)
+    db_session.flush()
+    db_session.add(
+        HostCapabilityPolicy(
+            host_id=host.id,
+            capability_id="usb_net",
+            target_state="enabled",
+        )
+    )
+    db_session.commit()
+    resp = client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers)
+    assert resp.status_code == 200, resp.text
+    assert db_session.query(HostCapabilityPolicy).filter_by(host_id=host.id).count() == 0

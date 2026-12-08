@@ -159,18 +159,26 @@ def test_update_playbook_has_gated_flash_prereq_section():
         )
 
 
-def test_update_playbook_flash_prereq_section_is_after_gate_release():
-    """门禁释放之后：provisioning 失败不得让升级门禁悬挂（#1249 教训）。"""
+def test_update_playbook_flash_prereq_section_is_inside_upgrade_gate():
+    """ADR-0071 §2.6：刷机前置与 usbnet opt-in 段均不得早于 gate 获取，且必须位于 gate 释放之前。"""
     names = _task_names(_playbook_tasks())
+    acquire_idx = next(
+        i for i, n in enumerate(names) if "Request control-plane upgrade gate" in n
+    )
     release_idx = next(
         i for i, n in enumerate(names) if "Release control-plane upgrade gate" in n
     )
-    section_idx = next(
-        i for i, n in enumerate(names) if "#2133" in n or "#3493" in n
+    section_indices = [
+        i for i, n in enumerate(names) if "#2133" in n or "#3493" in n or "#4212" in n
+    ]
+    assert section_indices, "缺少 #2133 / #3493 / #4212 宿主配置段"
+    assert all(acquire_idx < idx < release_idx for idx in section_indices), (
+        f"刷机前置与 usbnet 段必须全部位于升级门禁持有期间（{acquire_idx} < idx < {release_idx}）"
     )
-    assert section_idx > release_idx, (
-        "刷机前置段必须位于升级门禁释放之后（否则失败会悬挂门禁）"
+    first_write_idx = next(
+        i for i, n in enumerate(names) if "Install and verify agent privilege wrapper" in n
     )
+    assert acquire_idx < first_write_idx, "升级门禁获取必须位于首笔远端写操作之前"
 
 
 def test_update_playbook_covers_dialout_rule_packages():

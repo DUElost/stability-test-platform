@@ -22,19 +22,22 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
 from backend.models.enums import JobStatus
 from backend.models.host import Host
 from backend.models.job import JobInstance
+from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan_run import PlanRun
 from backend.services.plan_run_context import abort_pending_job_ids
 from backend.services.host_maintenance import (
     HostMaintenanceConflict,
     acquire_maintenance_window,
     release_maintenance_window,
+    renew_maintenance_window,
+    start_maintenance_lease_keeper,
 )
 from backend.services.plan_run_abort import abort_jobs_for_host
 from backend.services.plan_run_devices import project_job_finishing
@@ -92,6 +95,19 @@ class HostHasActiveJobsError(HostUpgradeGateError):
             detail={"active_jobs": active_jobs},
         )
         self.active_jobs = active_jobs
+
+
+class HostHasActiveManualNetworkSessionError(HostUpgradeGateError):
+    """未释放 source="manual"/"device" 设备供网会话阻塞改写配置或重启 Agent（ADR-0071 §4.2）。"""
+
+    code = "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+
+    def __init__(self, active_sessions: list[dict]) -> None:
+        super().__init__(
+            f"Host has {len(active_sessions)} unreleased manual/device network session(s)",
+            detail={"active_sessions": active_sessions},
+        )
+        self.active_sessions = active_sessions
 
 
 class HostAbortPendingError(HostUpgradeGateError):
@@ -237,6 +253,119 @@ def _drain_timeout_finishing_hint(
         ),
         "suggested_retry_window_seconds": retry_after,
     }
+
+
+_UNRELEASED_NETWORK_SESSION_STATUSES = (
+    "RESERVED",
+    "PROVISIONING",
+    "ACTIVE",
+    "RELEASING",
+    "RELEASE_FAILED",
+)
+_MANUAL_BLOCKING_SESSION_SOURCES = ("manual", "device")
+
+
+def active_manual_network_sessions_for_host(
+    db: Session,
+    host_id: str,
+) -> list[dict[str, Any]]:
+    """查询主机上未释放的手动/设备级供网会话（ADR-0071 §4.2）。"""
+    rows = (
+        db.query(DeviceNetworkSession)
+        .filter(
+            DeviceNetworkSession.host_id == host_id,
+            DeviceNetworkSession.source.in_(_MANUAL_BLOCKING_SESSION_SOURCES),
+            DeviceNetworkSession.status.in_(_UNRELEASED_NETWORK_SESSION_STATUSES),
+        )
+        .order_by(DeviceNetworkSession.id)
+        .all()
+    )
+    return [
+        {
+            "id": sess.id,
+            "device_id": sess.device_id,
+            "resource_type": sess.resource_type,
+            "source": sess.source,
+            "status": sess.status,
+            "egress": sess.egress,
+        }
+        for sess in rows
+    ]
+
+
+def renew_host_upgrade_window(
+    db: Session,
+    host_id: str,
+    holder: str,
+    ttl_seconds: Optional[int] = None,
+) -> bool:
+    """续期当前 holder 持有的升级维护窗口（B17-U1 / ADR-0071 §2.2）。"""
+    return renew_maintenance_window(db, host_id, holder, ttl_seconds=ttl_seconds)
+
+
+def wrap_runconsole_with_upgrade_gate(
+    host_id: str,
+    gate_holder: Optional[str],
+    on_complete: Callable[[Any], None],
+    *,
+    session_factory: Callable[[], Session],
+    ttl_seconds: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+) -> tuple[Callable[[Any], None], Callable[[], None]]:
+    """绑定异步 RunConsole 回调与维护窗口续期/终态释锁（B17-U1 / ADR-0071 §2.2）。
+
+    返回 ``(wrapped_on_complete, abort_on_start_failure)``：
+    - 运行期间由 ``MaintenanceWindowLeaseKeeper`` 周期续期；
+    - 仅在 ``on_complete`` 执行完成（含审计、清理与配置回退）后才释放同一 ``holder``；
+    - 启动失败时停止续期并释放同一 ``holder``。
+    """
+    if not gate_holder:
+        return on_complete, (lambda: None)
+
+    keeper = start_maintenance_lease_keeper(
+        host_id=host_id,
+        holder=gate_holder,
+        session_factory=session_factory,
+        ttl_seconds=ttl_seconds,
+        interval_seconds=interval_seconds,
+    )
+
+    def _release_holder() -> None:
+        close_db: Optional[Session] = None
+        try:
+            close_db = session_factory()
+            end_host_upgrade(close_db, host_id, gate_holder)
+        except Exception:
+            logger.warning(
+                "runconsole_upgrade_gate_release_failed host=%s holder=%s",
+                host_id,
+                gate_holder,
+                exc_info=True,
+            )
+            if close_db is not None:
+                try:
+                    close_db.rollback()
+                except Exception:
+                    pass
+        finally:
+            if close_db is not None:
+                try:
+                    close_db.close()
+                except Exception:
+                    pass
+
+    def _wrapped_on_complete(run: Any) -> None:
+        keeper.stop()
+        try:
+            on_complete(run)
+        finally:
+            _release_holder()
+
+    def _abort_on_start_failure() -> None:
+        keeper.stop()
+        _release_holder()
+
+    return _wrapped_on_complete, _abort_on_start_failure
 
 
 def active_jobs_for_host(db: Session, host_id: str) -> list[JobInstance]:
@@ -394,6 +523,12 @@ def begin_host_upgrade(
             for job in rows
         ]
         aborted_summary: Optional[dict] = None
+
+        # ADR-0071 §4.2–§4.3：先核查阻塞性 source="manual"/"device" 未释放供网会话，
+        # 存在即直接拒绝（包括 abort_running_jobs=True 时也不得无谓中止在跑 Job）。
+        active_manual_sessions = active_manual_network_sessions_for_host(db, host_id)
+        if active_manual_sessions:
+            raise HostHasActiveManualNetworkSessionError(active_manual_sessions)
 
         if active_summary:
             if not abort_running_jobs:

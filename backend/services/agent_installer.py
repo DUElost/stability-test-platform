@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from backend.core.database import SessionLocal
 from backend.core.ssh_security import resolve_host_ssh_credentials
+from backend.services.host_upgrade_gate import wrap_runconsole_with_upgrade_gate
 from backend.services.host_updater import _resolve_ssh_creds
 from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
 
@@ -265,6 +266,7 @@ def start_install_agent_runconsole(
     *,
     initiated_by: str | None = None,
     install_options: dict[str, Any] | None = None,
+    gate_holder: str | None = None,
 ) -> dict[str, Any]:
     """启动 ansible 安装（RunConsole 实时日志）。返回 console_run_id。"""
     prep = prepare_install_agent(host_id, install_options=install_options)
@@ -284,6 +286,13 @@ def start_install_agent_runconsole(
         finally:
             _clear_active(host_id)
 
+    wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
+        host_id,
+        gate_holder,
+        on_complete,
+        session_factory=SessionLocal,
+    )
+
     try:
         console_run_id = RunConsole.instance().start(
             run_key=run_key,
@@ -291,12 +300,13 @@ def start_install_agent_runconsole(
             cwd=prep["cwd"],
             env=prep["env"],
             label=label,
-            on_complete=on_complete,
+            on_complete=wrapped_on_complete,
         )
     except RunKeyBusyError:
         # 未真正启动：临时 inventory（含 SSH 凭据）必须立刻删除，
         # 否则每次重复触发都会在 tools/ansible/ 残留一个 .stp-install-*.ini。
         cleanup()
+        abort_gate()
         existing = get_active_install_console_id(host_id)
         return {
             "ok": False,
@@ -305,6 +315,7 @@ def start_install_agent_runconsole(
         }
     except RunConsoleError as exc:
         cleanup()
+        abort_gate()
         return {"ok": False, "message": str(exc)}
 
     _register_active(host_id, console_run_id)

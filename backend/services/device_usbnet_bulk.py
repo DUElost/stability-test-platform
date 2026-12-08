@@ -26,6 +26,7 @@ from backend.realtime.socketio_server import (
     call_agent_rpc,
 )
 from backend.services.errors import Conflict, NotFound, ServiceError, UnprocessableEntity
+from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_return import (
     report_manual_network_release_sync,
     request_manual_network_release_sync,
@@ -356,6 +357,14 @@ async def bulk_manage_device_usbnet(
                     error="host offline",
                 )
                 continue
+            if in_maintenance_window(host.maintenance_until):
+                pre_results[device.id] = BulkUsbNetDeviceResult(
+                    device_id=device.id,
+                    serial=device.serial,
+                    status="failed",
+                    error="主机处于维护窗口",
+                )
+                continue
             if device.retired_at is not None or device.status == "OFFLINE":
                 pre_results[device.id] = BulkUsbNetDeviceResult(
                     device_id=device.id,
@@ -497,6 +506,15 @@ async def bulk_manage_device_usbnet(
                     status="pending_cleanup",
                     session_id=sess.id,
                     error="主机离线，已标记待清理（重连后自动归还）",
+                )
+                continue
+            if in_maintenance_window(host.maintenance_until):
+                pre_results[device.id] = BulkUsbNetDeviceResult(
+                    device_id=device.id,
+                    serial=device.serial,
+                    status="pending_cleanup",
+                    session_id=sess.id,
+                    error="主机处于维护窗口，已标记待清理（维护结束后自动归还）",
                 )
                 continue
 

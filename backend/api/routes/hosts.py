@@ -8,7 +8,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from typing import Any, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 from backend.api.response import ApiResponse, ok
 from backend.services.audit_writer import record_audit
@@ -59,12 +59,14 @@ from backend.services.host_retirement import (
     set_device_intent,
     unretire_host,
 )
+from backend.api.error_handlers import UPGRADE_GATE_DOMAIN_ERRORS, raise_upgrade_gate_http
 from backend.services.host_upgrade_gate import (
     ABORT_POLL_TIMEOUT_SECONDS,
     ACTIVE_JOB_STATUSES as _ACTIVE_JOB_STATUSES,
     HostAbortDrainTimeoutError,
     HostAbortPendingError,
     HostHasActiveJobsError,
+    HostHasActiveManualNetworkSessionError,
     HostRetiredError,
     begin_host_upgrade,
     end_host_upgrade,
@@ -1011,6 +1013,18 @@ def host_hot_update(
                 "active_jobs": exc.active_jobs,
             },
         ) from None
+    except HostHasActiveManualNetworkSessionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HOST_HAS_ACTIVE_NETWORK_SESSIONS",
+                "message": (
+                    f"Host {host_id} has {len(exc.active_sessions)} unreleased "
+                    "manual/device network session(s). Disable or release them before hot-update."
+                ),
+                "active_sessions": exc.active_sessions,
+            },
+        ) from None
     except HostRetiredError:
         # ADR-0038 D5：执行/配置类动作对退役主机拒绝（先解除退役再操作）
         raise HTTPException(
@@ -1145,6 +1159,60 @@ def host_hot_update(
     }
 
 
+def _start_gated_runconsole(
+    db: Session,
+    *,
+    host_id: str,
+    holder_prefix: str,
+    current_user: Optional[User],
+    starter: Callable[..., dict],
+    already_in_progress_msg: str,
+    **starter_kwargs: Any,
+) -> dict:
+    """Acquire ``host_upgrade_gate`` and launch a RunConsole op, releasing on startup failure."""
+    username = current_user.username if current_user else "api"
+    holder = f"{holder_prefix}:{username}:{uuid.uuid4().hex[:8]}"
+    try:
+        begin_host_upgrade(
+            db,
+            host_id,
+            holder=holder,
+            abort_running_jobs=False,
+            triggered_by=username,
+            audit_user_id=current_user.id if current_user else None,
+            audit_username=current_user.username if current_user else None,
+        )
+    except UPGRADE_GATE_DOMAIN_ERRORS as exc:
+        raise_upgrade_gate_http(host_id, exc)
+
+    initiated_by = current_user.username if current_user else None
+    try:
+        started = starter(
+            host_id,
+            initiated_by=initiated_by,
+            gate_holder=holder,
+            **starter_kwargs,
+        )
+    except Exception:
+        end_host_upgrade(db, host_id, holder)
+        raise
+    if not started.get("ok"):
+        end_host_upgrade(db, host_id, holder)
+        msg = started.get("message", "start failed")
+        if msg == already_in_progress_msg:
+            cid = started.get("console_run_id")
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": msg,
+                    "console_run_id": cid,
+                    "room": f"console:{cid}" if cid else None,
+                },
+            )
+        raise HTTPException(status_code=400, detail=msg)
+    return started
+
+
 @router.post("/{host_id}/install")
 def host_install_agent(
     host_id: str,
@@ -1207,23 +1275,26 @@ def host_install_agent(
             detail={"code": "AGENT_INSTALL_NOT_CONFIGURED", "message": problem},
         )
 
-    initiated_by = current_user.username if current_user else None
-    started = start_install_agent_runconsole(
-        host_id, initiated_by=initiated_by, install_options=install_options
+    existing_install_cid = get_active_install_console_id(host_id)
+    if existing_install_cid:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "install already in progress",
+                "console_run_id": existing_install_cid,
+                "room": f"console:{existing_install_cid}",
+            },
+        )
+
+    started = _start_gated_runconsole(
+        db,
+        host_id=host_id,
+        holder_prefix="install",
+        current_user=current_user,
+        starter=start_install_agent_runconsole,
+        already_in_progress_msg="install already in progress",
+        install_options=install_options,
     )
-    if not started.get("ok"):
-        msg = started.get("message", "start failed")
-        if msg == "install already in progress":
-            cid = started.get("console_run_id")
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": msg,
-                    "console_run_id": cid,
-                    "room": f"console:{cid}" if cid else None,
-                },
-            )
-        raise HTTPException(status_code=400, detail=msg)
 
     console_run_id = started["console_run_id"]
     room = started["room"]
@@ -1502,23 +1573,25 @@ def host_ensure_flash_prereqs(
             },
         )
 
-    initiated_by = current_user.username if current_user else None
-    started = start_ensure_flash_prereqs_runconsole(
-        host_id, initiated_by=initiated_by
+    existing_flash_cid = get_active_flash_prereqs_console_id(host_id)
+    if existing_flash_cid:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "flash prereqs already in progress",
+                "console_run_id": existing_flash_cid,
+                "room": f"console:{existing_flash_cid}",
+            },
+        )
+
+    started = _start_gated_runconsole(
+        db,
+        host_id=host_id,
+        holder_prefix="flash-prereqs",
+        current_user=current_user,
+        starter=start_ensure_flash_prereqs_runconsole,
+        already_in_progress_msg="flash prereqs already in progress",
     )
-    if not started.get("ok"):
-        msg = started.get("message", "start failed")
-        if msg == "flash prereqs already in progress":
-            cid = started.get("console_run_id")
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": msg,
-                    "console_run_id": cid,
-                    "room": f"console:{cid}" if cid else None,
-                },
-            )
-        raise HTTPException(status_code=400, detail=msg)
 
     console_run_id = started["console_run_id"]
     room = started["room"]

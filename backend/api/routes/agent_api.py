@@ -12,25 +12,14 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from backend.api.error_handlers import (
-    UPGRADE_GATE_DOMAIN_ERRORS,
-    raise_upgrade_gate_http,
-)
+from backend.api.error_handlers import UPGRADE_GATE_DOMAIN_ERRORS, raise_upgrade_gate_http
 from backend.api.response import ApiResponse, ok
 from backend.core.database import get_async_db, get_db
 # ADR-0047 D2（#2959）：终态请求的独立并发舱壁（池外排队，超预算 503）。
 from backend.core.terminal_bulkhead import terminal_slot
-from backend.api.routes.auth import get_current_active_user
-from backend.api.routes.auth import verify_agent_secret as _verify_agent
-from backend.services.agent_recovery import (
-    _RecoverySyncIn,
-    sync_agent_recovery,
-)
-from backend.services.agent_lease_extend import (
-    _ExtendBatchIn,
-    _ExtendBatchOut,
-    extend_agent_leases_batch,
-)
+from backend.api.routes.auth import get_current_active_user, verify_agent_secret as _verify_agent
+from backend.services.agent_recovery import _RecoverySyncIn, sync_agent_recovery
+from backend.services.agent_lease_extend import _ExtendBatchIn, _ExtendBatchOut, extend_agent_leases_batch
 from backend.services.agent_claim import (
     ClaimRequest,
     JobOut,
@@ -66,10 +55,8 @@ from backend.services.agent_host_heartbeat import (
     record_agent_host_heartbeat,
 )
 from backend.services.agent_upgrade_gate import (
-    UpgradeGateRequest,
-    UpgradeGateReleaseRequest,
-    acquire_agent_upgrade_gate,
-    release_agent_upgrade_gate,
+    UpgradeGateReleaseRequest, UpgradeGateRenewRequest, UpgradeGateRequest,
+    acquire_agent_upgrade_gate, release_agent_upgrade_gate, renew_agent_upgrade_gate,
 )
 from backend.services.agent_job_heartbeat import (
     _ExtendLockIn,
@@ -401,11 +388,15 @@ def acquire_upgrade_gate(
 
 
 @router.post("/hosts/{host_id}/upgrade-gate/release")
-def release_upgrade_gate(
-    host_id: str,
-    payload: UpgradeGateReleaseRequest,
-    db: Session = Depends(get_db),
-    _=Depends(_verify_agent),
-):
+def release_upgrade_gate(host_id: str, payload: UpgradeGateReleaseRequest, db: Session = Depends(get_db), _=Depends(_verify_agent)):
     """释放维护窗口；holder 不匹配时不误清他人窗口（幂等，可重复调用）。"""
     return ok(release_agent_upgrade_gate(db, host_id, payload))
+
+
+@router.post("/hosts/{host_id}/upgrade-gate/renew")
+def renew_upgrade_gate(host_id: str, payload: UpgradeGateRenewRequest, db: Session = Depends(get_db), _=Depends(_verify_agent)):
+    """续期当前 holder 持有的维护窗口（长耗时前置依赖期间防静态 TTL 过期）。"""
+    try:
+        return ok(renew_agent_upgrade_gate(db, host_id, payload))
+    except UPGRADE_GATE_DOMAIN_ERRORS as exc:
+        raise_upgrade_gate_http(host_id, exc)

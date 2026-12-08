@@ -19,6 +19,7 @@ from backend.services.audit_writer import record_audit
 from backend.core.database import SessionLocal
 from backend.core.ssh_security import resolve_host_ssh_credentials
 from backend.models.host import Host
+from backend.services.host_upgrade_gate import wrap_runconsole_with_upgrade_gate
 from backend.services.host_updater import _resolve_ssh_creds
 from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
 
@@ -131,6 +132,7 @@ def start_ensure_flash_prereqs_runconsole(
     host_id: str,
     *,
     initiated_by: str | None = None,
+    gate_holder: str | None = None,
 ) -> dict[str, Any]:
     """启动刷机前置归位（RunConsole）。"""
     prep = prepare_ensure_flash_prereqs(host_id)
@@ -148,6 +150,13 @@ def start_ensure_flash_prereqs_runconsole(
         finally:
             _clear_active(host_id)
 
+    wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
+        host_id,
+        gate_holder,
+        on_complete,
+        session_factory=SessionLocal,
+    )
+
     try:
         console_run_id = RunConsole.instance().start(
             run_key=run_key,
@@ -155,10 +164,11 @@ def start_ensure_flash_prereqs_runconsole(
             cwd=prep["cwd"],
             env=prep["env"],
             label=label,
-            on_complete=on_complete,
+            on_complete=wrapped_on_complete,
         )
     except RunKeyBusyError:
         cleanup()
+        abort_gate()
         existing = get_active_flash_prereqs_console_id(host_id)
         return {
             "ok": False,
@@ -167,6 +177,7 @@ def start_ensure_flash_prereqs_runconsole(
         }
     except RunConsoleError as exc:
         cleanup()
+        abort_gate()
         return {"ok": False, "message": str(exc)}
 
     _register_active(host_id, console_run_id)

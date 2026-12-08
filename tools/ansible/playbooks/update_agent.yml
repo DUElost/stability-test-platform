@@ -131,6 +131,47 @@
           - agent_env_file_stat.stat.exists
         fail_msg: "Agent environment file is missing on {{ inventory_hostname }}. Run install_agent.yml first."
 
+    # ── 升级门禁 & 维护窗口（ADR-0021 D7/D8 / ADR-0071 / #1249）──────────────
+    # 必须在首笔远端写操作（priv_wrapper / logrotate / journald / .env / rsync /
+    # pip / 刷机前置 / usbnet）之前获取门禁，防止未持锁修改宿主状态。
+    # 与 UI 热更新共用控制面实现：有活跃 Job 或 manual/device 网络会话默认 409 拒绝；
+    # -e agent_abort_running_jobs=true 允许先 abort 排空再升级（若存在 manual 会话则先拒绝）。
+    # 控制面不可达时 fail-closed——不允许绕开互斥直接同步或变更配置。
+    - name: Generate upgrade gate holder id
+      ansible.builtin.set_fact:
+        agent_upgrade_holder: "ansible:{{ inventory_hostname }}:{{ lookup('pipe', 'cat /proc/sys/kernel/random/uuid') }}"
+
+    - name: Request control-plane upgrade gate
+      delegate_to: localhost
+      become: false
+      ansible.builtin.uri:
+        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate"
+        method: POST
+        headers:
+          X-Agent-Secret: "{{ agent_secret }}"
+        body_format: json
+        body:
+          holder: "{{ agent_upgrade_holder }}"
+          abort_running_jobs: "{{ agent_abort_running_jobs | default(false) | bool }}"
+        return_content: true
+        status_code: [200, 401, 404, 409, 504]
+        timeout: "{{ agent_upgrade_gate_timeout | default(90) | int }}"
+      register: agent_upgrade_gate_response
+      no_log: true
+
+    - name: Assert upgrade gate acquired
+      ansible.builtin.assert:
+        that:
+          - agent_upgrade_gate_response.status == 200
+        success_msg: "Upgrade gate acquired (holder={{ agent_upgrade_holder }})"
+        fail_msg: >-
+          升级门禁拒绝（HTTP {{ agent_upgrade_gate_response.status }}）：
+          host_id={{ agent_upgrade_host_id }} api_url={{ agent_upgrade_api_url }}。
+          401=控制面 AGENT_SECRET 不匹配；404=host_id 不在控制面；
+          409=主机有活跃 Job、活跃手动网络会话或已在维护窗口（可 -e agent_abort_running_jobs=true
+          允许先 abort Job 排空）；504=abort 排空超时需人工介入。
+          细节见控制面审计日志 action=upgrade_gate_acquire。
+
     # ── 提权边界 wrapper（#1250 / ADR-0037）─────────────────────────────────
     # 抽为共享 task（roles/agent_deploy/tasks/priv_wrapper.yml），与独立窄
     # playbook update_priv_wrapper.yml 共用单一维护点；含 Install → bootstrap
@@ -337,46 +378,6 @@
         creates: "{{ agent_service_backup_path }}"
       when: agent_service_change_lines | length > 0
 
-    # ── 升级门禁 & 维护窗口（ADR-0021 D7/D8 / #1249）────────────────────────
-    # 与 UI 热更新共用控制面实现：有活跃 Job 默认 409 拒绝；
-    # -e agent_abort_running_jobs=true 允许先 abort 排空再升级。窗口在升级期间
-    # 挡住派发与 claim（#960），释放失败靠 maintenance_until TTL 过期兜底。
-    # 控制面不可达时 fail-closed——不允许绕开互斥直接 rsync/重启。
-    - name: Generate upgrade gate holder id
-      ansible.builtin.set_fact:
-        agent_upgrade_holder: "ansible:{{ inventory_hostname }}:{{ lookup('pipe', 'cat /proc/sys/kernel/random/uuid') }}"
-
-    - name: Request control-plane upgrade gate
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate"
-        method: POST
-        headers:
-          X-Agent-Secret: "{{ agent_secret }}"
-        body_format: json
-        body:
-          holder: "{{ agent_upgrade_holder }}"
-          abort_running_jobs: "{{ agent_abort_running_jobs | default(false) | bool }}"
-        return_content: true
-        status_code: [200, 401, 404, 409, 504]
-        timeout: "{{ agent_upgrade_gate_timeout | default(90) | int }}"
-      register: agent_upgrade_gate_response
-      no_log: true
-
-    - name: Assert upgrade gate acquired
-      ansible.builtin.assert:
-        that:
-          - agent_upgrade_gate_response.status == 200
-        success_msg: "Upgrade gate acquired (holder={{ agent_upgrade_holder }})"
-        fail_msg: >-
-          升级门禁拒绝（HTTP {{ agent_upgrade_gate_response.status }}）：
-          host_id={{ agent_upgrade_host_id }} api_url={{ agent_upgrade_api_url }}。
-          401=控制面 AGENT_SECRET 不匹配；404=host_id 不在控制面；
-          409=主机有活跃 Job 或已在维护窗口（可 -e agent_abort_running_jobs=true
-          允许先 abort 排空）；504=abort 排空超时需人工介入。
-          细节见控制面审计日志 action=upgrade_gate_acquire。
-
     - name: Run upgrade with rollback on health failure
       block:
         - name: Sync changed agent code into installed agent directory
@@ -496,6 +497,27 @@
             group: "{{ agent_group }}"
             recurse: true
           when: agent_code_change_lines | length > 0 or agentctl_change_lines | length > 0
+
+        - name: Renew control-plane upgrade gate before Python dependency refresh
+          delegate_to: localhost
+          become: false
+          ansible.builtin.uri:
+            url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+            method: POST
+            headers:
+              X-Agent-Secret: "{{ agent_secret }}"
+            body_format: json
+            body:
+              holder: "{{ agent_upgrade_holder }}"
+            status_code: [200]
+            timeout: 30
+          no_log: true
+          when:
+            - agent_upgrade_gate_response.status | default(0) == 200
+            - agent_staged_req_sha is defined
+            - agent_installed_req_sha is defined
+            - agent_staged_req_sha != 'none'
+            - agent_installed_req_sha != agent_staged_req_sha
 
         - name: Refresh Python dependencies when requirements.txt changed
           become: true
@@ -714,11 +736,18 @@
           health_rc: "{{ agent_health_after_update.rc | default('skipped') }}"
           error_log_tail: "{{ agent_update_error_log.stdout_lines | default([]) }}"
 
-    - name: Release control-plane upgrade gate
+    # ── 刷机前置归位（#2133 / ADR-0037 D5 / ADR-0071，opt-in）───────────────
+    # 运行期不再装包/加组/写规则（wrapper 窄面只提供固定 udev 自愈）；本段由
+    # 运维显式开启（-e agent_ensure_flash_prereqs=true）给刷机主机补齐：
+    #   dialout 成员 + MTK ttyACM 规则（0660+dialout，非成员才 0666）+ ModemManager 忽略规则
+    #   + Android USB（adb/fastboot）节点规则（#3493，0660+plugdev，非成员才 0666）
+    #   + Qt/X 运行库五件。
+    # ADR-0071：本段修改宿主组/udev/apt 包并可能刷新运行库，必须留在维护门禁窗口内完成并在之前续期。
+    - name: Renew control-plane upgrade gate before flash prereq provisioning
       delegate_to: localhost
       become: false
       ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/release"
+        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
         method: POST
         headers:
           X-Agent-Secret: "{{ agent_secret }}"
@@ -727,19 +756,11 @@
           holder: "{{ agent_upgrade_holder }}"
         status_code: [200]
         timeout: 30
-      register: agent_upgrade_gate_release
-      failed_when: false
       no_log: true
-      when: agent_upgrade_gate_response.status | default(0) == 200
+      when:
+        - agent_upgrade_gate_response.status | default(0) == 200
+        - agent_ensure_flash_prereqs | default(false) | bool
 
-    # ── 刷机前置归位（#2133 / ADR-0037 D5，opt-in）────────────────────────
-    # 运行期不再装包/加组/写规则（wrapper 窄面只提供固定 udev 自愈）；本段由
-    # 运维显式开启（-e agent_ensure_flash_prereqs=true）给刷机主机补齐：
-    #   dialout 成员 + MTK ttyACM 规则（0660+dialout，非成员才 0666）+ ModemManager 忽略规则
-    #   + Android USB（adb/fastboot）节点规则（#3493，0660+plugdev，非成员才 0666）
-    #   + Qt/X 运行库五件。
-    # 默认关闭：常规更新不触碰系统包面。刻意放在门禁释放之后——本段失败不得
-    # 让升级门禁悬挂（#1249 教训）；缺失项由 flash_preflight 如实报出。
     - name: Check dialout group exists (#2133)
       become: true
       ansible.builtin.command: getent group dialout
@@ -949,10 +970,29 @@
           packages_out={{ agent_flash_prereq_pkgs.stdout_lines | default([]) | join(' | ') }}
       when: agent_ensure_flash_prereqs | default(false) | bool
 
-    # ── USB 反向供网授权配置与 NetworkManager 防接管（#4212 / ADR-0037 D10，opt-in）──
+    # ── USB 反向供网授权配置与 NetworkManager 防接管（#4212 / ADR-0037 D10 / ADR-0071，opt-in）──
     # 默认关闭（agent_configure_usbnet=false）；下发的 /etc/stp-usbnet.conf 默认亦为
     # usbnet_enabled=false（root:root, 0640 非 group/other 可写），仅对经 Owner 裁决的
     # 试点主机显式开启。严禁在本段新增或修改任何 sudoers 规则（ADR-0037 D6/D10.7）。
+    # ADR-0071：本段修改 /etc/stp-usbnet.conf、NetworkManager 与 apt 包，必须留在维护门禁窗口内。
+    - name: Renew control-plane upgrade gate before usbnet provisioning
+      delegate_to: localhost
+      become: false
+      ansible.builtin.uri:
+        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+        method: POST
+        headers:
+          X-Agent-Secret: "{{ agent_secret }}"
+        body_format: json
+        body:
+          holder: "{{ agent_upgrade_holder }}"
+        status_code: [200]
+        timeout: 30
+      no_log: true
+      when:
+        - agent_upgrade_gate_response.status | default(0) == 200
+        - agent_configure_usbnet | default(false) | bool
+
     - name: Deploy root-owned /etc/stp-usbnet.conf template — default disabled (#4212)
       become: true
       tags: ["usbnet"]
@@ -1037,3 +1077,21 @@
       when:
         - agent_configure_usbnet | default(false) | bool
         - agent_usbnet_enabled | default(false) | bool
+
+    - name: Release control-plane upgrade gate
+      delegate_to: localhost
+      become: false
+      ansible.builtin.uri:
+        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/release"
+        method: POST
+        headers:
+          X-Agent-Secret: "{{ agent_secret }}"
+        body_format: json
+        body:
+          holder: "{{ agent_upgrade_holder }}"
+        status_code: [200]
+        timeout: 30
+      register: agent_upgrade_gate_release
+      failed_when: false
+      no_log: true
+      when: agent_upgrade_gate_response.status | default(0) == 200

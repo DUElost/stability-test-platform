@@ -195,13 +195,30 @@ class ConsoleRun:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     # #1275: 串行化 flush（reader 线程 + 定时线程并发调用），保证 seq 序与落盘序一致。
     _flush_lock: threading.Lock = field(default_factory=threading.Lock)
+    # ADR-0071 §2.2: 仅当进程退出且 on_complete 完成清理/回退/释锁后才对外置终态。
+    cancel_requested: bool = False
+    _terminal_ready: bool = False
 
     def to_status(self) -> Dict[str, Any]:
+        if not self._terminal_ready:
+            return {
+                "run_id": self.run_id,
+                "run_key": self.run_key,
+                "label": self.label,
+                "status": "RUNNING",
+                "cancel_requested": self.cancel_requested,
+                "exit_code": None,
+                "started_at": self.started_at,
+                "ended_at": None,
+                "seq": self.seq,
+                "error": self.error,
+            }
         return {
             "run_id": self.run_id,
             "run_key": self.run_key,
             "label": self.label,
             "status": self.status,
+            "cancel_requested": self.cancel_requested,
             "exit_code": self.exit_code,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
@@ -498,6 +515,7 @@ class RunConsole:
         run.status = "FAILED"
         run.error = error[:500]
         run.ended_at = datetime.now(timezone.utc).isoformat()
+        run._terminal_ready = True
         self._release_key(run.run_key, run_id=run.run_id)
         if _console_registry.console_registry_enabled():
             try:
@@ -623,12 +641,21 @@ class RunConsole:
     def _finalize(self, run: ConsoleRun, returncode: int) -> None:
         with run._lock:
             if run.status not in _TERMINAL_STATUSES:
-                if run.status == "CANCELED" or returncode in (-15, -9):
+                if run.cancel_requested or run.status == "CANCELED" or returncode in (-15, -9):
                     run.status = "CANCELED"
                 else:
                     run.status = "SUCCESS" if returncode == 0 else "FAILED"
             run.exit_code = returncode
             run.ended_at = datetime.now(timezone.utc).isoformat()
+        # ADR-0071 §2.2: 先完成 on_complete（清理、受控回退及释放 host_upgrade_gate），
+        # 再对外暴露终态（_terminal_ready / console_status / snapshot）并释放 run_key。
+        if run.on_complete is not None:
+            try:
+                run.on_complete(run)
+            except Exception:
+                logger.exception("run_console_on_complete_failed run_id=%s", run.run_id)
+        with run._lock:
+            run._terminal_ready = True
             status_snapshot = run.to_status()
         self._release_key(run.run_key, run_id=run.run_id)
         self._do_emit("console_status", status_snapshot, f"console:{run.run_id}")
@@ -640,11 +667,6 @@ class RunConsole:
             "run_console_finished run_id=%s status=%s exit=%s seq=%d",
             run.run_id, status_snapshot["status"], returncode, status_snapshot["seq"],
         )
-        if run.on_complete is not None:
-            try:
-                run.on_complete(run)
-            except Exception:
-                logger.exception("run_console_on_complete_failed run_id=%s", run.run_id)
 
     def _release_key(self, run_key: str, run_id: Optional[str] = None) -> None:
         with self._lock:
@@ -707,9 +729,11 @@ class RunConsole:
         if run._proc is None:
             return False
         with run._lock:
-            if run.status in _TERMINAL_STATUSES:
+            if run._terminal_ready or run.status in _TERMINAL_STATUSES:
                 return False
-            run.status = "CANCELED"
+            # 仅置 cancel_requested，不提前将 status 改为 CANCELED；待进程组退出并完成
+            # _finalize / on_complete 后再暴露终态与释锁（ADR-0071 §2.2）。
+            run.cancel_requested = True
         proc = run._proc
         # #1115：组身份优先用 spawn 时留存的；现取只是兜底（父可能已被 reader 回收）
         pgid = run._pgid if isinstance(run._pgid, int) else _resolve_pgid(proc)
@@ -788,7 +812,7 @@ class RunConsole:
         evicted: List[str] = []
         with self._lock:
             for rid, r in list(self._runs.items()):
-                if r.status not in _TERMINAL_STATUSES or not r.ended_at:
+                if not r._terminal_ready or r.status not in _TERMINAL_STATUSES or not r.ended_at:
                     continue
                 try:
                     ended = datetime.fromisoformat(r.ended_at)

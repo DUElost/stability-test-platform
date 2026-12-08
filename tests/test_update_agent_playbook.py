@@ -134,16 +134,17 @@ def test_update_agent_requires_control_plane_upgrade_gate():
     assert "Request control-plane upgrade gate" in task_names
     assert "Assert upgrade gate acquired" in task_names
     assert "/upgrade-gate" in text
+    assert "/upgrade-gate/renew" in text
     assert "/upgrade-gate/release" in text
     assert "X-Agent-Secret" in text
     # 只有 200 才放行（409/504/404/401 都是拒绝）
     assert "agent_upgrade_gate_response.status == 200" in text
     # 显式 abort 开关，默认关闭
     assert "agent_abort_running_jobs | default(false) | bool" in text
-    # 正常路径与 rollback 路径都必须释放窗口
+    # 正常路径、续期路径与 rollback 路径均传递同一 holder
     assert "Release control-plane upgrade gate" in text
     assert "Release control-plane upgrade gate after rollback" in text
-    assert text.count('holder: "{{ agent_upgrade_holder }}"') >= 2
+    assert text.count('holder: "{{ agent_upgrade_holder }}"') >= 5
 
 
 def test_api_url_refresh_never_writes_empty_override():

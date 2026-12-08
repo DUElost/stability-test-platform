@@ -16,9 +16,11 @@ from sqlalchemy.orm import Session
 
 from backend.services.audit_writer import record_audit
 from backend.services.errors import BadRequest
+from backend.services.host_maintenance import HostMaintenanceConflict
 from backend.services.host_upgrade_gate import (
     begin_host_upgrade,
     end_host_upgrade,
+    renew_host_upgrade_window,
 )
 
 
@@ -33,6 +35,11 @@ class UpgradeGateRequest(BaseModel):
 
 class UpgradeGateReleaseRequest(BaseModel):
     holder: str = ""
+
+
+class UpgradeGateRenewRequest(BaseModel):
+    holder: str = ""
+    ttl_seconds: int | None = None
 
 
 def acquire_agent_upgrade_gate(
@@ -101,6 +108,28 @@ def release_agent_upgrade_gate(
     return {"host_id": host_id, "holder": holder, "released": True}
 
 
+def renew_agent_upgrade_gate(
+    db: Session,
+    host_id: str,
+    payload: UpgradeGateRenewRequest,
+) -> dict:
+    """续期当前 holder 持有的维护窗口（供 update_agent.yml 等外部长任务调用，B17-U1）。"""
+    holder = payload.holder.strip()
+    if not holder:
+        raise BadRequest({"code": "HOLDER_REQUIRED", "message": "holder must not be empty"})
+    if not renew_host_upgrade_window(
+        db,
+        host_id,
+        holder,
+        ttl_seconds=payload.ttl_seconds,
+    ):
+        raise HostMaintenanceConflict(
+            f"host {host_id} maintenance window is not held by {holder!r}"
+        )
+    return {"host_id": host_id, "holder": holder, "renewed": True}
+
+
 # 路由 / 既有测试用的端点别名。
 acquire_upgrade_gate = acquire_agent_upgrade_gate
 release_upgrade_gate = release_agent_upgrade_gate
+renew_upgrade_gate = renew_agent_upgrade_gate
