@@ -70,6 +70,7 @@ from backend.services.host_upgrade_gate import (
     HostRetiredError,
     begin_host_upgrade,
     end_host_upgrade,
+    hold_upgrade_gate_lease,
 )
 from backend.services.artifact_digest import (
     ARTIFACT_KIND_CODE,
@@ -1066,6 +1067,7 @@ def host_hot_update(
     aborted_summary = gate["aborted_summary"]
 
     # 窗口自此处已持有：任何后续失败路径都必须在 finally 释放
+    lease_entered = False
     try:
         # ── SSH credentials ────────────────────────────────────────────────
         try:
@@ -1108,35 +1110,37 @@ def host_hot_update(
         )
         db.commit()
 
-        # #960/#1249：维护窗口已由 begin_host_upgrade 持有 —— 上传/rsync/重启
-        # 期间不得再向该主机派发或 claim；失败路径在 finally 释放，进程崩溃
-        # 靠 maintenance_until 过期失效。
-        result = execute_hot_update(
-            host_ip=host.ip or "",
-            ssh_port=host.ssh_port or 22,
-            ssh_user=creds.user,
-            ssh_password=creds.password,
-            ssh_key_path=creds.key_path,
-            known_hosts_path=creds.known_hosts_path,
-            sync_agent_secret=sync_agent_secret,
-            agent_secret=agent_secret,
-            code_version=code_version,
-            artifact_digest=plan.code_digest,
-            code_drift=plan.code_drift,
-        )
+        # #960/#1249 + ADR-0071 §2.2：维护窗口已由 begin_host_upgrade 持有 —— 上传/rsync/重启
+        # 期间由 keeper 周期续期防止跨 TTL 失效；结束/异常路径在 finally 释放。
+        lease_entered = True
+        with hold_upgrade_gate_lease(db, host_id, holder):
+            result = execute_hot_update(
+                host_ip=host.ip or "",
+                ssh_port=host.ssh_port or 22,
+                ssh_user=creds.user,
+                ssh_password=creds.password,
+                ssh_key_path=creds.key_path,
+                known_hosts_path=creds.known_hosts_path,
+                sync_agent_secret=sync_agent_secret,
+                agent_secret=agent_secret,
+                code_version=code_version,
+                artifact_digest=plan.code_digest,
+                code_drift=plan.code_drift,
+            )
 
-        # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标统一走 finalize 通道
-        finalize_hot_update_outcome(
-            db,
-            host,
-            result,
-            entry="ui_api",
-            code_version=code_version,
-            user_id=current_user.id if current_user else None,
-            username=current_user.username if current_user else None,
-        )
+            # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标统一走 finalize 通道
+            finalize_hot_update_outcome(
+                db,
+                host,
+                result,
+                entry="ui_api",
+                code_version=code_version,
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
     finally:
-        end_host_upgrade(db, host_id, holder)
+        if not lease_entered:
+            end_host_upgrade(db, host_id, holder)
 
     if not result["ok"]:
         raise HTTPException(status_code=502, detail=result["message"])

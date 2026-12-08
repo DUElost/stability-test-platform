@@ -9,13 +9,23 @@ ANSIBLE = ROOT / "tools/ansible"
 TASKS = ANSIBLE / "roles/agent_deploy/tasks/journald.yml"
 
 
+def _iter_play_tasks(tasks: list):
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        yield task
+        for key in ("block", "rescue", "always"):
+            if isinstance(task.get(key), list):
+                yield from _iter_play_tasks(task[key])
+
+
 def test_all_agent_entrypoints_use_the_same_journal_baseline():
     for name in ("configure_agents.yml", "install_agent.yml", "update_agent.yml", "configure_journald.yml"):
         plays = yaml.safe_load((ANSIBLE / "playbooks" / name).read_text())
         included = [
             task
             for play in plays
-            for task in play.get("tasks", [])
+            for task in _iter_play_tasks(play.get("tasks", []))
             if "agent_deploy/tasks/journald.yml"
             in task.get("ansible.builtin.include_tasks", "")
         ]

@@ -22,7 +22,7 @@ from backend.services.host_upgrade_gate import (
     HostHasActiveManualNetworkSessionError,
     HostUpgradeGateError,
     begin_host_upgrade,
-    end_host_upgrade,
+    hold_upgrade_gate_lease,
 )
 from backend.services.agent_version_info import finalize_hot_update_outcome
 from backend.services.artifact_digest import plan_convergence
@@ -121,21 +121,20 @@ def sync_host_via_hot_update(host_id: str, db: Session) -> tuple[bool, Optional[
         return False, f"upgrade_gate_rejected:{exc.code.lower()}"
 
     try:
-        result = execute_hot_update(
-            code_version=get_agent_code_version(),
-            host_ip=host.ip,
-            ssh_port=host.ssh_port or 22,
-            ssh_user=creds.user,
-            ssh_password=creds.password,
-            ssh_key_path=creds.key_path,
-            known_hosts_path=creds.known_hosts_path,
-            artifact_digest=plan.code_digest,
-            code_drift=True,
-        )
+        with hold_upgrade_gate_lease(db, host_id, holder):
+            result = execute_hot_update(
+                code_version=get_agent_code_version(),
+                host_ip=host.ip,
+                ssh_port=host.ssh_port or 22,
+                ssh_user=creds.user,
+                ssh_password=creds.password,
+                ssh_key_path=creds.key_path,
+                known_hosts_path=creds.known_hosts_path,
+                artifact_digest=plan.code_digest,
+                code_drift=True,
+            )
     except Exception as exc:
         return False, f"hot_update_exception: {exc}"
-    finally:
-        end_host_upgrade(db, host_id, holder)
 
     # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标与 UI/API、--direct 统一
     #（此前 precheck 路径「跑了但什么都没记」，§1.2 事实 4 的分叉在此闭合）。

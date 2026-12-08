@@ -671,6 +671,8 @@ class RunConsole:
                     run.status = "FAILED"
                 if not run.error:
                     run.error = f"on_complete_failed: {on_complete_error}"[:500]
+            elif run.cancel_requested and run.status == "SUCCESS":
+                run.status = "CANCELED"
             run._terminal_ready = True
             status_snapshot = run.to_public_status()
         self._release_key(run.run_key, run_id=run.run_id)
@@ -731,8 +733,8 @@ class RunConsole:
         )
         return False
 
-    def cancel(self, run_id: str) -> bool:
-        """取消运行中的 run（进程组 kill）。返回是否发起取消。
+    def cancel(self, run_id: str, *, wait: bool = True) -> bool:
+        """取消运行中或清理收尾中的 run（进程组 kill）。返回是否发起取消。
 
         #1737 P3：本地无此 run 且注册表启用 → 跨实例转发（请求位 + 有界等待 ack；
         超时/注册表不可用 fail-closed 返回 False，绝不假装成功）。
@@ -745,61 +747,63 @@ class RunConsole:
         if run._proc is None:
             return False
         with run._lock:
-            if run._terminal_ready or run.status in _TERMINAL_STATUSES:
+            if run._terminal_ready:
                 return False
+            child_still_running = run.status not in _TERMINAL_STATUSES
             # 仅置 cancel_requested，不提前将 status 改为 CANCELED；待进程组退出并完成
             # _finalize / on_complete 后再暴露终态与释锁（ADR-0071 §2.2）。
             run.cancel_requested = True
-        proc = run._proc
-        # #1115：组身份优先用 spawn 时留存的；现取只是兜底（父可能已被 reader 回收）
-        pgid = run._pgid if isinstance(run._pgid, int) else _resolve_pgid(proc)
-        try:
-            if os.name == "nt":
-                proc.terminate()  # NEW_PROCESS_GROUP 下 terminate 即对组生效
-            elif pgid is None:
-                # 拿不到可信 pgid（父已回收且无留存）—— 退化为单进程 kill，
-                # 绝不用可能已复用的 pgid 去打陌生进程组
-                proc.terminate()
-                try:
-                    proc.wait(timeout=self._cancel_grace)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            else:
-                import signal as _signal
-                try:
-                    os.killpg(pgid, _signal.SIGTERM)
-                except ProcessLookupError:
-                    pgid = None  # 整组已散，无需收敛
-                except Exception:
-                    logger.exception("run_console_killpg_sigterm_failed run_id=%s pgid=%s", run_id, pgid)
+        if child_still_running:
+            proc = run._proc
+            # #1115：组身份优先用 spawn 时留存的；现取只是兜底（父可能已被 reader 回收）
+            pgid = run._pgid if isinstance(run._pgid, int) else _resolve_pgid(proc)
+            try:
+                if os.name == "nt":
+                    proc.terminate()  # NEW_PROCESS_GROUP 下 terminate 即对组生效
+                elif pgid is None:
+                    # 拿不到可信 pgid（父已回收且无留存）—— 退化为单进程 kill，
+                    # 绝不用可能已复用的 pgid 去打陌生进程组
                     proc.terminate()
-                if pgid is not None and not _await_group_exit(
-                    proc, pgid, self._cancel_grace,
-                ):
-                    # 父退出 ≠ 整组退出：忽略 SIGTERM 的子孙必须升级 SIGKILL，
-                    # 否则界面已 CANCELED 而后代仍在跑（且握着 stdout 写端，
-                    # reader 线程等不到 EOF，run_key 也释放不了）
-                    logger.warning(
-                        "run_console_group_alive_after_sigterm run_id=%s pgid=%s", run_id, pgid,
-                    )
                     try:
-                        os.killpg(pgid, _signal.SIGKILL)
-                    except ProcessLookupError:
-                        pgid = None
-                    except Exception:
-                        logger.exception("run_console_killpg_sigkill_failed run_id=%s pgid=%s", run_id, pgid)
+                        proc.wait(timeout=self._cancel_grace)
+                    except subprocess.TimeoutExpired:
                         proc.kill()
+                else:
+                    import signal as _signal
+                    try:
+                        os.killpg(pgid, _signal.SIGTERM)
+                    except ProcessLookupError:
+                        pgid = None  # 整组已散，无需收敛
+                    except Exception:
+                        logger.exception("run_console_killpg_sigterm_failed run_id=%s pgid=%s", run_id, pgid)
+                        proc.terminate()
                     if pgid is not None and not _await_group_exit(
                         proc, pgid, self._cancel_grace,
                     ):
-                        logger.error(
-                            "run_console_group_alive_after_sigkill run_id=%s pgid=%s", run_id, pgid,
+                        # 父退出 ≠ 整组退出：忽略 SIGTERM 的子孙必须升级 SIGKILL，
+                        # 否则界面已 CANCELED 而后代仍在跑（且握着 stdout 写端，
+                        # reader 线程等不到 EOF，run_key 也释放不了）
+                        logger.warning(
+                            "run_console_group_alive_after_sigterm run_id=%s pgid=%s", run_id, pgid,
                         )
-        except Exception:
-            logger.exception("run_console_cancel_failed run_id=%s", run_id)
+                        try:
+                            os.killpg(pgid, _signal.SIGKILL)
+                        except ProcessLookupError:
+                            pgid = None
+                        except Exception:
+                            logger.exception("run_console_killpg_sigkill_failed run_id=%s pgid=%s", run_id, pgid)
+                            proc.kill()
+                        if pgid is not None and not _await_group_exit(
+                            proc, pgid, self._cancel_grace,
+                        ):
+                            logger.error(
+                                "run_console_group_alive_after_sigkill run_id=%s pgid=%s", run_id, pgid,
+                            )
+            except Exception:
+                logger.exception("run_console_cancel_failed run_id=%s", run_id)
         # 等 reader 线程跑完 _finalize（释放 run_key + 写终态），使 cancel() 返回时
         # 调用方可立即用同 run_key 重起，不会撞 RunKeyBusyError。
-        if run._thread is not None and run._thread.is_alive():
+        if wait and run._thread is not None and run._thread.is_alive():
             run._thread.join(timeout=self._cancel_grace + 2.0)
         logger.info("run_console_cancel_requested run_id=%s", run_id)
         return True
@@ -1116,30 +1120,43 @@ class RunConsole:
         self.cancel(run.run_id)
 
     def shutdown(self) -> None:
-        """进程退出收尾：cancel 所有 inflight run 并 join reader 线程。
+        """进程退出收尾：cancel 所有未终态 run 并等待清理/释锁完成。
 
-        幂等、安全——无 run 或已终止的直接跳过。在 lifespan shutdown 调用，
-        避免子进程成孤儿（daemon reader 线程被强杀但 Popen 子进程不会随父退出）。
-        不清空单例，与 _reset_for_tests（测试专用，清单例）区分。
+        幂等、安全——无 run 或已终态的直接跳过。在 lifespan shutdown 调用，
+        避免子进程成孤儿（daemon reader 线程被强杀但 Popen 子进程不会随父退出）；
+        若某 run 仍在清理回调（``not _terminal_ready``）且尚未收尾，绝不提前
+        移除本地 ``run_key`` 或调用全局 ``release_run_key``。
         """
         if not self._configured:
             return
-        self._registry_ticker_stop.set()
         with self._lock:
             runs = list(self._runs.values())
         if not runs:
+            self._registry_ticker_stop.set()
             return
         logger.info("run_console_shutdown inflight=%d", len(runs))
         for run in runs:
             try:
-                if run.status not in _TERMINAL_STATUSES:
-                    self.cancel(run.run_id)
+                with run._lock:
+                    terminal_ready = run._terminal_ready
+                if not terminal_ready:
+                    self.cancel(run.run_id, wait=False)
             except Exception:
                 logger.exception("run_console_shutdown_cancel_failed run_id=%s", run.run_id)
-        # #1737 P1：cancel→reader→_finalize 之外再显式兜底释放（CAS 幂等）
-        if _console_registry.console_registry_enabled():
-            for run in runs:
-                self._release_key(run.run_key, run_id=run.run_id)
+        wait_timeout = max(2.0, float(self._cancel_grace) + 2.0)
+        for run in runs:
+            th = run._thread
+            if th is not None and th.is_alive():
+                th.join(timeout=wait_timeout)
+        self._registry_ticker_stop.set()
+        for run in runs:
+            with run._lock:
+                terminal_ready = run._terminal_ready
+            if terminal_ready:
+                with self._lock:
+                    still_inflight = run.run_key in self._inflight_keys
+                if still_inflight:
+                    self._release_key(run.run_key, run_id=run.run_id)
         logger.info("run_console_shutdown_complete")
 
 

@@ -77,7 +77,7 @@ def _hot_update_direct(
     from backend.services.host_upgrade_gate import (
         HostUpgradeGateError,
         begin_host_upgrade,
-        end_host_upgrade,
+        hold_upgrade_gate_lease,
     )
 
     active_statuses = {
@@ -180,7 +180,7 @@ def _hot_update_direct(
                 results.append(row)
                 continue
 
-            try:
+            with hold_upgrade_gate_lease(db, host.id, holder):
                 if plan.code_drift and code_tarball is None:
                     build_t0 = time.monotonic()
                     code_tarball = _build_tarball(kind="code")
@@ -200,8 +200,6 @@ def _hot_update_direct(
                     code_drift=plan.code_drift,
                     code_tarball=code_tarball if plan.code_drift else None,
                 )
-            finally:
-                end_host_upgrade(db, host.id, holder)
             row["aborted_jobs"] = (
                 (gate["aborted_summary"] or {}).get("aborted_jobs", [])
             )

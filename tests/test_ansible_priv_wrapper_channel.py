@@ -69,10 +69,20 @@ def _shared_tasks() -> list[dict]:
     return yaml.safe_load(SHARED_TASK.read_text(encoding="utf-8"))
 
 
+def _iter_play_tasks(tasks: list):
+    for t in tasks or []:
+        if not isinstance(t, dict):
+            continue
+        yield t
+        for key in ("block", "rescue", "always"):
+            if isinstance(t.get(key), list):
+                yield from _iter_play_tasks(t[key])
+
+
 def _priv_includes(play: dict) -> list[dict]:
     return [
         t
-        for t in (play.get("tasks") or [])
+        for t in _iter_play_tasks(play.get("tasks") or [])
         if "agent_deploy/tasks/priv_wrapper.yml" in str(t.get("ansible.builtin.include_tasks", ""))
     ]
 

@@ -21,11 +21,14 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from backend.core.database import SessionLocal
 from backend.models.enums import JobStatus
 from backend.models.host import Host
 from backend.models.job import JobInstance
@@ -304,6 +307,46 @@ def renew_host_upgrade_window(
     return renew_maintenance_window(db, host_id, holder, ttl_seconds=ttl_seconds)
 
 
+def session_factory_for_db(db: Session) -> Callable[[], Session]:
+    """返回与当前请求/会话同源的独立 ``Session`` 工厂，供后台 keeper 线程安全续期。"""
+    bind = db.get_bind()
+    if isinstance(bind, Engine):
+        return lambda: Session(bind, expire_on_commit=False)
+    return SessionLocal
+
+
+@contextmanager
+def hold_upgrade_gate_lease(
+    db: Session,
+    host_id: str,
+    holder: str,
+    *,
+    session_factory: Optional[Callable[[], Session]] = None,
+    ttl_seconds: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+) -> Iterator[Any]:
+    """在同步远端升级/脚本热更新期间持续续期并在结束时释放维护窗口（B17-U1 / ADR-0071 §2.2）。"""
+    factory = session_factory or session_factory_for_db(db)
+    keeper = start_maintenance_lease_keeper(
+        host_id=host_id,
+        holder=holder,
+        session_factory=factory,
+        ttl_seconds=ttl_seconds,
+        interval_seconds=interval_seconds,
+    )
+    try:
+        yield keeper
+    finally:
+        try:
+            keeper.stop()
+        finally:
+            try:
+                db.expire_all()
+            except Exception:
+                pass
+            end_host_upgrade(db, host_id, holder)
+
+
 def wrap_runconsole_with_upgrade_gate(
     host_id: str,
     gate_holder: Optional[str],
@@ -312,27 +355,41 @@ def wrap_runconsole_with_upgrade_gate(
     session_factory: Callable[[], Session],
     ttl_seconds: Optional[int] = None,
     interval_seconds: Optional[float] = None,
+    max_duration_seconds: Optional[float] = None,
     on_limit: Optional[Callable[[], None]] = None,
+    on_after_release: Optional[Callable[[Any], None]] = None,
 ) -> tuple[Callable[[Any], None], Callable[[], None]]:
     """绑定异步 RunConsole 回调与维护窗口续期/终态释锁（B17-U1 / ADR-0071 §2.2）。
 
     返回 ``(wrapped_on_complete, abort_on_start_failure)``：
-    - 运行期间与 ``on_complete``（清理/回滚）期间均由 ``MaintenanceWindowLeaseKeeper`` 周期续期；
-    - 仅在 ``on_complete`` 执行完成（含审计、清理与配置回退）后才停 keeper 并释放同一 ``holder``；
-    - 释锁写入失败时向上传播给 ``RunConsole._finalize``，避免控制台伪报 ``SUCCESS``；
+    - 运行期间与 ``on_complete``（清理/回滚）期间均由 ``MaintenanceWindowLeaseKeeper`` 周期续期
+      （即使触及软上限通知 ``on_limit`` 仍持续保活至清理结束）；
+    - 仅在 ``on_complete`` 完成后才停 keeper 并释放同一 ``holder``；
+    - 释锁写入失败或触发上限/丢锁时先把 ``run`` 终态降级为 ``FAILED``，再执行
+      ``on_after_release`` 持久化审计与清活跃记录，最后向上传播给 ``RunConsole._finalize``；
     - 启动失败时停止续期并尽力释放同一 ``holder``。
     """
     if not gate_holder:
-        return on_complete, (lambda: None)
+        def _plain_complete(run: Any) -> None:
+            try:
+                on_complete(run)
+            finally:
+                if on_after_release is not None:
+                    on_after_release(run)
 
-    keeper = start_maintenance_lease_keeper(
-        host_id=host_id,
-        holder=gate_holder,
-        session_factory=session_factory,
-        ttl_seconds=ttl_seconds,
-        interval_seconds=interval_seconds,
-        on_limit=on_limit,
-    )
+        return _plain_complete, (lambda: None)
+
+    keeper_kwargs: dict[str, Any] = {
+        "host_id": host_id,
+        "holder": gate_holder,
+        "session_factory": session_factory,
+        "ttl_seconds": ttl_seconds,
+        "interval_seconds": interval_seconds,
+        "on_limit": on_limit,
+    }
+    if max_duration_seconds is not None:
+        keeper_kwargs["max_duration_seconds"] = max_duration_seconds
+    keeper = start_maintenance_lease_keeper(**keeper_kwargs)
 
     def _release_holder(*, raise_on_error: bool) -> None:
         close_db: Optional[Session] = None
@@ -360,14 +417,56 @@ def wrap_runconsole_with_upgrade_gate(
                 except Exception:
                     pass
 
+    def _downgrade_run_on_error(run: Any, exc: BaseException) -> None:
+        if run is None or not hasattr(run, "status"):
+            return
+        err_msg = f"on_complete_failed: {type(exc).__name__}: {exc}"[:500]
+        lock = getattr(run, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(run, "status", None) == "SUCCESS":
+                    run.status = "FAILED"
+                if not getattr(run, "error", None):
+                    try:
+                        run.error = err_msg
+                    except Exception:
+                        pass
+        else:
+            if getattr(run, "status", None) == "SUCCESS":
+                try:
+                    run.status = "FAILED"
+                except Exception:
+                    pass
+
     def _wrapped_on_complete(run: Any) -> None:
+        on_complete_exc: Optional[BaseException] = None
+        release_exc: Optional[BaseException] = None
         try:
-            on_complete(run)
+            try:
+                on_complete(run)
+            except BaseException as exc:
+                on_complete_exc = exc
         finally:
             try:
                 keeper.stop()
             finally:
-                _release_holder(raise_on_error=True)
+                try:
+                    _release_holder(raise_on_error=True)
+                except BaseException as exc:
+                    release_exc = exc
+
+        lease_exc: Optional[BaseException] = None
+        if keeper.limit_reached or keeper.lease_lost:
+            lease_exc = RuntimeError(
+                f"maintenance window lease interrupted host={host_id} holder={gate_holder}"
+            )
+        combined_exc = on_complete_exc or release_exc or lease_exc
+        if combined_exc is not None:
+            _downgrade_run_on_error(run, combined_exc)
+        if on_after_release is not None:
+            on_after_release(run)
+        if combined_exc is not None:
+            raise combined_exc
 
     def _abort_on_start_failure() -> None:
         keeper.stop()

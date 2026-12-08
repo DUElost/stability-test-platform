@@ -20,12 +20,18 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.core.ssh_security import (
+    SshSecurityConfigError,
+    create_ssh_client,
+    resolve_host_ssh_credentials,
+)
 from backend.models.host import Host, HostCapabilityPolicy
+from backend.services.host_updater import _resolve_ssh_creds
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +75,21 @@ def in_maintenance_window(
     return until > now_utc
 
 
+def _unverified_policies_for_host(db: Session, host_id: str) -> list[HostCapabilityPolicy]:
+    return (
+        db.execute(
+            select(HostCapabilityPolicy)
+            .where(
+                HostCapabilityPolicy.host_id == host_id,
+                HostCapabilityPolicy.convergence_stage.in_(("in_progress", "pending_verify")),
+            )
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+
 def _mark_in_progress_policies_pending_verify(
     db: Session,
     host_id: str,
@@ -76,18 +97,11 @@ def _mark_in_progress_policies_pending_verify(
     reason: str,
 ) -> None:
     """将因崩溃/重启/异常退出遗留的 ``in_progress`` 策略标为待核验（B17-U1 / ADR-0071 §2.2）。"""
-    in_progress_policies = (
-        db.execute(
-            select(HostCapabilityPolicy)
-            .where(
-                HostCapabilityPolicy.host_id == host_id,
-                HostCapabilityPolicy.convergence_stage == "in_progress",
-            )
-            .with_for_update()
-        )
-        .scalars()
-        .all()
-    )
+    in_progress_policies = [
+        pol
+        for pol in _unverified_policies_for_host(db, host_id)
+        if pol.convergence_stage == "in_progress"
+    ]
     if not in_progress_policies:
         return
     now_utc = datetime.now(timezone.utc)
@@ -98,14 +112,100 @@ def _mark_in_progress_policies_pending_verify(
         pol.updated_at = now_utc
 
 
-def acquire_maintenance_window(
-    db: Session, host_id: str, holder: str, ttl_seconds: Optional[int] = None,
-) -> bool:
-    """占用窗口；已被占用（未过期）返回 False。占用成功后立即提交。
+def _verify_host_remote_state_readonly(row: Host) -> tuple[bool, str]:
+    """接管孤儿窗口或核销待核验状态前先只读核验远端主机绑定/网桥实态（fail-closed）。"""
+    if not row.ip:
+        return False, "missing_host_ip"
+    try:
+        creds, _migrated = resolve_host_ssh_credentials(
+            row, inventory_lookup=_resolve_ssh_creds,
+        )
+    except SshSecurityConfigError as exc:
+        return False, f"ssh_security_config_error:{exc}"
+    if not creds.password and not creds.key_path:
+        return False, "missing_ssh_credentials"
 
-    提交是必须的：热更新本身是分钟级同步操作，未提交的窗口对其他进程不可见，
-    等于没有互斥。若前任 holder 窗口已过期仍残留未清理标识，先将其未收敛的
-    ``in_progress`` 策略标为 ``pending_verify`` 后再接管（ADR-0071 §2.2）。
+    # 只读检测：核对 Agent 网络台账无未释放绑定且内核无残留 br-stpusb-* 受控网桥。
+    probe_cmd = (
+        "python3 -c \""
+        "import json, os, subprocess, sys; "
+        "ledger='/var/lib/stp-agent/network_ledger.json'; "
+        "data=json.load(open(ledger)) if os.path.exists(ledger) else {'sessions':{}}; "
+        "active=[k for k,v in (data.get('sessions') or {}).items() "
+        "if isinstance(v,dict) and v.get('status') in {'RESERVED','PROVISIONING','ACTIVE','RELEASING','RELEASE_FAILED'}]; "
+        "links=subprocess.check_output(['ip','-o','link','show'], text=True); "
+        "bridges=[l for l in links.splitlines() if 'br-stpusb-' in l]; "
+        "sys.exit(0 if not active and not bridges else 2)"
+        "\""
+    )
+    client = None
+    try:
+        client = create_ssh_client(
+            row.ip,
+            port=row.ssh_port or 22,
+            username=creds.user,
+            password=creds.password,
+            key_path=creds.key_path,
+            known_hosts_path=creds.known_hosts_path,
+            timeout=5,
+        )
+        _stdin, stdout, _stderr = client.exec_command(probe_cmd, timeout=5)
+        rc = stdout.channel.recv_exit_status()
+        if rc == 0:
+            return True, "verified_remote_idle"
+        return False, f"remote_unclean_or_busy:rc={rc}"
+    except Exception as exc:
+        return False, f"remote_verify_error:{type(exc).__name__}"
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _verify_orphan_host_state(
+    row: Host,
+    remote_verifier: Optional[Callable[[Host], Any]] = None,
+) -> tuple[bool, str]:
+    if remote_verifier is None:
+        return _verify_host_remote_state_readonly(row)
+    result = remote_verifier(row)
+    if isinstance(result, tuple) and len(result) >= 2:
+        return bool(result[0]), str(result[1])
+    return bool(result), "verified_by_hook" if result else "remote_verifier_rejected"
+
+
+def _transition_verified_policies(
+    db: Session,
+    host_id: str,
+    *,
+    reason: str,
+) -> None:
+    policies = _unverified_policies_for_host(db, host_id)
+    if not policies:
+        return
+    now_utc = datetime.now(timezone.utc)
+    truncated = reason[:500]
+    for pol in policies:
+        pol.convergence_stage = "failed"
+        pol.last_error = truncated
+        pol.updated_at = now_utc
+
+
+def acquire_maintenance_window(
+    db: Session,
+    host_id: str,
+    holder: str,
+    ttl_seconds: Optional[int] = None,
+    *,
+    remote_verifier: Optional[Callable[[Host], Any]] = None,
+) -> bool:
+    """占用窗口；已被占用（未过期）或存在未核实孤儿状态时返回 False。
+
+    若前任 holder 窗口已过期且存在 ``in_progress``/``pending_verify`` 能力策略，
+    必须先将 ``in_progress`` 标为 ``pending_verify`` 落库，再经远端只读核验；
+    远端未能证实干净前绝不覆盖原 ``holder`` 或放行新窗口（ADR-0071 §2.2）。
     """
     row = db.execute(
         select(Host).where(Host.id == host_id).with_for_update().execution_options(populate_existing=True)
@@ -118,13 +218,37 @@ def acquire_maintenance_window(
             host_id, holder, row.maintenance_holder,
         )
         return False
-    if row.maintenance_holder:
-        stale_holder = row.maintenance_holder
+    stale_holder = row.maintenance_holder or ""
+    unverified_policies = _unverified_policies_for_host(db, host_id)
+    if unverified_policies:
         _mark_in_progress_policies_pending_verify(
             db,
             host_id,
-            reason=f"stale_maintenance_holder:{stale_holder}",
+            reason=f"stale_maintenance_holder:{stale_holder or 'unverified'}",
         )
+        db.commit()
+        verified, verify_reason = _verify_orphan_host_state(
+            row, remote_verifier=remote_verifier,
+        )
+        if not verified:
+            logger.warning(
+                "host_maintenance_orphan_takeover_blocked host=%s stale_holder=%s "
+                "new_holder=%s reason=%s",
+                host_id, stale_holder, holder, verify_reason,
+            )
+            return False
+        # Re-lock row after remote I/O and commit before granting new holder
+        row = db.execute(
+            select(Host).where(Host.id == host_id).with_for_update().execution_options(populate_existing=True)
+        ).scalars().first()
+        if row is None or in_maintenance_window(row.maintenance_until):
+            return False
+        _transition_verified_policies(
+            db,
+            host_id,
+            reason=f"orphan_verified:{stale_holder or 'orphan'}:{verify_reason}",
+        )
+    elif stale_holder:
         logger.warning(
             "host_maintenance_orphan_holder_recovered host=%s stale_holder=%s new_holder=%s",
             host_id, stale_holder, holder,
@@ -194,8 +318,9 @@ def reconcile_orphan_maintenance_window(
     expected_holder: str,
     *,
     reason: str = "control_plane_restart_orphan",
+    remote_verifier: Optional[Callable[[Host], Any]] = None,
 ) -> bool:
-    """控制面崩溃恢复或孤儿清扫路径在释放前先标记待核验（本单元尚无 U2 远端探针）再凭 matching holder 释放。"""
+    """控制面崩溃恢复或孤儿清扫：先将 ``in_progress`` 标为 ``pending_verify`` 并先核实远端实态再释锁。"""
     if not expected_holder:
         return False
     row = db.execute(
@@ -204,7 +329,27 @@ def reconcile_orphan_maintenance_window(
     if row is None or row.maintenance_holder != expected_holder:
         return False
 
-    _mark_in_progress_policies_pending_verify(db, host_id, reason=reason)
+    unverified = _unverified_policies_for_host(db, host_id)
+    if unverified:
+        _mark_in_progress_policies_pending_verify(db, host_id, reason=reason)
+        db.commit()
+        verified, verify_reason = _verify_orphan_host_state(
+            row, remote_verifier=remote_verifier,
+        )
+        if not verified:
+            logger.warning(
+                "host_maintenance_orphan_reconcile_blocked host=%s holder=%s reason=%s",
+                host_id, expected_holder, verify_reason,
+            )
+            return False
+        row = db.execute(
+            select(Host).where(Host.id == host_id).with_for_update().execution_options(populate_existing=True)
+        ).scalars().first()
+        if row is None or row.maintenance_holder != expected_holder:
+            return False
+        _transition_verified_policies(
+            db, host_id, reason=f"{reason}:{verify_reason}",
+        )
     row.maintenance_until = None
     row.maintenance_holder = ""
     db.commit()
@@ -212,7 +357,7 @@ def reconcile_orphan_maintenance_window(
 
 
 class MaintenanceWindowLeaseKeeper:
-    """后台按低于 TTL 的周期为 RunConsole / 长耗时收敛续期维护窗口（B17-U1）。"""
+    """后台按低于 TTL 的周期为 RunConsole / 同步长耗时操作续期维护窗口（B17-U1）。"""
 
     def __init__(
         self,
@@ -225,19 +370,23 @@ class MaintenanceWindowLeaseKeeper:
         max_duration_seconds: float = float(_MAX_TTL_SECONDS),
         max_renewals: int = 200,
         on_limit: Optional[Callable[[], None]] = None,
+        keep_alive_during_cleanup: bool = True,
     ) -> None:
         self.host_id = host_id
         self.holder = holder
         self._session_factory = session_factory
         self._ttl_seconds = ttl_seconds or _ttl()
-        default_interval = max(5.0, min(60.0, float(self._ttl_seconds) / 3.0))
+        default_interval = max(0.05, min(60.0, float(self._ttl_seconds) / 3.0))
         self._interval_seconds = max(0.05, float(interval_seconds or default_interval))
         self._max_duration_seconds = max(self._interval_seconds, float(max_duration_seconds))
         self._max_renewals = max(1, int(max_renewals))
         self._on_limit = on_limit
+        self._keep_alive_during_cleanup = bool(keep_alive_during_cleanup)
         self._stop_event = threading.Event()
         self._started_at: Optional[float] = None
         self._thread: Optional[threading.Thread] = None
+        self.limit_reached = False
+        self.lease_lost = False
 
     def start(self) -> "MaintenanceWindowLeaseKeeper":
         self._started_at = time.monotonic()
@@ -298,53 +447,63 @@ class MaintenanceWindowLeaseKeeper:
                     exc_info=True,
                 )
 
+    def _renew_once(self) -> bool:
+        db: Optional[Session] = None
+        try:
+            db = self._session_factory()
+            renewed = renew_maintenance_window(
+                db,
+                self.host_id,
+                self.holder,
+                ttl_seconds=self._ttl_seconds,
+            )
+            if not renewed:
+                self.lease_lost = True
+            return renewed
+        except Exception:
+            logger.warning(
+                "host_maintenance_renew_failed host=%s holder=%s",
+                self.host_id,
+                self.holder,
+                exc_info=True,
+            )
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            return True
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
     def _run_loop(self) -> None:
         renewals = 0
-        while renewals < self._max_renewals:
+        while True:
             if self._stop_event.wait(self._interval_seconds):
                 return
-            if (
-                self._started_at is not None
-                and (time.monotonic() - self._started_at) >= self._max_duration_seconds
+            if not self.limit_reached and (
+                renewals >= self._max_renewals
+                or (
+                    self._started_at is not None
+                    and (time.monotonic() - self._started_at) >= self._max_duration_seconds
+                )
             ):
                 logger.warning(
                     "host_maintenance_lease_max_duration_reached host=%s holder=%s",
                     self.host_id,
                     self.holder,
                 )
+                self.limit_reached = True
                 self._handoff_on_limit()
-                return
-            renewals += 1
-            db: Optional[Session] = None
-            try:
-                db = self._session_factory()
-                renewed = renew_maintenance_window(
-                    db,
-                    self.host_id,
-                    self.holder,
-                    ttl_seconds=self._ttl_seconds,
-                )
-                if not renewed:
+                if not self._keep_alive_during_cleanup:
                     return
-            except Exception:
-                logger.warning(
-                    "host_maintenance_renew_failed host=%s holder=%s",
-                    self.host_id,
-                    self.holder,
-                    exc_info=True,
-                )
-                if db is not None:
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
-            finally:
-                if db is not None:
-                    try:
-                        db.close()
-                    except Exception:
-                        pass
-        self._handoff_on_limit()
+            renewals += 1
+            if not self._renew_once():
+                return
 
 
 def start_maintenance_lease_keeper(
@@ -356,6 +515,7 @@ def start_maintenance_lease_keeper(
     interval_seconds: Optional[float] = None,
     max_duration_seconds: float = float(_MAX_TTL_SECONDS),
     on_limit: Optional[Callable[[], None]] = None,
+    keep_alive_during_cleanup: bool = True,
 ) -> MaintenanceWindowLeaseKeeper:
     """Create and start a periodic maintenance window lease keeper."""
     return MaintenanceWindowLeaseKeeper(
@@ -366,6 +526,7 @@ def start_maintenance_lease_keeper(
         interval_seconds=interval_seconds,
         max_duration_seconds=max_duration_seconds,
         on_limit=on_limit,
+        keep_alive_during_cleanup=keep_alive_during_cleanup,
     ).start()
 
 

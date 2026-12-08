@@ -57,6 +57,7 @@ from backend.services.device_usbnet_bulk import bulk_manage_device_usbnet
 from backend.services.errors import Conflict
 from backend.services.network_return import request_manual_network_release_sync
 from backend.services.host_maintenance import (
+    HostMaintenanceConflict,
     acquire_maintenance_window,
     in_maintenance_window,
     reconcile_orphan_maintenance_window,
@@ -269,21 +270,37 @@ def test_reconcile_orphan_maintenance_window_marks_pending_verify(db_session, sa
     )
     db_session.add(pol)
     db_session.commit()
-    assert acquire_maintenance_window(db_session, sample_host.id, holder="orphan:1", ttl_seconds=120)
+    # Force-seed orphan holder without triggering unverified takeover check
+    sample_host.maintenance_holder = "orphan:1"
+    sample_host.maintenance_until = datetime.now(timezone.utc) + timedelta(seconds=120)
+    db_session.commit()
 
     # Holder mismatch must not disturb window or policy
-    assert reconcile_orphan_maintenance_window(db_session, sample_host.id, "other") is False
+    assert reconcile_orphan_maintenance_window(
+        db_session, sample_host.id, "other", remote_verifier=lambda _h: (True, "ok")
+    ) is False
     db_session.refresh(sample_host)
     db_session.refresh(pol)
     assert in_maintenance_window(sample_host.maintenance_until)
     assert pol.convergence_stage == "in_progress"
 
-    assert reconcile_orphan_maintenance_window(db_session, sample_host.id, "orphan:1") is True
+    # Without remote confirmation, orphan reconcile marks pending_verify and refuses release (fail-closed)
+    assert reconcile_orphan_maintenance_window(db_session, sample_host.id, "orphan:1") is False
+    db_session.refresh(sample_host)
+    db_session.refresh(pol)
+    assert sample_host.maintenance_holder == "orphan:1"
+    assert pol.convergence_stage == "pending_verify"
+    assert pol.last_error == "control_plane_restart_orphan"
+
+    # Once remote state is verified clean, reconcile transitions pending_verify and releases lock
+    assert reconcile_orphan_maintenance_window(
+        db_session, sample_host.id, "orphan:1", remote_verifier=lambda _h: (True, "clean")
+    ) is True
     db_session.refresh(sample_host)
     db_session.refresh(pol)
     assert not in_maintenance_window(sample_host.maintenance_until)
-    assert pol.convergence_stage == "pending_verify"
-    assert pol.last_error == "control_plane_restart_orphan"
+    assert sample_host.maintenance_holder == ""
+    assert pol.convergence_stage == "failed"
 
 
 # ── 2. RunConsole cancel() & _finalize() Ordering ──────────────────────────
@@ -819,7 +836,7 @@ def test_lease_survives_long_on_complete_and_release_failure_not_success(db_sess
     assert rc.status("rel-fail")["status"] == "FAILED"
 
 
-def test_expired_orphan_holder_takeover_and_monotonic_renewal(db_session, sample_host):
+def test_expired_orphan_holder_takeover_and_monotonic_renewal(db_session, client, sample_host):
     pol = HostCapabilityPolicy(
         host_id=sample_host.id,
         capability_id="usb_net",
@@ -831,10 +848,35 @@ def test_expired_orphan_holder_takeover_and_monotonic_renewal(db_session, sample
     sample_host.maintenance_holder = "crashed-holder"
     db_session.commit()
 
-    begin_host_upgrade(db_session, sample_host.id, holder="fresh-takeover")
+    # Unverified expired orphan via real agent upgrade-gate API MUST return 409 (not 200),
+    # persist pending_verify, and NOT overwrite maintenance_holder
+    resp = client.post(
+        f"/api/v1/agent/hosts/{sample_host.id}/upgrade-gate",
+        json={"holder": "fresh-api-takeover"},
+        headers={"X-Agent-Secret": get_agent_secret()},
+    )
+    assert resp.status_code == 409, resp.text
+    db_session.expire_all()
+    sample_host = db_session.get(Host, sample_host.id)
     db_session.refresh(pol)
+    assert sample_host.maintenance_holder == "crashed-holder"
     assert pol.convergence_stage == "pending_verify"
     assert "stale_maintenance_holder:crashed-holder" in (pol.last_error or "")
+
+    # Subsequent acquire without remote verification STILL refuses takeover
+    with pytest.raises(HostMaintenanceConflict):
+        begin_host_upgrade(db_session, sample_host.id, holder="fresh-takeover-2")
+
+    # Verified clean remote state unlocks takeover cleanly
+    assert acquire_maintenance_window(
+        db_session,
+        sample_host.id,
+        holder="fresh-takeover",
+        ttl_seconds=60,
+        remote_verifier=lambda _h: (True, "clean_idle"),
+    )
+    db_session.refresh(pol)
+    assert pol.convergence_stage == "failed"
 
     now = datetime.now(timezone.utc)
     assert renew_maintenance_window(
@@ -1024,3 +1066,250 @@ def test_fast_exiting_flash_prereqs_and_install_allow_subsequent_requests(
     finally:
         flash_prereqs._clear_active(hid)
         agent_installer._clear_active(hid)
+
+
+# ── 6. PR #4405 Round-2 Independent Review Regression Tests ────────────────
+
+
+def test_sync_hot_update_entries_hold_lease_across_short_ttl(
+    db_session, client, admin_headers, sample_host, monkeypatch
+):
+    from backend.core.ssh_security import ResolvedSshCredentials
+    from backend.scripts import batch_hot_update
+    from backend.services.precheck import sync as precheck_sync
+
+    hid = sample_host.id
+    sample_host.ip = "10.0.0.99"
+    sample_host.status = "ONLINE"
+    db_session.commit()
+
+    monkeypatch.setenv("STP_HOST_MAINTENANCE_TTL_SECONDS", "1")
+    monkeypatch.setattr(
+        precheck_sync,
+        "resolve_host_ssh_credentials",
+        lambda *_a, **_kw: (ResolvedSshCredentials(user="root", password="pw"), False),
+    )
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.resolve_host_ssh_credentials",
+        lambda *_a, **_kw: (ResolvedSshCredentials(user="root", password="pw"), False),
+    )
+    monkeypatch.setattr(
+        "backend.core.ssh_security.resolve_host_ssh_credentials",
+        lambda *_a, **_kw: (ResolvedSshCredentials(user="root", password="pw"), False),
+    )
+
+    intruder_results: list[bool] = []
+
+    def slow_hot_update(**_kwargs):
+        time.sleep(1.35)
+        with SessionLocal() as second:
+            intruder_results.append(acquire_maintenance_window(second, hid, "intruder-sync"))
+        return {
+            "ok": True,
+            "converged": True,
+            "reason": "updated",
+            "message": "ok",
+            "artifact_digest": "d1",
+            "code_version": "v1",
+        }
+
+    # 1) precheck/sync.py
+    monkeypatch.setattr(precheck_sync, "execute_hot_update", slow_hot_update)
+    ok, err = precheck_sync.sync_host_via_hot_update(hid, db_session)
+    assert ok is True and err is None
+    assert intruder_results == [False]
+
+    # 2) POST /api/v1/hosts/{id}/hot-update
+    intruder_results.clear()
+    monkeypatch.setattr("backend.api.routes.hosts.execute_hot_update", slow_hot_update)
+    resp = client.post(
+        f"/api/v1/hosts/{hid}/hot-update?force=true",
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert intruder_results == [False]
+
+    # 3) batch_hot_update.py --direct
+    intruder_results.clear()
+    monkeypatch.setattr("backend.services.host_updater.execute_hot_update", slow_hot_update)
+    monkeypatch.setattr("backend.services.host_updater._build_tarball", lambda **_kw: b"tar")
+    assert (
+        batch_hot_update._hot_update_direct(
+            include_active=True, abort_running_jobs=False, force=True
+        )
+        == 0
+    )
+    assert intruder_results == [False]
+
+
+def test_keeper_limit_during_slow_cleanup_keeps_lease_and_never_reports_success(
+    db_session, sample_host
+):
+    from backend.services import host_maintenance as hm
+
+    hid = sample_host.id
+    assert acquire_maintenance_window(db_session, hid, "limit-cleanup", ttl_seconds=1)
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
+    rc = RunConsole()
+    run_box: list[str] = []
+
+    def slow_cleanup(_run):
+        cleanup_entered.set()
+        # Even while blocked in cleanup, cancel(run_id) must be accepted (not_terminal_ready)
+        assert cleanup_release.wait(timeout=5.0)
+
+    def _on_limit():
+        if run_box:
+            rc.cancel(run_box[0], wait=False)
+
+    orig_keeper = hm.MaintenanceWindowLeaseKeeper
+
+    def short_limit_keeper(**kwargs):
+        kwargs["max_duration_seconds"] = 0.16
+        kwargs["interval_seconds"] = 0.05
+        kwargs["ttl_seconds"] = 1
+        return orig_keeper(**kwargs)
+
+    with patch("backend.services.host_upgrade_gate.start_maintenance_lease_keeper", side_effect=lambda **kw: short_limit_keeper(**kw).start()):
+        wrapped, _ = wrap_runconsole_with_upgrade_gate(
+            hid,
+            "limit-cleanup",
+            slow_cleanup,
+            session_factory=SessionLocal,
+            on_limit=_on_limit,
+        )
+    run = rc_module.ConsoleRun("lim-run", "lim-key", "lim", on_complete=wrapped)
+    run._proc = object()
+    rc._runs[run.run_id] = run
+    run_box.append(run.run_id)
+
+    fin = threading.Thread(target=rc._finalize, args=(run, 0))
+    fin.start()
+    try:
+        assert cleanup_entered.wait(timeout=3.0)
+        time.sleep(1.3)
+        # During cleanup past keeper limit, cancel must succeed (not False), status stays RUNNING, and second holder blocked
+        assert rc.status(run.run_id)["status"] == "RUNNING"
+        with SessionLocal() as second:
+            assert not acquire_maintenance_window(second, hid, "intruder-limit"), (
+                "keeper must continue holding maintenance window until cleanup completes"
+            )
+        assert rc.cancel(run.run_id, wait=False) is True
+    finally:
+        cleanup_release.set()
+        fin.join(timeout=5.0)
+
+    assert run.to_status()["status"] in ("FAILED", "CANCELED")
+    assert run.to_status()["status"] != "SUCCESS"
+
+
+def test_run_console_shutdown_waits_for_cleanup_and_keeps_key_if_still_running(
+    tmp_path, monkeypatch
+):
+    RunConsole._reset_for_tests()
+    console_registry = rc_module._console_registry
+
+    rc = RunConsole.instance().configure(log_root=str(tmp_path), cancel_grace_seconds=0.3)
+    release_calls: list[str] = []
+    monkeypatch.setattr(console_registry, "console_registry_enabled", lambda: True)
+    monkeypatch.setattr(console_registry, "acquire_run_key", lambda *a, **kw: "ok")
+    monkeypatch.setattr(console_registry, "register_owner", lambda *a, **kw: None)
+    monkeypatch.setattr(console_registry, "renew_run_key", lambda *a, **kw: console_registry.RENEW_OK)
+    monkeypatch.setattr(console_registry, "renew_owner", lambda *a, **kw: "ok")
+    monkeypatch.setattr(console_registry, "refresh_status_ttl", lambda *a, **kw: True)
+    monkeypatch.setattr(console_registry, "read_cancel_request", lambda *a, **kw: None)
+    monkeypatch.setattr(console_registry, "publish_status_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(console_registry, "delete_status_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(console_registry, "release_owner", lambda *a, **kw: None)
+    monkeypatch.setattr(console_registry, "release_run_key", lambda k, **_kw: release_calls.append(k))
+
+    entered = threading.Event()
+    allow_exit = threading.Event()
+
+    def blocked_cleanup(_run):
+        entered.set()
+        allow_exit.wait(timeout=1.5)
+
+    try:
+        rid = rc.start(
+            run_key="shutdown-key",
+            cmd=[sys.executable, "-c", "print('done')"],
+            label="sd-cleanup",
+            on_complete=blocked_cleanup,
+        )
+        assert entered.wait(timeout=3.0)
+        # Shrink shutdown join by setting low _cancel_grace and calling shutdown while cleanup still waits;
+        # shutdown must NOT release local/global key while public status is RUNNING.
+        t_sd = threading.Thread(target=rc.shutdown)
+        t_sd.start()
+        time.sleep(0.25)
+        assert rc.status(rid)["status"] == "RUNNING"
+        assert "shutdown-key" in rc._inflight_keys
+        assert release_calls == []
+        allow_exit.set()
+        t_sd.join(timeout=5.0)
+        assert rc.status(rid)["status"] in ("SUCCESS", "CANCELED")
+        assert release_calls == ["shutdown-key"]
+    finally:
+        allow_exit.set()
+        RunConsole._reset_for_tests()
+
+
+def test_install_and_flash_prereqs_status_reflect_gate_release_failure(
+    db_session, client, admin_headers, sample_host, monkeypatch, tmp_path
+):
+    from backend.services import agent_installer, flash_prereqs
+
+    hid = sample_host.id
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    monkeypatch.setenv("STP_AGENT_INSTALL_API_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(
+        flash_prereqs,
+        "prepare_ensure_flash_prereqs",
+        lambda _hid: {
+            "ok": True,
+            "cmd": [sys.executable, "-c", "print('ok')"],
+            "cwd": str(tmp_path),
+            "env": {},
+            "cleanup": lambda: None,
+            "cmd_line": "flash-rel-fail",
+        },
+    )
+    monkeypatch.setattr(
+        agent_installer,
+        "prepare_install_agent",
+        lambda _hid, install_options=None: {
+            "ok": True,
+            "cmd": [sys.executable, "-c", "print('ok')"],
+            "cwd": str(tmp_path),
+            "env": {},
+            "cleanup": lambda: None,
+            "cmd_line": "inst-rel-fail",
+        },
+    )
+
+    with patch("shutil.which", return_value="/usr/bin/ansible-playbook"):
+        with patch("backend.services.host_upgrade_gate.end_host_upgrade", side_effect=RuntimeError("release write fail")):
+            r_inst = client.post(f"/api/v1/hosts/{hid}/install", headers=admin_headers)
+            assert r_inst.status_code == 200, r_inst.text
+            inst_id = r_inst.json()["console_run_id"]
+            rc._runs[inst_id]._thread.join(timeout=5.0)
+            st_inst = client.get(f"/api/v1/hosts/{hid}/install/status", headers=admin_headers).json()
+            assert st_inst["console_run_id"] == inst_id
+            assert st_inst["status"] == "failed"
+            assert st_inst["console_status"] == "FAILED"
+
+            # Clear stale holder manually before next endpoint test
+            sample_host.maintenance_holder = ""
+            sample_host.maintenance_until = None
+            db_session.commit()
+
+            r_fp = client.post(f"/api/v1/hosts/{hid}/flash-prereqs/ensure", headers=admin_headers)
+            assert r_fp.status_code == 200, r_fp.text
+            fp_id = r_fp.json()["console_run_id"]
+            rc._runs[fp_id]._thread.join(timeout=5.0)
+            st_fp = client.get(f"/api/v1/hosts/{hid}/flash-prereqs/status", headers=admin_headers).json()
+            assert st_fp["console_run_id"] == fp_id
+            assert st_fp["status"] == "failed"
+            assert st_fp["console_status"] == "FAILED"

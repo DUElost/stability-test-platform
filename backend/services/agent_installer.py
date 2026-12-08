@@ -284,11 +284,13 @@ def start_install_agent_runconsole(
     started_run_id: list[str] = []
 
     def on_complete(_run: Any) -> None:
-        # ADR-0044 D3：安装的终态落库由 console 回调负责（不再有等待它的 SAQ 作业）。
-        # 顺序：先落库（best-effort，内部自吞异常），再清理临时 inventory 与活跃登记。
+        cleanup()
+
+    def on_after_release(_run: Any) -> None:
+        # ADR-0044 D3 + ADR-0071 §2.2：必须在 keeper 停止且维护门禁释锁完成后再落库终态，
+        # 保证 install/status 审计回放与 RunConsole 最终结果严格一致。
         try:
             _record_install_outcome(host_id, _run, initiated_by)
-            cleanup()
         finally:
             with _ACTIVE_LOCK:
                 completed.set()
@@ -300,10 +302,11 @@ def start_install_agent_runconsole(
         on_complete,
         session_factory=SessionLocal,
         on_limit=lambda: (
-            RunConsole.instance().cancel(started_run_id[0])
+            RunConsole.instance().cancel(started_run_id[0], wait=False)
             if started_run_id
             else None
         ),
+        on_after_release=on_after_release,
     )
 
     try:

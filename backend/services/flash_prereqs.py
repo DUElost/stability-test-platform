@@ -150,9 +150,12 @@ def start_ensure_flash_prereqs_runconsole(
     started_run_id: list[str] = []
 
     def on_complete(_run: Any) -> None:
+        cleanup()
+
+    def on_after_release(_run: Any) -> None:
+        # 必须在维护门禁释锁完成后再落库终态并释放活跃登记，保证 flash-prereqs/status 一致。
         try:
             _record_outcome(host_id, _run, initiated_by)
-            cleanup()
         finally:
             with _ACTIVE_LOCK:
                 completed.set()
@@ -164,10 +167,11 @@ def start_ensure_flash_prereqs_runconsole(
         on_complete,
         session_factory=SessionLocal,
         on_limit=lambda: (
-            RunConsole.instance().cancel(started_run_id[0])
+            RunConsole.instance().cancel(started_run_id[0], wait=False)
             if started_run_id
             else None
         ),
+        on_after_release=on_after_release,
     )
 
     try:

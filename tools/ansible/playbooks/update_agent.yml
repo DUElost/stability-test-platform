@@ -314,68 +314,75 @@
           细节见控制面审计日志 action=upgrade_gate_acquire。
       tags: ["always"]
 
-    - name: Prepare control-plane upgrade gate keepalive flag
-      delegate_to: localhost
-      become: false
-      ansible.builtin.tempfile:
-        state: file
-        prefix: ".stp-gate-keepalive-"
-      register: agent_gate_keepalive_flag
-      changed_when: false
-      when: agent_upgrade_gate_response.status | default(0) == 200
-      tags: ["always"]
-
-    - name: Start control-plane upgrade gate keepalive
-      delegate_to: localhost
-      become: false
-      ansible.builtin.shell: |
-        python3 - <<'PY'
-        import json
-        import os
-        import time
-        import urllib.request
-
-        flag = os.environ["STP_KEEPALIVE_FLAG"]
-        url = os.environ["STP_GATE_RENEW_URL"]
-        sec = os.environ["STP_GATE_SECRET"]
-        body = json.dumps({"holder": os.environ["STP_GATE_HOLDER"]}).encode()
-        interval = float(os.environ.get("STP_KEEPALIVE_INTERVAL", "120"))
-        deadline = time.monotonic() + 1800.0
-        while os.path.exists(flag) and time.monotonic() < deadline:
-            target = time.monotonic() + interval
-            while os.path.exists(flag) and time.monotonic() < target:
-                time.sleep(min(0.5, max(0.05, target - time.monotonic())))
-            if not os.path.exists(flag):
-                break
-            req = urllib.request.Request(
-                url,
-                data=body,
-                method="POST",
-                headers={"Content-Type": "application/json", "X-Agent-Secret": sec},
-            )
-            try:
-                urllib.request.urlopen(req, timeout=15).read()
-            except Exception:
-                pass
-        PY
-      args:
-        executable: /bin/bash
-      environment:
-        STP_KEEPALIVE_FLAG: "{{ agent_gate_keepalive_flag.path }}"
-        STP_GATE_RENEW_URL: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
-        STP_GATE_SECRET: "{{ agent_secret }}"
-        STP_GATE_HOLDER: "{{ agent_upgrade_holder }}"
-        STP_KEEPALIVE_INTERVAL: "{{ agent_upgrade_gate_renew_interval | default(120) }}"
-      async: 1800
-      poll: 0
-      register: agent_gate_keepalive_job
-      changed_when: false
-      no_log: true
-      when: agent_upgrade_gate_response.status | default(0) == 200
-      tags: ["always"]
-
     - name: Execute gated upgrade and provisioning inside maintenance window
       block:
+        - name: Prepare control-plane upgrade gate keepalive flag
+          delegate_to: localhost
+          become: false
+          ansible.builtin.tempfile:
+            state: file
+            prefix: ".stp-gate-keepalive-"
+          register: agent_gate_keepalive_flag
+          changed_when: false
+          when: agent_upgrade_gate_response.status | default(0) == 200
+          tags: ["always"]
+
+        - name: Start control-plane upgrade gate keepalive
+          delegate_to: localhost
+          become: false
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json
+            import os
+            import sys
+            import time
+            import urllib.request
+
+            flag = os.environ["STP_KEEPALIVE_FLAG"]
+            err_flag = flag + ".err"
+            url = os.environ["STP_GATE_RENEW_URL"]
+            sec = os.environ["STP_GATE_SECRET"]
+            body = json.dumps({"holder": os.environ["STP_GATE_HOLDER"]}).encode()
+            interval = float(os.environ.get("STP_KEEPALIVE_INTERVAL", "120"))
+            deadline = time.monotonic() + 1800.0
+            while os.path.exists(flag) and time.monotonic() < deadline:
+                target = time.monotonic() + interval
+                while os.path.exists(flag) and time.monotonic() < target:
+                    time.sleep(min(0.5, max(0.05, target - time.monotonic())))
+                if not os.path.exists(flag):
+                    break
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-Agent-Secret": sec},
+                )
+                try:
+                    urllib.request.urlopen(req, timeout=15).read()
+                except Exception as exc:
+                    try:
+                        with open(err_flag, "w", encoding="utf-8") as fh:
+                            fh.write(f"keepalive_renew_failed:{type(exc).__name__}:{exc}\n")
+                    except OSError:
+                        pass
+                    sys.exit(1)
+            PY
+          args:
+            executable: /bin/bash
+          environment:
+            STP_KEEPALIVE_FLAG: "{{ agent_gate_keepalive_flag.path }}"
+            STP_GATE_RENEW_URL: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+            STP_GATE_SECRET: "{{ agent_secret }}"
+            STP_GATE_HOLDER: "{{ agent_upgrade_holder }}"
+            STP_KEEPALIVE_INTERVAL: "{{ agent_upgrade_gate_renew_interval | default(120) }}"
+          async: 1800
+          poll: 0
+          register: agent_gate_keepalive_job
+          changed_when: false
+          no_log: true
+          when: agent_upgrade_gate_response.status | default(0) == 200
+          tags: ["always"]
+
         # ── 提权边界 wrapper（#1250 / ADR-0037）─────────────────────────────────
         # 抽为共享 task（roles/agent_deploy/tasks/priv_wrapper.yml），与独立窄
         # playbook update_priv_wrapper.yml 共用单一维护点；含 Install → bootstrap
@@ -618,6 +625,15 @@
               ansible.builtin.set_fact:
                 agent_deps_refreshed: "{{ agent_pip_install_result is changed }}"
               when: agent_pip_install_result is defined
+
+            - name: Verify control-plane upgrade gate keepalive before service restart
+              delegate_to: localhost
+              become: false
+              ansible.builtin.stat:
+                path: "{{ agent_gate_keepalive_flag.path }}.err"
+              register: agent_gate_keepalive_mid_err
+              failed_when: agent_gate_keepalive_mid_err.stat.exists | default(false)
+              when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
 
             - name: Reload systemd and restart service
               become: true
@@ -1184,6 +1200,27 @@
           when: agent_gate_keepalive_job is defined and (agent_gate_keepalive_job.ansible_job_id | default("") | length > 0)
           tags: ["always"]
 
+        - name: Check control-plane upgrade gate keepalive error flag
+          delegate_to: localhost
+          become: false
+          ansible.builtin.stat:
+            path: "{{ agent_gate_keepalive_flag.path }}.err"
+          register: agent_gate_keepalive_err_stat
+          changed_when: false
+          when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+          tags: ["always"]
+
+        - name: Remove control-plane upgrade gate keepalive error flag
+          delegate_to: localhost
+          become: false
+          ansible.builtin.file:
+            path: "{{ agent_gate_keepalive_flag.path }}.err"
+            state: absent
+          failed_when: false
+          changed_when: false
+          when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+          tags: ["always"]
+
         - name: Release control-plane upgrade gate
           delegate_to: localhost
           become: false
@@ -1198,7 +1235,14 @@
             status_code: [200]
             timeout: 30
           register: agent_upgrade_gate_release
-          failed_when: false
           no_log: true
           when: agent_upgrade_gate_response.status | default(0) == 200
+          tags: ["always"]
+
+        - name: Fail if control-plane upgrade gate keepalive lost window
+          ansible.builtin.fail:
+            msg: "Control-plane upgrade gate keepalive failed or returned non-2xx during execution"
+          when: >-
+            (agent_gate_keepalive_err_stat is defined and (agent_gate_keepalive_err_stat.stat.exists | default(false)))
+            or (agent_gate_keepalive_wait is defined and (agent_gate_keepalive_wait.finished | default(false)) and ((agent_gate_keepalive_wait.rc | default(0) | int) != 0))
           tags: ["always"]
