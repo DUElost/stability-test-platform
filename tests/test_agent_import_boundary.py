@@ -303,7 +303,12 @@ def test_contracts_package_imports_only_stdlib_registered_third_party_and_itself
 def test_contracts_scan_surface_is_not_empty():
     """扫描面塌陷（目录改名/搬走）不能长得像「全绿」。"""
     names = {path.name for path in _contract_files()}
-    assert {"__init__.py", "pipeline_validator.py", "legacy_aee.py"} <= names, names
+    assert {
+        "__init__.py",
+        "pipeline_validator.py",
+        "legacy_aee.py",
+        "specialty_registry.py",
+    } <= names, names
 
 
 def test_agent_package_init_stays_lightweight():

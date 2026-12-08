@@ -1,7 +1,7 @@
 import apiClient from './client';
 import { unwrapApiResponse } from './client';
 import { fetchAllPages, type PagedResult } from './paginate';
-import type { Plan, PlanChainTailCreate, PlanCreate, PlanUpdate, PlanRunCreate, PlanRunPreview, PlanRunTriggerResult, PaginatedResponse, Specialty, ParameterProjection, DraftParameterProjectionRequest } from './types';
+import type { Plan, PlanChainTailCreate, PlanCreate, PlanUpdate, PlanRunCreate, PlanRunPreview, PlanRunTriggerResult, PaginatedResponse, Specialty, ParameterProjection, DraftParameterProjectionRequest, SyncStandardPrestepsDraftRequest, SyncStandardPrestepsDraftResponse } from './types';
 
 export const plans = {
   /** ADR-0029 D6（#405）：专项字典，Plan 编辑器下拉数据源。 */
@@ -55,6 +55,12 @@ export const plans = {
 
   draftParameterProjection: (data: DraftParameterProjectionRequest) =>
     unwrapApiResponse<ParameterProjection>(apiClient.post('/plans/parameter-projection', data)),
+
+  /** ADR-0072 D3.3：无状态草稿标准前置合成（仅登录可读、零 DB 写入）。 */
+  syncStandardPrestepsDraft: (data: SyncStandardPrestepsDraftRequest) =>
+    unwrapApiResponse<SyncStandardPrestepsDraftResponse>(
+      apiClient.post('/plans/sync-standard-presteps-draft', data),
+    ),
 
   run: (id: number, data: PlanRunCreate) =>
     unwrapApiResponse<PlanRunTriggerResult>(apiClient.post(`/plans/${id}/run`, data)),

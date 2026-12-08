@@ -154,6 +154,11 @@ def test_stability_templates_pin_unisoc_sysdump_config_after_sync_device_time():
 
 
 def test_builtin_templates_have_explicit_specialty_mapping_and_metadata():
+    from backend.agent.contracts.specialty_registry import SPECIALTY_REGISTRY
+
+    assert pipeline_routes.KNOWN_SPECIALTY_KEYS == frozenset(SPECIALTY_REGISTRY.keys())
+    assert len(pipeline_routes.KNOWN_SPECIALTY_KEYS) == 8
+
     templates = pipeline_routes.list_pipeline_templates(specialty_key=None)
     by_name = {tpl.name: tpl for tpl in templates}
     assert len(by_name) == 13
@@ -165,7 +170,7 @@ def test_builtin_templates_have_explicit_specialty_mapping_and_metadata():
         )
         assert tpl.status in ("ready", "skeleton")
 
-    # Explicit specialty -> template mappings (#4182 Phase 2)
+    # Explicit specialty -> template mappings (#4182 Phase 2 + ADR-0072 D2.1)
     assert by_name["powercycle"].specialty_key == "power-cycle"
     assert by_name["powercycle_adb"].specialty_key == "power-cycle"
     assert by_name["sleep"].specialty_key == "sleep"
@@ -177,6 +182,9 @@ def test_builtin_templates_have_explicit_specialty_mapping_and_metadata():
     }
     assert by_name["mtbf"].specialty_key == "mtbf"
     assert by_name["mtbf"].requires_suite is True
+    assert by_name["aging_ddr"].specialty_key == "aging-ddr"
+    assert by_name["flash_unisoc"].specialty_key == "flash"
+    assert by_name["flash_unisoc_bsl"].specialty_key == "flash"
     assert by_name["ddr"].status == "skeleton"
     assert by_name["standby"].status == "skeleton"
 
@@ -187,6 +195,10 @@ def test_builtin_templates_have_explicit_specialty_mapping_and_metadata():
     assert {tpl.name for tpl in power_only} == {"powercycle", "powercycle_adb"}
     sleep_only = pipeline_routes.list_pipeline_templates(specialty_key="sleep")
     assert {tpl.name for tpl in sleep_only} == {"sleep", "sleep_adb"}
+    aging_only = pipeline_routes.list_pipeline_templates(specialty_key="aging-ddr")
+    assert {tpl.name for tpl in aging_only} == {"aging_ddr"}
+    flash_only = pipeline_routes.list_pipeline_templates(specialty_key="flash")
+    assert {tpl.name for tpl in flash_only} == {"flash_unisoc", "flash_unisoc_bsl"}
 
 
 def test_mtbf_template_contains_complete_lifecycle_steps():
@@ -239,6 +251,15 @@ def test_script_tag_registry_covers_all_template_scripts_with_valid_metadata():
 
     missing = sorted(template_scripts - set(SCRIPT_TAG_REGISTRY.keys()))
     assert not missing, f"template scripts missing from SCRIPT_TAG_REGISTRY: {missing}"
+
+    # ADR-0072 D2.1: aging_ddr_* and flash_* aligned to dedicated specialties
+    assert SCRIPT_TAG_REGISTRY["aging_ddr_setup"].specialties == ("aging-ddr",)
+    assert SCRIPT_TAG_REGISTRY["aging_ddr_check"].specialties == ("aging-ddr",)
+    assert SCRIPT_TAG_REGISTRY["aging_ddr_disarm"].specialties == ("aging-ddr",)
+    assert SCRIPT_TAG_REGISTRY["aging_ddr_finish"].specialties == ("aging-ddr",)
+    assert SCRIPT_TAG_REGISTRY["flash_firmware"].specialties == ("flash",)
+    assert SCRIPT_TAG_REGISTRY["flash_firmware_unisoc"].specialties == ("flash",)
+    assert SCRIPT_TAG_REGISTRY["flash_firmware_unisoc_bsl"].specialties == ("flash",)
 
     fallback = get_script_tags("nonexistent_custom_script")
     assert fallback == {"role": "ops", "specialties": [], "platforms": []}

@@ -1108,11 +1108,20 @@ def build_plan_snapshot(
     *,
     project_log_profile: Optional[Mapping[str, Any]] = None,
 ) -> dict:
+    # ADR-0072 D2.2：派发期冻结 plan["specialty_key"]，避免后续修改 Plan.specialty_id
+    # 导致历史 PlanRun 的离线策略、结果汇总与项目矩阵发生统计漂移。
+    plan_specialty = getattr(plan, "specialty", None)
+    frozen_specialty_key = (
+        getattr(plan_specialty, "key", None)
+        if plan_specialty is not None
+        else getattr(plan, "specialty_key", None)
+    )
     snapshot: dict[str, Any] = {
         "plan": {
             "id": plan.id,
             "name": plan.name,
             "description": plan.description,
+            "specialty_key": frozen_specialty_key,
             "patrol_interval_seconds": plan.patrol_interval_seconds,
             "timeout_seconds": plan.timeout_seconds,
             "barrier_timeout_seconds": plan.barrier_timeout_seconds,
