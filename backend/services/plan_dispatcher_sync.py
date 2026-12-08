@@ -35,6 +35,7 @@ from backend.models.plan_run import PlanRun
 from backend.services.plan_run_context import run_abort_pending
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
+from backend.services.project_attribution import attribution_join_on
 from backend.models.resource_pool import ResourceAllocation, ResourcePool
 from backend.models.script import Script
 from backend.services.errors import NotFound
@@ -1128,10 +1129,9 @@ def _infer_frozen_project_id(
 
     rows = db.execute(
         select(ProjectModel.project_id, func.count(Device.id))
-        .join(Device, Device.model == ProjectModel.match_value)
+        .join(Device, attribution_join_on(Device.model, Device.product))
         .where(
             Device.id.in_(target_ids),
-            ProjectModel.is_active.is_(True),
         )
         .group_by(ProjectModel.project_id)
         .order_by(func.count(Device.id).desc())

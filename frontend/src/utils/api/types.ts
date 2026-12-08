@@ -1583,6 +1583,8 @@ export interface Project {
   source: 'USER' | 'SEED';
   /** 旧版后端（未部署 mapping 端点前）响应不含该字段——消费方需 ?? [] 防御。 */
   match_models?: string[];
+  /** ADR-0029 v2.7：PRODUCT 成员行（按 adb product 归因，优先于 match_models）。 */
+  match_products?: string[];
   /** ADR-0067 D1（#4182 Phase 3）：受控白名单项目日志预设（NULL = 未配置）。 */
   log_profile?: ProjectLogProfile | null;
   /** ADR-0067 D1：单调递增日志预设版本号（未配置为 0）。 */
@@ -1730,6 +1732,9 @@ export interface ProjectUpdateInput {
   jira_project_key?: string | null;
   log_profile?: ProjectLogProfile | null;
 }
+
+/** ADR-0029 v2.7：成员行类型（型号 / adb product 串）。 */
+export type ProjectMatchType = 'MODEL' | 'PRODUCT';
 
 export interface ProjectMapConflict {
   device_id: number;

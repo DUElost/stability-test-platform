@@ -240,7 +240,7 @@ describe('ProjectDetailPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: '确认移除' }));
 
     await waitFor(() => {
-      expect(mocks.removeRule).toHaveBeenCalledWith('proj-a', 'M1');
+      expect(mocks.removeRule).toHaveBeenCalledWith('proj-a', 'M1', 'MODEL');
     });
   });
 
@@ -625,5 +625,25 @@ describe('ProjectDetailPage', () => {
     fireEvent.click(await screen.findByTestId('edit-project-open'));
     expect(await screen.findByTestId('seed-log-profile-disabled')).toBeInTheDocument();
     expect(screen.getByTestId('edit-project-log-profile')).toBeDisabled();
+  });
+});
+
+describe('ProjectDetailPage v2.7 产品规则', () => {
+  it('shows product rule badges and removes with PRODUCT match_type', async () => {
+    mocks.getProject.mockResolvedValue(makeDetail({
+      match_models: ['M1'],
+      match_products: ['MLD-LX3-Movi'],
+    }));
+    mocks.removeRule.mockResolvedValue({ project_key: 'proj-a', model: 'MLD-LX3-Movi' });
+
+    renderPage();
+    await screen.findByText('Project A');
+    expect(screen.getByTestId('detail-rules-products')).toHaveTextContent('MLD-LX3-Movi');
+    fireEvent.click(screen.getByLabelText('移除产品规则 MLD-LX3-Movi'));
+    fireEvent.click(await screen.findByRole('button', { name: '确认移除' }));
+
+    await waitFor(() => {
+      expect(mocks.removeRule).toHaveBeenCalledWith('proj-a', 'MLD-LX3-Movi', 'PRODUCT');
+    });
   });
 });

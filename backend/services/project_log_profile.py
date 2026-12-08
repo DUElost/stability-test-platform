@@ -19,6 +19,7 @@ from backend.core.device_serial import is_placeholder_serial
 from backend.models.host import Device, Host
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
+from backend.services.project_attribution import attribution_join_on
 
 TARGET_SCRIPT_NAME = "log_prepare"
 
@@ -392,8 +393,7 @@ def resolve_project_log_profile_for_dispatch(
         .select_from(Device)
         .outerjoin(
             ProjectModel,
-            (ProjectModel.match_value == Device.model)
-            & (ProjectModel.is_active.is_(True)),
+            attribution_join_on(Device.model, Device.product),
         )
         .outerjoin(TestProject, TestProject.id == ProjectModel.project_id)
         .where(Device.id.in_(eval_ids))

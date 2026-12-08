@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { buildFromState, resolveBackTarget } from './useListBackNavigation';
+import { describe, expect, it, beforeEach } from 'vitest';
+import {
+  buildFromState,
+  getRememberedRouteSearch,
+  rememberRouteSearch,
+  resolveBackTarget,
+  resolveNavLinkTarget,
+} from './useListBackNavigation';
 
 describe('useListBackNavigation helpers', () => {
   it('buildFromState preserves pathname and search', () => {
@@ -39,5 +45,46 @@ describe('useListBackNavigation helpers', () => {
     expect(resolveBackTarget({ from: 'https://evil.example.com' }, '/execution/plan-runs')).toBe(
       '/execution/plan-runs',
     );
+  });
+});
+
+describe('sidebar route search memory helpers', () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  it('remembers and restores search query across route changes and clears on empty search', () => {
+    rememberRouteSearch('/execution/plan-runs', '?project=P532AA');
+    expect(getRememberedRouteSearch('/execution/plan-runs')).toBe('?project=P532AA');
+    expect(
+      resolveNavLinkTarget('/execution/plan-runs', {
+        pathname: '/execution/plan-runs/123',
+        search: '',
+      }),
+    ).toBe('/execution/plan-runs?project=P532AA');
+    expect(
+      resolveNavLinkTarget('/execution/plan-runs', {
+        pathname: '/devices',
+        search: '?status=offline',
+      }),
+    ).toBe('/execution/plan-runs?project=P532AA');
+
+    rememberRouteSearch('/execution/plan-runs', '');
+    expect(getRememberedRouteSearch('/execution/plan-runs')).toBe('');
+    expect(
+      resolveNavLinkTarget('/execution/plan-runs', {
+        pathname: '/devices',
+        search: '',
+      }),
+    ).toBe('/execution/plan-runs');
+  });
+
+  it('preserves current search when already on the target route', () => {
+    expect(
+      resolveNavLinkTarget('/execution/plan-runs', {
+        pathname: '/execution/plan-runs',
+        search: '?project=P532AA&page=2',
+      }),
+    ).toBe('/execution/plan-runs?project=P532AA&page=2');
   });
 });

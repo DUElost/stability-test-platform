@@ -303,7 +303,7 @@ describe('ProjectsPage', () => {
     expect(screen.getByTestId('map-preview')).toHaveTextContent('不视为冲突');
     await user.click(screen.getByTestId('map-apply-btn'));
     await waitFor(() => {
-      expect(mocks.mapApply).toHaveBeenCalledWith('HONOR-CAMERA', ['MLD_LX2'], false);
+      expect(mocks.mapApply).toHaveBeenCalledWith('HONOR-CAMERA', ['MLD_LX2'], false, 'MODEL');
     });
   });
 
@@ -462,3 +462,36 @@ describe('ProjectsPage', () => {
     await waitFor(() => expect(mocks.toast.success).toHaveBeenCalled());
   });
 });
+
+  it('maps product rules through the dialog (ADR-0029 v2.7)', async () => {
+    const user = userEvent.setup();
+    mocks.inventoryModels.mockResolvedValue([makeInventoryRow()]);
+    const previewResult = {
+      target_project_key: 'HONOR-CAMERA',
+      models: ['MLD-LX3-Movi'],
+      will_assign: 1,
+      already_in_target: 0,
+      conflicts: [],
+      unknown_models: [],
+    };
+    mocks.mapPreview.mockResolvedValue(previewResult);
+    mocks.mapApply.mockResolvedValue(previewResult);
+
+    renderPage();
+    await user.click(await screen.findByTestId('map-models-open'));
+    await user.click(screen.getByTestId('map-match-type-product'));
+    await user.type(screen.getByTestId('map-product-input'), 'MLD-LX3-Movi');
+    await user.click(screen.getByTestId('map-preview-btn'));
+    expect(await screen.findByTestId('map-preview')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mocks.mapPreview).toHaveBeenCalledWith(
+        'HONOR-CAMERA', ['MLD-LX3-Movi'], false, 'PRODUCT',
+      );
+    });
+    await user.click(screen.getByTestId('map-apply-btn'));
+    await waitFor(() => {
+      expect(mocks.mapApply).toHaveBeenCalledWith(
+        'HONOR-CAMERA', ['MLD-LX3-Movi'], false, 'PRODUCT',
+      );
+    });
+  });

@@ -87,3 +87,28 @@ describe('Sidebar 核心组默认展开、仅低频更多功能默认折叠（#4
     expect(screen.getByRole('button', { name: '更多功能' })).toHaveAttribute('aria-expanded', 'false');
   });
 });
+
+describe('Sidebar 保留列表路由最近筛选条件', () => {
+  it('从筛选后的执行记录进入详情后，侧边栏「执行记录」链接仍保留原筛选参数', () => {
+    window.sessionStorage.clear();
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/execution/plan-runs?project=P532AA']}>
+        <Sidebar onNavigate={vi.fn()} collapsed={false} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('link', { name: '执行记录' })).toHaveAttribute(
+      'href',
+      '/execution/plan-runs?project=P532AA',
+    );
+
+    rerender(
+      <MemoryRouter initialEntries={['/execution/plan-runs/123']}>
+        <Sidebar onNavigate={vi.fn()} collapsed={false} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('link', { name: '执行记录' })).toHaveAttribute(
+      'href',
+      '/execution/plan-runs?project=P532AA',
+    );
+  });
+});
