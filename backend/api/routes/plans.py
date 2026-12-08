@@ -51,6 +51,7 @@ from backend.services.plan_wifi import (
 from backend.services.plan_confirmation import (
     PlanConfirmationChanged,
     fingerprint_format_ok,
+    is_legacy_fingerprint_format,
 )
 from backend.services.plan_dispatcher_sync import (
     PlanDispatchError,
@@ -371,7 +372,8 @@ class PlanRunTrigger(BaseModel):
     # with different values returns 400.
     network_pool_id: Optional[int] = Field(default=None, gt=0)
     wifi_pool_id: Optional[int] = Field(default=None, gt=0)
-    # #3653 §3.2 / ADR-0067 D4：可选。缺省/NULL 不比较；空串或格式错误（含旧 v1）为 422。
+    # #3653 §3.2 / ADR-0067 v1.1 D4：可选。缺省/NULL 不比较；格式错误为 422；
+    # 升级窗口内旧 stp-l1-v1/v2 在 run_plan / assert_confirmation_matches 拒绝为 409。
     confirmation_fingerprint: Optional[str] = None
 
     @field_validator("confirmation_fingerprint")
@@ -379,9 +381,9 @@ class PlanRunTrigger(BaseModel):
     def validate_confirmation_fingerprint(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
-        if not fingerprint_format_ok(value):
+        if not (fingerprint_format_ok(value) or is_legacy_fingerprint_format(value)):
             raise ValueError(
-                "confirmation_fingerprint must be stp-l1-v2:<64 lowercase hex>"
+                "confirmation_fingerprint must be stp-l1-v3:<64 lowercase hex>"
             )
         return value
 
@@ -1933,6 +1935,13 @@ def run_plan(
             run_context["wifi_pool_id"] = pool_id
 
     try:
+        # ADR-0067 v1.1 D4.4：升级窗口内携带旧 stp-l1-v1 / stp-l1-v2 指纹一律返回
+        # 409 PLAN_CONFIRMATION_CHANGED，触发前端重新预览获取 v3 指纹，零 DB 写入。
+        if (
+            payload.confirmation_fingerprint is not None
+            and is_legacy_fingerprint_format(payload.confirmation_fingerprint)
+        ):
+            raise PlanConfirmationChanged()
         # B12-U11：HTTP 接线钉子——与 preview 对称显式调用；prepare 内亦挂同一闸。
         assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         pr = prepare_plan_run(
