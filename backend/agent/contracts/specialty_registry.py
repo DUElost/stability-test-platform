@@ -14,13 +14,18 @@ Purity boundary (ADR-0054 D2 / C6):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
 DEFAULT_ABNORMAL_OFFLINE_SECONDS = 1800
 
 _EMPTY_PARAMS: Mapping[str, Any] = MappingProxyType({})
+
+
+def _empty_params() -> Mapping[str, Any]:
+    """Python 3.10/3.11-safe default_factory (MappingProxyType is unhashable)."""
+    return _EMPTY_PARAMS
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,7 @@ class StandardPrestepSpec:
     stage: str = "init"
     default_timeout_seconds: int = 120
     default_retry: int = 1
-    default_params: Mapping[str, Any] = _EMPTY_PARAMS
+    default_params: Mapping[str, Any] = field(default_factory=_empty_params)
 
     def to_dict(self) -> dict[str, Any]:
         return {

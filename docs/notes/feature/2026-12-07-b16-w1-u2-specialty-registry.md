@@ -8,7 +8,7 @@ Class: feature
 承接批次载体 [#4388](https://github.com/DUElost/stability-test-platform/issues/4388)（Track B Wave 1 单元 `W1-U2`，关联 `#4182`），落地已接受的 [ADR-0072](../../adr/ADR-0072-specialty-registry-and-plan-contract.md) v1.0 全量后端与类型契约：
 
 1. **共享纯契约注册表（ADR-0072 D1 / ADR-0054 C6）**：新增 `backend/agent/contracts/specialty_registry.py`（零 ORM/服务/I/O 导入，`MappingProxyType` 不可变字典），定义 8 个规范专项（`mtbf`、`power-cycle`、`monkey`、`sleep`、`gpu`、`aging-ddr`、`flash`、`ops`）的显示名、排序、默认离线策略、默认模板与标准公共前置软契约（对齐 `log_prepare@1.2.0`）。
-2. **幂等种子迁移（ADR-0072 D1.2 / D5.4）**：新增 Alembic 迁移 `d20261207a1b2_seed_aging_ddr_and_flash_specialties.py`（`down_revision = c20261204a1b2`），`ON CONFLICT (key) DO NOTHING` 补插 `aging-ddr`（`sort_order=6`）与 `flash`（`sort_order=7`），不静默修改任何存量 `plan.specialty_id`。
+2. **幂等种子迁移（ADR-0072 D1.2 / D5.4）**：新增 Alembic 迁移 `d20261207a1b2_seed_aging_ddr_and_flash_specialties.py`（`down_revision = d20261207c3e4`，已对齐合入的 `#4404` 保持唯一线性 head），`ON CONFLICT (key) DO NOTHING` 补插 `aging-ddr`（`sort_order=6`）与 `flash`（`sort_order=7`），不静默修改任何存量 `plan.specialty_id`。
 3. **既有消费方收敛与快照冻结（ADR-0072 D2）**：
    - `backend/api/routes/pipeline.py` 的 `KNOWN_SPECIALTY_KEYS` 改从 `specialty_registry` 派生；
    - `aging_ddr.json` 迁至 `specialty_key="aging-ddr"`，`flash_unisoc.json` 与 `flash_unisoc_bsl.json` 迁至 `specialty_key="flash"`（其余 10 套模板不动）；
@@ -23,7 +23,8 @@ Class: feature
 
 ## Alternatives
 
-- **在 `resolve_run_offline_policy` 维持调用方活表 `specialty_key` 优先于快照 `plan.specialty_key`**：会导致修改 `Plan.specialty_id` 后历史 `PlanRun` 的离线策略随之漂移，违背 ADR-0072 D2.2；改为快照冻结值优先、历史缺键快照再回退活表入参。
+- **在 `resolve_run_offline_policy` 维持调用方活表 `specialty_key` 优先于快照 `plan.specialty_key`，或把显式冻结 `None` 混同为历史缺键**：均会导致修改 `Plan.specialty_id` 后历史 `PlanRun` 的离线策略随之漂移，违背 ADR-0072 D2.2；改为按 `"specialty_key" in plan_meta`（及顶层兼容）区分显式冻结 `None` 与缺键历史快照，仅历史缺键快照才回退活表入参。
+- **在 `StandardPrestepSpec` 直接以模块级 `MappingProxyType` 作为 dataclass 字段默认值**：Python 3.13 放行但在 CI 目标 Python 3.11 报 `ValueError: mutable default <class 'mappingproxy'>`（第 1 轮复核实证阻断）；改用 `field(default_factory=_empty_params)` 并补单测守卫所有字段默认值可哈希或走 `default_factory`。
 - **把软警告和草稿合成直接内联在 `backend/api/routes/plans.py`**：会增大路由文件复杂度，改为独立模块 `backend/services/plan_contract.py`，路由仅做 Schema 校验与响应编排。
 
 ## Verification

@@ -99,6 +99,34 @@ def test_adr0072_offline_policy_registry_fallbacks_and_snapshot_precedence():
     }
     assert resolve_run_offline_policy(frozen_aging_snap, specialty_key="monkey") == (True, 0)
 
+    # 显式冻结 plan.specialty_key=None 时不得回退至活表 specialty_key（W1-U2 第 1 轮复核反例）
+    frozen_none_snap = {
+        "plan": {"id": 1, "specialty_key": None},
+        "steps": [{"stage": "patrol", "script_name": "custom_check", "params": {}}],
+    }
+    assert resolve_run_offline_policy(frozen_none_snap, specialty_key="aging-ddr") == (
+        False,
+        DEFAULT_ABNORMAL_OFFLINE_SECONDS,
+    )
+    # 顶层显式 specialty_key=None 同样不回退活表
+    frozen_top_none_snap = {
+        "specialty_key": None,
+        "steps": [{"stage": "patrol", "script_name": "custom_check", "params": {}}],
+    }
+    assert resolve_run_offline_policy(frozen_top_none_snap, specialty_key="flash") == (
+        False,
+        DEFAULT_ABNORMAL_OFFLINE_SECONDS,
+    )
+    # 显式冻结 None 但步骤含 flash_firmware 时，脚本级兜底仍生效
+    frozen_none_with_flash = {
+        "plan": {"id": 2, "specialty_key": None},
+        "steps": [{"stage": "init", "script_name": "flash_firmware", "params": {}}],
+    }
+    assert resolve_run_offline_policy(frozen_none_with_flash, specialty_key="monkey") == (
+        True,
+        0,
+    )
+
     # 历史快照缺失 plan.specialty_key 时仍沿既有回退链使用入参 specialty_key
     legacy_snap = {
         "plan": {"id": 99, "name": "legacy"},

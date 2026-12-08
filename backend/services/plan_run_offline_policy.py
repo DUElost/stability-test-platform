@@ -78,17 +78,21 @@ def resolve_run_offline_policy(
 ) -> Tuple[bool, int]:
     """根据 PlanRun 快照与专项键解析 ``(offline_expected, threshold_seconds)``。
 
-    ADR-0072 D2.2：优先读取快照内冻结的 ``plan_snapshot["plan"]["specialty_key"]``，
-    仅当历史快照缺失该键时才回退至调用方传入的活表 ``specialty_key``。
+    ADR-0072 D2.2：优先读取快照内冻结的 ``plan_snapshot["plan"]["specialty_key"]``
+    （含显式冻结为 ``None`` 的情形，不得回退活表入参）；仅当历史快照缺失该键时
+    才回退至调用方传入的活表 ``specialty_key``。
     """
+    has_frozen_spec = False
     spec = ""
     if isinstance(plan_snapshot, dict):
         plan_meta = plan_snapshot.get("plan")
-        if isinstance(plan_meta, dict):
+        if isinstance(plan_meta, dict) and "specialty_key" in plan_meta:
+            has_frozen_spec = True
             spec = str(plan_meta.get("specialty_key") or "").strip().lower()
-        if not spec:
+        elif "specialty_key" in plan_snapshot:
+            has_frozen_spec = True
             spec = str(plan_snapshot.get("specialty_key") or "").strip().lower()
-    if not spec:
+    if not has_frozen_spec:
         spec = (specialty_key or "").strip().lower()
 
     if spec in _OFFLINE_EXPECTED_SPECIALTIES:

@@ -5,7 +5,7 @@
 保持完全等价。遵循 ADR-0072 D5.4：不静默改写任何存量 `plan.specialty_id`。
 
 Revision ID: d20261207a1b2
-Revises: c20261204a1b2
+Revises: d20261207c3e4
 Create Date: 2026-12-07
 """
 
@@ -13,7 +13,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "d20261207a1b2"
-down_revision = "c20261204a1b2"
+down_revision = "d20261207c3e4"
 branch_labels = None
 depends_on = None
 

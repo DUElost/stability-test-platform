@@ -162,6 +162,23 @@ class TestSpecialtyRegistryPurityAndSeedEquivalence:
         with pytest.raises(TypeError):
             SPECIALTY_REGISTRY["illegal"] = None  # type: ignore[index]
 
+        # Python 3.10/3.11 dataclass compatibility guard: unhashable defaults
+        # (e.g., MappingProxyType) raise ValueError at class creation time in
+        # Python 3.11 unless declared via default_factory.
+        from dataclasses import MISSING, fields
+        from backend.agent.contracts.specialty_registry import (
+            SpecialtySpec,
+            StandardPrestepSpec,
+        )
+
+        for cls in (StandardPrestepSpec, SpecialtySpec):
+            for f in fields(cls):
+                if f.default is not MISSING:
+                    assert getattr(f.default, "__hash__", None) is not None, (
+                        f"{cls.__name__}.{f.name} uses unhashable default "
+                        f"{type(f.default)!r}; use field(default_factory=...)"
+                    )
+
     def test_db_specialty_table_matches_registry_keys_after_migrations(self, db_session):
         rows = db_session.query(Specialty).order_by(Specialty.sort_order, Specialty.id).all()
         db_keys = {r.key for r in rows}
@@ -571,13 +588,22 @@ class TestSnapshotFreezeAndSpecialtiesApiCompat:
             0,
         )
 
-        # Plan with specialty_id=None freezes None cleanly
+        # Plan with specialty_id=None freezes None cleanly and does NOT fall back
+        # to live Plan.specialty_id if specialty is later assigned (ADR-0072 D2.2).
         plan_no_sp = Plan(name=_uniq("snap_no_sp"), specialty_id=None)
         db_session.add(plan_no_sp)
         db_session.commit()
         snap_none = build_plan_snapshot(plan_no_sp, [], {})
         assert "specialty_key" in snap_none["plan"]
         assert snap_none["plan"]["specialty_key"] is None
+
+        plan_no_sp.specialty_id = aging_sp.id
+        db_session.commit()
+        db_session.refresh(plan_no_sp)
+        assert plan_no_sp.specialty.key == "aging-ddr"
+        assert resolve_run_offline_policy(
+            snap_none, specialty_key=plan_no_sp.specialty.key
+        ) == (False, 1800)
 
     def test_specialties_endpoint_preserves_3_fields_and_adds_contract_without_id(
         self, client, auth_headers,
