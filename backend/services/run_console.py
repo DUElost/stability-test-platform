@@ -200,6 +200,26 @@ class ConsoleRun:
     _terminal_ready: bool = False
 
     def to_status(self) -> Dict[str, Any]:
+        """Internal/callback snapshot preserving actual process exit state."""
+        return {
+            "run_id": self.run_id,
+            "run_key": self.run_key,
+            "label": self.label,
+            "status": self.status,
+            "cancel_requested": self.cancel_requested,
+            "exit_code": self.exit_code,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "seq": self.seq,
+            "error": self.error,
+        }
+
+    def public_status_name(self) -> str:
+        """External state name: stays ``RUNNING`` until cleanup/gates finalize."""
+        return "RUNNING" if not self._terminal_ready else self.status
+
+    def to_public_status(self) -> Dict[str, Any]:
+        """External-facing status hiding terminal transitions until ``_terminal_ready``."""
         if not self._terminal_ready:
             return {
                 "run_id": self.run_id,
@@ -213,18 +233,7 @@ class ConsoleRun:
                 "seq": self.seq,
                 "error": self.error,
             }
-        return {
-            "run_id": self.run_id,
-            "run_key": self.run_key,
-            "label": self.label,
-            "status": self.status,
-            "cancel_requested": self.cancel_requested,
-            "exit_code": self.exit_code,
-            "started_at": self.started_at,
-            "ended_at": self.ended_at,
-            "seq": self.seq,
-            "error": self.error,
-        }
+        return self.to_status()
 
 
 #: #1228: 子进程环境白名单——控制面环境（含 DATABASE_URL/AGENT_SECRET/
@@ -649,14 +658,21 @@ class RunConsole:
             run.ended_at = datetime.now(timezone.utc).isoformat()
         # ADR-0071 §2.2: 先完成 on_complete（清理、受控回退及释放 host_upgrade_gate），
         # 再对外暴露终态（_terminal_ready / console_status / snapshot）并释放 run_key。
+        on_complete_error: Optional[str] = None
         if run.on_complete is not None:
             try:
                 run.on_complete(run)
-            except Exception:
+            except Exception as exc:
                 logger.exception("run_console_on_complete_failed run_id=%s", run.run_id)
+                on_complete_error = f"{type(exc).__name__}: {exc}"
         with run._lock:
+            if on_complete_error is not None:
+                if run.status == "SUCCESS":
+                    run.status = "FAILED"
+                if not run.error:
+                    run.error = f"on_complete_failed: {on_complete_error}"[:500]
             run._terminal_ready = True
-            status_snapshot = run.to_status()
+            status_snapshot = run.to_public_status()
         self._release_key(run.run_key, run_id=run.run_id)
         self._do_emit("console_status", status_snapshot, f"console:{run.run_id}")
         # P2：终态快照保留（TTL=本地终态保留期）——跨实例 status 在 run 结束后
@@ -792,7 +808,8 @@ class RunConsole:
         self._sweep_terminal_runs()
         run = self._runs.get(run_id)
         if run is not None:
-            return run.to_status()
+            with run._lock:
+                return run.to_public_status()
         # #1737 P2：本地无此 run——多实例形态下读 owner 快照（跨实例 status；
         # `console:` 房间订阅校验共用本方法，见 socketio_server）。
         if _console_registry.console_registry_enabled():
@@ -879,7 +896,8 @@ class RunConsole:
             if _console_registry.console_registry_enabled():
                 snapshot = _console_registry.read_status_snapshot(run_id)
         if run is not None:
-            status = run.status
+            with run._lock:
+                status = run.public_status_name()
         elif snapshot and snapshot.get("status"):
             # P2 快照补全（跨实例 / 历史 run 的真实状态）
             status = str(snapshot["status"])
@@ -964,9 +982,9 @@ class RunConsole:
         return max(10.0, _console_registry.console_registry_ttl_seconds() / 3.0)
 
     def _snapshot_payload(self, run: ConsoleRun) -> Dict[str, Any]:
-        """状态快照 = ``to_status()`` + ``updated_at``（跨实例读取的时点提示）。"""
+        """状态快照 = ``to_public_status()`` + ``updated_at``（跨实例读取的时点提示）。"""
         with run._lock:
-            snapshot = run.to_status()
+            snapshot = run.to_public_status()
         snapshot["updated_at"] = datetime.now(timezone.utc).isoformat()
         return snapshot
 
@@ -1031,7 +1049,7 @@ class RunConsole:
         """
         with self._lock:
             runs = [
-                r for r in self._runs.values() if r.status not in _TERMINAL_STATUSES
+                r for r in self._runs.values() if not r._terminal_ready
             ]
         for run in runs:
             request = _console_registry.read_cancel_request(run.run_id)
@@ -1057,7 +1075,7 @@ class RunConsole:
         """
         with self._lock:
             runs = [
-                r for r in self._runs.values() if r.status not in _TERMINAL_STATUSES
+                r for r in self._runs.values() if not r._terminal_ready
             ]
         for run in runs:
             key_status = _console_registry.renew_run_key(run.run_key, run_id=run.run_id)

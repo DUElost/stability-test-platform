@@ -46,12 +46,16 @@ from backend.models.enums import (
 from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.job import JobInstance
 from backend.models.network_session import DeviceNetworkSession
+from backend.api.routes.dedup import _on_jira_run_complete
+from backend.models.jira_run import JiraRun
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost
 from backend.models.script import Script
+from backend.services import run_console as rc_module
 from backend.services.agent_claim import ClaimRequest, claim_agent_jobs
 from backend.services.device_usbnet_bulk import bulk_manage_device_usbnet
 from backend.services.errors import Conflict
+from backend.services.network_return import request_manual_network_release_sync
 from backend.services.host_maintenance import (
     acquire_maintenance_window,
     in_maintenance_window,
@@ -775,3 +779,248 @@ def test_host_delete_endpoint_cascades_capability_policy(client, admin_headers, 
     resp = client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers)
     assert resp.status_code == 200, resp.text
     assert db_session.query(HostCapabilityPolicy).filter_by(host_id=host.id).count() == 0
+
+
+# ── 5. PR #4405 Round-1 Independent Review Regression Tests ────────────────
+
+
+def test_lease_survives_long_on_complete_and_release_failure_not_success(db_session, sample_host):
+    hid = sample_host.id
+    assert acquire_maintenance_window(db_session, hid, "keeper-long", ttl_seconds=1)
+
+    def long_cleanup(_run):
+        time.sleep(1.3)
+        with SessionLocal() as second:
+            assert not acquire_maintenance_window(second, hid, "intruder"), (
+                "other holder must not acquire window while on_complete is still cleaning up"
+            )
+
+    wrapped, _ = wrap_runconsole_with_upgrade_gate(
+        hid,
+        "keeper-long",
+        long_cleanup,
+        session_factory=SessionLocal,
+        ttl_seconds=1,
+        interval_seconds=0.08,
+    )
+    wrapped(None)
+
+    # Release write failure must downgrade RunConsole outcome away from SUCCESS
+    assert acquire_maintenance_window(db_session, hid, "fail-holder", ttl_seconds=30)
+    wrapped_fail, _ = wrap_runconsole_with_upgrade_gate(
+        hid, "fail-holder", lambda _r: None, session_factory=SessionLocal,
+    )
+    rc = RunConsole()
+    run = rc_module.ConsoleRun("rel-fail", "gate-rel-fail", "rel-fail", on_complete=wrapped_fail)
+    rc._runs[run.run_id] = run
+    with patch("backend.services.host_upgrade_gate.end_host_upgrade", side_effect=RuntimeError("db write fail")):
+        rc._finalize(run, 0)
+    assert run.to_status()["status"] == "FAILED"
+    assert rc.status("rel-fail")["status"] == "FAILED"
+
+
+def test_expired_orphan_holder_takeover_and_monotonic_renewal(db_session, sample_host):
+    pol = HostCapabilityPolicy(
+        host_id=sample_host.id,
+        capability_id="usb_net",
+        target_state="enabled",
+        convergence_stage="in_progress",
+    )
+    db_session.add(pol)
+    sample_host.maintenance_until = datetime.now(timezone.utc) - timedelta(seconds=2)
+    sample_host.maintenance_holder = "crashed-holder"
+    db_session.commit()
+
+    begin_host_upgrade(db_session, sample_host.id, holder="fresh-takeover")
+    db_session.refresh(pol)
+    assert pol.convergence_stage == "pending_verify"
+    assert "stale_maintenance_holder:crashed-holder" in (pol.last_error or "")
+
+    now = datetime.now(timezone.utc)
+    assert renew_maintenance_window(
+        db_session, sample_host.id, "fresh-takeover", ttl_seconds=900, now=now + timedelta(seconds=40),
+    )
+    db_session.refresh(sample_host)
+    extended_until = sample_host.maintenance_until
+    assert extended_until is not None
+
+    # Older clock must never shorten existing deadline
+    with SessionLocal() as older:
+        assert renew_maintenance_window(
+            older, sample_host.id, "fresh-takeover", ttl_seconds=900, now=now + timedelta(seconds=10),
+        )
+    db_session.refresh(sample_host)
+    assert sample_host.maintenance_until >= extended_until
+
+
+def test_keeper_limit_hands_off_and_protects_live_work(db_session, sample_host):
+    hid = sample_host.id
+    limit_called = threading.Event()
+    assert acquire_maintenance_window(db_session, hid, "limit-holder", ttl_seconds=1)
+    keeper = start_maintenance_lease_keeper(
+        host_id=hid,
+        holder="limit-holder",
+        session_factory=SessionLocal,
+        ttl_seconds=1,
+        interval_seconds=0.05,
+        max_duration_seconds=0.16,
+        on_limit=limit_called.set,
+    )
+    try:
+        assert limit_called.wait(timeout=3.0)
+        time.sleep(1.3)
+        with SessionLocal() as s:
+            assert in_maintenance_window(s.get(Host, hid).maintenance_until)
+    finally:
+        keeper.stop()
+
+
+@pytest.mark.parametrize("returncode", [0, 1, -15])
+def test_console_read_log_and_registry_renew_during_cleanup(tmp_path, returncode):
+    rc = RunConsole().configure(log_root=str(tmp_path))
+    entered, release_cb = threading.Event(), threading.Event()
+
+    def slow_cb(_run):
+        entered.set()
+        release_cb.wait(timeout=5.0)
+
+    run = rc_module.ConsoleRun(f"probe-{returncode}", "key-clean", "review", on_complete=slow_cb)
+    rc._runs[run.run_id] = run
+    fin = threading.Thread(target=rc._finalize, args=(run, returncode))
+    fin.start()
+    try:
+        assert entered.wait(timeout=3.0)
+        with patch.object(
+            rc_module._console_registry,
+            "renew_run_key",
+            return_value=rc_module._console_registry.RENEW_UNAVAILABLE,
+        ) as renew_mock:
+            rc._renew_registrations_once()
+            assert rc.status(run.run_id)["status"] == "RUNNING"
+            assert rc.read_log(run.run_id)["status"] == "RUNNING"
+            assert renew_mock.call_count == 1
+    finally:
+        release_cb.set()
+        fin.join(timeout=5.0)
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, "SUCCESS"), (3, "FAILED"), (-15, "CANCELED")])
+def test_jira_run_complete_callback_persists_true_exit_status(db_session, tmp_path, code, expected):
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    rid = f"jira-fix-{code}"
+    row = JiraRun(
+        console_run_id=rid,
+        vendor="transsion",
+        stage="upload_list",
+        dry_run=True,
+        status="RUNNING",
+    )
+    db_session.add(row)
+    db_session.commit()
+    rc._finalize(
+        rc_module.ConsoleRun(rid, f"jira:{code}", "jira-review", on_complete=_on_jira_run_complete),
+        code,
+    )
+    db_session.refresh(row)
+    assert (row.status, row.exit_code, row.ended_at is not None) == (expected, code, True)
+
+
+@pytest.mark.parametrize("already_claimed", [False, True])
+def test_reused_manual_releasing_blocked_when_usbnet_disabled(
+    db_session, ed25519_keypair, already_claimed
+):
+    host, dev = _seed_host_device(
+        db_session,
+        host_id=f"h-rel-block-{already_claimed}",
+        serial=f"SN-REL-{already_claimed}",
+        policy_state="enabled",
+    )
+    sess = _seed_manual_session(db_session, host=host, device=dev)
+    plan = Plan(name=f"p-rel-{already_claimed}")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.RUNNING.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    db_session.add(PlanRunHost(plan_run_id=pr.id, host_id=host.id, status="ACTIVE"))
+    lifecycle = {
+        "init": [
+            {
+                "id": "net",
+                "action": "script:setup_network",
+                "params": {"resource_type": "usb_net", "egress": "direct", "required": True},
+            }
+        ],
+        "run": [],
+        "finally": [],
+    }
+    job_id = next(iter(materialize_jobs_and_allocations(db_session, pr, lifecycle, [dev.id], {dev.id: host.id})))
+    db_session.commit()
+
+    if already_claimed:
+        assert job_id in {j.id for j in _run_claim_sync(host.id)}
+        job = db_session.get(JobInstance, job_id)
+        job.started_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+        db_session.commit()
+
+    request_manual_network_release_sync(db_session, session_id=sess.id, admin_username="ops")
+    db_session.query(HostCapabilityPolicy).filter_by(host_id=host.id).update({"target_state": "disabled"})
+    db_session.commit()
+
+    claimed = _run_claim_sync(host.id)
+    assert job_id not in {j.id for j in claimed}
+    if already_claimed:
+        db_session.expire_all()
+        assert db_session.get(JobInstance, job_id).status == JobStatus.UNKNOWN.value
+
+
+def test_fast_exiting_flash_prereqs_and_install_allow_subsequent_requests(
+    db_session, client, admin_headers, sample_host, monkeypatch, tmp_path
+):
+    from backend.services import agent_installer, flash_prereqs
+
+    hid = sample_host.id
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    monkeypatch.setenv("STP_AGENT_INSTALL_API_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(
+        flash_prereqs,
+        "prepare_ensure_flash_prereqs",
+        lambda _hid: {
+            "ok": True,
+            "cmd": [sys.executable, "-c", "pass"],
+            "cwd": str(tmp_path),
+            "env": {},
+            "cleanup": lambda: None,
+            "cmd_line": "fast",
+        },
+    )
+    monkeypatch.setattr(
+        agent_installer,
+        "prepare_install_agent",
+        lambda _hid, install_options=None: {
+            "ok": True,
+            "cmd": [sys.executable, "-c", "pass"],
+            "cwd": str(tmp_path),
+            "env": {},
+            "cleanup": lambda: None,
+            "cmd_line": "fast-inst",
+        },
+    )
+    orig_start = rc.start
+
+    def finish_before_return(**kwargs):
+        rid = orig_start(**kwargs)
+        rc._runs[rid]._thread.join(timeout=4.0)
+        assert rc.status(rid)["status"] == "SUCCESS"
+        return rid
+
+    monkeypatch.setattr(rc, "start", finish_before_return)
+    try:
+        with patch("shutil.which", return_value="/usr/bin/ansible-playbook"):
+            assert client.post(f"/api/v1/hosts/{hid}/flash-prereqs/ensure", headers=admin_headers).status_code == 200
+            assert client.post(f"/api/v1/hosts/{hid}/flash-prereqs/ensure", headers=admin_headers).status_code == 200
+            assert client.post(f"/api/v1/hosts/{hid}/install", headers=admin_headers).status_code == 200
+            assert client.post(f"/api/v1/hosts/{hid}/install", headers=admin_headers).status_code == 200
+    finally:
+        flash_prereqs._clear_active(hid)
+        agent_installer._clear_active(hid)

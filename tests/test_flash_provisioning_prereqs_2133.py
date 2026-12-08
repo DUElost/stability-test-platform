@@ -134,9 +134,22 @@ def test_install_script_package_list_matches_preflight():
     assert "${pkg}t64" in text, "Debian 13 t64 改名需要兜底（同 preflight）"
 
 
+def _flatten_tasks(tasks: list) -> list:
+    out: list = []
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        out.append(item)
+        for key in ("block", "rescue", "always"):
+            sub = item.get(key)
+            if isinstance(sub, list):
+                out.extend(_flatten_tasks(sub))
+    return out
+
+
 def _playbook_tasks():
     data = yaml.safe_load(UPDATE_PLAYBOOK.read_text(encoding="utf-8"))
-    return data[0]["tasks"]
+    return _flatten_tasks(data[0]["tasks"])
 
 
 def _task_names(tasks) -> list:
@@ -163,10 +176,10 @@ def test_update_playbook_flash_prereq_section_is_inside_upgrade_gate():
     """ADR-0071 §2.6：刷机前置与 usbnet opt-in 段均不得早于 gate 获取，且必须位于 gate 释放之前。"""
     names = _task_names(_playbook_tasks())
     acquire_idx = next(
-        i for i, n in enumerate(names) if "Request control-plane upgrade gate" in n
+        i for i, n in enumerate(names) if n == "Request control-plane upgrade gate"
     )
     release_idx = next(
-        i for i, n in enumerate(names) if "Release control-plane upgrade gate" in n
+        i for i, n in enumerate(names) if n == "Release control-plane upgrade gate"
     )
     section_indices = [
         i for i, n in enumerate(names) if "#2133" in n or "#3493" in n or "#4212" in n
@@ -289,7 +302,7 @@ _MM_IGNORE_RULE_LINE = 'ATTRS{idVendor}=="0e8d", ENV{ID_MM_DEVICE_IGNORE}="1"'
 
 
 def _mm_rule_tasks(playbook: Path) -> list[dict]:
-    tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+    tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
     return [
         t for t in tasks
         if t.get("ansible.builtin.copy", {}).get("dest") == _MM_IGNORE_RULE_PATH
@@ -324,7 +337,7 @@ def test_update_playbook_mm_rule_is_opt_in_and_reloads_udev():
 
 
 def _adb_rule_tasks(playbook: Path) -> list[dict]:
-    tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+    tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
     return [
         t for t in tasks
         if t.get("ansible.builtin.copy", {}).get("dest") == _ADB_USB_RULE_PATH
@@ -393,7 +406,7 @@ def test_both_playbooks_trigger_udev_after_rule_change():
     本通道最要修的状态。因此：reload 仍按变更门控；trigger **不按 changed 门控**
     （ensure 链无条件跑；update 链只受 opt-in 开关门控）。"""
     for playbook in (ENSURE_PLAYBOOK, UPDATE_PLAYBOOK):
-        tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+        tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
         names = [t.get("name", "") for t in tasks]
         reload_idx = next(i for i, n in enumerate(names) if n == "Reload udev rules after rule change (#2133)")
         trigger_idx = next(

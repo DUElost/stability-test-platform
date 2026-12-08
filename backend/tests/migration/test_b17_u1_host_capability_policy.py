@@ -21,7 +21,7 @@ BACKEND_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
 PY = sys.executable
 
 THIS_REV = "b17u1a2b3c4d"
-PARENT_REV = "c20261204a1b2"
+PARENT_REV = "d20261207c3e4"
 
 docker_ready = pytest.mark.skipif(
     subprocess.run(["docker", "info"], capture_output=True).returncode != 0,

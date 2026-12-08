@@ -27,6 +27,7 @@
           agent_secret 未注入或仍为占位值。请确认仓库根 .env.backend 中存在
           AGENT_SECRET（至少 16 字符），或通过环境变量 AGENT_SECRET /
           vault_agent_secret 覆盖后重试。
+      tags: ["always"]
 
     # ADR-0040 D8 R2：原 #2166 源树 resources 前置断言已撤——`resources/` 整树改为 host-local
     # （exclude + protect，见 roles/agent_deploy/defaults），从任何源树（含没有 resources 的 git
@@ -34,6 +35,7 @@
     - name: Load agent rsync policy from role defaults
       ansible.builtin.include_vars:
         file: "{{ playbook_dir }}/../roles/agent_deploy/defaults/main.yml"
+      tags: ["always"]
 
     # 升级门禁目标解析（#1249）：显式 -e 变量优先，否则取目标机已部署 .env 的
     # HOST_ID / API_URL —— 与 Agent 自身回连的控制面保持同一地址。
@@ -53,6 +55,7 @@
         executable: /bin/bash
       register: agent_deployed_identity
       changed_when: false
+      tags: ["always"]
 
     - name: Resolve upgrade gate target (explicit vars win, else deployed .env)
       ansible.builtin.set_fact:
@@ -62,6 +65,7 @@
         agent_upgrade_api_url: >-
           {{ (agent_api_url | default('', true) | trim)
              or (agent_deployed_identity.stdout | from_json).api_url }}
+      tags: ["always"]
 
     - name: Assert upgrade gate target is resolvable
       ansible.builtin.assert:
@@ -75,10 +79,12 @@
           agent_host_id= 覆盖）；api_url 同理取自 API_URL（可 -e agent_api_url=
           覆盖）。升级门禁是强制前置（ADR-0021 D8 / #1249），缺失即拒绝升级。
         success_msg: "Upgrade gate target: host_id={{ agent_upgrade_host_id }} api_url={{ agent_upgrade_api_url }}"
+      tags: ["always"]
 
     - name: Freeze update backup timestamp
       ansible.builtin.set_fact:
         agent_update_timestamp: "{{ agent_update_timestamp }}"
+      tags: ["always"]
 
     - name: Validate local rsync is available
       delegate_to: localhost
@@ -99,18 +105,21 @@
       ansible.builtin.stat:
         path: "{{ agent_install_dir }}"
       register: agent_install_dir_stat
+      tags: ["always"]
 
     - name: Fail when target host is not installed
       ansible.builtin.assert:
         that:
           - agent_install_dir_stat.stat.exists
         fail_msg: "Agent is not installed on {{ inventory_hostname }}. Run install_agent.yml first."
+      tags: ["always"]
 
     - name: Check installed agent code directory exists before update
       become: true
       ansible.builtin.stat:
         path: "{{ agent_install_dir }}/agent"
       register: agent_code_dir_stat
+      tags: ["always"]
 
     - name: Fail when installed agent code directory is missing
       ansible.builtin.assert:
@@ -118,79 +127,21 @@
           - agent_code_dir_stat.stat.exists
           - agent_code_dir_stat.stat.isdir
         fail_msg: "Agent code directory is missing on {{ inventory_hostname }}. Run install_agent.yml first."
+      tags: ["always"]
 
     - name: Check environment file exists before update
       become: true
       ansible.builtin.stat:
         path: "{{ agent_install_dir }}/.env"
       register: agent_env_file_stat
+      tags: ["always"]
 
     - name: Fail when environment file is missing
       ansible.builtin.assert:
         that:
           - agent_env_file_stat.stat.exists
         fail_msg: "Agent environment file is missing on {{ inventory_hostname }}. Run install_agent.yml first."
-
-    # ── 升级门禁 & 维护窗口（ADR-0021 D7/D8 / ADR-0071 / #1249）──────────────
-    # 必须在首笔远端写操作（priv_wrapper / logrotate / journald / .env / rsync /
-    # pip / 刷机前置 / usbnet）之前获取门禁，防止未持锁修改宿主状态。
-    # 与 UI 热更新共用控制面实现：有活跃 Job 或 manual/device 网络会话默认 409 拒绝；
-    # -e agent_abort_running_jobs=true 允许先 abort 排空再升级（若存在 manual 会话则先拒绝）。
-    # 控制面不可达时 fail-closed——不允许绕开互斥直接同步或变更配置。
-    - name: Generate upgrade gate holder id
-      ansible.builtin.set_fact:
-        agent_upgrade_holder: "ansible:{{ inventory_hostname }}:{{ lookup('pipe', 'cat /proc/sys/kernel/random/uuid') }}"
-
-    - name: Request control-plane upgrade gate
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate"
-        method: POST
-        headers:
-          X-Agent-Secret: "{{ agent_secret }}"
-        body_format: json
-        body:
-          holder: "{{ agent_upgrade_holder }}"
-          abort_running_jobs: "{{ agent_abort_running_jobs | default(false) | bool }}"
-        return_content: true
-        status_code: [200, 401, 404, 409, 504]
-        timeout: "{{ agent_upgrade_gate_timeout | default(90) | int }}"
-      register: agent_upgrade_gate_response
-      no_log: true
-
-    - name: Assert upgrade gate acquired
-      ansible.builtin.assert:
-        that:
-          - agent_upgrade_gate_response.status == 200
-        success_msg: "Upgrade gate acquired (holder={{ agent_upgrade_holder }})"
-        fail_msg: >-
-          升级门禁拒绝（HTTP {{ agent_upgrade_gate_response.status }}）：
-          host_id={{ agent_upgrade_host_id }} api_url={{ agent_upgrade_api_url }}。
-          401=控制面 AGENT_SECRET 不匹配；404=host_id 不在控制面；
-          409=主机有活跃 Job、活跃手动网络会话或已在维护窗口（可 -e agent_abort_running_jobs=true
-          允许先 abort Job 排空）；504=abort 排空超时需人工介入。
-          细节见控制面审计日志 action=upgrade_gate_acquire。
-
-    # ── 提权边界 wrapper（#1250 / ADR-0037）─────────────────────────────────
-    # 抽为共享 task（roles/agent_deploy/tasks/priv_wrapper.yml），与独立窄
-    # playbook update_priv_wrapper.yml 共用单一维护点；含 Install → bootstrap
-    # → selftest 三步，任何一步失败即中止本次更新（不产出半迁移状态）。
-    - name: Install and verify agent privilege wrapper (ADR-0037)
-      ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/priv_wrapper.yml"
-      tags: ["priv_wrapper"]
-
-    # #2205 / #2218：agent 进程日志轮转——配置类 task 抽为共享文件
-    # （roles/agent_deploy/tasks/logrotate.yml），与 configure_agents.yml
-    # （agent_config 配置面，48 台）共用；include 处带 logrotate tag 支持
-    # `--tags logrotate` 局部执行（tag 会传播到 included tasks）。
-    - name: Apply agent log rotation config (#2205)
-      ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/logrotate.yml"
-      tags: ["logrotate"]
-
-    - name: Apply the shared host journal baseline (#3804)
-      ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/journald.yml"
-      tags: [journald]
+      tags: ["always"]
 
     - name: Capture installed requirements.txt sha before sync
       become: true
@@ -319,186 +270,558 @@
         agentctl_change_lines: "{{ agentctl_diff.stdout_lines | default([]) | reject('equalto', '') | reject('match', '^\\.[^ ]\\s{10}') | list }}"
         agent_service_change_lines: "{{ agent_service_diff.stdout_lines | default([]) | reject('equalto', '') | reject('match', '^\\.[^ ]\\s{10}') | list }}"
 
-    - name: Update API_URL in deployed environment file
-      become: true
-      ansible.builtin.lineinfile:
-        path: "{{ agent_install_dir }}/.env"
-        regexp: "^API_URL="
-        line: "API_URL={{ agent_upgrade_api_url }}"
-        create: false
-      register: agent_api_url_update
+    # ── 升级门禁 & 维护窗口（ADR-0021 D7/D8 / ADR-0071 / #1249）──────────────
+    # 必须在首笔远端写操作（priv_wrapper / logrotate / journald / .env / rsync /
+    # pip / 刷机前置 / usbnet）之前获取门禁，防止未持锁修改宿主状态。
+    # 与 UI 热更新共用控制面实现：有活跃 Job 或 manual/device 网络会话默认 409 拒绝；
+    # -e agent_abort_running_jobs=true 允许先 abort 排空再升级（若存在 manual 会话则先拒绝）。
+    # 控制面不可达时 fail-closed——不允许绕开互斥直接同步或变更配置。
+    - name: Generate upgrade gate holder id
+      ansible.builtin.set_fact:
+        agent_upgrade_holder: "ansible:{{ inventory_hostname }}:{{ lookup('pipe', 'cat /proc/sys/kernel/random/uuid') }}"
+      tags: ["always"]
 
-    - name: Ensure AGENT_SECRET is set in deployed environment file
-      become: true
-      ansible.builtin.lineinfile:
-        path: "{{ agent_install_dir }}/.env"
-        regexp: "^AGENT_SECRET="
-        line: "AGENT_SECRET={{ agent_secret }}"
-        create: false
+    - name: Request control-plane upgrade gate
+      delegate_to: localhost
+      become: false
+      ansible.builtin.uri:
+        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate"
+        method: POST
+        headers:
+          X-Agent-Secret: "{{ agent_secret }}"
+        body_format: json
+        body:
+          holder: "{{ agent_upgrade_holder }}"
+          abort_running_jobs: "{{ agent_abort_running_jobs | default(false) | bool }}"
+        return_content: true
+        status_code: [200, 401, 404, 409, 504]
+        timeout: "{{ agent_upgrade_gate_timeout | default(90) | int }}"
+      register: agent_upgrade_gate_response
       no_log: true
-      register: agent_secret_update
+      tags: ["always"]
 
-    - name: Record environment change summary
-      ansible.builtin.set_fact:
-        agent_env_changed: "{{ agent_api_url_update.changed or agent_secret_update.changed }}"
+    - name: Assert upgrade gate acquired
+      ansible.builtin.assert:
+        that:
+          - agent_upgrade_gate_response.status == 200
+        success_msg: "Upgrade gate acquired (holder={{ agent_upgrade_holder }})"
+        fail_msg: >-
+          升级门禁拒绝（HTTP {{ agent_upgrade_gate_response.status }}）：
+          host_id={{ agent_upgrade_host_id }} api_url={{ agent_upgrade_api_url }}。
+          401=控制面 AGENT_SECRET 不匹配；404=host_id 不在控制面；
+          409=主机有活跃 Job、活跃手动网络会话或已在维护窗口（可 -e agent_abort_running_jobs=true
+          允许先 abort Job 排空）；504=abort 排空超时需人工介入。
+          细节见控制面审计日志 action=upgrade_gate_acquire。
+      tags: ["always"]
 
-    - name: Record restart requirement summary
-      ansible.builtin.set_fact:
-        agent_update_requires_restart: >-
-          {{
-            (agent_code_change_lines | length > 0)
-            or (agentctl_change_lines | length > 0)
-            or (agent_service_change_lines | length > 0)
-            or (agent_env_changed | bool)
-            or (agent_schema_changed | bool)
-          }}
+    - name: Prepare control-plane upgrade gate keepalive flag
+      delegate_to: localhost
+      become: false
+      ansible.builtin.tempfile:
+        state: file
+        prefix: ".stp-gate-keepalive-"
+      register: agent_gate_keepalive_flag
+      changed_when: false
+      when: agent_upgrade_gate_response.status | default(0) == 200
+      tags: ["always"]
 
-    - name: Snapshot current agent directory before sync
-      become: true
+    - name: Start control-plane upgrade gate keepalive
+      delegate_to: localhost
+      become: false
       ansible.builtin.shell: |
-        rsync -a --delete \
-          "{{ agent_install_dir }}/agent/" \
-          "{{ agent_backup_dir }}/"
+        python3 - <<'PY'
+        import json
+        import os
+        import time
+        import urllib.request
+
+        flag = os.environ["STP_KEEPALIVE_FLAG"]
+        url = os.environ["STP_GATE_RENEW_URL"]
+        sec = os.environ["STP_GATE_SECRET"]
+        body = json.dumps({"holder": os.environ["STP_GATE_HOLDER"]}).encode()
+        interval = float(os.environ.get("STP_KEEPALIVE_INTERVAL", "120"))
+        deadline = time.monotonic() + 1800.0
+        while os.path.exists(flag) and time.monotonic() < deadline:
+            target = time.monotonic() + interval
+            while os.path.exists(flag) and time.monotonic() < target:
+                time.sleep(min(0.5, max(0.05, target - time.monotonic())))
+            if not os.path.exists(flag):
+                break
+            req = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Agent-Secret": sec},
+            )
+            try:
+                urllib.request.urlopen(req, timeout=15).read()
+            except Exception:
+                pass
+        PY
       args:
-        creates: "{{ agent_backup_dir }}"
-      changed_when: true
-      when: agent_code_change_lines | length > 0
+        executable: /bin/bash
+      environment:
+        STP_KEEPALIVE_FLAG: "{{ agent_gate_keepalive_flag.path }}"
+        STP_GATE_RENEW_URL: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+        STP_GATE_SECRET: "{{ agent_secret }}"
+        STP_GATE_HOLDER: "{{ agent_upgrade_holder }}"
+        STP_KEEPALIVE_INTERVAL: "{{ agent_upgrade_gate_renew_interval | default(120) }}"
+      async: 1800
+      poll: 0
+      register: agent_gate_keepalive_job
+      changed_when: false
+      no_log: true
+      when: agent_upgrade_gate_response.status | default(0) == 200
+      tags: ["always"]
 
-    - name: Snapshot current agentctl before sync
-      become: true
-      ansible.builtin.command:
-        cmd: "cp -a {{ agent_install_dir }}/agentctl {{ agent_agentctl_backup_path }}"
-        creates: "{{ agent_agentctl_backup_path }}"
-      when: agentctl_change_lines | length > 0
-
-    - name: Snapshot current service unit before sync
-      become: true
-      ansible.builtin.command:
-        cmd: "cp -a /etc/systemd/system/{{ agent_service_name }}.service {{ agent_service_backup_path }}"
-        creates: "{{ agent_service_backup_path }}"
-      when: agent_service_change_lines | length > 0
-
-    - name: Run upgrade with rollback on health failure
+    - name: Execute gated upgrade and provisioning inside maintenance window
       block:
-        - name: Sync changed agent code into installed agent directory
-          delegate_to: localhost
-          become: false
-          ansible.builtin.shell: |
-            set -euo pipefail
-            run_rsync() {
-              if [ -n "${SSHPASS:-}" ]; then
-                sshpass -e rsync "$@"
-              else
-                rsync "$@"
-              fi
-            }
+        # ── 提权边界 wrapper（#1250 / ADR-0037）─────────────────────────────────
+        # 抽为共享 task（roles/agent_deploy/tasks/priv_wrapper.yml），与独立窄
+        # playbook update_priv_wrapper.yml 共用单一维护点；含 Install → bootstrap
+        # → selftest 三步，任何一步失败即中止本次更新（不产出半迁移状态）。
+        - name: Install and verify agent privilege wrapper (ADR-0037)
+          ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/priv_wrapper.yml"
+          tags: ["priv_wrapper"]
 
-            run_rsync -aic --delete --delete-excluded --delay-updates --no-owner --no-group --itemize-changes \
-              --rsync-path='sudo rsync' \
-              -e "{{ agent_rsync_ssh_command }}" \
-              {% for item in agent_install_excludes %}--exclude='{{ item }}' \
-              {% endfor %}{% for item in agent_host_local_paths %}--exclude='{{ item }}' --filter='protect {{ item }}' \
-              {% endfor %}"{{ agent_source_dir }}/" "{{ agent_rsync_remote }}:{{ agent_install_dir }}/agent/"
+        # #2205 / #2218：agent 进程日志轮转——配置类 task 抽为共享文件
+        # （roles/agent_deploy/tasks/logrotate.yml），与 configure_agents.yml
+        # （agent_config 配置面，48 台）共用；include 处带 logrotate tag 支持
+        # `--tags logrotate` 局部执行（tag 会传播到 included tasks）。
+        - name: Apply agent log rotation config (#2205)
+          ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/logrotate.yml"
+          tags: ["logrotate"]
+
+        - name: Apply the shared host journal baseline (#3804)
+          ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/journald.yml"
+          tags: [journald]
+
+        - name: Update API_URL in deployed environment file
+          become: true
+          ansible.builtin.lineinfile:
+            path: "{{ agent_install_dir }}/.env"
+            regexp: "^API_URL="
+            line: "API_URL={{ agent_upgrade_api_url }}"
+            create: false
+          register: agent_api_url_update
+
+        - name: Ensure AGENT_SECRET is set in deployed environment file
+          become: true
+          ansible.builtin.lineinfile:
+            path: "{{ agent_install_dir }}/.env"
+            regexp: "^AGENT_SECRET="
+            line: "AGENT_SECRET={{ agent_secret }}"
+            create: false
+          no_log: true
+          register: agent_secret_update
+
+        - name: Record environment change summary
+          ansible.builtin.set_fact:
+            agent_env_changed: "{{ agent_api_url_update.changed or agent_secret_update.changed }}"
+
+        - name: Record restart requirement summary
+          ansible.builtin.set_fact:
+            agent_update_requires_restart: >-
+              {{
+                (agent_code_change_lines | length > 0)
+                or (agentctl_change_lines | length > 0)
+                or (agent_service_change_lines | length > 0)
+                or (agent_env_changed | bool)
+                or (agent_schema_changed | bool)
+              }}
+
+        - name: Snapshot current agent directory before sync
+          become: true
+          ansible.builtin.shell: |
+            rsync -a --delete \
+              "{{ agent_install_dir }}/agent/" \
+              "{{ agent_backup_dir }}/"
           args:
-            executable: /bin/bash
-          environment:
-            SSHPASS: "{{ ansible_password | default('') }}"
+            creates: "{{ agent_backup_dir }}"
+          changed_when: true
           when: agent_code_change_lines | length > 0
 
-        - name: Ensure schemas directory exists
+        - name: Snapshot current agentctl before sync
           become: true
-          ansible.builtin.file:
-            path: "{{ agent_install_dir }}/schemas"
-            state: directory
-            owner: "{{ agent_user }}"
-            group: "{{ agent_group }}"
-            mode: "0755"
-          when: agent_schema_changed | bool
-
-        - name: Refresh pipeline schema from local source
-          become: true
-          ansible.builtin.copy:
-            src: "{{ stp_repo_root }}/backend/schemas/pipeline_schema.json"
-            dest: "{{ agent_install_dir }}/schemas/pipeline_schema.json"
-            owner: "{{ agent_user }}"
-            group: "{{ agent_group }}"
-            mode: "0644"
-          when: agent_schema_changed | bool
-
-        - name: Refresh agent VERSION marker
-          become: true
-          ansible.builtin.copy:
-            content: "{{ agent_code_version }}\n"
-            dest: "{{ agent_install_dir }}/agent/VERSION"
-            owner: "{{ agent_user }}"
-            group: "{{ agent_group }}"
-            mode: "0644"
-          when: agent_code_version | length > 0
-
-        - name: Refresh agentctl command from local source
-          delegate_to: localhost
-          become: false
-          ansible.builtin.shell: |
-            set -euo pipefail
-            run_rsync() {
-              if [ -n "${SSHPASS:-}" ]; then
-                sshpass -e rsync "$@"
-              else
-                rsync "$@"
-              fi
-            }
-
-            run_rsync -aic --no-owner --no-group --itemize-changes --chmod=F755 \
-              --rsync-path='sudo rsync' \
-              -e "{{ agent_rsync_ssh_command }}" \
-              "{{ agent_source_dir }}/agentctl.sh" "{{ agent_rsync_remote }}:{{ agent_install_dir }}/agentctl"
-          args:
-            executable: /bin/bash
-          environment:
-            SSHPASS: "{{ ansible_password | default('') }}"
+          ansible.builtin.command:
+            cmd: "cp -a {{ agent_install_dir }}/agentctl {{ agent_agentctl_backup_path }}"
+            creates: "{{ agent_agentctl_backup_path }}"
           when: agentctl_change_lines | length > 0
 
-        - name: Refresh systemd service unit from local source
-          delegate_to: localhost
-          become: false
-          ansible.builtin.shell: |
-            set -euo pipefail
-            run_rsync() {
-              if [ -n "${SSHPASS:-}" ]; then
-                sshpass -e rsync "$@"
-              else
-                rsync "$@"
-              fi
-            }
-
-            run_rsync -aic --no-owner --no-group --itemize-changes --chmod=F644 \
-              --rsync-path='sudo rsync' \
-              -e "{{ agent_rsync_ssh_command }}" \
-              "{{ agent_source_dir }}/stability-test-agent.service" "{{ agent_rsync_remote }}:/etc/systemd/system/{{ agent_service_name }}.service"
-          args:
-            executable: /bin/bash
-          environment:
-            SSHPASS: "{{ ansible_password | default('') }}"
+        - name: Snapshot current service unit before sync
+          become: true
+          ansible.builtin.command:
+            cmd: "cp -a /etc/systemd/system/{{ agent_service_name }}.service {{ agent_service_backup_path }}"
+            creates: "{{ agent_service_backup_path }}"
           when: agent_service_change_lines | length > 0
 
-        - name: Refresh /usr/local/bin/agentctl symlink
-          become: true
-          ansible.builtin.file:
-            src: "{{ agent_install_dir }}/agentctl"
-            dest: "/usr/local/bin/agentctl"
-            state: link
-          register: agentctl_symlink_update
+        - name: Run upgrade with rollback on health failure
+          block:
+            - name: Sync changed agent code into installed agent directory
+              delegate_to: localhost
+              become: false
+              ansible.builtin.shell: |
+                set -euo pipefail
+                run_rsync() {
+                  if [ -n "${SSHPASS:-}" ]; then
+                    sshpass -e rsync "$@"
+                  else
+                    rsync "$@"
+                  fi
+                }
 
-        - name: Repair ownership on install directory
-          become: true
-          ansible.builtin.file:
-            path: "{{ agent_install_dir }}"
-            owner: "{{ agent_user }}"
-            group: "{{ agent_group }}"
-            recurse: true
-          when: agent_code_change_lines | length > 0 or agentctl_change_lines | length > 0
+                run_rsync -aic --delete --delete-excluded --delay-updates --no-owner --no-group --itemize-changes \
+                  --rsync-path='sudo rsync' \
+                  -e "{{ agent_rsync_ssh_command }}" \
+                  {% for item in agent_install_excludes %}--exclude='{{ item }}' \
+                  {% endfor %}{% for item in agent_host_local_paths %}--exclude='{{ item }}' --filter='protect {{ item }}' \
+                  {% endfor %}"{{ agent_source_dir }}/" "{{ agent_rsync_remote }}:{{ agent_install_dir }}/agent/"
+              args:
+                executable: /bin/bash
+              environment:
+                SSHPASS: "{{ ansible_password | default('') }}"
+              when: agent_code_change_lines | length > 0
 
-        - name: Renew control-plane upgrade gate before Python dependency refresh
+            - name: Ensure schemas directory exists
+              become: true
+              ansible.builtin.file:
+                path: "{{ agent_install_dir }}/schemas"
+                state: directory
+                owner: "{{ agent_user }}"
+                group: "{{ agent_group }}"
+                mode: "0755"
+              when: agent_schema_changed | bool
+
+            - name: Refresh pipeline schema from local source
+              become: true
+              ansible.builtin.copy:
+                src: "{{ stp_repo_root }}/backend/schemas/pipeline_schema.json"
+                dest: "{{ agent_install_dir }}/schemas/pipeline_schema.json"
+                owner: "{{ agent_user }}"
+                group: "{{ agent_group }}"
+                mode: "0644"
+              when: agent_schema_changed | bool
+
+            - name: Refresh agent VERSION marker
+              become: true
+              ansible.builtin.copy:
+                content: "{{ agent_code_version }}\n"
+                dest: "{{ agent_install_dir }}/agent/VERSION"
+                owner: "{{ agent_user }}"
+                group: "{{ agent_group }}"
+                mode: "0644"
+              when: agent_code_version | length > 0
+
+            - name: Refresh agentctl command from local source
+              delegate_to: localhost
+              become: false
+              ansible.builtin.shell: |
+                set -euo pipefail
+                run_rsync() {
+                  if [ -n "${SSHPASS:-}" ]; then
+                    sshpass -e rsync "$@"
+                  else
+                    rsync "$@"
+                  fi
+                }
+
+                run_rsync -aic --no-owner --no-group --itemize-changes --chmod=F755 \
+                  --rsync-path='sudo rsync' \
+                  -e "{{ agent_rsync_ssh_command }}" \
+                  "{{ agent_source_dir }}/agentctl.sh" "{{ agent_rsync_remote }}:{{ agent_install_dir }}/agentctl"
+              args:
+                executable: /bin/bash
+              environment:
+                SSHPASS: "{{ ansible_password | default('') }}"
+              when: agentctl_change_lines | length > 0
+
+            - name: Refresh systemd service unit from local source
+              delegate_to: localhost
+              become: false
+              ansible.builtin.shell: |
+                set -euo pipefail
+                run_rsync() {
+                  if [ -n "${SSHPASS:-}" ]; then
+                    sshpass -e rsync "$@"
+                  else
+                    rsync "$@"
+                  fi
+                }
+
+                run_rsync -aic --no-owner --no-group --itemize-changes --chmod=F644 \
+                  --rsync-path='sudo rsync' \
+                  -e "{{ agent_rsync_ssh_command }}" \
+                  "{{ agent_source_dir }}/stability-test-agent.service" "{{ agent_rsync_remote }}:/etc/systemd/system/{{ agent_service_name }}.service"
+              args:
+                executable: /bin/bash
+              environment:
+                SSHPASS: "{{ ansible_password | default('') }}"
+              when: agent_service_change_lines | length > 0
+
+            - name: Refresh /usr/local/bin/agentctl symlink
+              become: true
+              ansible.builtin.file:
+                src: "{{ agent_install_dir }}/agentctl"
+                dest: "/usr/local/bin/agentctl"
+                state: link
+              register: agentctl_symlink_update
+
+            - name: Repair ownership on install directory
+              become: true
+              ansible.builtin.file:
+                path: "{{ agent_install_dir }}"
+                owner: "{{ agent_user }}"
+                group: "{{ agent_group }}"
+                recurse: true
+              when: agent_code_change_lines | length > 0 or agentctl_change_lines | length > 0
+
+            - name: Renew control-plane upgrade gate before Python dependency refresh
+              delegate_to: localhost
+              become: false
+              ansible.builtin.uri:
+                url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+                method: POST
+                headers:
+                  X-Agent-Secret: "{{ agent_secret }}"
+                body_format: json
+                body:
+                  holder: "{{ agent_upgrade_holder }}"
+                status_code: [200]
+                timeout: 30
+              no_log: true
+              when:
+                - agent_upgrade_gate_response.status | default(0) == 200
+                - agent_staged_req_sha is defined
+                - agent_installed_req_sha is defined
+                - agent_staged_req_sha != 'none'
+                - agent_installed_req_sha != agent_staged_req_sha
+
+            - name: Refresh Python dependencies when requirements.txt changed
+              become: true
+              become_user: "{{ agent_user }}"
+              ansible.builtin.command: >-
+                {{ agent_install_dir }}/venv/bin/pip install -r {{ agent_install_dir }}/agent/requirements.txt
+                -q --disable-pip-version-check
+              args:
+                chdir: "{{ agent_install_dir }}"
+              environment:
+                PIP_INDEX_URL: "{{ agent_pip_index_url | default('') }}"
+              when: >-
+                agent_staged_req_sha is defined
+                and agent_installed_req_sha is defined
+                and agent_staged_req_sha != 'none'
+                and agent_installed_req_sha != agent_staged_req_sha
+              register: agent_pip_install_result
+              changed_when: true
+
+            - name: Record deps refresh status
+              ansible.builtin.set_fact:
+                agent_deps_refreshed: "{{ agent_pip_install_result is changed }}"
+              when: agent_pip_install_result is defined
+
+            - name: Reload systemd and restart service
+              become: true
+              ansible.builtin.systemd:
+                name: "{{ agent_service_name }}"
+                enabled: true
+                state: restarted
+                daemon_reload: true
+              when: agent_update_requires_restart | bool
+
+            - name: Verify service is active after restart
+              become: true
+              ansible.builtin.command: "systemctl is-active {{ agent_service_name }}"
+              register: agent_service_after_update
+              changed_when: false
+              retries: 12
+              delay: 5
+              until: agent_service_after_update.stdout == "active"
+              when: agent_update_requires_restart | bool
+
+            - name: Run agentctl health after restart
+              become: true
+              ansible.builtin.command: "{{ agent_agentctl_path }} health"
+              register: agent_health_after_update
+              changed_when: false
+              retries: 6
+              delay: 5
+              until: agent_health_after_update.rc == 0
+              when: agent_update_requires_restart | bool
+
+            # ── ADR-0040 P2（#1997）：healthy convergence 后写部署身份 ─────────
+            # 与热更新通道同语义：只有健康收敛过才落 digest（rescue/回滚路径
+            # 天然不写，主机保持旧身份 → 控制面按 drift 重新收敛）。
+            - name: Compute deployment artifact digests (ADR-0040 P2)
+              delegate_to: localhost
+              become: false
+              ansible.builtin.command:
+                cmd: >-
+                  python3 {{ stp_repo_root }}/tools/ansible/compute_deploy_digest.py
+                  --source-dir {{ agent_source_dir }}
+                  --schema-file {{ stp_repo_root }}/backend/schemas/pipeline_schema.json
+              register: agent_deploy_digests
+              changed_when: false
+              when: agent_code_change_lines | length > 0
+
+            - name: Extract deployment digests
+              ansible.builtin.set_fact:
+                # #2112：`regex_search(..., '\1')` 在多行 stdout 下返回 list，content 会写成
+                # `["sha256:…"]` → agent 校验（^sha256:[0-9a-f]{64}$）拒绝、按缺失处理。
+                # 改用语义确定的 regex_findall（捕获组列表）取首元素，空匹配兜底空串。
+                agent_code_artifact_digest: "{{ (agent_deploy_digests.stdout | regex_findall('(?m)^CODE_DIGEST=(\\S+)$') or ['']) | first }}"
+              when: agent_deploy_digests.stdout is defined
+
+            - name: Write agent ARTIFACT_DIGEST (ADR-0040 D2)
+              become: true
+              ansible.builtin.copy:
+                content: "{{ agent_code_artifact_digest }}\n"
+                dest: "{{ agent_install_dir }}/agent/ARTIFACT_DIGEST"
+                owner: "{{ agent_user }}"
+                group: "{{ agent_group }}"
+                mode: "0644"
+              when:
+                - agent_code_change_lines | length > 0
+                - agent_code_artifact_digest | length > 0
+
+            # #2112 ②：写完即验（fail-closed）——回读 marker 并断言「形态 + 取值」。
+            # 本缺陷（列表形态）在修复前会静默通过写入任务，只有回读断言能当场拦住。
+            - name: Read back deployed artifact digests (#2112)
+              become: true
+              ansible.builtin.slurp:
+                src: "{{ agent_install_dir }}/agent/{{ item.file }}"
+              register: agent_digest_readback
+              loop:
+                - { file: "ARTIFACT_DIGEST", want: "{{ agent_code_artifact_digest }}" }
+              loop_control:
+                label: "{{ item.file }}"
+              when:
+                - agent_code_change_lines | length > 0
+                - item.want | length > 0
+
+            - name: Assert deployed digests are well-formed and match computed values (#2112)
+              ansible.builtin.assert:
+                that:
+                  - (item.content | b64decode | trim) is match('^sha256:[0-9a-f]{64}$')
+                  - (item.content | b64decode | trim) == item.item.want
+                fail_msg: >-
+                  marker 形态或取值不符（#2112）：{{ item.item.file }}
+                  got={{ (item.content | b64decode | trim) | truncate(80) }}
+                  want={{ item.item.want }}
+                quiet: true
+              loop: "{{ agent_digest_readback.results | default([]) }}"
+              loop_control:
+                label: "{{ item.item.file }}"
+              when: item.content is defined
+
+          rescue:
+            - name: Roll back agent code from snapshot
+              become: true
+              ansible.builtin.shell: |
+                rsync -a --delete \
+                  "{{ agent_backup_dir }}/" \
+                  "{{ agent_install_dir }}/agent/"
+              changed_when: true
+              when: agent_code_change_lines | length > 0
+
+            - name: Roll back agentctl from snapshot
+              become: true
+              ansible.builtin.command:
+                cmd: "cp -a {{ agent_agentctl_backup_path }} {{ agent_install_dir }}/agentctl"
+              when: agentctl_change_lines | length > 0
+
+            - name: Roll back service unit from snapshot
+              become: true
+              ansible.builtin.command:
+                cmd: "cp -a {{ agent_service_backup_path }} /etc/systemd/system/{{ agent_service_name }}.service"
+              when: agent_service_change_lines | length > 0
+
+            - name: Restart service after rollback
+              become: true
+              ansible.builtin.systemd:
+                name: "{{ agent_service_name }}"
+                enabled: true
+                state: restarted
+                daemon_reload: true
+
+            - name: Tail error log after rollback
+              become: true
+              ansible.builtin.shell: |
+                tail -n {{ agent_health_log_tail_lines }} {{ agent_install_dir }}/logs/agent_error.log
+              register: agent_rollback_error_log
+              changed_when: false
+              failed_when: false
+
+            - name: Release control-plane upgrade gate after rollback
+              delegate_to: localhost
+              become: false
+              ansible.builtin.uri:
+                url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/release"
+                method: POST
+                headers:
+                  X-Agent-Secret: "{{ agent_secret }}"
+                body_format: json
+                body:
+                  holder: "{{ agent_upgrade_holder }}"
+                status_code: [200]
+                timeout: 30
+              register: agent_upgrade_gate_rollback_release
+              failed_when: false
+              no_log: true
+              when: agent_upgrade_gate_response.status | default(0) == 200
+              tags: ["always"]
+
+            - name: Fail update batch after rollback
+              ansible.builtin.fail:
+                msg: >-
+                  Upgrade failed on {{ inventory_hostname }}; rolled back to
+                  {{ agent_backup_dir }}.
+                  error_log_tail={{ agent_rollback_error_log.stdout_lines | default([]) }}
+
+        - name: Prune older agent backup snapshots (keep latest 1)
+          become: true
+          ansible.builtin.shell: |
+            cd "{{ agent_install_dir }}" && \
+              ls -1dt agent.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -rf && \
+              ls -1dt agentctl.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -f && \
+              cd /etc/systemd/system && \
+              ls -1dt "{{ agent_service_name }}".service.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -f
+          changed_when: false
+
+        - name: Tail error log after update
+          become: true
+          ansible.builtin.shell: |
+            tail -n {{ agent_health_log_tail_lines }} {{ agent_install_dir }}/logs/agent_error.log
+          register: agent_update_error_log
+          changed_when: false
+          failed_when: false
+
+        - name: Print update summary
+          ansible.builtin.debug:
+            msg:
+              host: "{{ inventory_hostname }}"
+              api_url: "{{ agent_api_url }}"
+              code_change_count: "{{ agent_code_change_lines | default([]) | length }}"
+              agentctl_change_count: "{{ agentctl_change_lines | default([]) | length }}"
+              service_unit_change_count: "{{ agent_service_change_lines | default([]) | length }}"
+              env_changed: "{{ agent_env_changed | default(false) }}"
+              schema_changed: "{{ agent_schema_changed | default(false) }}"
+              code_version: "{{ agent_code_version | default('') }}"
+              deps_refreshed: "{{ agent_deps_refreshed | default(false) }}"
+              restart_required: "{{ agent_update_requires_restart | default(false) }}"
+              backup_dir: "{{ agent_backup_dir if (agent_code_change_lines | default([]) | length > 0) else 'skipped' }}"
+              agentctl_backup: "{{ agent_agentctl_backup_path if (agentctl_change_lines | default([]) | length > 0) else 'skipped' }}"
+              service_unit_backup: "{{ agent_service_backup_path if (agent_service_change_lines | default([]) | length > 0) else 'skipped' }}"
+              health_rc: "{{ agent_health_after_update.rc | default('skipped') }}"
+              error_log_tail: "{{ agent_update_error_log.stdout_lines | default([]) }}"
+
+        # ── 刷机前置归位（#2133 / ADR-0037 D5 / ADR-0071，opt-in）───────────────
+        # 运行期不再装包/加组/写规则（wrapper 窄面只提供固定 udev 自愈）；本段由
+        # 运维显式开启（-e agent_ensure_flash_prereqs=true）给刷机主机补齐：
+        #   dialout 成员 + MTK ttyACM 规则（0660+dialout，非成员才 0666）+ ModemManager 忽略规则
+        #   + Android USB（adb/fastboot）节点规则（#3493，0660+plugdev，非成员才 0666）
+        #   + Qt/X 运行库五件。
+        # ADR-0071：本段修改宿主组/udev/apt 包并可能刷新运行库，必须留在维护门禁窗口内完成并在之前续期。
+        - name: Renew control-plane upgrade gate before flash prereq provisioning
           delegate_to: localhost
           become: false
           ansible.builtin.uri:
@@ -514,167 +837,354 @@
           no_log: true
           when:
             - agent_upgrade_gate_response.status | default(0) == 200
-            - agent_staged_req_sha is defined
-            - agent_installed_req_sha is defined
-            - agent_staged_req_sha != 'none'
-            - agent_installed_req_sha != agent_staged_req_sha
+            - agent_ensure_flash_prereqs | default(false) | bool
 
-        - name: Refresh Python dependencies when requirements.txt changed
+        - name: Check dialout group exists (#2133)
           become: true
-          become_user: "{{ agent_user }}"
-          ansible.builtin.command: >-
-            {{ agent_install_dir }}/venv/bin/pip install -r {{ agent_install_dir }}/agent/requirements.txt
-            -q --disable-pip-version-check
-          args:
-            chdir: "{{ agent_install_dir }}"
-          environment:
-            PIP_INDEX_URL: "{{ agent_pip_index_url | default('') }}"
-          when: >-
-            agent_staged_req_sha is defined
-            and agent_installed_req_sha is defined
-            and agent_staged_req_sha != 'none'
-            and agent_installed_req_sha != agent_staged_req_sha
-          register: agent_pip_install_result
-          changed_when: true
-
-        - name: Record deps refresh status
-          ansible.builtin.set_fact:
-            agent_deps_refreshed: "{{ agent_pip_install_result is changed }}"
-          when: agent_pip_install_result is defined
-
-        - name: Reload systemd and restart service
-          become: true
-          ansible.builtin.systemd:
-            name: "{{ agent_service_name }}"
-            enabled: true
-            state: restarted
-            daemon_reload: true
-          when: agent_update_requires_restart | bool
-
-        - name: Verify service is active after restart
-          become: true
-          ansible.builtin.command: "systemctl is-active {{ agent_service_name }}"
-          register: agent_service_after_update
-          changed_when: false
-          retries: 12
-          delay: 5
-          until: agent_service_after_update.stdout == "active"
-          when: agent_update_requires_restart | bool
-
-        - name: Run agentctl health after restart
-          become: true
-          ansible.builtin.command: "{{ agent_agentctl_path }} health"
-          register: agent_health_after_update
-          changed_when: false
-          retries: 6
-          delay: 5
-          until: agent_health_after_update.rc == 0
-          when: agent_update_requires_restart | bool
-
-        # ── ADR-0040 P2（#1997）：healthy convergence 后写部署身份 ─────────
-        # 与热更新通道同语义：只有健康收敛过才落 digest（rescue/回滚路径
-        # 天然不写，主机保持旧身份 → 控制面按 drift 重新收敛）。
-        - name: Compute deployment artifact digests (ADR-0040 P2)
-          delegate_to: localhost
-          become: false
-          ansible.builtin.command:
-            cmd: >-
-              python3 {{ stp_repo_root }}/tools/ansible/compute_deploy_digest.py
-              --source-dir {{ agent_source_dir }}
-              --schema-file {{ stp_repo_root }}/backend/schemas/pipeline_schema.json
-          register: agent_deploy_digests
-          changed_when: false
-          when: agent_code_change_lines | length > 0
-
-        - name: Extract deployment digests
-          ansible.builtin.set_fact:
-            # #2112：`regex_search(..., '\1')` 在多行 stdout 下返回 list，content 会写成
-            # `["sha256:…"]` → agent 校验（^sha256:[0-9a-f]{64}$）拒绝、按缺失处理。
-            # 改用语义确定的 regex_findall（捕获组列表）取首元素，空匹配兜底空串。
-            agent_code_artifact_digest: "{{ (agent_deploy_digests.stdout | regex_findall('(?m)^CODE_DIGEST=(\\S+)$') or ['']) | first }}"
-          when: agent_deploy_digests.stdout is defined
-
-        - name: Write agent ARTIFACT_DIGEST (ADR-0040 D2)
-          become: true
-          ansible.builtin.copy:
-            content: "{{ agent_code_artifact_digest }}\n"
-            dest: "{{ agent_install_dir }}/agent/ARTIFACT_DIGEST"
-            owner: "{{ agent_user }}"
-            group: "{{ agent_group }}"
-            mode: "0644"
-          when:
-            - agent_code_change_lines | length > 0
-            - agent_code_artifact_digest | length > 0
-
-        # #2112 ②：写完即验（fail-closed）——回读 marker 并断言「形态 + 取值」。
-        # 本缺陷（列表形态）在修复前会静默通过写入任务，只有回读断言能当场拦住。
-        - name: Read back deployed artifact digests (#2112)
-          become: true
-          ansible.builtin.slurp:
-            src: "{{ agent_install_dir }}/agent/{{ item.file }}"
-          register: agent_digest_readback
-          loop:
-            - { file: "ARTIFACT_DIGEST", want: "{{ agent_code_artifact_digest }}" }
-          loop_control:
-            label: "{{ item.file }}"
-          when:
-            - agent_code_change_lines | length > 0
-            - item.want | length > 0
-
-        - name: Assert deployed digests are well-formed and match computed values (#2112)
-          ansible.builtin.assert:
-            that:
-              - (item.content | b64decode | trim) is match('^sha256:[0-9a-f]{64}$')
-              - (item.content | b64decode | trim) == item.item.want
-            fail_msg: >-
-              marker 形态或取值不符（#2112）：{{ item.item.file }}
-              got={{ (item.content | b64decode | trim) | truncate(80) }}
-              want={{ item.item.want }}
-            quiet: true
-          loop: "{{ agent_digest_readback.results | default([]) }}"
-          loop_control:
-            label: "{{ item.item.file }}"
-          when: item.content is defined
-
-      rescue:
-        - name: Roll back agent code from snapshot
-          become: true
-          ansible.builtin.shell: |
-            rsync -a --delete \
-              "{{ agent_backup_dir }}/" \
-              "{{ agent_install_dir }}/agent/"
-          changed_when: true
-          when: agent_code_change_lines | length > 0
-
-        - name: Roll back agentctl from snapshot
-          become: true
-          ansible.builtin.command:
-            cmd: "cp -a {{ agent_agentctl_backup_path }} {{ agent_install_dir }}/agentctl"
-          when: agentctl_change_lines | length > 0
-
-        - name: Roll back service unit from snapshot
-          become: true
-          ansible.builtin.command:
-            cmd: "cp -a {{ agent_service_backup_path }} /etc/systemd/system/{{ agent_service_name }}.service"
-          when: agent_service_change_lines | length > 0
-
-        - name: Restart service after rollback
-          become: true
-          ansible.builtin.systemd:
-            name: "{{ agent_service_name }}"
-            enabled: true
-            state: restarted
-            daemon_reload: true
-
-        - name: Tail error log after rollback
-          become: true
-          ansible.builtin.shell: |
-            tail -n {{ agent_health_log_tail_lines }} {{ agent_install_dir }}/logs/agent_error.log
-          register: agent_rollback_error_log
+          ansible.builtin.command: getent group dialout
+          register: agent_flash_dialout_group
           changed_when: false
           failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
 
-        - name: Release control-plane upgrade gate after rollback
+        - name: Ensure agent user is in dialout group (#2133)
+          become: true
+          ansible.builtin.user:
+            name: "{{ agent_user }}"
+            groups: dialout
+            append: true
+          register: agent_flash_dialout
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_dialout_group.rc | default(1) == 0
+
+        # #2353：规则形态的判据是「Agent 用户**是否已持久属于** dialout」，不是
+        # 「组是否存在」——组在而用户不在时，0660 对该用户等同于不可写（刷机中途
+        # EACCES/STATUS_ERR）。本任务读加组后的真实成员表（上面的 usermod 若失败，
+        # 这里就是那个状态），并作为两个 copy 的互补门控。
+        - name: Check agent user is a dialout member (#2133/#2353)
+          become: true
+          ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx dialout
+          register: agent_flash_dialout_member
+          changed_when: false
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        # #3493：adb/fastboot 的 usbfs 节点全集规则（插上本机即测试终端）；
+        # 与 install_agent.sh §1.3/§4d 同源，形态判据同样是「是否已持久属于 plugdev」。
+        - name: Check plugdev group exists (#3493)
+          become: true
+          ansible.builtin.command: getent group plugdev
+          register: agent_flash_plugdev_group
+          changed_when: false
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        - name: Ensure agent user is in plugdev group (#3493)
+          become: true
+          ansible.builtin.user:
+            name: "{{ agent_user }}"
+            groups: plugdev
+            append: true
+          register: agent_flash_plugdev
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_plugdev_group.rc | default(1) == 0
+
+        - name: Check agent user is a plugdev member (#3493)
+          become: true
+          ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx plugdev
+          register: agent_flash_plugdev_member
+          changed_when: false
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        # #2284 / #2353：两个固定形态（与 install_agent.sh / wrapper ensure-udev-rule
+        # 同源）。0660 + GROUP=dialout 是最小权限形态，**只有成员**才写它；非成员
+        # （无该组 / 加组失败）退化为 0666，否则设备节点对该用户不可写、刷机不可用。
+        - name: Ensure MTK ttyACM udev rule — 0660 + dialout (#2133/#2284)
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
+            content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", GROUP=\"dialout\", MODE=\"0660\"\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: agent_flash_udev_rule_0660
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_dialout_member.rc | default(1) == 0
+
+        - name: Ensure MTK ttyACM udev rule — 0666 fallback, not a dialout member (#2133/#2353)
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
+            content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", MODE=\"0666\"\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: agent_flash_udev_rule_0666
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_dialout_member.rc | default(1) != 0
+
+        # ADR-0040 D8 R2：ModemManager 忽略 MTK 设备——资源层退役前只由安装链从 resources/flashtool
+        # 拷入厂商规则；现为固定形态（与 install_agent.sh §4b / ensure_flash_prereqs.yml 逐字一致）。
+        - name: Ensure ModemManager ignores MTK devices — 99-ttyacms.rules (ADR-0040 D8)
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/udev/rules.d/99-ttyacms.rules
+            content: "ATTRS{idVendor}==\"0e8d\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: agent_flash_udev_mm_rule
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        # #3493：Android USB（adb/fastboot）节点全集规则。0660+plugdev 为标准形态，
+        # **只有成员**才写它；非成员退化为 0666。收窄出口（出现不可信本地用户时改
+        # VID:PID 白名单）写在 install_agent.sh §4d 的规则文件注释里。
+        - name: Ensure Android USB udev rule — 0660 + plugdev (#3493)
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/udev/rules.d/90-android.rules
+            content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0660\", GROUP=\"plugdev\"\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: agent_flash_adb_rule_0660
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_plugdev_member.rc | default(1) == 0
+
+        - name: Ensure Android USB udev rule — 0666 fallback, not a plugdev member (#3493)
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/udev/rules.d/90-android.rules
+            content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0666\"\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: agent_flash_adb_rule_0666
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            - agent_flash_plugdev_member.rc | default(1) != 0
+
+        - name: Reload udev rules after rule change (#2133)
+          become: true
+          ansible.builtin.command: udevadm control --reload
+          changed_when: false
+          failed_when: false
+          when:
+            - agent_ensure_flash_prereqs | default(false) | bool
+            # copy 任务各自独立 register（避免被 skip 覆盖），任一变更即重载
+            - (agent_flash_udev_rule_0660.changed | default(false))
+              or (agent_flash_udev_rule_0666.changed | default(false))
+              or (agent_flash_udev_mm_rule.changed | default(false))
+              or (agent_flash_adb_rule_0660.changed | default(false))
+              or (agent_flash_adb_rule_0666.changed | default(false))
+
+        # #3493 勘误（与 ensure_flash_prereqs.yml 同源）：reload 只重载规则库，
+        # 已插设备的节点不会重算——需显式 trigger 重放 uevent（幂等、不复位设备）。
+        # trigger 不门控在本轮 changed 上（规则文件已在而设备是旧节点时恰需要它），
+        # 只受本段 opt-in 开关门控。
+        - name: Trigger udev to re-apply rules on plugged devices (#3493)
+          become: true
+          ansible.builtin.command: udevadm trigger
+          changed_when: false
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        - name: Ensure flash prerequisite packages (#2133)
+          become: true
+          ansible.builtin.shell: |
+            set -o pipefail
+            pkg_installed() {
+              [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]
+            }
+            if ! command -v dpkg-query >/dev/null 2>&1; then
+              echo "SKIP: non-dpkg host"; exit 0
+            fi
+            missing=""
+            for pkg in {{ (agent_flash_prereq_packages + agent_flash_prereq_packages_v6 + agent_flash_prereq_packages_unisoc + agent_flash_prereq_packages_vbus) | join(' ') }}; do
+              if ! pkg_installed "$pkg"; then
+                case "$pkg" in
+                  *-0) pkg_installed "${pkg}t64" || missing="$missing $pkg" ;;
+                  *) missing="$missing $pkg" ;;
+                esac
+              fi
+            done
+            if [ -z "$missing" ]; then echo "OK: flash prereq packages present"; exit 0; fi
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing
+            echo "INSTALLED:$missing"
+          args:
+            executable: /bin/bash
+          register: agent_flash_prereq_pkgs
+          changed_when: "'INSTALLED:' in agent_flash_prereq_pkgs.stdout"
+          failed_when: false
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        - name: Report flash prerequisite provisioning result (#2133/#2353/#3493)
+          ansible.builtin.debug:
+            msg: >-
+              flash prereqs: dialout_member_rc={{ agent_flash_dialout_member.rc | default('skipped') }}
+              (0=member) dialout_changed={{ agent_flash_dialout.changed | default('skipped') }}
+              dialout_usermod_failed={{ agent_flash_dialout.failed | default(false) }}
+              plugdev_member_rc={{ agent_flash_plugdev_member.rc | default('skipped') }}
+              (0=member) plugdev_changed={{ agent_flash_plugdev.changed | default('skipped') }}
+              udev_rule_changed={{ (agent_flash_udev_rule_0660.changed | default(false))
+              or (agent_flash_udev_rule_0666.changed | default(false)) }}
+              adb_rule_changed={{ (agent_flash_adb_rule_0660.changed | default(false))
+              or (agent_flash_adb_rule_0666.changed | default(false)) }}
+              packages_rc={{ agent_flash_prereq_pkgs.rc | default('skipped') }}
+              packages_out={{ agent_flash_prereq_pkgs.stdout_lines | default([]) | join(' | ') }}
+          when: agent_ensure_flash_prereqs | default(false) | bool
+
+        # ── USB 反向供网授权配置与 NetworkManager 防接管（#4212 / ADR-0037 D10 / ADR-0071，opt-in）──
+        # 默认关闭（agent_configure_usbnet=false）；下发的 /etc/stp-usbnet.conf 默认亦为
+        # usbnet_enabled=false（root:root, 0640 非 group/other 可写），仅对经 Owner 裁决的
+        # 试点主机显式开启。严禁在本段新增或修改任何 sudoers 规则（ADR-0037 D6/D10.7）。
+        # ADR-0071：本段修改 /etc/stp-usbnet.conf、NetworkManager 与 apt 包，必须留在维护门禁窗口内。
+        - name: Renew control-plane upgrade gate before usbnet provisioning
+          delegate_to: localhost
+          become: false
+          ansible.builtin.uri:
+            url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+            method: POST
+            headers:
+              X-Agent-Secret: "{{ agent_secret }}"
+            body_format: json
+            body:
+              holder: "{{ agent_upgrade_holder }}"
+            status_code: [200]
+            timeout: 30
+          no_log: true
+          when:
+            - agent_upgrade_gate_response.status | default(0) == 200
+            - agent_configure_usbnet | default(false) | bool
+          tags: ["usbnet"]
+
+        - name: Deploy root-owned /etc/stp-usbnet.conf template — default disabled (#4212)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.copy:
+            dest: /etc/stp-usbnet.conf
+            owner: root
+            group: root
+            mode: "0640"
+            content: >-
+              {{
+                {
+                  'usbnet_enabled': (agent_usbnet_enabled | default(false) | bool),
+                  'host_id': agent_upgrade_host_id,
+                  'control_plane_verify_pubkey': (agent_usbnet_verify_pubkey | default('')),
+                  'allowed_usb_ports': (agent_usbnet_allowed_usb_ports | default([])),
+                  'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
+                  'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
+                  'egress_profiles': (
+                    agent_usbnet_egress_profiles | default({
+                      'direct': {
+                        'bridge': 'br-stpusb-dir',
+                        'subnet_cidr': '10.200.0.0/22',
+                        'upstream_dns': ['223.5.5.5', '114.114.114.114'],
+                        'uplink_iface': none,
+                        'local_dns_forward': false,
+                        'vpn_gateway_ips': [],
+                      },
+                    })
+                  ),
+                } | to_nice_json
+              }}
+          when: agent_configure_usbnet | default(false) | bool
+
+        - name: Check if NetworkManager conf.d directory exists (#4212)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.stat:
+            path: /etc/NetworkManager/conf.d
+          register: agent_usbnet_nm_conf_dir
+          when: agent_configure_usbnet | default(false) | bool
+
+        - name: Prevent NetworkManager from auto-managing STP USB-net bridges and RNDIS/CDC-NCM ifaces (#4212)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.copy:
+            dest: /etc/NetworkManager/conf.d/99-stp-usbnet-unmanaged.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Managed by STP Ansible (#4212 / ADR-0037 D10.6)
+              # Prevent NetworkManager from bringing up USB-net interfaces before L2 isolation is ready
+              [keyfile]
+              unmanaged-devices=interface-name:br-stpusb-*;driver:rndis_host;driver:cdc_ncm
+          register: agent_usbnet_nm_dropin
+          when:
+            - agent_configure_usbnet | default(false) | bool
+            - agent_usbnet_nm_conf_dir.stat.isdir | default(false)
+
+        - name: Reload NetworkManager after usbnet unmanaged drop-in change (#4212)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.command: systemctl reload NetworkManager
+          changed_when: false
+          failed_when: false
+          when:
+            - agent_configure_usbnet | default(false) | bool
+            - agent_usbnet_nm_dropin.changed | default(false)
+
+        - name: Ensure dnsmasq-base and iptables are installed when usbnet is enabled (#4212)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.apt:
+            name:
+              - dnsmasq-base
+              - iptables
+            state: present
+            install_recommends: false
+            update_cache: true
+            cache_valid_time: 86400
+          failed_when: false
+          when:
+            - agent_configure_usbnet | default(false) | bool
+            - agent_usbnet_enabled | default(false) | bool
+
+      always:
+        - name: Stop control-plane upgrade gate keepalive flag
+          delegate_to: localhost
+          become: false
+          ansible.builtin.file:
+            path: "{{ agent_gate_keepalive_flag.path }}"
+            state: absent
+          failed_when: false
+          changed_when: false
+          when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+          tags: ["always"]
+
+        - name: Wait for control-plane upgrade gate keepalive exit
+          delegate_to: localhost
+          become: false
+          ansible.builtin.async_status:
+            jid: "{{ agent_gate_keepalive_job.ansible_job_id }}"
+          register: agent_gate_keepalive_wait
+          until: agent_gate_keepalive_wait.finished
+          retries: 20
+          delay: 0.2
+          failed_when: false
+          changed_when: false
+          no_log: true
+          when: agent_gate_keepalive_job is defined and (agent_gate_keepalive_job.ansible_job_id | default("") | length > 0)
+          tags: ["always"]
+
+        - name: Release control-plane upgrade gate
           delegate_to: localhost
           become: false
           ansible.builtin.uri:
@@ -687,411 +1197,8 @@
               holder: "{{ agent_upgrade_holder }}"
             status_code: [200]
             timeout: 30
-          register: agent_upgrade_gate_rollback_release
+          register: agent_upgrade_gate_release
           failed_when: false
           no_log: true
           when: agent_upgrade_gate_response.status | default(0) == 200
-
-        - name: Fail update batch after rollback
-          ansible.builtin.fail:
-            msg: >-
-              Upgrade failed on {{ inventory_hostname }}; rolled back to
-              {{ agent_backup_dir }}.
-              error_log_tail={{ agent_rollback_error_log.stdout_lines | default([]) }}
-
-    - name: Prune older agent backup snapshots (keep latest 1)
-      become: true
-      ansible.builtin.shell: |
-        cd "{{ agent_install_dir }}" && \
-          ls -1dt agent.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -rf && \
-          ls -1dt agentctl.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -f && \
-          cd /etc/systemd/system && \
-          ls -1dt "{{ agent_service_name }}".service.bak.* 2>/dev/null | tail -n +2 | xargs -r rm -f
-      changed_when: false
-
-    - name: Tail error log after update
-      become: true
-      ansible.builtin.shell: |
-        tail -n {{ agent_health_log_tail_lines }} {{ agent_install_dir }}/logs/agent_error.log
-      register: agent_update_error_log
-      changed_when: false
-      failed_when: false
-
-    - name: Print update summary
-      ansible.builtin.debug:
-        msg:
-          host: "{{ inventory_hostname }}"
-          api_url: "{{ agent_api_url }}"
-          code_change_count: "{{ agent_code_change_lines | default([]) | length }}"
-          agentctl_change_count: "{{ agentctl_change_lines | default([]) | length }}"
-          service_unit_change_count: "{{ agent_service_change_lines | default([]) | length }}"
-          env_changed: "{{ agent_env_changed | default(false) }}"
-          schema_changed: "{{ agent_schema_changed | default(false) }}"
-          code_version: "{{ agent_code_version | default('') }}"
-          deps_refreshed: "{{ agent_deps_refreshed | default(false) }}"
-          restart_required: "{{ agent_update_requires_restart | default(false) }}"
-          backup_dir: "{{ agent_backup_dir if (agent_code_change_lines | default([]) | length > 0) else 'skipped' }}"
-          agentctl_backup: "{{ agent_agentctl_backup_path if (agentctl_change_lines | default([]) | length > 0) else 'skipped' }}"
-          service_unit_backup: "{{ agent_service_backup_path if (agent_service_change_lines | default([]) | length > 0) else 'skipped' }}"
-          health_rc: "{{ agent_health_after_update.rc | default('skipped') }}"
-          error_log_tail: "{{ agent_update_error_log.stdout_lines | default([]) }}"
-
-    # ── 刷机前置归位（#2133 / ADR-0037 D5 / ADR-0071，opt-in）───────────────
-    # 运行期不再装包/加组/写规则（wrapper 窄面只提供固定 udev 自愈）；本段由
-    # 运维显式开启（-e agent_ensure_flash_prereqs=true）给刷机主机补齐：
-    #   dialout 成员 + MTK ttyACM 规则（0660+dialout，非成员才 0666）+ ModemManager 忽略规则
-    #   + Android USB（adb/fastboot）节点规则（#3493，0660+plugdev，非成员才 0666）
-    #   + Qt/X 运行库五件。
-    # ADR-0071：本段修改宿主组/udev/apt 包并可能刷新运行库，必须留在维护门禁窗口内完成并在之前续期。
-    - name: Renew control-plane upgrade gate before flash prereq provisioning
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
-        method: POST
-        headers:
-          X-Agent-Secret: "{{ agent_secret }}"
-        body_format: json
-        body:
-          holder: "{{ agent_upgrade_holder }}"
-        status_code: [200]
-        timeout: 30
-      no_log: true
-      when:
-        - agent_upgrade_gate_response.status | default(0) == 200
-        - agent_ensure_flash_prereqs | default(false) | bool
-
-    - name: Check dialout group exists (#2133)
-      become: true
-      ansible.builtin.command: getent group dialout
-      register: agent_flash_dialout_group
-      changed_when: false
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    - name: Ensure agent user is in dialout group (#2133)
-      become: true
-      ansible.builtin.user:
-        name: "{{ agent_user }}"
-        groups: dialout
-        append: true
-      register: agent_flash_dialout
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_dialout_group.rc | default(1) == 0
-
-    # #2353：规则形态的判据是「Agent 用户**是否已持久属于** dialout」，不是
-    # 「组是否存在」——组在而用户不在时，0660 对该用户等同于不可写（刷机中途
-    # EACCES/STATUS_ERR）。本任务读加组后的真实成员表（上面的 usermod 若失败，
-    # 这里就是那个状态），并作为两个 copy 的互补门控。
-    - name: Check agent user is a dialout member (#2133/#2353)
-      become: true
-      ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx dialout
-      register: agent_flash_dialout_member
-      changed_when: false
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    # #3493：adb/fastboot 的 usbfs 节点全集规则（插上本机即测试终端）；
-    # 与 install_agent.sh §1.3/§4d 同源，形态判据同样是「是否已持久属于 plugdev」。
-    - name: Check plugdev group exists (#3493)
-      become: true
-      ansible.builtin.command: getent group plugdev
-      register: agent_flash_plugdev_group
-      changed_when: false
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    - name: Ensure agent user is in plugdev group (#3493)
-      become: true
-      ansible.builtin.user:
-        name: "{{ agent_user }}"
-        groups: plugdev
-        append: true
-      register: agent_flash_plugdev
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_plugdev_group.rc | default(1) == 0
-
-    - name: Check agent user is a plugdev member (#3493)
-      become: true
-      ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx plugdev
-      register: agent_flash_plugdev_member
-      changed_when: false
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    # #2284 / #2353：两个固定形态（与 install_agent.sh / wrapper ensure-udev-rule
-    # 同源）。0660 + GROUP=dialout 是最小权限形态，**只有成员**才写它；非成员
-    # （无该组 / 加组失败）退化为 0666，否则设备节点对该用户不可写、刷机不可用。
-    - name: Ensure MTK ttyACM udev rule — 0660 + dialout (#2133/#2284)
-      become: true
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
-        content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", GROUP=\"dialout\", MODE=\"0660\"\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: agent_flash_udev_rule_0660
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_dialout_member.rc | default(1) == 0
-
-    - name: Ensure MTK ttyACM udev rule — 0666 fallback, not a dialout member (#2133/#2353)
-      become: true
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
-        content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", MODE=\"0666\"\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: agent_flash_udev_rule_0666
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_dialout_member.rc | default(1) != 0
-
-    # ADR-0040 D8 R2：ModemManager 忽略 MTK 设备——资源层退役前只由安装链从 resources/flashtool
-    # 拷入厂商规则；现为固定形态（与 install_agent.sh §4b / ensure_flash_prereqs.yml 逐字一致）。
-    - name: Ensure ModemManager ignores MTK devices — 99-ttyacms.rules (ADR-0040 D8)
-      become: true
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/99-ttyacms.rules
-        content: "ATTRS{idVendor}==\"0e8d\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: agent_flash_udev_mm_rule
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    # #3493：Android USB（adb/fastboot）节点全集规则。0660+plugdev 为标准形态，
-    # **只有成员**才写它；非成员退化为 0666。收窄出口（出现不可信本地用户时改
-    # VID:PID 白名单）写在 install_agent.sh §4d 的规则文件注释里。
-    - name: Ensure Android USB udev rule — 0660 + plugdev (#3493)
-      become: true
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/90-android.rules
-        content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0660\", GROUP=\"plugdev\"\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: agent_flash_adb_rule_0660
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_plugdev_member.rc | default(1) == 0
-
-    - name: Ensure Android USB udev rule — 0666 fallback, not a plugdev member (#3493)
-      become: true
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/90-android.rules
-        content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0666\"\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: agent_flash_adb_rule_0666
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        - agent_flash_plugdev_member.rc | default(1) != 0
-
-    - name: Reload udev rules after rule change (#2133)
-      become: true
-      ansible.builtin.command: udevadm control --reload
-      changed_when: false
-      failed_when: false
-      when:
-        - agent_ensure_flash_prereqs | default(false) | bool
-        # copy 任务各自独立 register（避免被 skip 覆盖），任一变更即重载
-        - (agent_flash_udev_rule_0660.changed | default(false))
-          or (agent_flash_udev_rule_0666.changed | default(false))
-          or (agent_flash_udev_mm_rule.changed | default(false))
-          or (agent_flash_adb_rule_0660.changed | default(false))
-          or (agent_flash_adb_rule_0666.changed | default(false))
-
-    # #3493 勘误（与 ensure_flash_prereqs.yml 同源）：reload 只重载规则库，
-    # 已插设备的节点不会重算——需显式 trigger 重放 uevent（幂等、不复位设备）。
-    # trigger 不门控在本轮 changed 上（规则文件已在而设备是旧节点时恰需要它），
-    # 只受本段 opt-in 开关门控。
-    - name: Trigger udev to re-apply rules on plugged devices (#3493)
-      become: true
-      ansible.builtin.command: udevadm trigger
-      changed_when: false
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    - name: Ensure flash prerequisite packages (#2133)
-      become: true
-      ansible.builtin.shell: |
-        set -o pipefail
-        pkg_installed() {
-          [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]
-        }
-        if ! command -v dpkg-query >/dev/null 2>&1; then
-          echo "SKIP: non-dpkg host"; exit 0
-        fi
-        missing=""
-        for pkg in {{ (agent_flash_prereq_packages + agent_flash_prereq_packages_v6 + agent_flash_prereq_packages_unisoc + agent_flash_prereq_packages_vbus) | join(' ') }}; do
-          if ! pkg_installed "$pkg"; then
-            case "$pkg" in
-              *-0) pkg_installed "${pkg}t64" || missing="$missing $pkg" ;;
-              *) missing="$missing $pkg" ;;
-            esac
-          fi
-        done
-        if [ -z "$missing" ]; then echo "OK: flash prereq packages present"; exit 0; fi
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing
-        echo "INSTALLED:$missing"
-      args:
-        executable: /bin/bash
-      register: agent_flash_prereq_pkgs
-      changed_when: "'INSTALLED:' in agent_flash_prereq_pkgs.stdout"
-      failed_when: false
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    - name: Report flash prerequisite provisioning result (#2133/#2353/#3493)
-      ansible.builtin.debug:
-        msg: >-
-          flash prereqs: dialout_member_rc={{ agent_flash_dialout_member.rc | default('skipped') }}
-          (0=member) dialout_changed={{ agent_flash_dialout.changed | default('skipped') }}
-          dialout_usermod_failed={{ agent_flash_dialout.failed | default(false) }}
-          plugdev_member_rc={{ agent_flash_plugdev_member.rc | default('skipped') }}
-          (0=member) plugdev_changed={{ agent_flash_plugdev.changed | default('skipped') }}
-          udev_rule_changed={{ (agent_flash_udev_rule_0660.changed | default(false))
-          or (agent_flash_udev_rule_0666.changed | default(false)) }}
-          adb_rule_changed={{ (agent_flash_adb_rule_0660.changed | default(false))
-          or (agent_flash_adb_rule_0666.changed | default(false)) }}
-          packages_rc={{ agent_flash_prereq_pkgs.rc | default('skipped') }}
-          packages_out={{ agent_flash_prereq_pkgs.stdout_lines | default([]) | join(' | ') }}
-      when: agent_ensure_flash_prereqs | default(false) | bool
-
-    # ── USB 反向供网授权配置与 NetworkManager 防接管（#4212 / ADR-0037 D10 / ADR-0071，opt-in）──
-    # 默认关闭（agent_configure_usbnet=false）；下发的 /etc/stp-usbnet.conf 默认亦为
-    # usbnet_enabled=false（root:root, 0640 非 group/other 可写），仅对经 Owner 裁决的
-    # 试点主机显式开启。严禁在本段新增或修改任何 sudoers 规则（ADR-0037 D6/D10.7）。
-    # ADR-0071：本段修改 /etc/stp-usbnet.conf、NetworkManager 与 apt 包，必须留在维护门禁窗口内。
-    - name: Renew control-plane upgrade gate before usbnet provisioning
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
-        method: POST
-        headers:
-          X-Agent-Secret: "{{ agent_secret }}"
-        body_format: json
-        body:
-          holder: "{{ agent_upgrade_holder }}"
-        status_code: [200]
-        timeout: 30
-      no_log: true
-      when:
-        - agent_upgrade_gate_response.status | default(0) == 200
-        - agent_configure_usbnet | default(false) | bool
-
-    - name: Deploy root-owned /etc/stp-usbnet.conf template — default disabled (#4212)
-      become: true
-      tags: ["usbnet"]
-      ansible.builtin.copy:
-        dest: /etc/stp-usbnet.conf
-        owner: root
-        group: root
-        mode: "0640"
-        content: >-
-          {{
-            {
-              'usbnet_enabled': (agent_usbnet_enabled | default(false) | bool),
-              'host_id': agent_upgrade_host_id,
-              'control_plane_verify_pubkey': (agent_usbnet_verify_pubkey | default('')),
-              'allowed_usb_ports': (agent_usbnet_allowed_usb_ports | default([])),
-              'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
-              'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
-              'egress_profiles': (
-                agent_usbnet_egress_profiles | default({
-                  'direct': {
-                    'bridge': 'br-stpusb-dir',
-                    'subnet_cidr': '10.200.0.0/22',
-                    'upstream_dns': ['223.5.5.5', '114.114.114.114'],
-                    'uplink_iface': none,
-                    'local_dns_forward': false,
-                    'vpn_gateway_ips': [],
-                  },
-                })
-              ),
-            } | to_nice_json
-          }}
-      when: agent_configure_usbnet | default(false) | bool
-
-    - name: Check if NetworkManager conf.d directory exists (#4212)
-      become: true
-      tags: ["usbnet"]
-      ansible.builtin.stat:
-        path: /etc/NetworkManager/conf.d
-      register: agent_usbnet_nm_conf_dir
-      when: agent_configure_usbnet | default(false) | bool
-
-    - name: Prevent NetworkManager from auto-managing STP USB-net bridges and RNDIS/CDC-NCM ifaces (#4212)
-      become: true
-      tags: ["usbnet"]
-      ansible.builtin.copy:
-        dest: /etc/NetworkManager/conf.d/99-stp-usbnet-unmanaged.conf
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          # Managed by STP Ansible (#4212 / ADR-0037 D10.6)
-          # Prevent NetworkManager from bringing up USB-net interfaces before L2 isolation is ready
-          [keyfile]
-          unmanaged-devices=interface-name:br-stpusb-*;driver:rndis_host;driver:cdc_ncm
-      register: agent_usbnet_nm_dropin
-      when:
-        - agent_configure_usbnet | default(false) | bool
-        - agent_usbnet_nm_conf_dir.stat.isdir | default(false)
-
-    - name: Reload NetworkManager after usbnet unmanaged drop-in change (#4212)
-      become: true
-      tags: ["usbnet"]
-      ansible.builtin.command: systemctl reload NetworkManager
-      changed_when: false
-      failed_when: false
-      when:
-        - agent_configure_usbnet | default(false) | bool
-        - agent_usbnet_nm_dropin.changed | default(false)
-
-    - name: Ensure dnsmasq-base and iptables are installed when usbnet is enabled (#4212)
-      become: true
-      tags: ["usbnet"]
-      ansible.builtin.apt:
-        name:
-          - dnsmasq-base
-          - iptables
-        state: present
-        install_recommends: false
-        update_cache: true
-        cache_valid_time: 86400
-      failed_when: false
-      when:
-        - agent_configure_usbnet | default(false) | bool
-        - agent_usbnet_enabled | default(false) | bool
-
-    - name: Release control-plane upgrade gate
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/release"
-        method: POST
-        headers:
-          X-Agent-Secret: "{{ agent_secret }}"
-        body_format: json
-        body:
-          holder: "{{ agent_upgrade_holder }}"
-        status_code: [200]
-        timeout: 30
-      register: agent_upgrade_gate_release
-      failed_when: false
-      no_log: true
-      when: agent_upgrade_gate_response.status | default(0) == 200
+          tags: ["always"]

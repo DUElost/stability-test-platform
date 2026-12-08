@@ -1,5 +1,14 @@
+import http.server
+import json as _json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
 from pathlib import Path
 
+import pytest
 import yaml
 
 from tools.dev.source_anchor import SourceGuard
@@ -136,6 +145,7 @@ def test_update_agent_requires_control_plane_upgrade_gate():
     assert "/upgrade-gate" in text
     assert "/upgrade-gate/renew" in text
     assert "/upgrade-gate/release" in text
+    assert "Start control-plane upgrade gate keepalive" in text
     assert "X-Agent-Secret" in text
     # 只有 200 才放行（409/504/404/401 都是拒绝）
     assert "agent_upgrade_gate_response.status == 200" in text
@@ -145,6 +155,37 @@ def test_update_agent_requires_control_plane_upgrade_gate():
     assert "Release control-plane upgrade gate" in text
     assert "Release control-plane upgrade gate after rollback" in text
     assert text.count('holder: "{{ agent_upgrade_holder }}"') >= 5
+
+    # ADR-0071 §2.6：任意带 --tags 子集执行与异常中止都不容跳过门禁与释放
+    raw_play = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))[0]
+    top_tasks = raw_play["tasks"]
+    by_name = {t.get("name"): t for t in top_tasks if isinstance(t, dict)}
+    assert "always" in by_name["Request control-plane upgrade gate"].get("tags", [])
+    assert "always" in by_name["Assert upgrade gate acquired"].get("tags", [])
+    assert "always" in by_name["Start control-plane upgrade gate keepalive"].get("tags", [])
+    gated_block = next(
+        t for t in top_tasks
+        if isinstance(t, dict) and t.get("name") == "Execute gated upgrade and provisioning inside maintenance window"
+    )
+    always_names = [t.get("name") for t in gated_block.get("always", [])]
+    assert "Stop control-plane upgrade gate keepalive flag" in always_names
+    assert "Release control-plane upgrade gate" in always_names
+    release_task = next(
+        t for t in gated_block["always"] if t.get("name") == "Release control-plane upgrade gate"
+    )
+    assert "always" in release_task.get("tags", [])
+    # Acquire 与 Release 外层块之间不允许再有未受 always 保护的写任务
+    early_idx = top_tasks.index(by_name["Request control-plane upgrade gate"])
+    outer_idx = top_tasks.index(gated_block)
+    between_writes = [
+        t.get("name")
+        for t in top_tasks[early_idx + 1 : outer_idx]
+        if any(
+            k in t
+            for k in ("ansible.builtin.copy", "ansible.builtin.include_tasks", "ansible.builtin.lineinfile")
+        )
+    ]
+    assert not between_writes, f"Acquire 后外层 block 前不得有未受 always 保护的写任务: {between_writes}"
 
 
 def test_api_url_refresh_never_writes_empty_override():
@@ -186,3 +227,72 @@ def test_touched_agent_playbooks_pass_ansible_syntax_check():
             capture_output=True, text=True, cwd=str(repo_root / "tools/ansible"),
         )
         assert proc.returncode == 0, f"{name}:\n{proc.stdout}{proc.stderr}"
+
+
+def test_update_playbook_tags_keep_gate_and_always_release():
+    """#4405 R1：按子标签（usbnet / priv_wrapper / logrotate / journald）运行仍走 always 门禁与释放。"""
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible 不可用")
+    repo_root = Path(__file__).resolve().parents[1]
+    for tag in ("usbnet", "priv_wrapper", "logrotate", "journald"):
+        proc = subprocess.run(
+            [
+                "ansible-playbook",
+                "-i", "127.0.0.1,",
+                str(repo_root / "tools/ansible/playbooks/update_agent.yml"),
+                "--list-tasks",
+                "--tags", tag,
+            ],
+            capture_output=True, text=True, cwd=str(repo_root / "tools/ansible"),
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "Request control-plane upgrade gate" in proc.stdout
+        assert "Start control-plane upgrade gate keepalive" in proc.stdout
+
+    # 验证 localhost keepalive 能跨短 TTL 续期并秒停
+    events: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            events.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(_json.dumps({"ok": True}).encode())
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        raw_play = yaml.safe_load((repo_root / "tools/ansible/playbooks/update_agent.yml").read_text())[0]
+        top_tasks = raw_play["tasks"]
+        keepalive_task = next(
+            tk for tk in top_tasks
+            if isinstance(tk, dict) and tk.get("name") == "Start control-plane upgrade gate keepalive"
+        )
+        shell_script = keepalive_task["ansible.builtin.shell"]
+        flag = Path(tempfile.mktemp(prefix="stp-ka-test-"))
+        flag.write_text("1")
+
+        env = dict(
+            os.environ,
+            STP_KEEPALIVE_FLAG=str(flag),
+            STP_GATE_RENEW_URL=f"http://127.0.0.1:{server.server_port}/api/v1/agent/hosts/h1/upgrade-gate/renew",
+            STP_GATE_SECRET="test-secret-0123456789",
+            STP_GATE_HOLDER="ansible:h1:test",
+            STP_KEEPALIVE_INTERVAL="0.1",
+        )
+        proc = subprocess.Popen(["/bin/bash", "-c", shell_script], env=env)
+        try:
+            deadline = time.time() + 3.0
+            while len(events) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            assert len(events) >= 2, f"keepalive did not renew across interval: {events}"
+        finally:
+            flag.unlink(missing_ok=True)
+            proc.wait(timeout=3.0)
+    finally:
+        server.shutdown()
+        server.server_close()

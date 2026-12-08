@@ -46,6 +46,7 @@ from backend.services.plan_dispatcher_core import (
     analyze_lifecycle_network_requirements,
     apply_dispatch_host_watcher_admin_state_to_policy,
     extract_dispatch_host_watcher_admin_states,
+    iter_lifecycle_steps,
     lifecycle_has_setup_network,
     pipeline_has_flash_step,
 )
@@ -280,6 +281,32 @@ async def _sign_usbnet_session_payload(
     return payload, usb_devpath
 
 
+def _job_requires_usbnet_without_session(job: JobInstance, has_alloc: Any) -> bool:
+    """True when a ``setup_network`` job without pool allocation relies on ``usb_net``.
+
+    Covers both poolless ``usb_net`` and reused manual ``usb_net`` jobs whose manual
+    session has already moved to ``RELEASING``/``RELEASED`` (so neither a job-bound
+    ``DeviceNetworkSession`` nor an ``ACTIVE`` manual row exists at claim/redeliver time).
+    """
+    if has_alloc is not None:
+        return False
+    lifecycle = (job.pipeline_def or {}).get("lifecycle") or {}
+    reqs = analyze_lifecycle_network_requirements(lifecycle)
+    if (
+        not reqs.has_setup_network
+        or reqs.is_contradictory
+        or "usb_net" not in reqs.allowed_types
+    ):
+        return False
+    if reqs.allowed_types == frozenset({"usb_net"}) or reqs.setup_network_required:
+        return True
+    for _phase, step in iter_lifecycle_steps({"lifecycle": lifecycle}):
+        params = step.get("params")
+        if isinstance(params, dict) and params.get("resource_type") == "usb_net":
+            return True
+    return False
+
+
 async def _find_reusable_manual_usbnet_session(
     db: AsyncSession,
     *,
@@ -356,6 +383,14 @@ async def _bind_network_session_on_claim(
                     reused_manual=True,
                 )
                 return payload
+            if _job_requires_usbnet_without_session(
+                job, has_alloc,
+            ) and not await host_supports_usbnet_async(db, host_row):
+                logger.warning(
+                    "claim_blocked_usbnet_job_policy_disabled host=%s job=%s device=%s",
+                    host_row.id, job.id, job.device_id,
+                )
+                raise LockAcquireFailed()
         return None
 
     if net_session.source != "job" or net_session.status != "RESERVED":
@@ -583,44 +618,50 @@ async def _recover_unconfirmed_claims(
                     else _device_healthy_for_normal_claim(device)
                 )
 
+                net_sess: Optional[DeviceNetworkSession] = None
+                manual_sess: Optional[DeviceNetworkSession] = None
+                release_reason: Optional[str] = None
                 if not run_active or not device_ok:
-                    # Run ended/aborted or device vanished/retired: release lease now and
-                    # move job to UNKNOWN(claim_unconfirmed) so Check 2 finalizes cleanly
-                    # outside host FOR UPDATE without waiting 300s grace.
-                    await handle_job_lease_release(
-                        db, device_id=job.device_id, job_id=job.id, job=job,
+                    release_reason = "run_or_device_inactive"
+                else:
+                    net_sess = (await db.execute(
+                        select(DeviceNetworkSession)
+                        .where(
+                            DeviceNetworkSession.job_instance_id == job.id,
+                            DeviceNetworkSession.status == "PROVISIONING",
+                        )
+                        .with_for_update()
+                    )).scalars().first()
+                    lifecycle = (job.pipeline_def or {}).get("lifecycle") or {}
+                    has_setup = lifecycle_has_setup_network(lifecycle)
+                    has_alloc = (
+                        (await db.execute(
+                            select(ResourceAllocation.id)
+                            .where(ResourceAllocation.job_instance_id == job.id)
+                            .limit(1)
+                        )).first()
+                        if net_sess is None and has_setup
+                        else None
                     )
-                    JobStateMachine.transition(job, JobStatus.UNKNOWN, "claim_unconfirmed")
-                    job.ended_at = lock_now
-                    active_lane_ids.discard(job.id)
-                    db_mutated = True
-                    logger.warning(
-                        "claim_unconfirmed_released host=%s job=%s device=%s run_active=%s device_ok=%s",
-                        host_id, job.id, job.device_id, run_active, device_ok,
+                    manual_sess = (
+                        await _find_reusable_manual_usbnet_session(
+                            db, device_id=device.id, lifecycle=lifecycle,
+                        )
+                        if net_sess is None and has_setup and has_alloc is None
+                        else None
                     )
-                    continue
+                    needs_usbnet_policy = (
+                        (net_sess is not None and net_sess.resource_type == "usb_net")
+                        or (manual_sess is not None and manual_sess.resource_type == "usb_net")
+                        or (net_sess is None and _job_requires_usbnet_without_session(job, has_alloc))
+                    )
+                    if needs_usbnet_policy and not await host_supports_usbnet_async(db, host_row):
+                        release_reason = "usbnet_policy_disabled"
 
-                net_sess = (await db.execute(
-                    select(DeviceNetworkSession)
-                    .where(
-                        DeviceNetworkSession.job_instance_id == job.id,
-                        DeviceNetworkSession.status == "PROVISIONING",
-                    )
-                    .with_for_update()
-                )).scalars().first()
-                lifecycle = (job.pipeline_def or {}).get("lifecycle") or {}
-                manual_sess = (
-                    await _find_reusable_manual_usbnet_session(
-                        db, device_id=device.id, lifecycle=lifecycle,
-                    )
-                    if net_sess is None and lifecycle_has_setup_network(lifecycle)
-                    else None
-                )
-                needs_usbnet_sign = (
-                    (net_sess is not None and net_sess.resource_type == "usb_net")
-                    or (manual_sess is not None and manual_sess.resource_type == "usb_net")
-                )
-                if needs_usbnet_sign and not await host_supports_usbnet_async(db, host_row):
+                if release_reason is not None:
+                    # Run ended/aborted, device vanished/retired, or usb_net policy disabled:
+                    # release lease cleanly via single return entry and move job to
+                    # UNKNOWN(claim_unconfirmed) instead of redelivering.
                     await handle_job_lease_release(
                         db, device_id=job.device_id, job_id=job.id, job=job,
                     )
@@ -629,8 +670,8 @@ async def _recover_unconfirmed_claims(
                     active_lane_ids.discard(job.id)
                     db_mutated = True
                     logger.warning(
-                        "claim_unconfirmed_usbnet_policy_disabled_released host=%s job=%s device=%s",
-                        host_id, job.id, job.device_id,
+                        "claim_unconfirmed_released host=%s job=%s device=%s reason=%s run_active=%s device_ok=%s",
+                        host_id, job.id, job.device_id, release_reason, run_active, device_ok,
                     )
                     continue
 

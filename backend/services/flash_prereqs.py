@@ -19,7 +19,11 @@ from backend.services.audit_writer import record_audit
 from backend.core.database import SessionLocal
 from backend.core.ssh_security import resolve_host_ssh_credentials
 from backend.models.host import Host
-from backend.services.host_upgrade_gate import wrap_runconsole_with_upgrade_gate
+from backend.services.host_upgrade_gate import (
+    active_runconsole_id,
+    register_active_runconsole_if_running,
+    wrap_runconsole_with_upgrade_gate,
+)
 from backend.services.host_updater import _resolve_ssh_creds
 from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
 
@@ -34,8 +38,7 @@ def _repo_root() -> Path:
 
 
 def get_active_flash_prereqs_console_id(host_id: str) -> str | None:
-    with _ACTIVE_LOCK:
-        return _ACTIVE_CONSOLE_BY_HOST.get(host_id)
+    return active_runconsole_id(_ACTIVE_LOCK, _ACTIVE_CONSOLE_BY_HOST, host_id)
 
 
 def _register_active(host_id: str, console_run_id: str) -> None:
@@ -143,18 +146,28 @@ def start_ensure_flash_prereqs_runconsole(
     run_key = f"flash-prereqs:{host_id}"
     label = f"flash-prereqs {prep.get('ip') or host_id}"
 
+    completed = threading.Event()
+    started_run_id: list[str] = []
+
     def on_complete(_run: Any) -> None:
-        _record_outcome(host_id, _run, initiated_by)
         try:
+            _record_outcome(host_id, _run, initiated_by)
             cleanup()
         finally:
-            _clear_active(host_id)
+            with _ACTIVE_LOCK:
+                completed.set()
+                _ACTIVE_CONSOLE_BY_HOST.pop(host_id, None)
 
     wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
         host_id,
         gate_holder,
         on_complete,
         session_factory=SessionLocal,
+        on_limit=lambda: (
+            RunConsole.instance().cancel(started_run_id[0])
+            if started_run_id
+            else None
+        ),
     )
 
     try:
@@ -180,7 +193,14 @@ def start_ensure_flash_prereqs_runconsole(
         abort_gate()
         return {"ok": False, "message": str(exc)}
 
-    _register_active(host_id, console_run_id)
+    started_run_id.append(console_run_id)
+    register_active_runconsole_if_running(
+        _ACTIVE_LOCK,
+        _ACTIVE_CONSOLE_BY_HOST,
+        host_id,
+        console_run_id,
+        completed,
+    )
     log_path = RunConsole.instance().log_file_path(console_run_id)
     try:
         with open(log_path, "w", encoding="utf-8") as fh:

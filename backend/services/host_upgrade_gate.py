@@ -42,6 +42,7 @@ from backend.services.host_maintenance import (
 from backend.services.plan_run_abort import abort_jobs_for_host
 from backend.services.plan_run_devices import project_job_finishing
 from backend.services.plan_run_read_common import aware, iso as _iso_utc
+from backend.services.run_console import RunConsole
 
 logger = logging.getLogger(__name__)
 
@@ -311,13 +312,15 @@ def wrap_runconsole_with_upgrade_gate(
     session_factory: Callable[[], Session],
     ttl_seconds: Optional[int] = None,
     interval_seconds: Optional[float] = None,
+    on_limit: Optional[Callable[[], None]] = None,
 ) -> tuple[Callable[[Any], None], Callable[[], None]]:
     """绑定异步 RunConsole 回调与维护窗口续期/终态释锁（B17-U1 / ADR-0071 §2.2）。
 
     返回 ``(wrapped_on_complete, abort_on_start_failure)``：
-    - 运行期间由 ``MaintenanceWindowLeaseKeeper`` 周期续期；
-    - 仅在 ``on_complete`` 执行完成（含审计、清理与配置回退）后才释放同一 ``holder``；
-    - 启动失败时停止续期并释放同一 ``holder``。
+    - 运行期间与 ``on_complete``（清理/回滚）期间均由 ``MaintenanceWindowLeaseKeeper`` 周期续期；
+    - 仅在 ``on_complete`` 执行完成（含审计、清理与配置回退）后才停 keeper 并释放同一 ``holder``；
+    - 释锁写入失败时向上传播给 ``RunConsole._finalize``，避免控制台伪报 ``SUCCESS``；
+    - 启动失败时停止续期并尽力释放同一 ``holder``。
     """
     if not gate_holder:
         return on_complete, (lambda: None)
@@ -328,9 +331,10 @@ def wrap_runconsole_with_upgrade_gate(
         session_factory=session_factory,
         ttl_seconds=ttl_seconds,
         interval_seconds=interval_seconds,
+        on_limit=on_limit,
     )
 
-    def _release_holder() -> None:
+    def _release_holder(*, raise_on_error: bool) -> None:
         close_db: Optional[Session] = None
         try:
             close_db = session_factory()
@@ -347,6 +351,8 @@ def wrap_runconsole_with_upgrade_gate(
                     close_db.rollback()
                 except Exception:
                     pass
+            if raise_on_error:
+                raise
         finally:
             if close_db is not None:
                 try:
@@ -355,17 +361,52 @@ def wrap_runconsole_with_upgrade_gate(
                     pass
 
     def _wrapped_on_complete(run: Any) -> None:
-        keeper.stop()
         try:
             on_complete(run)
         finally:
-            _release_holder()
+            try:
+                keeper.stop()
+            finally:
+                _release_holder(raise_on_error=True)
 
     def _abort_on_start_failure() -> None:
         keeper.stop()
-        _release_holder()
+        _release_holder(raise_on_error=False)
 
     return _wrapped_on_complete, _abort_on_start_failure
+
+
+def active_runconsole_id(
+    lock: Any,
+    mapping: dict[str, str],
+    host_id: str,
+) -> Optional[str]:
+    """返回宿主机当前活动 ``console_run_id``，并在读取时剔除已终态记录。"""
+    with lock:
+        cid = mapping.get(host_id)
+        if cid is not None:
+            st = RunConsole.instance().status(cid)
+            if st is not None and st.get("status") in ("SUCCESS", "FAILED", "CANCELED"):
+                mapping.pop(host_id, None)
+                return None
+        return cid
+
+
+def register_active_runconsole_if_running(
+    lock: Any,
+    mapping: dict[str, str],
+    host_id: str,
+    console_run_id: str,
+    completed_event: Any,
+) -> None:
+    """仅在任务尚未进入完成回调或终态时登记活跃运行，防快速退出反序滞留 409。"""
+    with lock:
+        if completed_event.is_set():
+            return
+        st = RunConsole.instance().status(console_run_id)
+        if st is not None and st.get("status") in ("SUCCESS", "FAILED", "CANCELED"):
+            return
+        mapping[host_id] = console_run_id
 
 
 def active_jobs_for_host(db: Session, host_id: str) -> list[JobInstance]:
