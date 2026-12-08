@@ -1,6 +1,6 @@
 # ADR-0065：统一「收尾中（`finishing`）」过渡态模型与不可中断临界区有界保护
 
-- 状态：**Accepted** v1.0（2026-11-27 经最终收口独立复核通过（PR `#4178` 评论 `7208809580`，`207f298f4`），同日 Owner 裁决接受 v0.11 全文与 §6 三项收口项转 Accepted，按 §5 走 ADR-0058 批次待实施；v0.11：2026-11-27 按 v0.10 轻量定向收口独立复核修订；v0.10：2026-11-26 按 Owner 范围裁定收束并拆出 `#4198`；v0.9：2026-11-26 七轮复核修订；v0.8：2026-11-26 六轮复核修订；v0.7：2026-11-26 五轮复核修订；v0.6：2026-11-26 四轮复核修订；v0.5：2026-11-26 三轮复核修订；v0.4：2026-11-26 二轮复核修订；v0.3：2026-11-26 首轮复核修订；v0.2：2026-11-26 吸收 Owner 裁定；v0.1：2026-11-26 初稿）
+- 状态：**Accepted** v1.1（2026-12-08 批次 B18 `#4398` 修订：D3 第 21 条细化 `cancel_pre_registration` 仅按 `source_job_id == job.id` 撤销本 Job 预登记义务、不得误清前任失败 Job 的存量 `flash_integrity` 欠账；D4 第 26、27、30、31 条对齐 `OBLIGATION_FAMILIES` 注册表、原子核销同步更新 `device.return_state["flash_integrity"]`、受控原子重刷原地交接出口与人工放行残留进程确认门禁；v1.0：2026-11-27 经最终收口独立复核通过（PR `#4178` 评论 `7208809580`，`207f298f4`），同日 Owner 裁决接受 v0.11 全文与 §6 三项收口项转 Accepted，按 §5 走 ADR-0058 批次待实施；v0.11：2026-11-27 按 v0.10 轻量定向收口独立复核修订；v0.10：2026-11-26 按 Owner 范围裁定收束并拆出 `#4198`；v0.9：2026-11-26 七轮复核修订；v0.8：2026-11-26 六轮复核修订；v0.7：2026-11-26 五轮复核修订；v0.6：2026-11-26 四轮复核修订；v0.5：2026-11-26 三轮复核修订；v0.4：2026-11-26 二轮复核修订；v0.3：2026-11-26 首轮复核修订；v0.2：2026-11-26 吸收 Owner 裁定；v0.1：2026-11-26 初稿）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-11-26
@@ -16,6 +16,9 @@
   [ADR-0061](./ADR-0061-device-return-contract.md)（设备归还契约与 B6 解除有界保护）；
   [ADR-0063](./ADR-0063-vbus-cycle-flash-without-adb.md)（VBUS 切电刷机 D5 第 3 条刷后残留检查）；
   P1-3 深度停止证明拆出单（`#4198`）；时序/并发类判据收敛（`#3939`）
+- 版本记录：
+  - v1.0 2026-11-27 经 PR `#4178` 最终收口独立复核通过并由 Owner 裁决接受。
+  - v1.1 2026-12-08 批次 B18 `#4398` 修订：D3 第 21 条细化 `cancel_pre_registration` 按 `source_job_id == job.id` 撤销本 Job 预登记义务；D4 第 26、27、30、31 条对齐 `OBLIGATION_FAMILIES`、核销同步更新 `device.return_state["flash_integrity"]`、受控原子重刷出口与人工放行残留进程确认门禁。
 
 ---
 
@@ -158,7 +161,7 @@
     - 在收到控制面 `activate_permit` 成功确认（含未过期 `lease_expires_at` 与 `host_heartbeat_remaining_seconds`）并完成本地租约余量、宿主心跳余量与预算复核之前，Agent 不得向脚本回复 `grant`；
     - 收到控制面拒绝预登记、拒绝激活、任一响应超时、许可已过期、或激活响应扣除本地往返耗时后 `JOB` 租约剩余有效期、宿主心跳剩余有效期或剩余预算（含 60s 存活窗余量）任一项不足安全余量时，Agent 必须向脚本回复 `deny`；
     - 当预登记或激活请求因响应丢失而超时、Agent 从未向脚本投递 `grant` 且脚本子进程已回收时，Agent 可以携带客户端生成的 `request_id`（以及可选 `permit_id`）与 `(job_id, attempt_id, step_id, fencing_token)` 向控制面提交显式 `cancel_pre_registration`；
-    - 控制面收到上述合法 `cancel_pre_registration` 后，必须按 `request_id` 定位并撤销该次未触碰硬件的 `flash_integrity` 待核验义务；
+    - 控制面收到上述合法 `cancel_pre_registration` 后，必须按 `request_id` 与 `source_job_id == job.id` 精确撤销本 Job 未触碰硬件的 `flash_integrity` 待核验义务，不得关闭同一设备上其他历史 Job 遗留的未关闭 `flash_integrity` 欠账条目；仅当该设备已无任何剩余未关闭 `flash_integrity` 条目时，控制面才可以清除 `device.return_state["flash_integrity"]` 中的欠账标记；
     - 若 Agent 在证明未投递 `grant` 前崩溃或失租，控制面必须保留该未关闭的 `flash_integrity` 义务并按 D4 第 28 条隔离设备；
     - 仅当控制面返回 `activate_permit` 成功确认（`guard_state="granted"` 已落库）、Agent 复算本地未过期 `JOB` 租约余量、宿主心跳余量、存活窗余量与剩余预算均充足且仲裁点仍无中止信号时，Agent 必须将本 Job 原子置为 `critical_section_granted=true` 并向脚本回复 `grant`。
 22. 在 `critical_section_granted=true` 生效后、统一 `FinishingGuard` 截止 `D_atomic` 到达之前且存活心跳新鲜期间，Agent 的步骤墙钟定时器与停滞 watchdog 不得独立杀死该子进程树。
@@ -203,12 +206,12 @@
 23. 当宿主心跳有效、本 Job 的 `JOB` 租约处于 `ACTIVE` 且未过期、`fencing_token` 与 `boot_id` 匹配、设备占用归属匹配、存活与推进证据均在有效窗内（或处于未过期的 `pre_registered` 窗内）这五项条件中任一项不满足时，控制面不得推迟回收。
 24. 若控制面检测到服务器时钟回拨，控制面必须向该 Job 的保护记录持久化写入单向失效标记 `guard_invalidated_reason="clock_regressed"` 并立即停用保护。
 25. 对已写入 `guard_invalidated_reason="clock_regressed"` 的 Job，控制面不得在后续轮询中恢复推迟回收。
-26. 控制面在批准 `critical_section_enter` 预登记的同一事务内，必须在数据库中持久化一条与 `(device_id, job_id, request_id, permit_id)` 绑定的待核验硬件完整性义务（`obligation_kind="flash_integrity"`），纳入统一的设备归还欠账机制。
-27. 当已登记 `flash_integrity` 义务的 Job 通过合法 `/complete` 上报完整 `atomic_group_evidence`（证明冻结 `atomic_group` 全部成员步骤均已实证成功，含刷后开机回读与版本校验通过；即使该混合 Job 随后在 `teardown_disarm` 阶段被 `force=true` 中断亦同）时，控制面必须在终态事务内关闭该 `flash_integrity` 义务条目。
+26. 控制面在批准 `critical_section_enter` 预登记的同一事务内，必须经 `OBLIGATION_FAMILIES` 已登记义务族 `flash_integrity` 在数据库中持久化一条与 `(device_id, job_id, request_id, permit_id)` 绑定的待核验硬件完整性义务，纳入统一的设备归还欠账机制。
+27. 当已登记 `flash_integrity` 义务或经受控原子重刷认领的 Job 通过合法 `/complete` 上报完整且经核验的 `atomic_group_evidence`（证明冻结 `atomic_group` 全部成员步骤均已实证成功；即使该混合 Job 随后在 `teardown_disarm` 阶段被 `force=true` 中断亦同）时，控制面必须在终态事务内关闭该设备全部未关闭的 `flash_integrity` 义务条目，并在同一事务内将 `device.return_state["flash_integrity"]` 更新为 `returned`（来源 `job`）。
 28. 当已登记 `flash_integrity` 义务的 Job 在未产生完整实证 `atomic_group_evidence` 的情况下发生以下任一情形——在 `atomic_group` 阶段内被 `force=true` 强杀、`atomic_group` 步骤失败或保护窗超期、`extend_lock` 或 `/complete` 返回 `409` 失租、优雅停机未收敛、或 `UNKNOWN` 到期落 `FAILED`——控制面必须在统一归还租约事务内保留未关闭的 `flash_integrity` 义务并将本 Job 的 `JOB` 租约转为 `MAINTENANCE` 欠账租约。
 29. 在按第 27 条关闭 `flash_integrity` 义务条目后，控制面不得直接释放本 Job 的 `JOB` 租约，必须统一调用同步或异步归还租约入口（`handle_job_lease_release_sync` / `handle_job_lease_release`）检查该设备全部未关闭欠账条目（含同一混合 Job 因 `teardown_disarm` 被强杀或失败产生的 B6 欠账）：仅当全设备未关闭欠账数为 `0` 时释放本 Job 的 `JOB` 租约，仍有任一未关闭欠账时必须转为或保留 `MAINTENANCE` 欠账租约。
-30. 凡存在未关闭 `flash_integrity` 欠账条目的设备，在经由授权的设备开机与固件一致性回读探针清偿、或经由 Owner/管理员显式人工放行之前，控制面不得关闭该条目或释放对应的 `MAINTENANCE` 欠账租约。
-31. 当 Owner 或管理员人工放行 `flash_integrity` 欠账条目时，控制面必须仅将 `flash_integrity` 专项归还状态更新为 `unverified`（不得置为 `returned`），并按全设备所有已登记专项重算聚合归还状态与 `MAINTENANCE` 欠账租约去留。
+30. 凡存在未关闭 `flash_integrity` 欠账条目的设备，在以下三种合法出口之一达成之前，控制面不得关闭该条目或释放对应的 `MAINTENANCE` 欠账租约：经由授权的设备开机与固件一致性回读探针清偿；经由满足 ADR-0061 D5 第 12 条全部六项条件的受控原子重刷 PlanRun 原地接管并在完成时通过第 27 条实证核销；或经由 Owner 或管理员完成 D6 第 5 条残留进程确认后执行显式人工放行。
+31. 当 Owner 或管理员经 `POST /api/v1/devices/{device_id}/return-override` 人工放行包含 `flash_integrity` 的未关闭欠账条目时，控制面必须校验调用方已显式提交宿主机无残留刷机进程确认标记（`#4198` 深度停止证明落地前），在同一事务内关闭所选 `flash_integrity` 欠账条目，仅将 `device.return_state["flash_integrity"]` 更新为 `unverified`（不得置为 `returned`），写入含确认标记的审计记录，并按全设备全部已登记义务族重算聚合归还状态与 `MAINTENANCE` 欠账租约去留。
 32. 终态租约转换完成后，控制面对 `/complete` 重放与迟到回报必须保持以下区分：
     - 若目标 Job 已处于终态且来访载荷摘要与已接受的 `terminal_payload_digest` 一致，控制面必须返回只读幂等 `200` 且不得改变任何欠账或租约状态；
     - 若载荷摘要不一致且原 `JOB` 租约已转换为欠账租约，控制面必须先对 B6 解除结果执行现行同源可信迟到确认（匹配未关闭欠账行记录的原 `fencing_token`），不得一刀切覆盖该兼容路径；
