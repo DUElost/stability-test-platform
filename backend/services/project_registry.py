@@ -375,7 +375,11 @@ def promote_seed_project_entry(
             blank_to_none(m)
             for (m,) in (
                 db.query(Device.model)
-                .join(ProjectModel, Device.model == ProjectModel.match_value)
+                .join(
+                    ProjectModel,
+                    (ProjectModel.match_value == Device.model)
+                    & (ProjectModel.match_type == "MODEL"),
+                )
                 .filter(
                     ProjectModel.project_id == seed.id,
                     ProjectModel.is_active.is_(True),
@@ -392,6 +396,7 @@ def promote_seed_project_entry(
         for (m,) in db.query(ProjectModel.match_value)
         .filter(
             ProjectModel.project_id == seed.id,
+            ProjectModel.match_type == "MODEL",
             ProjectModel.is_active.is_(True),
         )
         .all()
@@ -403,6 +408,7 @@ def promote_seed_project_entry(
             ProjectModel(
                 project_id=seed.id,
                 match_value=model,
+                match_type="MODEL",
                 created_by=actor_id,
             )
         )

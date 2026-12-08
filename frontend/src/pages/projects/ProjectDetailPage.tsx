@@ -31,7 +31,7 @@ import { useConfirm } from '@/hooks/useConfirm';
 import { useToast } from '@/hooks/useToast';
 import { api, toApiError } from '@/utils/api';
 import { projectKeys } from '@/utils/api/queryKeys';
-import type { ProjectUpdateInput } from '@/utils/api/types';
+import type { ProjectMatchType, ProjectUpdateInput } from '@/utils/api/types';
 import { formatLocalDateTime } from '@/utils/format';
 import EditProjectDialog from './components/EditProjectDialog';
 
@@ -175,8 +175,8 @@ export default function ProjectDetailPage() {
 
   // ADR-0029 复盘：移除型号规则（admin）。已归属设备不动，心跳按新状态收敛。
   const removeRuleMutation = useMutation({
-    mutationFn: ({ model }: { model: string }) =>
-      api.projects.removeRule(projectKey, model),
+    mutationFn: ({ model, matchType }: { model: string; matchType?: ProjectMatchType }) =>
+      api.projects.removeRule(projectKey, model, matchType ?? 'MODEL'),
     onSuccess: () => {
       toast.success('规则已移除');
       void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectKey) });
@@ -190,15 +190,15 @@ export default function ProjectDetailPage() {
     },
   });
 
-  const handleRemoveRule = async (model: string) => {
+  const handleRemoveRule = async (model: string, matchType: ProjectMatchType = 'MODEL') => {
     const ok = await confirmDialog({
       title: '移除归属规则',
-      description: `移除型号 ${model} 的归属规则？设备归属不动，心跳按新规则状态收敛。`,
+      description: `移除${matchType === 'PRODUCT' ? '产品' : '型号'} ${model} 的归属规则？设备归属派生即时收敛；型号规则若仍命中该设备，设备回归型号归属。`,
       variant: 'destructive',
       confirmText: '确认移除',
     });
     if (!ok) return;
-    removeRuleMutation.mutate({ model });
+    removeRuleMutation.mutate({ model, matchType });
   };
 
   // 归档：登记簿的终结操作（无删除设计）。归档后从活跃列表消失，历史数据保留。
@@ -402,7 +402,30 @@ export default function ProjectDetailPage() {
 
         </CardHeader>
         <CardContent className="py-3">
-          {(project.match_models ?? []).length > 0 ? (
+          {(project.match_products ?? []).length > 0 ? (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="detail-rules-products">
+              <span className="text-xs text-muted-foreground">产品规则（优先）</span>
+              {(project.match_products ?? []).map((product) => (
+                <span key={product} className="inline-flex items-center gap-1">
+                  <Badge variant="outline" className="font-mono text-xs border-primary/40 text-primary">
+                    {product}
+                  </Badge>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      aria-label={`移除产品规则 ${product}`}
+                      title="删除此 product 规则（删除后设备回退型号规则归属）"
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() => handleRemoveRule(product, 'PRODUCT')}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {(project.match_models ?? []).length > 0 || (project.match_products ?? []).length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {(project.match_models ?? []).map((model) => (
                 <span key={model} className="inline-flex items-center gap-1">

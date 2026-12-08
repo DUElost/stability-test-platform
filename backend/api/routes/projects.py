@@ -278,6 +278,7 @@ def preview_project_map(
         project_key=project_key,
         models=payload.models,
         reassign_conflicts=payload.reassign_conflicts,
+        match_type=payload.match_type,
     )
     return ok(preview)
 
@@ -301,6 +302,7 @@ def apply_project_map(
         actor_id=current_user.id,
         actor_username=current_user.username,
         request=request,
+        match_type=payload.match_type,
     )
     return ok(preview)
 
@@ -315,6 +317,7 @@ def remove_project_rule(
     request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
+    match_type: str = Query("MODEL", pattern="^(MODEL|PRODUCT)$"),
 ):
     """删除项目的一条活跃型号成员行（admin，记审计）。
 
@@ -333,6 +336,7 @@ def remove_project_rule(
         actor_id=current_user.id,
         actor_username=current_user.username,
         request=request,
+        match_type=match_type,
     )
     return ok(removed)
 
