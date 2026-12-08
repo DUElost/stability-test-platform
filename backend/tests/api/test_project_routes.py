@@ -1577,3 +1577,90 @@ def test_apply_same_project_case_variant_row_converges_to_device_fact(
         .all()
     )
     assert [r.match_value for r in rows] == ["Infinix_X1102D"]
+
+
+class TestProductMappingApi:
+    """ADR-0029 v2.7：PRODUCT 成员行的 API 面（match_products 出参 +
+    map match_type 入参 + rules 删除消歧）。"""
+
+    def _device_with_product(self, db_session, serial, model, product):
+        d = Device(serial=serial, model=model, product=product, status="ONLINE")
+        db_session.add(d)
+        db_session.commit()
+        return d
+
+    def test_apply_product_surfaces_match_products_and_splits_counts(
+        self, client, admin_headers, db_session, project_a
+    ):
+        owner = TestProject(project_key="proj-owner", display_name="o", source="USER")
+        db_session.add(owner)
+        db_session.commit()
+        db_session.add(ProjectModel(project_id=owner.id, match_value="MLD_LX3",
+                                    match_type="MODEL"))
+        self._device_with_product(db_session, "api-movi-1", "MLD_LX3", "MLD-LX3-Movi")
+        self._device_with_product(db_session, "api-plain-1", "MLD_LX3", None)
+        db_session.commit()
+
+        preview = client.post(
+            "/api/v1/projects/proj-a/map/preview",
+            headers=admin_headers,
+            json={"models": ["MLD-LX3-Movi"], "match_type": "PRODUCT"},
+        ).json()["data"]
+        # 设备现归属 = proj-owner 的 MODEL 行 → 不确认时为冲突
+        assert [c["from_project_key"] for c in preview["conflicts"]] == ["proj-owner"]
+
+        applied = client.post(
+            "/api/v1/projects/proj-a/map/apply",
+            headers=admin_headers,
+            json={"models": ["MLD-LX3-Movi"], "reassign_conflicts": True,
+                  "match_type": "PRODUCT"},
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["data"]["will_assign"] == 1
+
+        got = client.get("/api/v1/projects/proj-a", headers=admin_headers).json()["data"]
+        assert got["match_products"] == ["MLD-LX3-Movi"]
+        assert got["match_models"] == []
+        assert got["device_count"] == 1  # 只有 Movi 台被 PRODUCT 行接管
+
+        owner_g = client.get("/api/v1/projects/proj-owner", headers=admin_headers).json()["data"]
+        assert owner_g["device_count"] == 1  # 纯 LX3 仍归 MODEL 规则项目
+
+    def test_default_callers_keep_model_semantics(
+        self, client, admin_headers, db_session, project_a
+    ):
+        self._device_with_product(db_session, "api-def-1", "NEW_M", "NEW-P")
+        applied = client.post(
+            "/api/v1/projects/proj-a/map/apply",
+            headers=admin_headers,
+            json={"models": ["NEW_M"]},
+        )
+        assert applied.status_code == 200
+        row = db_session.query(ProjectModel).filter(
+            ProjectModel.project_id == project_a.id).one()
+        assert row.match_type == "MODEL"
+
+    def test_delete_rule_match_type_query_param(
+        self, client, admin_headers, db_session, project_a
+    ):
+        db_session.add_all([
+            ProjectModel(project_id=project_a.id, match_value="SAMEDUP", match_type="MODEL"),
+            ProjectModel(project_id=project_a.id, match_value="SAMEDUP", match_type="PRODUCT"),
+        ])
+        db_session.commit()
+        r = client.delete("/api/v1/projects/proj-a/rules/SAMEDUP?match_type=PRODUCT",
+                          headers=admin_headers)
+        assert r.status_code == 200, r.text
+        remaining = db_session.query(ProjectModel).filter(
+            ProjectModel.project_id == project_a.id).all()
+        assert [(x.match_value, x.match_type) for x in remaining] == [("SAMEDUP", "MODEL")]
+
+    def test_map_in_rejects_unknown_match_type(
+        self, client, admin_headers, project_a
+    ):
+        r = client.post(
+            "/api/v1/projects/proj-a/map/preview",
+            headers=admin_headers,
+            json={"models": ["X"], "match_type": "SERIAL"},
+        )
+        assert r.status_code == 422

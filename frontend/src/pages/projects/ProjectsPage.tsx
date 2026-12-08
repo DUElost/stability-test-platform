@@ -17,7 +17,12 @@ import { useConfirm } from '@/hooks/useConfirm';
 import { useToast } from '@/hooks/useToast';
 import { api, toApiError } from '@/utils/api';
 import { projectKeys } from '@/utils/api/queryKeys';
-import type { ProjectCreateInput, ProjectMapPreview, ProjectSummary } from '@/utils/api/types';
+import type {
+  ProjectCreateInput,
+  ProjectMapPreview,
+  ProjectMatchType,
+  ProjectSummary,
+} from '@/utils/api/types';
 import InventoryModelsTable from './components/InventoryModelsTable';
 import CreateProjectDialog from './components/CreateProjectDialog';
 import MapModelsDialog from './components/MapModelsDialog';
@@ -155,8 +160,8 @@ export default function ProjectsPage() {
   });
 
   const previewMutation = useMutation({
-    mutationFn: ({ projectKey, reassign }: { projectKey: string; reassign: boolean }) =>
-      api.projects.mapPreview(projectKey, selectedModels, reassign),
+    mutationFn: ({ projectKey, reassign, values, matchType }: { projectKey: string; reassign: boolean; values: string[]; matchType: ProjectMatchType }) =>
+      api.projects.mapPreview(projectKey, values, reassign, matchType),
     onSuccess: (preview) => setMapPreview(preview),
     onError: (err: unknown) => {
       toast.error(`预览失败: ${toApiError(err).message}`);
@@ -164,8 +169,8 @@ export default function ProjectsPage() {
   });
 
   const applyMutation = useMutation({
-    mutationFn: ({ projectKey, reassign }: { projectKey: string; reassign: boolean }) =>
-      api.projects.mapApply(projectKey, selectedModels, reassign),
+    mutationFn: ({ projectKey, reassign, values, matchType }: { projectKey: string; reassign: boolean; values: string[]; matchType: ProjectMatchType }) =>
+      api.projects.mapApply(projectKey, values, reassign, matchType),
     onSuccess: (preview) => {
       invalidateProjects();
       setMapOpen(false);
@@ -467,6 +472,18 @@ export default function ProjectsPage() {
                       映射型号：{(project.match_models ?? []).join(' · ')}
                     </p>
                   ) : null}
+                  {(project.match_products ?? []).length > 0 ? (
+                    <p
+                      className={cn(
+                        'mt-1 truncate font-mono text-[11px]',
+                        TEXT.subtitle,
+                      )}
+                      title={(project.match_products ?? []).join(' · ')}
+                      data-testid="project-match-products"
+                    >
+                      映射产品：{(project.match_products ?? []).join(' · ')}
+                    </p>
+                  ) : null}
                 </CardContent>
               </Card>
             ))}
@@ -489,7 +506,6 @@ export default function ProjectsPage() {
                 size="sm"
                 variant="outline"
                 data-testid="map-models-open"
-                disabled={selectedModels.length === 0}
                 onClick={() => {
                   setMapPreview(null);
                   setMapOpen(true);
@@ -615,11 +631,11 @@ export default function ProjectsPage() {
           setMapPreview(null);
         }}
         onInvalidatePreview={() => setMapPreview(null)}
-        onPreview={(projectKey, reassign) =>
-          previewMutation.mutate({ projectKey, reassign })
+        onPreview={(projectKey, reassign, values, matchType) =>
+          previewMutation.mutate({ projectKey, reassign, values, matchType })
         }
-        onApply={(projectKey, reassign) =>
-          applyMutation.mutate({ projectKey, reassign })
+        onApply={(projectKey, reassign, values, matchType) =>
+          applyMutation.mutate({ projectKey, reassign, values, matchType })
         }
       />
     </PageContainer>

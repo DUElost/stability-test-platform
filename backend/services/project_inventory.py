@@ -3,15 +3,17 @@
 覆盖：项目汇总聚合（设备数/在途 run/平台派生/成员型号）、inventory 型号级聚合与
 摘要。路由退化为「解析 → 调服务 → 序列化」；本模块**只读**，不写任何状态。
 
-口径（ADR-0029 v2.5 D10 派生）：设备数与平台按「成员型号 ⋈ 设备 model」派生，
-型号的归属 = 其活跃成员行；SEED 成员不算映射（与设备页 `?unassigned=true` 同口径）。
+口径（ADR-0029 v2.7 D10 派生）：设备归属 = 先按 `device.product` 命中活跃
+PRODUCT 成员行，miss 再按 `device.model` 命中活跃 MODEL 成员行；设备数与平台
+按该归属表达式派生（同一台设备只计一个项目）；SEED 成员不算映射（与设备页
+`?unassigned=true` 同口径）。
 """
 
 from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.project import InventoryModelOut, InventorySummaryOut
@@ -19,6 +21,7 @@ from backend.models.host import Device
 from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
+from backend.services.project_attribution import MATCH_MODEL, MATCH_PRODUCT, attribution_join_on, device_project_id_expr
 from backend.services.project_mapping import blank_to_none
 from backend.services.project_registry import USER_SOURCE
 
@@ -34,13 +37,12 @@ def platforms_map(db: Session, project_ids: list[int]) -> dict[int, list[str]]:
     """
     if not project_ids:
         return {}
-    # v2.5 D10：平台按成员型号派生（device.model ⋈ project_model）
+    # v2.7 D10：平台按归属表达式派生（PRODUCT 优先、MODEL 回退）
     rows = db.execute(
         select(ProjectModel.project_id, Device.platform)
-        .join(Device, Device.model == ProjectModel.match_value)
+        .join(Device, attribution_join_on(Device.model, Device.product))
         .where(
             ProjectModel.project_id.in_(project_ids),
-            ProjectModel.is_active.is_(True),
             Device.platform.is_not(None),
         )
         .distinct()
@@ -56,13 +58,13 @@ def summary_rows_for(db: Session, pids: list[int]) -> dict[int, tuple[int, int]]
     """项目设备数 + 在途 run 数聚合（#644 P2：单项目路径不再跑全表）。"""
     if not pids:
         return {}
-    # v2.5 D10：设备数按成员型号派生（device.model ⋈ project_model）
+    # v2.7 D10：设备数按归属表达式派生（PRODUCT 优先、MODEL 回退；
+    # attribution_join_on 保证一台设备只命中一行，计数无双算）
     device_counts = dict(
         db.query(ProjectModel.project_id, func.count(Device.id))
-        .join(Device, Device.model == ProjectModel.match_value)
+        .join(Device, attribution_join_on(Device.model, Device.product))
         .filter(
             ProjectModel.project_id.in_(pids),
-            ProjectModel.is_active.is_(True),
         )
         .group_by(ProjectModel.project_id)
         .all()
@@ -85,55 +87,18 @@ def summary_rows(db: Session) -> dict[int, tuple[int, int]]:
     return summary_rows_for(db, pids)
 
 
-def aggregate_inventory(
-    rows: list[tuple[Optional[str], Optional[str]]],
-    *,
-    model_to_projects: dict[Optional[str], set[str]],
-) -> list[InventoryModelOut]:
-    """型号级聚合（ADR-0029 v2.5 D10 派生）。
+def rule_values_for_project(db: Session, project_id: int,
+                            match_type: str = MATCH_MODEL) -> list[str]:
+    """项目活跃成员行（按类型）→ match_models / match_products 列表。
 
-    归属是型号级函数（device.model ⋈ project_model 活跃成员行）：
-    mapped 型号全部设备归属、unmapped 全部未归属——unassigned_device_count
-    不再逐设备累计（无例外，pinned 已废）。
-    """
-    buckets: dict[Optional[str], dict] = {}
-    for raw_model, raw_platform in rows:
-        model = blank_to_none(raw_model)
-        bucket = buckets.get(model)
-        if bucket is None:
-            bucket = {"device_count": 0, "platforms": set()}
-            buckets[model] = bucket
-        bucket["device_count"] += 1
-        platform = blank_to_none(raw_platform)
-        if platform:
-            bucket["platforms"].add(platform)
-    items = [
-        InventoryModelOut(
-            model=model,
-            device_count=bucket["device_count"],
-            platforms=sorted(bucket["platforms"]),
-            mapped_project_keys=sorted(model_to_projects.get(model, set())),
-            unassigned_device_count=(
-                bucket["device_count"]
-                if not model_to_projects.get(model)
-                else 0
-            ),
-        )
-        for model, bucket in buckets.items()
-    ]
-    items.sort(key=lambda item: (-item.device_count, item.model or ""))
-    return items
-
-
-def rule_values_for_project(db: Session, project_id: int) -> list[str]:
-    """项目活跃成员型号 → match_models 兼容列表（对外 API 契约）。
-
-    唯一读侧派生来源（ProjectModel 活跃行）。
+    唯一读侧派生来源（ProjectModel 活跃行）。ADR-0029 v2.7：默认 MODEL，
+    传 PRODUCT 取运营商变体规则。
     """
     rows = db.execute(
         select(ProjectModel.match_value)
         .where(
             ProjectModel.project_id == project_id,
+            ProjectModel.match_type == match_type,
             ProjectModel.is_active.is_(True),
         )
         .order_by(ProjectModel.match_value)
@@ -141,30 +106,97 @@ def rule_values_for_project(db: Session, project_id: int) -> list[str]:
     return list(rows)
 
 
-def model_to_projects(db: Session) -> dict[Optional[str], set[str]]:
-    """活跃成员行全量：model → {project_key}（v2.5 派生读预取）。"""
-    mapping: dict[Optional[str], set[str]] = {}
+def rule_key_maps(db: Session) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """活跃 USER 成员行全量：(model_map, product_map)，键小写归一。
+
+    v2.7 派生读预取；与 aggregate_inventory 的 product 优先口径配对。
+    """
+    model_map: dict[str, set[str]] = {}
+    product_map: dict[str, set[str]] = {}
     rows = db.execute(
-        select(ProjectModel.match_value, TestProject.project_key)
+        select(ProjectModel.match_value, ProjectModel.match_type,
+               TestProject.project_key)
         .join(TestProject, TestProject.id == ProjectModel.project_id)
         .where(
             ProjectModel.is_active.is_(True),
             TestProject.source == USER_SOURCE,
         )
     ).all()
-    for raw, key in rows:
-        model = blank_to_none(raw)
-        if model is not None:
-            mapping.setdefault(model, set()).add(key)
-    return mapping
+    for raw, match_type, key in rows:
+        value = blank_to_none(raw)
+        if value is None:
+            continue
+        target = product_map if match_type == MATCH_PRODUCT else model_map
+        target.setdefault(value.lower(), set()).add(key)
+    return model_map, product_map
+
+
+def aggregate_inventory(
+    rows: list[tuple],
+    *,
+    model_map: Optional[dict[str, set[str]]] = None,
+    product_map: Optional[dict[str, set[str]]] = None,
+    model_to_projects: Optional[dict[Optional[str], set[str]]] = None,
+) -> list[InventoryModelOut]:
+    """型号级聚合（ADR-0029 v2.7 D10 派生）。
+
+    归属逐设备按「PRODUCT 优先、MODEL 回退」解析后按型号桶聚合：
+    同型号被 PRODUCT 规则拆分时 mapped_project_keys 为并集、
+    unassigned_device_count 为真实未归属台数（不再全 0 / 全 count）。
+    rows 元素支持 (model, platform) 或 (model, platform, product)。
+    model_to_projects 为旧口径兼容参数（仅 MODEL 维，键为原样值）。
+    """
+    model_map = dict(model_map or {})
+    product_map = dict(product_map or {})
+    if model_to_projects:
+        for value, keys in model_to_projects.items():
+            if value is not None:
+                model_map.setdefault(value.lower(), set()).update(keys)
+    buckets: dict[Optional[str], dict] = {}
+    for row in rows:
+        raw_model, raw_platform = row[0], row[1]
+        raw_product = row[2] if len(row) > 2 else None
+        model = blank_to_none(raw_model)
+        product = blank_to_none(raw_product)
+        bucket = buckets.get(model)
+        if bucket is None:
+            bucket = {"device_count": 0, "platforms": set(), "keys": set(),
+                      "unassigned": 0}
+            buckets[model] = bucket
+        bucket["device_count"] += 1
+        platform = blank_to_none(raw_platform)
+        if platform:
+            bucket["platforms"].add(platform)
+        keys: set[str] = set()
+        if product:
+            keys = product_map.get(product.lower(), set())
+        if not keys and model:
+            keys = model_map.get(model.lower(), set())
+        if keys:
+            bucket["keys"] |= keys
+        else:
+            bucket["unassigned"] += 1
+    items = [
+        InventoryModelOut(
+            model=model,
+            device_count=bucket["device_count"],
+            platforms=sorted(bucket["platforms"]),
+            mapped_project_keys=sorted(bucket["keys"]),
+            unassigned_device_count=bucket["unassigned"],
+        )
+        for model, bucket in buckets.items()
+    ]
+    items.sort(key=lambda item: (-item.device_count, item.model or ""))
+    return items
 
 
 def load_inventory(db: Session) -> list[InventoryModelOut]:
     rows = (
-        db.query(Device.model, Device.platform).all()
+        db.query(Device.model, Device.platform, Device.product).all()
     )
+    model_map, product_map = rule_key_maps(db)
     return aggregate_inventory(
-        list(rows), model_to_projects=model_to_projects(db),
+        list(rows), model_map=model_map, product_map=product_map,
     )
 
 
@@ -177,16 +209,17 @@ def inventory_summary(db: Session, items: list[InventoryModelOut]) -> InventoryS
     # ADR-0029 v2.5：严格未映射口径——型号无 **USER** 成员行的设备数
     # （SEED 成员不算映射，与 model_to_projects 同口径；设备页
     # ?unassigned=true 一致；型号级归属函数，无逐设备例外）。
-    mapped_models = (
-        select(ProjectModel.match_value)
-        .join(TestProject, TestProject.id == ProjectModel.project_id)
+    user_pid = device_project_id_expr(Device.model, Device.product)
+    mapped_exists = exists(
+        select(literal(1))
+        .select_from(TestProject)
         .where(
-            ProjectModel.is_active.is_(True),
+            TestProject.id == user_pid,
             TestProject.source == USER_SOURCE,
         )
     )
     unassigned_devices = db.query(func.count(Device.id)).filter(
-        or_(Device.model.is_(None), ~Device.model.in_(mapped_models))
+        or_(Device.model.is_(None), ~mapped_exists)
     ).scalar() or 0
     return InventorySummaryOut(
         total_devices=total,
