@@ -118,6 +118,7 @@ describe('DeviceBulkActionBar', () => {
     expect(screen.queryByTestId('device-bulk-swipe-trail-on')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-swipe-trail-off')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-skip-oobe')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('device-bulk-shutdown')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-silence-on')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-silence-off')).not.toBeInTheDocument();
   });
@@ -165,6 +166,48 @@ describe('DeviceBulkActionBar', () => {
     const skipOobe = screen.getByTestId('device-bulk-skip-oobe');
     expect(skipOobe).toHaveTextContent('跳过中…');
     expect(skipOobe).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('renders quick shutdown below skip OOBE and handles pending state', async () => {
+    const user = userEvent.setup();
+    const onShutdown = vi.fn();
+    const { rerender } = render(
+      <DeviceBulkActionBar
+        selectedCount={2}
+        filteredCount={2}
+        selectedFilteredCount={2}
+        canSkipOobe
+        canShutdown
+        {...handlers}
+        onShutdown={onShutdown}
+      />,
+    );
+    await user.click(screen.getByTestId('device-bulk-more'));
+    const skipOobe = screen.getByTestId('device-bulk-skip-oobe');
+    const shutdown = screen.getByTestId('device-bulk-shutdown');
+    expect(shutdown).toHaveTextContent('快捷设备关机');
+    expect(
+      skipOobe.compareDocumentPosition(shutdown) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await user.click(shutdown);
+    expect(onShutdown).toHaveBeenCalledOnce();
+
+    rerender(
+      <DeviceBulkActionBar
+        selectedCount={2}
+        filteredCount={2}
+        selectedFilteredCount={2}
+        canSkipOobe
+        canShutdown
+        shutdownPending
+        {...handlers}
+        onShutdown={onShutdown}
+      />,
+    );
+    await user.click(screen.getByTestId('device-bulk-more'));
+    const pendingShutdown = screen.getByTestId('device-bulk-shutdown');
+    expect(pendingShutdown).toHaveTextContent('关机中…');
+    expect(pendingShutdown).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('renders silence on/off below skip OOBE and invokes callbacks', async () => {
