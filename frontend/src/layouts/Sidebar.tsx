@@ -21,6 +21,7 @@ import {
   navLinkClass,
 } from '@/design-system/tokens';
 
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { navGroups, type NavItem } from './navItems';
 
 function PendingApprovalsBadge({ collapsed }: { collapsed: boolean }) {
@@ -47,9 +48,9 @@ function PendingApprovalsBadge({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-// FRONTEND_NAV_IA_REDESIGN v1.3（2026-08-28 二次反馈：按使用频率分层，非组内重排）：
-// 一级=高频常驻（工作区/分析报告）；二级=中频折叠组（资源）；三级=低频收角落
-// （「更多功能」折叠组 + admin 管理页移入右上角 UserMenu 下拉）。路由 path 全保持。
+// Batch B19 / W2-U1（总纲 §3.1，4 组 12 页中性导航）：
+// 置顶 AI 助手 + 4 个默认展开业务组（概览与项目 / 测试与执行 / 分析报告 / 资源管理）；
+// 系统管理页保持在右上角 UserMenu 下拉；路由 path 全保持，旧入口由路由器无损重定向。
 
 interface SidebarProps {
   onNavigate?: () => void;
@@ -78,8 +79,8 @@ export default function Sidebar({
   const isItemActive = (path: string) =>
     location.pathname === path || (path !== '/' && location.pathname.startsWith(path));
 
-  // 默认展开高频核心组（工作区 / 分析报告 / 资源），仅默认折叠标记 defaultCollapsed 的低频组；
-  // 若低频组含当前活跃路由则自动展开。此后用户手动开合优先。
+  // 4 组 12 页业务分组默认全部展开；若分组标记 defaultCollapsed 且不含活跃路由则默认折叠。
+  // 用户手动开合优先，切换至折叠组内路由时自动展开。
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
     const map: Record<string, boolean> = {};
     for (const group of navGroups) {
@@ -178,8 +179,8 @@ export default function Sidebar({
         <NavLink
           to="/assistant"
           onClick={onNavigate}
-          aria-label="AI 助手"
-          title={collapsed && !isMobile ? 'AI 助手' : undefined}
+          aria-label={ENTITY_LABELS.aiAssistant}
+          title={collapsed && !isMobile ? ENTITY_LABELS.aiAssistant : undefined}
           className={cn(
             'relative flex items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-[13px] font-medium transition-all duration-200',
             assistantActive
@@ -195,7 +196,7 @@ export default function Sidebar({
               collapsed && !isMobile && 'w-0 overflow-hidden opacity-0',
             )}
           >
-            AI 助手
+            {ENTITY_LABELS.aiAssistant}
           </span>
           {isAdmin && queryClient && (
             <PendingApprovalsBadge collapsed={collapsed && !isMobile} />

@@ -31,6 +31,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { ErrorState } from '@/components/ui/error-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -99,7 +100,7 @@ export default function TestSuiteDetailPage() {
   const { suiteId: suiteIdParam } = useParams();
   const suiteId = Number(suiteIdParam);
   const navigate = useNavigate();
-  const backTarget = useBackTarget('/test-suites');
+  const backTarget = useBackTarget('/orchestration/plans?specialty=mtbf&tab=suites');
   const toast = useToast();
   const confirmDialog = useConfirm();
   const queryClient = useQueryClient();
@@ -261,7 +262,7 @@ export default function TestSuiteDetailPage() {
         title={suite.name}
         subtitle={suite.display_name || undefined}
         breadcrumbs={[
-          { label: '用例套件', path: backTarget },
+          { label: ENTITY_LABELS.testSuite, path: backTarget },
           { label: suite.name },
         ]}
         action={

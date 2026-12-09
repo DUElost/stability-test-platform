@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/table';
 import { ClickableRow } from '@/components/ui/clickable-row';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { EmptyState, SearchEmptyState } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
@@ -35,7 +36,12 @@ function invalidateSuites(queryClient: ReturnType<typeof useQueryClient>) {
   void queryClient.invalidateQueries({ queryKey: suiteKeys.planEditor() });
 }
 
-export default function TestSuitesPage() {
+interface TestSuitesPageProps {
+  /** B19 / W2-U1：内嵌在「测试方案 · 用例套件」页签时省略外层 PageContainer / PageHeader */
+  embedded?: boolean;
+}
+
+export default function TestSuitesPage({ embedded = false }: TestSuitesPageProps = {}) {
   const navigate = useNavigate();
   const listNavState = useListNavigationState();
   const toast = useToast();
@@ -97,13 +103,8 @@ export default function TestSuitesPage() {
     },
   });
 
-  return (
-    <PageContainer width="content" className={LAYOUT.pageGap}>
-      <PageHeader
-        title="用例套件"
-        subtitle="MTBF 用例集管理（runtask.xml 导入 / 导出 / 校验）"
-      />
-
+  const body = (
+    <>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -215,6 +216,24 @@ export default function TestSuitesPage() {
         onClose={() => setCreateOpen(false)}
         onSubmit={(payload) => createMutation.mutate(payload)}
       />
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className={LAYOUT.pageGap} data-testid="embedded-test-suites">
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <PageContainer width="content" className={LAYOUT.pageGap}>
+      <PageHeader
+        title={ENTITY_LABELS.testSuite}
+        subtitle="MTBF 用例集管理（runtask.xml 导入 / 导出 / 校验）"
+      />
+      {body}
     </PageContainer>
   );
 }

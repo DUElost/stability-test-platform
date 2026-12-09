@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
   listSpecialties: vi.fn(),
   listTemplates: vi.fn(),
+  listSuites: vi.fn(),
 }));
 
 vi.mock('react-router-dom', async () => {
@@ -22,6 +23,10 @@ vi.mock('react-router-dom', async () => {
     useNavigate: () => mocks.navigate,
   };
 });
+
+vi.mock('@/hooks/useAuthSession', () => ({
+  useAuthSession: () => ({ data: { role: 'admin' } }),
+}));
 
 vi.mock('@/utils/api', () => ({
   api: {
@@ -39,6 +44,7 @@ vi.mock('@/utils/api', () => ({
     // ADR-0029：项目筛选下拉（ProjectFilterSelect）依赖
     projects: { list: mocks.listProjects },
     pipeline: { listTemplates: mocks.listTemplates },
+    suites: { list: mocks.listSuites, create: vi.fn() },
   },
   toApiError: (error: unknown) => ({
     message: error instanceof Error ? error.message : '请求失败',
@@ -80,12 +86,13 @@ describe('PlanListPage', () => {
       { key: 'monkey', display_name: 'MONKEY', sort_order: 3 },
     ]);
     mocks.listTemplates.mockResolvedValue([]);
+    mocks.listSuites.mockResolvedValue([]);
   });
 
   it('opens the new-plan editor without creating an empty Plan', async () => {
     renderPage();
 
-    await screen.findByText('Plan 编排');
+    await screen.findByText('测试方案');
     const newPlanButtons = screen.getAllByRole('button', { name: /新建 Plan/ });
     fireEvent.click(newPlanButtons[0]);
 
@@ -288,7 +295,7 @@ describe('PlanListPage grouping', () => {
     ]);
 
     renderPage();
-    await screen.findByText('Plan 编排');
+    await screen.findByText('测试方案');
 
     fireEvent.click(screen.getByTestId('create-from-template-btn'));
     expect(await screen.findByTestId('template-card-monkey')).toBeInTheDocument();
@@ -325,5 +332,42 @@ describe('PlanListPage grouping', () => {
     expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?clone=77', {
       state: { from: '/orchestration/plans' },
     });
+  });
+
+  it('B19 W2-U1: ?specialty=mtbf&tab=suites 渲染内嵌用例套件并支持切回测试方案', async () => {
+    mocks.listSuites.mockResolvedValue([
+      {
+        id: 7,
+        name: 'mtbf_camera_suite',
+        display_name: '相机套件',
+        project_key: 'V552AA',
+        case_count: 10,
+        enabled_case_count: 10,
+        is_active: true,
+        export_stale: false,
+        created_at: '2026-08-01T00:00:00Z',
+        updated_at: '2026-08-01T00:00:00Z',
+      },
+    ]);
+    mocks.listPlans.mockResolvedValue([
+      {
+        id: 11,
+        name: 'MTBF-NIGHTLY',
+        steps: [],
+        specialty_key: 'mtbf',
+        created_at: '2026-08-26T00:00:00Z',
+        updated_at: '2026-08-26T00:00:00Z',
+      },
+    ]);
+
+    renderPage('/orchestration/plans?specialty=mtbf&tab=suites');
+
+    expect(await screen.findByTestId('embedded-test-suites')).toBeInTheDocument();
+    expect(await screen.findByText('mtbf_camera_suite')).toBeInTheDocument();
+    expect(mocks.listPlans).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('plan-list-tab-plans'));
+    expect(await screen.findByText('MTBF-NIGHTLY')).toBeInTheDocument();
+    expect(screen.queryByTestId('embedded-test-suites')).not.toBeInTheDocument();
   });
 });
