@@ -70,6 +70,6 @@ operations/README.md → production-minimum-deployment-checklist.md
 ## 权威 vs 归档（逻辑检索分层）
 
 - **L1 现行权威**：`AGENTS.md`、`adr/`（`Accepted`）、`design/`（现行正本）、`development/`、`operations/`（常驻手册）、`prd/`、`acceptance/`、`governance/`。
-- **L2 变更与踩坑追溯**：`notes/`（记录为何如此修改、备选方案与踩坑背景；引用实现结论时须与当前代码交叉核验）。
-- **L3 历史快照与评审**：`reviews/`（记录历史时点代码状态与评审过程；不替代 `design/` 与 `adr/`，结论须对照当前代码复核）。
-- **L4 归档与已取代**：`archive/`、`Superseded`/`Deprecated` ADR 与 `notes/archived/`（仅考古，不作现行实现依据）。
+- **L2 变更与事故追溯**：`notes/` 与 `operations/incident-*`（记录为何如此修改、备选方案与现场复盘；引用实现结论时须与当前代码交叉核验）。
+- **L3 历史快照、评审与草案**：`reviews/` 与 `design/` 中明示为「设计草案」的未定稿设计（不替代现行 `design/` 与 `adr/`，结论须对照当前代码复核）。
+- **L4 归档与已取代**：`archive/`、`Superseded`/`Deprecated` ADR、已过期运维手册与 `notes/archived/`（仅考古，不作现行实现依据）。

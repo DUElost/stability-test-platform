@@ -18,7 +18,8 @@ Class: process
    - 在 `tools/dev/check_governance_surface.py` S6 中纳入 `docs/DOC-MAP.md`、`docs/adr/README.md`、`docs/README.md` 体积预算，并新增 `check_index_row_budget()`（单行上限 420 bytes）与红绿双向自测。
 3. **建立零外部依赖的逻辑分层检索引擎 `tools/dev/doc_search.py`**：
    - 纯 Python stdlib + 当前用户独占目录（`$XDG_CACHE_HOME/stp-doc-search` 或 `~/.cache/stp-doc-search`，目录 `0700` / 文件 `0600`）SQLite 增量缓存（不污染工作树、防共享 `/tmp` 泄露未提交文档正文），自动解析全仓 Markdown 建立 L1（现行权威）/ L2（变更与事故追溯）/ L3（历史快照、评审与未定稿设计草案）/ L4（归档与已取代）四层视图；
-   - 识别 `docs/design/` 显式状态（将「设计草案」排除出 `--mode current` 并在卡片标出 `draft`）、支持 `Superseded by [ADR-xxxx](...)` 英文链接与 `/issues/<N>` URL 两种写法解析；
+   - 识别 `docs/design/` 显式状态（按状态行主词优先，将「设计草案」归 L3、将「历史记录 / 已由…取代」与 `docs/operations/` 头部 `> **已过期**` 声明降 L4）、支持 `Superseded by [ADR-xxxx](...)` 英文链接、`/issues/<N>` URL 与 Note 文件名 `-<N>.md` 后缀反查；
+   - 缓存读取用 `contextlib.closing` 管理连接，坏缓存降级捕获 `(sqlite3.Error, json.JSONDecodeError, TypeError, KeyError, OSError)`；拦截 `limit <= 0`；`--audit` 新增 L1 导语疑似过期/取代措辞巡检。
    - 支持 `current` / `trace` / `review` / `all` 四模式检索、`--class`/`--issue`/`--file`/`--since`/`--status`/`--include-archived` 过滤、多层级均衡配额、`--audit` 体检与 `--self-test` 自测，配套单元测试 `tests/test_doc_search.py`。
 4. **落地专用检索 Skill `.claude/skills/doc-lookup/SKILL.md`**：
    - 经 `.agents/skills` 软链共享给多 Harness，规范“先定意图选模式 → 先看卡片再精读 → L2/L3 结论须回源码核验 → 写前查重防碎片”的检索闭环；文案按 `docs/development/writing-conventions.md`（ADR-0059）编写并自查。

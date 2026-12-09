@@ -2,15 +2,16 @@
 """仓库文档逻辑分层检索引擎（零外部依赖，纯 stdlib）。
 
 在不强行物理搬迁文档的前提下，为仓库全部 Markdown 文档建立 L1–L4 逻辑权威视图与
-增量缓存索引（缓存落于系统临时目录，不污染工作树）：
+增量缓存索引（缓存落于用户独占目录 `$XDG_CACHE_HOME/stp-doc-search` 或
+`~/.cache/stp-doc-search`，目录 0700 / 文件 0600，不污染工作树）：
 
-  L1 现行权威  AGENTS.md / Accepted·Proposed ADR / design 正本 / development /
+  L1 现行权威  AGENTS.md / Accepted·Proposed ADR / design 现行正本 / development /
                operations 常驻手册 / prd / acceptance / .claude/skills
   L2 变更追溯  docs/notes/{bug-fix,feature,architecture,process,testing,simplification}
                与 docs/operations/incident-* 现场事故复盘
-  L3 历史快照  docs/reviews/**（历史代码状态快照与评审文档）
+  L3 历史快照  docs/reviews/** 与 docs/design/ 中明示为「设计草案」的未定稿设计
   L4 归档取代  docs/archive/** / docs/notes/archived/** / Superseded·Deprecated ADR /
-               带 Superseded-By 或 Status: rejected 的文档
+               已过期运维手册 / 带 Superseded-By 或 Status: rejected 的文档
 
 用法示例:
     python tools/dev/doc_search.py "设备归还 欠账" --mode current
@@ -24,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -35,7 +37,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_SCHEMA_VERSION = "3"
+CACHE_SCHEMA_VERSION = "4"
 
 TIER_ORDER = {"L1": 0, "L2": 1, "L3": 2, "L4": 3}
 TIER_LABELS = {
@@ -81,9 +83,15 @@ _DESIGN_STATUS_LINE_RE = re.compile(
     r"^(?:[-*>]\s*)*\*{0,2}(?:状态|Status)\*{0,2}[：:]\s*(.+)$",
     re.M | re.I,
 )
+_EXPIRED_BLOCKQUOTE_RE = re.compile(r"^>\s*\*{0,2}已过期\b", re.M)
+_EXPIRED_REPLACEMENT_RE = re.compile(r"改按\s*`?([^`\n。；，,（(]+)`?")
+_STALE_PHRASE_RE = re.compile(
+    r"(已过期|已由[^\n]{0,30}取代|已被[^\n]{0,30}取代|历史记录)"
+)
 _KEYWORDS_RE = re.compile(r"^检索词[：:]\s*(.+)$", re.M)
 _ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d{2,5})\b")
 _ISSUE_URL_RE = re.compile(r"/issues/(\d{2,5})(?=[#/?\s)\]>.,]|$)")
+_NOTE_NAME_ISSUE_RE = re.compile(r"-(\d{3,5})\.md$")
 _CODE_PATH_RE = re.compile(
     r"`((?:backend|frontend|tools|tests|scripts|deploy|\.github|\.claude)/[A-Za-z0-9_./-]+)`"
 )
@@ -236,36 +244,56 @@ def _extract_date(rel_path: str, text: str) -> str:
 
 
 def _parse_design_status(head: str) -> tuple[str, str, str]:
-    """解析 docs/design/ 头部显式状态，返回 (normalized_status, raw_status, tier)。"""
+    """解析 docs/design/ 头部显式状态，返回 (normalized_status, raw_status, tier)。
+
+    优先按状态行主词（括号/破折号说明之前）判断，避免括号内引用
+    `ADR-xxxx Accepted` 等备注覆盖文档本身的 `Living` 状态。
+    """
     m = _DESIGN_STATUS_LINE_RE.search(head)
     if not m:
         return "", "", "L1"
     raw = m.group(1).strip()
     plain = raw.replace("**", "").strip()
     low = plain.lower()
+    lead = re.split(r"[（(—\-：:]", plain, maxsplit=1)[0].strip()
+    lead_low = lead.lower()
 
-    if "superseded" in low or "已取代" in plain:
+    if (
+        "superseded" in low
+        or "已取代" in plain
+        or "历史记录" in lead
+        or re.search(r"已(?:由|被)[^\n]{0,30}取代", plain)
+    ):
         return "superseded", raw, "L4"
-    if "deprecated" in low or "已废弃" in plain:
+    if "deprecated" in lead_low or "已废弃" in lead:
         return "deprecated", raw, "L4"
-    if "living draft" in low:
+    if "living draft" in lead_low:
         return "living-draft", raw, "L1"
+    if lead_low.startswith("living"):
+        return "Living", raw, "L1"
 
     is_settled = any(
-        k in plain or k in low
+        k in lead or k in lead_low
         for k in ("living", "accepted", "已实施", "实现完成", "已落地", "产品终版", "已裁决")
     )
-    if "设计草案" in plain or ((re.search(r"\bdraft\b", low) or "草案" in plain) and not is_settled):
+    if "设计草案" in lead or ((re.search(r"\bdraft\b", lead_low) or "草案" in lead) and not is_settled):
         return "draft", raw, "L3"
-    if "accepted" in low:
+    if lead_low.startswith("accepted") or "accepted" in lead_low:
         return "Accepted", raw, "L1"
+    if any(k in lead for k in ("已实施", "实现完成", "已落地", "产品终版")):
+        return "implemented", raw, "L1"
+    if "已裁决" in lead:
+        return "decided", raw, "L1"
     if "living" in low:
         return "Living", raw, "L1"
-    if any(k in plain for k in ("已实施", "实现完成", "已落地", "产品终版")):
-        return "implemented", raw, "L1"
-    if "已裁决" in plain:
-        return "decided", raw, "L1"
     return "", raw, "L1"
+
+
+def _doc_preamble(text: str) -> str:
+    """返回首个二级标题（## ）之前的文档导语与头部元数据区（封顶 2000 字符）。"""
+    m = re.search(r"(?m)^##\s+", text)
+    cut = m.start() if m else len(text)
+    return text[: min(cut, 2000)]
 
 
 def _extract_superseded_target(head: str) -> str:
@@ -276,8 +304,14 @@ def _extract_superseded_target(head: str) -> str:
     return target.upper()
 
 
-def _extract_issues(text: str) -> list[str]:
+def _extract_issues(text: str, rel_path: str = "") -> list[str]:
     nums = set(_ISSUE_RE.findall(text)) | set(_ISSUE_URL_RE.findall(text))
+    if rel_path.startswith("docs/notes/"):
+        m_name = _NOTE_NAME_ISSUE_RE.search(os.path.basename(rel_path))
+        if m_name:
+            cand = int(m_name.group(1))
+            if not (2020 <= cand <= 2039):
+                nums.add(m_name.group(1))
     return sorted(nums, key=int)
 
 
@@ -352,14 +386,23 @@ def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -
             tier = "L4" if superseded_by else "L2"
         else:
             doc_type = "operation"
-            tier = "L4" if superseded_by else "L1"
+            preamble = _doc_preamble(text)
+            if _EXPIRED_BLOCKQUOTE_RE.search(preamble):
+                status = "expired"
+                if not superseded_by:
+                    m_rep = _EXPIRED_REPLACEMENT_RE.search(preamble)
+                    if m_rep:
+                        superseded_by = m_rep.group(1).strip()
+                tier = "L4"
+            else:
+                tier = "L4" if superseded_by else "L1"
     elif rel.startswith("docs/design/"):
         doc_type = "design"
         d_status, d_raw, d_tier = _parse_design_status(head)
         status = d_status
         raw_status = d_raw
         if not superseded_by and d_status in ("superseded", "deprecated"):
-            superseded_by = _extract_superseded_target(head)
+            superseded_by = _extract_superseded_target(d_raw) or _extract_superseded_target(head)
         tier = "L4" if superseded_by else d_tier
     elif rel.startswith("docs/development/"):
         doc_type = "development"
@@ -382,7 +425,7 @@ def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -
         doc_type = "doc"
         tier = "L4" if superseded_by else "L1"
 
-    issues = _extract_issues(rel + "\n" + text)
+    issues = _extract_issues(rel + "\n" + text, rel_path=rel)
     m_kw = _KEYWORDS_RE.search(head)
     keywords = m_kw.group(1).strip() if m_kw else ""
     mentioned_paths = sorted(set(_CODE_PATH_RE.findall(text)))
@@ -546,37 +589,39 @@ def load_index(
         return load_index(root=root, use_cache=False)
     results = []
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        _init_cache_db(conn)
-        cached: dict[str, tuple[int, int, str, str]] = {
-            row[0]: (row[1], row[2], row[3], row[4])
-            for row in conn.execute("SELECT path, mtime_ns, size, meta_json, body FROM docs")
-        }
-        to_upsert: list[tuple[str, int, int, str, str]] = []
-        for rel, (fp, mtime_ns, size) in sorted(rel_map.items()):
-            hit = cached.get(rel)
-            if hit and hit[0] == mtime_ns and hit[1] == size:
-                rec = DocRecord(**json.loads(hit[2]))
-                results.append((rec, hit[3]))
-            else:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-                rec = parse_document(rel, text, mtime_ns, size)
-                to_upsert.append((rel, mtime_ns, size, json.dumps(asdict(rec), ensure_ascii=False), text))
-                results.append((rec, text))
-        stale = [p for p in cached if p not in rel_map]
-        if to_upsert or stale:
-            with conn:
-                if stale:
-                    conn.executemany("DELETE FROM docs WHERE path = ?", [(p,) for p in stale])
-                if to_upsert:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO docs(path, mtime_ns, size, meta_json, body) VALUES (?, ?, ?, ?, ?)",
-                        to_upsert,
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            _init_cache_db(conn)
+            cached: dict[str, tuple[int, int, str, str]] = {
+                row[0]: (row[1], row[2], row[3], row[4])
+                for row in conn.execute("SELECT path, mtime_ns, size, meta_json, body FROM docs")
+            }
+            to_upsert: list[tuple[str, int, int, str, str]] = []
+            for rel, (fp, mtime_ns, size) in sorted(rel_map.items()):
+                hit = cached.get(rel)
+                if hit and hit[0] == mtime_ns and hit[1] == size:
+                    rec = DocRecord(**json.loads(hit[2]))
+                    results.append((rec, hit[3]))
+                else:
+                    text = fp.read_text(encoding="utf-8", errors="ignore")
+                    rec = parse_document(rel, text, mtime_ns, size)
+                    to_upsert.append(
+                        (rel, mtime_ns, size, json.dumps(asdict(rec), ensure_ascii=False), text)
                     )
-        conn.close()
+                    results.append((rec, text))
+            stale = [p for p in cached if p not in rel_map]
+            if to_upsert or stale:
+                with conn:
+                    if stale:
+                        conn.executemany("DELETE FROM docs WHERE path = ?", [(p,) for p in stale])
+                    if to_upsert:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO docs(path, mtime_ns, size, meta_json, body) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            to_upsert,
+                        )
         return results
-    except sqlite3.Error:
-        # 缓存异常时透明降级为纯内存扫描，不阻塞检索
+    except (sqlite3.Error, json.JSONDecodeError, TypeError, KeyError, OSError):
+        # 缓存损坏或格式异常时透明降级为纯内存扫描，不阻塞检索
         return load_index(root=root, use_cache=False)
 
 
@@ -626,6 +671,8 @@ def search_docs(
     limit: int = 12,
 ) -> list[SearchHit]:
     """按权威层级、元数据过滤与多词加权打分检索文档（纯函数）。"""
+    if limit <= 0:
+        return []
     allowed_tiers = set(MODE_TIERS[mode])
     if include_archived:
         allowed_tiers.add("L4")
@@ -786,9 +833,14 @@ def build_audit_report(index: list[tuple[DocRecord, str]], root: Path = ROOT) ->
     note_statuses: dict[str, int] = {}
     proposed_notes: list[str] = []
     preview_notes: list[str] = []
+    suspect_l1: list[tuple[str, str]] = []
 
-    for rec, _ in index:
+    for rec, body in index:
         tier_counts[rec.tier] += 1
+        if rec.tier == "L1" and rec.doc_type in ("design", "operation", "development", "prd", "acceptance"):
+            m_stale = _STALE_PHRASE_RE.search(_doc_preamble(body))
+            if m_stale:
+                suspect_l1.append((rec.path, m_stale.group(0)))
         if rec.doc_type == "note" and rec.tier != "L4":
             st = rec.status or "missing"
             note_statuses[st] = note_statuses.get(st, 0) + 1
@@ -826,6 +878,11 @@ def build_audit_report(index: list[tuple[DocRecord, str]], root: Path = ROOT) ->
         lines.append(f"  - Status=proposed 待核销 ({len(proposed_notes)} 份，示例前 5): {', '.join(proposed_notes[:5])}")
     if preview_notes:
         lines.append(f"  - Status=preview  待核销 ({len(preview_notes)} 份，示例前 5): {', '.join(preview_notes[:5])}")
+    if suspect_l1:
+        lines.append("")
+        lines.append(f"L1 导语疑似含过期/取代措辞 ({len(suspect_l1)} 份，人工核查是否应标 L4):")
+        for sp, phrase in suspect_l1[:10]:
+            lines.append(f"  - {sp}（命中: {phrase!r}）")
     return "\n".join(lines)
 
 
@@ -916,11 +973,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-archived", action="store_true", help="包含 L4 归档与已取代文档")
     parser.add_argument("--limit", type=int, default=12, help="最多返回条数（默认 12）")
     parser.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 输出结果")
-    parser.add_argument("--no-cache", action="store_true", help="跳过本地临时目录索引缓存")
+    parser.add_argument("--no-cache", action="store_true", help="跳过用户独占目录（~/.cache/stp-doc-search）索引缓存")
     parser.add_argument("--audit", action="store_true", help="输出全仓文档逻辑分层与健康体检报告")
     parser.add_argument("--self-test", action="store_true", help="运行离线红绿自测")
 
     args = parser.parse_args(argv)
+    if args.limit <= 0:
+        parser.error("--limit 必须为正整数")
     if args.self_test:
         return run_self_test()
 
