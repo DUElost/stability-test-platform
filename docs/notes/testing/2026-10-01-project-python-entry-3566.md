@@ -1,6 +1,6 @@
 # 稳定项目 Python 入口与门禁边界（#3566 / #3516 G3）
 
-Status: proposed
+Status: implemented
 Class: testing
 
 ## Decision

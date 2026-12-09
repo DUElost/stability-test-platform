@@ -1,6 +1,6 @@
 # PlanRun 日志页无法滚动
 
-Status: accepted
+Status: implemented
 Class: bug-fix
 
 ## Decision

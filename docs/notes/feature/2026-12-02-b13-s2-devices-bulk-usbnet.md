@@ -1,6 +1,6 @@
 # B13 S2: `/devices` 批量开关 USB 供网与 Agent 复用保留执行保护
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4212（前置：PR #4328 / B13-S1）

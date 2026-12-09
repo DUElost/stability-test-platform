@@ -1,6 +1,6 @@
 # watcher-summary：无信号平台按 RUNNING 设备展示分桶
 
-Status: preview
+Status: implemented
 Class: feature
 
 ## Decision

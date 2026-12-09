@@ -1,6 +1,6 @@
 # ADR-0021：背景段幽灵 `plan_snapshot…content_sha256` 勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

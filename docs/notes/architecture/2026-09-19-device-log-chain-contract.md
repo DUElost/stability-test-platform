@@ -1,6 +1,6 @@
 # 起草设备日志链路 Living Contract（#2546）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

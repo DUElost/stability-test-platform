@@ -1,6 +1,6 @@
 # B15 U5a 设备归队计数、全树测试异常与挂载候选
 
-Status: proposed
+Status: implemented
 Class: feature
 
 ## Decision

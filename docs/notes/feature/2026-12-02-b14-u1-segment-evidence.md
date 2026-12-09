@@ -1,6 +1,6 @@
 # B14-U1：段身份、持久证据接收与跑次内影子投影
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4310, Refs #4263

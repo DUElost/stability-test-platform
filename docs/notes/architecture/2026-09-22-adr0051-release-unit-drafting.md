@@ -1,7 +1,9 @@
 # ADR-0051 起草——发布单元与内容寻址（2026-09-22）
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：[ADR-0051](../../adr/ADR-0051-release-unit-and-content-addressing.md) 已 Accepted v1.9，Phase 0–4 与 D6/D7 均已落地；正文保留原起草时点快照。
 
 ## Decision
 

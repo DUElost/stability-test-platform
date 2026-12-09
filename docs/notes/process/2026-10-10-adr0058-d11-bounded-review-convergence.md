@@ -1,6 +1,6 @@
 # ADR-0058 v1.4：有界验收与复核收敛（D11，#3649）
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision

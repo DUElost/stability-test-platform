@@ -1,6 +1,6 @@
 # ADR-0039：幽灵 `plan_step.script_sha` 勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

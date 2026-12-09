@@ -1,6 +1,6 @@
 # 内核日志读权限：安全评审材料（#2957）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 > 已按本文 C 方案实施（2026-09-26）：ADR-0037 v0.6 D7 +

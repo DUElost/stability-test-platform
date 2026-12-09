@@ -1,7 +1,9 @@
 # ADR-0038 v0.3 草案——D9 设备面意图（空置/人工清空）（2026-09-22）
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：[ADR-0038](../../adr/ADR-0038-host-retirement-semantics.md) v0.3 D9 已 Accepted 且 #3159 已落地（`Host.emptied_at`）；正文保留原起草时点快照。
 
 ## Decision
 

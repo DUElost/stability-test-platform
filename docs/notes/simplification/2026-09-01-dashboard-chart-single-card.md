@@ -1,6 +1,6 @@
 # 仪表盘：去双层 Card、并掉在线率横条
 
-Status: preview
+Status: implemented
 Class: simplification
 
 ## Decision

@@ -1,6 +1,6 @@
 # ADR-0032 P1 编码落地（Watcher + 归档）
 
-Status: accepted
+Status: implemented
 Class: feature
 
 ## 决定了什么

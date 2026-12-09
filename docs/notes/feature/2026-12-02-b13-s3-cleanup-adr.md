@@ -1,6 +1,6 @@
 # B13 S3: PlanExecute / NetworkSupply UI 清理与 ADR-0066 v2.1 收口
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4212（`issuecomment-7338548399`；前置：`#4328` `B13-S1`、`#4332` `B13-S2`）

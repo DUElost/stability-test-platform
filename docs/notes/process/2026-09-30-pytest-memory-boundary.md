@@ -1,6 +1,6 @@
 # pytest 默认入口内存硬顶（#3547 / #3516 G1）
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision
