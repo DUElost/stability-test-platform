@@ -26,11 +26,13 @@ from backend.services.project_log_profile import (
     DISPATCH_STATUSES,
     STATUS_APPLIED,
     STATUS_NOT_APPLICABLE,
+    VALID_RESOLUTION_SOURCES,
 )
 
-FINGERPRINT_PREFIX = "stp-l1-v2:"
-DOMAIN_SEPARATOR = "stp-plan-confirmation-v2"
-_FINGERPRINT_RE = re.compile(r"^stp-l1-v2:[0-9a-f]{64}$")
+FINGERPRINT_PREFIX = "stp-l1-v3:"
+DOMAIN_SEPARATOR = "stp-plan-confirmation-v3"
+_FINGERPRINT_RE = re.compile(r"^stp-l1-v3:[0-9a-f]{64}$")
+_LEGACY_FINGERPRINT_RE = re.compile(r"^stp-l1-v[12]:[0-9a-f]{64}$")
 
 _PLAN_FIELDS = (
     "id",
@@ -64,6 +66,11 @@ class PlanConfirmationChanged(PlanDispatchError):
 
 def fingerprint_format_ok(value: str) -> bool:
     return bool(_FINGERPRINT_RE.fullmatch(value))
+
+
+def is_legacy_fingerprint_format(value: str) -> bool:
+    """ADR-0067 v1.1 D4.4：识别旧版 ``stp-l1-v1:`` / ``stp-l1-v2:`` 格式指纹。"""
+    return bool(_LEGACY_FINGERPRINT_RE.fullmatch(value))
 
 
 def _utc_text(value: datetime | None) -> str | None:
@@ -110,17 +117,22 @@ def _canonical_project_log_profile(
     plan: Plan,
     project_log_profile: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """ADR-0067 D4.1：纳入确认文档的受控 ``project_log_profile`` 块。
+    """ADR-0067 v1.1 D4.1：纳入确认文档的受控 ``project_log_profile`` 块。
 
-    - 仅允许 6 个派发/预览态（绝不允许 ``pending_devices`` 进入确认指纹）；
+    - 仅允许 5 个派发/预览态（绝不允许 ``pending_devices`` 或 ``skipped_unbound_plan``
+      进入确认指纹）；
+    - 必含 ``status``、``resolution_source``（``plan_bound`` / ``device_derived`` / ``None``）、
+      ``project_id``、``project_key``；
     - ``status == 'applied'`` 时包含 ``log_profile_version`` 与非 ``null`` 规范化
-      ``effective_profile``；
+      ``effective_profile``，且 ``resolution_source`` 必须为 ``plan_bound`` 或
+      ``device_derived``；
     - ``status != 'applied'`` 时 ``log_profile_version`` 置 ``None``、
       ``effective_profile`` 置 ``{}``，避免对未生效的 Plan 产生无关指纹失效。
     """
     if project_log_profile is None:
         return {
             "status": STATUS_NOT_APPLICABLE,
+            "resolution_source": None,
             "project_id": getattr(plan, "project_id", None),
             "project_key": None,
             "log_profile_version": None,
@@ -131,9 +143,20 @@ def _canonical_project_log_profile(
         raise ValueError(
             f"invalid project_log_profile status for confirmation fingerprint: {status!r}"
         )
+    resolution_source = project_log_profile.get("resolution_source")
+    if resolution_source is not None and resolution_source not in VALID_RESOLUTION_SOURCES:
+        raise ValueError(
+            "invalid project_log_profile resolution_source for confirmation "
+            f"fingerprint: {resolution_source!r}"
+        )
     project_id = project_log_profile.get("project_id")
     project_key = project_log_profile.get("project_key")
     if status == STATUS_APPLIED:
+        if resolution_source not in VALID_RESOLUTION_SOURCES:
+            raise ValueError(
+                "applied project_log_profile requires resolution_source in "
+                f"{sorted(VALID_RESOLUTION_SOURCES)}; got {resolution_source!r}"
+            )
         raw_profile = project_log_profile.get("effective_profile") or {}
         effective = {
             str(k): _json_ready(deepcopy(v))
@@ -142,6 +165,7 @@ def _canonical_project_log_profile(
         }
         return {
             "status": STATUS_APPLIED,
+            "resolution_source": resolution_source,
             "project_id": project_id,
             "project_key": project_key,
             "log_profile_version": project_log_profile.get("log_profile_version"),
@@ -149,6 +173,7 @@ def _canonical_project_log_profile(
         }
     return {
         "status": status,
+        "resolution_source": resolution_source,
         "project_id": project_id,
         "project_key": project_key,
         "log_profile_version": None,
@@ -240,9 +265,11 @@ def assert_confirmation_matches(
     presented: str | None,
     project_log_profile: Mapping[str, Any] | None = None,
 ) -> None:
-    """缺省或 NULL 不比较。已携带的指纹必须与本次实际读取对象一致（旧 v1 一律拒）。"""
+    """缺省或 NULL 不比较。已携带的指纹必须与本次实际读取对象一致（旧 v1/v2 一律拒）。"""
     if presented is None:
         return
+    if not fingerprint_format_ok(presented):
+        raise PlanConfirmationChanged()
     expected = confirmation_fingerprint(
         plan, steps, script_metadata, project_log_profile=project_log_profile,
     )

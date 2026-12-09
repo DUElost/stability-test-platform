@@ -23,6 +23,7 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
   const isMismatch = profile.status === 'skipped_device_mismatch';
   const isInactive = profile.status === 'skipped_project_inactive';
   const isApplied = profile.status === 'applied';
+  const isDeviceDerived = profile.resolution_source === 'device_derived';
   const projectLabel = profile.project_key
     ? `${profile.project_key}${profile.log_profile_version != null ? `@v${profile.log_profile_version}` : ''}`
     : null;
@@ -41,6 +42,7 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
     <div
       data-testid={isMismatch ? 'project-log-profile-mismatch' : 'project-log-profile-banner'}
       data-status={profile.status}
+      data-resolution-source={profile.resolution_source ?? ''}
       className={cn(
         'min-w-0 break-words rounded-lg px-3 text-xs',
         compact ? 'py-1.5' : 'py-2',
@@ -48,7 +50,17 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
-        <span>{STATUS_BADGE_LABEL[profile.status] ?? profile.status}</span>
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span>{STATUS_BADGE_LABEL[profile.status] ?? profile.status}</span>
+          {isApplied && profile.resolution_source ? (
+            <span
+              className="rounded border border-info/30 bg-info/15 px-1.5 py-0.5 text-[10px] font-normal"
+              data-testid="project-log-profile-source"
+            >
+              {isDeviceDerived ? '来源：设备推导' : '来源：方案绑定'}
+            </span>
+          ) : null}
+        </span>
         {projectLabel ? (
           <span className="break-all font-mono text-[11px]" data-testid="project-log-profile-authority">
             {projectLabel}
@@ -58,6 +70,7 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
 
       {isApplied ? (
         <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
+          {isDeviceDerived ? '通用方案按设备归属自动推导 · ' : ''}
           生效键：{effectiveKeys.length > 0 ? effectiveKeys.join(', ') : '无'}
           {evaluatedIds.length > 0 ? ` · 校验设备 ${evaluatedIds.length} 台` : ''}
         </p>
@@ -71,35 +84,55 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
 
       {isMismatch ? (
         <div className="mt-1 space-y-0.5 text-[11px]">
-          <p>
-            已安全回退为脚本默认与步骤覆写，不应用 {profile.project_key ?? '绑定项目'} 日志预设：
-            {mismatch ? (
-              <>
-                {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
-                {mismatch.other_project_device_count > 0
-                  ? ` 归属其他项目设备 ${mismatch.other_project_device_count} 台（${mismatch.other_project_keys.join(', ') || '未知'}）`
-                  : ''}
-              </>
-            ) : ' 存在未映射或跨项目设备'}
-          </p>
+          {profile.project_key ? (
+            <p>
+              已安全回退为脚本默认与步骤覆写，不应用 {profile.project_key} 日志预设：
+              {mismatch ? (
+                <>
+                  {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
+                  {mismatch.other_project_device_count > 0
+                    ? ` 归属其他项目设备 ${mismatch.other_project_device_count} 台（${mismatch.other_project_keys.join(', ') || '未知'}）`
+                    : ''}
+                </>
+              ) : ' 存在未映射或跨项目设备'}
+            </p>
+          ) : (
+            <p>
+              通用方案目标设备未唯一归属同一项目，已安全回退为脚本默认与步骤覆写：
+              {mismatch ? (
+                <>
+                  {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
+                  {mismatch.other_project_keys.length > 1
+                    ? ` 涉及多个项目（${mismatch.other_project_keys.join(', ')}，共 ${mismatch.other_project_device_count} 台）`
+                    : mismatch.other_project_keys.length === 1
+                      ? ` 已映射项目 ${mismatch.other_project_keys[0]}（${mismatch.other_project_device_count} 台）`
+                      : ''}
+                </>
+              ) : ' 存在未映射或跨项目设备'}
+            </p>
+          )}
         </div>
       ) : null}
 
       {profile.status === 'skipped_unbound_plan' ? (
         <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
-          Plan 未绑定项目，不从目标设备反推项目预设，沿用脚本默认与步骤覆写。
+          通用方案未绑定项目（静态预估沿用脚本默认与步骤覆写；发起执行时若全部有效目标设备归属同一活跃项目将自动推导应用）。
         </p>
       ) : null}
 
       {isInactive ? (
         <p className="mt-1 text-[11px]">
-          绑定项目非 ACTIVE USER 状态，项目日志预设未生效，已回退为脚本默认与步骤覆写。
+          {isDeviceDerived
+            ? `按设备推导的项目（${profile.project_key ?? '未知'}）非 ACTIVE USER 状态，项目日志预设未生效，已回退为脚本默认与步骤覆写。`
+            : '绑定项目非 ACTIVE USER 状态，项目日志预设未生效，已回退为脚本默认与步骤覆写。'}
         </p>
       ) : null}
 
       {profile.status === 'skipped_empty_profile' ? (
         <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
-          {profile.project_key ?? '绑定项目'} 尚未配置非空日志预设键，沿用脚本默认与步骤覆写。
+          {isDeviceDerived
+            ? `按设备推导的项目 ${profile.project_key ?? ''} 尚未配置非空日志预设键，沿用脚本默认与步骤覆写。`
+            : `${profile.project_key ?? '绑定项目'} 尚未配置非空日志预设键，沿用脚本默认与步骤覆写。`}
         </p>
       ) : null}
 

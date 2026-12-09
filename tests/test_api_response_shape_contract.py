@@ -968,12 +968,18 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "SyncStandardPrestepsDraftResponse",
     ),
     # U1 follow-up：三条 parameter-projection 端点声明 ApiResponse[ParameterProjection]。
-    # 顶层字段与 types.ts 同名 interface 对齐；嵌套类型不在这条对拍面里。
+    # 顶层字段与 types.ts 同名 interface 对齐；ADR-0067 v1.1 同步登记 ProjectLogProfileProjection。
     (
         "backend/api/schemas/plan_parameter_projection.py",
         "ParameterProjection",
         "frontend/src/utils/api/types.ts",
         "ParameterProjection",
+    ),
+    (
+        "backend/api/schemas/plan_parameter_projection.py",
+        "ProjectLogProfileProjection",
+        "frontend/src/utils/api/types.ts",
+        "ProjectLogProfileProjection",
     ),
     # #1520 收官：解析器支持同仓库跨文件基类后，ORMBaseModel 系模型转正
     (

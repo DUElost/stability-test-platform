@@ -32,6 +32,10 @@ ProjectLogProfileStatus = Literal[
     "skipped_device_mismatch",
     "pending_devices",
 ]
+ProjectLogProfileResolutionSource = Literal[
+    "plan_bound",
+    "device_derived",
+]
 
 
 class ProjectLogProfileMismatchSummary(ORMBaseModel):
@@ -42,6 +46,7 @@ class ProjectLogProfileMismatchSummary(ORMBaseModel):
 
 class ProjectLogProfileProjection(ORMBaseModel):
     status: ProjectLogProfileStatus
+    resolution_source: Optional[ProjectLogProfileResolutionSource] = None
     project_id: Optional[int] = None
     project_key: Optional[str] = None
     log_profile_version: Optional[int] = None
