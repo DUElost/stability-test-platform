@@ -41,6 +41,7 @@ from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
+from backend.models.resource_pool import ResourcePool
 from backend.models.script import Script
 from backend.services.ai_assistant.dispatch import execute_dispatch_plan_run
 from backend.services.plan_confirmation import (
@@ -878,6 +879,109 @@ class TestProtocolV3AndAllDispatchEntrypoints:
         )
         assert drift_resp.status_code == 409, drift_resp.text
         assert drift_resp.json()["detail"]["code"] == "PLAN_CONFIRMATION_CHANGED"
+
+    def test_legacy_v1_and_v2_return_409_even_after_selected_wifi_pool_disabled(
+        self, client, auth_headers, db_session,
+    ):
+        """PR #4423 第 1 轮复核阻断项回归（ADR-0067 D4.4 / §5 反例 14）：
+        使用有效 WiFi 池预览（200）后停用该池，再以相同设备与池 ID 提交合法格式的
+        stp-l1-v1: 或 stp-l1-v2: 令牌，必须仍返回 409 PLAN_CONFIRMATION_CHANGED（零落库）
+        以触发前端清空旧预览；而携带有效 v3 令牌或不带令牌时仍返回 400 拒绝停用池。
+        """
+        proj = _make_project(
+            db_session, "u3-pool-a", log_profile={"aee_mode": "3"}, version=1,
+        )
+        _bind_rule(db_session, proj, "POOL_MA")
+        dev = _make_device(db_session, "h-pool", "SN-POOL-1", model="POOL_MA")
+        plan = _make_plan(db_session, "u3-pool-plan", project_id=None)
+        wifi_script = (
+            db_session.query(Script)
+            .filter_by(name="connect_wifi", version="1.0.0")
+            .one_or_none()
+        )
+        if wifi_script is None:
+            wifi_script = Script(
+                name="connect_wifi",
+                display_name="connect_wifi",
+                category="device",
+                script_type="python",
+                version="1.0.0",
+                nfs_path="/opt/stability-test-agent/agent/scripts/connect_wifi/v1.0.0/connect_wifi.py",
+                content_sha256="11223344" * 8,
+                param_schema={},
+                default_params={},
+                is_active=True,
+            )
+            db_session.add(wifi_script)
+            db_session.flush()
+        db_session.add(
+            PlanStep(
+                plan_id=plan.id,
+                step_key="connect_wifi",
+                script_name="connect_wifi",
+                script_version="1.0.0",
+                stage="init",
+                sort_order=1,
+                params={},
+                enabled=True,
+            )
+        )
+        pool = ResourcePool(
+            name="u3-wifi-pool",
+            resource_type="wifi",
+            config={"ssid": "LabWiFi", "password": "secret", "egress": "direct"},
+            max_concurrent_devices=10,
+            is_active=True,
+        )
+        db_session.add(pool)
+        db_session.commit()
+
+        # 1) 有效 WiFi 池预览成功（200）并拿到 v3 指纹
+        prev = client.post(
+            f"/api/v1/plans/{plan.id}/run/preview",
+            headers=auth_headers,
+            json={"device_ids": [dev.id], "wifi_pool_id": pool.id},
+        )
+        assert prev.status_code == 200, prev.text
+        v3_token = prev.json()["data"]["confirmation_fingerprint"]
+        assert v3_token.startswith("stp-l1-v3:")
+
+        # 2) 停用同一资源池
+        pool.is_active = False
+        db_session.commit()
+
+        before_runs = db_session.query(PlanRun).count()
+        # 3) 提交格式合法的旧 v1 / v2（覆盖 wifi_pool_id 与 network_pool_id）必须返回 409 而非 400
+        for legacy in ("stp-l1-v1:" + "a" * 64, "stp-l1-v2:" + "b" * 64):
+            for key in ("wifi_pool_id", "network_pool_id"):
+                resp = client.post(
+                    f"/api/v1/plans/{plan.id}/run",
+                    headers=auth_headers,
+                    json={
+                        "device_ids": [dev.id],
+                        key: pool.id,
+                        "confirmation_fingerprint": legacy,
+                    },
+                )
+                assert resp.status_code == 409, resp.text
+                assert resp.json()["detail"] == {
+                    "code": "PLAN_CONFIRMATION_CHANGED",
+                    "message": "计划配置已变化，请重新预览并确认",
+                }
+        assert db_session.query(PlanRun).count() == before_runs
+
+        # 4) 原有停用池守卫不受破坏：携带 v3 令牌或不带令牌均返回 400
+        for token in (v3_token, None):
+            payload: dict = {"device_ids": [dev.id], "wifi_pool_id": pool.id}
+            if token is not None:
+                payload["confirmation_fingerprint"] = token
+            resp_disabled = client.post(
+                f"/api/v1/plans/{plan.id}/run",
+                headers=auth_headers,
+                json=payload,
+            )
+            assert resp_disabled.status_code == 400, resp_disabled.text
+        assert db_session.query(PlanRun).count() == before_runs
 
     def test_all_entrypoints_schedule_chain_ai_and_b15_child_resolve_independently(
         self, db_session,

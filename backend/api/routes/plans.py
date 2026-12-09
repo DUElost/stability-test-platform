@@ -1909,6 +1909,20 @@ def run_plan(
     ``prepare_plan_run`` creates a ``QUEUED`` PlanRun; the admission pump
     verifies, syncs, and materialises jobs asynchronously.
     """
+    # ADR-0067 v1.1 D4.4：升级窗口内携带旧 stp-l1-v1 / stp-l1-v2 指纹一律返回
+    # 409 PLAN_CONFIRMATION_CHANGED（先于易变资源池/准入校验，确保前端清空旧预览
+    # 并触发重新预览获取 v3 指纹，零 DB 写入）。
+    if (
+        payload.confirmation_fingerprint is not None
+        and is_legacy_fingerprint_format(payload.confirmation_fingerprint)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PLAN_CONFIRMATION_CHANGED",
+                "message": "计划配置已变化，请重新预览并确认",
+            },
+        )
     run_context: dict = {"dispatch_state": initial_dispatch_state()}
     if payload.note:
         run_context["note"] = payload.note
@@ -1935,13 +1949,6 @@ def run_plan(
             run_context["wifi_pool_id"] = pool_id
 
     try:
-        # ADR-0067 v1.1 D4.4：升级窗口内携带旧 stp-l1-v1 / stp-l1-v2 指纹一律返回
-        # 409 PLAN_CONFIRMATION_CHANGED，触发前端重新预览获取 v3 指纹，零 DB 写入。
-        if (
-            payload.confirmation_fingerprint is not None
-            and is_legacy_fingerprint_format(payload.confirmation_fingerprint)
-        ):
-            raise PlanConfirmationChanged()
         # B12-U11：HTTP 接线钉子——与 preview 对称显式调用；prepare 内亦挂同一闸。
         assert_atomic_protection_gate(db, plan_id, list(payload.device_ids))
         pr = prepare_plan_run(
