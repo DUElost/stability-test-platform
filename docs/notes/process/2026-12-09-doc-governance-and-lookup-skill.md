@@ -1,0 +1,43 @@
+# 文档治理：无价值文件清理、导航索引预算与逻辑分层检索 Skill
+
+Status: implemented
+Class: process
+
+检索词：文档治理、文档膨胀、DOC-MAP、adr README、S6 预算、doc_search、doc-lookup、逻辑分层、检索 skill。
+
+## Decision
+
+针对仓库 `docs/` 文件数膨胀（2,146 文件）、导航索引演变为巨型编年史（`docs/adr/README.md` 80.4 KB、`docs/DOC-MAP.md` 39.0 KB）导致 AI 会话上下文浪费与检索迷失的问题，实施四步非破坏性治理（保留全部有效 bugfix 追溯与 `docs/reviews/` 历史代码快照，不做一刀切物理冷热搬迁）：
+
+1. **清理确认的无价值文件与一次性二进制证据包**：
+   - 删除纯工作站桌面端无关事故 `docs/operations/incident-2026-11-30-chatgpt-desktop-new-chat-hang.md` 并同步清理 `docs/operations/README.md`；
+   - 删除 0 引用孤儿静态原型目录（`docs/design/plan-execute-ux-preview/`、`docs/reviews/mockups/2026-08-28-ai-assistant/`）与行政申报书（`docs/archive/innovation-project-*`）；
+   - 删除已完结 PR 的一次性二进制验收截图与日志目录（`docs/notes/feature/evidence/pr3705-r1-*`、`docs/notes/feature/2026-10-20-b6-u6-browser-evidence/`），保留对应验收 Note 正文并更新链接说明，确保 S2 门禁全绿。
+2. **导航索引去编年史化与 S6 硬预算门禁**：
+   - 瘦身 `docs/adr/README.md`（80.4 KB → 19.7 KB）与 `docs/DOC-MAP.md`（39.0 KB → 5.4 KB）：索引只保留当前状态、规范位版本号与一句话要点，历史版本演进留在各 ADR 正文与 git 历史；
+   - 在 `tools/dev/check_governance_surface.py` S6 中纳入 `docs/DOC-MAP.md`、`docs/adr/README.md`、`docs/README.md` 体积预算，并新增 `check_index_row_budget()`（单行上限 420 bytes）与红绿双向自测。
+3. **建立零外部依赖的逻辑分层检索引擎 `tools/dev/doc_search.py`**：
+   - 纯 Python stdlib + 系统临时目录 SQLite 增量缓存（不污染工作树），自动解析全仓 Markdown 建立 L1（现行权威）/ L2（变更与事故追溯）/ L3（历史快照与评审）/ L4（归档与已取代）四层视图；
+   - 支持 `current` / `trace` / `review` / `all` 四模式检索、`--class`/`--issue`/`--file`/`--since`/`--status`/`--include-archived` 过滤、多层级均衡配额、`--audit` 体检与 `--self-test` 自测，配套单元测试 `tests/test_doc_search.py`。
+4. **落地专用检索 Skill `.claude/skills/doc-lookup/SKILL.md`**：
+   - 经 `.agents/skills` 软链共享给多 Harness，规范“先定意图选模式 → 先看卡片再精读 → L2/L3 结论须回源码核验 → 写前查重防碎片”的检索闭环；文案按 `docs/development/writing-conventions.md`（ADR-0059）编写并自查。
+
+## Alternatives
+
+- **方案 A：将 `docs/notes/` 与 `docs/reviews/` 剥离至外部 Obsidian + MCP Server** — 放弃。对于“控制文档膨胀与防 AI 迷失”核心痛点，外迁无法解决源头索引老化，且会引入多 Harness/云端 M2/CI 盲区与 MCP 漏检风险（违反 `harness-adapters.md` 本地配置不得成为唯一来源的原则）。
+- **方案 B：强行物理切分热区与冷区、整体迁出 `docs/notes/` 与 `docs/reviews/`** — 放弃。用户明确需要保留 bugfix 追溯与历史代码状态快照原地可查，仅清理对项目无价值的文件；采用逻辑分层检索引擎可零断链达成同样降噪效果。
+- **方案 C：使用 SQLite FTS5 默认 `unicode61` 做全文检索** — 放弃。`unicode61` 不对中文做子串分词，会导致中文检索召回率严重下降；改为临时目录缓存元数据与正文 + 纯 Python 多词加权子串匹配，实测全仓 2,071 篇热查询 ~0.13s 且中英文/代码路径召回稳定。
+
+## Verification
+
+- `python tools/dev/check_governance_surface.py --self-test`（通过）与 `--check --base origin/main`（S1–S15、S5x 全绿）
+- `python tools/dev/doc_search.py --self-test`（通过）与 `--audit`（2,071 篇逻辑分层统计与索引占用率正常）
+- `python scripts/run_pytest.py tests/test_doc_search.py tests/test_governance_m7_board_3205.py tests/test_memory_lint.py tests/test_removed_env_keys.py tests/test_alert_count_claims_are_live.py -q`（72 passed）
+- `python scripts/run_pytest.py tests/test_source_scan_anchor_ratchet.py tests/test_offline_subset_guard.py -q`（17 passed）
+- `ruff check backend/ tools/ scripts/ tests/`、`python -m compileall -q backend/ tools/ scripts/ tests/`、`check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_transitions.py`、`collapse-blank-pollution.py --check`（全部通过；注：本隔离 worktree 未安装 `frontend/node_modules`，`eslint`/`tsc`/`knip` 交由 PR required CI 核验）
+
+## Revisit
+
+- `docs/notes/` 当前仍有 51 份 `Status: proposed` 与 11 份 `Status: preview` 待按真实合入状态核销（可通过 `doc_search.py --audit` 跟踪），后续可在独立清理单中逐批校准。
+- 若未来 `docs/adr/` 数量增长超过 120 篇触及 `docs/adr/README.md` 的 240 行 / 32 KB S6 预算，届时按实际 ADR 规模同步调参，不得放宽单行 420 bytes 编年史上限。
+- 若后续需要承接含真实内网 IP/主机清单/个人运维笔记的私有知识库，可再独立评估外置私有 Vault，不与本仓公开文档混用。
