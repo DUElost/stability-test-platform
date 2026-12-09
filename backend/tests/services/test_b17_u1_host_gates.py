@@ -21,10 +21,15 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -58,6 +63,7 @@ from backend.services.errors import Conflict
 from backend.services.network_return import request_manual_network_release_sync
 from backend.services.host_maintenance import (
     HostMaintenanceConflict,
+    _build_remote_readonly_probe_cmd,
     acquire_maintenance_window,
     in_maintenance_window,
     reconcile_orphan_maintenance_window,
@@ -68,6 +74,7 @@ from backend.services.host_upgrade_gate import (
     HostHasActiveManualNetworkSessionError,
     begin_host_upgrade,
     end_host_upgrade,
+    session_factory_for_db,
     wrap_runconsole_with_upgrade_gate,
 )
 from backend.services.network_supply import (
@@ -1313,3 +1320,551 @@ def test_install_and_flash_prereqs_status_reflect_gate_release_failure(
             assert st_fp["console_run_id"] == fp_id
             assert st_fp["status"] == "failed"
             assert st_fp["console_status"] == "FAILED"
+
+
+# ── 6. #4392 v1.2 §3 U1 有限反例 ①–⑤ ──────────────────────────────────────────
+
+
+def test_session_factory_for_db_handles_fake_db_without_get_bind(monkeypatch):
+    """#4392 v1.2 §3 反例 ①：无 get_bind 的替身安全回退到当前 database.SessionLocal。"""
+    import backend.core.database as core_db
+
+    sentinel = object()
+    monkeypatch.setattr(core_db, "SessionLocal", lambda: sentinel)
+
+    class _FakeDB:
+        pass
+
+    factory = session_factory_for_db(_FakeDB())  # type: ignore[arg-type]
+    assert factory() is sentinel
+
+
+def test_sync_hot_update_entries_fail_closed_on_lease_lost(
+    db_session, client, admin_headers, sample_host, monkeypatch
+):
+    """#4392 v1.2 §3 反例 ②：三同步入口确认失锁（lease_lost=True）禁报 200/ok=true/0。"""
+    import types
+    import backend.api.routes.hosts as hosts_route
+    import backend.scripts.batch_hot_update as bhu
+    import backend.services.host_maintenance as hm
+    import backend.services.host_upgrade_gate as hug
+    import backend.services.precheck.sync as precheck_sync
+    from backend.services.artifact_digest import ConvergencePlan
+
+    hid = sample_host.id
+    sample_host.status = HostStatus.ONLINE.value
+    sample_host.ip = "10.217.99.55"
+    sample_host.ssh_port = 22
+    sample_host.ssh_password = "pw"
+    sample_host.ssh_user = "android"
+    db_session.commit()
+
+    monkeypatch.setenv("STP_HOST_MAINTENANCE_TTL_SECONDS", "1")
+    fake_creds = (
+        types.SimpleNamespace(user="android", password="pw", key_path="", known_hosts_path=""),
+        False,
+    )
+    desired_plan = ConvergencePlan(
+        code_digest="sha256:" + "c" * 64,
+        code_drift=True,
+        converged=False,
+        no_op_result=None,
+    )
+
+    real_session_factory = hug.session_factory_for_db
+    fail_renew_flag = {"fail": True}
+
+    def _flaky_factory(db):
+        base = real_session_factory(db)
+
+        def _make():
+            if fail_renew_flag["fail"]:
+                raise RuntimeError("transient renew db error")
+            return base()
+
+        return _make
+
+    monkeypatch.setattr(hug, "session_factory_for_db", _flaky_factory)
+
+    def _steal_window_and_wait_lease_lost(**_kwargs):
+        # 让初始 1s TTL 过期（此时 renew 暂败），由第二 PG 会话接管窗口，随后恢复 renew 让 keeper 确认 lease_lost=True
+        time.sleep(1.25)
+        with SessionLocal() as contender:
+            assert acquire_maintenance_window(
+                contender, hid, "contender-steal", ttl_seconds=60,
+            )
+        fail_renew_flag["fail"] = False
+        time.sleep(0.9)
+        return {"ok": True, "message": "remote finished after lease lost", "converged": False}
+
+    def _reset_window():
+        with SessionLocal() as s:
+            h = s.get(Host, hid)
+            h.maintenance_holder = ""
+            h.maintenance_until = None
+            s.commit()
+
+    # 1) POST /api/v1/hosts/{id}/hot-update?force=true -> 必须返回 409/502（禁 200/ok=true）
+    _reset_window()
+    fail_renew_flag["fail"] = True
+    monkeypatch.setattr(hosts_route, "resolve_host_ssh_credentials", lambda *_a, **_kw: fake_creds)
+    monkeypatch.setattr(hosts_route, "execute_hot_update", _steal_window_and_wait_lease_lost)
+    resp = client.post(f"/api/v1/hosts/{hid}/hot-update?force=true", headers=admin_headers)
+    assert resp.status_code in (409, 502), f"lost lease must not return 200: {resp.status_code} {resp.text}"
+
+    # 2) precheck/sync.py -> 必须返回 False
+    _reset_window()
+    fail_renew_flag["fail"] = True
+    monkeypatch.setattr(precheck_sync, "resolve_host_ssh_credentials", lambda *_a, **_kw: fake_creds)
+    monkeypatch.setattr(precheck_sync, "execute_hot_update", _steal_window_and_wait_lease_lost)
+    ok, err = sync_host_via_hot_update(hid, db_session)
+    assert ok is False, f"precheck/sync must fail on lease_lost, got ok={ok} err={err}"
+    assert err and "lease_lost" in err
+
+    # 3) batch_hot_update.py --direct -> 必须返回非零退出码
+    _reset_window()
+    fail_renew_flag["fail"] = True
+    monkeypatch.setattr("backend.core.ssh_security.resolve_host_ssh_credentials", lambda *_a, **_kw: fake_creds)
+    monkeypatch.setattr("backend.services.host_updater.execute_hot_update", _steal_window_and_wait_lease_lost)
+    monkeypatch.setattr("backend.services.host_updater._build_tarball", lambda **_kw: b"tar")
+    monkeypatch.setattr("backend.services.artifact_digest.plan_convergence", lambda *_a, **_kw: desired_plan)
+    rc_direct = bhu._hot_update_direct(include_active=True, abort_running_jobs=False, force=True)
+    assert rc_direct != 0, "batch_hot_update --direct must exit non-zero on lease_lost"
+    _reset_window()
+    # Keep hm reference used cleanly
+    assert hm.in_maintenance_window(None) is False
+
+
+def test_keeper_limit_slow_cleanup_past_15s_grace_holds_lock_and_fails(
+    db_session, sample_host, tmp_path
+):
+    """#4392 v1.2 §3 反例 ②：keeper 达上限且慢清理超 15s 交接宽限仍锁窗并终态 FAILED。"""
+    hid = sample_host.id
+    assert acquire_maintenance_window(db_session, hid, "limit-15s-holder", ttl_seconds=1)
+    rc = RunConsole().configure(log_root=str(tmp_path))
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
+    limit_hit = threading.Event()
+
+    def _slow_cleanup(_run):
+        cleanup_entered.set()
+        cleanup_release.wait(timeout=25.0)
+
+    wrapped, _ = wrap_runconsole_with_upgrade_gate(
+        hid,
+        "limit-15s-holder",
+        _slow_cleanup,
+        session_factory=SessionLocal,
+        ttl_seconds=1,
+        interval_seconds=0.1,
+        max_duration_seconds=0.2,
+        on_limit=limit_hit.set,
+    )
+    run = rc_module.ConsoleRun("lim-15s-run", "lim-15s-key", "lim-15s", on_complete=wrapped)
+    run._proc = object()
+    rc._runs[run.run_id] = run
+
+    fin = threading.Thread(target=rc._finalize, args=(run, 0))
+    fin.start()
+    try:
+        assert cleanup_entered.wait(timeout=3.0)
+        assert limit_hit.wait(timeout=3.0)
+        # 跨越完整 15s 交接宽限（16.0s），期间 keeper 必须继续保活，竞争者持续被拒
+        time.sleep(16.0)
+        assert rc.status(run.run_id)["status"] == "RUNNING"
+        with SessionLocal() as contender:
+            assert not acquire_maintenance_window(
+                contender, hid, "intruder-after-15s", verify_stale_holder=True,
+            ), "maintenance window must remain locked past 15s handoff grace during cleanup"
+    finally:
+        cleanup_release.set()
+        fin.join(timeout=5.0)
+
+    assert rc.status(run.run_id)["status"] == "FAILED"
+    assert run.to_status()["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("policy_stage", [None, "ready", "in_progress", "pending_verify"])
+def test_orphan_takeover_and_reconcile_verify_all_policy_states_via_ssh_kwarg(
+    db_session, client, sample_host, monkeypatch, policy_stage
+):
+    """#4392 v1.2 §3 反例 ③：缺行/ready/in_progress/pending_verify 过期 holder 走门禁均经 create_ssh_client(hostname=...) 只读核验。"""
+    import types
+    import backend.services.host_maintenance as hm
+
+    hid = sample_host.id
+    sample_host.ip = "10.217.88.42"
+    sample_host.ssh_port = 22
+    db_session.query(HostCapabilityPolicy).filter(
+        HostCapabilityPolicy.host_id == hid
+    ).delete()
+    if policy_stage is not None:
+        db_session.add(
+            HostCapabilityPolicy(
+                host_id=hid,
+                capability_id="usb_net",
+                target_state="enabled",
+                convergence_stage=policy_stage,
+            )
+        )
+    sample_host.maintenance_until = datetime.now(timezone.utc) - timedelta(seconds=5)
+    sample_host.maintenance_holder = "stale-orphan-holder"
+    db_session.commit()
+
+    monkeypatch.setattr(
+        hm,
+        "resolve_host_ssh_credentials",
+        lambda _row, inventory_lookup=None: (
+            types.SimpleNamespace(user="android", password="secret", key_path="", known_hosts_path=""),
+            False,
+        ),
+    )
+
+    ssh_calls: list[dict] = []
+    probe_rc = {"rc": 2}
+
+    class _FakeChannel:
+        def recv_exit_status(self) -> int:
+            return probe_rc["rc"]
+
+    class _FakeStdout:
+        channel = _FakeChannel()
+
+    class _FakeSshClient:
+        def exec_command(self, cmd: str, timeout: int = 5):
+            ssh_calls[-1]["cmd"] = cmd
+            return None, _FakeStdout(), None
+
+        def close(self) -> None:
+            return None
+
+    # 严格复刻 backend/core/ssh_security.py:319 的仅限关键字 hostname 签名
+    def _strict_create_ssh_client(
+        *,
+        hostname: str,
+        port: int,
+        username: str,
+        password: str = "",
+        key_path: str = "",
+        known_hosts_path: str = "",
+        timeout: int = 30,
+    ):
+        ssh_calls.append({"hostname": hostname, "port": port, "username": username})
+        return _FakeSshClient()
+
+    monkeypatch.setattr(hm, "create_ssh_client", _strict_create_ssh_client)
+
+    # 1) 远端未证实干净（rc=2）→ 真实 Agent 门禁 API 必须返回 409、调用 SSH 1 次、保留旧 holder
+    resp_blocked = client.post(
+        f"/api/v1/agent/hosts/{hid}/upgrade-gate",
+        json={"holder": "new-contender"},
+        headers={"X-Agent-Secret": get_agent_secret()},
+    )
+    assert resp_blocked.status_code == 409, resp_blocked.text
+    assert len(ssh_calls) == 1
+    assert ssh_calls[0]["hostname"] == sample_host.ip
+    assert "usbnet-sessions.json" in ssh_calls[0]["cmd"]
+    db_session.expire_all()
+    refreshed = db_session.get(Host, hid)
+    assert refreshed.maintenance_holder == "stale-orphan-holder"
+    if policy_stage == "in_progress":
+        pol = db_session.query(HostCapabilityPolicy).filter_by(host_id=hid, capability_id="usb_net").first()
+        assert pol is not None and pol.convergence_stage == "pending_verify"
+
+    # 2) reconcile_orphan_maintenance_window 在未证实干净前同样拒绝释锁
+    assert reconcile_orphan_maintenance_window(db_session, hid, "stale-orphan-holder") is False
+    assert len(ssh_calls) == 2
+    db_session.expire_all()
+    assert db_session.get(Host, hid).maintenance_holder == "stale-orphan-holder"
+
+    # 3) 远端证实干净（rc=0）→ 放行接管返回 200，换为新 holder
+    probe_rc["rc"] = 0
+    resp_ok = client.post(
+        f"/api/v1/agent/hosts/{hid}/upgrade-gate",
+        json={"holder": "verified-successor"},
+        headers={"X-Agent-Secret": get_agent_secret()},
+    )
+    assert resp_ok.status_code == 200, resp_ok.text
+    assert len(ssh_calls) == 3
+    db_session.expire_all()
+    assert db_session.get(Host, hid).maintenance_holder == "verified-successor"
+    if policy_stage in ("in_progress", "pending_verify"):
+        pol = db_session.query(HostCapabilityPolicy).filter_by(host_id=hid, capability_id="usb_net").first()
+        assert pol is not None and pol.convergence_stage == "failed"
+
+    # 4) reconcile_orphan_maintenance_window 在远端证实干净时正常释放
+    assert reconcile_orphan_maintenance_window(db_session, hid, "verified-successor") is True
+    assert len(ssh_calls) == 4
+    db_session.expire_all()
+    assert db_session.get(Host, hid).maintenance_holder == ""
+
+
+def test_remote_readonly_probe_cmd_detects_usbnet_ledger_paths_and_priv_status(tmp_path):
+    """#4392 v1.2 §3 反例 ③：直接执行远端只读命令，按 usb_net_manager.py:47-57 优先级识别 UsbNetLedger 与 usbnet-status。"""
+    repo_root = Path(__file__).resolve().parents[3]
+    probe_cmd = _build_remote_readonly_probe_cmd()
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("STP_USB_NET_LEDGER_PATH", "STP_AGENT_STATE_DB", "AGENT_INSTALL_DIR", "STP_USB_NET_PRIV_BIN")
+    }
+    base_env["PYTHONPATH"] = str(repo_root)
+
+    def _write_or_remove_via_agent_ledger(env: dict[str, str], *, remove: bool) -> None:
+        code = (
+            "from backend.agent.usb_net_manager import UsbNetLedger; "
+            "lg = UsbNetLedger(); "
+            + (
+                "lg.remove_entry(9001)"
+                if remove
+                else "lg.register_provisioning(session_id=9001, generation=1, serial='SN-PROBE', usb_devpath='1-1.2')"
+            )
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    # 三个优先级配置路径：显式 STP_USB_NET_LEDGER_PATH / STP_AGENT_STATE_DB 同目录 / AGENT_INSTALL_DIR
+    scenarios = [
+        {"STP_USB_NET_LEDGER_PATH": str(tmp_path / "explicit" / "custom-ledger.json")},
+        {"STP_AGENT_STATE_DB": str(tmp_path / "statedb" / "agent.db")},
+        {"AGENT_INSTALL_DIR": str(tmp_path / "install_dir")},
+    ]
+    for extra_env in scenarios:
+        env = dict(base_env, **extra_env, STP_USB_NET_PRIV_BIN=str(tmp_path / "no-priv-bin"))
+        _write_or_remove_via_agent_ledger(env, remove=False)
+        busy = subprocess.run(["/bin/sh", "-c", probe_cmd], env=env, capture_output=True, text=True)
+        assert busy.returncode != 0, f"PROVISIONING ledger must block probe for {extra_env}"
+
+        _write_or_remove_via_agent_ledger(env, remove=True)
+        clean = subprocess.run(["/bin/sh", "-c", probe_cmd], env=env, capture_output=True, text=True)
+        assert clean.returncode == 0, f"clean ledger must pass probe for {extra_env}: {clean.stderr}"
+
+    # 验证 usbnet-status 可用且存在 active_bindings 时 fail-closed
+    fake_priv = tmp_path / "fake-stp-agent-priv"
+    fake_priv.write_text(
+        "#!/bin/sh\n"
+        "echo '{\"usbnet_enabled\": true, \"active_bindings\": [{\"serial\": \"SN-LIVE\"}]}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_priv.chmod(0o755)
+    # 构造无需 sudo 的探针环境：若非 root，则直接测试 wrapper 脚本本身或通过 PATH 中的假 sudo 透传
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_sudo = fake_bin_dir / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+    priv_env = dict(
+        base_env,
+        STP_USB_NET_LEDGER_PATH=str(tmp_path / "empty-ledger.json"),
+        STP_USB_NET_PRIV_BIN=str(fake_priv),
+        PATH=f"{fake_bin_dir}:{base_env.get('PATH', '/usr/bin:/bin')}",
+    )
+    busy_priv = subprocess.run(["/bin/sh", "-c", probe_cmd], env=priv_env, capture_output=True, text=True)
+    assert busy_priv.returncode != 0, "non-empty usbnet-status active_bindings must fail-closed"
+
+    fake_priv.write_text(
+        "#!/bin/sh\n"
+        "echo '{\"usbnet_enabled\": true, \"active_bindings\": []}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    clean_priv = subprocess.run(["/bin/sh", "-c", probe_cmd], env=priv_env, capture_output=True, text=True)
+    assert clean_priv.returncode == 0, clean_priv.stderr
+
+
+def test_run_console_shutdown_keeps_real_redis_run_key_across_30s_ttl(tmp_path, monkeypatch):
+    """#4392 v1.2 §3 反例 ④：独立 Redis 30s TTL 下 shutdown() 超有限 join 不停 ticker，跨 TTL 仍占 run_key 至清理完成。"""
+    redis_bin = shutil.which("redis-server")
+    if not redis_bin:
+        pytest.skip("redis-server unavailable")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    redis_proc = subprocess.Popen(
+        [
+            redis_bin,
+            "--port", str(port),
+            "--bind", "127.0.0.1",
+            "--save", "",
+            "--appendonly", "no",
+            "--loglevel", "warning",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    console_registry = rc_module._console_registry
+    RunConsole._reset_for_tests()
+    console_registry.reset_console_registry_for_tests()
+
+    # 等待独立 Redis 就绪
+    for _ in range(40):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        redis_proc.terminate()
+        pytest.fail("isolated redis-server failed to start")
+
+    monkeypatch.delenv("TESTING", raising=False)
+    monkeypatch.setenv("STP_CONSOLE_REGISTRY", "1")
+    monkeypatch.setenv("STP_CONSOLE_REGISTRY_TTL_SECONDS", "30")
+    monkeypatch.setenv("STP_CONSOLE_CONTROL_TICK_SECONDS", "0.5")
+    console_registry.configure_console_registry(f"redis://127.0.0.1:{port}/0")
+
+    entered = threading.Event()
+    allow_exit = threading.Event()
+
+    def _long_cleanup(_run):
+        entered.set()
+        allow_exit.wait(timeout=45.0)
+
+    try:
+        rc = RunConsole.instance().configure(log_root=str(tmp_path), cancel_grace_seconds=0.5)
+        rid = rc.start(
+            run_key="shutdown-redis-30s-key",
+            cmd=[sys.executable, "-c", "print('child-done')"],
+            label="sd-redis-30s",
+            on_complete=_long_cleanup,
+        )
+        assert entered.wait(timeout=5.0)
+
+        # shutdown() 有限 join 超时返回后不得停止 registry ticker 或释放 run_key
+        rc.shutdown()
+        assert not rc._registry_ticker_stop.is_set(), "shutdown must NOT stop registry ticker while cleanup pending"
+        assert rc.status(rid)["status"] == "RUNNING"
+
+        # 跨越完整 30s TTL（共等 32s），竞争者全程不得抢占同一 run_key
+        deadline = time.monotonic() + 32.0
+        while time.monotonic() < deadline:
+            with pytest.raises(console_registry.ConsoleRunKeyBusy):
+                console_registry.acquire_run_key("shutdown-redis-30s-key", run_id="contender-run")
+            assert rc.status(rid)["status"] == "RUNNING"
+            time.sleep(2.0)
+
+        # 放行清理完成后，run_key 释放、状态终态、延迟存活的 ticker 自行停止
+        allow_exit.set()
+        rc._runs[rid]._thread.join(timeout=5.0)
+        assert rc.status(rid)["status"] == "CANCELED"
+        assert rc._registry_ticker_stop.is_set()
+        console_registry.acquire_run_key("shutdown-redis-30s-key", run_id="post-cleanup-owner")
+        console_registry.release_run_key("shutdown-redis-30s-key", run_id="post-cleanup-owner")
+    finally:
+        allow_exit.set()
+        RunConsole._reset_for_tests()
+        console_registry.shutdown_console_registry()
+        console_registry.reset_console_registry_for_tests()
+        redis_proc.terminate()
+        try:
+            redis_proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            redis_proc.kill()
+
+
+def test_cleanup_cancel_consistency_across_runconsole_install_and_flash_status(
+    db_session, client, admin_headers, sample_host, monkeypatch, tmp_path
+):
+    """#4392 v1.2 §3 反例 ④：清理期 cancel() 使 RunConsole 与 install/status、flash-prereqs/status 同报 CANCELED/canceled（释锁失败同报 FAILED/failed）。"""
+    from backend.services import agent_installer, flash_prereqs
+
+    hid = sample_host.id
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    monkeypatch.setenv("STP_AGENT_INSTALL_API_URL", "http://127.0.0.1:8000")
+
+    def _run_case(*, endpoint: str, status_endpoint: str, prepare_target, prepare_name: str, fail_release: bool):
+        entered = threading.Event()
+        allow_finish = threading.Event()
+
+        def _blocking_cleanup():
+            entered.set()
+            allow_finish.wait(timeout=5.0)
+
+        def _fake_prepare(_hid, install_options=None):
+            return {
+                "ok": True,
+                "cmd": [sys.executable, "-c", "print('ok')"],
+                "cwd": str(tmp_path),
+                "env": {},
+                "cleanup": _blocking_cleanup,
+                "cmd_line": f"cleanup-cancel-{endpoint}",
+            }
+
+        monkeypatch.setattr(prepare_target, prepare_name, _fake_prepare)
+        with SessionLocal() as s:
+            h = s.get(Host, hid)
+            h.maintenance_holder = ""
+            h.maintenance_until = None
+            s.commit()
+
+        release_patch = (
+            patch("backend.services.host_upgrade_gate.end_host_upgrade", side_effect=RuntimeError("release db err"))
+            if fail_release
+            else patch("backend.services.host_upgrade_gate.end_host_upgrade", wraps=end_host_upgrade)
+        )
+        with patch("shutil.which", return_value="/usr/bin/ansible-playbook"), release_patch:
+            r = client.post(endpoint, headers=admin_headers)
+            assert r.status_code == 200, r.text
+            run_id = r.json()["console_run_id"]
+            assert entered.wait(timeout=3.0)
+            assert rc.cancel(run_id, wait=False) is True
+            assert rc.status(run_id)["status"] == "RUNNING"
+            allow_finish.set()
+            rc._runs[run_id]._thread.join(timeout=5.0)
+
+            expected_console = "FAILED" if fail_release else "CANCELED"
+            expected_api = "failed" if fail_release else "canceled"
+            assert rc.status(run_id)["status"] == expected_console
+            st = client.get(status_endpoint, headers=admin_headers).json()
+            assert st["console_run_id"] == run_id
+            assert st["console_status"] == expected_console, st
+            assert st["status"] == expected_api, st
+
+    try:
+        _run_case(
+            endpoint=f"/api/v1/hosts/{hid}/install",
+            status_endpoint=f"/api/v1/hosts/{hid}/install/status",
+            prepare_target=agent_installer,
+            prepare_name="prepare_install_agent",
+            fail_release=False,
+        )
+        _run_case(
+            endpoint=f"/api/v1/hosts/{hid}/flash-prereqs/ensure",
+            status_endpoint=f"/api/v1/hosts/{hid}/flash-prereqs/status",
+            prepare_target=flash_prereqs,
+            prepare_name="prepare_ensure_flash_prereqs",
+            fail_release=False,
+        )
+        _run_case(
+            endpoint=f"/api/v1/hosts/{hid}/install",
+            status_endpoint=f"/api/v1/hosts/{hid}/install/status",
+            prepare_target=agent_installer,
+            prepare_name="prepare_install_agent",
+            fail_release=True,
+        )
+        _run_case(
+            endpoint=f"/api/v1/hosts/{hid}/flash-prereqs/ensure",
+            status_endpoint=f"/api/v1/hosts/{hid}/flash-prereqs/status",
+            prepare_target=flash_prereqs,
+            prepare_name="prepare_ensure_flash_prereqs",
+            fail_release=True,
+        )
+    finally:
+        with SessionLocal() as s:
+            h = s.get(Host, hid)
+            if h is not None:
+                h.maintenance_holder = ""
+                h.maintenance_until = None
+                s.commit()
+        RunConsole._reset_for_tests()

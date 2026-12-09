@@ -1,7 +1,7 @@
 """B17-U1: host_capability_policy table and usb_net backfill (ADR-0071).
 
 Revision ID: b17u1a2b3c4d
-Revises: d20261207c3e4
+Revises: d20261207a1b2
 Create Date: 2026-12-08
 """
 
@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 
 
 revision = "b17u1a2b3c4d"
-down_revision = "d20261207c3e4"
+down_revision = "d20261207a1b2"
 branch_labels = None
 depends_on = None
 

@@ -304,6 +304,7 @@ class RunConsole:
         # 互斥键与 owner 键由本进程续期 + CAS 释放；确认失去互斥时止损取消。
         self._registry_ticker: Optional[threading.Thread] = None
         self._registry_ticker_stop = threading.Event()
+        self._shutting_down = False
         # #1737 P3：跨实例取消——等待 owner ack 的上界（控制 tick 见 P3 常量）
         self._cancel_wait_seconds = _parse_positive_float(
             os.getenv("STP_RUN_CONSOLE_CANCEL_WAIT_SECONDS"),
@@ -352,6 +353,7 @@ class RunConsole:
         self._cancel_grace = max(0.5, float(cancel_grace_seconds))
         self._emit = emit
         self._configured = True
+        self._shutting_down = False
         logger.info("run_console_configured log_root=%s encoding=%s", self._log_root, self._encoding)
         return self
 
@@ -681,6 +683,11 @@ class RunConsole:
         # 仍可读（与本地 `_sweep_terminal_runs` 的保留语义对齐）。
         if _console_registry.console_registry_enabled():
             self._publish_snapshot(run, ttl_seconds=self._terminal_retention_seconds)
+        if self._shutting_down:
+            with self._lock:
+                all_ready = all(r._terminal_ready for r in self._runs.values())
+            if all_ready:
+                self._registry_ticker_stop.set()
         logger.info(
             "run_console_finished run_id=%s status=%s exit=%s seq=%d",
             run.run_id, status_snapshot["status"], returncode, status_snapshot["seq"],
@@ -1129,6 +1136,7 @@ class RunConsole:
         """
         if not self._configured:
             return
+        self._shutting_down = True
         with self._lock:
             runs = list(self._runs.values())
         if not runs:
@@ -1148,7 +1156,7 @@ class RunConsole:
             th = run._thread
             if th is not None and th.is_alive():
                 th.join(timeout=wait_timeout)
-        self._registry_ticker_stop.set()
+        pending_cleanup = 0
         for run in runs:
             with run._lock:
                 terminal_ready = run._terminal_ready
@@ -1157,6 +1165,15 @@ class RunConsole:
                     still_inflight = run.run_key in self._inflight_keys
                 if still_inflight:
                     self._release_key(run.run_key, run_id=run.run_id)
+            else:
+                pending_cleanup += 1
+        if pending_cleanup == 0:
+            self._registry_ticker_stop.set()
+        else:
+            logger.warning(
+                "run_console_shutdown_deferring_ticker_stop pending_cleanup=%d",
+                pending_cleanup,
+            )
         logger.info("run_console_shutdown_complete")
 
 

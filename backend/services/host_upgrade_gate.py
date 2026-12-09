@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterator, Optional
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from backend.core.database import SessionLocal
+from backend.core import database as _core_database
 from backend.models.enums import JobStatus
 from backend.models.host import Host
 from backend.models.job import JobInstance
@@ -308,11 +308,15 @@ def renew_host_upgrade_window(
 
 
 def session_factory_for_db(db: Session) -> Callable[[], Session]:
-    """返回与当前请求/会话同源的独立 ``Session`` 工厂，供后台 keeper 线程安全续期。"""
-    bind = db.get_bind()
+    """返回与当前请求/会话同源的独立 ``Session`` 工厂，供后台 keeper 线程安全续期。
+
+    兼容缺少 ``get_bind`` 方法的轻量测试替身（如 ``_FakeDB``），回退到当前模块 ``SessionLocal``。
+    """
+    get_bind = getattr(db, "get_bind", None)
+    bind = get_bind() if callable(get_bind) else None
     if isinstance(bind, Engine):
         return lambda: Session(bind, expire_on_commit=False)
-    return SessionLocal
+    return lambda: _core_database.SessionLocal()
 
 
 @contextmanager
@@ -325,7 +329,11 @@ def hold_upgrade_gate_lease(
     ttl_seconds: Optional[int] = None,
     interval_seconds: Optional[float] = None,
 ) -> Iterator[Any]:
-    """在同步远端升级/脚本热更新期间持续续期并在结束时释放维护窗口（B17-U1 / ADR-0071 §2.2）。"""
+    """在同步远端升级/脚本热更新期间持续续期并在结束时释放维护窗口（B17-U1 / ADR-0071 §2.2）。
+
+    若运行期间续期确认失锁（``lease_lost``）或达到续期上限（``limit_reached``），
+    退出上下文时 fail-closed 抛出 ``HostMaintenanceConflict``，禁止同步入口上报成功。
+    """
     factory = session_factory or session_factory_for_db(db)
     keeper = start_maintenance_lease_keeper(
         host_id=host_id,
@@ -334,8 +342,12 @@ def hold_upgrade_gate_lease(
         ttl_seconds=ttl_seconds,
         interval_seconds=interval_seconds,
     )
+    body_exc: Optional[BaseException] = None
     try:
         yield keeper
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
         try:
             keeper.stop()
@@ -345,6 +357,38 @@ def hold_upgrade_gate_lease(
             except Exception:
                 pass
             end_host_upgrade(db, host_id, holder)
+    if body_exc is None and (keeper.lease_lost or keeper.limit_reached):
+        raise HostMaintenanceConflict(
+            f"host {host_id} maintenance window lease lost during operation "
+            f"(holder={holder}, lease_lost={keeper.lease_lost}, "
+            f"limit_reached={keeper.limit_reached})"
+        )
+
+
+def _sync_run_terminal_status(run: Any, exc: Optional[BaseException]) -> None:
+    """在 ``on_after_release`` 落库审计前合并异常降级与清理期迟到的 ``cancel_requested``。"""
+    if run is None or not hasattr(run, "status"):
+        return
+    err_msg = f"on_complete_failed: {type(exc).__name__}: {exc}"[:500] if exc is not None else None
+
+    def _apply() -> None:
+        if exc is not None:
+            if getattr(run, "status", None) == "SUCCESS":
+                run.status = "FAILED"
+            if err_msg and not getattr(run, "error", None):
+                try:
+                    run.error = err_msg
+                except Exception:
+                    pass
+        elif getattr(run, "cancel_requested", False) and getattr(run, "status", None) == "SUCCESS":
+            run.status = "CANCELED"
+
+    lock = getattr(run, "_lock", None)
+    if lock is not None:
+        with lock:
+            _apply()
+    else:
+        _apply()
 
 
 def wrap_runconsole_with_upgrade_gate(
@@ -365,17 +409,22 @@ def wrap_runconsole_with_upgrade_gate(
     - 运行期间与 ``on_complete``（清理/回滚）期间均由 ``MaintenanceWindowLeaseKeeper`` 周期续期
       （即使触及软上限通知 ``on_limit`` 仍持续保活至清理结束）；
     - 仅在 ``on_complete`` 完成后才停 keeper 并释放同一 ``holder``；
-    - 释锁写入失败或触发上限/丢锁时先把 ``run`` 终态降级为 ``FAILED``，再执行
+    - 释锁后先合并清理期 ``cancel_requested`` 与释锁/失锁/回调异常到 ``run.status``，再执行
       ``on_after_release`` 持久化审计与清活跃记录，最后向上传播给 ``RunConsole._finalize``；
     - 启动失败时停止续期并尽力释放同一 ``holder``。
     """
     if not gate_holder:
         def _plain_complete(run: Any) -> None:
+            on_complete_exc: Optional[BaseException] = None
             try:
                 on_complete(run)
-            finally:
-                if on_after_release is not None:
-                    on_after_release(run)
+            except BaseException as exc:
+                on_complete_exc = exc
+            _sync_run_terminal_status(run, on_complete_exc)
+            if on_after_release is not None:
+                on_after_release(run)
+            if on_complete_exc is not None:
+                raise on_complete_exc
 
         return _plain_complete, (lambda: None)
 
@@ -417,27 +466,6 @@ def wrap_runconsole_with_upgrade_gate(
                 except Exception:
                     pass
 
-    def _downgrade_run_on_error(run: Any, exc: BaseException) -> None:
-        if run is None or not hasattr(run, "status"):
-            return
-        err_msg = f"on_complete_failed: {type(exc).__name__}: {exc}"[:500]
-        lock = getattr(run, "_lock", None)
-        if lock is not None:
-            with lock:
-                if getattr(run, "status", None) == "SUCCESS":
-                    run.status = "FAILED"
-                if not getattr(run, "error", None):
-                    try:
-                        run.error = err_msg
-                    except Exception:
-                        pass
-        else:
-            if getattr(run, "status", None) == "SUCCESS":
-                try:
-                    run.status = "FAILED"
-                except Exception:
-                    pass
-
     def _wrapped_on_complete(run: Any) -> None:
         on_complete_exc: Optional[BaseException] = None
         release_exc: Optional[BaseException] = None
@@ -461,8 +489,7 @@ def wrap_runconsole_with_upgrade_gate(
                 f"maintenance window lease interrupted host={host_id} holder={gate_holder}"
             )
         combined_exc = on_complete_exc or release_exc or lease_exc
-        if combined_exc is not None:
-            _downgrade_run_on_error(run, combined_exc)
+        _sync_run_terminal_status(run, combined_exc)
         if on_after_release is not None:
             on_after_release(run)
         if combined_exc is not None:
@@ -642,7 +669,7 @@ def begin_host_upgrade(
     if host.retired_at is not None:
         raise HostRetiredError(f"host {host_id} is retired")
 
-    if not acquire_maintenance_window(db, host_id, holder):
+    if not acquire_maintenance_window(db, host_id, holder, verify_stale_holder=True):
         db.rollback()
         raise HostMaintenanceConflict(
             f"host {host_id} already in maintenance window"

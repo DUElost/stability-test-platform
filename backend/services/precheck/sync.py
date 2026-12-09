@@ -121,7 +121,11 @@ def sync_host_via_hot_update(host_id: str, db: Session) -> tuple[bool, Optional[
         return False, f"upgrade_gate_rejected:{exc.code.lower()}"
 
     try:
-        with hold_upgrade_gate_lease(db, host_id, holder):
+        with hold_upgrade_gate_lease(db, host_id, holder) as keeper:
+            if keeper.lease_lost or keeper.limit_reached:
+                raise HostMaintenanceConflict(
+                    f"host {host_id} maintenance window lease lost before hot-update"
+                )
             result = execute_hot_update(
                 code_version=get_agent_code_version(),
                 host_ip=host.ip,
@@ -133,6 +137,15 @@ def sync_host_via_hot_update(host_id: str, db: Session) -> tuple[bool, Optional[
                 artifact_digest=plan.code_digest,
                 code_drift=True,
             )
+    except HostMaintenanceConflict as exc:
+        finalize_hot_update_outcome(
+            db,
+            host,
+            {"ok": False, "message": f"maintenance_window_lease_lost: {exc}"},
+            entry="precheck_sync",
+            code_version=get_agent_code_version(),
+        )
+        return False, f"maintenance_window_lease_lost: {exc}"
     except Exception as exc:
         return False, f"hot_update_exception: {exc}"
 

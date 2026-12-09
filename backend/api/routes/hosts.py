@@ -1111,33 +1111,59 @@ def host_hot_update(
         db.commit()
 
         # #960/#1249 + ADR-0071 §2.2：维护窗口已由 begin_host_upgrade 持有 —— 上传/rsync/重启
-        # 期间由 keeper 周期续期防止跨 TTL 失效；结束/异常路径在 finally 释放。
+        # 期间由 keeper 周期续期防止跨 TTL 失效；失锁时禁止上报成功（409），结束/异常路径在 finally 释放。
         lease_entered = True
-        with hold_upgrade_gate_lease(db, host_id, holder):
-            result = execute_hot_update(
-                host_ip=host.ip or "",
-                ssh_port=host.ssh_port or 22,
-                ssh_user=creds.user,
-                ssh_password=creds.password,
-                ssh_key_path=creds.key_path,
-                known_hosts_path=creds.known_hosts_path,
-                sync_agent_secret=sync_agent_secret,
-                agent_secret=agent_secret,
-                code_version=code_version,
-                artifact_digest=plan.code_digest,
-                code_drift=plan.code_drift,
-            )
-
-            # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标统一走 finalize 通道
+        try:
+            with hold_upgrade_gate_lease(db, host_id, holder) as keeper:
+                if keeper.lease_lost or keeper.limit_reached:
+                    raise HostMaintenanceConflict(
+                        f"host {host_id} maintenance window lease lost before hot-update"
+                    )
+                result = execute_hot_update(
+                    host_ip=host.ip or "",
+                    ssh_port=host.ssh_port or 22,
+                    ssh_user=creds.user,
+                    ssh_password=creds.password,
+                    ssh_key_path=creds.key_path,
+                    known_hosts_path=creds.known_hosts_path,
+                    sync_agent_secret=sync_agent_secret,
+                    agent_secret=agent_secret,
+                    code_version=code_version,
+                    artifact_digest=plan.code_digest,
+                    code_drift=plan.code_drift,
+                )
+        except HostMaintenanceConflict as exc:
+            lease_err_result = {
+                "ok": False,
+                "message": f"maintenance window lease lost: {exc}",
+            }
             finalize_hot_update_outcome(
                 db,
                 host,
-                result,
+                lease_err_result,
                 entry="ui_api",
                 code_version=code_version,
                 user_id=current_user.id if current_user else None,
                 username=current_user.username if current_user else None,
             )
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "HOST_MAINTENANCE_LEASE_LOST",
+                    "message": str(exc),
+                },
+            ) from None
+
+        # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标统一走 finalize 通道
+        finalize_hot_update_outcome(
+            db,
+            host,
+            result,
+            entry="ui_api",
+            code_version=code_version,
+            user_id=current_user.id if current_user else None,
+            username=current_user.username if current_user else None,
+        )
     finally:
         if not lease_entered:
             end_host_upgrade(db, host_id, holder)

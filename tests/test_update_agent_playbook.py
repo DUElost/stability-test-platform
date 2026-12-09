@@ -1,3 +1,4 @@
+import copy
 import http.server
 import json as _json
 import os
@@ -314,6 +315,210 @@ def test_update_playbook_tags_keep_gate_and_always_release(tmp_path):
         rc = subprocess.call(["/bin/bash", "-c", shell_script], env=err_env)
         assert rc != 0
         assert Path(f"{flag_err_case}.err").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_update_playbook_localhost_replay_blocks_rollback_restart_on_409_and_release_500(tmp_path):
+    """#4392 v1.2 §3 反例 ②：keepalive 遇 409 拦住正常与 rescue 回退重启；flag 失败仍 release 且 release 500 非零退出。"""
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible 不可用")
+    repo_root = Path(__file__).resolve().parents[1]
+    raw_play = yaml.safe_load((repo_root / "tools/ansible/playbooks/update_agent.yml").read_text(encoding="utf-8"))[0]
+    top_tasks = raw_play["tasks"]
+    by_name = {t.get("name"): t for t in top_tasks if isinstance(t, dict)}
+    gated_block = next(
+        t for t in top_tasks
+        if isinstance(t, dict) and t.get("name") == "Execute gated upgrade and provisioning inside maintenance window"
+    )
+    inner_block = next(
+        t for t in gated_block["block"]
+        if isinstance(t, dict) and t.get("name") == "Run upgrade with rollback on health failure"
+    )
+    prepare_task = next(
+        t for t in gated_block["block"]
+        if isinstance(t, dict) and t.get("name") == "Prepare control-plane upgrade gate keepalive flag"
+    )
+    keepalive_task = next(
+        t for t in gated_block["block"]
+        if isinstance(t, dict) and t.get("name") == "Start control-plane upgrade gate keepalive"
+    )
+    verify_mid_task = next(
+        t for t in inner_block["block"]
+        if isinstance(t, dict) and t.get("name") == "Verify control-plane upgrade gate keepalive before service restart"
+    )
+    renew_restart_task = next(
+        t for t in inner_block["block"]
+        if isinstance(t, dict) and t.get("name") == "Renew control-plane upgrade gate before service restart"
+    )
+
+    state = {
+        "renew_status": 409,
+        "release_status": 200,
+        "events": [],
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            state["events"].append(self.path)
+            if self.path.endswith("/upgrade-gate"):
+                code = 200
+            elif self.path.endswith("/upgrade-gate/renew"):
+                code = state["renew_status"]
+            elif self.path.endswith("/upgrade-gate/release"):
+                code = state["release_status"]
+            else:
+                code = 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(_json.dumps({"ok": code == 200}).encode())
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    def _build_replay_rescue() -> list[dict]:
+        rescue_tasks = []
+        for t in copy.deepcopy(inner_block["rescue"]):
+            name = t.get("name", "")
+            if name == "Restart service after rollback":
+                rescue_tasks.append({
+                    "name": name,
+                    "delegate_to": "localhost",
+                    "become": False,
+                    "ansible.builtin.uri": {
+                        "url": f"{base_url}/restart/rollback",
+                        "method": "POST",
+                        "status_code": [200],
+                    },
+                })
+            elif name == "Tail error log after rollback":
+                rescue_tasks.append({
+                    "name": name,
+                    "ansible.builtin.set_fact": {"agent_rollback_error_log": {"stdout_lines": []}},
+                })
+            else:
+                t.pop("become", None)
+                rescue_tasks.append(t)
+        return rescue_tasks
+
+    def _run_play(play_tasks: list[dict], name: str) -> subprocess.CompletedProcess:
+        play = [{
+            "name": name,
+            "hosts": "127.0.0.1",
+            "connection": "local",
+            "gather_facts": False,
+            "vars": {
+                "agent_upgrade_api_url": base_url,
+                "agent_upgrade_host_id": "h-replay",
+                "agent_secret": "replay-secret-0123456789",
+                "agent_upgrade_gate_renew_interval": "0.1",
+                "agent_update_requires_restart": True,
+                "agent_code_change_lines": [],
+                "agentctl_change_lines": [],
+                "agent_service_change_lines": [],
+                "agent_backup_dir": str(tmp_path / "bak"),
+            },
+            "tasks": play_tasks,
+        }]
+        yml_path = tmp_path / f"{name}.yml"
+        yml_path.write_text(yaml.safe_dump(play, sort_keys=False), encoding="utf-8")
+        return subprocess.run(
+            ["ansible-playbook", "-i", "127.0.0.1,", str(yml_path)],
+            capture_output=True,
+            text=True,
+            cwd=str(repo_root / "tools/ansible"),
+        )
+
+    try:
+        # Case A: renew 返回 409 失锁 → 正常重启与 rescue 回退重启均被拦住（0 calls），always 仍 release 且非零退出
+        state["renew_status"] = 409
+        state["release_status"] = 200
+        state["events"].clear()
+        tasks_409 = [
+            copy.deepcopy(by_name["Generate upgrade gate holder id"]),
+            copy.deepcopy(by_name["Request control-plane upgrade gate"]),
+            copy.deepcopy(by_name["Assert upgrade gate acquired"]),
+            {
+                "name": "Execute gated upgrade and provisioning inside maintenance window",
+                "block": [
+                    copy.deepcopy(prepare_task),
+                    copy.deepcopy(keepalive_task),
+                    {
+                        "name": "Wait for keepalive tick",
+                        "ansible.builtin.command": "sleep 0.5",
+                    },
+                    {
+                        "name": "Run upgrade with rollback on health failure",
+                        "block": [
+                            copy.deepcopy(verify_mid_task),
+                            copy.deepcopy(renew_restart_task),
+                            {
+                                "name": "Reload systemd and restart service",
+                                "delegate_to": "localhost",
+                                "become": False,
+                                "ansible.builtin.uri": {
+                                    "url": f"{base_url}/restart/normal",
+                                    "method": "POST",
+                                    "status_code": [200],
+                                },
+                            },
+                        ],
+                        "rescue": _build_replay_rescue(),
+                    },
+                ],
+                "always": copy.deepcopy(gated_block["always"]),
+            },
+        ]
+        res_409 = _run_play(tasks_409, "replay_409_blocks_rollback")
+        assert res_409.returncode != 0, res_409.stdout + res_409.stderr
+        assert "/restart/normal" not in state["events"], state["events"]
+        assert "/restart/rollback" not in state["events"], state["events"]
+        assert any(p.endswith("/upgrade-gate/release") for p in state["events"]), state["events"]
+
+        # Case B: 正常续期 200 对照，健康检查失败进入 rescue → 允许回退重启并 release
+        state["renew_status"] = 200
+        state["release_status"] = 200
+        state["events"].clear()
+        tasks_200_rollback = copy.deepcopy(tasks_409)
+        tasks_200_rollback[-1]["block"][-1]["block"].append({
+            "name": "Simulated post-restart health failure",
+            "ansible.builtin.fail": {"msg": "simulated health check failed"},
+        })
+        res_200 = _run_play(tasks_200_rollback, "replay_200_allows_rollback")
+        assert res_200.returncode != 0
+        assert "/restart/normal" in state["events"], state["events"]
+        assert "/restart/rollback" in state["events"], state["events"]
+        assert any(p.endswith("/upgrade-gate/release") for p in state["events"]), state["events"]
+
+        # Case C: Prepare keepalive flag 失败仍调用 release，且 release 返回 500 时 play 非零退出
+        state["renew_status"] = 200
+        state["release_status"] = 500
+        state["events"].clear()
+        tasks_flag_fail = [
+            copy.deepcopy(by_name["Generate upgrade gate holder id"]),
+            copy.deepcopy(by_name["Request control-plane upgrade gate"]),
+            copy.deepcopy(by_name["Assert upgrade gate acquired"]),
+            {
+                "name": "Execute gated upgrade and provisioning inside maintenance window",
+                "block": [
+                    {
+                        "name": "Prepare control-plane upgrade gate keepalive flag",
+                        "ansible.builtin.fail": {"msg": "simulated tempfile failure"},
+                    },
+                ],
+                "always": copy.deepcopy(gated_block["always"]),
+            },
+        ]
+        res_rel500 = _run_play(tasks_flag_fail, "replay_flag_fail_release_500")
+        assert res_rel500.returncode != 0
+        assert any(p.endswith("/upgrade-gate/release") for p in state["events"]), state["events"]
     finally:
         server.shutdown()
         server.server_close()

@@ -437,6 +437,15 @@
                 or (agent_schema_changed | bool)
               }}
 
+        - name: Verify control-plane upgrade gate keepalive before snapshots and code sync
+          delegate_to: localhost
+          become: false
+          ansible.builtin.stat:
+            path: "{{ agent_gate_keepalive_flag.path }}.err"
+          register: agent_gate_keepalive_presync_err
+          failed_when: agent_gate_keepalive_presync_err.stat.exists | default(false)
+          when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+
         - name: Snapshot current agent directory before sync
           become: true
           ansible.builtin.shell: |
@@ -595,6 +604,7 @@
                   holder: "{{ agent_upgrade_holder }}"
                 status_code: [200]
                 timeout: 30
+              register: agent_gate_pip_renew
               no_log: true
               when:
                 - agent_upgrade_gate_response.status | default(0) == 200
@@ -634,6 +644,25 @@
               register: agent_gate_keepalive_mid_err
               failed_when: agent_gate_keepalive_mid_err.stat.exists | default(false)
               when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+
+            - name: Renew control-plane upgrade gate before service restart
+              delegate_to: localhost
+              become: false
+              ansible.builtin.uri:
+                url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+                method: POST
+                headers:
+                  X-Agent-Secret: "{{ agent_secret }}"
+                body_format: json
+                body:
+                  holder: "{{ agent_upgrade_holder }}"
+                status_code: [200]
+                timeout: 30
+              register: agent_gate_restart_renew
+              no_log: true
+              when:
+                - agent_update_requires_restart | bool
+                - agent_upgrade_gate_response.status | default(0) == 200
 
             - name: Reload systemd and restart service
               become: true
@@ -730,6 +759,42 @@
               when: item.content is defined
 
           rescue:
+            - name: Check control-plane upgrade gate keepalive error flag before rollback
+              delegate_to: localhost
+              become: false
+              ansible.builtin.stat:
+                path: "{{ agent_gate_keepalive_flag.path }}.err"
+              register: agent_gate_keepalive_rescue_err
+              changed_when: false
+              when: agent_gate_keepalive_flag is defined and (agent_gate_keepalive_flag.path | default("") | length > 0)
+
+            - name: Abort rollback when control-plane upgrade gate lost window
+              ansible.builtin.fail:
+                msg: >-
+                  Refusing rollback and service restart on {{ inventory_hostname }}:
+                  control-plane upgrade gate keepalive lost window.
+              when: >-
+                (agent_gate_keepalive_rescue_err is defined and (agent_gate_keepalive_rescue_err.stat.exists | default(false)))
+                or (agent_gate_keepalive_mid_err is defined and (agent_gate_keepalive_mid_err.stat.exists | default(false)))
+                or (agent_gate_restart_renew is defined and ((agent_gate_restart_renew.status | default(200) | int) != 200))
+                or (agent_gate_pip_renew is defined and ((agent_gate_pip_renew.status | default(200) | int) != 200))
+
+            - name: Verify control-plane upgrade gate is still held before rollback
+              delegate_to: localhost
+              become: false
+              ansible.builtin.uri:
+                url: "{{ agent_upgrade_api_url }}/api/v1/agent/hosts/{{ agent_upgrade_host_id }}/upgrade-gate/renew"
+                method: POST
+                headers:
+                  X-Agent-Secret: "{{ agent_secret }}"
+                body_format: json
+                body:
+                  holder: "{{ agent_upgrade_holder }}"
+                status_code: [200]
+                timeout: 30
+              no_log: true
+              when: agent_upgrade_gate_response.status | default(0) == 200
+
             - name: Roll back agent code from snapshot
               become: true
               ansible.builtin.shell: |
