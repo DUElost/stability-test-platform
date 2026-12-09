@@ -25,7 +25,25 @@ Class: feature
 
 ## Verification
 
-- 待本地 Vitest、Python 前端静态 UI 守卫、`check:quick` 与隔离 `stp-ui-review` Playwright 双视口双主题验收完成后据实回填。
+- **前端类型、Lint、死代码与单元测试（隔离 worktree）**：
+  - `npm --prefix frontend run type-check`（`tsc --noEmit && tsc --noEmit -p tsconfig.node.json`）：通过；
+  - `npx --prefix frontend eslint frontend/src --max-warnings 0`：0 errors / 0 warnings；
+  - `npm --prefix frontend run test -- --run`：**167 文件 / 1534 用例全绿**（含 `DeviceBulkActionBar.test.tsx` 12 passed、`DeviceDetailDrawer.test.tsx` 3 passed、`DevicesPage.test.tsx` 45 passed，覆盖主区 `≤ 4` 按钮守卫、普通用户可点「发起测试」、单项目/混项目 `?project=` 透传边界、首屏懒加载不预拉抽屉接口、抽屉在跑/近 5 次历史渲染与错误态重试）；
+  - `knip --include files --dependencies`：无未引用文件或依赖。
+- **静态 UI 守卫与本地门禁**：
+  - `.venv/bin/python scripts/run_pytest.py tests/test_frontend_filter_workbench_guard.py tests/test_frontend_product_layout.py tests/test_frontend_bulk_selection_guard_2614.py tests/test_frontend_device_table_virtual_guard_83.py tests/test_frontend_sticky_header_opacity.py`：28 passed；
+  - `.venv/bin/python tools/dev/check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_governance_surface.py --check --base origin/main`（S1–S15 / S5x）：全绿；
+  - `.venv/bin/python scripts/run_gates.py check:quick`：16/16 gates PASS。
+- **隔离预览栈 `stp-ui-review` 实机 Playwright 验收（UI 治理契约 §6.2）**：
+  - 启动 `.venv/bin/python tools/dev/ui_review_env.py up --sha 58b48eec1a9ad24b26b2b7d67405b9738f002d79`；
+  - 定向 W2-U2 Playwright 探针 **10/10 项全绿**（`failures: []`、`pageErrors: []`、`http5xx: []`）：
+    - `/devices` 首屏未触发 `/api/v1/jobs/active-by-device` 与 `/api/v1/devices/*/runs` 请求；6 枚主筛选控件等高（`36px`，`delta = 0px`）；
+    - `1280×800` 亮/暗双主题下批量浮条主区平铺按钮严格为 4 个（`发起测试` / `批量标签` / `归入项目` / `导出 CSV`）、USB 供网收拢在「更多操作」菜单中、`docOverflow === 0`；
+    - 勾选 2 台设备点击「发起测试」跳转 `/execution/plan-execute?devices=1%2C2`；
+    - 点击设备行打开右侧抽屉，懒加载请求 `/api/v1/jobs/active-by-device`（200）与 `/api/v1/devices/1/runs?limit=5`（200），实机渲染在库种子任务（`#1` `monkey` `通用方案` `排队中`）及底栏单机「发起测试」入口；`1440×900` 亮/暗双主题 `docOverflow === 0`；键盘 Tab 焦点留在抽屉内、Esc 正常关闭；
+    - 快捷视图「全部设备 → 需关注 → 全部设备」往返切换通过；
+    - 通过 `read_file` 人工审阅 4 张亮/暗双主题截图，布局、对比度与按钮层级无异常；
+  - 验收结束后已执行 `.venv/bin/python tools/dev/ui_review_env.py down` 清理全部预览容器。
 
 ## Revisit
 
