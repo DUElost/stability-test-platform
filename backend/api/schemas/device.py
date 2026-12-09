@@ -212,7 +212,7 @@ class DeviceRetireBatchOut(BaseModel):
 
 
 class DeviceReturnDebtOut(ORMBaseModel):
-    """ADR-0061 D5.9 / #3723 U6：设备未关闭欠账条目（只读，不含 evidence）。"""
+    """ADR-0061 D5.9 / #3723 U6 / #4406 U2：设备未关闭欠账条目（只读，不含 evidence）。"""
 
     id: int
     family: str
@@ -220,14 +220,17 @@ class DeviceReturnDebtOut(ORMBaseModel):
     source_job_id: Optional[int] = None
     cause: str
     created_at: datetime
+    discharge_capability: str
+    discharge_blocker_reason: Optional[str] = None
 
 
 class DeviceReturnOverrideIn(BaseModel):
-    """ADR-0061 D5.7：人工放行——原因类别 + 证据引用必填。"""
+    """ADR-0061 D5.7 / #4406 U2：人工放行——原因类别 + 证据引用必填。"""
 
     families: Optional[List[str]] = None  # None / empty = all families
     reason_category: str = Field(min_length=1)
     evidence_ref: str = Field(min_length=1)
+    confirm_no_residual_flash_process: bool = False
 
     @field_validator("reason_category", "evidence_ref")
     @classmethod

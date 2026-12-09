@@ -130,6 +130,12 @@ device_return_override_total = Counter(
     'Admin device-return override (manual discharge) count',
 ) if PROMETHEUS_AVAILABLE else _MockMetric()
 
+device_return_debt_stalled = Gauge(
+    'stp_device_return_debt_stalled',
+    'Open device-return debt entries that cannot auto-discharge, by family and reason (#4406 U2)',
+    ['family', 'reason'],
+) if PROMETHEUS_AVAILABLE else _MockMetric()
+
 
 claim_lease_failed_total = Counter(
     'stability_claim_lease_failed_total',
@@ -1172,6 +1178,38 @@ def record_device_return_override() -> None:
         device_return_override_total.inc()
     except Exception:
         pass
+
+
+_STALLED_DEBT_LABELS: set[tuple[str, str]] = set()
+
+
+def set_device_return_debt_stalled(family: str, reason: str, count: int) -> None:
+    """Set stalled open-debt gauge for one ``(family, reason)`` pair (#4406 U2)."""
+    fam = (family or "unknown").strip() or "unknown"
+    rsn = (reason or "unknown").strip() or "unknown"
+    try:
+        device_return_debt_stalled.labels(family=fam, reason=rsn).set(max(0, int(count)))
+        _STALLED_DEBT_LABELS.add((fam, rsn))
+    except Exception:
+        pass
+
+
+def clear_stale_device_return_debt_stalled(active_keys: set[tuple[str, str]]) -> None:
+    """Remove stalled-debt child series no longer present in open debts."""
+    stale = set(_STALLED_DEBT_LABELS) - active_keys
+    if not stale:
+        return
+    if not PROMETHEUS_AVAILABLE:
+        _STALLED_DEBT_LABELS.difference_update(stale)
+        return
+    for fam, rsn in stale:
+        try:
+            device_return_debt_stalled.remove(fam, rsn)
+        except KeyError:
+            pass
+        except Exception:
+            continue
+        _STALLED_DEBT_LABELS.discard((fam, rsn))
 
 
 def record_disarm_result(family: str, result: str) -> None:

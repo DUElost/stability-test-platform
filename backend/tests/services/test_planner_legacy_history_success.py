@@ -220,7 +220,11 @@ def test_later_failed_teardown_not_shadowed_by_earlier_success(db_session, monke
             "lifecycle": {
                 "init": [{"step_id": "setup", "action": "script:powercycle_setup"}],
                 "teardown": [
-                    {"step_id": "finish", "action": "script:powercycle_finish"}
+                    {
+                        "step_id": "disarm",
+                        "action": "script:powercycle_disarm",
+                        "version": "1.0.8",
+                    }
                 ],
             }
         },
@@ -239,7 +243,7 @@ def test_later_failed_teardown_not_shadowed_by_earlier_success(db_session, monke
             ),
             StepTrace(
                 job_id=newer.id,
-                step_id="finish",
+                step_id="disarm",
                 stage="teardown",
                 status="FAILED",
                 event_type="FAILED",
