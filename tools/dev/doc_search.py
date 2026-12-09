@@ -35,13 +35,13 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_SCHEMA_VERSION = "2"
+CACHE_SCHEMA_VERSION = "3"
 
 TIER_ORDER = {"L1": 0, "L2": 1, "L3": 2, "L4": 3}
 TIER_LABELS = {
     "L1": "L1 现行权威",
     "L2": "L2 变更与事故追溯（历史背景；引用实现细节前须对照当前代码核验）",
-    "L3": "L3 历史代码快照与评审（仅代表当时基线，不得替代现行 ADR/设计）",
+    "L3": "L3 历史代码快照、评审与未定稿设计草案（仅代表当时基线或草案，不得替代现行权威）",
     "L4": "L4 归档与已取代（仅考古参考，不作现行实现依据）",
 }
 
@@ -73,10 +73,17 @@ _NOTE_STATUS_RE = re.compile(r"^Status:\s*(.+)$", re.M)
 _NOTE_CLASS_RE = re.compile(r"^Class:\s*(\S+)", re.M)
 _SUPERSEDED_BY_RE = re.compile(r"^(?:Superseded-By|被取代|取代为)[：:]\s*(.+)$", re.M)
 _ADR_SUPERSEDED_INLINE_RE = re.compile(
-    r"(?:由|被)\s*\[?(ADR-\d{4}(?:-[A-Z])?)\]?[^\n]{0,20}?(?:取代|接管|替代)"
+    r"(?:Superseded\*{0,2}\s+by\s+\[?(ADR-\d{4}(?:-[A-Z])?)\]?"
+    r"|(?:由|被)\s*\[?(ADR-\d{4}(?:-[A-Z])?)\]?[^\n]{0,20}?(?:取代|接管|替代))",
+    re.I,
+)
+_DESIGN_STATUS_LINE_RE = re.compile(
+    r"^(?:[-*>]\s*)*\*{0,2}(?:状态|Status)\*{0,2}[：:]\s*(.+)$",
+    re.M | re.I,
 )
 _KEYWORDS_RE = re.compile(r"^检索词[：:]\s*(.+)$", re.M)
 _ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d{2,5})\b")
+_ISSUE_URL_RE = re.compile(r"/issues/(\d{2,5})(?=[#/?\s)\]>.,]|$)")
 _CODE_PATH_RE = re.compile(
     r"`((?:backend|frontend|tools|tests|scripts|deploy|\.github|\.claude)/[A-Za-z0-9_./-]+)`"
 )
@@ -228,6 +235,52 @@ def _extract_date(rel_path: str, text: str) -> str:
     return ""
 
 
+def _parse_design_status(head: str) -> tuple[str, str, str]:
+    """解析 docs/design/ 头部显式状态，返回 (normalized_status, raw_status, tier)。"""
+    m = _DESIGN_STATUS_LINE_RE.search(head)
+    if not m:
+        return "", "", "L1"
+    raw = m.group(1).strip()
+    plain = raw.replace("**", "").strip()
+    low = plain.lower()
+
+    if "superseded" in low or "已取代" in plain:
+        return "superseded", raw, "L4"
+    if "deprecated" in low or "已废弃" in plain:
+        return "deprecated", raw, "L4"
+    if "living draft" in low:
+        return "living-draft", raw, "L1"
+
+    is_settled = any(
+        k in plain or k in low
+        for k in ("living", "accepted", "已实施", "实现完成", "已落地", "产品终版", "已裁决")
+    )
+    if "设计草案" in plain or ((re.search(r"\bdraft\b", low) or "草案" in plain) and not is_settled):
+        return "draft", raw, "L3"
+    if "accepted" in low:
+        return "Accepted", raw, "L1"
+    if "living" in low:
+        return "Living", raw, "L1"
+    if any(k in plain for k in ("已实施", "实现完成", "已落地", "产品终版")):
+        return "implemented", raw, "L1"
+    if "已裁决" in plain:
+        return "decided", raw, "L1"
+    return "", raw, "L1"
+
+
+def _extract_superseded_target(head: str) -> str:
+    m_in = _ADR_SUPERSEDED_INLINE_RE.search(head)
+    if not m_in:
+        return ""
+    target = m_in.group(1) or m_in.group(2) or ""
+    return target.upper()
+
+
+def _extract_issues(text: str) -> list[str]:
+    nums = set(_ISSUE_RE.findall(text)) | set(_ISSUE_URL_RE.findall(text))
+    return sorted(nums, key=int)
+
+
 def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -> DocRecord:
     """解析单个 Markdown 文档的逻辑分层与元数据（纯函数，可离线单测）。"""
     rel = rel_path.replace(os.sep, "/")
@@ -291,9 +344,7 @@ def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -
                 if m_ver:
                     version = f"v{m_ver.group(1)}"
                 if not superseded_by and status in ("Superseded", "Deprecated"):
-                    m_in = _ADR_SUPERSEDED_INLINE_RE.search(head)
-                    if m_in:
-                        superseded_by = m_in.group(1)
+                    superseded_by = _extract_superseded_target(head)
             tier = "L4" if (status in ("Superseded", "Deprecated") or superseded_by) else "L1"
     elif rel.startswith("docs/operations/"):
         if name.startswith("incident-"):
@@ -304,7 +355,12 @@ def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -
             tier = "L4" if superseded_by else "L1"
     elif rel.startswith("docs/design/"):
         doc_type = "design"
-        tier = "L4" if superseded_by else "L1"
+        d_status, d_raw, d_tier = _parse_design_status(head)
+        status = d_status
+        raw_status = d_raw
+        if not superseded_by and d_status in ("superseded", "deprecated"):
+            superseded_by = _extract_superseded_target(head)
+        tier = "L4" if superseded_by else d_tier
     elif rel.startswith("docs/development/"):
         doc_type = "development"
         tier = "L4" if superseded_by else "L1"
@@ -326,7 +382,7 @@ def parse_document(rel_path: str, text: str, mtime_ns: int = 0, size: int = 0) -
         doc_type = "doc"
         tier = "L4" if superseded_by else "L1"
 
-    issues = sorted(set(_ISSUE_RE.findall(rel + "\n" + text)), key=int)
+    issues = _extract_issues(rel + "\n" + text)
     m_kw = _KEYWORDS_RE.search(head)
     keywords = m_kw.group(1).strip() if m_kw else ""
     mentioned_paths = sorted(set(_CODE_PATH_RE.findall(text)))
@@ -395,9 +451,59 @@ def discover_doc_paths(root: Path = ROOT) -> list[Path]:
     return sorted(set(paths))
 
 
-def _cache_db_path(root: Path) -> Path:
+def _private_cache_dir() -> Path | None:
+    """返回当前用户独占的缓存目录（0700），防共享 /tmp 泄露未提交文档正文。"""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    candidates: list[Path] = []
+    if xdg:
+        candidates.append(Path(xdg) / "stp-doc-search")
+    try:
+        candidates.append(Path.home() / ".cache" / "stp-doc-search")
+    except RuntimeError:
+        pass
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    candidates.append(Path(tempfile.gettempdir()) / f"stp-doc-search-{uid}")
+
+    for base in candidates:
+        try:
+            if base.is_symlink():
+                continue
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = base.lstat()
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                continue
+            os.chmod(base, 0o700)
+            return base
+        except OSError:
+            continue
+    return None
+
+
+def _cache_db_path(root: Path) -> Path | None:
+    cache_dir = _private_cache_dir()
+    if cache_dir is None:
+        return None
     digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"stp-doc-index-{digest}-v{CACHE_SCHEMA_VERSION}.sqlite"
+    return cache_dir / f"index-{digest}-v{CACHE_SCHEMA_VERSION}.sqlite"
+
+
+def _ensure_private_file(path: Path) -> bool:
+    """以 0600 独占权限预创建并校验缓存文件，拒绝 symlink 或异属主文件。"""
+    try:
+        if path.is_symlink():
+            return False
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(path), flags, 0o600)
+        os.close(fd)
+        st = path.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return False
+        os.chmod(path, 0o600)
+        return True
+    except OSError:
+        return False
 
 
 def _init_cache_db(conn: sqlite3.Connection) -> None:
@@ -436,6 +542,8 @@ def load_index(
         return results
 
     db_path = _cache_db_path(root)
+    if db_path is None or not _ensure_private_file(db_path):
+        return load_index(root=root, use_cache=False)
     results = []
     try:
         conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -730,11 +838,15 @@ def run_self_test() -> int:
         ),
         (
             "docs/adr/ADR-0053-center-storage-event-dedup.md",
-            "# ADR-0053: 中心存储事件去重\n- 状态：Superseded（2026-11-02 由 ADR-0062 取代）\n- 日期：2026-09-25\n\n## 决策\n\n旧方案内容寻址去重。\n",
+            "# ADR-0053: 中心存储事件去重\n- 状态：**Superseded** by [ADR-0062](./ADR-0062.md)（2026-11-02）\n- 日期：2026-09-25\n\n## 决策\n\n旧方案内容寻址去重。\n",
+        ),
+        (
+            "docs/design/2026-08-mtbf-p0-runner-design.md",
+            "# MTBF 专项 P0 设计\n- 日期：2026-08-19\n- 状态：**设计草案**（供 P0 实施 PR 引用）\n\nMTBF P0 草案内容。\n",
         ),
         (
             "docs/notes/bug-fix/2026-10-27-b7-u2-gpu-disarm-3811.md",
-            "# B7 U2 GPU 解除与收取拆分\n\nStatus: implemented\nClass: bug-fix\n\n检索词：gpu_disarm、#3811\n\n## Decision\n\n修改 `backend/services/device_return.py` 拆分 GPU 解除。\n",
+            "# B7 U2 GPU 解除与收取拆分\n\nStatus: implemented\nClass: bug-fix\n\n检索词：gpu_disarm、#3811\n\n## Decision\n\n修改 `backend/services/device_return.py` 拆分 GPU 解除；关联 [评论](https://github.com/DUElost/stability-test-platform/issues/3800#issuecomment-123)。\n",
         ),
         (
             "docs/operations/incident-2026-11-28-bootanim.md",
@@ -756,7 +868,10 @@ def run_self_test() -> int:
     assert by_path["docs/adr/ADR-0061-device-return-contract.md"].version == "v1.2"
     assert by_path["docs/adr/ADR-0053-center-storage-event-dedup.md"].tier == "L4"
     assert by_path["docs/adr/ADR-0053-center-storage-event-dedup.md"].superseded_by == "ADR-0062"
+    assert by_path["docs/design/2026-08-mtbf-p0-runner-design.md"].tier == "L3"
+    assert by_path["docs/design/2026-08-mtbf-p0-runner-design.md"].status == "draft"
     assert by_path["docs/notes/bug-fix/2026-10-27-b7-u2-gpu-disarm-3811.md"].tier == "L2"
+    assert "3800" in by_path["docs/notes/bug-fix/2026-10-27-b7-u2-gpu-disarm-3811.md"].issues
     assert by_path["docs/operations/incident-2026-11-28-bootanim.md"].tier == "L2"
     assert by_path["docs/reviews/PLATFORM_AUDIT_2026-09-11.md"].tier == "L3"
     assert by_path["docs/reviews/PLATFORM_AUDIT_2026-09-11.md"].baseline_sha == "ca0665c4"

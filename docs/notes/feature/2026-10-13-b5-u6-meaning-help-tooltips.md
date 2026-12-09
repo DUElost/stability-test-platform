@@ -38,7 +38,8 @@ Tooltip 上受控开合即可，否决扩大面。
 ## Verification
 
 产品修复 head `265461eec77e7da0d59ddec2e4e7ad8ffc02d61b`。权威硬顶重跑证据原存
-`docs/notes/feature/evidence/pr3705-r1-e2d7b48f/`（一次性二进制截图与日志已于 2026-12-09 文档治理清理，保留 git 历史可查；验收 tip `e2d7b48f…` = `report.json` 的 `head`；tip 相对产品树仅 docs）。
+`docs/notes/feature/evidence/pr3705-r1-e2d7b48f/`（一次性二进制截图与日志已于 2026-12-09 文档治理清理；
+固定提交归档见 [`3a822c7f` 证据目录](https://github.com/DUElost/stability-test-platform/tree/3a822c7fee63015d3635ec19815e22a553ada986/docs/notes/feature/evidence/pr3705-r1-e2d7b48f)，其中 `e2d7b48f` 为浏览器验收基线，`report.json` 与全套日志/截图均保留于 `3a822c7f`）。
 
 - **硬顶**：`/sys/fs/cgroup/stp-r1-hardcap`，`memory.max=3221225472`（3 GiB，**有限值**），
   `memory.swap.max=0`；验收峰值 `memory.peak≈1.10 GiB`（原记录于 `hardcap-limits.json`）。

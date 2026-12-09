@@ -113,7 +113,7 @@ env -i PATH="$PATH" PYTHONPATH=. TESTING=1 JWT_SECRET_KEY=b6-isolated-test-only 
   3) 运行详情抽屉：显示未完成、已执行未验证、回读失败与原因；
   4) 派发预览：`device_return_debt` 告警显示 `U6-SERIAL-0001` 与
      「需清偿或人工放行后才能派发」。
-- 截图（设备展开、放行校验、放行结果、抽屉解除结果、预览告警共 5 张）：原存 `2026-10-20-b6-u6-browser-evidence/`，一次性二进制验收截图已于 2026-12-09 文档治理清理，保留 git 历史可查。
+- 截图（设备展开、放行校验、放行结果、抽屉解除结果、预览告警共 5 张）：原存 `2026-10-20-b6-u6-browser-evidence/`，一次性二进制验收截图已于 2026-12-09 文档治理清理，固定提交归档见 [`c8136530` 截图目录](https://github.com/DUElost/stability-test-platform/tree/c813653052e9eebb90fa29d0a3d906ebf103909c/docs/notes/feature/2026-10-20-b6-u6-browser-evidence)。
 
 ## Revisit
 

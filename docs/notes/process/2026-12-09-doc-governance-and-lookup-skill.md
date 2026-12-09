@@ -17,7 +17,8 @@ Class: process
    - 瘦身 `docs/adr/README.md`（80.4 KB → 19.7 KB）与 `docs/DOC-MAP.md`（39.0 KB → 5.4 KB）：索引只保留当前状态、规范位版本号与一句话要点，历史版本演进留在各 ADR 正文与 git 历史；
    - 在 `tools/dev/check_governance_surface.py` S6 中纳入 `docs/DOC-MAP.md`、`docs/adr/README.md`、`docs/README.md` 体积预算，并新增 `check_index_row_budget()`（单行上限 420 bytes）与红绿双向自测。
 3. **建立零外部依赖的逻辑分层检索引擎 `tools/dev/doc_search.py`**：
-   - 纯 Python stdlib + 系统临时目录 SQLite 增量缓存（不污染工作树），自动解析全仓 Markdown 建立 L1（现行权威）/ L2（变更与事故追溯）/ L3（历史快照与评审）/ L4（归档与已取代）四层视图；
+   - 纯 Python stdlib + 当前用户独占目录（`$XDG_CACHE_HOME/stp-doc-search` 或 `~/.cache/stp-doc-search`，目录 `0700` / 文件 `0600`）SQLite 增量缓存（不污染工作树、防共享 `/tmp` 泄露未提交文档正文），自动解析全仓 Markdown 建立 L1（现行权威）/ L2（变更与事故追溯）/ L3（历史快照、评审与未定稿设计草案）/ L4（归档与已取代）四层视图；
+   - 识别 `docs/design/` 显式状态（将「设计草案」排除出 `--mode current` 并在卡片标出 `draft`）、支持 `Superseded by [ADR-xxxx](...)` 英文链接与 `/issues/<N>` URL 两种写法解析；
    - 支持 `current` / `trace` / `review` / `all` 四模式检索、`--class`/`--issue`/`--file`/`--since`/`--status`/`--include-archived` 过滤、多层级均衡配额、`--audit` 体检与 `--self-test` 自测，配套单元测试 `tests/test_doc_search.py`。
 4. **落地专用检索 Skill `.claude/skills/doc-lookup/SKILL.md`**：
    - 经 `.agents/skills` 软链共享给多 Harness，规范“先定意图选模式 → 先看卡片再精读 → L2/L3 结论须回源码核验 → 写前查重防碎片”的检索闭环；文案按 `docs/development/writing-conventions.md`（ADR-0059）编写并自查。
@@ -31,10 +32,10 @@ Class: process
 ## Verification
 
 - `python tools/dev/check_governance_surface.py --self-test`（通过）与 `--check --base origin/main`（S1–S15、S5x 全绿）
-- `python tools/dev/doc_search.py --self-test`（通过）与 `--audit`（2,071 篇逻辑分层统计与索引占用率正常）
-- `python scripts/run_pytest.py tests/test_doc_search.py tests/test_governance_m7_board_3205.py tests/test_memory_lint.py tests/test_removed_env_keys.py tests/test_alert_count_claims_are_live.py -q`（72 passed）
-- `python scripts/run_pytest.py tests/test_source_scan_anchor_ratchet.py tests/test_offline_subset_guard.py -q`（17 passed）
-- `ruff check backend/ tools/ scripts/ tests/`、`python -m compileall -q backend/ tools/ scripts/ tests/`、`check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_transitions.py`、`collapse-blank-pollution.py --check`（全部通过；注：本隔离 worktree 未安装 `frontend/node_modules`，`eslint`/`tsc`/`knip` 交由 PR required CI 核验）
+- `python tools/dev/doc_search.py --self-test`（通过）与 `--audit`（逻辑分层统计与索引占用率正常）
+- `python scripts/run_pytest.py tests/test_adr_index_status_2989.py tests/test_governance_m7_board_3205.py tests/test_doc_search.py -v`（14 passed，含 0700/0600 独占缓存权限、设计草案排除出 current、英文 `Superseded by` 与 `/issues/<N>` URL 回归测试）
+- `python scripts/run_pytest.py tests/ -q`（完整 CI 同口径离线子集，排除 5 个 PG 容器测试）：**2758 passed, 19 skipped**
+- `ruff check backend/ tools/ scripts/ tests/`、`python -m compileall -q backend/ tools/ scripts/ tests/`、`check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_transitions.py`、`collapse-blank-pollution.py --check`（全部通过；隔离 worktree 未安装 `frontend/node_modules`，`eslint`/`tsc`/`knip` 交由 PR required CI 核验）
 
 ## Revisit
 

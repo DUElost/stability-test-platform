@@ -13,9 +13,9 @@ description: 仓库文档按权威分层（L1 现行权威 / L2 变更与事故�
 
 | 层级 | 覆盖范围 | 回答的问题 |
 |---|---|---|
-| **L1 现行权威** | `AGENTS.md`、状态为 `Accepted`/`Proposed` 的 `docs/adr/`、`docs/design/` 正本、`docs/development/`、`docs/operations/` 常驻手册、`docs/prd/`、`docs/acceptance/`、`.claude/skills/` | 现在的设计、契约或流程是什么 |
+| **L1 现行权威** | `AGENTS.md`、状态为 `Accepted`/`Proposed` 的 `docs/adr/`、`docs/design/` 现行正本（含 `Living`/`Accepted`/`已实施`）、`docs/development/`、`docs/operations/` 常驻手册、`docs/prd/`、`docs/acceptance/`、`.claude/skills/` | 现在的设计、契约或流程是什么 |
 | **L2 变更与事故追溯** | `docs/notes/{bug-fix,feature,architecture,process,testing,simplification}/` 与 `docs/operations/incident-*` | 为什么当年这样修改、踩过什么坑、放弃了什么备选 |
-| **L3 历史快照与评审** | `docs/reviews/` | 过去某基线时点的代码状态快照与多轮评审记录 |
+| **L3 历史快照、评审与草案** | `docs/reviews/` 与 `docs/design/` 中明示为「设计草案」的未定稿设计 | 过去某基线时点的代码状态快照、多轮评审记录或设计草案 |
 | **L4 归档与已取代** | `docs/archive/`、`docs/notes/archived/`、`Superseded`/`Deprecated` ADR、带 `Superseded-By:` 或 `Status: rejected` 的文档 | 仅用于历史考古，不作为现行实现依据 |
 
 ## 检索流程
