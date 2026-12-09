@@ -326,16 +326,16 @@ def check_root_headings(label: str, text: str) -> list[str]:
 # 该句不在硬不变量节、此前无锚；ADR-0051 v1.0 改写为「发布单元」措辞，Phase 3（2026-09-23）去过渡句并同步本锚）。
 HARD_INVARIANT_ANCHORS = [
     ("ASGI 入口", r"socketio\.ASGIApp\(sio_server, fastapi_app\)"),
-    ("Pipeline 顶层只接受 lifecycle", r"Pipeline 顶层只接受 `lifecycle`"),
-    ("action 唯一格式", r"action 唯一格式是 `script:<name>`"),
+    ("Pipeline 顶层与 V2 六阶段", r"V1 Pipeline 顶层只接受 `lifecycle`.*ADR-0073"),
+    ("action 形态（V1/V2）", r"`script:<name>`.*`builtin:\*`/`script:\*`"),
     ("Plan 不存 lifecycle", r"Plan 不存 lifecycle"),
     ("dispatcher 组装 lifecycle", r"pipeline_def\.lifecycle"),
-    ("Redis 边界", r"Redis 只承载队列与瞬时跨进程通信"),
+    ("NATS/Redis 瞬时边界", r"NATS JetStream（ADR-0074）与过渡 Redis 只承载队列/总线/瞬时态"),
     ("生产 cookie/CSRF guard", r"secure cookie、受限 SameSite 和 CSRF guard"),
     ("Pydantic v2 only", r"Pydantic 只使用 v2 API"),
     ("业务表名单数", r"数据库业务表名使用单数"),
     ("default_params 不可原地修改", r"`default_params` 不可原地修改"),
-    ("前端类型入口", r"frontend/src/utils/api/types\.ts"),
+    ("前端类型入口（OpenAPI + 过渡）", r"OpenAPI 自动生成（ADR-0078）.*frontend/src/utils/api/types\.ts"),
     (
         "已发布发布单元不可原地修改（ADR-0051）",
         r"已发布的发布单元不可原地修改（ADR-0051）[\s\S]{0,160}?"
@@ -1419,6 +1419,8 @@ GATE_TO_CI_ANCHOR = {
     # ADR-0051 Phase 3：脚本版本不可变门禁随版本目录退役（不可变性由 tool-manifest 门禁的
     # append-only + 族树⇄最新登记等价承担）。
     "transitions": ("ci.yml", "过渡登记簿检查(ADR-0051)"),
+    # ADR-0075 D5：V2 跨语言 Protobuf 契约漂移守卫（contracts/proto/agent_v2.proto ↔ backend/core/proto_v2）。
+    "proto-drift": ("ci.yml", "V2 Protobuf 契约漂移检查(ADR-0075)"),
     # ADR-0033 D0 新族门禁（#745）已随 ADR-0051 D8 退役：归类 = 族级 kind 登记，族树 ⇄ kind=script
     # 由 tool-manifest 门禁内的 check_script_packages 判定（kind=tool 挂树即红）。
     # ADR-0033 D2 Tool Contract 脚手架（#745）：fixture 靶子 + --self-test。
@@ -2199,14 +2201,14 @@ def run_self_test() -> int:
         )
 
     invariants_full = (
-        "- ASGI 入口是 `socketio.ASGIApp(sio_server, fastapi_app)`\n"
-        "- Pipeline 顶层只接受 `lifecycle`，action 唯一格式是 `script:<name>`。\n"
-        "- Plan 不存 lifecycle；组装 `pipeline_def.lifecycle`。\n"
-        "- Redis 只承载队列与瞬时跨进程通信，不作为业务事实存储。\n"
+        "- ASGI 入口过渡期保持 `socketio.ASGIApp(sio_server, fastapi_app)` 与原生 WS 并存（ADR-0078）\n"
+        "- V1 Pipeline 顶层只接受 `lifecycle`（`script:<name>`）；V2 按 ADR-0073 支持原生六阶段与 `builtin:*`/`script:*` 双形态。\n"
+        "- Plan 不存 lifecycle；V1 dispatcher 组装 `pipeline_def.lifecycle`，V2 组装六阶段定义。\n"
+        "- NATS JetStream（ADR-0074）与过渡 Redis 只承载队列/总线/瞬时态，不作为业务事实存储。\n"
         "- 生产环境必须满足 secure cookie、受限 SameSite 和 CSRF guard。\n"
         "- Pydantic 只使用 v2 API；数据库业务表名使用单数。\n"
         "- 已存在脚本版本的 `default_params` 不可原地修改。\n"
-        "- 前端 API 类型以 `frontend/src/utils/api/types.ts` 为入口。\n"
+        "- 前端 API 类型新端点强制走 OpenAPI 自动生成（ADR-0078），存量以 `frontend/src/utils/api/types.ts` 过渡收敛。\n"
         "- 已发布的发布单元不可原地修改（ADR-0051）：`tool_manifest.json` 条目与站点 `packages/`\n"
         "  只增不改；`backend/agent/scripts/<name>/` 是可演进的族源码树，改了树必须登记新版本；\n"
         "  删除按 ADR-0051 D5。"

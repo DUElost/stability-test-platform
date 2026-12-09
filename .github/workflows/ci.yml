@@ -318,6 +318,12 @@ jobs:
           python tools/dev/check_transitions.py --self-test
           python tools/dev/check_transitions.py
 
+      # ADR-0075 D5：V2 跨语言 Protobuf 契约零漂移校验（纯标准库，适配裸 Python lint 环境）。
+      - name: V2 Protobuf 契约漂移检查(ADR-0075)
+        run: |
+          python tools/dev/gen_proto_v2.py --self-test
+          python tools/dev/gen_proto_v2.py --check
+
       # ADR-0033 D2：Tool Contract **fixture 自检**（#3094 如实命名——绿灯只证
       # 验证器红绿可测 + fixture 合规，不代表任何真实新族已过准入；真实
       # entrypoint 验证留触发器：首个 kind=tool 族按 D2 契约登记进
