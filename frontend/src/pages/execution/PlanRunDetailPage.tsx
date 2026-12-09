@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, AlertCircle, AlertTriangle, FileText } from 'lucide-react';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, AlertCircle, AlertTriangle, FileText, Layers } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PageContainer } from '@/components/layout';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -13,8 +13,15 @@ import PlanRunKpiGrid, {
   type PlanRunDeviceStatusFilter,
 } from '@/components/plan-run/PlanRunKpiGrid';
 import AnomalyDashboard from '@/components/plan-run/AnomalyDashboard';
-import PlanChainSidebar from '@/components/plan-run/PlanChainSidebar';
-import PlanRunTreePanel from '@/components/plan-run/PlanRunTreePanel';
+import PlanRunTreeSidebar, {
+  type PlanRunFocusMode,
+} from '@/components/plan-run/PlanRunTreeSidebar';
+import PlanRunTreeSummaryView from '@/components/plan-run/PlanRunTreeSummaryView';
+import {
+  AttachChildDialog,
+  DeriveChildDialog,
+} from '@/components/plan-run/PlanRunTreeDialogs';
+import { CHAIN_ROLE_LABELS } from '@/components/plan-run/planRunTreeUtils';
 import BusinessFlowStepper from '@/components/plan-run/BusinessFlowStepper';
 import DeviceOverview from '@/components/plan-run/DeviceOverview';
 import { filterMinimapDevices } from '@/components/plan-run/deviceUiStatus';
@@ -37,7 +44,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog';
-import { ALERT_BANNER, PANEL, SURFACE, TEXT } from '@/design-system/tokens';
+import { ALERT_BANNER, PANEL, STATUS_CHIP, SURFACE, TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import { getRunFinishingSummary } from '@/components/plan-run/planRunStatus';
 import { ErrorState } from '@/components/ui/error-state';
@@ -55,10 +62,13 @@ export default function PlanRunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
   const id = Number(runId);
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
   const backTarget = useBackTarget('/execution/plan-runs');
 
   const [searchParams, setSearchParams] = useSearchParams();
+  const focusMode: PlanRunFocusMode =
+    searchParams.get('focus') === 'summary' ? 'summary' : 'node';
   const deviceStatusFilter = (searchParams.get('status') ?? 'all') as PlanRunDeviceStatusFilter;
   const deviceLinkFilter = (searchParams.get('link') ?? 'all') as PlanRunDeviceLinkFilter;
   const deviceHostFilter = searchParams.get('host') ?? 'all';
@@ -93,13 +103,39 @@ export default function PlanRunDetailPage() {
       ),
     [setSearchParams],
   );
-  const setDeviceStatusFilter = useCallback(
-    (s: PlanRunDeviceStatusFilter) => updateParam('status', s, s === 'all', true),
+  const setFocusMode = useCallback(
+    (mode: PlanRunFocusMode) => updateParam('focus', mode, mode === 'node'),
     [updateParam],
   );
+  const setDeviceStatusFilter = useCallback(
+    (s: PlanRunDeviceStatusFilter) =>
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (s === 'all') next.delete('status');
+          else next.set('status', s);
+          next.delete('page');
+          next.delete('focus');
+          return next;
+        },
+        { replace: true },
+      ),
+    [setSearchParams],
+  );
   const setDeviceLinkFilter = useCallback(
-    (s: PlanRunDeviceLinkFilter) => updateParam('link', s, s === 'all', true),
-    [updateParam],
+    (s: PlanRunDeviceLinkFilter) =>
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (s === 'all') next.delete('link');
+          else next.set('link', s);
+          next.delete('page');
+          next.delete('focus');
+          return next;
+        },
+        { replace: true },
+      ),
+    [setSearchParams],
   );
   const setDeviceHostFilter = useCallback(
     (h: string | 'all') => updateParam('host', h, h === 'all', true),
@@ -144,6 +180,7 @@ export default function PlanRunDetailPage() {
           next.delete('host');
           next.delete('q');
           next.delete('page');
+          next.delete('focus');
           return next;
         },
         { replace: true },
@@ -157,6 +194,13 @@ export default function PlanRunDetailPage() {
   // #3350（ADR-0023 D4）+ #3653 U4：计划快照抽屉（身份 = plan_snapshot；参数 = L2/L3 投影）
   const [snapshotOpen, setSnapshotOpen] = useState(false);
   const [snapshotJobId, setSnapshotJobId] = useState<number | null>(null);
+  // B19 W2-U5：左侧唯一树与整场汇总共享派生/挂载弹窗与动作报错态
+  const [deriveOpen, setDeriveOpen] = useState(false);
+  const [deriveInitialDeviceIds, setDeriveInitialDeviceIds] = useState<number[] | undefined>(
+    undefined,
+  );
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [treeActionError, setTreeActionError] = useState<string | null>(null);
 
   const {
     runQ,
@@ -280,6 +324,50 @@ export default function PlanRunDetailPage() {
     navigate(`/execution/plan-execute?plan=${run.plan_id}&devices=${deviceIds.join(',')}`);
   }, [id, navigate, runQ.data, toast]);
 
+  const handleSelectSummary = () => {
+    setLeftPanelOpen(false);
+    setFocusMode('summary');
+  };
+
+  const handleSelectTreeNode = (planRunId: number) => {
+    setLeftPanelOpen(false);
+    if (planRunId === id) {
+      setFocusMode('node');
+      return;
+    }
+    navigate(`/execution/plan-runs/${planRunId}`, { state: location.state });
+  };
+
+  const handleOpenDeviceDrawerFromSummary = (planRunId: number, jobId: number) => {
+    if (planRunId === id) {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete('focus');
+          next.set('drawer', String(jobId));
+          return next;
+        },
+        { replace: true },
+      );
+      return;
+    }
+    navigate(`/execution/plan-runs/${planRunId}?drawer=${jobId}`, { state: location.state });
+  };
+
+  const handleOpenDerive = (initialDeviceIds?: number[]) => {
+    setDeriveInitialDeviceIds(initialDeviceIds);
+    setDeriveOpen(true);
+  };
+
+  const handleDetachChild = async (planRunId: number) => {
+    setTreeActionError(null);
+    try {
+      await detachChildMut.mutateAsync(planRunId);
+    } catch (err: unknown) {
+      setTreeActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   usePlanRunHeaderSlot({
     runId: id,
     active: 'overview',
@@ -358,6 +446,8 @@ export default function PlanRunDetailPage() {
   const showDispatchGate = shouldShowDispatchGate(runQ.data);
   const finishingSummary = getRunFinishingSummary(runQ.data);
   const showDiag = diagOpen || gateFailed;
+  const treeNodeCount = treeQ.data?.nodes?.length ?? 0;
+  const currentTreeNode = treeQ.data?.nodes?.find((n) => n.plan_run_id === id);
 
   return (
     <PageContainer width="bleed" scrollable={false} className={cn('flex h-full flex-col overflow-hidden', SURFACE.page)}>
@@ -376,7 +466,7 @@ export default function PlanRunDetailPage() {
             'lg:translate-x-0',
           )}
         >
-          {/* Hero（含导出/中止）固定侧栏顶：原位可见，不被 KPI/链滚动遮挡 */}
+          {/* Hero（含导出/中止）固定侧栏顶：原位可见，不被树与 KPI 滚动遮挡 */}
           <div className="shrink-0 border-b border-border p-3 pb-3">
             {runQ.isLoading ? (
               <Skeleton className="h-36 w-full rounded-lg" />
@@ -425,7 +515,32 @@ export default function PlanRunDetailPage() {
               </div>
             )}
           </div>
+
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+            {/* 左侧唯一根任务树导航：切换「整场汇总 / 单次子节点 Minimap」 */}
+            <div className="shrink-0">
+              <PlanRunTreeSidebar
+                currentRunId={id}
+                planName={planName ?? runQ.data?.plan_name}
+                tree={treeQ.data}
+                chain={chainQ.data}
+                isLoading={treeQ.isLoading}
+                isError={treeQ.isError}
+                chainDispatchFailed={chainDispatchFailed}
+                focusMode={focusMode}
+                isDetaching={detachChildMut.isPending}
+                actionError={treeActionError}
+                onSelectSummary={handleSelectSummary}
+                onSelectNode={handleSelectTreeNode}
+                onNavigateLogs={(planRunId) =>
+                  navigate(`/execution/plan-runs/${planRunId}?section=delivery`)
+                }
+                onOpenDerive={() => handleOpenDerive()}
+                onOpenAttach={() => setAttachOpen(true)}
+                onDetachChild={handleDetachChild}
+              />
+            </div>
+
             <div className="shrink-0">
               <PlanRunKpiGrid
                 facets={minimapQ.data?.facets}
@@ -441,20 +556,11 @@ export default function PlanRunDetailPage() {
                 onResetFilters={resetDeviceFilters}
               />
             </div>
-            <div className="shrink-0">
-              <PlanChainSidebar
-                chain={chainQ.data}
-                isLoading={chainQ.isLoading}
-                isError={chainQ.isError}
-                chainDispatchFailed={chainDispatchFailed}
-                onNavigateRun={(planRunId) => navigate(`/execution/plan-runs/${planRunId}`)}
-              />
-            </div>
           </div>
         </aside>
 
         <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
-          {stuckJobs.length > 0 && (
+          {focusMode === 'node' && stuckJobs.length > 0 && (
             <div
               data-testid="stuck-jobs-banner"
               className={cn('flex shrink-0 items-start gap-2 px-4 py-2.5 text-xs', ALERT_BANNER.warning)}
@@ -476,203 +582,262 @@ export default function PlanRunDetailPage() {
           )}
 
           <div className="flex-1 overflow-y-auto p-3 space-y-3">
-            {/* Minimap 与设备态势常驻置顶（Owner 硬保留约束） */}
-            <DeviceOverview
-              minimapData={minimapQ.data}
-              tableData={devicesPageQ.data}
-              isLoading={minimapQ.isLoading}
-              isError={minimapQ.isError}
-              tableLoading={devicesPageQ.isLoading}
-              tableError={devicesPageQ.isError}
-              isFetchingTable={devicesPageQ.isFetching}
-              viewMode={deviceViewMode}
-              onViewModeChange={setDeviceViewMode}
-              statusFilter={deviceStatusFilter}
-              linkFilter={deviceLinkFilter}
-              hostFilter={deviceHostFilter}
-              searchQuery={deviceSearchQuery}
-              onStatusFilterChange={setDeviceStatusFilter}
-              onLinkFilterChange={setDeviceLinkFilter}
-              onHostFilterChange={setDeviceHostFilter}
-              onSearchQueryChange={setDeviceSearchQuery}
-              page={devicePage}
-              pageSize={devicePageSize}
-              pageSizeOptions={TABLE_PAGE_SIZE_OPTIONS}
-              onPageChange={setDevicePage}
-              onPageSizeChange={setDevicePageSize}
-              onSelectJobId={setSelectedJobId}
-              selectedJobId={selectedJobId}
-            />
-
-            <PlanRunTreePanel
-              currentRunId={id}
-              tree={treeQ.data}
-              isLoading={treeQ.isLoading}
-              isError={treeQ.isError}
-              devices={minimapQ.data?.devices}
-              isDeriving={deriveChildMut.isPending}
-              isAttaching={attachChildMut.isPending}
-              isDetaching={detachChildMut.isPending}
-              onNavigateRun={(planRunId) => navigate(`/execution/plan-runs/${planRunId}`)}
-              onNavigateLogs={(planRunId) =>
-                navigate(`/execution/plan-runs/${planRunId}?section=delivery`)
-              }
-              onDeriveChild={(payload) => deriveChildMut.mutateAsync(payload)}
-              onAttachChild={(payload) => attachChildMut.mutateAsync(payload)}
-              onDetachChild={(planRunId) => detachChildMut.mutateAsync(planRunId)}
-            />
-
-            <StateTabs
-              variant="underline"
-              ariaLabel="执行详情分区"
-              testId="plan-run-section-tabs"
-              activeKey={activeSection}
-              onChange={(key) => setActiveSection(key as DetailSectionTab)}
-              items={[
-                {
-                  key: 'monitoring',
-                  label: '异常与归档',
-                  panelId: 'plan-run-panel-monitoring',
-                  testId: 'plan-run-section-monitoring',
-                },
-                {
-                  key: 'delivery',
-                  label: isTerminal ? '日志与交付' : '日志与交付（归档）',
-                  panelId: 'plan-run-panel-delivery',
-                  testId: 'plan-run-section-delivery',
-                },
-                {
-                  key: 'diagnostics',
-                  label: gateFailed ? '派发与诊断（异常）' : '派发与诊断',
-                  panelId: 'plan-run-panel-diagnostics',
-                  testId: 'plan-run-section-diagnostics',
-                },
-              ]}
-            />
-
-            {activeSection === 'monitoring' && (
-              <div
-                role="tabpanel"
-                id="plan-run-panel-monitoring"
-                className="space-y-3"
-              >
-                <AnomalyDashboard
-                  runId={id}
-                  data={watcherQ.data}
-                  isLoading={watcherQ.isLoading}
-                  isError={watcherQ.isError}
-                  timeScope={watcherTimeScope}
-                  onTimeScopeChange={setWatcherTimeScope}
-                  onSelectDeviceSerial={(serial) => {
-                    // B3-3（契约 §5.1 规则 5）：Watcher 串号反查复用 Minimap 全集轻量索引，不依赖单页表格
-                    const matched = minimapQ.data?.devices.find(
-                      (d) => d.device_serial === serial,
-                    );
-                    if (matched) {
-                      setSelectedJobId(matched.job_id);
-                    } else {
-                      navigate(
-                        `/execution/plan-runs/${id}/logs?q=${encodeURIComponent(serial)}`,
-                      );
-                    }
-                  }}
-                />
-
-                <ArchiveStatusCard
-                  opsMetrics={watcherQ.data?.archive?.ops_metrics}
-                  linkStats={watcherQ.data?.archive?.link_stats}
-                  isLoading={watcherQ.isLoading}
-                  isError={watcherQ.isError}
-                  onRetry={() => void watcherQ.refetch()}
-                />
-              </div>
-            )}
-
-            {activeSection === 'delivery' && (
-              <div
-                role="tabpanel"
-                id="plan-run-panel-delivery"
-                className="space-y-3"
-              >
-                {/* #529：终态 DLE 事件视图（归档权威）。RUNNING 不渲染，见组件 gate。 */}
-                {isTerminal && <LogEventsCard runId={id} isTerminal />}
-                {isTerminal && <TestCaseResultsCard runId={id} isTerminal />}
-
-                <DedupReportCard
-                  runId={id}
-                  uploadSummary={runQ.data?.run_context?.upload_summary}
-                  extractSummary={runQ.data?.run_context?.extract}
-                  mergePlatforms={runQ.data?.run_context?.merge_platforms}
-                />
-
-                <JiraRunHistory planRunId={id} />
-              </div>
-            )}
-
-            {activeSection === 'diagnostics' && (
-              <div
-                role="tabpanel"
-                id="plan-run-panel-diagnostics"
-                className="space-y-3"
-              >
-                <BusinessFlowStepper
-                  timeline={timelineQ.data}
-                  isLoading={timelineQ.isLoading}
-                  isError={timelineQ.isError}
-                />
-
-                {showDispatchGate ? (
-                  <section data-testid="dispatch-gate-section" className="space-y-2">
-                    {precheck && (
-                      <PrecheckSummaryRow
-                        precheck={precheck}
-                        expanded={showDiag}
-                        onToggle={() => setDiagOpen((v) => !v)}
-                        gateFailed={gateFailed}
-                      />
+            {focusMode === 'summary' ? (
+              <PlanRunTreeSummaryView
+                currentRunId={id}
+                tree={treeQ.data}
+                isLoading={treeQ.isLoading}
+                isError={treeQ.isError}
+                isDetaching={detachChildMut.isPending}
+                onRetry={() => void treeQ.refetch()}
+                onSelectNode={handleSelectTreeNode}
+                onBackToCurrentNode={() => setFocusMode('node')}
+                onNavigateLogs={(planRunId) =>
+                  navigate(`/execution/plan-runs/${planRunId}?section=delivery`)
+                }
+                onOpenDeviceDrawer={handleOpenDeviceDrawerFromSummary}
+                onNavigateHandoff={(planRunIds) =>
+                  navigate(`/issue-tracker?tab=handoff&planRunIds=${planRunIds.join(',')}`)
+                }
+                onOpenDerive={(recoverableIds) => handleOpenDerive(recoverableIds)}
+                onOpenAttach={() => setAttachOpen(true)}
+                onDetachChild={handleDetachChild}
+              />
+            ) : (
+              <>
+                {treeNodeCount > 1 && treeQ.data && (
+                  <div
+                    data-testid="plan-run-node-context-bar"
+                    className={cn(
+                      PANEL.root,
+                      'flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs',
                     )}
-                    <div className={!precheck || showDiag ? '' : 'hidden'}>
-                      <DispatchGateCard
-                        precheck={precheck}
-                        dispatchState={dispatchState}
-                        isTerminal={isTerminal}
-                        onRetryDispatch={() => retryDispatchMut.mutate()}
-                        isRetrying={retryDispatchMut.isPending}
-                        retryable={runQ.data?.capabilities?.retry_dispatch}
-                      />
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={TEXT.subtitle}>单次节点视图</span>
+                      <span className={cn('font-mono font-semibold', TEXT.heading)}>#{id}</span>
+                      {currentTreeNode && (
+                        <span className={cn('rounded-full px-1.5 py-0.2 text-[10px] font-medium', STATUS_CHIP.muted)}>
+                          {CHAIN_ROLE_LABELS[currentTreeNode.chain_role] ?? currentTreeNode.chain_role}
+                        </span>
+                      )}
+                      <span className={TEXT.caption}>
+                        · 根任务树 #{treeQ.data.root_plan_run_id}（{treeNodeCount} 节点）
+                      </span>
                     </div>
-                  </section>
-                ) : (
-                  <div className={cn(PANEL.root, 'p-4 text-xs', TEXT.subtitle)}>
-                    当前 PlanRun 无需额外的派发门禁诊断信息。
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="plan-run-switch-summary-btn"
+                      onClick={handleSelectSummary}
+                      className="h-6 px-2 text-xs text-primary"
+                    >
+                      <Layers className="mr-1 h-3.5 w-3.5" />
+                      切换至整场汇总
+                    </Button>
                   </div>
                 )}
 
-                <div className={cn(PANEL.root, 'flex flex-wrap items-center justify-between gap-3 p-4')}>
-                  <div className="min-w-0">
-                    <div className={cn('text-sm font-semibold', TEXT.heading)}>
-                      冻结计划快照与参数投影（L2 / L3）
-                    </div>
-                    <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
-                      查看本次执行冻结的 Plan 步序、有效参数投影及单设备 L3 下发参数。
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setSnapshotOpen(true)}
-                    disabled={!runQ.data}
+                {/* Minimap 与设备态势常驻置顶（Owner 硬保留约束） */}
+                <DeviceOverview
+                  minimapData={minimapQ.data}
+                  tableData={devicesPageQ.data}
+                  isLoading={minimapQ.isLoading}
+                  isError={minimapQ.isError}
+                  tableLoading={devicesPageQ.isLoading}
+                  tableError={devicesPageQ.isError}
+                  isFetchingTable={devicesPageQ.isFetching}
+                  viewMode={deviceViewMode}
+                  onViewModeChange={setDeviceViewMode}
+                  statusFilter={deviceStatusFilter}
+                  linkFilter={deviceLinkFilter}
+                  hostFilter={deviceHostFilter}
+                  searchQuery={deviceSearchQuery}
+                  onStatusFilterChange={setDeviceStatusFilter}
+                  onLinkFilterChange={setDeviceLinkFilter}
+                  onHostFilterChange={setDeviceHostFilter}
+                  onSearchQueryChange={setDeviceSearchQuery}
+                  page={devicePage}
+                  pageSize={devicePageSize}
+                  pageSizeOptions={TABLE_PAGE_SIZE_OPTIONS}
+                  onPageChange={setDevicePage}
+                  onPageSizeChange={setDevicePageSize}
+                  onSelectJobId={setSelectedJobId}
+                  selectedJobId={selectedJobId}
+                />
+
+                <StateTabs
+                  variant="underline"
+                  ariaLabel="执行详情分区"
+                  testId="plan-run-section-tabs"
+                  activeKey={activeSection}
+                  onChange={(key) => setActiveSection(key as DetailSectionTab)}
+                  items={[
+                    {
+                      key: 'monitoring',
+                      label: '异常与归档',
+                      panelId: 'plan-run-panel-monitoring',
+                      testId: 'plan-run-section-monitoring',
+                    },
+                    {
+                      key: 'delivery',
+                      label: isTerminal ? '日志与交付' : '日志与交付（归档）',
+                      panelId: 'plan-run-panel-delivery',
+                      testId: 'plan-run-section-delivery',
+                    },
+                    {
+                      key: 'diagnostics',
+                      label: gateFailed ? '派发与诊断（异常）' : '派发与诊断',
+                      panelId: 'plan-run-panel-diagnostics',
+                      testId: 'plan-run-section-diagnostics',
+                    },
+                  ]}
+                />
+
+                {activeSection === 'monitoring' && (
+                  <div
+                    role="tabpanel"
+                    id="plan-run-panel-monitoring"
+                    className="space-y-3"
                   >
-                    <FileText className="mr-1.5 h-3.5 w-3.5" />
-                    打开计划快照
-                  </Button>
-                </div>
-              </div>
+                    <AnomalyDashboard
+                      runId={id}
+                      data={watcherQ.data}
+                      isLoading={watcherQ.isLoading}
+                      isError={watcherQ.isError}
+                      timeScope={watcherTimeScope}
+                      onTimeScopeChange={setWatcherTimeScope}
+                      onSelectDeviceSerial={(serial) => {
+                        // B3-3（契约 §5.1 规则 5）：Watcher 串号反查复用 Minimap 全集轻量索引，不依赖单页表格
+                        const matched = minimapQ.data?.devices.find(
+                          (d) => d.device_serial === serial,
+                        );
+                        if (matched) {
+                          setSelectedJobId(matched.job_id);
+                        } else {
+                          navigate(
+                            `/execution/plan-runs/${id}/logs?q=${encodeURIComponent(serial)}`,
+                          );
+                        }
+                      }}
+                    />
+
+                    <ArchiveStatusCard
+                      opsMetrics={watcherQ.data?.archive?.ops_metrics}
+                      linkStats={watcherQ.data?.archive?.link_stats}
+                      isLoading={watcherQ.isLoading}
+                      isError={watcherQ.isError}
+                      onRetry={() => void watcherQ.refetch()}
+                    />
+                  </div>
+                )}
+
+                {activeSection === 'delivery' && (
+                  <div
+                    role="tabpanel"
+                    id="plan-run-panel-delivery"
+                    className="space-y-3"
+                  >
+                    {/* #529：终态 DLE 事件视图（归档权威）。RUNNING 不渲染，见组件 gate。 */}
+                    {isTerminal && <LogEventsCard runId={id} isTerminal />}
+                    {isTerminal && <TestCaseResultsCard runId={id} isTerminal />}
+
+                    <DedupReportCard
+                      runId={id}
+                      uploadSummary={runQ.data?.run_context?.upload_summary}
+                      extractSummary={runQ.data?.run_context?.extract}
+                      mergePlatforms={runQ.data?.run_context?.merge_platforms}
+                    />
+
+                    <JiraRunHistory planRunId={id} />
+                  </div>
+                )}
+
+                {activeSection === 'diagnostics' && (
+                  <div
+                    role="tabpanel"
+                    id="plan-run-panel-diagnostics"
+                    className="space-y-3"
+                  >
+                    <BusinessFlowStepper
+                      timeline={timelineQ.data}
+                      isLoading={timelineQ.isLoading}
+                      isError={timelineQ.isError}
+                    />
+
+                    {showDispatchGate ? (
+                      <section data-testid="dispatch-gate-section" className="space-y-2">
+                        {precheck && (
+                          <PrecheckSummaryRow
+                            precheck={precheck}
+                            expanded={showDiag}
+                            onToggle={() => setDiagOpen((v) => !v)}
+                            gateFailed={gateFailed}
+                          />
+                        )}
+                        <div className={!precheck || showDiag ? '' : 'hidden'}>
+                          <DispatchGateCard
+                            precheck={precheck}
+                            dispatchState={dispatchState}
+                            isTerminal={isTerminal}
+                            onRetryDispatch={() => retryDispatchMut.mutate()}
+                            isRetrying={retryDispatchMut.isPending}
+                            retryable={runQ.data?.capabilities?.retry_dispatch}
+                          />
+                        </div>
+                      </section>
+                    ) : (
+                      <div className={cn(PANEL.root, 'p-4 text-xs', TEXT.subtitle)}>
+                        当前 PlanRun 无需额外的派发门禁诊断信息。
+                      </div>
+                    )}
+
+                    <div className={cn(PANEL.root, 'flex flex-wrap items-center justify-between gap-3 p-4')}>
+                      <div className="min-w-0">
+                        <div className={cn('text-sm font-semibold', TEXT.heading)}>
+                          冻结计划快照与参数投影（L2 / L3）
+                        </div>
+                        <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
+                          查看本次执行冻结的 Plan 步序、有效参数投影及单设备 L3 下发参数。
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setSnapshotOpen(true)}
+                        disabled={!runQ.data}
+                      >
+                        <FileText className="mr-1.5 h-3.5 w-3.5" />
+                        打开计划快照
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
       </div>
+
+      <DeriveChildDialog
+        open={deriveOpen}
+        onOpenChange={setDeriveOpen}
+        currentRunId={id}
+        devices={minimapQ.data?.devices ?? []}
+        initialDeviceIds={deriveInitialDeviceIds}
+        isDeriving={deriveChildMut.isPending}
+        onDeriveChild={(payload) => deriveChildMut.mutateAsync(payload)}
+      />
+
+      <AttachChildDialog
+        open={attachOpen}
+        onOpenChange={setAttachOpen}
+        currentRunId={id}
+        isAttaching={attachChildMut.isPending}
+        onAttachChild={(payload) => attachChildMut.mutateAsync(payload)}
+      />
 
       <DeviceDetailDrawer
         open={selectedJobId != null}

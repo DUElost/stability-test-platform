@@ -1,4 +1,11 @@
-import type { DeviceMatrixItem, PlanDispatchState, PlanRun, WatcherTimeScope } from '@/utils/api/types';
+import type {
+  DeviceMatrixItem,
+  PlanDispatchState,
+  PlanRun,
+  PlanRunStatus,
+  PlanRunTree,
+  WatcherTimeScope,
+} from '@/utils/api/types';
 import { dedupKeys, planRunKeys } from '@/utils/api/queryKeys';
 import { isPlanRunTerminal } from '@/components/plan-run/planRunStatus';
 
@@ -138,6 +145,26 @@ export function planRunRefetchInterval(
 }
 
 /**
+ * ADR-0070 / B19 W2-U5：根任务树轮询策略。
+ * 整树全部节点终态时自动停止轮询；当前节点已终态但同树仍有活跃子节点时降频慢轮询。
+ */
+export function planRunTreeRefetchInterval(
+  tree: PlanRunTree | undefined,
+  run: PlanRun | undefined,
+  isRunTerminal: boolean,
+): number | false {
+  const nodes = tree?.nodes;
+  if (nodes && nodes.length > 0) {
+    const allTreeTerminal = nodes.every((node) =>
+      isPlanRunTerminal(node.status as PlanRunStatus),
+    );
+    if (allTreeTerminal) return false;
+    return isRunTerminal ? SLOW_REFETCH_MS : planRunRefetchInterval(run, false);
+  }
+  return isRunTerminal ? false : planRunRefetchInterval(run, false);
+}
+
+/**
  * #1193：手动刷新（refreshAll）覆盖的查询键全集。
  * 必须含后处理产物查询——去重状态（scan/merge/extract）与逐条用例结果在终态后
  * 仍会异步到达，被「刷新」遗漏时用户看不到新产物。纯函数便于回归断言键表。
@@ -152,6 +179,7 @@ export function planRunRefreshKeys(id: number) {
     // 点过「加载更多」后那条缓存不再被部分匹配命中 → 头部「刷新」漏掉 DLE 卡片。
     planRunKeys.logEventsByRun(id),
     planRunKeys.chain(id),
+    planRunKeys.tree(id),
     planRunKeys.logsByRun(id),
     dedupKeys.status(id),
     planRunKeys.testCaseResults(id),

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   attachChild: vi.fn(),
   detachChild: vi.fn(),
   jobParameterProjection: vi.fn(),
+  socketOpts: { current: undefined as { enabled?: boolean } | undefined },
 }));
 
 vi.mock('@/hooks/useToast', () => ({
@@ -25,15 +26,18 @@ vi.mock('@/hooks/useToast', () => ({
 }));
 
 vi.mock('@/hooks/useSocketIO', () => ({
-  useSocketIO: () => ({
-    isConnected: true,
-    connectionStatus: 'connected',
-    lastMessage: null,
-    sendMessage: vi.fn(),
-    reconnectAttempt: 0,
-    connect: vi.fn(),
-    disconnect: vi.fn(),
-  }),
+  useSocketIO: (_url: string, opts?: { enabled?: boolean }) => {
+    mocks.socketOpts.current = opts;
+    return {
+      isConnected: true,
+      connectionStatus: 'connected',
+      lastMessage: null,
+      sendMessage: vi.fn(),
+      reconnectAttempt: 0,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('@/utils/api', () => ({
@@ -185,5 +189,50 @@ describe('usePlanRunDetailData (#3653 U4)', () => {
       12,
       expect.objectContaining({ skip: 0, limit: 50 }),
     );
+  });
+
+  it('W2-U5: marks terminal runs as terminal and disables Socket.IO subscription automatically', async () => {
+    mocks.get.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      status: 'SUCCESS',
+      parameter_projection: null,
+      plan_snapshot: null,
+    });
+    mocks.getTree.mockResolvedValueOnce({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      planned_device_count: 1,
+      passed_device_count: 1,
+      failed_device_count: 0,
+      recoverable_online_count: 0,
+      device_log_summary: { total: 0, by_event_type: {}, representative_events: [] },
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'SUCCESS',
+          run_type: 'MANUAL',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+      ],
+      root_errors: [],
+      latest_devices: [],
+    });
+
+    const { result } = renderHook(
+      () => usePlanRunDetailData(12, { ...filters, projectionJobId: null }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.isTerminal).toBe(true));
+    await waitFor(() => expect(result.current.treeQ.isSuccess).toBe(true));
+    expect(mocks.socketOpts.current?.enabled).toBe(false);
+    expect(planRunKeys.tree(12)).toEqual(['plan-runs', 'tree', 12]);
   });
 });

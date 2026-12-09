@@ -10,6 +10,7 @@ import {
   planRunPrecheckInvalidateKeys,
   planRunRefetchInterval,
   planRunRefreshKeys,
+  planRunTreeRefetchInterval,
   SLOW_REFETCH_MS,
 } from '@/hooks/plan-run/planRunDetailUtils';
 import { describePlanRunAbortResult } from '@/components/plan-run/planRunAbortFeedback';
@@ -148,12 +149,13 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     refetchInterval: isTerminal ? false : refetchInterval,
   });
 
-  // ADR-0070 / B15 U4：根级主/子 PlanRun 树聚合视图
+  // ADR-0070 / B15 U4 + B19 W2-U5：根级主/子 PlanRun 树聚合视图（整树终态自动停轮询）
   const treeQ = useQuery({
-    queryKey: ['plan-runs', 'tree', id] as const,
+    queryKey: planRunKeys.tree(id),
     queryFn: () => api.planRuns.getTree(id),
     enabled: !!id,
-    refetchInterval: isTerminal ? false : refetchInterval,
+    refetchInterval: (query) =>
+      planRunTreeRefetchInterval(query.state.data, runQ.data, isTerminal),
   });
 
   // #3653 U4：按具体 Job 读 L3；键含 jobId，切换设备不会串缓存值。
@@ -182,11 +184,10 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
   }, [qc, id]);
 
   const refreshAll = useCallback(() => {
-    // #1193：手动刷新覆盖去重状态与逐条用例结果等后处理产物（键表见 utils）。
+    // #1193：手动刷新覆盖去重状态与逐条用例结果等后处理产物（键表见 utils，含 tree）。
     for (const key of planRunRefreshKeys(id)) {
       qc.invalidateQueries({ queryKey: key });
     }
-    qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
     invalidateSelectedJob();
   }, [qc, id, invalidateSelectedJob]);
 
@@ -207,7 +208,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
         // Run 级状态变迁低频，保持即时（abort/终态需尽快反映）。
         qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
-        qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+        qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.timeline(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.devicesByRun(id) });
         qc.invalidateQueries({ queryKey: planRunKeys.logsByRun(id) });
@@ -316,7 +317,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     mutationFn: (payload: PlanRunDeriveChildInput) => api.planRuns.deriveChild(id, payload),
     onSuccess: (child) => {
       toast.success(`已派生子计划 PlanRun #${child.id}`);
-      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
     },
@@ -330,7 +331,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     mutationFn: (payload: PlanRunAttachChildInput) => api.planRuns.attachChild(id, payload),
     onSuccess: (child) => {
       toast.success(`已将 PlanRun #${child.id} 归并挂载到当前树`);
-      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
     },
@@ -344,7 +345,7 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
     mutationFn: (targetRunId: number) => api.planRuns.detachChild(targetRunId),
     onSuccess: (child) => {
       toast.success(`已将 PlanRun #${child.id} 解绑为独立根`);
-      qc.invalidateQueries({ queryKey: ['plan-runs', 'tree', id] });
+      qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
     },
