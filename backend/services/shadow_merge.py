@@ -2,23 +2,150 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+from typing import Any, Optional
 from uuid import UUID
 
+from sqlalchemy import select
+
+from backend.agent.contracts.aee_metadata import is_placeholder_dle_event_type
 from backend.agent.contracts.evidence import evidence_complete
 from backend.agent.contracts.scan_device_id import normalize_device_id
 from backend.core.metrics import shadow_merge_device_id_serial_mismatch_total, shadow_merge_failed_final_total
 from backend.core.database import SessionLocal
 from backend.core.settings.scheduler import get_scheduler_settings
+from backend.models.job import JobInstance
+from backend.models.plan import Plan
+from backend.models.plan_run import PlanRun
+from backend.models.project import Specialty, TestProject
 from backend.services import evidence_publication
 from backend.services import issue_fact_store as facts
 from backend.services import shadow_delivery
+from backend.services.plan_run_offline_policy import extract_frozen_specialty_key
+from backend.services.report_service import classify_single_event_risk_level
 from backend.services.scan_membership import build_request, match_issues, read_report, validate_match
 
 logger = logging.getLogger(__name__)
+
+
+def _clip_str(value: Any, max_len: int) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    return stripped[:max_len]
+
+
+@dataclass(frozen=True)
+class _RunOccurrenceContext:
+    """单轮 ``_ingest`` 预加载的只读上下文（O(1) 查询，避免逐条发生 N+1）。"""
+
+    project_key: Optional[str] = None
+    specialty_key: Optional[str] = None
+    uniform_build_version: Optional[str] = None
+    device_builds: dict[str, Optional[str]] = field(default_factory=dict)
+    job_to_device_id: dict[int, int] = field(default_factory=dict)
+
+    def resolve_build_version(self, dle_job_id: Optional[int]) -> Optional[str]:
+        """按 ADR-0056 D6 仅在可证明时解析冻结 build_version；混 Build 或缺失返回 None。"""
+        if dle_job_id is not None:
+            device_id = self.job_to_device_id.get(int(dle_job_id))
+            if device_id is not None:
+                key = str(device_id)
+                if key in self.device_builds:
+                    return self.device_builds[key]
+        if self.uniform_build_version is not None:
+            if not self.device_builds or all(
+                v == self.uniform_build_version for v in self.device_builds.values()
+            ):
+                return self.uniform_build_version
+        return None
+
+
+def _load_run_occurrence_context(db, plan_run_id: int) -> _RunOccurrenceContext:
+    """按 ``PlanRun`` 冻结快照加载新首见 ``IssueOccurrence`` 的可证明上下文。
+
+    严守 ADR-0056 D1 / ADR-0062 I1 / ADR-0072 D2.2：
+    - ``project_key`` 仅来自 ``plan_run.project_id``（冻结归因），绝不回查活表设备归属；
+    - ``specialty_key`` 优先读快照冻结值（含显式 ``None``），仅历史缺键快照回退 ``Plan.specialty_id``；
+    - ``build_version`` 仅来自 ``run_context.device_builds`` / ``plan_run.build_version``，绝不读活表设备版本。
+    """
+    plan_run = db.get(PlanRun, plan_run_id)
+    if plan_run is None:
+        return _RunOccurrenceContext()
+
+    snapshot = plan_run.plan_snapshot if isinstance(plan_run.plan_snapshot, dict) else {}
+    run_ctx = plan_run.run_context if isinstance(plan_run.run_context, dict) else {}
+
+    project_key: Optional[str] = None
+    if plan_run.project_id is not None:
+        project_key = _clip_str(
+            db.execute(
+                select(TestProject.project_key).where(TestProject.id == plan_run.project_id)
+            ).scalar_one_or_none(),
+            64,
+        )
+        if project_key is None:
+            # ADR-0029 v2.5 M4：若项目行已被删除，仅在快照内 project_id 一致时兜底读取冻结 project_key。
+            plp = snapshot.get("project_log_profile")
+            if isinstance(plp, dict) and plp.get("project_id") == plan_run.project_id:
+                project_key = _clip_str(plp.get("project_key"), 64)
+
+    has_frozen_spec, frozen_spec = extract_frozen_specialty_key(snapshot)
+    if has_frozen_spec:
+        specialty_key = _clip_str(frozen_spec, 64)
+    else:
+        specialty_key = _clip_str(
+            db.execute(
+                select(Specialty.key)
+                .join(Plan, Plan.specialty_id == Specialty.id)
+                .where(Plan.id == plan_run.plan_id)
+            ).scalar_one_or_none(),
+            64,
+        )
+
+    uniform_build = _clip_str(plan_run.build_version, 256)
+    raw_dev_builds = run_ctx.get("device_builds")
+    device_builds: dict[str, Optional[str]] = {}
+    if isinstance(raw_dev_builds, dict):
+        for dev_key, raw_bv in raw_dev_builds.items():
+            device_builds[str(dev_key)] = _clip_str(raw_bv, 256)
+
+    job_rows = db.execute(
+        select(JobInstance.id, JobInstance.device_id).where(
+            JobInstance.plan_run_id == plan_run_id
+        )
+    ).all()
+    job_to_device_id = {int(job_id): int(dev_id) for job_id, dev_id in job_rows}
+
+    return _RunOccurrenceContext(
+        project_key=project_key,
+        specialty_key=specialty_key,
+        uniform_build_version=uniform_build,
+        device_builds=device_builds,
+        job_to_device_id=job_to_device_id,
+    )
+
+
+def _resolve_occurrence_risk_level(group: dict[str, Any], dle: Any) -> Optional[str]:
+    """解析单次新首见发生的风险级别（``S`` / ``A`` / ``B`` 或 ``None``）。
+
+    优先消费厂商签名 ``exp_class``（非占位词时即权威，不再回落 DLE 字段）；
+    仅 ``exp_class`` 为空或占位词时依次回落 ``dle.event_subtype`` / ``dle.event_type``。
+    """
+    sig = group.get("signature") if isinstance(group, dict) else None
+    exp_class = sig.get("exp_class") if isinstance(sig, dict) else None
+    if isinstance(exp_class, str) and not is_placeholder_dle_event_type(exp_class):
+        return _clip_str(classify_single_event_risk_level(exp_class), 8)
+    for candidate in (getattr(dle, "event_subtype", None), getattr(dle, "event_type", None)):
+        if isinstance(candidate, str) and not is_placeholder_dle_event_type(candidate):
+            return _clip_str(classify_single_event_risk_level(candidate), 8)
+    return None
 
 
 def _summary():
@@ -153,6 +280,7 @@ def _ingest(db, row, matcher):
     summary['unmapped_by_reason'] = dict(unmapped)
     summary['unmapped_rows'] = sum(unmapped.values())
     issues = set()
+    run_ctx = _load_run_occurrence_context(db, row.plan_run_id) if request['rows'] else _RunOccurrenceContext()
     # Keep first-observation ownership in the original input order after resolving anchors.
     for r in request['rows']:
         group = report_by_ref[r['ref']]
@@ -180,9 +308,22 @@ def _ingest(db, row, matcher):
             occurrence = (facts.find_occurrence_by_key(db, occurrence_key=key) if key else
                           facts.find_occurrence_by_dle(db, dle_id=dle_id))
             if occurrence is None:
-                occurrence = facts.record_issue_occurrence(db, signature_id=signature_id, occurrence_key=key,
-                    serial=dle.serial, observed_at=dle.detected_at, first_seen_source=mapping['source'],
-                    first_seen_plan_run_id=row.plan_run_id, first_seen_round_id=row.id)
+                # B16 W1-U4 / ADR-0056 D1 / ADR-0062 I1：仅新建首见发生时传最佳可得可空 4 列；
+                # 复用既有发生时绝不改写历史行，亦不回填或重放历史记录。
+                occurrence = facts.record_issue_occurrence(
+                    db,
+                    signature_id=signature_id,
+                    occurrence_key=key,
+                    serial=dle.serial,
+                    build_version=run_ctx.resolve_build_version(dle.job_id),
+                    project_key=run_ctx.project_key,
+                    specialty_key=run_ctx.specialty_key,
+                    risk_level=_resolve_occurrence_risk_level(group, dle),
+                    observed_at=dle.detected_at,
+                    first_seen_source=mapping['source'],
+                    first_seen_plan_run_id=row.plan_run_id,
+                    first_seen_round_id=row.id,
+                )
                 new_occurrences.add(occurrence.id)
             else:
                 if occurrence.id not in new_occurrences:

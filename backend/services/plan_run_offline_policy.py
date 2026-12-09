@@ -72,6 +72,27 @@ def _iter_snapshot_steps(plan_snapshot: Any) -> list[dict[str, Any]]:
     return steps
 
 
+def extract_frozen_specialty_key(plan_snapshot: Any) -> Tuple[bool, Optional[str]]:
+    """从 ``plan_snapshot`` 提取派发期冻结的 ``specialty_key``（ADR-0072 D2.2）。
+
+    返回 ``(has_frozen_key, normalized_key_or_none)``：
+    - ``has_frozen_key=True`` 且值为 ``None`` 表示该 Run 显式冻结为「未设专项」，
+      调用方不得回退查询活表 ``Plan.specialty_id``；
+    - 仅当 ``has_frozen_key=False``（历史快照缺失该键）时，才允许回退活表。
+    """
+    if isinstance(plan_snapshot, dict):
+        plan_meta = plan_snapshot.get("plan")
+        if isinstance(plan_meta, dict) and "specialty_key" in plan_meta:
+            raw = plan_meta.get("specialty_key")
+            val = "" if raw is None else str(raw).strip().lower()
+            return True, (val or None)
+        if "specialty_key" in plan_snapshot:
+            raw = plan_snapshot.get("specialty_key")
+            val = "" if raw is None else str(raw).strip().lower()
+            return True, (val or None)
+    return False, None
+
+
 def resolve_run_offline_policy(
     plan_snapshot: Any,
     specialty_key: Optional[str] = None,
@@ -82,17 +103,10 @@ def resolve_run_offline_policy(
     （含显式冻结为 ``None`` 的情形，不得回退活表入参）；仅当历史快照缺失该键时
     才回退至调用方传入的活表 ``specialty_key``。
     """
-    has_frozen_spec = False
-    spec = ""
-    if isinstance(plan_snapshot, dict):
-        plan_meta = plan_snapshot.get("plan")
-        if isinstance(plan_meta, dict) and "specialty_key" in plan_meta:
-            has_frozen_spec = True
-            spec = str(plan_meta.get("specialty_key") or "").strip().lower()
-        elif "specialty_key" in plan_snapshot:
-            has_frozen_spec = True
-            spec = str(plan_snapshot.get("specialty_key") or "").strip().lower()
-    if not has_frozen_spec:
+    has_frozen_spec, frozen_spec = extract_frozen_specialty_key(plan_snapshot)
+    if has_frozen_spec:
+        spec = frozen_spec or ""
+    else:
         spec = (specialty_key or "").strip().lower()
 
     if spec in _OFFLINE_EXPECTED_SPECIALTIES:

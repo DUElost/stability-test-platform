@@ -28,6 +28,7 @@ from backend.api.schemas.project import (
     InventoryModelOut,
     InventorySummaryOut,
     ProjectCreateIn,
+    ProjectCoverageMatrixOut,
     ProjectDetailOut,
     ProjectMapIn,
     ProjectMapPreviewOut,
@@ -54,6 +55,7 @@ from backend.services.project_mapping import (
     preview_project_mapping,
     remove_project_mapping_rule,
 )
+from backend.services.project_matrix import build_project_coverage_matrix
 from backend.services.project_registry import (
     UPDATABLE_FIELDS,
     archive_project_entry,
@@ -352,6 +354,16 @@ def list_project_models(
 ):
     """#1520 薄壳：型号覆盖在 ``project_catalog.list_project_model_coverage``。"""
     return ok(list_project_model_coverage(db, project_key))
+
+
+@router.get("/{project_key}/matrix", response_model=ApiResponse[ProjectCoverageMatrixOut])
+def get_project_matrix(
+    project_key: str,
+    limit_builds: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    return ok(build_project_coverage_matrix(db, project_key, limit_builds=limit_builds))
 
 
 @router.get("/{project_key}", response_model=ApiResponse[ProjectDetailOut])
