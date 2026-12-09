@@ -113,6 +113,8 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "ensure_flash_prereqs",
     "ensure_flash_prereqs_request",
     "export",
+    "host_capability_converge",  # B17-U2 #4392 能力前置收敛/受控回退终态审计；business 90d
+    "host_capability_converge_request",  # B17-U2 #4392 能力前置收敛/受控回退请求审计；business 90d
     "host_health_probe_agent_mute",
     "host_retired_log_tail",
     "hot_update",
@@ -163,6 +165,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "unretire_host",
     "unverified_probe_result",  # #3752 U8 / #3723 v1.7.12 不可信 probe 诊断；与 device_return_override 同族，90d
     "update",
+    "update_host_capability_policy",  # B17-U2 #4392 主机能力目标策略更新审计；business 90d
     "update_project",
     "update_tags",
     "update_watcher_admin_state",

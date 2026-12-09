@@ -1,6 +1,6 @@
 # Ownership X1：幽灵 `script_meta` 概念名勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

@@ -6,15 +6,14 @@ import {
   FileBox,
   FolderKanban,
   HardDrive,
-  Layers,
   LayoutDashboard,
   ListTodo,
   Rocket,
   Server,
   Smartphone,
-  TestTube2,
   Wifi,
 } from 'lucide-react';
+import { ENTITY_LABELS, NAV_GROUP_LABELS } from '@/constants/entityLabels';
 
 export interface NavItem {
   path: string;
@@ -27,49 +26,47 @@ export interface NavItem {
 export interface NavGroup {
   label: string;
   items: NavItem[];
-  /** 仅低频长尾组默认折叠，核心工作组默认展开减少跨组点击 */
+  /** 可选默认折叠标记；4 组 12 页导航下所有业务分组默认展开 */
   defaultCollapsed?: boolean;
 }
 
-
+/**
+ * 4 组 12 页侧栏导航（Batch B19 / W2-U1，总纲 §3.1；AI 助手在 Sidebar 置顶）。
+ * 路由 path 全部保持向后兼容，`/results` 与 `/test-suites` 由路由器无损重定向。
+ */
 export const navGroups: NavGroup[] = [
   {
-    label: '工作区',
+    label: NAV_GROUP_LABELS.overviewAndProjects,
     items: [
-      { path: '/', label: '仪表盘', icon: LayoutDashboard },
-      { path: '/projects', label: '项目登记簿', icon: FolderKanban },
-      { path: '/orchestration/plans', label: 'Plan 管理', icon: FileBox },
-      { path: '/execution/plan-execute', label: '执行 Plan', icon: Rocket },
-      { path: '/execution/plan-runs', label: '执行记录', icon: ListTodo },
+      { path: '/', label: ENTITY_LABELS.dashboard, icon: LayoutDashboard },
+      { path: '/projects', label: ENTITY_LABELS.project, icon: FolderKanban },
     ],
   },
   {
-    label: '分析报告',
+    label: NAV_GROUP_LABELS.testAndExecution,
     items: [
-      { path: '/results', label: '测试结果', icon: TestTube2 },
-      { path: '/issue-tracker', label: '问题追踪', icon: AlertCircle },
+      { path: '/orchestration/plans', label: ENTITY_LABELS.plan, icon: FileBox },
+      { path: '/execution/plan-execute', label: ENTITY_LABELS.planExecute, icon: Rocket },
+      { path: '/execution/plan-runs', label: ENTITY_LABELS.planRun, icon: ListTodo },
+      { path: '/schedules', label: ENTITY_LABELS.schedule, icon: CalendarClock },
     ],
   },
   {
-    // 核心运维资源：与工作区同为日常高频入口，默认展开
-    label: '资源',
+    label: NAV_GROUP_LABELS.analyticsAndReports,
     items: [
-      { path: '/hosts', label: '主机集群', icon: Server },
-      { path: '/devices', label: '物理设备', icon: Smartphone },
-      { path: '/script-management', label: '脚本库', icon: Code2 },
-      { path: '/test-suites', label: '用例套件', icon: Layers },
-      { path: '/storage', label: '文件服务器', icon: HardDrive, adminOnly: true },
+      { path: '/issue-tracker', label: ENTITY_LABELS.issueTracker, icon: AlertCircle },
     ],
   },
   {
-    // 低频长尾：默认折叠，活跃时自动展开
-    label: '更多功能',
-    defaultCollapsed: true,
+    label: NAV_GROUP_LABELS.resourceManagement,
     items: [
+      { path: '/devices', label: ENTITY_LABELS.device, icon: Smartphone },
+      { path: '/hosts', label: ENTITY_LABELS.host, icon: Server },
+      { path: '/script-management', label: ENTITY_LABELS.script, icon: Code2 },
       // #2360 / ADR-0066 D7：页面全部接口 admin-only，入口对非 admin 隐藏——
       // /wifi 升级为 /network-supply，路由保留旧路径重定向。
-      { path: '/network-supply', label: '网络供给', icon: Wifi, adminOnly: true },
-      { path: '/schedules', label: '定时调度', icon: CalendarClock },
+      { path: '/network-supply', label: ENTITY_LABELS.networkSupply, icon: Wifi, adminOnly: true },
+      { path: '/storage', label: ENTITY_LABELS.fileServer, icon: HardDrive, adminOnly: true },
     ],
   },
 ];

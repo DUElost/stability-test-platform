@@ -1,6 +1,6 @@
 # 全站页面滚动：overflow 中间层吞滚轮排查
 
-Status: preview
+Status: implemented
 Class: bug-fix
 
 ## 根因

@@ -119,4 +119,10 @@ agent_flash_prereq_packages_unisoc:
 agent_flash_prereq_packages_vbus:
   - uhubctl
 
+# USB 反向供网宿主依赖与 opt-in 开关（ADR-0071 / B17-U2；与 backend/services/host_capabilities.py 同源）
+agent_configure_usbnet: false
+agent_usbnet_packages:
+  - dnsmasq-base
+  - iptables
+
 # 进程日志轮转（#2205）变量已移至 group_vars/all.yml（#2218：两面共享）。

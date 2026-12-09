@@ -426,3 +426,42 @@ def test_both_playbooks_trigger_udev_after_rule_change():
             assert "agent_ensure_flash_prereqs" in when, (
                 "update 链的 trigger 任务必须受 opt-in 开关门控"
             )
+
+
+def test_flash_prereqs_contract_symmetrical_with_group_vars_and_playbooks():
+    """ADR-0071 §5.1 / B17-U2：contracts/flash_prereqs.py、group_vars 与新收敛 playbook 严格同源。"""
+    from backend.agent.contracts import flash_prereqs as fp_contract
+
+    pf = _load_preflight()
+    assert fp_contract.FLASH_V5_PACKAGES == tuple(pf._DEFAULT_PACKAGES)
+    assert fp_contract.FLASH_V6_PACKAGES == tuple(pf._V6_PACKAGES)
+    assert fp_contract.FLASH_UNISOC_PACKAGES == tuple(pf._UNISOC_PACKAGES)
+    assert fp_contract.MTK_TTYACM_UDEV_RULE_PATH == pf._UDEV_RULE_PATH
+    assert fp_contract.MTK_TTYACM_UDEV_RULE_LINE == pf._UDEV_RULE_LINE
+    assert fp_contract.MTK_TTYACM_UDEV_RULE_LINE_LEGACY == pf._UDEV_RULE_LINE_LEGACY
+    assert fp_contract.MODEMMANAGER_IGNORE_RULE_PATH == _MM_IGNORE_RULE_PATH
+    assert fp_contract.MODEMMANAGER_IGNORE_RULE_LINE.strip() == _MM_IGNORE_RULE_LINE
+    assert fp_contract.ANDROID_USB_UDEV_RULE_PATH == _ADB_USB_RULE_PATH
+    assert fp_contract.ANDROID_USB_UDEV_RULE_LINE.strip() == _ADB_USB_RULE_LINE
+    assert fp_contract.ANDROID_USB_UDEV_RULE_LINE_LEGACY.strip() == _ADB_USB_RULE_LINE_FALLBACK
+
+    gv = yaml.safe_load(GROUP_VARS.read_text(encoding="utf-8"))
+    assert tuple(gv["agent_flash_prereq_packages"]) == fp_contract.FLASH_V5_PACKAGES
+    assert tuple(gv["agent_flash_prereq_packages_v6"]) == fp_contract.FLASH_V6_PACKAGES
+    assert tuple(gv["agent_flash_prereq_packages_unisoc"]) == fp_contract.FLASH_UNISOC_PACKAGES
+    assert tuple(gv["agent_flash_prereq_packages_vbus"]) == fp_contract.FLASH_VBUS_PACKAGES
+    assert gv["agent_configure_usbnet"] is False
+    assert gv["agent_usbnet_packages"] == ["dnsmasq-base", "iptables"]
+
+    converge_pb = REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml"
+    assert converge_pb.exists()
+    pb_text = converge_pb.read_text(encoding="utf-8")
+    assert fp_contract.MTK_TTYACM_UDEV_RULE_PATH in pb_text
+    assert fp_contract.MODEMMANAGER_IGNORE_RULE_PATH in pb_text
+    assert fp_contract.ANDROID_USB_UDEV_RULE_PATH in pb_text
+    assert (
+        "(agent_flash_prereq_packages + agent_flash_prereq_packages_v6"
+        " + agent_flash_prereq_packages_unisoc"
+        " + agent_flash_prereq_packages_vbus) | join(' ')"
+    ) in pb_text
+

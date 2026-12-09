@@ -1,6 +1,6 @@
 # 审计日志页无法滚动
 
-Status: preview
+Status: implemented
 Class: bug-fix
 
 ## Decision

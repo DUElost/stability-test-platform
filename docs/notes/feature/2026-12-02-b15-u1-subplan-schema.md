@@ -1,6 +1,6 @@
 # B15 U1：Plan/PlanRun 子计划树字段、索引收窄与快照冻结
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4296

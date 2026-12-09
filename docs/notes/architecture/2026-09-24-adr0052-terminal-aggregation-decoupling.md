@@ -1,7 +1,9 @@
 # Agent Note：ADR-0052 草案（终态事实与父 Run 聚合解耦）+ 容量 P0 上线手册
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：[ADR-0052](../../adr/ADR-0052-terminal-fact-parent-aggregation-decoupling.md) 已 Accepted v1.1 且 #3244（迁移 `d4e8f2a7c9b1`）已落地；正文保留原起草时点快照。
 
 - 日期：2026-09-24
 - 范围：**文档**——`docs/adr/ADR-0052-*.md`（Proposed v0.1）、`docs/operations/2026-09-24-capacity-p0-rollout-runbook.md`、三处索引（`docs/adr/README.md`、`docs/DOC-MAP.md`、`docs/operations/README.md`）

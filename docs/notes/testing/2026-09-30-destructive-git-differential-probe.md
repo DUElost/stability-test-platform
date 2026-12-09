@@ -1,6 +1,6 @@
 # 破坏性 Git 的可重复 Bash 差分探针（#3553 / #3516 G1）
 
-Status: proposed
+Status: implemented
 Class: testing
 
 ## Decision

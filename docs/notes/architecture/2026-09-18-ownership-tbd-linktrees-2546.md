@@ -1,6 +1,6 @@
 # ownership TBD 补锚 + LINK_TREES docs/adr（#2546）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

@@ -1,6 +1,6 @@
 # B13 S1: USB-Net Pool Decoupling, Manual/Job Ownership & Pre-Flash Clear
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4212

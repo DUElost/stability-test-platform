@@ -1,6 +1,6 @@
 # B6 U8: bounded disarm guard and result policy
 
-Status: proposed
+Status: implemented
 Class: feature
 
 ## Decision

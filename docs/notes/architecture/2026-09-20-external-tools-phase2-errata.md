@@ -1,6 +1,6 @@
 # external-tools Living 设计：Phase 2/3「零启动」排期口径勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

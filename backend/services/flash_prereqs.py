@@ -1,36 +1,28 @@
-"""刷机前置归位 — ansible ensure_flash_prereqs.yml via RunConsole。
+"""刷机前置归位兼容服务 —— 委托统一主机能力引擎（ADR-0071 §5.4 / B17-U2）。
 
-主机页入口（非热更新默认路径）。与 update_agent.yml 的
-``agent_ensure_flash_prereqs`` opt-in 段同源；本通道强制执行。
-ADR-0037 D5：provisioning 归位，不在 Agent 运行期脚本里 apt/usermod。
+迁移窗口期内保留 ``POST/GET /api/v1/hosts/{id}/flash-prereqs/{ensure,status}``
+行为与审计口径，底层执行、活跃 RunConsole 槽位及 ``host_upgrade_gate`` 生命周期
+统一委托 ``backend/services/host_capabilities.py``。
 """
 
 from __future__ import annotations
 
-import logging
 import os
 import shlex
 import tempfile
-import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from backend.services.audit_writer import record_audit
-from backend.core.database import SessionLocal
+from backend.core import database as _core_database
 from backend.core.ssh_security import resolve_host_ssh_credentials
 from backend.models.host import Host
-from backend.services.host_upgrade_gate import (
-    active_runconsole_id,
-    register_active_runconsole_if_running,
-    wrap_runconsole_with_upgrade_gate,
+from backend.services.host_capabilities import (
+    capability_outcome_snapshot,
+    clear_active_capability_console,
+    get_active_capability_console_id,
+    start_capability_runconsole,
 )
 from backend.services.host_updater import _resolve_ssh_creds
-from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
-
-logger = logging.getLogger(__name__)
-
-_ACTIVE_LOCK = threading.Lock()
-_ACTIVE_CONSOLE_BY_HOST: dict[str, str] = {}
 
 
 def _repo_root() -> Path:
@@ -38,22 +30,16 @@ def _repo_root() -> Path:
 
 
 def get_active_flash_prereqs_console_id(host_id: str) -> str | None:
-    return active_runconsole_id(_ACTIVE_LOCK, _ACTIVE_CONSOLE_BY_HOST, host_id)
-
-
-def _register_active(host_id: str, console_run_id: str) -> None:
-    with _ACTIVE_LOCK:
-        _ACTIVE_CONSOLE_BY_HOST[host_id] = console_run_id
+    return get_active_capability_console_id(host_id)
 
 
 def _clear_active(host_id: str) -> None:
-    with _ACTIVE_LOCK:
-        _ACTIVE_CONSOLE_BY_HOST.pop(host_id, None)
+    clear_active_capability_console(host_id)
 
 
 def prepare_ensure_flash_prereqs(host_id: str) -> dict[str, Any]:
-    """解析 SSH 凭据并构造 ansible-playbook argv。"""
-    db = SessionLocal()
+    """解析 SSH 凭据并构造 ensure_flash_prereqs.yml ansible-playbook argv。"""
+    db = _core_database.SessionLocal()
     try:
         host = db.get(Host, host_id)
         if not host:
@@ -137,143 +123,31 @@ def start_ensure_flash_prereqs_runconsole(
     initiated_by: str | None = None,
     gate_holder: str | None = None,
 ) -> dict[str, Any]:
-    """启动刷机前置归位（RunConsole）。"""
-    prep = prepare_ensure_flash_prereqs(host_id)
-    if not prep.get("ok"):
-        return {"ok": False, "message": prep.get("message", "prepare failed")}
-
-    cleanup: Callable[[], None] = prep["cleanup"]
-    run_key = f"flash-prereqs:{host_id}"
-    label = f"flash-prereqs {prep.get('ip') or host_id}"
-
-    completed = threading.Event()
-    started_run_id: list[str] = []
-
-    def on_complete(_run: Any) -> None:
-        cleanup()
-
-    def on_after_release(_run: Any) -> None:
-        # 必须在维护门禁释锁完成后再落库终态并释放活跃登记，保证 flash-prereqs/status 一致。
-        try:
-            _record_outcome(host_id, _run, initiated_by)
-        finally:
-            with _ACTIVE_LOCK:
-                completed.set()
-                _ACTIVE_CONSOLE_BY_HOST.pop(host_id, None)
-
-    wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
+    """委托统一能力引擎启动 ``flash`` 前置归位（RunConsole + 维护门禁）。"""
+    res = start_capability_runconsole(
         host_id,
-        gate_holder,
-        on_complete,
-        session_factory=SessionLocal,
-        on_limit=lambda: (
-            RunConsole.instance().cancel(started_run_id[0], wait=False)
-            if started_run_id
-            else None
-        ),
-        on_after_release=on_after_release,
+        capabilities=["flash"],
+        action="converge",
+        initiated_by=initiated_by,
+        gate_holder=gate_holder,
+        prepare_fn=prepare_ensure_flash_prereqs,
+        compat_flash_audit=True,
     )
-
-    try:
-        console_run_id = RunConsole.instance().start(
-            run_key=run_key,
-            cmd=prep["cmd"],
-            cwd=prep["cwd"],
-            env=prep["env"],
-            label=label,
-            on_complete=wrapped_on_complete,
-        )
-    except RunKeyBusyError:
-        cleanup()
-        abort_gate()
-        existing = get_active_flash_prereqs_console_id(host_id)
+    if res.get("ok"):
         return {
-            "ok": False,
-            "message": "flash prereqs already in progress",
-            "console_run_id": existing,
+            "ok": True,
+            "console_run_id": res["console_run_id"],
+            "room": res["room"],
+            "message": "ok",
         }
-    except RunConsoleError as exc:
-        cleanup()
-        abort_gate()
-        return {"ok": False, "message": str(exc)}
-
-    started_run_id.append(console_run_id)
-    register_active_runconsole_if_running(
-        _ACTIVE_LOCK,
-        _ACTIVE_CONSOLE_BY_HOST,
-        host_id,
-        console_run_id,
-        completed,
-    )
-    log_path = RunConsole.instance().log_file_path(console_run_id)
-    try:
-        with open(log_path, "w", encoding="utf-8") as fh:
-            fh.write(f"$ {prep['cmd_line']}\n")
-            if initiated_by:
-                fh.write(f"# initiated_by={initiated_by}\n")
-    except OSError:
-        logger.warning("flash_prereqs_log_header_write_failed run_id=%s", console_run_id)
-
-    logger.info(
-        "flash_prereqs_runconsole_started host=%s run_id=%s", host_id, console_run_id
-    )
-    return {
-        "ok": True,
-        "console_run_id": console_run_id,
-        "room": f"console:{console_run_id}",
-        "message": "ok",
+    out: dict[str, Any] = {
+        "ok": False,
+        "message": res.get("message", "prepare failed"),
     }
+    if "console_run_id" in res and res["console_run_id"] is not None:
+        out["console_run_id"] = res["console_run_id"]
+    return out
 
 
 def flash_prereqs_outcome_snapshot(console_run_id: str) -> dict[str, Any]:
-    console = RunConsole.instance()
-    state = console.status(console_run_id)
-    log_path = str(console.log_file_path(console_run_id))
-    if state is None:
-        return {"found": False, "status": None, "exit_code": None, "log_path": log_path}
-    return {
-        "found": True,
-        "status": state.get("status"),
-        "exit_code": state.get("exit_code"),
-        "log_path": log_path,
-    }
-
-
-def _record_outcome(host_id: str, run: Any, initiated_by: str | None) -> None:
-    try:
-        status = getattr(run, "status", None)
-        exit_code = getattr(run, "exit_code", None)
-        run_id = getattr(run, "run_id", None)
-        ok = status == "SUCCESS"
-        log_path = str(RunConsole.instance().log_file_path(run_id)) if run_id else None
-        db = SessionLocal()
-        try:
-            host = db.get(Host, host_id)
-            record_audit(
-                db,
-                action="ensure_flash_prereqs",
-                resource_type="host",
-                resource_id=host_id,
-                details={
-                    "host_id": host_id,
-                    "ip": host.ip if host else None,
-                    "ok": ok,
-                    "rc": exit_code,
-                    "console_status": status,
-                    "log_path": log_path,
-                    "console_run_id": run_id,
-                    "message": "ok" if ok else f"console {status}",
-                    "initiated_by": initiated_by,
-                },
-                username=initiated_by,
-            )
-            db.commit()
-        finally:
-            db.close()
-        logger.info(
-            "flash_prereqs_outcome host=%s status=%s ok=%s", host_id, status, ok
-        )
-    except Exception:
-        logger.warning(
-            "flash_prereqs_outcome_audit_failed host=%s", host_id, exc_info=True
-        )
+    return capability_outcome_snapshot(console_run_id)

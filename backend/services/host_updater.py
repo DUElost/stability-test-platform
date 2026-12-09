@@ -193,6 +193,11 @@ _REQUIRED_PRIV_SUBCOMMANDS = (
 _REQUIRED_PRIV_CAPABILITIES = ("sync-env/retired-keys",)
 
 
+def required_priv_wrapper_capabilities() -> tuple[str, ...]:
+    """返回当前在跑 agent-code 所需的最小 stp-agent-priv 能力集合（ADR-0071 §6.5）。"""
+    return _REQUIRED_PRIV_SUBCOMMANDS + _REQUIRED_PRIV_CAPABILITIES
+
+
 _REMOTE_SCRIPT = r"""#!/bin/bash
 set -e
 INSTALL_DIR="{install_dir}"

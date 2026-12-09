@@ -1,6 +1,6 @@
 # Git hooks 的 opt-in 状态与隔离行为自检（#3555 / #3516 G1）
 
-Status: proposed
+Status: implemented
 Class: testing
 
 ## Decision
