@@ -33,6 +33,7 @@ from backend.api.schemas.device import (
     DeviceLeaseReleaseIn,
     DeviceLeaseReleaseOut,
     DeviceListItemOut,
+    DeviceRecentRunsOut,
     DeviceRetireBatchIn,
     DeviceRetireBatchOut,
     DeviceRetireBatchResult,
@@ -70,6 +71,7 @@ from backend.services.device_retirement import (
     unretire_device,
 )
 from backend.services.device_rebind import rebind_device
+from backend.services.device_run_history import build_device_recent_runs
 from backend.services.device_shutdown import bulk_shutdown_devices
 from backend.services.device_silence import bulk_set_device_silence
 from backend.services.device_skip_oobe import bulk_skip_device_oobe
@@ -1052,3 +1054,14 @@ def retire_devices_endpoint(
         results=[DeviceRetireBatchResult(**item) for item in results],
         **counts,
     ))
+
+
+@router.get("/{device_id}/runs", response_model=ApiResponse[DeviceRecentRunsOut])
+def list_device_recent_runs_endpoint(
+    device_id: int,
+    limit: int = Query(5, ge=1, le=50, description="返回近期历史 PlanRun 条数（默认 5，上限 50）"),
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """B16 W1-U4：单台设备近期历史专项任务（只读，走 idx_prtd_device 索引无 N+1；实时占用复用 jobs/active-by-device）。"""
+    return ok(build_device_recent_runs(db, device_id, limit=limit))

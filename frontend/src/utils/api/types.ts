@@ -343,6 +343,35 @@ export interface DeviceReturnDebtItem {
   created_at: string;
 }
 
+/** B16 W1-U4：单台设备的近期 PlanRun 历史条目（实时占用复用 jobs/active-by-device）。 */
+export interface DeviceRecentRun {
+  plan_run_id: number;
+  root_plan_run_id: number;
+  parent_plan_run_id: number | null;
+  chain_role: string;
+  plan_id: number;
+  plan_name: string | null;
+  is_generic_plan: boolean;
+  project_key: string | null;
+  specialty_key: string | null;
+  build_version: string | null;
+  run_status: string;
+  run_type: string;
+  started_at: string;
+  ended_at: string | null;
+  job_id: number | null;
+  job_status: string | null;
+  job_started_at: string | null;
+  job_ended_at: string | null;
+}
+
+/** B16 W1-U4：GET /api/v1/devices/{device_id}/runs 响应模型。 */
+export interface DeviceRecentRuns {
+  device_id: number;
+  serial: string;
+  runs: DeviceRecentRun[];
+}
+
 export interface AgentReturnDischargeRequest {
   fencing_token: string;
   family_results: Record<string, Record<string, unknown>>;
@@ -1733,6 +1762,51 @@ export interface ProjectModelCoverage {
   model: string | null;
   device_count: number;
   platforms: string[];
+}
+
+/** B16 W1-U4：项目覆盖矩阵的专项列定义。 */
+export interface ProjectMatrixSpecialtyColumn {
+  key: string;
+  display_name: string;
+  sort_order: number;
+}
+
+/** B16 W1-U4：Build × 专项 矩阵单元格摘要（按根任务树聚合）。 */
+export interface ProjectMatrixCell {
+  specialty_key: string;
+  status: string;
+  latest_root_run_id: number;
+  latest_plan_id: number;
+  latest_plan_name: string | null;
+  is_generic_plan: boolean;
+  latest_started_at: string;
+  latest_ended_at: string | null;
+  run_tree_count: number;
+  latest_tree_node_count: number;
+  latest_tree_device_count: number;
+  build_versions: string[];
+}
+
+/** B16 W1-U4：矩阵按 Build 聚合行（区分单 Build / 混 Build / 未上报 Build）。 */
+export interface ProjectMatrixBuildRow {
+  build_key: string;
+  display_label: string;
+  bucket_kind: 'single' | 'mixed' | 'unknown';
+  build_versions: string[];
+  latest_started_at: string;
+  run_tree_count: number;
+  cells: ProjectMatrixCell[];
+}
+
+/** B16 W1-U4：GET /api/v1/projects/{project_key}/matrix 响应模型。 */
+export interface ProjectCoverageMatrix {
+  project_key: string;
+  display_name: string;
+  specialties: ProjectMatrixSpecialtyColumn[];
+  rows: ProjectMatrixBuildRow[];
+  total_build_rows: number;
+  total_root_trees: number;
+  truncated: boolean;
 }
 
 export interface ProjectCreateInput {

@@ -82,6 +82,9 @@ export const deviceKeys = {
   facets: (params: Record<string, unknown>) => ['devices', 'facets', params] as const,
   /** #496 / #4117 B2-1：单台物理设备详情键（?drawer= 深链独立加载）。 */
   detail: (deviceId: number) => ['devices', 'detail', deviceId] as const,
+  /** B16 W1-U4：单台设备近期历史专项任务键（按 limit 分键）。 */
+  recentRuns: (deviceId: number, limit = 5) =>
+    ['devices', deviceId, 'runs', { limit }] as const,
 } as const;
 
 export const planRunKeys = {
@@ -206,6 +209,9 @@ export const projectKeys = {
   inventoryModels: () => ['projects', 'inventory-models'] as const,
   inventorySummary: () => ['projects', 'inventory-summary'] as const,
   modelsOf: (key: string) => ['project-models', key] as const,
+  /** B16 W1-U4：项目 Build × 专项 覆盖矩阵键。 */
+  matrix: (key: string, limitBuilds = 20) =>
+    ['project-matrix', key, { limitBuilds }] as const,
   /** 某项目下的设备（设备页筛选/详情页设备块共用；key 空 = 全量） */
   devicesOf: (key: string | null | undefined) => ['project-devices', key ?? '*'] as const,
   plansOf: (key: string | null | undefined) => ['project-plans', key ?? '*'] as const,
