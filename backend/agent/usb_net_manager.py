@@ -29,7 +29,8 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from . import api_client
 from .config import BASE_DIR
-from .contracts.capabilities import capabilities_with_usb_net
+from .contracts.capabilities import capabilities_for_host, capabilities_with_usb_net
+from .flash_preflight import probe_flash_host_status
 from .settings import get_usb_net_settings
 
 logger = logging.getLogger(__name__)
@@ -401,6 +402,35 @@ def collect_usbnet_heartbeat_fields(
             status.get("min_allowed_iat_by_egress") if status.get("capability") else None
         ),
         "status": status,
+    }
+
+
+def collect_host_capability_heartbeat_fields(
+    *,
+    usbnet_runner: Optional[Callable[..., Any]] = None,
+    flash_probe: Optional[Callable[[], dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Return combined dynamic host capability heartbeat fields (``usb_net`` + ``flash``)."""
+    usbnet_fields = collect_usbnet_heartbeat_fields(runner=usbnet_runner)
+    flash_ready = False
+    flash_status: dict[str, Any] = {}
+    probe_fn = flash_probe or probe_flash_host_status
+    try:
+        flash_status = dict(probe_fn() or {})
+        flash_ready = bool(flash_status.get("capability"))
+    except Exception as exc:
+        logger.debug("flash_capability_probe_failed: %s", exc)
+        flash_status = {"ready": False, "capability": False, "error": str(exc)}
+    usbnet_ok = bool((usbnet_fields.get("status") or {}).get("capability"))
+    return {
+        "capabilities": capabilities_for_host(
+            usb_net_enabled=usbnet_ok,
+            flash_ready=flash_ready,
+        ),
+        "usbnet_max_devices": usbnet_fields.get("usbnet_max_devices"),
+        "usbnet_min_allowed_iat_by_egress": usbnet_fields.get("usbnet_min_allowed_iat_by_egress"),
+        "status": usbnet_fields.get("status"),
+        "flash_status": flash_status,
     }
 
 

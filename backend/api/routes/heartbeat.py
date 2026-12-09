@@ -35,6 +35,7 @@ from backend.services.device_retirement import (
     retired_heartbeat_context as device_retired_heartbeat_context,
     should_alert_retired_device_heartbeat,
 )
+from backend.services.host_capabilities import sync_host_capabilities_from_heartbeat
 from backend.services.host_health_probe import HEALTH_PROBE_EXTRA_KEY
 from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_return import (
@@ -372,6 +373,16 @@ def _process_heartbeat_with_db(
             reported_barriers = maybe_barriers
     if reported_barriers is not None:
         update_host_egress_barriers_sync(host, reported_barriers, replace=boot_changed)
+
+    # ADR-0071 §5.1 / B17-U2：持久化心跳确认态（仅更新既有策略行，缺行保持 unconfigured）。
+    sync_host_capabilities_from_heartbeat(
+        db,
+        host,
+        reported_capabilities=host.agent_capabilities or [],
+        now=now,
+        instance_id=host.agent_capabilities_instance_id,
+        reported_max_devices=host.usbnet_max_devices,
+    )
 
     # Merge extra data without losing system stats
     host_extra = {}

@@ -394,6 +394,23 @@ class UsbNetSettings(BaseSettings):
     stp_usb_net_heal_max_failures: int = 3
     stp_usb_net_heal_backoff_base_seconds: float = 10.0
 
+    @field_validator("stp_usb_net_enabled", mode="before")
+    @classmethod
+    def _v_usb_net_enabled(cls, value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        text = str(value).strip().lower()
+        if not text:
+            return False
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        logger.warning("invalid STP_USB_NET_ENABLED=%r; defaulting to False", value)
+        return False
+
     @field_validator("stp_usb_net_probe_timeout_seconds", mode="before")
     @classmethod
     def _v_probe_timeout(cls, value: object) -> int:

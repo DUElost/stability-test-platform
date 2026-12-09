@@ -19,6 +19,13 @@ ATOMIC_COMMIT = "atomic_commit"
 FORCE_ABORT = "force_abort"
 # ADR-0066 / B13：仅当宿主开关启用且 stp-agent-priv usbnet-status 退出码 0 时动态上报。
 USB_NET = "usb_net"
+# ADR-0071 / B17：仅当运行期只读探针确认 flash 前置包、udev 规则与组权限全部就位时动态上报。
+FLASH = "flash"
+
+HOST_CAPABILITIES: tuple[str, ...] = (
+    USB_NET,
+    FLASH,
+)
 
 AGENT_CAPABILITIES: tuple[str, ...] = (
     SCAN_ROUND_V1,
@@ -34,6 +41,20 @@ def capabilities_with_usb_net(usb_net_enabled: bool) -> tuple[str, ...]:
     if usb_net_enabled:
         return (*AGENT_CAPABILITIES, USB_NET)
     return AGENT_CAPABILITIES
+
+
+def capabilities_for_host(
+    *,
+    usb_net_enabled: bool = False,
+    flash_ready: bool = False,
+) -> tuple[str, ...]:
+    """Return Agent capability list including probed dynamic host capabilities (ADR-0071 §5.1)."""
+    caps = list(AGENT_CAPABILITIES)
+    if usb_net_enabled:
+        caps.append(USB_NET)
+    if flash_ready:
+        caps.append(FLASH)
+    return tuple(caps)
 
 
 def finishing_guard_capability_bundle() -> tuple[str, ...]:

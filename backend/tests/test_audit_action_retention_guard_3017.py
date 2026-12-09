@@ -52,6 +52,8 @@ _DYNAMIC_ACTION_SITES: dict[str, int] = {
     # audit_action 形参（默认 abort_plan_run；调用方另传 abort_jobs… / ai_assistant…）
     # 同一函数里两处同形态调用 ⇒ 以计数登记：出现第三处就必须显式改这里。
     "services/plan_run_abort.py::abort_plan_run::audit_action": 2,
+    # B17-U2 #4392："ensure_flash_prereqs" if compat_flash_audit else "host_capability_converge"
+    "services/host_capabilities.py::_persist_capability_run_outcome::audit_action": 1,
 }
 
 

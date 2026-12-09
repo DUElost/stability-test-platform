@@ -195,3 +195,18 @@ def test_flash_prereqs_status_lost_when_outcome_stale(
     assert body["status"] == "lost"
     assert body["console_status"] is None
     assert body["console_run_id"] == "con-lost"
+
+
+def test_ensure_flash_prereqs_missing_ansible_returns_501_with_code(
+    client, admin_headers, sample_host
+):
+    with patch("shutil.which", return_value=None):
+        resp = client.post(
+            f"/api/v1/hosts/{sample_host.id}/flash-prereqs/ensure",
+            headers=admin_headers,
+        )
+    assert resp.status_code == 501
+    detail = resp.json()["detail"]
+    assert detail["code"] == "MISSING_MANAGEMENT_CREDS"
+    assert "ansible-playbook" in detail["missing_items"]
+

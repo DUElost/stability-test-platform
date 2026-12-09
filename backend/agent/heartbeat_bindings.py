@@ -19,7 +19,10 @@ from .recovery_executor import trigger_recovery_sync_on_device_reconnect
 from .scan_runner import ScanRunner
 from .self_heal_coordinator import ClaimPauseGate, SelfHealCoordinator
 from .upload_manager import UploadManager
-from .usb_net_manager import UsbNetRuntimeCoordinator
+from .usb_net_manager import (
+    UsbNetRuntimeCoordinator,
+    collect_host_capability_heartbeat_fields,
+)
 
 try:
     from .version_info import read_artifact_digest
@@ -121,6 +124,11 @@ def build_heartbeat_thread(
         adb_path=adb_path,
     )
 
+    def _collect_capability_heartbeat_fields() -> dict[str, Any]:
+        return collect_host_capability_heartbeat_fields(
+            usbnet_runner=usbnet_coordinator.priv_runner,
+        )
+
     def _on_devices_reconnected(serials: Any) -> bool:
         debt_consumer.reconnected(serials)
         execute = recovery_actions_slot.value
@@ -182,7 +190,7 @@ def build_heartbeat_thread(
         on_log_rate_limit=mq_producer.set_log_rate_limit,
         on_return_state=debt_consumer.receive,
         self_heal_coordinator=self_heal_coordinator,
-        get_usbnet_heartbeat_fields=usbnet_coordinator.collect_heartbeat_payload,
+        get_usbnet_heartbeat_fields=_collect_capability_heartbeat_fields,
         on_usbnet_response=usbnet_coordinator.handle_heartbeat_response,
     )
     return heartbeat

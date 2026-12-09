@@ -1226,9 +1226,7 @@
           become: true
           tags: ["usbnet"]
           ansible.builtin.apt:
-            name:
-              - dnsmasq-base
-              - iptables
+            name: "{{ agent_usbnet_packages }}"
             state: present
             install_recommends: false
             update_cache: true
@@ -1237,6 +1235,24 @@
           when:
             - agent_configure_usbnet | default(false) | bool
             - agent_usbnet_enabled | default(false) | bool
+
+        - name: Sync per-host STP_USB_NET_ENABLED in agent .env (#4212 / ADR-0071 §2.8)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.lineinfile:
+            path: "{{ agent_install_dir }}/.env"
+            regexp: "^STP_USB_NET_ENABLED="
+            line: "STP_USB_NET_ENABLED={{ 'true' if (agent_usbnet_enabled | default(false) | bool) else 'false' }}"
+          register: agent_usbnet_env_update
+          when: agent_configure_usbnet | default(false) | bool
+
+        - name: Restart agent after usbnet env change (ADR-0071 §2.7)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.command: /usr/local/sbin/stp-agent-priv restart
+          when:
+            - agent_configure_usbnet | default(false) | bool
+            - agent_usbnet_env_update.changed | default(false)
 
       always:
         - name: Stop control-plane upgrade gate keepalive flag

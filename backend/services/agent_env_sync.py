@@ -43,6 +43,8 @@ PROTECTED_ENV_KEYS: frozenset[str] = frozenset(
         # Machine-local L1 path (NVMe+HDD hosts → /mnt/hdd/aee_events;
         # SSD-only / single-disk hosts differ). Never fleet-overwrite.
         "STP_AEE_LOCAL_ROOT",
+        # Per-host capability toggle (ADR-0071 §2.8): written only per host policy.
+        "STP_USB_NET_ENABLED",
     }
 )
 
