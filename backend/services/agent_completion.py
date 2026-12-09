@@ -41,6 +41,11 @@ from backend.realtime.socketio_server import broadcast_run_job_update
 from backend.services.aggregator import PlanAggregator
 from backend.services.agent_recovery import resume_expired_lease_for_recovery
 from backend.services.errors import BadRequest, Conflict, NotFound
+from backend.agent.contracts.device_return import (
+    DEBT_CLOSE_DISCHARGED,
+    FAMILY_RETURN_RETURNED,
+    RETURN_SOURCE_JOB,
+)
 from backend.services.device_return import (
     close_flash_integrity_debts_sync,
     handle_job_lease_release,
@@ -93,7 +98,14 @@ def _close_flash_on_atomic_delivery(
             job.id, job.device_id, reason,
         )
         return reason
-    close_flash_integrity_debts_sync(sync_db, device_id=job.device_id)
+    close_flash_integrity_debts_sync(
+        sync_db,
+        device_id=job.device_id,
+        job_id=job.id,
+        target_state=FAMILY_RETURN_RETURNED,
+        source=RETURN_SOURCE_JOB,
+        closed_reason=DEBT_CLOSE_DISCHARGED,
+    )
     return None
 
 _TERMINAL = {

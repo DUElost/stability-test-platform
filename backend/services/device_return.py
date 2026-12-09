@@ -34,6 +34,7 @@ from backend.agent.contracts.finishing_guard import (
     FINISHING_KIND_TEARDOWN_DISARM,
     as_teardown_disarm_wire,
     coerce_job_finishing_guard,
+    effective_abort_force,
     finishing_guard_deadline,
     finishing_kind_of,
     is_clock_regressed,
@@ -51,6 +52,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from backend.agent.contracts.device_return import (
+    AGGREGATE_MODE_EVENT_SCOPED,
+    AGGREGATE_MODE_STANDING,
+    AUTO_DISCHARGE_AGENT_DISARM_SCRIPT,
     DEBT_CLOSE_DISCHARGED,
     DEBT_CLOSE_OVERRIDDEN,
     DEBT_STATE_CLOSED,
@@ -61,23 +65,32 @@ from backend.agent.contracts.device_return import (
     DISARM_RESULT_INCOMPLETE,
     DISARM_RESULT_NOT_EXECUTED,
     DISARM_RESULT_READBACK_FAILED,
+    DISCHARGE_CAPABILITY_AUTO_DISCHARGE,
     FAMILY_RETURN_DEBT,
     FAMILY_RETURN_RETURNED,
     FAMILY_RETURN_UNVERIFIED,
     FAMILY_STEPS,
+    FLASH_INTEGRITY_FAMILY,
+    OBLIGATION_FAMILIES,
     ONBOARDED,
+    OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS,
     RETURN_SOURCE_DISCHARGE,
     RETURN_SOURCE_INIT_CHECK,
     RETURN_SOURCE_JOB,
     RETURN_SOURCE_OVERRIDE,
     RETURN_SOURCE_STOCK,
+    classify_debt_discharge_capability,
     family_for_footprint_script,
+    family_for_teardown_script,
+    is_split_disarm_step_for_family,
     probe_entry_response,
     script_name_from_step,
 )
 from backend.core.metrics import (
+    clear_stale_device_return_debt_stalled,
     set_device_return_debt_oldest_seconds,
     set_device_return_debt_open,
+    set_device_return_debt_stalled,
 )
 from backend.models.device_lease import DeviceLease
 from backend.models.device_return_debt import DeviceReturnDebt
@@ -161,12 +174,17 @@ def map_disarm_result_to_family_state(
 
 
 def device_aggregate_return_state(return_state: Mapping[str, Any] | None) -> str:
-    """D1.4: debt > unverified > returned (missing family counts as unverified)."""
+    """D1.4: debt > unverified > returned (event-scoped families count only when present)."""
     if not return_state:
         return FAMILY_RETURN_UNVERIFIED
-    states = []
-    for family in FAMILY_STEPS:
+    states: list[str] = []
+    for family, spec in OBLIGATION_FAMILIES.items():
         entry = return_state.get(family)
+        if spec.get("aggregate_mode") == AGGREGATE_MODE_EVENT_SCOPED:
+            if not isinstance(entry, Mapping):
+                continue
+            states.append(str(entry.get("state") or FAMILY_RETURN_UNVERIFIED))
+            continue
         if not isinstance(entry, Mapping):
             states.append(FAMILY_RETURN_UNVERIFIED)
             continue
@@ -186,6 +204,84 @@ def _now() -> datetime:
 
 def _family_onboarded(family: str) -> bool:
     return family in ONBOARDED
+
+
+def _teardown_steps_from_pipeline(pipeline_def: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(pipeline_def, Mapping):
+        return []
+    lifecycle = pipeline_def.get("lifecycle")
+    stages = lifecycle if isinstance(lifecycle, Mapping) else pipeline_def
+    steps = stages.get("teardown") if isinstance(stages, Mapping) else None
+    if isinstance(steps, Mapping):
+        steps = steps.get("steps") or []
+    if not isinstance(steps, list):
+        return []
+    return [s for s in steps if isinstance(s, Mapping)]
+
+
+def _job_step_onboarded_for_family(
+    job: JobInstance | None,
+    family: str,
+    entry: Mapping[str, Any] | None = None,
+) -> bool:
+    """Determine if ``job``'s actual teardown step for ``family`` is a split disarm step.
+
+    ADR-0061 D2.9 & D8.4 (#3837 / #4406 U2): legacy unsplit ``*_finish@1.0.x``
+    steps do not count as split disarm even when ``family in ONBOARDED``.
+    """
+    if not _family_onboarded(family) or job is None:
+        return False
+    steps = _teardown_steps_from_pipeline(getattr(job, "pipeline_def", None))
+    step_id = str((entry or {}).get("step_id") or "").strip() if isinstance(entry, Mapping) else ""
+    if step_id:
+        matched = next(
+            (
+                s
+                for s in steps
+                if str(s.get("step_id") or script_name_from_step(s)) == step_id
+            ),
+            None,
+        )
+        if matched is not None:
+            return is_split_disarm_step_for_family(
+                family,
+                script_name_from_step(matched),
+                step_version_of(matched),
+                onboarded=ONBOARDED,
+            )
+    family_steps = [
+        s
+        for s in steps
+        if family_for_teardown_script(script_name_from_step(s), onboarded=ONBOARDED) == family
+    ]
+    if family_steps:
+        return any(
+            is_split_disarm_step_for_family(
+                family,
+                script_name_from_step(s),
+                step_version_of(s),
+                onboarded=ONBOARDED,
+            )
+            for s in family_steps
+        )
+    return False
+
+
+def _resolve_job_family_return_state(
+    family: str,
+    result: str,
+    *,
+    job: JobInstance | None,
+    entry: Mapping[str, Any] | None,
+) -> str:
+    if family == "usb_net" and result != DISARM_RESULT_CONFIRMED:
+        # ADR-0066 D4.4: usb_net requires dual-side confirmation; any unconfirmed
+        # outcome establishes debt so session & lease stay consistent.
+        return FAMILY_RETURN_DEBT
+    return map_disarm_result_to_family_state(
+        result,
+        onboarded=_job_step_onboarded_for_family(job, family, entry),
+    )
 
 
 def _normalize_disarm_results(raw: Any) -> dict[str, dict[str, Any]]:
@@ -320,6 +416,19 @@ def _recompute_return_state_from_open_debts(
                 else RETURN_SOURCE_JOB
             )
         current[family] = entry
+    for family in list(current):
+        if family in open_families:
+            continue
+        entry = current.get(family)
+        if isinstance(entry, Mapping) and entry.get("state") == FAMILY_RETURN_DEBT:
+            spec = OBLIGATION_FAMILIES.get(family)
+            if spec and spec.get("aggregate_mode") == AGGREGATE_MODE_EVENT_SCOPED:
+                current.pop(family, None)
+            else:
+                updated = dict(entry)
+                updated["state"] = FAMILY_RETURN_UNVERIFIED
+                updated["updated_at"] = now.isoformat()
+                current[family] = updated
     device.return_state = current
 
 
@@ -417,6 +526,8 @@ def _upsert_open_debt_sync(
     evidence: Mapping[str, Any] | None,
     now: datetime,
 ) -> DeviceReturnDebt:
+    if family not in OBLIGATION_FAMILIES:
+        raise ValueError(f"Unregistered device-return obligation family: {family!r}")
     existing = (
         db.execute(
             select(DeviceReturnDebt).where(
@@ -468,13 +579,12 @@ def _apply_job_disarm_to_debt_sync(
     results = _supplement_incomplete_for_footprints(results, footprints)
     for family, entry in results.items():
         result = str(entry.get("result") or "")
-        onboarded = _family_onboarded(family)
-        if family == "usb_net" and result != DISARM_RESULT_CONFIRMED:
-            # ADR-0066 D4.4: usb_net requires dual-side confirmation; any unconfirmed
-            # outcome establishes debt so session & lease stay consistent.
-            family_state = FAMILY_RETURN_DEBT
-        else:
-            family_state = map_disarm_result_to_family_state(result, onboarded=onboarded)
+        family_state = _resolve_job_family_return_state(
+            family,
+            result,
+            job=job,
+            entry=entry,
+        )
         _set_family_return_state(
             device,
             family,
@@ -736,6 +846,8 @@ async def _upsert_open_debt_async(
     evidence: Mapping[str, Any] | None,
     now: datetime,
 ) -> DeviceReturnDebt:
+    if family not in OBLIGATION_FAMILIES:
+        raise ValueError(f"Unregistered device-return obligation family: {family!r}")
     q = select(DeviceReturnDebt).where(
         DeviceReturnDebt.device_id == device_id,
         DeviceReturnDebt.family == family,
@@ -783,11 +895,12 @@ async def _apply_job_disarm_to_debt_async(
     results = _supplement_incomplete_for_footprints(results, footprints)
     for family, entry in results.items():
         result = str(entry.get("result") or "")
-        onboarded = _family_onboarded(family)
-        if family == "usb_net" and result != DISARM_RESULT_CONFIRMED:
-            family_state = FAMILY_RETURN_DEBT
-        else:
-            family_state = map_disarm_result_to_family_state(result, onboarded=onboarded)
+        family_state = _resolve_job_family_return_state(
+            family,
+            result,
+            job=job,
+            entry=entry,
+        )
         _set_family_return_state(
             device,
             family,
@@ -996,17 +1109,50 @@ def close_flash_integrity_debts_sync(
     db: Session,
     *,
     device_id: int,
+    device: Device | None = None,
+    job_id: int | None = None,
+    source_job_id: int | None = None,
+    target_state: str | None = None,
+    source: str = RETURN_SOURCE_JOB,
     closed_reason: str = "discharged",
     now: datetime | None = None,
 ) -> int:
-    """Close only ``flash_integrity`` open debts (C8: must not touch B6 families)."""
-    return _close_family_debts_sync(
+    """Close ``flash_integrity`` open debts (optionally scoped by ``source_job_id``).
+
+    Maintains D5.10 bidirectional consistency on ``device.return_state`` in the
+    same transaction: clears ``"debt"`` (or writes ``target_state``) iff 0
+    open ``flash_integrity`` rows remain after closing.
+    """
+    ts = now or _now()
+    target_device = device if device is not None else _lock_device_sync(db, device_id)
+    closed = _close_family_debts_sync(
         db,
         device_id=device_id,
-        families=("flash_integrity",),
+        families=(FLASH_INTEGRITY_FAMILY,),
         closed_reason=closed_reason,
-        now=now or datetime.now(timezone.utc),
+        now=ts,
+        source_job_id=source_job_id,
     )
+    open_rows = _open_debts_sync(db, device_id)
+    remaining_flash = [r for r in open_rows if r.family == FLASH_INTEGRITY_FAMILY]
+    if target_device is not None:
+        if remaining_flash:
+            _recompute_return_state_from_open_debts(target_device, open_rows, now=ts)
+        elif target_state is not None:
+            extra = {"job_id": job_id} if job_id is not None else None
+            _set_family_return_state(
+                target_device,
+                FLASH_INTEGRITY_FAMILY,
+                state=target_state,
+                source=source,
+                now=ts,
+                extra=extra,
+            )
+            _recompute_return_state_from_open_debts(target_device, open_rows, now=ts)
+        else:
+            _recompute_return_state_from_open_debts(target_device, open_rows, now=ts)
+        db.flush()
+    return closed
 
 
 def _close_family_debts_sync(
@@ -1016,11 +1162,14 @@ def _close_family_debts_sync(
     families: Iterable[str],
     closed_reason: str,
     now: datetime,
+    source_job_id: int | None = None,
 ) -> int:
     closed = 0
     family_set = set(families)
     for row in _open_debts_sync(db, device_id):
         if row.family not in family_set:
+            continue
+        if source_job_id is not None and row.source_job_id != source_job_id:
             continue
         row.state = DEBT_STATE_CLOSED
         row.closed_reason = closed_reason
@@ -1129,26 +1278,72 @@ def apply_override_sync(
     families: Iterable[str] | None,
     reason_category: str,
     evidence_ref: str,
+    confirm_no_residual_flash_process: bool = False,
 ) -> dict[str, Any]:
-    """Admin override (D5.7): close selected families as unverified/override."""
+    """Admin override (D5.7 / #4406 U2): close selected families as unverified/override."""
     now = _now()
     device = _lock_device_sync(db, device_id)
     if device is None:
         return {"ok": False, "code": "DEVICE_NOT_FOUND"}
-    target = list(families) if families else list(FAMILY_STEPS.keys())
+    open_rows_before = _open_debts_sync(db, device_id)
+    open_families = {row.family for row in open_rows_before}
+    if families:
+        requested = list(dict.fromkeys(families))
+        target = [
+            family
+            for family in requested
+            if family in OBLIGATION_FAMILIES
+            and OBLIGATION_FAMILIES[family].get("override_allowed")
+        ]
+    else:
+        target = [
+            family
+            for family, spec in OBLIGATION_FAMILIES.items()
+            if spec.get("override_allowed")
+            and (
+                spec.get("aggregate_mode") == AGGREGATE_MODE_STANDING
+                or (
+                    spec.get("aggregate_mode") == AGGREGATE_MODE_EVENT_SCOPED
+                    and family in open_families
+                )
+            )
+        ]
+
+    blocked_flash_families = [
+        family
+        for family in target
+        if OBLIGATION_FAMILIES[family].get("override_precheck")
+        == OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS
+        and family in open_families
+    ]
+    if blocked_flash_families and confirm_no_residual_flash_process is not True:
+        return {
+            "ok": False,
+            "status_code": 422,
+            "code": "FLASH_RESIDUAL_PROCESS_CONFIRM_REQUIRED",
+            "message": "放行 flash_integrity 欠账前必须确认目标宿主机无残留刷机进程（ADR-0065 D6.5）",
+            "families": blocked_flash_families,
+        }
+
     for family in target:
-        if family not in FAMILY_STEPS:
-            continue
+        extra: dict[str, Any] = {
+            "reason_category": reason_category,
+            "evidence_ref": evidence_ref,
+        }
+        if (
+            OBLIGATION_FAMILIES[family].get("override_precheck")
+            == OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS
+        ):
+            extra["confirm_no_residual_flash_process"] = bool(
+                confirm_no_residual_flash_process
+            )
         _set_family_return_state(
             device,
             family,
             state=FAMILY_RETURN_UNVERIFIED,
             source=RETURN_SOURCE_OVERRIDE,
             now=now,
-            extra={
-                "reason_category": reason_category,
-                "evidence_ref": evidence_ref,
-            },
+            extra=extra,
         )
     closed = _close_family_debts_sync(
         db,
@@ -1470,6 +1665,9 @@ def open_debts_for_host_sync(db: Session, host_id: str) -> list[dict[str, Any]]:
     for debt, device, lease in rows:
         if not is_debt_lease(lease):
             continue
+        spec = OBLIGATION_FAMILIES.get(debt.family)
+        if not spec or spec.get("auto_discharge_mode") != AUTO_DISCHARGE_AGENT_DISARM_SCRIPT:
+            continue
         bucket = by_device.setdefault(
             device.id,
             {
@@ -1509,12 +1707,12 @@ def _history_disarm_results_for_job_sync(
     return _normalize_disarm_results(derived)
 
 
-def _history_result_for_family_sync(
+def _history_entry_for_family_sync(
     db: Session,
     *,
     device_id: int,
     family: str,
-) -> tuple[JobInstance | None, str | None]:
+) -> tuple[JobInstance | None, str | None, dict[str, Any] | None]:
     """D1.7: latest ended job that left a footprint or reported/derived disarm for family.
 
     Jobs are scanned newest-first by ``ended_at``, so a later successful disarm
@@ -1533,12 +1731,25 @@ def _history_result_for_family_sync(
     for job in jobs:
         results = _history_disarm_results_for_job_sync(db, job)
         if family in results:
-            return job, str(results[family].get("result") or "") or None
+            entry = results[family]
+            return job, str(entry.get("result") or "") or None, entry
         footprints = _footprint_families_for_job_sync(db, job)
         if family in footprints:
             # Footprint with neither stored nor derived disarm evidence → incomplete.
-            return job, DISARM_RESULT_INCOMPLETE
-    return None, None
+            return job, DISARM_RESULT_INCOMPLETE, None
+    return None, None, None
+
+
+def _history_result_for_family_sync(
+    db: Session,
+    *,
+    device_id: int,
+    family: str,
+) -> tuple[JobInstance | None, str | None]:
+    job, result, _entry = _history_entry_for_family_sync(
+        db, device_id=device_id, family=family,
+    )
+    return job, result
 
 
 def init_device_return_sync(
@@ -1583,7 +1794,7 @@ def init_device_return_sync(
                 changed = True
             continue
 
-        hist_job, hist_result = _history_result_for_family_sync(
+        hist_job, hist_result, hist_entry = _history_entry_for_family_sync(
             db, device_id=device_id, family=family
         )
         if hist_job is None or not hist_result:
@@ -1598,7 +1809,10 @@ def init_device_return_sync(
                 changed = True
             continue
 
-        family_state = map_disarm_result_to_family_state(hist_result, onboarded=True)
+        step_onboarded = _job_step_onboarded_for_family(hist_job, family, hist_entry)
+        family_state = map_disarm_result_to_family_state(
+            hist_result, onboarded=step_onboarded
+        )
         # Historical jobs lack verified-probe support → never initialize as returned.
         if family_state == FAMILY_RETURN_RETURNED:
             family_state = FAMILY_RETURN_UNVERIFIED
@@ -1661,8 +1875,219 @@ def init_device_return_sync(
     return summary
 
 
+def _extract_run_complete_update(trace: StepTrace | None) -> tuple[str | None, dict[str, Any]]:
+    if trace is None:
+        return None, {}
+    err = str(trace.error_message or "").strip() or None
+    raw_output = trace.output
+    if not raw_output:
+        return err, {}
+    try:
+        parsed = json.loads(raw_output)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return err, {}
+    if not isinstance(parsed, Mapping):
+        return err, {}
+    update_fields = parsed.get("update")
+    if not isinstance(update_fields, Mapping):
+        return err, {}
+    if not err and update_fields.get("error_message"):
+        err = str(update_fields.get("error_message") or "").strip() or None
+    return err, dict(update_fields)
+
+
+def _merge_terminal_signal_dict(info: dict[str, Any], source_map: Any) -> None:
+    if not isinstance(source_map, Mapping):
+        return
+    for bool_key in (
+        "force_abort",
+        "unknown_recovered",
+        "from_unknown",
+        "lease_lost",
+        "graceful_shutdown",
+        "unverified_shutdown",
+        "shutdown_interrupted",
+        "clean_failure",
+    ):
+        if source_map.get(bool_key) is True:
+            info[bool_key] = True
+    for str_key in ("previous_status", "abort_intensity", "reason", "error_message"):
+        raw = source_map.get(str_key)
+        if isinstance(raw, str) and raw.strip() and str_key not in info:
+            info[str_key] = raw.strip()
+
+
+def _build_source_job_terminal_info(
+    job: JobInstance | None,
+    *,
+    run_context: Any = None,
+    complete_trace: StepTrace | None = None,
+    audit_rows: Iterable[AuditLog] = (),
+) -> dict[str, Any] | None:
+    """Build ``source_job_terminal_info`` aligned with ``_flash_remediation_blocker``."""
+    if job is None:
+        return None
+    info: dict[str, Any] = {"status": str(job.status or "")}
+    status_reason = str(getattr(job, "status_reason", None) or "").strip()
+    if status_reason:
+        info["reason"] = status_reason
+
+    trace_err, trace_update = _extract_run_complete_update(complete_trace)
+    if trace_err:
+        info["error_message"] = trace_err
+    _merge_terminal_signal_dict(info, trace_update)
+    _merge_terminal_signal_dict(info, getattr(job, "finishing_guard", None))
+    _merge_terminal_signal_dict(info, getattr(job, "report_json", None))
+
+    if effective_abort_force(run_context, job.id, getattr(job, "host_id", None)):
+        info["force_abort"] = True
+        info["abort_intensity"] = "force"
+
+    disarm_results = getattr(job, "disarm_results", None)
+    if isinstance(disarm_results, Mapping):
+        for entry in disarm_results.values():
+            if not isinstance(entry, Mapping):
+                continue
+            entry_reason = str(entry.get("reason") or "").strip().lower()
+            if "shutdown_" in entry_reason or "graceful_shutdown" in entry_reason:
+                info["graceful_shutdown"] = True
+            if "lease_lost" in entry_reason:
+                info["lease_lost"] = True
+
+    for audit in audit_rows:
+        action = str(getattr(audit, "action", "") or "")
+        details = getattr(audit, "details", None)
+        details_map = details if isinstance(details, Mapping) else {}
+        from_status = str(details_map.get("from_status") or "").strip().upper()
+        to_status = str(details_map.get("to_status") or "").strip().upper()
+        if action in (
+            "job_running_timeout",
+            "patrol_stall_detected",
+            "step_trace_stall_detected",
+        ) or from_status == "UNKNOWN" or to_status == "UNKNOWN":
+            info["unknown_recovered"] = True
+            if from_status == "UNKNOWN" and "previous_status" not in info:
+                info["previous_status"] = "UNKNOWN"
+
+    reason_lower = str(info.get("reason") or "").lower()
+    err_lower = str(info.get("error_message") or "").lower()
+    if (
+        "unknown" in reason_lower
+        or reason_lower in {"late_completion_recovery", "host_heartbeat_timeout", "lease_expired"}
+    ):
+        info["unknown_recovered"] = True
+        info.setdefault("previous_status", "UNKNOWN")
+    if "lease_lost" in reason_lower or err_lower == "device_lease_not_held" or reason_lower == "device_lease_not_held":
+        info["lease_lost"] = True
+    if (
+        "graceful_shutdown" in reason_lower
+        or "graceful_shutdown" in err_lower
+        or reason_lower in {"shutdown_atomic_unverified", "shutdown_disarm_window_elapsed"}
+        or err_lower in {"shutdown_atomic_unverified", "shutdown_disarm_window_elapsed"}
+    ):
+        info["graceful_shutdown"] = True
+    return info
+
+
+def classify_open_debts_sync(
+    db: Session,
+    *,
+    debts: Iterable[DeviceReturnDebt],
+    device: Device | None = None,
+) -> dict[int, tuple[str, str | None]]:
+    """Batch-classify discharge capability for open debt rows (#4406 U2)."""
+    debt_list = list(debts)
+    if not debt_list:
+        return {}
+
+    devices_by_id: dict[int, Device] = {}
+    if device is not None:
+        devices_by_id[device.id] = device
+    missing_device_ids = sorted({
+        int(d.device_id) for d in debt_list if int(d.device_id) not in devices_by_id
+    })
+    if missing_device_ids:
+        for dev in db.execute(
+            select(Device).where(Device.id.in_(missing_device_ids))
+        ).scalars().all():
+            devices_by_id[dev.id] = dev
+
+    job_ids = sorted({
+        int(d.source_job_id) for d in debt_list if d.source_job_id is not None
+    })
+    jobs_by_id: dict[int, JobInstance] = {}
+    run_contexts_by_id: dict[int, Any] = {}
+    traces_by_job_id: dict[int, StepTrace] = {}
+    audits_by_job_id: dict[int, list[AuditLog]] = {}
+    if job_ids:
+        for job in db.execute(
+            select(JobInstance).where(JobInstance.id.in_(job_ids))
+        ).scalars().all():
+            jobs_by_id[job.id] = job
+        run_ids = sorted({
+            int(j.plan_run_id) for j in jobs_by_id.values() if j.plan_run_id is not None
+        })
+        if run_ids:
+            for rid, ctx in db.execute(
+                select(PlanRun.id, PlanRun.run_context).where(PlanRun.id.in_(run_ids))
+            ).all():
+                run_contexts_by_id[int(rid)] = ctx
+        for tr in db.execute(
+            select(StepTrace).where(
+                StepTrace.job_id.in_(job_ids),
+                StepTrace.step_id == "__job__",
+                StepTrace.event_type == "RUN_COMPLETE",
+            )
+        ).scalars().all():
+            traces_by_job_id[int(tr.job_id)] = tr
+        for audit in db.execute(
+            select(AuditLog).where(
+                AuditLog.resource_type.in_(expand_resource_type_filter("job_instance")),
+                AuditLog.resource_id.in_([str(jid) for jid in job_ids]),
+                AuditLog.action.in_(
+                    (
+                        "job_terminalized",
+                        "job_running_timeout",
+                        "patrol_stall_detected",
+                        "step_trace_stall_detected",
+                    )
+                ),
+            )
+        ).scalars().all():
+            if audit.resource_id is not None and str(audit.resource_id).isdigit():
+                audits_by_job_id.setdefault(int(audit.resource_id), []).append(audit)
+
+    terminal_info_by_job_id: dict[int, dict[str, Any] | None] = {
+        jid: _build_source_job_terminal_info(
+            job,
+            run_context=run_contexts_by_id.get(job.plan_run_id) if job.plan_run_id else None,
+            complete_trace=traces_by_job_id.get(jid),
+            audit_rows=audits_by_job_id.get(jid, ()),
+        )
+        for jid, job in jobs_by_id.items()
+    }
+
+    classified: dict[int, tuple[str, str | None]] = {}
+    for debt in debt_list:
+        dev = devices_by_id.get(int(debt.device_id))
+        t_info = (
+            terminal_info_by_job_id.get(int(debt.source_job_id))
+            if debt.source_job_id is not None
+            else None
+        )
+        classified[debt.id] = classify_debt_discharge_capability(
+            debt.family,
+            platform=dev.platform if dev is not None else None,
+            model=dev.model if dev is not None else None,
+            cause=debt.cause,
+            source_job_terminal_info=t_info,
+            remediation_enabled=False,
+        )
+    return classified
+
+
 def refresh_device_return_debt_gauges(db: Session) -> None:
-    """Fact producer for ``stp_device_return_debt_*`` (D7.2 / §3.4.1 #5).
+    """Fact producer for ``stp_device_return_debt_*`` (D7.2 / #3723 / #4406 U2).
 
     Called from ``/metrics`` scrape — queries open debt rows and writes gauges.
     """
@@ -1674,6 +2099,7 @@ def refresh_device_return_debt_gauges(db: Session) -> None:
                 )
             ).scalars().all()
         )
+        capabilities = classify_open_debts_sync(db, debts=rows)
     except Exception:
         logger.warning("device_return_debt_gauge_refresh_failed", exc_info=True)
         try:
@@ -1682,11 +2108,22 @@ def refresh_device_return_debt_gauges(db: Session) -> None:
             pass
         return
 
-    counts: dict[str, int] = {family: 0 for family in FAMILY_STEPS}
+    counts: dict[str, int] = {family: 0 for family in OBLIGATION_FAMILIES}
+    unknown_count = 0
+    stalled_counts: dict[tuple[str, str], int] = {}
     oldest: datetime | None = None
     for row in rows:
-        fam = row.family if row.family in counts else "unknown"
-        counts[fam] = counts.get(fam, 0) + 1
+        if row.family in counts:
+            counts[row.family] += 1
+        else:
+            unknown_count += 1
+        cap, reason = capabilities.get(row.id, (None, None))
+        if cap != DISCHARGE_CAPABILITY_AUTO_DISCHARGE:
+            stalled_key = (
+                str(row.family or "unknown"),
+                str(reason or cap or "unknown"),
+            )
+            stalled_counts[stalled_key] = stalled_counts.get(stalled_key, 0) + 1
         created = row.created_at
         if created is not None:
             if created.tzinfo is None:
@@ -1695,8 +2132,10 @@ def refresh_device_return_debt_gauges(db: Session) -> None:
                 oldest = created
     for family, count in counts.items():
         set_device_return_debt_open(family, count)
-    if "unknown" in counts:
-        set_device_return_debt_open("unknown", counts["unknown"])
+    set_device_return_debt_open("unknown", unknown_count)
+    for (family, reason), count in stalled_counts.items():
+        set_device_return_debt_stalled(family, reason, count)
+    clear_stale_device_return_debt_stalled(set(stalled_counts))
     if oldest is None:
         set_device_return_debt_oldest_seconds(0.0)
     else:

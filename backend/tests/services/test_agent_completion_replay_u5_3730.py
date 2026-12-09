@@ -70,7 +70,13 @@ def _seed_job(db, *, disarm_result: str = "failed"):
         pipeline_def={
             "lifecycle": {
                 "init": [{"step_id": "setup", "action": "script:powercycle_setup"}],
-                "teardown": [{"step_id": "finish", "action": "script:powercycle_finish"}],
+                "teardown": [
+                    {
+                        "step_id": "disarm",
+                        "action": "script:powercycle_disarm",
+                        "version": "1.0.8",
+                    }
+                ],
             }
         },
         created_at=_NOW,
@@ -104,7 +110,7 @@ def _payload(token: str, *, result: str = "failed", status: str = "FAILED"):
     return {
         "update": {"status": status},
         "fencing_token": token,
-        "disarm_results": {"power-cycle": {"result": result, "step_id": "finish"}},
+        "disarm_results": {"power-cycle": {"result": result, "step_id": "disarm"}},
     }
 
 

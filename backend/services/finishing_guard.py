@@ -24,6 +24,7 @@ from backend.agent.contracts.capabilities import (
     FORCE_ABORT,
     normalize_capabilities,
 )
+from backend.agent.contracts.device_return import FLASH_INTEGRITY_FAMILY
 from backend.agent.contracts.finishing_guard import (
     FINISHING_KIND_ATOMIC_COMMIT,
     GUARD_INVALIDATED_CLOCK_REGRESSED,
@@ -57,7 +58,6 @@ from backend.services.plan_run_context import (
 
 logger = logging.getLogger(__name__)
 
-FLASH_INTEGRITY_FAMILY = "flash_integrity"
 DEBT_SOURCE_JOB = "job"
 
 NonDeliveryReason = Literal[
@@ -847,10 +847,11 @@ def cancel_pre_registration_sync(
         raise FinishingGuardError("request_id_mismatch")
 
     if state == GUARD_STATE_PRE_REGISTERED:
-        # Never granted ⇒ revoke flash_integrity obligation opened at pre_register.
+        # Never granted ⇒ revoke only this job's flash_integrity obligation.
         close_flash_integrity_debts_sync(
             db,
             device_id=job.device_id,
+            source_job_id=job.id,
             closed_reason="cancelled_pre_registration",
             now=now,
         )
@@ -902,6 +903,8 @@ def cancel_pre_registration_sync(
     close_flash_integrity_debts_sync(
         db,
         device_id=job.device_id,
+        device=device,
+        source_job_id=job.id,
         closed_reason="cancelled_pre_registration",
         now=now,
     )

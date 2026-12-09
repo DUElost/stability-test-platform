@@ -303,6 +303,18 @@ def test_u2_anticase1_usbnet_confirmed_with_other_family_debt_keeps_debt_lease(d
         host,
         device,
         pool,
+        pipeline_def={
+            "lifecycle": {
+                "init": [
+                    {"step_id": "init_net", "action": "script:setup_network", "version": "1.0.0"},
+                    {"step_id": "init_pc", "action": "script:powercycle_setup", "version": "1.0.0"},
+                ],
+                "teardown": [
+                    {"step_id": "td_net", "action": "script:teardown_network", "version": "1.0.0"},
+                    {"step_id": "td_pc", "action": "script:powercycle_disarm", "version": "1.0.8"},
+                ],
+            }
+        },
         disarm_results={
             "usb_net": _usbnet_confirmed_entry(),
             "power-cycle": {"result": DISARM_RESULT_FAILED, "step_id": "td_pc"},
