@@ -25,7 +25,10 @@ import { ErrorState } from '@/components/ui/error-state';
 import { Plus, Edit, Trash2, FileText, Play, Layers, LayoutTemplate, Copy } from 'lucide-react';
 import TemplatePickerDialog from '@/components/pipeline/TemplatePickerDialog';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { Badge } from '@/components/ui/badge';
+import { StateTabs } from '@/components/ui/state-tabs';
+import TestSuitesPage from '@/pages/suites/TestSuitesPage';
 import { ProjectFilterSelect, ProjectKeyBadge } from '@/components/project/ProjectFilterSelect';
 import { DashboardStatCard } from '@/components/dashboard/DashboardStatCard';
 import { LAYOUT, TEXT } from '@/design-system/tokens';
@@ -78,6 +81,8 @@ export default function PlanListPage() {
   const setProjectKey = (next: string | undefined) => updateParams({ project: next || undefined });
   const specialtyKey = getString('specialty', '') || undefined;
   const setSpecialtyKey = (next: string | undefined) => updateParams({ specialty: next || undefined });
+  const activeTab = getString('tab', '') === 'suites' ? 'suites' : 'plans';
+  const showSuiteTabs = specialtyKey === 'mtbf' || activeTab === 'suites';
 
   // #3195（批次 B2 G3，规划单 #3497 §3）：固定单页取数（`list(0, 100)`）把「已取到的
   // 子集」当全集渲染，计划数越过上限后尾部静默消失。改为按服务端 `total` 翻页取全量，
@@ -91,6 +96,7 @@ export default function PlanListPage() {
     refetch,
   } = useQuery({
     queryKey: planKeys.list(200, projectKey, specialtyKey),
+    enabled: activeTab === 'plans',
     queryFn: () =>
       fetchAllPages(
         (skip, limit) => api.plans.list(skip, limit, projectKey, specialtyKey),
@@ -173,27 +179,52 @@ export default function PlanListPage() {
   return (
     <PageContainer width="content" className={LAYOUT.pageGap}>
       <PageHeader
-        title="Plan 编排"
+        title={ENTITY_LABELS.plan}
         subtitle="基于 Plan-Step 模型管理测试编排，支持链接式 Plan 链"
         action={
-          <div className="flex items-center gap-2 shrink-0">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setTemplateDialogOpen(true)}
-              data-testid="create-from-template-btn"
-              className="shrink-0"
-            >
-              <LayoutTemplate className="w-4 h-4 mr-1.5" /> 从模板创建
-            </Button>
-            <Button size="sm" onClick={() => navigate('/orchestration/plans/new', { state: listNavState })} className="shrink-0">
-              <Plus className="w-4 h-4 mr-1.5" /> 新建 Plan
-            </Button>
-          </div>
+          activeTab === 'plans' ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setTemplateDialogOpen(true)}
+                data-testid="create-from-template-btn"
+                className="shrink-0"
+              >
+                <LayoutTemplate className="w-4 h-4 mr-1.5" /> 从模板创建
+              </Button>
+              <Button size="sm" onClick={() => navigate('/orchestration/plans/new', { state: listNavState })} className="shrink-0">
+                <Plus className="w-4 h-4 mr-1.5" /> 新建 Plan
+              </Button>
+            </div>
+          ) : undefined
         }
       />
 
-      <div className="grid grid-cols-3 gap-4">
+      {showSuiteTabs && (
+        <StateTabs
+          items={[
+            { key: 'plans', label: ENTITY_LABELS.plan, testId: 'plan-list-tab-plans' },
+            { key: 'suites', label: ENTITY_LABELS.testSuite, testId: 'plan-list-tab-suites' },
+          ]}
+          activeKey={activeTab}
+          onChange={(key) => {
+            if (key === 'suites') {
+              updateParams({ specialty: 'mtbf', tab: 'suites' });
+            } else {
+              updateParams({ tab: null });
+            }
+          }}
+          testId="plan-list-mtbf-tabs"
+          ariaLabel="测试方案与用例套件切换"
+        />
+      )}
+
+      {activeTab === 'suites' ? (
+        <TestSuitesPage embedded />
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-4">
         <DashboardStatCard label="Plan 总数" value={stats.total} />
         <DashboardStatCard label="已配置步骤" value={stats.withSteps} />
         <DashboardStatCard label="链式 Plan" value={stats.chained} />
@@ -383,20 +414,22 @@ export default function PlanListPage() {
         </div>
       )}
 
-      <TemplatePickerDialog
-        open={templateDialogOpen}
-        onOpenChange={setTemplateDialogOpen}
-        templates={templates ?? []}
-        isLoading={templatesLoading}
-        isError={templatesIsError}
-        errorMessage={templatesIsError ? toApiError(templatesError).message : undefined}
-        onRetry={() => void refetchTemplates()}
-        specialties={specialties}
-        initialSpecialtyKey={specialtyKey}
-        onSelectTemplate={(tpl) => {
-          navigate(`/orchestration/plans/new?template=${encodeURIComponent(tpl.name)}`, { state: listNavState });
-        }}
-      />
+          <TemplatePickerDialog
+            open={templateDialogOpen}
+            onOpenChange={setTemplateDialogOpen}
+            templates={templates ?? []}
+            isLoading={templatesLoading}
+            isError={templatesIsError}
+            errorMessage={templatesIsError ? toApiError(templatesError).message : undefined}
+            onRetry={() => void refetchTemplates()}
+            specialties={specialties}
+            initialSpecialtyKey={specialtyKey}
+            onSelectTemplate={(tpl) => {
+              navigate(`/orchestration/plans/new?template=${encodeURIComponent(tpl.name)}`, { state: listNavState });
+            }}
+          />
+        </>
+      )}
     </PageContainer>
   );
 }

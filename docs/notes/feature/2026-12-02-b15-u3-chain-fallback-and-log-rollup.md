@@ -1,6 +1,6 @@
 # B15 U3：线性链隔离、失败兜底并行触发与子计划终态日志收齐
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4296

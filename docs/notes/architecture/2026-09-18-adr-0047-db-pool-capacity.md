@@ -1,7 +1,9 @@
 # ADR-0047 起草记录：为什么是 Proposed 的容量单，而不是顺手调参数
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：[ADR-0047](../../adr/ADR-0047-db-pool-and-connection-capacity.md) 已 Accepted v1.3 且 P0 已落地；正文保留原起草时点快照。
 
 ## Decision
 

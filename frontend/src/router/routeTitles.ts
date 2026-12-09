@@ -11,6 +11,7 @@
  * - 其余路由（详情、账户、管理员菜单项、登录/注册）在本表登记一份；
  * - 未命中的路径返回 `null` → 不登记，留给页面自己的 claim（如 404 页）。
  */
+import { ENTITY_LABELS, ROUTE_DETAIL_TITLES } from '@/constants/entityLabels';
 import { navGroups } from '@/layouts/navItems';
 
 /** 非导航路由：这些地方不在侧栏/管理员菜单的名字来源里，只能在此登记一份。 */
@@ -18,23 +19,26 @@ const EXTRA_TITLES: ReadonlyArray<readonly [string, string]> = [
   // #2660：报告页的权威形状是 `jobs/:jobId/report`（#2420：端点与 RecentRun.run_id
   // 一直是 JobInstance.id 口径）；`runs/:runId/report` 如今只剩重定向，保留登记
   // 只为旧书签在跳转过程中的标签页标题不至于是上一个页面。
-  ['/jobs/:jobId/report', 'Run 报告'],
-  ['/runs/:runId/report', 'Run 报告'],
-  ['/execution/plan-runs/:runId/logs', 'Run 日志'],
-  ['/execution/plan-runs/:runId', 'Plan Run 详情'],
-  ['/orchestration/plans/:id', 'Plan 编辑'],
-  ['/test-suites/:suiteId', '套件详情'],
-  ['/projects/:projectKey', '项目详情'],
-  ['/assistant/approvals', 'AI 助手审批'],
-  ['/assistant', 'AI 助手'],
-  ['/settings/ai-assistant', 'AI 助手设置'],
-  ['/account/password', '修改密码'],
-  ['/users', '用户管理'],
-  ['/notifications', '通知管理'],
-  ['/audit', '审计日志'],
-  ['/settings', '系统设置'],
-  ['/login', '登录'],
-  ['/register', '注册'],
+  ['/jobs/:jobId/report', ROUTE_DETAIL_TITLES.jobReport],
+  ['/runs/:runId/report', ROUTE_DETAIL_TITLES.jobReport],
+  ['/execution/plan-runs/:runId/logs', ROUTE_DETAIL_TITLES.planRunLogs],
+  ['/execution/plan-runs/:runId', ROUTE_DETAIL_TITLES.planRunDetail],
+  ['/orchestration/plans/:id', ROUTE_DETAIL_TITLES.planEdit],
+  ['/test-suites/:suiteId', ROUTE_DETAIL_TITLES.testSuiteDetail],
+  ['/projects/:projectKey', ROUTE_DETAIL_TITLES.projectDetail],
+  // B19 / W2-U1：旧路由已改为无损重定向，保留过渡标题避免跳转瞬间残留上一页标题。
+  ['/results', ENTITY_LABELS.resultsOverview],
+  ['/test-suites', ENTITY_LABELS.testSuite],
+  ['/assistant/approvals', ROUTE_DETAIL_TITLES.assistantApprovals],
+  ['/assistant', ENTITY_LABELS.aiAssistant],
+  ['/settings/ai-assistant', ROUTE_DETAIL_TITLES.assistantSettings],
+  ['/account/password', ROUTE_DETAIL_TITLES.changePassword],
+  ['/users', ROUTE_DETAIL_TITLES.users],
+  ['/notifications', ROUTE_DETAIL_TITLES.notifications],
+  ['/audit', ROUTE_DETAIL_TITLES.audit],
+  ['/settings', ROUTE_DETAIL_TITLES.settings],
+  ['/login', ROUTE_DETAIL_TITLES.login],
+  ['/register', ROUTE_DETAIL_TITLES.register],
 ];
 
 function segmentCount(pattern: string): number {

@@ -1,6 +1,6 @@
 # ADR-0039：D1 / 落地序「硬不变量」误标勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

@@ -1,6 +1,6 @@
 # 执行记录：宽屏 + 设备量 / 通过率列
 
-Status: preview
+Status: implemented
 Class: feature
 
 ## Decision

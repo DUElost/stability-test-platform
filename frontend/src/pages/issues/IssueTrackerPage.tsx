@@ -20,16 +20,18 @@ import { InlineError } from '@/components/ui/error-state';
 import HandoffWorkbench from '@/components/issues/HandoffWorkbench';
 import JiraSubmitPanel from '@/components/issues/JiraSubmitPanel';
 import JiraRunHistory from '@/components/issues/JiraRunHistory';
+import ResultsPage from '@/pages/results/ResultsPage';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { InlineEmpty } from '@/components/ui/empty-state';
 import { StateTabs } from '@/components/ui/state-tabs';
 import { LAYOUT, TEXT } from '@/design-system';
 import { cn } from '@/lib/utils';
 import { formatLocalDateTime } from '@/utils/format';
 
-/** B11-U2：首 Tab 为 handoff；既有 form/drafts/history 保持向后兼容。 */
-type TabKey = 'handoff' | 'form' | 'drafts' | 'history';
+/** B19 / W2-U1：纳入「结果概览」（接管 /results 重定向）；既有 handoff/form/drafts/history 保持向后兼容。 */
+type TabKey = 'overview' | 'handoff' | 'form' | 'drafts' | 'history';
 
-const TAB_KEYS: ReadonlySet<TabKey> = new Set(['handoff', 'form', 'drafts', 'history']);
+const TAB_KEYS: ReadonlySet<TabKey> = new Set(['overview', 'handoff', 'form', 'drafts', 'history']);
 
 /** 解析逗号分隔正整数列表（深链 `planRunIds`）。 */
 function parsePlanRunIdsParam(raw: string | null): number[] {
@@ -61,7 +63,7 @@ function resolveInitialTab(searchParams: URLSearchParams): TabKey {
 
 export default function IssueTrackerPage() {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const rawPlanRunId = searchParams.get('planRunId');
   const initialPlanRunId =
     rawPlanRunId && Number.isInteger(Number(rawPlanRunId)) && Number(rawPlanRunId) > 0
@@ -72,7 +74,19 @@ export default function IssueTrackerPage() {
     [searchParams],
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [tab, setTab] = useState<TabKey>(() => resolveInitialTab(searchParams));
+  const tab = useMemo(() => resolveInitialTab(searchParams), [searchParams]);
+
+  const handleTabChange = (nextKey: string) => {
+    const nextTab = nextKey as TabKey;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('tab', nextTab);
+        return next;
+      },
+      { replace: true },
+    );
+  };
 
   // #1532：草稿端点按 **JobInstance id** 一次取全（`/runs/jira-drafts`，含
   // PlanRun 归属）。原先「取 50 条 PlanRun → 逐 Run listJobs → 逐 Job 取草稿」
@@ -90,6 +104,7 @@ export default function IssueTrackerPage() {
   };
 
   const tabs: { key: TabKey; label: string; testId: string }[] = [
+    { key: 'overview', label: ENTITY_LABELS.resultsOverview, testId: 'issue-tracker-tab-overview' },
     { key: 'handoff', label: '提单表单生成', testId: 'issue-tracker-tab-handoff' },
     { key: 'form', label: '批量提单', testId: 'issue-tracker-tab-form' },
     { key: 'drafts', label: '草稿列表', testId: 'issue-tracker-tab-drafts' },
@@ -99,17 +114,17 @@ export default function IssueTrackerPage() {
   return (
     <PageContainer width="content" className={LAYOUT.pageGap}>
       <PageHeader
-        title="问题追踪"
-        subtitle="生成 Monkey AEE 提单表单、上传去重报告批量提单，或查看任务自动生成的草稿"
+        title={ENTITY_LABELS.issueTracker}
+        subtitle="查看测试结果概览、生成 Monkey AEE 提单表单、上传去重报告批量提单，或查看任务自动生成的草稿"
       />
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <StateTabs
           items={tabs}
           activeKey={tab}
-          onChange={(key) => setTab(key as TabKey)}
+          onChange={handleTabChange}
           testId="issue-tracker-tabs"
-          ariaLabel="提单视图切换"
+          ariaLabel="结果与问题视图切换"
           className="min-w-0 flex-1"
         />
         {tab === 'drafts' && (
@@ -126,6 +141,8 @@ export default function IssueTrackerPage() {
           </Button>
         )}
       </div>
+
+      {tab === 'overview' && <ResultsPage embedded />}
 
       {tab === 'handoff' && (
         <div className="rounded-lg border border-border p-4" data-testid="issue-tracker-handoff-panel">

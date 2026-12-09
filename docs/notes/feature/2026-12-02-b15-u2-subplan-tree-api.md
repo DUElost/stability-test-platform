@@ -1,6 +1,6 @@
 # B15 U2：子计划派生归并接口、物理锚点保护与根树解析
 
-Status: proposed
+Status: implemented
 Class: feature
 
 - **关联单**：Refs #4296

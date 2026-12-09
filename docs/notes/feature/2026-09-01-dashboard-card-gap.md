@@ -1,6 +1,6 @@
 # 仪表盘与多卡页纵向间距
 
-Status: preview
+Status: implemented
 Class: feature
 
 ## Decision

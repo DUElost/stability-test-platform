@@ -1,7 +1,9 @@
 # 中心存储 D 步：`_meta/` 写侧登记清单设计定稿（#2188 / zcode）
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：D 步 `_meta/` 四族登记与写/读侧均已落地（`backend/storage_families.py`、`backend/agent/upload_manager.py`、`backend/services/dedup_scan.py`）；正文保留原设计定稿时点快照。
 
 ## Decision
 

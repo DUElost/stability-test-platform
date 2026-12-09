@@ -1,6 +1,6 @@
 # 语义归属索引草案落地（#2546）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

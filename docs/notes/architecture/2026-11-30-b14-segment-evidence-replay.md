@@ -1,6 +1,6 @@
 # B14-U0 专项执行证据回放记录
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision
