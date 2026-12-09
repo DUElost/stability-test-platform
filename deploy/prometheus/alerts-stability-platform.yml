@@ -962,3 +962,10 @@ groups:
         annotations:
           summary: Device-return overrides exceeded 10 in 24h
           description: "过去 24 小时人工放行次数超过 10（ADR-0061 D7.2 / #3723 §3.0 第 7 条）。探针或自动清偿可能失效。"
+      - alert: StabilityDeviceReturnDebtStalled
+        expr: sum by (family, reason) (stp_device_return_debt_stalled) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Device-return debt stalled without automatic discharge ({{ $labels.family }}/{{ $labels.reason }})
+          description: "专项 {{ $labels.family }} 存在无法自动清偿的归还欠账（原因：{{ $labels.reason }}，#4406 / #4398 / #3837）。请核查机型验证状态、未接入专项或人工放行前置确认。"

@@ -1102,6 +1102,43 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "ScriptScanOut",
     ),
+    # B16 W1-U4：项目 Build × 专项覆盖矩阵与单设备近期历史响应模型双向对拍
+    (
+        "backend/api/schemas/project.py",
+        "ProjectMatrixSpecialtyColumnOut",
+        "frontend/src/utils/api/types.ts",
+        "ProjectMatrixSpecialtyColumn",
+    ),
+    (
+        "backend/api/schemas/project.py",
+        "ProjectMatrixCellOut",
+        "frontend/src/utils/api/types.ts",
+        "ProjectMatrixCell",
+    ),
+    (
+        "backend/api/schemas/project.py",
+        "ProjectMatrixBuildRowOut",
+        "frontend/src/utils/api/types.ts",
+        "ProjectMatrixBuildRow",
+    ),
+    (
+        "backend/api/schemas/project.py",
+        "ProjectCoverageMatrixOut",
+        "frontend/src/utils/api/types.ts",
+        "ProjectCoverageMatrix",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "DeviceRecentRunOut",
+        "frontend/src/utils/api/types.ts",
+        "DeviceRecentRun",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "DeviceRecentRunsOut",
+        "frontend/src/utils/api/types.ts",
+        "DeviceRecentRuns",
+    ),
 )
 
 #: 轴线 A/C 的**登记盲区**（按文件 opt-in，判据见

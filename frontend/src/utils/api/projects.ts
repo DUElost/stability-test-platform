@@ -5,6 +5,7 @@ import type {
   Device,
   InventoryModel,
   InventorySummary,
+  ProjectCoverageMatrix,
   ProjectCreateInput,
   ProjectDetail,
   ProjectMapPreview,
@@ -89,6 +90,14 @@ export const projects = {
     unwrapApiResponse(
       apiClient.get<ApiResponseEnvelope<ProjectModelCoverage[]>>(
         `/projects/${projectKey}/models`,
+      ),
+    ),
+  /** B16 W1-U4：项目 Build × 专项 覆盖矩阵（按冻结 PlanRun.project_id 与根树聚合）。 */
+  matrix: (projectKey: string, limitBuilds?: number) =>
+    unwrapApiResponse(
+      apiClient.get<ApiResponseEnvelope<ProjectCoverageMatrix>>(
+        `/projects/${projectKey}/matrix`,
+        { params: limitBuilds !== undefined ? { limit_builds: limitBuilds } : undefined },
       ),
     ),
   mapPreview: (

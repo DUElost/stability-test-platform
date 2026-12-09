@@ -33,6 +33,7 @@ from backend.api.schemas.device import (
     DeviceLeaseReleaseIn,
     DeviceLeaseReleaseOut,
     DeviceListItemOut,
+    DeviceRecentRunsOut,
     DeviceRetireBatchIn,
     DeviceRetireBatchOut,
     DeviceRetireBatchResult,
@@ -61,7 +62,11 @@ from backend.services.device_inventory_query import (
     validate_sort_params,
 )
 from backend.services.device_lease_emergency_release import release_terminal_job_lease
-from backend.services.device_return import apply_override_sync, open_debts_for_device_sync
+from backend.services.device_return import (
+    apply_override_sync,
+    classify_open_debts_sync,
+    open_debts_for_device_sync,
+)
 from backend.core.metrics import record_device_return_override
 from backend.services.vbus_usb_presence import usb_presence_for
 from backend.services.device_retirement import (
@@ -70,6 +75,7 @@ from backend.services.device_retirement import (
     unretire_device,
 )
 from backend.services.device_rebind import rebind_device
+from backend.services.device_run_history import build_device_recent_runs
 from backend.services.device_shutdown import bulk_shutdown_devices
 from backend.services.device_silence import bulk_set_device_silence
 from backend.services.device_skip_oobe import bulk_skip_device_oobe
@@ -806,13 +812,15 @@ def list_device_return_debts_endpoint(
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_active_user),
 ):
-    # ADR-0061 D5.9 / #3723 U6: open debt rows, oldest first, no evidence.
-    if db.get(Device, device_id) is None:
+    # ADR-0061 D5.9 / #3723 U6 / #4406 U2: open debt rows, oldest first, no evidence.
+    device = db.get(Device, device_id)
+    if device is None:
         raise HTTPException(
             status_code=404,
             detail={"code": "DEVICE_NOT_FOUND", "message": "设备不存在"},
         )
     rows = open_debts_for_device_sync(db, device_id)
+    capabilities = classify_open_debts_sync(db, debts=rows, device=device)
     return ok([
         DeviceReturnDebtOut(
             id=row.id,
@@ -821,6 +829,8 @@ def list_device_return_debts_endpoint(
             source_job_id=row.source_job_id,
             cause=row.cause,
             created_at=row.created_at,
+            discharge_capability=capabilities[row.id][0],
+            discharge_blocker_reason=capabilities[row.id][1],
         )
         for row in rows
     ])
@@ -906,18 +916,26 @@ def return_override_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """ADR-0061 D5.7 / #3723 U3：人工放行未关闭欠账（admin）。记 unverified/override。"""
+    """ADR-0061 D5.7 / #3723 U3 / #4406 U2：人工放行未关闭欠账（admin）。记 unverified/override。"""
     result = apply_override_sync(
         db,
         device_id=device_id,
         families=payload.families,
         reason_category=payload.reason_category,
         evidence_ref=payload.evidence_ref,
+        confirm_no_residual_flash_process=payload.confirm_no_residual_flash_process,
     )
     if not result.get("ok"):
+        status_code = int(result.get("status_code") or 404)
+        code = result.get("code", "DEVICE_NOT_FOUND")
+        default_msg = (
+            "放行 flash_integrity 欠账前必须确认目标宿主机无残留刷机进程"
+            if status_code == 422
+            else "设备不存在"
+        )
         raise HTTPException(
-            status_code=404,
-            detail={"code": result.get("code", "DEVICE_NOT_FOUND"), "message": "设备不存在"},
+            status_code=status_code,
+            detail={"code": code, "message": result.get("message") or default_msg},
         )
     record_audit(
         db,
@@ -928,6 +946,9 @@ def return_override_endpoint(
             "families": result["families"],
             "reason_category": payload.reason_category,
             "evidence_ref": payload.evidence_ref,
+            "confirm_no_residual_flash_process": bool(
+                payload.confirm_no_residual_flash_process
+            ),
             "closed_count": result["closed_count"],
             "debt_lease_released": result["debt_lease_released"],
         },
@@ -1052,3 +1073,14 @@ def retire_devices_endpoint(
         results=[DeviceRetireBatchResult(**item) for item in results],
         **counts,
     ))
+
+
+@router.get("/{device_id}/runs", response_model=ApiResponse[DeviceRecentRunsOut])
+def list_device_recent_runs_endpoint(
+    device_id: int,
+    limit: int = Query(5, ge=1, le=50, description="返回近期历史 PlanRun 条数（默认 5，上限 50）"),
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """B16 W1-U4：单台设备近期历史专项任务（只读，走 idx_prtd_device 索引无 N+1；实时占用复用 jobs/active-by-device）。"""
+    return ok(build_device_recent_runs(db, device_id, limit=limit))

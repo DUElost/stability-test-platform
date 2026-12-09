@@ -24,6 +24,8 @@ _EXPECTED_KEYS = {
     "source_job_id",
     "cause",
     "created_at",
+    "discharge_capability",
+    "discharge_blocker_reason",
 }
 
 
@@ -122,6 +124,10 @@ def test_only_open_rows_in_creation_order_without_evidence(
     assert rows[1]["source_kind"] == "stock"
     assert rows[1]["source_job_id"] is None
     assert rows[0]["cause"] == "incomplete"
+    assert rows[0]["discharge_capability"] == "manual_override_only"
+    assert rows[0]["discharge_blocker_reason"] == "no_auto_discharge_script"
+    assert rows[1]["discharge_capability"] == "disarm_only_unverified"
+    assert rows[1]["discharge_blocker_reason"] == "combination_unverified"
 
 
 def test_empty_list_is_a_normal_empty_state(client, sample_device, auth_headers):

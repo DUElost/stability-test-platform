@@ -95,6 +95,8 @@ class JobInstance(Base):
         ),
         # ADR-0022: stall 检测 + per-PlanRun 设备矩阵聚合
         Index("idx_job_instance_patrol_heartbeat", "plan_run_id", "last_patrol_heartbeat_at"),
+        # B16 W1-U4: 单台设备近期历史覆盖索引（兼容无 plan_run_target_device 的早期 Run）
+        Index("idx_job_instance_device_plan_run", "device_id", "plan_run_id"),
     )
 
 

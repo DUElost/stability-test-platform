@@ -226,3 +226,52 @@ class ProjectRenameIn(BaseModel):
         if not _PROJECT_KEY_RE.match(key):
             raise ValueError("new_key must match [A-Za-z0-9][A-Za-z0-9-]{0,62}")
         return key
+
+
+class ProjectMatrixSpecialtyColumnOut(BaseModel):
+    """B16 W1-U4：项目覆盖矩阵的专项列定义（按规范顺序排列）。"""
+
+    key: str
+    display_name: str
+    sort_order: int
+
+
+class ProjectMatrixCellOut(BaseModel):
+    """B16 W1-U4：``Build × 专项`` 矩阵中已存在根任务树的单元格摘要。"""
+
+    specialty_key: str
+    status: str
+    latest_root_run_id: int
+    latest_plan_id: int
+    latest_plan_name: Optional[str] = None
+    is_generic_plan: bool = False
+    latest_started_at: datetime
+    latest_ended_at: Optional[datetime] = None
+    run_tree_count: int = 1
+    latest_tree_node_count: int = 1
+    latest_tree_device_count: int = 0
+    build_versions: List[str] = Field(default_factory=list)
+
+
+class ProjectMatrixBuildRowOut(BaseModel):
+    """B16 W1-U4：矩阵按 Build 聚合行（显式区分单 Build、混 Build 与未上报 Build 桶）。"""
+
+    build_key: str
+    display_label: str
+    bucket_kind: Literal["single", "mixed", "unknown"]
+    build_versions: List[str] = Field(default_factory=list)
+    latest_started_at: datetime
+    run_tree_count: int = 0
+    cells: List[ProjectMatrixCellOut] = Field(default_factory=list)
+
+
+class ProjectCoverageMatrixOut(BaseModel):
+    """B16 W1-U4：``GET /api/v1/projects/{project_key}/matrix`` 只读响应。"""
+
+    project_key: str
+    display_name: str
+    specialties: List[ProjectMatrixSpecialtyColumnOut] = Field(default_factory=list)
+    rows: List[ProjectMatrixBuildRowOut] = Field(default_factory=list)
+    total_build_rows: int = 0
+    total_root_trees: int = 0
+    truncated: bool = False

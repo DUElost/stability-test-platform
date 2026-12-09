@@ -107,9 +107,19 @@ def test_logrotate_package_installed_before_config():
     assert apt["state"] == "present"
 
 
+def _iter_play_tasks(tasks: list):
+    for t in tasks or []:
+        if not isinstance(t, dict):
+            continue
+        yield t
+        for key in ("block", "rescue", "always"):
+            if isinstance(t.get(key), list):
+                yield from _iter_play_tasks(t[key])
+
+
 def _logrotate_includes(play: dict) -> list[dict]:
     return [
-        t for t in (play.get("tasks") or [])
+        t for t in _iter_play_tasks(play.get("tasks") or [])
         if "agent_deploy/tasks/logrotate.yml" in str(t.get("ansible.builtin.include_tasks", ""))
     ]
 

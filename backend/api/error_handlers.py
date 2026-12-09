@@ -28,6 +28,7 @@ from backend.services.host_upgrade_gate import (
     HostAbortDrainTimeoutError,
     HostAbortPendingError,
     HostHasActiveJobsError,
+    HostHasActiveManualNetworkSessionError,
     HostNotFoundError,
     HostRetiredError,
 )
@@ -52,6 +53,7 @@ UPGRADE_GATE_DOMAIN_ERRORS = (
     HostRetiredError,
     HostAbortPendingError,
     HostHasActiveJobsError,
+    HostHasActiveManualNetworkSessionError,
     HostAbortDrainTimeoutError,
     HostMaintenanceConflict,
 )
@@ -120,6 +122,18 @@ def raise_upgrade_gate_http(host_id: str, exc: Exception) -> None:
                 ),
                 "lingering_jobs": exc.lingering_jobs,
                 "abort_summary": exc.abort_summary,
+            },
+        ) from None
+    if isinstance(exc, HostHasActiveManualNetworkSessionError):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HOST_HAS_ACTIVE_NETWORK_SESSIONS",
+                "message": (
+                    f"Host {host_id} has {len(exc.active_sessions)} unreleased "
+                    "manual/device network session(s). Disable or release them first."
+                ),
+                "active_sessions": exc.active_sessions,
             },
         ) from None
     if isinstance(exc, HostMaintenanceConflict):

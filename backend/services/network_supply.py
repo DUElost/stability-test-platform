@@ -29,7 +29,7 @@ from backend.models.enums import (
     LeaseType,
     PlanRunStatus,
 )
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.job import JobInstance
 from backend.models.network_session import (
     ACTIVE_NETWORK_SESSION_STATUSES,
@@ -46,6 +46,7 @@ from backend.services.errors import (
     NotFound,
     ServiceUnavailable,
 )
+from backend.services.host_maintenance import in_maintenance_window
 from backend.services.network_grant import (
     UsbnetEgressCooldownError,
     UsbnetGrantError,
@@ -80,12 +81,76 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def host_supports_usbnet(host: Host | None) -> bool:
-    """True when the host's latest heartbeat declared ``usb_net`` capability."""
+def get_host_capability_policy_sync(
+    db: Session,
+    host_id: str,
+    capability_id: str = "usb_net",
+) -> HostCapabilityPolicy | None:
+    """Return the persisted ``HostCapabilityPolicy`` row for ``(host_id, capability_id)`` if any."""
+    return db.execute(
+        select(HostCapabilityPolicy).where(
+            HostCapabilityPolicy.host_id == host_id,
+            HostCapabilityPolicy.capability_id == capability_id,
+        )
+    ).scalar_one_or_none()
+
+
+async def get_host_capability_policy_async(
+    db: Any,
+    host_id: str,
+    capability_id: str = "usb_net",
+) -> HostCapabilityPolicy | None:
+    """Async counterpart to :func:`get_host_capability_policy_sync`."""
+    return (
+        await db.execute(
+            select(HostCapabilityPolicy).where(
+                HostCapabilityPolicy.host_id == host_id,
+                HostCapabilityPolicy.capability_id == capability_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+def host_supports_usbnet_with_policy(
+    host: Host | None,
+    policy: HostCapabilityPolicy | None,
+) -> bool:
+    """True when heartbeat declared ``usb_net`` AND control-plane DB policy is enabled."""
     if host is None:
         return False
     caps = host.agent_capabilities
-    return isinstance(caps, list) and "usb_net" in caps
+    if not (isinstance(caps, list) and "usb_net" in caps):
+        return False
+    return policy is not None and policy.target_state == "enabled"
+
+
+def host_supports_usbnet(host: Host | None, *, db: Session | None = None) -> bool:
+    """True when the host's latest heartbeat declared ``usb_net`` and DB policy allows it.
+
+    When ``db`` is supplied (all production admission/supply callers), requires
+    ``HostCapabilityPolicy(capability_id='usb_net').target_state == 'enabled'``
+    per ADR-0071 §3.5.
+    """
+    if host is None:
+        return False
+    caps = host.agent_capabilities
+    if not (isinstance(caps, list) and "usb_net" in caps):
+        return False
+    if db is None:
+        return True
+    policy = get_host_capability_policy_sync(db, host.id, "usb_net")
+    return host_supports_usbnet_with_policy(host, policy)
+
+
+async def host_supports_usbnet_async(db: Any, host: Host | None) -> bool:
+    """Async counterpart to :func:`host_supports_usbnet` enforcing DB policy."""
+    if host is None:
+        return False
+    caps = host.agent_capabilities
+    if not (isinstance(caps, list) and "usb_net" in caps):
+        return False
+    policy = await get_host_capability_policy_async(db, host.id, "usb_net")
+    return host_supports_usbnet_with_policy(host, policy)
 
 
 def get_host_egress_barrier(host: Host | None, egress: str) -> int:
@@ -287,11 +352,11 @@ def _lock_host_and_device_for_manual_sync(
     return host, device
 
 
-def _assert_device_idle_for_manual_enable_sync(
+def _assert_host_available_for_network_ops(
     db: Session,
     *,
     host: Host,
-    device: Device,
+    now_ts: float | None = None,
 ) -> None:
     if host.retired_at is not None or host.status != HostStatus.ONLINE.value:
         db.rollback()
@@ -299,6 +364,27 @@ def _assert_device_idle_for_manual_enable_sync(
             "code": "HOST_UNAVAILABLE",
             "message": f"host {host.id!r} is retired or offline",
         })
+    now = (
+        datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if now_ts is not None
+        else datetime.now(timezone.utc)
+    )
+    if in_maintenance_window(host.maintenance_until, now=now):
+        db.rollback()
+        raise Conflict({
+            "code": "HOST_IN_MAINTENANCE",
+            "message": f"host {host.id!r} is in maintenance window",
+        })
+
+
+def _assert_device_idle_for_manual_enable_sync(
+    db: Session,
+    *,
+    host: Host,
+    device: Device,
+    now_ts: float | None = None,
+) -> None:
+    _assert_host_available_for_network_ops(db, host=host, now_ts=now_ts)
     if device.retired_at is not None or device.status != DeviceStatus.ONLINE.value:
         db.rollback()
         raise Conflict({
@@ -360,12 +446,12 @@ def _validate_usbnet_prereqs_and_sign_sync(
     pool: ResourcePool | None = None,
     now_ts: float | None = None,
 ) -> tuple[str, int]:
-    """Validate host ``usb_net`` capability, ``usb_devpath``, caps, and cooldown."""
-    if not host_supports_usbnet(host):
+    """Validate host ``usb_net`` capability + DB policy, ``usb_devpath``, caps, and cooldown."""
+    if not host_supports_usbnet(host, db=db):
         db.rollback()
         raise BadRequest({
             "code": "HOST_USBNET_UNSUPPORTED",
-            "message": f"host {host.id!r} has not declared 'usb_net' capability",
+            "message": f"host {host.id!r} does not have enabled 'usb_net' capability",
         })
     usb_devpath = resolve_device_usb_devpath(device, host)
     if not usb_devpath:
@@ -513,7 +599,7 @@ def reserve_manual_usbnet_session_sync(
             "resource_type": active_session.resource_type,
         })
 
-    _assert_device_idle_for_manual_enable_sync(db, host=host, device=device)
+    _assert_device_idle_for_manual_enable_sync(db, host=host, device=device, now_ts=now_ts)
     usb_devpath, _host_cap = _validate_usbnet_prereqs_and_sign_sync(
         db,
         host=host,
@@ -766,12 +852,7 @@ def enable_manual_network_supply_sync(
             "message": f"pool {pool.id} is not allowed on host {host.id!r}",
         })
 
-    if host.retired_at is not None or host.status != HostStatus.ONLINE.value:
-        db.rollback()
-        raise Conflict({
-            "code": "HOST_UNAVAILABLE",
-            "message": f"host {host.id!r} is retired or offline",
-        })
+    _assert_host_available_for_network_ops(db, host=host, now_ts=now_ts)
     if device.retired_at is not None or device.status != DeviceStatus.ONLINE.value:
         db.rollback()
         raise Conflict({
@@ -860,11 +941,11 @@ def enable_manual_network_supply_sync(
 
     usb_devpath: Optional[str] = None
     if pool.resource_type == "usb_net":
-        if not host_supports_usbnet(host):
+        if not host_supports_usbnet(host, db=db):
             db.rollback()
             raise BadRequest({
                 "code": "HOST_USBNET_UNSUPPORTED",
-                "message": f"host {host.id!r} has not declared 'usb_net' capability",
+                "message": f"host {host.id!r} does not have enabled 'usb_net' capability",
             })
         usb_devpath = resolve_device_usb_devpath(device, host)
         if not usb_devpath:
@@ -1287,6 +1368,7 @@ def renew_usbnet_grant_sync(
         and session.resource_type == "usb_net"
         and session.lease_id is None
     )
+    lease: DeviceLease | None = None
     if not is_leaseless_manual_usbnet:
         lease = (
             db.get(DeviceLease, session.lease_id)
@@ -1307,7 +1389,17 @@ def renew_usbnet_grant_sync(
                 "message": f"bound lease for session {session_id} is inactive or expired",
             })
 
-    if session.source == "manual":
+    policy_enabled = host_supports_usbnet(host, db=db)
+    if session.source in ("manual", "device"):
+        if not policy_enabled and session.status != "ACTIVE":
+            db.rollback()
+            raise Conflict({
+                "code": "HOST_USBNET_UNSUPPORTED",
+                "message": (
+                    f"host {host_id!r} usb_net policy is not enabled; rejecting renewal for "
+                    f"{session.status} {session.source} session {session_id}"
+                ),
+            })
         if session.expires_at is not None:
             sess_exp = _as_utc(session.expires_at)
             if sess_exp is None or sess_exp <= now:
@@ -1317,6 +1409,14 @@ def renew_usbnet_grant_sync(
                     "message": f"manual session {session_id} has expired",
                 })
     else:
+        if not policy_enabled and (
+            lease is None or lease.lease_type != LeaseType.JOB.value
+        ):
+            db.rollback()
+            raise Conflict({
+                "code": "HOST_USBNET_UNSUPPORTED",
+                "message": f"host {host_id!r} usb_net policy is not enabled",
+            })
         job = (
             db.get(JobInstance, session.job_instance_id)
             if session.job_instance_id is not None
