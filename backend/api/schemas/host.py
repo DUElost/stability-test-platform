@@ -103,6 +103,96 @@ class HostActiveJob(BaseModel):
     abort_pending: bool = False  # v3: PlanRun.run_context 含 abort_requested
 
 
+class HostCapabilitySummaryOut(BaseModel):
+    """Lightweight host capability matrix item (ADR-0071 §5.2)."""
+
+    capability_id: str
+    target_state: str = "unconfigured"
+    convergence_stage: str = "unconfigured"
+    reported: bool = False
+    ready: bool = False
+    missing_count: int = 0
+    confirmed_at: Optional[datetime] = None
+
+
+class HostCapabilityStatusOut(BaseModel):
+    """Detailed per-capability policy & convergence status (ADR-0071 §5.1–5.2)."""
+
+    capability_id: str
+    display_name: str
+    target_state: Literal["enabled", "disabled", "unconfigured"]
+    convergence_stage: str
+    reported: bool = False
+    ready: bool = False
+    policy_version: int = 0
+    allowed_usb_ports: Optional[List[str]] = None
+    allowed_egresses: Optional[List[str]] = None
+    usbnet_max_devices: Optional[int] = None
+    egress_profiles: Optional[Dict[str, Any]] = None
+    target_digest: Optional[str] = None
+    current_digest: Optional[str] = None
+    target_version: Optional[str] = None
+    current_version: Optional[str] = None
+    missing_items: List[str] = Field(default_factory=list)
+    rollback_available: bool = False
+    rollback_snapshot_digest: Optional[str] = None
+    verify_pubkey_configured: bool = False
+    last_error: Optional[str] = None
+    last_converged_at: Optional[datetime] = None
+    confirmed_at: Optional[datetime] = None
+    confirmed_instance_id: Optional[str] = None
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+
+class HostCapabilityPolicyPutIn(BaseModel):
+    """PUT /api/v1/hosts/{id}/capabilities/{cap_id}/policy request payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_state: Literal["enabled", "disabled", "unconfigured"]
+    allowed_usb_ports: Optional[List[str]] = None
+    allowed_egresses: Optional[List[str]] = None
+    usbnet_max_devices: Optional[int] = Field(default=None, ge=1, le=32)
+    egress_profiles: Optional[Dict[str, Any]] = None
+
+
+class HostCapabilitiesConvergeIn(BaseModel):
+    """POST /api/v1/hosts/{id}/capabilities/converge request payload."""
+
+    capabilities: Optional[List[str]] = None
+    dry_run: bool = False
+    abort_running_jobs: bool = False
+
+
+class HostCapabilityRollbackIn(BaseModel):
+    """POST /api/v1/hosts/{id}/capabilities/{cap_id}/rollback request payload."""
+
+    reason: Optional[str] = Field(default=None, max_length=512)
+    target_wrapper_capabilities: Optional[List[str]] = None
+
+
+class HostCapabilityOutcomeOut(BaseModel):
+    """Per-capability convergence/evaluation outcome (ADR-0071 §2.1)."""
+
+    capability_id: str
+    target_state: str
+    status: str
+    error_code: Optional[str] = None
+    missing_items: List[str] = Field(default_factory=list)
+    message: Optional[str] = None
+
+
+class HostCapabilitiesMatrixOut(BaseModel):
+    """GET /api/v1/hosts/{id}/capabilities response payload."""
+
+    host_id: str
+    agent_capabilities: List[str] = Field(default_factory=list)
+    capabilities: List[HostCapabilityStatusOut] = Field(default_factory=list)
+    active_console_run_id: Optional[str] = None
+    active_room: Optional[str] = None
+
+
 class HostOut(ORMBaseModel):
     # ADR-0038 D6-(a)：交付面字段名 `agent_instance_id`，ORM 属性名为
     # `last_agent_instance_id`——用 validation_alias 桥接（populate_by_name
@@ -177,11 +267,19 @@ class HostOut(ORMBaseModel):
     # 「近期（72h 内）失联的疑似失明主机」（对齐 StabilityHostUsbBlind 口径）。
     ledger_device_count: Optional[int] = None
     ledger_latest_seen_at: Optional[datetime] = None
+    # ADR-0071 / B17-U2：Agent 心跳声明的动态能力与主机能力矩阵摘要。
+    agent_capabilities: List[str] = Field(default_factory=list)
+    capabilities: Dict[str, HostCapabilitySummaryOut] = Field(default_factory=dict)
 
     @field_validator('extra', 'mount_status', mode='before')
     @classmethod
     def _coerce_none_to_dict(cls, v):
         return v or {}
+
+    @field_validator('agent_capabilities', mode='before')
+    @classmethod
+    def _coerce_none_to_list(cls, v):
+        return list(v) if isinstance(v, (list, tuple)) else []
 
 
 class HostRetireIn(BaseModel):
