@@ -29,6 +29,7 @@ from backend.scripts.seed_and_smoke import (
     default_smoke_origin,
     load_repo_dotenv,
 )
+from backend.services import host_capabilities as hc_svc
 from backend.services.host_updater import get_agent_code_version
 
 
@@ -225,15 +226,10 @@ def _wait_direct_capability_console(
     poll_interval: float,
 ) -> str:
     """Wait until RunConsole finishes AND on_after_release clears active registry."""
-    from backend.services.host_capabilities import (
-        capability_outcome_snapshot,
-        get_active_capability_console_id,
-    )
-
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
-        active_cid = get_active_capability_console_id(host_id)
-        snap = capability_outcome_snapshot(run_id)
+        active_cid = hc_svc.get_active_capability_console_id(host_id)
+        snap = hc_svc.capability_outcome_snapshot(run_id)
         snap_status = snap.get("status")
         if active_cid != run_id and (not snap.get("found") or snap_status != "RUNNING"):
             if snap_status in ("SUCCESS", "FAILED", "CANCELED"):
@@ -360,12 +356,6 @@ def _hot_update_direct(
     )
     from backend.services.agent_version_info import finalize_hot_update_outcome
     from backend.services.artifact_digest import plan_convergence
-    from backend.services.host_capabilities import (
-        check_management_credentials,
-        evaluate_host_capabilities_plan,
-        get_host_capability_matrix,
-        start_capability_runconsole,
-    )
     from backend.services.host_maintenance import (
         HostMaintenanceConflict,
         start_maintenance_lease_keeper,
@@ -425,13 +415,13 @@ def _hot_update_direct(
                 continue
 
             if not hasattr(host, "agent_capabilities"):
-                setattr(host, "agent_capabilities", [])
+                host.agent_capabilities = []
 
             plan = plan_convergence(host, force=force)
             cap_plan = (
                 None
                 if ignore_capabilities
-                else evaluate_host_capabilities_plan(db, host, explicit_request=False)
+                else hc_svc.evaluate_host_capabilities_plan(db, host, explicit_request=False)
             )
             needs_cap_converge = bool(cap_plan is not None and cap_plan.needs_converge)
 
@@ -477,7 +467,7 @@ def _hot_update_direct(
             # code_status == matched 且需要收敛能力，先检查管理通道凭据（缺凭据零窗口返回）
             if plan.converged and plan.no_op_result is not None and needs_cap_converge:
                 assert cap_plan is not None
-                creds_ok, missing_items, _st, creds_msg = check_management_credentials(host)
+                creds_ok, missing_items, _st, creds_msg = hc_svc.check_management_credentials(host)
                 if not creds_ok:
                     cap_status, cap_outcomes = _apply_blocked_outcomes(
                         cap_plan.capability_outcomes,
@@ -676,7 +666,7 @@ def _hot_update_direct(
                     cap_outcomes = cap_plan.capability_outcomes
                 else:
                     assert cap_plan is not None
-                    creds_ok, missing_items, _st, creds_msg = check_management_credentials(host)
+                    creds_ok, missing_items, _st, creds_msg = hc_svc.check_management_credentials(host)
                     if not creds_ok:
                         cap_status, cap_outcomes = _apply_blocked_outcomes(
                             cap_plan.capability_outcomes,
@@ -686,7 +676,7 @@ def _hot_update_direct(
                             message=creds_msg,
                         )
                     else:
-                        started = start_capability_runconsole(
+                        started = hc_svc.start_capability_runconsole(
                             host.id,
                             capabilities=cap_plan.converge_targets,
                             action="converge",
@@ -711,7 +701,7 @@ def _hot_update_direct(
                                     f"capability RunConsole {cap_console_run_id} timed out"
                                 )
                             else:
-                                matrix = get_host_capability_matrix(db, refreshed_host)
+                                matrix = hc_svc.get_host_capability_matrix(db, refreshed_host)
                                 cap_status, cap_outcomes = _derive_capability_status_from_matrix(
                                     matrix,
                                     console_status=cs,

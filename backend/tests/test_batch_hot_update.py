@@ -6,10 +6,8 @@ import shutil
 import sys
 from unittest.mock import MagicMock
 
-import pytest
-
 from backend.models.enums import HostStatus
-from backend.models.host import Host, HostCapabilityPolicy
+from backend.models.host import HostCapabilityPolicy
 from backend.scripts import batch_hot_update as bhu
 from backend.services import host_capabilities as hc_svc
 from backend.services.artifact_digest import ConvergencePlan
