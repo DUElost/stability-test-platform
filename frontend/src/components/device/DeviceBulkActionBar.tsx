@@ -9,6 +9,7 @@ import {
   MoreHorizontal,
   Pointer,
   Power,
+  Rocket,
   SkipForward,
   Tags,
   Usb,
@@ -60,6 +61,9 @@ interface DeviceBulkActionBarProps {
   canRetire?: boolean;
   retirePending?: boolean;
   exportPending?: boolean;
+  /** B19 W2-U2：勾选设备直达发起测试（透传 ?devices= / ?project=），全员可用。 */
+  launchTestDisabled?: boolean;
+  onLaunchTest?: () => void;
   onSelectAllFiltered: () => void;
   onEditTags: () => void;
   onAssignProject?: () => void;
@@ -79,10 +83,10 @@ interface DeviceBulkActionBarProps {
 }
 
 /**
- * 设备批量操作条（#4117 U2-1a 收敛）：
- * 主区保留 3 个高频动作（批量标签 / 归入项目 / 导出 CSV），
- * 复制序列号、滑动留痕、快捷跳过OOBE、快捷设备关机与退役/解除退役收拢至「更多操作」DropdownMenu，
- * 避免平铺按钮在 1280×800 折行撑高底栏。
+ * 设备批量操作条（#4117 U2-1a / B19 W2-U2 / UI 契约 §3.2）：
+ * 主区平铺严格 ≤ 4 个高频动作（发起测试 / 批量标签 / 归入项目 / 导出 CSV），
+ * 复制序列号、USB 供网、滑动留痕、快捷跳过OOBE、快捷设备关机、设备静音与退役/解除退役
+ * 统一收拢至「更多操作」DropdownMenu，避免平铺按钮在 1280×800 折行撑高底栏。
  */
 export default function DeviceBulkActionBar({
   selectedCount,
@@ -109,6 +113,8 @@ export default function DeviceBulkActionBar({
   canRetire = false,
   retirePending = false,
   exportPending = false,
+  launchTestDisabled = false,
+  onLaunchTest,
   onSelectAllFiltered,
   onEditTags,
   onAssignProject = () => {},
@@ -191,10 +197,28 @@ export default function DeviceBulkActionBar({
 
         <div className="hidden h-9 w-px bg-border md:block" />
 
-        <div className="flex flex-1 flex-wrap items-center gap-2 md:flex-none">
+        <div
+          data-testid="device-bulk-primary-actions"
+          className="flex flex-1 flex-wrap items-center gap-2 md:flex-none"
+        >
+          {onLaunchTest && (
+            <Button
+              size="sm"
+              variant="default"
+              data-testid="device-bulk-launch-test"
+              disabled={launchTestDisabled || writeLimitExceeded}
+              title={writeLimitHint}
+              onClick={onLaunchTest}
+              className="gap-1"
+            >
+              <Rocket className="h-3.5 w-3.5" />
+              发起测试
+            </Button>
+          )}
+
           <Button
             size="sm"
-            variant="default"
+            variant="outline"
             data-testid="device-bulk-tags"
             disabled={!canEditTags || tagUpdatePending || writeLimitExceeded}
             title={!canEditTags ? '需要管理员权限' : writeLimitHint}
@@ -207,7 +231,7 @@ export default function DeviceBulkActionBar({
 
           <Button
             size="sm"
-            variant="default"
+            variant="outline"
             data-testid="device-bulk-assign-project"
             disabled={!canAssignProject || writeLimitExceeded}
             title={!canAssignProject ? '需要管理员权限' : writeLimitHint}
@@ -218,36 +242,14 @@ export default function DeviceBulkActionBar({
             归入项目
           </Button>
 
-          {canUsbNet && (
-            <>
-              <Button
-                size="sm"
-                variant="outline"
-                data-testid="device-bulk-usbnet-enable"
-                disabled={usbNetPending || writeLimitExceeded}
-                title={writeLimitHint}
-                onClick={onUsbNetEnable}
-                className="gap-1"
-              >
-                <Usb className="h-3.5 w-3.5" />
-                {usbNetPending ? '处理中…' : '开启 USB 供网'}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                data-testid="device-bulk-usbnet-disable"
-                disabled={usbNetPending || writeLimitExceeded}
-                title={writeLimitHint}
-                onClick={onUsbNetDisable}
-                className="gap-1"
-              >
-                <Usb className="h-3.5 w-3.5" />
-                {usbNetPending ? '处理中…' : '关闭 USB 供网'}
-              </Button>
-            </>
-          )}
-
-          <Button size="sm" variant="outline" disabled={exportPending} onClick={onExport} className="gap-1">
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="device-bulk-export"
+            disabled={exportPending}
+            onClick={onExport}
+            className="gap-1"
+          >
             <Download className="h-3.5 w-3.5" />
             {exportPending ? '导出中…' : '导出 CSV'}
           </Button>
@@ -275,6 +277,30 @@ export default function DeviceBulkActionBar({
                 <Copy className="h-3.5 w-3.5 text-muted-foreground" />
                 复制序列号
               </DropdownMenuItem>
+
+              {canUsbNet && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    data-testid="device-bulk-usbnet-enable"
+                    disabled={usbNetPending || writeLimitExceeded}
+                    onSelect={onUsbNetEnable}
+                    className="gap-2 text-xs"
+                  >
+                    <Usb className="h-3.5 w-3.5 text-muted-foreground" />
+                    {usbNetPending ? '处理中…' : '开启 USB 供网'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    data-testid="device-bulk-usbnet-disable"
+                    disabled={usbNetPending || writeLimitExceeded}
+                    onSelect={onUsbNetDisable}
+                    className="gap-2 text-xs"
+                  >
+                    <Usb className="h-3.5 w-3.5 text-muted-foreground" />
+                    {usbNetPending ? '处理中…' : '关闭 USB 供网'}
+                  </DropdownMenuItem>
+                </>
+              )}
 
               {canSwipeTrail && (
                 <>
