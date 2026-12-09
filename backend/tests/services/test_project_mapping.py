@@ -179,3 +179,72 @@ class TestRemoveRule:
         db_session.expire_all()
         assert db_session.get(ProjectModel, rule.id) is None
         assert _audit_actions(db_session, target.id) == ["remove_project_model"]
+
+
+class TestProductMapping:
+    """ADR-0029 v2.7：PRODUCT 成员行的 preview/apply/remove。"""
+
+    def _pdevice(self, db_session, serial, model, product):
+        d = Device(serial=serial, model=model, product=product, status="ONLINE")
+        db_session.add(d)
+        db_session.commit()
+        return d
+
+    def test_normalize_product_preserves_case(self):
+        from backend.services.project_mapping import normalize_values
+        assert normalize_values([" MLD-LX3-Movi ", "mld-lx3-movi"], "PRODUCT") == ["MLD-LX3-Movi"]
+        assert normalize_values(["mld_lx3"], "MODEL") == ["MLD_LX3"]
+
+    def test_apply_product_writes_typed_rule(self, db_session):
+        proj = _project(db_session, "PM-A")
+        self._pdevice(db_session, "pm-1", "MLD_LX3", "MLD-LX3-Movi")
+        preview = apply_project_mapping(
+            db_session, project_key="PM-A",
+            models=["MLD-LX3-Movi"], reassign_conflicts=False,
+            **_ACTOR, match_type="PRODUCT",
+        )
+        assert preview.will_assign == 1
+        row = db_session.execute(
+            select(ProjectModel).where(ProjectModel.project_id == proj.id)
+        ).scalar_one()
+        assert row.match_type == "PRODUCT"
+        assert row.match_value == "MLD-LX3-Movi"  # 原大小写（设备事实）
+
+    def test_preview_conflict_uses_product_first_current_attribution(self, db_session):
+        owner = _project(db_session, "PM-OWNER")
+        _project(db_session, "PM-TARGET")
+        _rule(db_session, owner, "MLD_LX3")
+        self._pdevice(db_session, "pm-2", "MLD_LX3", "MLD-LX3-Entel")
+        preview = preview_project_mapping(
+            db_session, project_key="PM-TARGET",
+            models=["MLD-LX3-Entel"], reassign_conflicts=False,
+            match_type="PRODUCT",
+        )
+        # 设备现归属 = OWNER 的 MODEL 行 → 冲突
+        assert [c.from_project_key for c in preview.conflicts] == ["PM-OWNER"]
+        preview_ok = preview_project_mapping(
+            db_session, project_key="PM-TARGET",
+            models=["MLD-LX3-Entel"], reassign_conflicts=True,
+            match_type="PRODUCT",
+        )
+        assert preview_ok.will_assign == 1
+
+    def test_remove_rule_disambiguates_match_type(self, db_session):
+        proj = _project(db_session, "PM-DEL")
+        _rule(db_session, proj, "MLD_X")  # MODEL
+        db_session.add(ProjectModel(project_id=proj.id, match_value="MLD_X",
+                                    match_type="PRODUCT"))
+        db_session.commit()
+        remove_project_mapping_rule(
+            db_session, project_key="PM-DEL", model="MLD_X", **_ACTOR)
+        rows = db_session.execute(
+            select(ProjectModel).where(ProjectModel.project_id == proj.id)
+        ).scalars().all()
+        assert [r.match_type for r in rows] == ["PRODUCT"]
+        removed = remove_project_mapping_rule(
+            db_session, project_key="PM-DEL", model="MLD_X",
+            match_type="PRODUCT", **_ACTOR)
+        assert removed["model"] == "MLD_X"
+        assert db_session.execute(
+            select(ProjectModel).where(ProjectModel.project_id == proj.id)
+        ).scalars().all() == []

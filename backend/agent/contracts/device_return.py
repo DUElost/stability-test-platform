@@ -117,6 +117,116 @@ FAMILY_STEPS: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
+# ── B18 U1：共享义务族注册表与清偿能力分类契约（#4406 / #4408） ────────────────
+
+FLASH_INTEGRITY_FAMILY = "flash_integrity"
+
+OBLIGATION_KIND_FOOTPRINT_DISARM = "footprint_disarm"
+OBLIGATION_KIND_HARDWARE_INTEGRITY = "hardware_integrity"
+OBLIGATION_KINDS: tuple[str, ...] = (
+    OBLIGATION_KIND_FOOTPRINT_DISARM,
+    OBLIGATION_KIND_HARDWARE_INTEGRITY,
+)
+
+AUTO_DISCHARGE_AGENT_DISARM_SCRIPT = "agent_disarm_script"
+AUTO_DISCHARGE_NONE = "none"
+AUTO_DISCHARGE_MODES: tuple[str, ...] = (
+    AUTO_DISCHARGE_AGENT_DISARM_SCRIPT,
+    AUTO_DISCHARGE_NONE,
+)
+
+REMEDIATION_NONE = "none"
+REMEDIATION_ATOMIC_REFLASH = "atomic_reflash"
+REMEDIATION_MODES: tuple[str, ...] = (
+    REMEDIATION_NONE,
+    REMEDIATION_ATOMIC_REFLASH,
+)
+
+OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS = (
+    "confirm_no_residual_flash_process"
+)
+OVERRIDE_PRECHECKS: tuple[str | None, ...] = (
+    None,
+    OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS,
+)
+
+AGGREGATE_MODE_STANDING = "standing"
+AGGREGATE_MODE_EVENT_SCOPED = "event_scoped"
+AGGREGATE_MODES: tuple[str, ...] = (
+    AGGREGATE_MODE_STANDING,
+    AGGREGATE_MODE_EVENT_SCOPED,
+)
+
+DISCHARGE_CAPABILITY_AUTO_DISCHARGE = "auto_discharge"
+DISCHARGE_CAPABILITY_DISARM_ONLY_UNVERIFIED = "disarm_only_unverified"
+DISCHARGE_CAPABILITY_REMEDIATION_FLASH = "remediation_flash"
+DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY = "manual_override_only"
+DISCHARGE_CAPABILITIES: tuple[str, ...] = (
+    DISCHARGE_CAPABILITY_AUTO_DISCHARGE,
+    DISCHARGE_CAPABILITY_DISARM_ONLY_UNVERIFIED,
+    DISCHARGE_CAPABILITY_REMEDIATION_FLASH,
+    DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY,
+)
+
+OBLIGATION_FAMILIES: dict[str, dict[str, Any]] = {
+    "power-cycle": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_AGENT_DISARM_SCRIPT,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    "sleep": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_NONE,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    "mtbf": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_NONE,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    "gpu": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_AGENT_DISARM_SCRIPT,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    "monkey": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_NONE,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    "usb_net": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_AGENT_DISARM_SCRIPT,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
+        "aggregate_mode": AGGREGATE_MODE_STANDING,
+    },
+    FLASH_INTEGRITY_FAMILY: {
+        "kind": OBLIGATION_KIND_HARDWARE_INTEGRITY,
+        "auto_discharge_mode": AUTO_DISCHARGE_NONE,
+        "remediation_mode": REMEDIATION_ATOMIC_REFLASH,
+        "override_allowed": True,
+        "override_precheck": OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS,
+        "aggregate_mode": AGGREGATE_MODE_EVENT_SCOPED,
+    },
+}
+
 # 已接入专项契约（#3723 / #3809 §3.1）。
 # verified_device_classes 仅在本共享契约登记（U8 可信组合政策）；探针包不得内置副本
 # （#3723 v1.7.1 §3.6.1.7）。真机未验证前保持空。
@@ -1041,3 +1151,149 @@ def disarm_guard_expiry(guard: Mapping[str, Any], *, execution_heartbeat_deadlin
     if guard.get("reason") == "clock_regressed":
         return guard["t0"]
     return deadline
+
+
+def _flash_remediation_blocker(
+    *,
+    cause: str | None,
+    source_job_terminal_info: Mapping[str, Any] | None,
+) -> str | None:
+    """Return non-clean failure blocker reason for ``flash_integrity`` remediation."""
+    cause_lower = str(cause or "").strip().lower()
+    info = source_job_terminal_info if isinstance(source_job_terminal_info, Mapping) else None
+    reason_lower = str((info or {}).get("reason") or "").strip().lower()
+    err_lower = str((info or {}).get("error_message") or "").strip().lower()
+    status_upper = str((info or {}).get("status") or "").strip().upper()
+    prev_upper = str((info or {}).get("previous_status") or "").strip().upper()
+    abort_intensity = str((info or {}).get("abort_intensity") or "").strip().lower()
+
+    if (
+        (info is not None and info.get("force_abort") is True)
+        or abort_intensity == "force"
+        or "force_abort" in cause_lower
+        or "force_abort" in reason_lower
+        or "force_abort" in err_lower
+    ):
+        return "force_abort"
+    if (
+        (info is not None and (info.get("unknown_recovered") is True or info.get("from_unknown") is True))
+        or status_upper == "UNKNOWN"
+        or prev_upper == "UNKNOWN"
+        or "unknown" in cause_lower
+        or "unknown" in reason_lower
+    ):
+        return "unknown_recovery"
+    if (
+        (info is not None and info.get("lease_lost") is True)
+        or err_lower == "device_lease_not_held"
+        or "lease_lost" in cause_lower
+        or "lease_lost" in reason_lower
+    ):
+        return "lease_lost"
+    if (
+        (
+            info is not None
+            and (
+                info.get("graceful_shutdown") is True
+                or info.get("unverified_shutdown") is True
+                or info.get("shutdown_interrupted") is True
+            )
+        )
+        or "graceful_shutdown" in cause_lower
+        or "graceful_shutdown" in reason_lower
+        or "graceful_shutdown" in err_lower
+    ):
+        return "graceful_shutdown_unverified"
+    if info is None:
+        return "source_job_terminal_info_missing"
+    if status_upper and status_upper != "FAILED":
+        return "source_job_not_clean_failed"
+    if not status_upper and info.get("clean_failure") is not True:
+        return "source_job_not_clean_failed"
+    return None
+
+
+def classify_debt_discharge_capability(
+    family: str,
+    *,
+    platform: str | None,
+    model: str | None,
+    cause: str | None,
+    source_job_terminal_info: Mapping[str, Any] | None = None,
+    remediation_enabled: bool = False,
+) -> tuple[str, str | None]:
+    """Classify how an open debt of ``family`` can be discharged (#4406 U1).
+
+    Returns ``(capability, blocker_reason)`` where ``capability`` is one of:
+    ``auto_discharge`` | ``disarm_only_unverified`` | ``remediation_flash`` |
+    ``manual_override_only``.
+    """
+    spec = OBLIGATION_FAMILIES.get(family)
+    if spec is None:
+        return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "unregistered_family"
+
+    if spec["auto_discharge_mode"] == AUTO_DISCHARGE_AGENT_DISARM_SCRIPT:
+        onboard_spec = ONBOARDED.get(family)
+        if not isinstance(onboard_spec, Mapping):
+            return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "not_onboarded"
+        classes = onboard_spec.get("verified_device_classes") or []
+        if family in PROBE_TOOL_IDENTITY_FIELDS or classes:
+            plat = (platform or "").strip()
+            mdl = (model or "").strip()
+            matched = any(
+                isinstance(c, Mapping)
+                and bool(c.get("report_ref"))
+                and plat
+                and mdl
+                and str(c.get("platform") or "").strip() == plat
+                and str(c.get("model") or "").strip() == mdl
+                for c in classes
+            )
+            if not matched:
+                return DISCHARGE_CAPABILITY_DISARM_ONLY_UNVERIFIED, "combination_unverified"
+        return DISCHARGE_CAPABILITY_AUTO_DISCHARGE, None
+
+    if spec["remediation_mode"] == REMEDIATION_ATOMIC_REFLASH:
+        blocker = _flash_remediation_blocker(
+            cause=cause,
+            source_job_terminal_info=source_job_terminal_info,
+        )
+        if blocker is not None:
+            if blocker == "source_job_terminal_info_missing" and not remediation_enabled:
+                return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "remediation_disabled"
+            return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, blocker
+        if not remediation_enabled:
+            return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "remediation_disabled"
+        return DISCHARGE_CAPABILITY_REMEDIATION_FLASH, None
+
+    return DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "no_auto_discharge_script"
+
+
+def is_split_disarm_step_for_family(
+    family: str,
+    step_script_name: str | None,
+    step_version: str | None,
+    *,
+    onboarded: Mapping[str, Any] | None = None,
+) -> bool:
+    """True iff ``(step_script_name, step_version)`` is the split ``disarm_onboarded`` step.
+
+    Used by control-plane entry paths (#3837) so legacy unsplit ``*_finish@1.0.x``
+    failures fall back to ``unverified`` (ADR-0061 D8.4) rather than ``DEBT``.
+    """
+    registry = ONBOARDED if onboarded is None else onboarded
+    if not family or family not in registry:
+        return False
+    spec = FAMILY_STEPS.get(family)
+    if not spec or not step_script_name:
+        return False
+    script = str(step_script_name).strip()
+    if script not in spec.get("disarm_onboarded", ()):
+        return False
+    ver = (step_version or "").strip() if isinstance(step_version, str) else ""
+    if step_teardown_role(script, ver, onboarded=registry) != STEP_ROLE_DISARM:
+        return False
+    if script in spec.get("disarm", ()):
+        min_ver = str((registry.get(family) or {}).get("disarm_min_version") or "")
+        return bool(min_ver and version_at_least(ver, min_ver))
+    return True

@@ -13,10 +13,14 @@ from backend.core.job_timeout_config import HOST_HEARTBEAT_TIMEOUT_SECONDS  # no
 from backend.models.host import Host, Device
 from backend.models.project import TestProject
 from backend.models.project_model import ProjectModel
+from backend.services.device_inventory_query import _lookup_attribution
+from backend.services.project_attribution import MATCH_MODEL, MATCH_PRODUCT
 from backend.api.schemas import DeviceCreate, DeviceOut, PaginatedResponse
 from backend.api.response import ApiResponse, ok
 from backend.api.schemas.device import (
     BulkProjectAssignIn,
+    BulkShutdownIn,
+    BulkShutdownOut,
     BulkSilenceIn,
     BulkSilenceOut,
     BulkSkipOobeIn,
@@ -66,6 +70,7 @@ from backend.services.device_retirement import (
     unretire_device,
 )
 from backend.services.device_rebind import rebind_device
+from backend.services.device_shutdown import bulk_shutdown_devices
 from backend.services.device_silence import bulk_set_device_silence
 from backend.services.device_skip_oobe import bulk_skip_device_oobe
 from backend.services.device_swipe_trail import bulk_set_swipe_trail
@@ -96,6 +101,7 @@ def _serialize_device_readonly(
     now: datetime,
     active_lease=None,
     active_network=None,
+    product_to_project: Optional[dict] = None,
 ) -> DeviceOut:
     """只读构造 DeviceOut：以请求内统一时间基准派生有效状态、陈旧度与在位信息，不改写 ORM。"""
     return serialize_device_full_readonly(
@@ -104,6 +110,7 @@ def _serialize_device_readonly(
         now=now,
         active_lease=active_lease,
         active_network=active_network,
+        product_to_project=product_to_project,
     )
 
 
@@ -224,6 +231,7 @@ def bulk_assign_project(
             select(ProjectModel)
             .where(
                 func.lower(ProjectModel.match_value) == func.lower(model),
+                ProjectModel.match_type == MATCH_MODEL,
                 ProjectModel.is_active.is_(True),
             )
         ).scalar_one_or_none()
@@ -237,6 +245,7 @@ def bulk_assign_project(
                 db.add(ProjectModel(
                     project_id=project.id,
                     match_value=model,
+                    match_type=MATCH_MODEL,
                     created_by=current_user.id,
                 ))
                 db.flush()  # 立即触发 lower() 唯一索引检查（IntegrityError 在此抛）
@@ -365,6 +374,45 @@ async def bulk_skip_oobe(
     return ok(out)
 
 
+@router.post("/bulk-shutdown", response_model=ApiResponse[BulkShutdownOut])
+async def bulk_shutdown(
+    payload: BulkShutdownIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+    request: Request = None,
+):
+    """对选中设备批量快捷关机（``adb shell setprop sys.powerctl shutdown``）。
+
+    按 host_id 并发下发白名单 Agent control ``shutdown_devices``；
+    无 host / host 离线 / 设备忙碌计入 skipped；Agent 未连 / RPC 或 adb 失败计入 failed。
+    """
+    if not payload.device_ids:
+        raise HTTPException(status_code=422, detail="device_ids must not be empty")
+    _enforce_bulk_limit_http(payload.device_ids, action="shutdown")
+
+    out = await bulk_shutdown_devices(
+        db,
+        device_ids=payload.device_ids,
+    )
+    record_audit(
+        db,
+        action="bulk_shutdown",
+        resource_type="device",
+        resource_id=None,
+        details={
+            "device_ids": list(payload.device_ids),
+            "ok": out.ok,
+            "failed": out.failed,
+            "skipped": out.skipped,
+        },
+        user_id=current_user.id,
+        username=current_user.username,
+        request=request,
+    )
+    db.commit()
+    return ok(out)
+
+
 @router.post("/bulk-silence", response_model=ApiResponse[BulkSilenceOut])
 async def bulk_silence(
     payload: BulkSilenceIn,
@@ -459,18 +507,26 @@ def _blank_to_none(value: Optional[str]) -> Optional[str]:
     return stripped or None
 
 
-def _model_to_project_map(db: Session) -> dict[str, tuple[int, str]]:
-    """活跃成员行一次查询：model → (project_id, project_key)（批量预取）。"""
+def _attribution_maps(db: Session) -> tuple[dict[str, tuple[int, str]], dict[str, tuple[int, str]]]:
+    """活跃成员行一次查询：(model_map, product_map)，值 (project_id, project_key)。
+
+    键均按 lower() 归一（uq_project_model_active 口径）。ADR-0029 v2.7：
+    PRODUCT 行入 product_map，解析时优先于 MODEL 行。
+    """
     rows = db.execute(
         select(ProjectModel.project_id, ProjectModel.match_value,
-               TestProject.project_key)
+               ProjectModel.match_type, TestProject.project_key)
         .join(TestProject, TestProject.id == ProjectModel.project_id)
         .where(
             ProjectModel.is_active.is_(True),
         )
     ).all()
-    return {match_value: (project_id, project_key)
-            for project_id, match_value, project_key in rows}
+    model_map: dict[str, tuple[int, str]] = {}
+    product_map: dict[str, tuple[int, str]] = {}
+    for project_id, match_value, match_type, project_key in rows:
+        target = product_map if match_type == MATCH_PRODUCT else model_map
+        target[(match_value or "").lower()] = (project_id, project_key)
+    return model_map, product_map
 
 
 def _attribution_source(model: Optional[str], mapped: bool) -> str:
@@ -497,13 +553,15 @@ def _assert_device_writable(device: Device) -> None:
         )
 
 
-def _fill_project_key(device: Device, out, model_to_project: dict[str, int]) -> None:
-    """ADR-0029 v2.5：DeviceOut.project_key 派生（F2 口径）+ 归属来源两态。
+def _fill_project_key(device: Device, out, model_to_project: dict[str, int],
+                      product_to_project: Optional[dict[str, int]] = None) -> None:
+    """ADR-0029 v2.5/v2.7：DeviceOut.project_key 派生（F2 口径）+ 归属来源两态。
 
-    model_to_project 由调用方批量预取（活跃成员行一次查询），避免逐设备
-    N+1。
+    model_to_project / product_to_project 由调用方批量预取（活跃成员行一次
+    查询），避免逐设备 N+1；PRODUCT 命中优先于 MODEL。
     """
-    entry = model_to_project.get(device.model) if device.model else None
+    entry = _lookup_attribution(model_to_project, product_to_project,
+                                device.model, device.product)
     out.project_key = entry[1] if entry else None
     out.attribution_source = _attribution_source(
         device.model, entry is not None,
@@ -604,7 +662,7 @@ def list_devices(
         )
     except DeviceQueryError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
-    model_to_project = _model_to_project_map(db)
+    model_to_project, product_to_project = _attribution_maps(db)
     device_id_list = [d.id for d in devices]
     # #3904：ACTIVE 租约 type/reason 单次批量投影，供首屏徽标分流（零 N+1）。
     lease_map = fetch_active_lease_fields(db, device_id_list)
@@ -617,6 +675,7 @@ def list_devices(
                 now=now,
                 active_lease=lease_map.get(d.id),
                 active_network=network_map.get(d.id),
+                product_to_project=product_to_project,
             )
             for d in devices
         ]
@@ -628,6 +687,7 @@ def list_devices(
                 now=now,
                 active_lease=lease_map.get(d.id),
                 active_network=network_map.get(d.id),
+                product_to_project=product_to_project,
             )
             for d in devices
         ]
@@ -729,12 +789,14 @@ def get_device(
         raise HTTPException(status_code=404, detail="device not found")
     lease_map = fetch_active_lease_fields(db, [device.id])
     network_map = fetch_active_network_fields(db, [device.id])
+    _m2p, _p2p = _attribution_maps(db)
     return _serialize_device_readonly(
         device,
-        _model_to_project_map(db),
+        _m2p,
         now=now,
         active_lease=lease_map.get(device.id),
         active_network=network_map.get(device.id),
+        product_to_project=_p2p,
     )
 
 
@@ -795,7 +857,8 @@ def update_device_tags(
 
 def _device_out(device: Device, db: Session) -> DeviceOut:
     out = DeviceOut.model_validate(device)
-    _fill_project_key(device, out, _model_to_project_map(db))
+    _m2p, _p2p = _attribution_maps(db)
+    _fill_project_key(device, out, _m2p, _p2p)
     out.usb_presence = usb_presence_for(device.host, device.serial)
     return out
 

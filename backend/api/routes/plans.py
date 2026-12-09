@@ -26,6 +26,7 @@ from backend.core.device_serial import is_placeholder_serial
 from backend.core.database import get_db
 from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.agent.contracts import device_return as _device_return_contract
+from backend.agent.contracts.specialty_registry import get_specialty_spec
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import FallbackDeviceScope, LeaseStatus, LeaseType
 from backend.models.host import Device
@@ -50,6 +51,7 @@ from backend.services.plan_wifi import (
 from backend.services.plan_confirmation import (
     PlanConfirmationChanged,
     fingerprint_format_ok,
+    is_legacy_fingerprint_format,
 )
 from backend.services.plan_dispatcher_sync import (
     PlanDispatchError,
@@ -60,6 +62,10 @@ from backend.services.plan_dispatcher_sync import (
     preview_plan_dispatch_sync,
 )
 from backend.services.plan_parameter_projection import project_draft, project_saved_plan
+from backend.services.plan_contract import (
+    evaluate_plan_contract_warnings,
+    synthesize_standard_presteps_draft,
+)
 from backend.services.device_return import devices_with_open_debt_sync
 
 logger = logging.getLogger(__name__)
@@ -227,6 +233,77 @@ class PlanStepOut(BaseModel):
     skip_satisfies_delivery: bool = False
 
 
+class StandardPrestepOut(BaseModel):
+    stage: str
+    script_name: str
+    recommended_min_version: str
+    default_timeout_seconds: int
+    default_retry: int
+    default_params: dict = Field(default_factory=dict)
+
+
+class SpecialtyContractOut(BaseModel):
+    offline_expected: bool
+    default_abnormal_offline_seconds: int
+    requires_standard_presteps: bool
+    default_template: Optional[str] = None
+    standard_presteps: List[StandardPrestepOut] = Field(default_factory=list)
+
+
+class SpecialtyOut(BaseModel):
+    """ADR-0072 D4.1：保持既有 3 字段（key / display_name / sort_order，不含 id）并附加只读 contract。"""
+
+    key: str
+    display_name: str
+    sort_order: int
+    contract: Optional[SpecialtyContractOut] = None
+
+
+class PlanContractWarningOut(BaseModel):
+    code: str
+    severity: Literal["warning"] = "warning"
+    script_name: str
+    stage: str
+    current_version: Optional[str] = None
+    recommended_min_version: Optional[str] = None
+    message: str
+
+
+class DraftPrestepChangeOut(BaseModel):
+    action: Literal["added", "upgraded", "reordered", "enabled"]
+    script_name: str
+    step_key: str
+    from_version: Optional[str] = None
+    to_version: Optional[str] = None
+    reason: str
+
+
+class SyncStandardPrestepsDraftIn(BaseModel):
+    """ADR-0072 D3.3：无状态草稿标准前置合成输入（零 DB 写入）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    specialty_key: Optional[str] = None
+    steps: List[PlanStepIn] = Field(default_factory=list)
+
+    @field_validator("specialty_key")
+    @classmethod
+    def _normalize_specialty_key(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class SyncStandardPrestepsDraftOut(BaseModel):
+    specialty_key: Optional[str] = None
+    applied: bool
+    changed: bool
+    steps: List[PlanStepIn] = Field(default_factory=list)
+    changes: List[DraftPrestepChangeOut] = Field(default_factory=list)
+    contract_warnings: List[PlanContractWarningOut] = Field(default_factory=list)
+
+
 class PlanOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -257,6 +334,8 @@ class PlanOut(BaseModel):
     # ADR-0063 D7 / #3918：首个启用的 init 步骤是 vbus 刷机（与 D4 同一判定函数）。派发页据此放开关机设备的勾选；
     # 准入仍以冻结快照为准。
     is_vbus_flash: bool = False
+    # ADR-0072 D3.2：基于专项分类的非阻断软契约警告（永不阻断新建、更新或派发）。
+    contract_warnings: List[PlanContractWarningOut] = Field(default_factory=list)
 
 
 class DraftParameterProjectionIn(BaseModel):
@@ -293,7 +372,8 @@ class PlanRunTrigger(BaseModel):
     # with different values returns 400.
     network_pool_id: Optional[int] = Field(default=None, gt=0)
     wifi_pool_id: Optional[int] = Field(default=None, gt=0)
-    # #3653 §3.2 / ADR-0067 D4：可选。缺省/NULL 不比较；空串或格式错误（含旧 v1）为 422。
+    # #3653 §3.2 / ADR-0067 v1.1 D4：可选。缺省/NULL 不比较；格式错误为 422；
+    # 升级窗口内旧 stp-l1-v1/v2 在 run_plan / assert_confirmation_matches 拒绝为 409。
     confirmation_fingerprint: Optional[str] = None
 
     @field_validator("confirmation_fingerprint")
@@ -301,9 +381,9 @@ class PlanRunTrigger(BaseModel):
     def validate_confirmation_fingerprint(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
-        if not fingerprint_format_ok(value):
+        if not (fingerprint_format_ok(value) or is_legacy_fingerprint_format(value)):
             raise ValueError(
-                "confirmation_fingerprint must be stp-l1-v2:<64 lowercase hex>"
+                "confirmation_fingerprint must be stp-l1-v3:<64 lowercase hex>"
             )
         return value
 
@@ -878,21 +958,38 @@ def _resolve_suite_id(db: Session, suite_name: Optional[str]) -> Optional[int]:
     return suite.id
 
 
-@router.get("/specialties", response_model=ApiResponse[List[dict]])
+@router.get("/specialties", response_model=ApiResponse[List[SpecialtyOut]])
 def list_specialties(
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_active_user),
 ):
-    """D6 专项字典（#405 接线）：Plan 编辑器下拉与列表分组的数据源。
+    """D6 专项字典（#405 接线 + ADR-0072 D4.1）：Plan 编辑器下拉与列表分组的数据源。
 
-    字典是静态种子数据（mtbf / power-cycle / monkey），无写端点——变更走迁移。
+    保持既有 3 字段（key / display_name / sort_order，不含 id）并附加只读 contract。
+    字典是静态种子数据，无写端点——变更走代码 PR 与 Alembic 迁移。
     """
     rows = db.query(Specialty).order_by(Specialty.sort_order, Specialty.id).all()
-    return ok([{"key": r.key, "display_name": r.display_name,
-                "sort_order": r.sort_order} for r in rows])
+    items: list[SpecialtyOut] = []
+    for r in rows:
+        spec = get_specialty_spec(r.key)
+        items.append(
+            SpecialtyOut(
+                key=r.key,
+                display_name=r.display_name,
+                sort_order=r.sort_order,
+                contract=(
+                    SpecialtyContractOut.model_validate(spec.to_contract_dict())
+                    if spec is not None
+                    else None
+                ),
+            )
+        )
+    return ok(items)
 
 
 def _plan_out(plan: Plan, steps: list) -> PlanOut:
+    specialty_key = plan.specialty.key if plan.specialty else None
+    raw_warnings = evaluate_plan_contract_warnings(specialty_key, steps)
     return PlanOut(
         id=plan.id,
         name=plan.name,
@@ -910,13 +1007,16 @@ def _plan_out(plan: Plan, steps: list) -> PlanOut:
         auto_merge_on_fail=bool(plan.auto_merge_on_fail),
         watcher_policy=plan.watcher_policy,
         project_key=plan.project.project_key if plan.project else None,
-        specialty_key=plan.specialty.key if plan.specialty else None,
+        specialty_key=specialty_key,
         suite_name=plan.suite.name if plan.suite else None,
         created_by=plan.created_by,
         created_at=plan.created_at,
         updated_at=plan.updated_at,
         steps=[PlanStepOut.model_validate(s) for s in steps],
         is_vbus_flash=is_vbus_flash_plan_steps(steps),
+        contract_warnings=[
+            PlanContractWarningOut.model_validate(w) for w in raw_warnings
+        ],
     )
 
 
@@ -1412,6 +1512,28 @@ def draft_parameter_projection(
     ))
 
 
+@router.post(
+    "/plans/sync-standard-presteps-draft",
+    response_model=ApiResponse[SyncStandardPrestepsDraftOut],
+)
+def sync_standard_presteps_draft(
+    payload: SyncStandardPrestepsDraftIn,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """ADR-0072 D3.3：无状态草稿标准前置合成（仅登录可读、零数据库写入、幂等）。
+
+    前端预览合成 diff 后，统一经既有 PUT/POST /api/v1/plans 落库，自动复用鉴权、
+    行锁、expected_updated_at 乐观并发与同事务审计。
+    """
+    result = synthesize_standard_presteps_draft(
+        db,
+        specialty_key=payload.specialty_key,
+        steps=payload.steps,
+    )
+    return ok(SyncStandardPrestepsDraftOut.model_validate(result))
+
+
 @router.put("/plans/{plan_id}", response_model=ApiResponse[PlanOut])
 def update_plan(
     plan_id: int,
@@ -1787,6 +1909,20 @@ def run_plan(
     ``prepare_plan_run`` creates a ``QUEUED`` PlanRun; the admission pump
     verifies, syncs, and materialises jobs asynchronously.
     """
+    # ADR-0067 v1.1 D4.4：升级窗口内携带旧 stp-l1-v1 / stp-l1-v2 指纹一律返回
+    # 409 PLAN_CONFIRMATION_CHANGED（先于易变资源池/准入校验，确保前端清空旧预览
+    # 并触发重新预览获取 v3 指纹，零 DB 写入）。
+    if (
+        payload.confirmation_fingerprint is not None
+        and is_legacy_fingerprint_format(payload.confirmation_fingerprint)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PLAN_CONFIRMATION_CHANGED",
+                "message": "计划配置已变化，请重新预览并确认",
+            },
+        )
     run_context: dict = {"dispatch_state": initial_dispatch_state()}
     if payload.note:
         run_context["note"] = payload.note

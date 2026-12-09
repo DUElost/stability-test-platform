@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,8 +33,6 @@ from backend.models.network_session import (
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun
 from backend.services.plan_run_context import run_abort_pending
-from backend.models.project import TestProject
-from backend.models.project_model import ProjectModel
 from backend.models.resource_pool import ResourceAllocation, ResourcePool
 from backend.models.script import Script
 from backend.services.errors import NotFound
@@ -80,7 +78,10 @@ from backend.services.plan_confirmation import (
 )
 from backend.services.plan_parameter_projection import project_saved_plan
 from backend.services.project_log_profile import (
+    DeviceAttributionSnapshot,
+    infer_frozen_project_from_snapshot,
     partition_serial_conflict_devices,
+    read_device_attribution_snapshot,
     resolve_project_log_profile_for_dispatch,
 )
 from backend.services.suite_binding import (
@@ -878,13 +879,14 @@ def preview_plan_dispatch_sync(
             f"Plan {plan_id}: scripts unavailable at preview: {', '.join(missing)}",
             missing_scripts=missing,
         )
-    # ADR-0067 D4.3：单次 D3 解析复用至 lifecycle、parameter_projection 与 confirmation_fingerprint
+    # ADR-0067 v1.1 D4.3：单次 D3 解析复用至 lifecycle、parameter_projection 与 confirmation_fingerprint
     project_log_profile = resolve_project_log_profile_for_dispatch(
         db,
         plan,
         steps,
         evaluated_device_ids=partition.evaluated_device_ids,
         excluded_serial_conflict_device_ids=partition.excluded_serial_conflict_device_ids,
+        lock_derived_project=True,
     )
     defaults = _script_defaults(metadata)
     lifecycle = _build_lifecycle_from_steps(
@@ -1029,14 +1031,23 @@ def prepare_plan_run(
             f"Plan {plan_id}: scripts unavailable at prepare: {', '.join(missing)}",
             missing_scripts=missing,
         )
-    # ADR-0067 D4.3：获取 Plan -> TestProject FOR SHARE 后单次 D3 解析并复用至
-    # lifecycle、validate_pipeline_def、assert_confirmation_matches 与 build_plan_snapshot。
+    # ADR-0067 v1.1 D4.3：剔除 #2649 冲突设备后对 evaluated_device_ids 执行唯一一次
+    # READ COMMITTED 归属读快照，在内存中同时服务预设判定（路径 B 并在持 Plan FOR SHARE 下
+    # 追加唯一派生 TestProject FOR SHARE）与 PlanRun.project_id 报表归因冻结（Owner R1 选项 a），
+    # 不得在同一事务内对 project_model 执行二次查询。
+    attribution_snapshot = (
+        read_device_attribution_snapshot(db, partition.evaluated_device_ids)
+        if plan.project_id is None
+        else None
+    )
     project_log_profile = resolve_project_log_profile_for_dispatch(
         db,
         plan,
         steps,
         evaluated_device_ids=partition.evaluated_device_ids,
         excluded_serial_conflict_device_ids=partition.excluded_serial_conflict_device_ids,
+        attribution_snapshot=attribution_snapshot,
+        lock_derived_project=True,
     )
     defaults = _script_defaults(metadata)
     lifecycle = _build_lifecycle_from_steps(
@@ -1109,45 +1120,40 @@ def prepare_plan_run(
         root_plan_run_id=root_plan_run_id,
         chain_index=chain_index,
         commit=commit,
+        attribution_snapshot=attribution_snapshot,
     )
 
 
 def _infer_frozen_project_id(
-    db: Session, plan: Plan, target_ids: list[int],
+    db: Session,
+    plan: Plan,
+    target_ids: list[int],
+    *,
+    project_log_profile: dict | None = None,
+    attribution_snapshot: DeviceAttributionSnapshot | None = None,
 ) -> tuple[int | None, bool, list[str]]:
-    """ADR-0029 v2.5 D10 M2：PlanRun 归属冻结值解析（快照语义，派生读）。
+    """ADR-0029 v2.5 D10 M2 / ADR-0067 v1.1 D4.3（Owner R1 选项 a）：PlanRun 归属冻结值解析。
 
-    优先 plan.project_id（显式归属，不推断）；NULL 时按目标设备型号的
-    成员归属（device ⋈ project_model）众数推断——多台设备归属不同项目
-    照常派发（admin 天然跨项目），只记 WARNING + run_context.project_mixed；
-    全部未映射 → None（型号无成员行，显式「待映射」，不臆造）。
-    返回 (frozen, inferred, mixed_project_keys)。
+    - 优先 ``plan.project_id``（显式归属，不推断）；
+    - ``plan.project_id IS NULL`` 时消费 ``prepare_plan_run`` 已执行的唯一一次
+      ``READ COMMITTED`` 归属读快照：``applied(device_derived)`` 直取
+      ``derived_project_id``（与 ``plan_snapshot["project_log_profile"]["project_id"]``
+      无条件一致），仅 ``skipped_*`` / ``not_applicable`` 态按同一读快照内
+      ``evaluated_device_ids`` 众数推断；全部未映射返回 ``None``。
+    返回 ``(frozen, inferred, mixed_project_keys)``。
     """
     if plan.project_id is not None:
         return plan.project_id, False, []
-
-    rows = db.execute(
-        select(ProjectModel.project_id, func.count(Device.id))
-        .join(Device, Device.model == ProjectModel.match_value)
-        .where(
-            Device.id.in_(target_ids),
-            ProjectModel.is_active.is_(True),
-        )
-        .group_by(ProjectModel.project_id)
-        .order_by(func.count(Device.id).desc())
-    ).all()
-    if not rows:
-        return None, False, []
-    frozen = rows[0][0]
-    mixed_keys: list[str] = []
-    if len(rows) > 1:
-        keys = db.execute(
-            select(TestProject.project_key).where(
-                TestProject.id.in_([r[0] for r in rows])
-            )
-        ).scalars().all()
-        mixed_keys = sorted(keys)
-    return frozen, True, mixed_keys
+    snapshot = (
+        attribution_snapshot
+        if attribution_snapshot is not None
+        else read_device_attribution_snapshot(db, target_ids)
+    )
+    return infer_frozen_project_from_snapshot(
+        plan.project_id,
+        project_log_profile=project_log_profile,
+        attribution_snapshot=snapshot,
+    )
 
 
 def materialize_serial_rejected_jobs(db: Session, pr: PlanRun) -> int:
@@ -1203,6 +1209,7 @@ def _prepare_queued_plan_run(
     root_plan_run_id: int | None,
     chain_index: int | None,
     commit: bool,
+    attribution_snapshot: DeviceAttributionSnapshot | None = None,
 ) -> PlanRun:
     """ADR-0026 Step 3 — V2 prepare: QUEUED PlanRun + immutable snapshot rows.
 
@@ -1264,10 +1271,15 @@ def _prepare_queued_plan_run(
         merged_run_ctx["dispatch_suite"] = frozen_suite
 
     now = datetime.now(timezone.utc)
-    # ADR-0029 P0：Plan 显式归属优先；NULL 时按目标设备众数推断。只写归属
-    # 快照、不参与派发决策（D5 挂起），推断/跨项目一律留痕 run_context。
+    # ADR-0029 P0 / ADR-0067 v1.1 D4.3（Owner R1 选项 a）：Plan 显式归属优先；
+    # NULL 时复用同一归属读快照——applied(device_derived) 直取 derived_project_id，
+    # 其余态按 evaluated_device_ids 众数推断，绝不二次查询 project_model。
     frozen_project_id, project_inferred, project_mixed_keys = _infer_frozen_project_id(
-        db, plan, target_ids
+        db,
+        plan,
+        target_ids,
+        project_log_profile=plan_snapshot.get("project_log_profile"),
+        attribution_snapshot=attribution_snapshot,
     )
     if project_inferred:
         merged_run_ctx["project_inferred"] = True

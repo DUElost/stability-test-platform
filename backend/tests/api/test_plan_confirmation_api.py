@@ -12,7 +12,7 @@ from backend.services.plan_confirmation import (
 )
 from backend.services.plan_dispatcher_sync import _fetch_script_metadata
 
-PREFIX = "stp-l1-v2:"
+PREFIX = "stp-l1-v3:"
 MESSAGE = "计划配置已变化，请重新预览并确认"
 
 
@@ -118,9 +118,27 @@ def test_wrong_token_is_409_and_creates_nothing(
         "code": "PLAN_CONFIRMATION_CHANGED",
         "message": MESSAGE,
     }
-    assert "stp-l1-v2" not in resp.text
+    assert "stp-l1-v3" not in resp.text
     assert "SENTINEL_PASSWORD" not in resp.text
     assert _counts(db_session) == before
+
+
+def test_legacy_v1_and_v2_tokens_are_409_and_create_nothing(
+    client, auth_headers, db_session, sample_plan, sample_script, sample_device,
+):
+    for legacy in ("stp-l1-v1:" + "a" * 64, "stp-l1-v2:" + "b" * 64):
+        before = _counts(db_session)
+        resp = client.post(
+            f"/api/v1/plans/{sample_plan.id}/run",
+            json={"device_ids": [sample_device.id], "confirmation_fingerprint": legacy},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"] == {
+            "code": "PLAN_CONFIRMATION_CHANGED",
+            "message": MESSAGE,
+        }
+        assert _counts(db_session) == before
 
 
 def test_illegal_token_is_422_and_creates_nothing(
@@ -129,7 +147,7 @@ def test_illegal_token_is_422_and_creates_nothing(
     illegal = [
         "",
         "nope",
-        "stp-l1-v1:" + "a" * 64,
+        "stp-l1-v4:" + "a" * 64,
         PREFIX + "AB" * 32,
         PREFIX + "a" * 63,
     ]

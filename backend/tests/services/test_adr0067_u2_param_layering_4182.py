@@ -202,8 +202,9 @@ class TestCounterexamples1To3ParamLayering:
 
         preview = preview_plan_dispatch_sync(plan.id, [d1.id], db_session)
         assert preview["project_log_profile"]["status"] == STATUS_APPLIED
+        assert preview["project_log_profile"]["resolution_source"] == "plan_bound"
         assert preview["project_log_profile"]["log_profile_version"] == 1
-        assert preview["confirmation_fingerprint"].startswith("stp-l1-v2:")
+        assert preview["confirmation_fingerprint"].startswith("stp-l1-v3:")
         init_params = preview["lifecycle"]["init"][0]["params"]
         assert init_params["aee_mode"] == "3"
         assert init_params["mobilelog_size_mb"] == 2048
@@ -437,24 +438,42 @@ class TestCounterexample7And11FallbackAndScheduleChain:
         assert pr.status == "QUEUED"
         assert pr.plan_snapshot["project_log_profile"]["status"] == STATUS_SKIPPED_DEVICE_MISMATCH
 
-    def test_unbound_plan_never_reverse_infers_log_profile(self, db_session):
+    def test_unbound_plan_derives_only_on_single_active_project_and_never_by_plurality(self, db_session):
         _ensure_log_prepare_v110(db_session)
         proj = _make_project(
             db_session, "u2-unbound-proj", log_profile={"aee_mode": "3"}, version=1,
         )
+        proj_other = _make_project(
+            db_session, "u2-unbound-other", log_profile={"aee_mode": "4"}, version=1,
+        )
         _bind_model(db_session, proj, "UNBOUND_M")
+        _bind_model(db_session, proj_other, "UNBOUND_OTHER")
         d1 = _make_host_and_device(db_session, "h-ub", "SN-UB-1", model="UNBOUND_M")
+        d2 = _make_host_and_device(db_session, "h-ub", "SN-UB-2", model="UNBOUND_M")
+        d_other = _make_host_and_device(db_session, "h-ub", "SN-UB-3", model="UNBOUND_OTHER")
         plan = _make_log_plan(db_session, "u2-unbound-plan", project_id=None)
         db_session.commit()
 
-        preview = preview_plan_dispatch_sync(plan.id, [d1.id], db_session)
-        assert preview["project_log_profile"]["status"] == STATUS_SKIPPED_UNBOUND_PLAN
-        assert "aee_mode" not in preview["lifecycle"]["init"][0]["params"]
+        # ADR-0067 v1.1 路径 B：100% 单归属 USER+ACTIVE 项目自动命中（device_derived）
+        preview = preview_plan_dispatch_sync(plan.id, [d1.id, d2.id], db_session)
+        assert preview["project_log_profile"]["status"] == STATUS_APPLIED
+        assert preview["project_log_profile"]["resolution_source"] == "device_derived"
+        assert preview["project_log_profile"]["project_id"] == proj.id
+        assert preview["lifecycle"]["init"][0]["params"]["aee_mode"] == "3"
 
-        pr = prepare_plan_run(plan.id, [d1.id], "tester", db_session)
-        # 报表维度 plan_run.project_id 仍由 _infer_frozen_project_id 推断，但不触发 log_profile
+        pr = prepare_plan_run(plan.id, [d1.id, d2.id], "tester", db_session)
         assert pr.project_id == proj.id
-        assert pr.plan_snapshot["project_log_profile"]["status"] == STATUS_SKIPPED_UNBOUND_PLAN
+        assert pr.plan_snapshot["project_log_profile"]["status"] == STATUS_APPLIED
+        assert pr.plan_snapshot["project_log_profile"]["resolution_source"] == "device_derived"
+
+        # 跨项目混选（即使 proj 占 2:1 众数）绝不用众数激活 log_profile，返回 skipped_device_mismatch
+        mixed_preview = preview_plan_dispatch_sync(plan.id, [d1.id, d2.id, d_other.id], db_session)
+        assert mixed_preview["project_log_profile"]["status"] == STATUS_SKIPPED_DEVICE_MISMATCH
+        assert "aee_mode" not in mixed_preview["lifecycle"]["init"][0]["params"]
+
+        pr_mixed = prepare_plan_run(plan.id, [d1.id, d2.id, d_other.id], "tester", db_session)
+        assert pr_mixed.project_id == proj.id
+        assert pr_mixed.plan_snapshot["project_log_profile"]["status"] == STATUS_SKIPPED_DEVICE_MISMATCH
 
     def test_archived_seed_empty_not_applicable_and_schedule_chain_parity(self, db_session):
         _ensure_log_prepare_v110(db_session)
@@ -514,18 +533,22 @@ class TestCounterexample8FingerprintLocksAndConcurrency:
         plan = _make_log_plan(db_session, "u2-fp-plan", project_id=proj.id)
         db_session.commit()
 
-        # pending_devices 绝不允许进入确认指纹（D4.1）
+        # pending_devices 与 skipped_unbound_plan 绝不允许进入确认指纹（ADR-0067 v1.1 D4.1）
         plan_obj, steps = load_plan_graph_for_confirmation(db_session, plan.id)
         static_res = resolve_project_log_profile_static(db_session, steps, plan_project_id=proj.id)
         assert static_res["status"] == STATUS_PENDING_DEVICES
         with pytest.raises(ValueError, match="pending_devices"):
             canonical_confirmation_document(plan_obj, steps, {}, project_log_profile=static_res)
+        static_unbound = resolve_project_log_profile_static(db_session, steps, plan_project_id=None)
+        assert static_unbound["status"] == STATUS_SKIPPED_UNBOUND_PLAN
+        with pytest.raises(ValueError, match="skipped_unbound_plan"):
+            canonical_confirmation_document(plan_obj, steps, {}, project_log_profile=static_unbound)
 
-        # 旧 v1 指纹必须被拒绝，不降级（D4.4）
-        v1_token = "stp-l1-v1:" + "a" * 64
-        assert not fingerprint_format_ok(v1_token)
-        with pytest.raises(PlanConfirmationChanged):
-            assert_confirmation_matches(plan_obj, steps, {}, v1_token)
+        # 旧 v1 / v2 指纹必须被拒绝，不降级（ADR-0067 v1.1 D4.4）
+        for old_token in ("stp-l1-v1:" + "a" * 64, "stp-l1-v2:" + "b" * 64):
+            assert not fingerprint_format_ok(old_token)
+            with pytest.raises(PlanConfirmationChanged):
+                assert_confirmation_matches(plan_obj, steps, {}, old_token)
 
         # applied v1 → 改 log_profile 到 v2 → 旧指纹被拒
         preview_v1 = preview_plan_dispatch_sync(plan.id, [d1.id], db_session)

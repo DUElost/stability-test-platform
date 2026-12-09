@@ -66,6 +66,26 @@ class BulkSkipOobeOut(BaseModel):
     results: List[BulkSkipOobeDeviceResult] = Field(default_factory=list)
 
 
+class BulkShutdownIn(BaseModel):
+    """设备页批量快捷设备关机（``adb shell setprop sys.powerctl shutdown``）。"""
+
+    device_ids: List[int]
+
+
+class BulkShutdownDeviceResult(BaseModel):
+    device_id: int
+    serial: str
+    status: str  # ok | failed | skipped
+    error: Optional[str] = None
+
+
+class BulkShutdownOut(BaseModel):
+    ok: int = 0
+    failed: int = 0
+    skipped: int = 0
+    results: List[BulkShutdownDeviceResult] = Field(default_factory=list)
+
+
 class BulkSilenceIn(BaseModel):
     """设备页批量静音 / 取消静音（复用脚本库 device_silence）。"""
 
@@ -567,6 +587,7 @@ class DeviceSelectionPreviewIn(BaseModel):
         "assign_project",
         "swipe_trail",
         "skip_oobe",
+        "shutdown",
         "silence",
         "retire",
         "unretire",

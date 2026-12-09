@@ -493,6 +493,21 @@ export interface BulkSkipOobeResult {
   results: BulkSkipOobeResultItem[];
 }
 
+/** `POST /devices/bulk-shutdown` — 批量快捷设备关机（`adb shell setprop sys.powerctl shutdown`）。 */
+export interface BulkShutdownResultItem {
+  device_id: number;
+  serial: string;
+  status: 'ok' | 'failed' | 'skipped';
+  error?: string | null;
+}
+
+export interface BulkShutdownResult {
+  ok: number;
+  failed: number;
+  skipped: number;
+  results: BulkShutdownResultItem[];
+}
+
 /** `POST /devices/bulk-silence` — 批量静音 / 取消静音（复用脚本库 device_silence）。 */
 export interface BulkSilenceResultItem {
   device_id: number;
@@ -658,6 +673,7 @@ export type DeviceBulkPreviewAction =
   | 'assign_project'
   | 'swipe_trail'
   | 'skip_oobe'
+  | 'shutdown'
   | 'silence'
   | 'retire'
   | 'unretire'
@@ -1583,6 +1599,8 @@ export interface Project {
   source: 'USER' | 'SEED';
   /** 旧版后端（未部署 mapping 端点前）响应不含该字段——消费方需 ?? [] 防御。 */
   match_models?: string[];
+  /** ADR-0029 v2.7：PRODUCT 成员行（按 adb product 归因，优先于 match_models）。 */
+  match_products?: string[];
   /** ADR-0067 D1（#4182 Phase 3）：受控白名单项目日志预设（NULL = 未配置）。 */
   log_profile?: ProjectLogProfile | null;
   /** ADR-0067 D1：单调递增日志预设版本号（未配置为 0）。 */
@@ -1602,11 +1620,68 @@ export interface ProjectLogProfile {
   ylog_required_streams?: Array<'android' | 'kernel' | 'uboot' | 'lastlog'> | null;
 }
 
-/** ADR-0029 D6（#405）：专项字典行，与后端 Specialty 表同步。 */
+/** ADR-0072 D1.3 / D4.1：标准公共前置只读契约项（仅用于软提示与前端分层渲染）。 */
+export interface StandardPrestepSpec {
+  stage: string;
+  script_name: string;
+  recommended_min_version: string;
+  default_timeout_seconds: number;
+  default_retry: number;
+  default_params: Record<string, unknown>;
+}
+
+/** ADR-0072 D4.1：专项分类只读契约摘要。 */
+export interface SpecialtyContract {
+  offline_expected: boolean;
+  default_abnormal_offline_seconds: number;
+  requires_standard_presteps: boolean;
+  default_template: string | null;
+  standard_presteps: StandardPrestepSpec[];
+}
+
+/** ADR-0029 D6（#405）+ ADR-0072 D4.1：专项字典行，与后端 Specialty 表同步。 */
 export interface Specialty {
   key: string;
   display_name: string;
   sort_order: number;
+  contract?: SpecialtyContract | null;
+}
+
+/** ADR-0072 D3.2：基于专项分类的非阻断软契约警告。 */
+export interface PlanContractWarning {
+  code: string;
+  severity: 'warning';
+  script_name: string;
+  stage: string;
+  current_version?: string | null;
+  recommended_min_version?: string | null;
+  message: string;
+}
+
+/** ADR-0072 D3.3：无状态草稿前置合成变更条目。 */
+export interface DraftPrestepChange {
+  action: 'added' | 'upgraded' | 'reordered' | 'enabled';
+  script_name: string;
+  step_key: string;
+  from_version?: string | null;
+  to_version?: string | null;
+  reason: string;
+}
+
+/** ADR-0072 D3.3：POST /api/v1/plans/sync-standard-presteps-draft 请求体（零 DB 写）。 */
+export interface SyncStandardPrestepsDraftRequest {
+  specialty_key?: string | null;
+  steps: PlanStepCreate[];
+}
+
+/** ADR-0072 D3.3：POST /api/v1/plans/sync-standard-presteps-draft 响应体。 */
+export interface SyncStandardPrestepsDraftResponse {
+  specialty_key: string | null;
+  applied: boolean;
+  changed: boolean;
+  steps: PlanStepCreate[];
+  changes: DraftPrestepChange[];
+  contract_warnings: PlanContractWarning[];
 }
 
 /** ADR-0029 D12：customer 字典行（编辑下拉数据源，列不动）。 */
@@ -1673,6 +1748,9 @@ export interface ProjectUpdateInput {
   jira_project_key?: string | null;
   log_profile?: ProjectLogProfile | null;
 }
+
+/** ADR-0029 v2.7：成员行类型（型号 / adb product 串）。 */
+export type ProjectMatchType = 'MODEL' | 'PRODUCT';
 
 export interface ProjectMapConflict {
   device_id: number;
@@ -1990,6 +2068,8 @@ export type ProjectLogProfileStatus =
   | 'skipped_device_mismatch'
   | 'pending_devices';
 
+export type ProjectLogProfileResolutionSource = 'plan_bound' | 'device_derived';
+
 export interface ProjectLogProfileMismatchSummary {
   unmapped_count: number;
   other_project_keys: string[];
@@ -1998,6 +2078,7 @@ export interface ProjectLogProfileMismatchSummary {
 
 export interface ProjectLogProfileProjection {
   status: ProjectLogProfileStatus;
+  resolution_source?: ProjectLogProfileResolutionSource | null;
   project_id?: number | null;
   project_key?: string | null;
   log_profile_version?: number | null;
@@ -2138,6 +2219,8 @@ export interface Plan {
   steps: PlanStep[];
   /** ADR-0063 D7 / #3918：首个启用的 init 步骤是 vbus 刷机（与 D4 同一判定）。派发页据此放开关机设备的勾选。 */
   is_vbus_flash?: boolean;
+  /** ADR-0072 D3.2：基于专项分类的非阻断软契约警告。 */
+  contract_warnings?: PlanContractWarning[];
 }
 
 export interface PlanCreate {

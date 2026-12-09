@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 _SWIPE_TRAIL_SETTINGS = (("system", "show_touches"), ("system", "pointer_location"))
 _SWIPE_TRAIL_ADB_TIMEOUT_S = 10
 
+# 设备页批量「快捷设备关机」：严格白名单仅允许执行 setprop sys.powerctl shutdown。
+_SHUTDOWN_ADB_TIMEOUT_S = 15
+_SHUTDOWN_MAX_WORKERS = 8
+
 # 设备页批量「快捷跳过 OOBE」/「设备静音」/「批量开关 USB 供网」：严格白名单仅允许执行脚本库中的对应包。
 _SKIP_OOBE_SCRIPT_NAME = "oobe_skip"
 _SKIP_OOBE_SCRIPT_TIMEOUT_S = 90
@@ -171,6 +175,61 @@ def _set_device_swipe_trail(
         sum(1 for r in results if r.get("ok")),
     )
     return {"ok": True, "results": results}
+
+
+def _shutdown_devices(
+    *,
+    adb_path: str,
+    serials: Any,
+) -> Dict[str, Any]:
+    """Run whitelisted ``adb shell setprop sys.powerctl shutdown`` on listed serials."""
+    if not isinstance(serials, list) or not serials:
+        return {"ok": False, "error": "serials must be a non-empty list"}
+
+    def _run_one(serial: str) -> Dict[str, Any]:
+        try:
+            completed = subprocess.run(
+                [adb_path, "-s", serial, "shell", "setprop", "sys.powerctl", "shutdown"],
+                capture_output=True,
+                text=True,
+                timeout=_SHUTDOWN_ADB_TIMEOUT_S,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if completed.returncode != 0:
+                err = (completed.stderr or completed.stdout or "").strip()
+                raise RuntimeError(err or f"adb exit {completed.returncode}")
+            return {"serial": serial, "ok": True}
+        except subprocess.TimeoutExpired:
+            return {"serial": serial, "ok": False, "error": "timeout"}
+        except Exception as exc:  # noqa: BLE001 — per-serial failure must not abort batch
+            return {"serial": serial, "ok": False, "error": str(exc)[:200]}
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(serials)
+    valid_items: List[tuple[int, str]] = []
+    for idx, raw in enumerate(serials):
+        if not isinstance(raw, str) or not raw.strip():
+            results[idx] = {"serial": raw, "ok": False, "error": "invalid serial"}
+        else:
+            valid_items.append((idx, raw.strip()))
+
+    if len(valid_items) == 1:
+        idx, serial = valid_items[0]
+        results[idx] = _run_one(serial)
+    elif valid_items:
+        workers = min(_SHUTDOWN_MAX_WORKERS, len(valid_items))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="device-shutdown") as pool:
+            futures = [(idx, pool.submit(_run_one, serial)) for idx, serial in valid_items]
+            for idx, future in futures:
+                results[idx] = future.result()
+
+    final_results: List[Dict[str, Any]] = [r for r in results if r is not None]
+    logger.info(
+        "control_shutdown_devices total=%d ok=%d",
+        len(final_results),
+        sum(1 for r in final_results if r.get("ok")),
+    )
+    return {"ok": True, "results": final_results}
 
 
 def _parse_packaged_script_json(
@@ -809,6 +868,11 @@ def build_control_handler(
                 serials=payload.get("serials"),
                 script=payload.get("script"),
                 params=payload.get("params"),
+            )
+        elif command == "shutdown_devices":
+            return _shutdown_devices(
+                adb_path=adb_path,
+                serials=payload.get("serials"),
             )
         elif command == "bulk_usb_net":
             return _bulk_usb_net(

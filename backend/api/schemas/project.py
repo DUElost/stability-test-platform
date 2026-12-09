@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -29,6 +29,8 @@ class ProjectOut(ORMBaseModel):
     status: str
     source: str = "USER"
     match_models: List[str] = []
+    # ADR-0029 v2.7：PRODUCT 成员行（同机型运营商变体拆分，归属优先于 MODEL）
+    match_products: List[str] = []
     # ADR-0067 D1（#4182 Phase 3）：受控白名单日志预设与单调递增版本号。
     log_profile: Optional[ProjectLogProfile] = None
     log_profile_version: int = 0
@@ -187,6 +189,10 @@ class ProjectModelCoverageOut(ORMBaseModel):
 class ProjectMapIn(BaseModel):
     models: List[str] = Field(min_length=1)
     reassign_conflicts: bool = False
+    # ADR-0029 v2.7：成员行类型。MODEL=按 ro.product.model 归一匹配；
+    # PRODUCT=按 adb product 原值匹配（同机型运营商变体）。缺省 MODEL，
+    # 既有调用不破。
+    match_type: Literal["MODEL", "PRODUCT"] = "MODEL"
 
 
 class ProjectMapConflictOut(BaseModel):

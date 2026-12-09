@@ -29,6 +29,7 @@ from backend.services.project_inventory import (
     summary_rows,
     summary_rows_for,
 )
+from backend.services.project_attribution import MATCH_PRODUCT, attribution_join_on
 from backend.services.project_registry import (
     SEED_SOURCE,
     USER_SOURCE,
@@ -43,6 +44,7 @@ def fill_project_summary(db: Session, project: TestProject) -> ProjectSummaryOut
     ).get(project.id, (0, 0))
     out = ProjectSummaryOut.model_validate(project)
     out.match_models = rule_values_for_project(db, project.id)
+    out.match_products = rule_values_for_project(db, project.id, MATCH_PRODUCT)
     out.platforms = platforms_map(db, [project.id]).get(project.id, [])
     out.device_count = device_count
     out.running_run_count = running_run_count
@@ -54,6 +56,7 @@ def fill_promoted_summary(db: Session, project: TestProject) -> ProjectSummaryOu
     device_count, running_run_count = summary_rows(db).get(project.id, (0, 0))
     out = ProjectSummaryOut.model_validate(project)
     out.match_models = rule_values_for_project(db, project.id)
+    out.match_products = rule_values_for_project(db, project.id, MATCH_PRODUCT)
     out.device_count = device_count
     out.running_run_count = running_run_count
     return out
@@ -87,6 +90,7 @@ def list_project_summaries(
         device_count, running_run_count = aggregates.get(project.id, (0, 0))
         out = ProjectSummaryOut.model_validate(project)
         out.match_models = rule_values_for_project(db, project.id)
+        out.match_products = rule_values_for_project(db, project.id, MATCH_PRODUCT)
         out.platforms = platforms_by_project.get(project.id, [])
         out.device_count = device_count
         out.running_run_count = running_run_count
@@ -112,10 +116,9 @@ def list_project_model_coverage(
     # 成员行 + 设备型号过滤，不读 device.project_id 列
     rows = (
         db.query(Device.model, Device.platform)
-        .join(ProjectModel, Device.model == ProjectModel.match_value)
+        .join(ProjectModel, attribution_join_on(Device.model, Device.product))
         .filter(
             ProjectModel.project_id == project.id,
-            ProjectModel.is_active.is_(True),
         )
         .all()
     )
@@ -135,6 +138,7 @@ def build_project_detail(db: Session, project_key: str) -> ProjectDetailOut:
     device_count, running_run_count = summary_rows(db).get(project.id, (0, 0))
     detail = ProjectDetailOut.model_validate(project)
     detail.match_models = rule_values_for_project(db, project.id)
+    detail.match_products = rule_values_for_project(db, project.id, MATCH_PRODUCT)
     # #957: 派生 platforms 与列表 fill_project_summary 同一构造——详情不再落回 []。
     detail.platforms = platforms_map(db, [project.id]).get(project.id, [])
     detail.device_count = device_count

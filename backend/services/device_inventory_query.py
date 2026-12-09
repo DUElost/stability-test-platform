@@ -59,7 +59,7 @@ from backend.models.network_session import (
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
-from backend.models.project_model import ProjectModel
+from backend.services.project_attribution import device_project_id_expr
 from backend.services.device_lifecycle import not_stale_condition
 from backend.services.inventory_status import (
     device_effective_status_expr,
@@ -97,6 +97,7 @@ BULK_ACTION_MAX_LIMITS: Dict[str, Optional[int]] = {
     "assign_project": DEVICE_BULK_WRITE_MAX_IDS,
     "swipe_trail": DEVICE_BULK_WRITE_MAX_IDS,
     "skip_oobe": DEVICE_BULK_WRITE_MAX_IDS,
+    "shutdown": DEVICE_BULK_WRITE_MAX_IDS,
     "silence": DEVICE_BULK_WRITE_MAX_IDS,
     "usb_net": DEVICE_BULK_WRITE_MAX_IDS,
     "retire": DEVICE_BULK_WRITE_MAX_IDS,
@@ -448,25 +449,20 @@ def _scope_b_conditions(
         conditions.append(stale_cond)
 
     if project_id is not None:
+        # ADR-0029 v2.7：按 (project_id, 归属表达式=project_id) 判定，
+        # PRODUCT 规则优先、MODEL 回退（与序列化路径同一内核，不得漂移）
         conditions.append(
-            exists(
-                select(literal(1)).where(
-                    ProjectModel.project_id == project_id,
-                    ProjectModel.is_active.is_(True),
-                    ProjectModel.match_value == Device.model,
-                )
-            )
+            device_project_id_expr(Device.model, Device.product) == project_id
         )
 
     if filters.unassigned:
+        user_pid = device_project_id_expr(Device.model, Device.product)
         mapped_exists = exists(
             select(literal(1))
-            .select_from(ProjectModel)
-            .join(TestProject, TestProject.id == ProjectModel.project_id)
+            .select_from(TestProject)
             .where(
-                ProjectModel.is_active.is_(True),
+                TestProject.id == user_pid,
                 TestProject.source == USER_PROJECT_SOURCE,
-                ProjectModel.match_value == Device.model,
             )
         )
         conditions.append(or_(Device.model.is_(None), ~mapped_exists))
@@ -1080,6 +1076,26 @@ def _apply_active_network_fields(
     out.active_network_source = active_network[2]
 
 
+def _lookup_attribution(
+    model_to_project: Optional[Dict[str, Tuple[int, str]]],
+    product_to_project: Optional[Dict[str, Tuple[int, str]]],
+    model: Optional[str],
+    product: Optional[str],
+) -> Optional[Tuple[int, str]]:
+    """归属条目查找（ADR-0029 v2.7：PRODUCT 精确命中优先，MODEL 回退）。
+
+    键大小写宽容：先原样、再 lower——生产 maps 按 lower 归一，测试夹具
+    常为原样键。
+    """
+    if product_to_project and product:
+        entry = product_to_project.get(product) or product_to_project.get(product.lower())
+        if entry is not None:
+            return entry
+    if model and model_to_project:
+        return model_to_project.get(model) or model_to_project.get(model.lower())
+    return None
+
+
 def serialize_device_list_item(
     device: Device,
     model_to_project: Dict[str, Tuple[int, str]],
@@ -1087,6 +1103,7 @@ def serialize_device_list_item(
     now: datetime,
     active_lease: Optional[Tuple[Optional[str], Optional[str]]] = None,
     active_network: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None,
+    product_to_project: Optional[Dict[str, Tuple[int, str]]] = None,
 ) -> DeviceListItemOut:
     """只读构造有界设备列表 DTO（不含无界 ``extra``，附带预关联 ``host_name``）。"""
     eff_status = effective_device_status(device, device.host, now=now)
@@ -1094,8 +1111,11 @@ def serialize_device_list_item(
     out.status = eff_status
     out.is_stale = is_stale(eff_status, device.last_seen, now=now)
     out.retire_suggested = is_retire_suggested(eff_status, device.last_seen, now=now)
-    entry = model_to_project.get(device.model) if device.model else None
+    entry = _lookup_attribution(model_to_project, product_to_project,
+                                device.model, device.product)
     out.project_key = entry[1] if entry else None
+    # model 为空的设备即便 product 命中也保持 unmapped（product 可能来自
+    # 换机残留，型号口径才是登记前提——与 _attribution_source 的 D10 语义一致）
     out.attribution_source = "mapped" if (device.model and entry is not None) else "unmapped"
     out.usb_presence = usb_presence_for(device.host, device.serial, now=now)
     if device.host is not None:
@@ -1114,6 +1134,7 @@ def serialize_device_full_readonly(
     now: datetime,
     active_lease: Optional[Tuple[Optional[str], Optional[str]]] = None,
     active_network: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None,
+    product_to_project: Optional[Dict[str, Tuple[int, str]]] = None,
 ) -> DeviceOut:
     """只读构造完整 ``DeviceOut``（供旧版列表与单机详情共用）。"""
     eff_status = effective_device_status(device, device.host, now=now)
@@ -1121,8 +1142,11 @@ def serialize_device_full_readonly(
     out.status = eff_status
     out.is_stale = is_stale(eff_status, device.last_seen, now=now)
     out.retire_suggested = is_retire_suggested(eff_status, device.last_seen, now=now)
-    entry = model_to_project.get(device.model) if device.model else None
+    entry = _lookup_attribution(model_to_project, product_to_project,
+                                device.model, device.product)
     out.project_key = entry[1] if entry else None
+    # model 为空的设备即便 product 命中也保持 unmapped（product 可能来自
+    # 换机残留，型号口径才是登记前提——与 _attribution_source 的 D10 语义一致）
     out.attribution_source = "mapped" if (device.model and entry is not None) else "unmapped"
     out.usb_presence = usb_presence_for(device.host, device.serial, now=now)
     _apply_active_lease_fields(out, active_lease)

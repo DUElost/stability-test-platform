@@ -8,6 +8,7 @@ import type {
   ProjectCreateInput,
   ProjectDetail,
   ProjectMapPreview,
+  ProjectMatchType,
   ProjectModelCoverage,
   ProjectSummary,
   ProjectUpdateInput,
@@ -90,18 +91,28 @@ export const projects = {
         `/projects/${projectKey}/models`,
       ),
     ),
-  mapPreview: (projectKey: string, models: string[], reassignConflicts = false) =>
+  mapPreview: (
+    projectKey: string,
+    models: string[],
+    reassignConflicts = false,
+    matchType: ProjectMatchType = 'MODEL',
+  ) =>
     unwrapApiResponse(
       apiClient.post<ApiResponseEnvelope<ProjectMapPreview>>(
         `/projects/${projectKey}/map/preview`,
-        { models, reassign_conflicts: reassignConflicts },
+        { models, reassign_conflicts: reassignConflicts, match_type: matchType },
       ),
     ),
-  mapApply: (projectKey: string, models: string[], reassignConflicts = false) =>
+  mapApply: (
+    projectKey: string,
+    models: string[],
+    reassignConflicts = false,
+    matchType: ProjectMatchType = 'MODEL',
+  ) =>
     unwrapApiResponse(
       apiClient.post<ApiResponseEnvelope<ProjectMapPreview>>(
         `/projects/${projectKey}/map/apply`,
-        { models, reassign_conflicts: reassignConflicts },
+        { models, reassign_conflicts: reassignConflicts, match_type: matchType },
       ),
     ),
   /** ADR-0029 复盘：删除一条型号规则（admin）。 */
@@ -113,10 +124,10 @@ export const projects = {
         { new_key: newKey },
       ),
     ),
-  removeRule: (projectKey: string, model: string) =>
+  removeRule: (projectKey: string, model: string, matchType: ProjectMatchType = 'MODEL') =>
     unwrapApiResponse(
       apiClient.delete<ApiResponseEnvelope<{ project_key: string; model: string }>>(
-        `/projects/${projectKey}/rules/${encodeURIComponent(model)}`,
+        `/projects/${projectKey}/rules/${encodeURIComponent(model)}?match_type=${matchType}`,
       ),
     ),
 };

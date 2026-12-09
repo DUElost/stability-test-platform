@@ -83,6 +83,18 @@ describe('长请求超时豁免（#1199）', () => {
     );
   });
 
+  it('设备批量快捷关机豁免应用层超时', async () => {
+    const { devices } = await import('./devices');
+
+    await devices.bulkShutdown([1, 2]);
+
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/devices/bulk-shutdown',
+      { device_ids: [1, 2] },
+      { timeout: NO_TIMEOUT },
+    );
+  });
+
   it('设备批量静音豁免应用层超时', async () => {
     const { devices } = await import('./devices');
 

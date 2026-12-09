@@ -1,6 +1,6 @@
 # ADR-0029: 项目分类域（TestProject 登记簿 + facet 分类）
 
-- 状态：**Accepted**（v2.6：非 APK 持续日志参数由 [ADR-0067](./ADR-0067-project-log-profile-and-param-layering.md) 收敛启用，通用 `variables` 与 D5 仍挂起；v2.5 派生归属重设计已落地，见修订记录）
+- 状态：**Accepted**（v2.7：归属增加 PRODUCT 维度（`project_model.match_type`，product 优先、model 回退），见修订记录与 D10 增补；v2.6：非 APK 持续日志参数由 [ADR-0067](./ADR-0067-project-log-profile-and-param-layering.md) 收敛启用，通用 `variables` 与 D5 仍挂起；v2.5 派生归属重设计已落地，见修订记录）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-08-18
@@ -13,6 +13,7 @@
 
 | 日期 | 版本 | 内容 |
 |------|------|------|
+| 2026-12-08 | v2.7（归属增加 PRODUCT 维度） | 同机型多运营商变体拆分出现首个真实需求：15.77/15.78 的 MLD_LX3 设备需按 adb `product` 串（`MLD-LX3-Movi` / `MLD-LX3-Entel`）归入新项目 V552SA，而型号规则（`MLD_LX3`→V552AA）必须继续覆盖其余同型号设备。`project_model` 回补 `match_type`（MODEL/PRODUCT，历史行全部回填 MODEL，行为不变）；归属定义改为「设备先按 `product` 精确命中活跃 PRODUCT 成员行，miss 再按 `model` 命中活跃 MODEL 成员行」。唯一索引 `uq_project_model_active` 改按 `(match_type, lower(match_value)) WHERE is_active`：同类型同值不得双归属，同值跨类型必须允许并存。API 出参并列 `match_models` / `match_products`；map/preview、map/apply 与 rules 删除请求带 `match_type`（缺省 MODEL，既有调用方不破坏）。PRODUCT 值必须按设备事实原大小写登记（adb product 为混合大小写串），MODEL 归一沿用大写口径。全部归属读路径必须经 `backend/services/project_attribution.py` 共享内核（`device_project_id_expr` / `attribution_join_on` / Python 查表），各视图不得再复制等值 join 条件——v2.5 消灭的是副本列，多套 join 条件是同一漂移问题的变体。设备离线且从未 adb 可见时 `product` 为 NULL，按 MODEL 回退归因；`model` 为空的设备即使 product 命中仍记 `unmapped`（型号是登记前提，product 可能来自换机残留）。SEED→USER 转正的成员预填仍只写 MODEL 行。 |
 | 2026-11-28 | v2.6（D4 非 APK 持续日志收敛启用） | 承接 `#4182` Phase 3 与 [ADR-0067](./ADR-0067-project-log-profile-and-param-layering.md)（Accepted v1.0）：「项目级非 APK 参数需求」复议条件触发，非 APK 持续日志参数以强校验白名单列 `TestProject.log_profile` + 单调版本号 `log_profile_version` 收敛启用（唯一五层合并序、仅显式绑定且全部有效目标设备归属一致时生效、`stp-l1-v2` 指纹与 `plan_snapshot` 顶层冻结）；ADR-0029 D4 通用自由字典 `variables` / `${project.x}` 与 D5 派发硬拒门禁仍保持挂起 |
 | 2026-08-18 | v1 | 初版：D1 步骤参数覆盖 + D4 三层参数 + D5 派发门禁 + D7 存储命名空间 + D8 全局项目上下文；D1–D9 经评审全部采纳 |
 | 2026-08-18 | **v2（决策转向）** | 决策者提出「脚本端按设备指纹自行路由到执行器能否弱化项目属性」，核实后确认：开关机专项的 `backend=auto`（`/mnt/automation-toolkit/android-tools/stability_PowerCycle-Test/test-config.properties`：Z2582 无 REBOOT 时自动用 MSSV）即**单入口 + 设备能力路由**的既有先例 → **APK 差异由脚本路由吸收，R3 的「结构性阻塞」解除**。项目模型回归**登记簿**定位（知识层：客户 / 项目关系 / 形态 / jira 映射——adb 指纹读不出的部分，见背景分析 §4.1）；执行差异归脚本（路由 + step_trace 记录路由决策 + 未匹配 fail-fast）。**D1 / D4 / D5 / D7 / D8 / D9 挂起**，D6 保留 `specialty`、挂起 `applicable`；D2 新增 `jira_project_key` |
@@ -434,9 +435,16 @@ partial unique 明令禁止）；没有一个项目脱离型号存在。`model �
 
 ```
 test_project (id, project_key, display_name, jira_project_key, customer, status)
-project_model (project_id, model)        ← 成员定义的唯一事实源
-归属 = device ⋈ project_model ON device.model = project_model.model
+project_model (project_id, match_value, match_type)   ← 成员定义的唯一事实源（v2.7 起带类型）
+归属 = COALESCE(
+    project_model[PRODUCT].match_value == device.product 的活跃行,
+    project_model[MODEL].match_value  == device.model     的活跃行)
 ```
+
+> v2.7 注记：v2.5 原文的 join 条件只有 `device.model = project_model.model`。
+> 本节与修订记录 v2.7 行为准——PRODUCT 规则优先、MODEL 回退；同类型同值
+> 不得双归属（`uq_project_model_active ON (match_type, lower(match_value))
+> WHERE is_active`），同值跨类型可以并存。
 
 一次改动消掉：`project_device_rule` 与 `device.project_id` 合并（它们本是
 同一件事的两个副本）、`project_attribution.py` 整模块、心跳热路径的

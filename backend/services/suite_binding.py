@@ -26,6 +26,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.core.storage_root import resolve_control_plane_storage_root
+from backend.services.project_attribution import attribution_join_on
 from backend.models.host import Device
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunTargetDevice
@@ -318,10 +319,7 @@ def collect_suite_gate_error(db: Session, pr: PlanRun) -> Optional[dict[str, Any
             .join(Device, Device.id == PlanRunTargetDevice.device_id)
             .outerjoin(
                 ProjectModel,
-                and_(
-                    Device.model == ProjectModel.match_value,
-                    ProjectModel.is_active.is_(True),
-                ),
+                attribution_join_on(Device.model, Device.product),
             )
             .where(
                 PlanRunTargetDevice.plan_run_id == pr.id,
