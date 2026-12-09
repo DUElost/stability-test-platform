@@ -23,7 +23,7 @@ const projection: ParameterProjection = {
   safe_debug: { steps: [], plan_settings: {}, watcher_policy: {} },
 };
 
-const fingerprint = `stp-l1-v2:${'ab'.repeat(32)}`;
+const fingerprint = `stp-l1-v3:${'ab'.repeat(32)}`;
 
 function renderCockpit(extra: { confirmationStale?: boolean; preview?: PlanRunPreview | null } = {}) {
   return render(
@@ -155,5 +155,71 @@ describe('DispatchCockpit', () => {
     expect(banner).toHaveTextContent('未映射设备 1 台');
     expect(banner).toHaveTextContent('oppo-c');
     expect(screen.getByTestId('project-log-profile-excluded')).toHaveTextContent('device_id: 9');
+  });
+
+  it('shows device_derived source badge when generic plan auto-derives project log_profile', () => {
+    renderCockpit({
+      preview: {
+        plan_id: 7,
+        plan_name: 'Generic Monkey Plan',
+        device_ids: [1, 2],
+        device_count: 2,
+        job_count: 2,
+        total_steps: 1,
+        lifecycle: { init: [], teardown: [] },
+        confirmation_fingerprint: fingerprint,
+        parameter_projection: projection,
+        project_log_profile: {
+          status: 'applied',
+          resolution_source: 'device_derived',
+          project_id: 11,
+          project_key: 'honor-x',
+          log_profile_version: 2,
+          effective_profile: { aee_mode: '3', mobilelog_size_mb: 2048 },
+          evaluated_device_ids: [1, 2],
+          excluded_serial_conflict_device_ids: [],
+          mismatch_summary: null,
+        },
+      },
+    });
+    const banner = screen.getByTestId('project-log-profile-banner');
+    expect(banner).toHaveAttribute('data-status', 'applied');
+    expect(banner).toHaveAttribute('data-resolution-source', 'device_derived');
+    expect(screen.getByTestId('project-log-profile-source')).toHaveTextContent('来源：设备推导');
+    expect(screen.getByTestId('project-log-profile-authority')).toHaveTextContent('honor-x@v2');
+  });
+
+  it('shows generic plan mismatch copy when unbound plan selects cross-project devices', () => {
+    renderCockpit({
+      preview: {
+        plan_id: 7,
+        plan_name: 'Generic Monkey Plan',
+        device_ids: [1, 2],
+        device_count: 2,
+        job_count: 2,
+        total_steps: 1,
+        lifecycle: { init: [], teardown: [] },
+        confirmation_fingerprint: fingerprint,
+        parameter_projection: projection,
+        project_log_profile: {
+          status: 'skipped_device_mismatch',
+          resolution_source: null,
+          project_id: null,
+          project_key: null,
+          log_profile_version: null,
+          effective_profile: {},
+          evaluated_device_ids: [1, 2],
+          excluded_serial_conflict_device_ids: [],
+          mismatch_summary: {
+            unmapped_count: 0,
+            other_project_keys: ['honor-x', 'oppo-y'],
+            other_project_device_count: 2,
+          },
+        },
+      },
+    });
+    const banner = screen.getByTestId('project-log-profile-mismatch');
+    expect(banner).toHaveTextContent('通用方案目标设备未唯一归属同一项目');
+    expect(banner).toHaveTextContent('honor-x, oppo-y');
   });
 });
