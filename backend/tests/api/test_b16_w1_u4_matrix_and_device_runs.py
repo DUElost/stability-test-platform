@@ -30,7 +30,11 @@ from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.project import Specialty, TestProject
-from backend.services.device_run_history import build_device_recent_runs
+from backend.services.device_run_history import (
+    _device_recent_runs_stmt,
+    build_device_recent_runs,
+)
+from backend.services.plan_dispatcher_sync import materialize_serial_rejected_jobs
 from backend.services.project_matrix import (
     MIXED_BUILD_KEY,
     UNKNOWN_BUILD_KEY,
@@ -737,25 +741,278 @@ def test_device_runs_uses_idx_prtd_device_and_has_o1_query_count(db_session, sam
     assert len(q_one) == len(q_ten)
     assert len(q_ten) <= 6
 
-    # 证实 PostgreSQL 存在 idx_prtd_device 且主查询可直接走索引访问 plan_run_target_device
-    idx_exists = db_session.execute(
-        text(
-            "SELECT indexname FROM pg_indexes "
-            "WHERE tablename = 'plan_run_target_device' AND indexname = 'idx_prtd_device'"
-        )
-    ).scalar_one_or_none()
-    assert idx_exists == "idx_prtd_device"
+    # 证实 PostgreSQL 同时存在 idx_prtd_device 与 idx_job_instance_device_plan_run，
+    # 且实际查询计划在两张表上均直接命中索引（无全表扫）。
+    existing_indexes = set(
+        db_session.execute(
+            text(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE indexname IN ('idx_prtd_device', 'idx_job_instance_device_plan_run')"
+            )
+        ).scalars().all()
+    )
+    assert existing_indexes == {"idx_prtd_device", "idx_job_instance_device_plan_run"}
 
+    compiled = _device_recent_runs_stmt(dev.id, limit=5).compile(
+        dialect=db_session.get_bind().dialect,
+        compile_kwargs={"literal_binds": True},
+    )
     with db_session.begin_nested():
         db_session.execute(text("SET LOCAL enable_seqscan = off"))
-        plan_lines = db_session.execute(
-            text(
-                "EXPLAIN SELECT pr.id FROM plan_run pr "
-                "JOIN plan_run_target_device prtd ON prtd.plan_run_id = pr.id "
-                "WHERE prtd.device_id = :did "
-                "ORDER BY pr.started_at DESC, pr.id DESC LIMIT 5"
-            ),
-            {"did": dev.id},
-        ).scalars().all()
+        plan_lines = db_session.execute(text(f"EXPLAIN {compiled}")).scalars().all()
     plan_text = "\n".join(plan_lines)
     assert "idx_prtd_device" in plan_text
+    assert "idx_job_instance_device_plan_run" in plan_text
+
+
+def test_b2_cross_specialty_attached_child_preserves_own_specialty_and_build(
+    client, db_session, sample_host, auth_headers, admin_headers
+):
+    """R1-B2 回归：通过 attach-child 将 GPU/REVIEW-B 挂到 Monkey/REVIEW-A 后各自独立归属且不误产混合桶。"""
+    proj = TestProject(project_key="mx-b2-cross", display_name="B2 Cross", source="USER")
+    monkey = _ensure_specialty(db_session, "monkey", "Monkey", 1)
+    gpu = _ensure_specialty(db_session, "gpu", "GPU压测", 5)
+    db_session.add(proj)
+    db_session.flush()
+
+    d1 = Device(serial="B2DEV1", host_id=sample_host.id)
+    d2 = Device(serial="B2DEV2", host_id=sample_host.id)
+    monkey_plan = Plan(name="B2 Monkey", project_id=proj.id, specialty_id=monkey.id, created_by="pytest")
+    gpu_plan = Plan(name="B2 GPU", project_id=proj.id, specialty_id=gpu.id, created_by="pytest")
+    db_session.add_all([d1, d2, monkey_plan, gpu_plan])
+    db_session.flush()
+
+    t0 = datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
+    root_monkey = PlanRun(
+        plan_id=monkey_plan.id,
+        project_id=proj.id,
+        status="SUCCESS",
+        plan_snapshot={"plan": {"id": monkey_plan.id, "specialty_key": "monkey"}},
+        run_context={"device_builds": {str(d1.id): "REVIEW-A"}},
+        build_version="REVIEW-A",
+        run_type="MANUAL",
+        started_at=t0,
+        ended_at=t0 + timedelta(hours=1),
+    )
+    orphan_gpu = PlanRun(
+        plan_id=gpu_plan.id,
+        project_id=proj.id,
+        status="SUCCESS",
+        plan_snapshot={"plan": {"id": gpu_plan.id, "specialty_key": "gpu"}},
+        run_context={"device_builds": {str(d2.id): "REVIEW-B"}},
+        build_version="REVIEW-B",
+        run_type="MANUAL",
+        started_at=t0 + timedelta(hours=2),
+        ended_at=t0 + timedelta(hours=3),
+    )
+    db_session.add_all([root_monkey, orphan_gpu])
+    db_session.flush()
+    _attach_target_device(db_session, plan_run=root_monkey, device=d1, host_id=sample_host.id)
+    _attach_target_device(db_session, plan_run=orphan_gpu, device=d2, host_id=sample_host.id)
+    db_session.commit()
+
+    attach_resp = client.post(
+        f"/api/v1/plan-runs/{root_monkey.id}/attach-child",
+        json={"child_plan_run_id": orphan_gpu.id},
+        headers=admin_headers,
+    )
+    assert attach_resp.status_code == 200
+
+    resp = client.get("/api/v1/projects/mx-b2-cross/matrix", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["total_root_trees"] == 1
+    assert data["total_build_rows"] == 2
+
+    rows_by_key = {row["build_key"]: row for row in data["rows"]}
+    assert set(rows_by_key) == {"REVIEW-A", "REVIEW-B"}
+    assert MIXED_BUILD_KEY not in rows_by_key
+
+    row_a = rows_by_key["REVIEW-A"]
+    assert row_a["bucket_kind"] == "single"
+    assert len(row_a["cells"]) == 1
+    cell_monkey = row_a["cells"][0]
+    assert cell_monkey["specialty_key"] == "monkey"
+    assert cell_monkey["latest_root_run_id"] == root_monkey.id
+    assert cell_monkey["latest_plan_id"] == monkey_plan.id
+    assert cell_monkey["latest_tree_node_count"] == 1
+    assert cell_monkey["latest_tree_device_count"] == 1
+    assert cell_monkey["build_versions"] == ["REVIEW-A"]
+
+    row_b = rows_by_key["REVIEW-B"]
+    assert row_b["bucket_kind"] == "single"
+    assert len(row_b["cells"]) == 1
+    cell_gpu = row_b["cells"][0]
+    assert cell_gpu["specialty_key"] == "gpu"
+    assert cell_gpu["latest_root_run_id"] == root_monkey.id
+    assert cell_gpu["latest_plan_id"] == gpu_plan.id
+    assert cell_gpu["latest_plan_name"] == "B2 GPU"
+    assert cell_gpu["latest_tree_node_count"] == 1
+    assert cell_gpu["latest_tree_device_count"] == 1
+    assert cell_gpu["build_versions"] == ["REVIEW-B"]
+
+
+def test_b3_matrix_excludes_materialized_serial_conflict_rejected_jobs(
+    client, db_session, sample_host, auth_headers
+):
+    """R1-B3 回归：serial_conflict 物化拒绝态 Job 不得计入覆盖设备数，同时兼容早期无快照真实 Job。"""
+    proj = TestProject(project_key="mx-b3-rej", display_name="B3 Rej", source="USER")
+    db_session.add(proj)
+    db_session.flush()
+
+    d_real = Device(serial="B3-REAL-1", host_id=sample_host.id)
+    d_rejected = Device(serial="0123456789ABCDEF", host_id=sample_host.id)
+    d_legacy = Device(serial="B3-LEGACY-1", host_id=sample_host.id)
+    plan = Plan(name="B3 Plan", project_id=proj.id, created_by="pytest")
+    db_session.add_all([d_real, d_rejected, d_legacy, plan])
+    db_session.flush()
+
+    t0 = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc)
+    run_with_rejected = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="PARTIAL_SUCCESS",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "monkey"}, "steps": []},
+        run_context={
+            "device_builds": {str(d_real.id): "B3-NEW"},
+            "dispatch_rejected_devices": [
+                {
+                    "id": d_rejected.id,
+                    "serial": d_rejected.serial,
+                    "host_id": sample_host.id,
+                    "reason": "serial_conflict",
+                }
+            ],
+        },
+        build_version="B3-NEW",
+        run_type="MANUAL",
+        started_at=t0,
+        ended_at=t0 + timedelta(minutes=30),
+    )
+    # 早期无 plan_run_target_device 但有真实执行 Job 的历史 Run
+    legacy_job_only_run = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="SUCCESS",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "mtbf"}, "steps": []},
+        run_context={},
+        build_version="B3-LEGACY",
+        run_type="MANUAL",
+        started_at=t0 - timedelta(days=1),
+        ended_at=t0 - timedelta(days=1) + timedelta(hours=1),
+    )
+    db_session.add_all([run_with_rejected, legacy_job_only_run])
+    db_session.flush()
+
+    _attach_target_device(db_session, plan_run=run_with_rejected, device=d_real, host_id=sample_host.id)
+    materialized = materialize_serial_rejected_jobs(db_session, run_with_rejected)
+    assert materialized == 1
+
+    db_session.add(
+        JobInstance(
+            plan_run_id=legacy_job_only_run.id,
+            plan_id=plan.id,
+            device_id=d_legacy.id,
+            host_id=sample_host.id,
+            status="COMPLETED",
+            pipeline_def={"lifecycle": {}},
+            started_at=legacy_job_only_run.started_at,
+            ended_at=legacy_job_only_run.ended_at,
+        )
+    )
+    db_session.commit()
+
+    resp = client.get("/api/v1/projects/mx-b3-rej/matrix", headers=auth_headers)
+    assert resp.status_code == 200
+    rows_by_key = {row["build_key"]: row for row in resp.json()["data"]["rows"]}
+    assert rows_by_key["B3-NEW"]["cells"][0]["latest_tree_device_count"] == 1
+    assert rows_by_key["B3-LEGACY"]["cells"][0]["latest_tree_device_count"] == 1
+
+
+def test_b4_device_runs_includes_legacy_job_only_and_excludes_serial_rejected(
+    client, db_session, sample_host, auth_headers
+):
+    """R1-B4 回归：仅有 JobInstance 无 PlanRunTargetDevice 的早期历史必须返回，且排除 serial_conflict 拒绝态。"""
+    proj = TestProject(project_key="dr-b4-legacy", display_name="B4 Legacy", source="USER")
+    db_session.add(proj)
+    db_session.flush()
+
+    dev = Device(serial="DR-B4-DEV", host_id=sample_host.id)
+    plan = Plan(name="B4 Plan", project_id=proj.id, created_by="pytest")
+    db_session.add_all([dev, plan])
+    db_session.flush()
+
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    # 1) 早期无 PlanRunTargetDevice、仅含已完成 JobInstance 的历史 Run
+    legacy_run = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="SUCCESS",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "monkey"}},
+        run_context={},
+        build_version="B4-OLD",
+        run_type="MANUAL",
+        started_at=t0 - timedelta(days=3),
+        ended_at=t0 - timedelta(days=3) + timedelta(hours=1),
+    )
+    # 2) 新派发同时含 PlanRunTargetDevice 与 JobInstance 的 Run（须去重只出现 1 次）
+    modern_run = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="SUCCESS",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "mtbf"}},
+        run_context={"device_builds": {str(dev.id): "B4-NEW"}},
+        build_version="B4-NEW",
+        run_type="MANUAL",
+        started_at=t0,
+        ended_at=t0 + timedelta(hours=1),
+    )
+    # 3) serial_conflict 拒绝态物化 Job（无 PlanRunTargetDevice，命中 dispatch_rejected_devices → 须排除）
+    rejected_run = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="FAILED",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "sleep"}, "steps": []},
+        run_context={
+            "dispatch_rejected_devices": [
+                {
+                    "id": dev.id,
+                    "serial": dev.serial,
+                    "host_id": sample_host.id,
+                    "reason": "serial_conflict",
+                }
+            ]
+        },
+        build_version=None,
+        run_type="MANUAL",
+        started_at=t0 + timedelta(hours=2),
+        ended_at=t0 + timedelta(hours=2),
+    )
+    db_session.add_all([legacy_run, modern_run, rejected_run])
+    db_session.flush()
+
+    legacy_job = JobInstance(
+        plan_run_id=legacy_run.id,
+        plan_id=plan.id,
+        device_id=dev.id,
+        host_id=sample_host.id,
+        status="COMPLETED",
+        pipeline_def={"lifecycle": {}},
+        started_at=legacy_run.started_at,
+        ended_at=legacy_run.ended_at,
+    )
+    db_session.add(legacy_job)
+    _attach_target_device(db_session, plan_run=modern_run, device=dev, host_id=sample_host.id)
+    assert materialize_serial_rejected_jobs(db_session, rejected_run) == 1
+    db_session.commit()
+
+    resp = client.get(f"/api/v1/devices/{dev.id}/runs?limit=5", headers=auth_headers)
+    assert resp.status_code == 200
+    runs = resp.json()["data"]["runs"]
+    assert [r["plan_run_id"] for r in runs] == [modern_run.id, legacy_run.id]
+    assert runs[0]["build_version"] == "B4-NEW"
+    assert runs[1]["build_version"] == "B4-OLD"
+    assert runs[1]["job_id"] == legacy_job.id
+    assert runs[1]["job_status"] == "COMPLETED"
+    assert runs[1]["project_key"] == "dr-b4-legacy"
+    assert runs[1]["specialty_key"] == "monkey"

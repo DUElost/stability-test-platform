@@ -135,16 +135,22 @@ def _load_run_occurrence_context(db, plan_run_id: int) -> _RunOccurrenceContext:
 def _resolve_occurrence_risk_level(group: dict[str, Any], dle: Any) -> Optional[str]:
     """解析单次新首见发生的风险级别（``S`` / ``A`` / ``B`` 或 ``None``）。
 
-    优先消费厂商签名 ``exp_class``（非占位词时即权威，不再回落 DLE 字段）；
-    仅 ``exp_class`` 为空或占位词时依次回落 ``dle.event_subtype`` / ``dle.event_type``。
+    按优先级依次评估 ``exp_class`` → ``dle.event_subtype`` → ``dle.event_type``：
+    当优先候选为占位词或无法命中风险规则（如厂商粗类 ``External (EE)`` 搭配
+    ``dle.event_subtype="HWT"``）时继续评估后续候选；全部不可判定时合法返回 ``None``。
     """
     sig = group.get("signature") if isinstance(group, dict) else None
     exp_class = sig.get("exp_class") if isinstance(sig, dict) else None
-    if isinstance(exp_class, str) and not is_placeholder_dle_event_type(exp_class):
-        return _clip_str(classify_single_event_risk_level(exp_class), 8)
-    for candidate in (getattr(dle, "event_subtype", None), getattr(dle, "event_type", None)):
-        if isinstance(candidate, str) and not is_placeholder_dle_event_type(candidate):
-            return _clip_str(classify_single_event_risk_level(candidate), 8)
+    for candidate in (
+        exp_class,
+        getattr(dle, "event_subtype", None),
+        getattr(dle, "event_type", None),
+    ):
+        if not isinstance(candidate, str) or is_placeholder_dle_event_type(candidate):
+            continue
+        rated = classify_single_event_risk_level(candidate)
+        if rated is not None:
+            return _clip_str(rated, 8)
     return None
 
 

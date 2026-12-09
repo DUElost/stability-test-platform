@@ -3,8 +3,11 @@
 设计约束：
 - 仅提供近期历史任务列表（默认 5 条，上限 50 条），不重复实现既有
   ``GET /api/v1/jobs/active-by-device`` 的实时占用视图；
-- 主查询经 ``plan_run_target_device`` 的 ``idx_prtd_device`` 索引命中目标设备
-  关联 ``plan_run``（避免全表扫无 ``device_id`` 索引的 ``job_instance``）；
+- 主查询以双索引 ``UNION ALL + GROUP BY`` 合并 ``plan_run_target_device``
+  （``idx_prtd_device``）与 ``job_instance``（``idx_job_instance_device_plan_run``）：
+  既保留 ADR-0026+ 含 ``QUEUED``/``PRECHECK`` 在内的目标快照路径，也无缝覆盖
+  早期仅含 ``job_instance`` 的真实历史 Run，同时在 ``LIMIT`` 前排除
+  ``run_context.dispatch_rejected_devices`` 标记的串号冲突未执行拒绝态 Job；
 - 关联的 ``JobInstance`` / ``Plan`` / ``TestProject`` / ``Specialty`` 全部按命中
   ``<= limit`` 条批量预取，总查询数为 O(1)（零 N+1）。
 """
@@ -14,7 +17,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, literal, or_, select, text
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.device import DeviceRecentRunOut, DeviceRecentRunsOut
@@ -64,6 +67,43 @@ def _resolve_run_project_key(
     return None
 
 
+def _device_recent_runs_stmt(device_id: int, *, limit: int):
+    target_branch = select(
+        PlanRunTargetDevice.plan_run_id.label("plan_run_id"),
+        literal(True).label("from_target"),
+    ).where(PlanRunTargetDevice.device_id == device_id)
+    job_branch = select(
+        JobInstance.plan_run_id.label("plan_run_id"),
+        literal(False).label("from_target"),
+    ).where(JobInstance.device_id == device_id)
+    combined = target_branch.union_all(job_branch).subquery("device_run_members")
+    members = (
+        select(
+            combined.c.plan_run_id.label("plan_run_id"),
+            func.bool_or(combined.c.from_target).label("has_target"),
+        )
+        .group_by(combined.c.plan_run_id)
+        .subquery("dedup_device_runs")
+    )
+    not_rejected_device_expr = text(
+        "NOT ("
+        "plan_run.run_context IS NOT NULL "
+        "AND jsonb_typeof(plan_run.run_context->'dispatch_rejected_devices') = 'array' "
+        "AND EXISTS ("
+        "  SELECT 1 FROM jsonb_array_elements(plan_run.run_context->'dispatch_rejected_devices') AS elem "
+        "  WHERE elem->>'id' = :rejected_device_id_str"
+        ")"
+        ")"
+    ).bindparams(rejected_device_id_str=str(device_id))
+    return (
+        select(PlanRun)
+        .join(members, members.c.plan_run_id == PlanRun.id)
+        .where(or_(members.c.has_target.is_(True), not_rejected_device_expr))
+        .order_by(PlanRun.started_at.desc(), PlanRun.id.desc())
+        .limit(limit)
+    )
+
+
 def build_device_recent_runs(
     db: Session,
     device_id: int,
@@ -77,17 +117,7 @@ def build_device_recent_runs(
     if device is None:
         raise NotFound({"code": "DEVICE_NOT_FOUND", "message": "设备不存在"})
 
-    runs = (
-        db.execute(
-            select(PlanRun)
-            .join(PlanRunTargetDevice, PlanRunTargetDevice.plan_run_id == PlanRun.id)
-            .where(PlanRunTargetDevice.device_id == device_id)
-            .order_by(PlanRun.started_at.desc(), PlanRun.id.desc())
-            .limit(limit)
-        )
-        .scalars()
-        .all()
-    )
+    runs = db.execute(_device_recent_runs_stmt(device_id, limit=limit)).scalars().all()
     if not runs:
         return DeviceRecentRunsOut(
             device_id=device.id,

@@ -20,6 +20,7 @@ import pytest
 import xlwt
 from sqlalchemy import select
 
+from backend.agent.contracts.aee_metadata import parse_exp_main_summary
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.host import Device
 from backend.models.issue_fact import IssueOccurrence
@@ -451,7 +452,7 @@ def test_missing_context_explicit_null_specialty_and_unratable_risk_legally_writ
         dle_event_subtype="其他",
         serial=dev.serial,
     )
-    # 具体但无风险规则的 exp_class（Modem EE）即使 DLE event_type 是 JE 也不得误降级错评
+    # 具体但无风险规则的 exp_class（Modem EE）且 DLE 亦无可判定风险标签 → 合法写 NULL
     r2, _ = _prepare_closed_round(
         db_session,
         tmp_path,
@@ -460,7 +461,7 @@ def test_missing_context_explicit_null_specialty_and_unratable_risk_legally_writ
         round_no=2,
         exp_class="Modem EE",
         occurrence_key="8" * 64,
-        dle_event_type="JE",
+        dle_event_type="Modem EE",
         serial=dev.serial,
     )
     assert merge_round(db_session, r1.id, matcher=_match_all_same).merge_status == "OK"
@@ -672,3 +673,54 @@ def test_keyless_occurrence_reused_by_dle_without_duplicate_or_mutation(
     assert rows[0].specialty_key == "sleep"
     assert rows[0].build_version == "BUILD-KL1"
     assert rows[0].risk_level == "B"
+
+
+def test_b1_unratable_vendor_exp_class_falls_through_to_aee_dle_subtype_hwt(
+    db_session, sample_host, tmp_path
+):
+    """R1-B1 回归：厂商粗类 External (EE) 无法定级时必须继续检查 DLE event_subtype=HWT → S。"""
+    entry_dir = tmp_path / "db.00.HWT"
+    entry_dir.mkdir()
+    (entry_dir / "__exp_main.txt").write_text(
+        "Exception Class: External (EE)\nException Type: HWT\n",
+        encoding="utf-8",
+    )
+    parsed = parse_exp_main_summary(entry_dir)
+    assert parsed.get("event_subtype") == "HWT"
+
+    proj = TestProject(project_key="u4-b1-hwt", display_name="U4 B1", source="USER")
+    db_session.add(proj)
+    plan = Plan(name=f"u4-b1-{uuid4()}", project_id=proj.id, created_by="pytest")
+    db_session.add(plan)
+    db_session.flush()
+
+    run = PlanRun(
+        plan_id=plan.id,
+        project_id=proj.id,
+        status="RUNNING",
+        plan_snapshot={"plan": {"id": plan.id, "specialty_key": "monkey"}},
+        run_context={},
+        build_version="BUILD-B1",
+        run_type="MANUAL",
+        triggered_by="pytest",
+    )
+    db_session.add(run)
+    db_session.flush()
+
+    r1, _ = _prepare_closed_round(
+        db_session,
+        tmp_path,
+        sample_host,
+        plan_run=run,
+        round_no=1,
+        exp_class="External (EE)",
+        occurrence_key="b" * 64,
+        dle_event_type="AEE",
+        dle_event_subtype=parsed["event_subtype"],
+    )
+    assert merge_round(db_session, r1.id, matcher=_match_all_same).merge_status == "OK"
+
+    occ = db_session.execute(
+        select(IssueOccurrence).where(IssueOccurrence.occurrence_key == "b" * 64)
+    ).scalar_one()
+    assert occ.risk_level == "S"

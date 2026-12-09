@@ -3,8 +3,11 @@
 按冻结 ``PlanRun.project_id`` 与根任务树（``effective_root_id``，ADR-0070）聚合：
 - 自动纳入通用方案（``Plan.project_id IS NULL``）在派发时冻结到目标项目的 Run
   （ADR-0067 v1.1 ``device_derived`` / 众数）；
-- 同一根树下的 ``catchup`` / ``append`` / ``manual_attach`` / ``sequence`` / ``fallback``
-  子节点归并为一棵根任务树，避免把单次专项补跑重复计作多次独立覆盖；
+- 同一根树内按 ``(root_id, specialty_key)`` 切片归并节点（同专项 ``catchup`` /
+  ``append`` / ``manual_attach`` 子节点去重合并；异专项挂载或链式子任务各自归属
+  其自身专项与 Build，同时保留 ``latest_root_run_id`` 根树关联）；
+- 覆盖设备数兼容无 ``plan_run_target_device`` 的早期真实 Job，同时严格排除
+  ``run_context.dispatch_rejected_devices`` 标记的串号冲突拒绝态物化 Job；
 - 混 Build（多版本并存）与未上报 Build 显式落入 ``__mixed__`` / ``__unknown__`` 桶，
   不静默丢弃也不伪造单一版本号；
 - 全程 O(1) 批量查询（无逐行/逐树 N+1）。
@@ -17,7 +20,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal, Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import literal, or_, select
 from sqlalchemy.orm import Session
 
 from backend.agent.contracts.specialty_registry import (
@@ -56,8 +59,9 @@ _ACTIVE_STATUS_PRIORITY: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
-class _AggregatedRootTree:
+class _AggregatedTreeSpecialtySlice:
     root_id: int
+    primary_run_id: int
     plan_id: int
     plan_name: Optional[str]
     is_generic_plan: bool
@@ -112,7 +116,7 @@ def _canonical_columns(
     return cols
 
 
-def _extract_tree_builds(
+def _extract_slice_builds(
     nodes: list[PlanRun],
 ) -> tuple[str, str, Literal["single", "mixed", "unknown"], tuple[str, ...]]:
     distinct_builds: set[str] = set()
@@ -134,11 +138,27 @@ def _extract_tree_builds(
     return UNKNOWN_BUILD_KEY, UNKNOWN_BUILD_LABEL, "unknown", ()
 
 
+def _rejected_device_ids_for_run(run: PlanRun) -> set[int]:
+    """提取 ``run_context.dispatch_rejected_devices`` 中被拒绝执行的设备 ID（#2649）。"""
+    ctx = run.run_context if isinstance(run.run_context, dict) else {}
+    rejected = ctx.get("dispatch_rejected_devices")
+    if not isinstance(rejected, list):
+        return set()
+    out: set[int] = set()
+    for entry in rejected:
+        if isinstance(entry, dict) and entry.get("id") is not None:
+            try:
+                out.add(int(entry["id"]))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
 def _enum_str(value: object) -> str:
     return value.value if isinstance(value, Enum) else str(value)
 
 
-def _aggregate_tree_status(nodes: list[PlanRun]) -> str:
+def _aggregate_nodes_status(nodes: list[PlanRun]) -> str:
     statuses = {_enum_str(run.status) for run in nodes}
     for active in _ACTIVE_STATUS_PRIORITY:
         if active in statuses:
@@ -150,7 +170,7 @@ def _aggregate_tree_status(nodes: list[PlanRun]) -> str:
     return PlanRunStatus.PARTIAL_SUCCESS.value
 
 
-def _tree_ended_at(nodes: list[PlanRun], status: str) -> Optional[datetime]:
+def _slice_ended_at(nodes: list[PlanRun], status: str) -> Optional[datetime]:
     if status in _ACTIVE_STATUS_PRIORITY:
         return None
     ended_candidates = [aware(run.ended_at) for run in nodes if run.ended_at is not None]
@@ -169,7 +189,7 @@ def build_project_coverage_matrix(
     *,
     limit_builds: int = 20,
 ) -> ProjectCoverageMatrixOut:
-    """构建指定项目的 ``Build × 专项`` 覆盖矩阵（只读，按冻结归因与根树聚合）。"""
+    """构建指定项目的 ``Build × 专项`` 覆盖矩阵（只读，按冻结归因与根树切片聚合）。"""
     project = get_project_or_404(db, project_key)
     # 严格按根 Run 冻结的 PlanRun.project_id 分区（ADR-0070：根满足 root_plan_run_id IS NULL 或指向自身）：
     # 自动纳入通用方案（Plan.project_id IS NULL）派发冻结到本项目的根树，
@@ -209,6 +229,9 @@ def build_project_coverage_matrix(
         .all()
     )
     for child in children:
+        # 子节点若明确冻结归属另一项目，不混入当前项目的覆盖切片
+        if child.project_id is not None and child.project_id != project.id:
+            continue
         runs_by_id[child.id] = child
 
     owned_root_set = set(owned_root_ids)
@@ -220,10 +243,12 @@ def build_project_coverage_matrix(
         if rid in owned_root_set:
             tree_nodes[rid][run.id] = run
 
-    root_plan_ids = {runs_by_id[rid].plan_id for rid in owned_root_ids}
+    all_plan_ids = {
+        node.plan_id for node_map in tree_nodes.values() for node in node_map.values()
+    }
     plan_rows = db.execute(
         select(Plan.id, Plan.name, Plan.project_id, Plan.specialty_id).where(
-            Plan.id.in_(root_plan_ids)
+            Plan.id.in_(all_plan_ids)
         )
     ).all()
     plan_by_id: dict[int, tuple[str, Optional[int], Optional[int]]] = {
@@ -241,72 +266,90 @@ def build_project_coverage_matrix(
         spec_key_by_id[int(sid)] = norm_key
         extra_spec_meta[norm_key] = (str(sdisplay), int(sorder))
 
-    all_tree_run_ids = [
-        run_id for node_map in tree_nodes.values() for run_id in node_map
-    ]
-    run_to_root: dict[int, int] = {
-        run_id: rid
-        for rid, node_map in tree_nodes.items()
-        for run_id in node_map
-    }
-    member_stmt = (
-        select(PlanRunTargetDevice.plan_run_id, PlanRunTargetDevice.device_id)
-        .where(PlanRunTargetDevice.plan_run_id.in_(all_tree_run_ids))
-        .union(
-            select(JobInstance.plan_run_id, JobInstance.device_id).where(
-                JobInstance.plan_run_id.in_(all_tree_run_ids)
-            )
-        )
-    )
-    tree_devices: dict[int, set[int]] = {rid: set() for rid in owned_root_ids}
-    for run_id, device_id in db.execute(member_stmt).all():
-        rid = run_to_root.get(int(run_id))
-        if rid is not None:
-            tree_devices[rid].add(int(device_id))
-
-    aggregated_trees: list[_AggregatedRootTree] = []
+    # B2：按 (root_id, node_specialty_key) 切片，避免跨专项挂载/派生将子节点并入根专项或串混 Build。
+    slice_nodes_map: dict[tuple[int, str], list[PlanRun]] = {}
+    run_to_slice: dict[int, tuple[int, str]] = {}
+    rejected_by_run: dict[int, set[int]] = {}
     used_non_canonical_specs: dict[str, tuple[str, int]] = {}
-    canonical_key_set = KNOWN_SPECIALTY_KEYS
     has_unassigned_specialty = False
 
     for rid in owned_root_ids:
-        root_run = runs_by_id[rid]
-        nodes = sorted(
+        ordered_nodes = sorted(
             tree_nodes[rid].values(),
             key=lambda r: (r.chain_index or 0, r.id),
         )
-        plan_info = plan_by_id.get(root_run.plan_id)
+        for node in ordered_nodes:
+            plan_info = plan_by_id.get(node.plan_id)
+            fallback_spec_id = plan_info[2] if plan_info is not None else None
+            has_frozen, frozen_spec = extract_frozen_specialty_key(node.plan_snapshot)
+            if has_frozen:
+                resolved_spec = frozen_spec
+            else:
+                resolved_spec = (
+                    spec_key_by_id.get(fallback_spec_id)
+                    if fallback_spec_id is not None
+                    else None
+                )
+            if not resolved_spec:
+                specialty_key = UNASSIGNED_SPECIALTY_KEY
+                has_unassigned_specialty = True
+            else:
+                specialty_key = resolved_spec
+                if specialty_key not in KNOWN_SPECIALTY_KEYS:
+                    used_non_canonical_specs[specialty_key] = extra_spec_meta.get(
+                        specialty_key,
+                        (specialty_key, 9000),
+                    )
+            slice_key = (rid, specialty_key)
+            slice_nodes_map.setdefault(slice_key, []).append(node)
+            run_to_slice[node.id] = slice_key
+            rejected_ids = _rejected_device_ids_for_run(node)
+            if rejected_ids:
+                rejected_by_run[node.id] = rejected_ids
+
+    all_tree_run_ids = list(run_to_slice.keys())
+    # B3：保留无 plan_run_target_device 的早期真实 Job 兼容，同时严格剔除
+    # materialize_serial_rejected_jobs 物化的串号冲突拒绝态 Job（from_target=False 且命中 rejected_by_run）。
+    member_stmt = (
+        select(
+            PlanRunTargetDevice.plan_run_id,
+            PlanRunTargetDevice.device_id,
+            literal(True).label("from_target"),
+        )
+        .where(PlanRunTargetDevice.plan_run_id.in_(all_tree_run_ids))
+        .union_all(
+            select(
+                JobInstance.plan_run_id,
+                JobInstance.device_id,
+                literal(False).label("from_target"),
+            ).where(JobInstance.plan_run_id.in_(all_tree_run_ids))
+        )
+    )
+    slice_devices: dict[tuple[int, str], set[int]] = {
+        skey: set() for skey in slice_nodes_map
+    }
+    for run_id, device_id, from_target in db.execute(member_stmt).all():
+        rid_int = int(run_id)
+        did_int = int(device_id)
+        if not from_target and did_int in rejected_by_run.get(rid_int, ()):
+            continue
+        skey = run_to_slice.get(rid_int)
+        if skey is not None:
+            slice_devices[skey].add(did_int)
+
+    aggregated_slices: list[_AggregatedTreeSpecialtySlice] = []
+    for (rid, specialty_key), nodes in slice_nodes_map.items():
+        primary = nodes[0]
+        plan_info = plan_by_id.get(primary.plan_id)
         plan_name = plan_info[0] if plan_info is not None else None
         is_generic_plan = (plan_info[1] is None) if plan_info is not None else False
-        fallback_spec_id = plan_info[2] if plan_info is not None else None
-
-        has_frozen, frozen_spec = extract_frozen_specialty_key(root_run.plan_snapshot)
-        if has_frozen:
-            resolved_spec = frozen_spec
-        else:
-            resolved_spec = (
-                spec_key_by_id.get(fallback_spec_id)
-                if fallback_spec_id is not None
-                else None
-            )
-
-        if not resolved_spec:
-            specialty_key = UNASSIGNED_SPECIALTY_KEY
-            has_unassigned_specialty = True
-        else:
-            specialty_key = resolved_spec
-            if specialty_key not in canonical_key_set:
-                used_non_canonical_specs[specialty_key] = extra_spec_meta.get(
-                    specialty_key,
-                    (specialty_key, 9000),
-                )
-
-        build_key, display_label, bucket_kind, build_versions = _extract_tree_builds(nodes)
-        status = _aggregate_tree_status(nodes)
-        aggregated_trees.append(
-            _AggregatedRootTree(
-                root_id=root_run.id,
-                plan_id=root_run.plan_id,
+        build_key, display_label, bucket_kind, build_versions = _extract_slice_builds(nodes)
+        status = _aggregate_nodes_status(nodes)
+        aggregated_slices.append(
+            _AggregatedTreeSpecialtySlice(
+                root_id=rid,
+                primary_run_id=primary.id,
+                plan_id=primary.plan_id,
                 plan_name=plan_name,
                 is_generic_plan=is_generic_plan,
                 specialty_key=specialty_key,
@@ -315,10 +358,10 @@ def build_project_coverage_matrix(
                 bucket_kind=bucket_kind,
                 build_versions=build_versions,
                 status=status,
-                started_at=root_run.started_at,
-                ended_at=_tree_ended_at(nodes, status),
+                started_at=primary.started_at,
+                ended_at=_slice_ended_at(nodes, status),
                 node_count=len(nodes),
-                device_count=len(tree_devices[rid]),
+                device_count=len(slice_devices[(rid, specialty_key)]),
             )
         )
 
@@ -328,43 +371,45 @@ def build_project_coverage_matrix(
     )
     col_order = {col.key: idx for idx, col in enumerate(columns)}
 
-    trees_by_build: dict[str, list[_AggregatedRootTree]] = {}
-    for tree in aggregated_trees:
-        trees_by_build.setdefault(tree.build_key, []).append(tree)
+    slices_by_build: dict[str, list[_AggregatedTreeSpecialtySlice]] = {}
+    for item in aggregated_slices:
+        slices_by_build.setdefault(item.build_key, []).append(item)
 
     all_rows: list[ProjectMatrixBuildRowOut] = []
-    for build_key, bucket_trees in trees_by_build.items():
-        sample = bucket_trees[0]
+    for build_key, bucket_slices in slices_by_build.items():
+        sample = bucket_slices[0]
         row_builds: set[str] = set()
-        for tree in bucket_trees:
-            row_builds.update(tree.build_versions)
-        latest_started = max(bucket_trees, key=lambda t: (_sort_dt(t.started_at), t.root_id)).started_at
+        for item in bucket_slices:
+            row_builds.update(item.build_versions)
+        latest_started = max(
+            bucket_slices, key=lambda t: (_sort_dt(t.started_at), t.primary_run_id)
+        ).started_at
 
-        by_spec: dict[str, list[_AggregatedRootTree]] = {}
-        for tree in bucket_trees:
-            by_spec.setdefault(tree.specialty_key, []).append(tree)
+        by_spec: dict[str, list[_AggregatedTreeSpecialtySlice]] = {}
+        for item in bucket_slices:
+            by_spec.setdefault(item.specialty_key, []).append(item)
 
         cells: list[ProjectMatrixCellOut] = []
-        for skey, spec_trees in sorted(
+        for skey, spec_slices in sorted(
             by_spec.items(), key=lambda pair: col_order.get(pair[0], 99999)
         ):
-            latest_tree = max(
-                spec_trees, key=lambda t: (_sort_dt(t.started_at), t.root_id)
+            latest_slice = max(
+                spec_slices, key=lambda t: (_sort_dt(t.started_at), t.primary_run_id)
             )
             cells.append(
                 ProjectMatrixCellOut(
                     specialty_key=skey,
-                    status=latest_tree.status,
-                    latest_root_run_id=latest_tree.root_id,
-                    latest_plan_id=latest_tree.plan_id,
-                    latest_plan_name=latest_tree.plan_name,
-                    is_generic_plan=latest_tree.is_generic_plan,
-                    latest_started_at=latest_tree.started_at,
-                    latest_ended_at=latest_tree.ended_at,
-                    run_tree_count=len(spec_trees),
-                    latest_tree_node_count=latest_tree.node_count,
-                    latest_tree_device_count=latest_tree.device_count,
-                    build_versions=list(latest_tree.build_versions),
+                    status=latest_slice.status,
+                    latest_root_run_id=latest_slice.root_id,
+                    latest_plan_id=latest_slice.plan_id,
+                    latest_plan_name=latest_slice.plan_name,
+                    is_generic_plan=latest_slice.is_generic_plan,
+                    latest_started_at=latest_slice.started_at,
+                    latest_ended_at=latest_slice.ended_at,
+                    run_tree_count=len({s.root_id for s in spec_slices}),
+                    latest_tree_node_count=latest_slice.node_count,
+                    latest_tree_device_count=latest_slice.device_count,
+                    build_versions=list(latest_slice.build_versions),
                 )
             )
 
@@ -375,7 +420,7 @@ def build_project_coverage_matrix(
                 bucket_kind=sample.bucket_kind,
                 build_versions=sorted(row_builds),
                 latest_started_at=latest_started,
-                run_tree_count=len(bucket_trees),
+                run_tree_count=len({s.root_id for s in bucket_slices}),
                 cells=cells,
             )
         )
@@ -393,6 +438,6 @@ def build_project_coverage_matrix(
         specialties=columns,
         rows=all_rows[:limit_builds],
         total_build_rows=total_build_rows,
-        total_root_trees=len(aggregated_trees),
+        total_root_trees=len(owned_root_ids),
         truncated=truncated,
     )
