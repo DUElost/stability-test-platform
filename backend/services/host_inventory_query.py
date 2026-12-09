@@ -27,13 +27,16 @@ from uuid import uuid4
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from backend.agent.contracts.capabilities import HOST_CAPABILITIES
 from backend.api.schemas.host import (
+    HostCapabilitySummaryOut,
     HostFacetsOut,
     HostOut,
     HostSelectionPreviewOut,
 )
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.services.agent_version_info import build_host_version_view
+from backend.services.host_capabilities import _is_capability_ready_from_policy
 from backend.services.host_updater import get_agent_code_version
 from backend.services.inventory_status import effective_host_status
 
@@ -409,6 +412,47 @@ def load_host_ledger_device_counts(
     }
 
 
+def load_host_capability_summaries(
+    db: Session,
+    hosts: Sequence[Host],
+) -> Dict[str, Dict[str, HostCapabilitySummaryOut]]:
+    """批量只读回填主机能力摘要映射（单次 SELECT，零 DML / 零 COMMIT）。"""
+    host_ids = [str(h.id) for h in hosts if getattr(h, "id", None) is not None]
+    if not host_ids:
+        return {}
+    rows = (
+        db.query(HostCapabilityPolicy)
+        .filter(HostCapabilityPolicy.host_id.in_(host_ids))
+        .all()
+    )
+    by_host: Dict[str, Dict[str, HostCapabilityPolicy]] = {}
+    for row in rows:
+        by_host.setdefault(str(row.host_id), {})[str(row.capability_id)] = row
+
+    summaries: Dict[str, Dict[str, HostCapabilitySummaryOut]] = {}
+    for host in hosts:
+        hid = str(host.id)
+        cap_rows = by_host.get(hid, {})
+        reported_set = set(getattr(host, "agent_capabilities", None) or [])
+        cap_map: Dict[str, HostCapabilitySummaryOut] = {}
+        for cap_id in HOST_CAPABILITIES:
+            policy = cap_rows.get(cap_id)
+            target_state = policy.target_state if policy is not None else "unconfigured"
+            stage = policy.convergence_stage if policy is not None else "unconfigured"
+            missing = list(policy.missing_items or []) if policy is not None else []
+            cap_map[cap_id] = HostCapabilitySummaryOut(
+                capability_id=cap_id,
+                target_state=target_state,
+                convergence_stage=stage,
+                reported=cap_id in reported_set,
+                ready=_is_capability_ready_from_policy(host, cap_id, policy),
+                missing_count=len(missing),
+                confirmed_at=policy.confirmed_at if policy is not None else None,
+            )
+        summaries[hid] = cap_map
+    return summaries
+
+
 def build_host_out_readonly(
     host: Host,
     *,
@@ -418,6 +462,7 @@ def build_host_out_readonly(
     host_key_trust: Optional[str] = None,
     ledger_device_count: Optional[int] = None,
     ledger_latest_seen_at: Optional[datetime] = None,
+    capabilities: Optional[Dict[str, HostCapabilitySummaryOut]] = None,
     projection: str = "full",
 ) -> HostOut:
     """只读构造 ``HostOut``（不含 DB 查询；不修改 ORM 对象）。
@@ -441,6 +486,8 @@ def build_host_out_readonly(
         out.ledger_device_count = int(ledger_device_count)
     if ledger_latest_seen_at is not None:
         out.ledger_latest_seen_at = ledger_latest_seen_at
+    if capabilities is not None:
+        out.capabilities = capabilities
     installed, installed_at = derive_agent_installed(host)
     out.agent_installed = installed
     out.agent_installed_at = installed_at
@@ -854,6 +901,7 @@ def _load_base_host_outs(
     desired_artifact_digest: Optional[str],
     now: datetime,
     include_expected_revision: bool = True,
+    include_capabilities: bool = False,
     projection: str = "full",
 ) -> List[HostOut]:
     query = db.query(Host)
@@ -867,6 +915,9 @@ def _load_base_host_outs(
         db,
         [str(h.id) for h in hosts],
     )
+    cap_summaries = (
+        load_host_capability_summaries(db, hosts) if include_capabilities else {}
+    )
     return [
         build_host_out_readonly(
             h,
@@ -875,6 +926,7 @@ def _load_base_host_outs(
             now=now,
             ledger_device_count=ledger_summary.get(str(h.id), (0, None))[0],
             ledger_latest_seen_at=ledger_summary.get(str(h.id), (0, None))[1],
+            capabilities=cap_summaries.get(str(h.id)) if include_capabilities else None,
             projection=projection,
         )
         for h in hosts
@@ -896,6 +948,7 @@ def _hydrate_hosts_by_ids(
     by_id = {str(h.id): h for h in rows}
     expected_rev = get_agent_code_version()
     ledger_summary = load_host_ledger_summary(db, list(by_id.keys()))
+    cap_summaries = load_host_capability_summaries(db, rows)
     result: List[HostOut] = []
     for hid in ordered_ids:
         host = by_id.get(str(hid))
@@ -909,6 +962,7 @@ def _hydrate_hosts_by_ids(
                 now=now,
                 ledger_device_count=ledger_summary.get(str(host.id), (0, None))[0],
                 ledger_latest_seen_at=ledger_summary.get(str(host.id), (0, None))[1],
+                capabilities=cap_summaries.get(str(host.id), {}),
                 projection=projection,
             )
         )
@@ -954,6 +1008,7 @@ def query_hosts_page(
         include_retired=filters.include_retired,
         desired_artifact_digest=desired_artifact_digest,
         now=ref_now,
+        include_capabilities=True,
         projection=projection,
     )
     matched = [h for h in all_outs if _matches_host_filters(h, filters, now=ref_now)]

@@ -1,6 +1,8 @@
-import { CheckCheck, Download, RotateCw, Trash2, Wrench, X } from 'lucide-react';
+import { useState } from 'react';
+import { CheckCheck, Download, Layers, RotateCw, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { BULK_BAR_INNER_CLASS, BULK_BAR_OUTER_CLASS } from '@/components/ui/bulk-action-bar';
+import { cn } from '@/lib/utils';
 
 export interface BulkActionCounts {
   selected: number;
@@ -10,9 +12,16 @@ export interface BulkActionCounts {
   reinstall: number;
   /** ONLINE → 可进入安全热更新预检 */
   hotUpdate: number;
-  /** 已安装主机 → 可补齐刷机前置 */
-  flashPrereqs: number;
+  /** 已安装主机 → 可执行统一能力前置收敛（兼容跨页 preview 字段 flashPrereqs） */
+  capabilitiesConverge?: number;
+  /** @deprecated 保留仅供共享规格守卫测试类型兼容，UI 已收编为统一能力前置收敛 */
+  flashPrereqs?: number;
 }
+
+const CAPABILITY_OPTIONS = [
+  { id: 'usb_net', label: 'usb_net' },
+  { id: 'flash', label: 'flash' },
+] as const;
 
 interface Props {
   counts: BulkActionCounts;
@@ -24,11 +33,11 @@ interface Props {
   onSelectAllFiltered?: () => void;
   installPending?: boolean;
   hotUpdatePending?: boolean;
-  flashPrereqsPending?: boolean;
+  capabilitiesPending?: boolean;
   hotUpdateProgressLabel?: string;
   onInstall: () => void;
   onHotUpdate?: () => void;
-  onFlashPrereqs?: () => void;
+  onConvergeCapabilities?: (capabilities: string[]) => void;
   onDelete?: () => void;
   onClear: () => void;
 }
@@ -42,16 +51,19 @@ export default function HostBulkActionBar({
   onSelectAllFiltered,
   installPending,
   hotUpdatePending = false,
-  flashPrereqsPending = false,
+  capabilitiesPending = false,
   hotUpdateProgressLabel,
   onInstall,
   onHotUpdate,
-  onFlashPrereqs,
+  onConvergeCapabilities,
   onDelete,
   onClear,
 }: Props) {
+  const [selectedCaps, setSelectedCaps] = useState<string[]>(['usb_net', 'flash']);
+
   if (counts.selected === 0) return null;
 
+  const capEligibleCount = counts.capabilitiesConverge ?? counts.flashPrereqs ?? 0;
   const installable = counts.firstInstall + counts.reinstall;
   const installLabel =
     counts.firstInstall > 0 && counts.reinstall > 0
@@ -59,9 +71,12 @@ export default function HostBulkActionBar({
       : counts.reinstall > 0 && counts.firstInstall === 0
         ? `重新安装 (${counts.reinstall})`
         : `首次安装 (${counts.firstInstall})`;
-  const busy = Boolean(installPending || hotUpdatePending || flashPrereqsPending || crossPagePreviewLoading);
+  const busy = Boolean(
+    installPending || hotUpdatePending || capabilitiesPending || crossPagePreviewLoading,
+  );
   const canHotUpdate = counts.hotUpdate > 0 && !!onHotUpdate && !busy;
-  const canFlashPrereqs = counts.flashPrereqs > 0 && !!onFlashPrereqs && !busy;
+  const canConvergeCapabilities =
+    capEligibleCount > 0 && selectedCaps.length > 0 && !!onConvergeCapabilities && !busy;
   const canOfferCrossPage =
     selectionScope === 'page' &&
     typeof filteredTotal === 'number' &&
@@ -76,8 +91,14 @@ export default function HostBulkActionBar({
     counts.firstInstall > 0 ? `首次安装 ${counts.firstInstall}` : null,
     counts.reinstall > 0 ? `重新安装 ${counts.reinstall}` : null,
     counts.hotUpdate > 0 ? `在线 ${counts.hotUpdate}` : null,
-    counts.flashPrereqs > 0 ? `可补刷机前置 ${counts.flashPrereqs}` : null,
+    capEligibleCount > 0 ? `可收敛能力 ${capEligibleCount}` : null,
   ].filter(Boolean).join(' · ');
+
+  const toggleCap = (capId: string) => {
+    setSelectedCaps((prev) =>
+      prev.includes(capId) ? prev.filter((c) => c !== capId) : [...prev, capId],
+    );
+  };
 
   return (
     <div
@@ -166,27 +187,53 @@ export default function HostBulkActionBar({
                 : `热更新${counts.hotUpdate > 1 ? ` (${counts.hotUpdate})` : ''}`}
             </Button>
 
-            {onFlashPrereqs && (
-              <Button
-                size="sm"
-                variant="outline"
-                data-testid="host-bulk-flash-prereqs"
-                disabled={!canFlashPrereqs}
-                title={
-                  canFlashPrereqs
-                    ? '补齐 dialout / udev / Qt 刷机依赖（不跑热更新）'
-                    : counts.flashPrereqs === 0
-                      ? '选中主机均未安装 Agent，无法补齐刷机前置'
-                      : '有主机运维操作正在执行'
-                }
-                onClick={onFlashPrereqs}
-                className="gap-1"
+            {onConvergeCapabilities && (
+              <div
+                data-testid="host-bulk-capability-selector"
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/30 px-1.5 py-0.5"
               >
-                <Wrench className="h-3.5 w-3.5" />
-                {flashPrereqsPending
-                  ? '补齐中…'
-                  : `刷机前置${counts.flashPrereqs > 1 ? ` (${counts.flashPrereqs})` : ''}`}
-              </Button>
+                {CAPABILITY_OPTIONS.map((opt) => {
+                  const active = selectedCaps.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`host-bulk-cap-toggle-${opt.id}`}
+                      aria-pressed={active}
+                      disabled={busy}
+                      onClick={() => toggleCap(opt.id)}
+                      className={cn(
+                        'rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-50',
+                        active
+                          ? 'bg-primary/15 font-medium text-primary'
+                          : 'text-muted-foreground hover:bg-muted',
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="host-bulk-capabilities-converge"
+                  disabled={!canConvergeCapabilities}
+                  title={
+                    capEligibleCount === 0
+                      ? '选中主机均未安装 Agent，无法收敛主机能力前置'
+                      : selectedCaps.length === 0
+                        ? '请至少选择一项主机能力'
+                        : '按控制面策略统一收敛选中的主机能力前置（支持离线 SSH 可达主机）'
+                  }
+                  onClick={() => onConvergeCapabilities(selectedCaps)}
+                  className="h-7 gap-1 px-2"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  {capabilitiesPending
+                    ? '收敛中…'
+                    : `能力收敛${capEligibleCount > 1 ? ` (${capEligibleCount})` : ''}`}
+                </Button>
+              </div>
             )}
 
             {onDelete && (

@@ -1214,3 +1214,79 @@ class TestHostsListDesiredDigestDegradation:
 
         with pytest.raises(ValueError, match="programming error"):
             client.get("/api/v1/hosts", headers=auth_headers)
+
+
+class TestHostListCapabilitiesProjection:
+    """B17-U3 / #4392: list_hosts 批量只读回填 capabilities 摘要，zero DML 且 50 台 < 100 KiB。"""
+
+    def test_list_hosts_populates_capabilities_readonly_on_both_paths_and_under_100kib(
+        self, client, auth_headers, db_session, monkeypatch
+    ):
+        from uuid import uuid4
+        from backend.api.routes import hosts as hosts_mod
+        from backend.models.host import Host, HostCapabilityPolicy
+
+        monkeypatch.setattr(hosts_mod, "_list_desired_artifact_digest", lambda: "sha256:" + "a" * 64)
+        prefix = f"u3cap-{uuid4().hex[:6]}"
+        for idx in range(50):
+            hid = f"{prefix}-{idx:02d}"
+            db_session.add(
+                Host(
+                    id=hid,
+                    hostname=f"CapHost-{prefix}-{idx:02d}",
+                    name=f"CapHost-{prefix}-{idx:02d}",
+                    ip=f"10.77.{idx // 20 + 1}.{10 + (idx % 20)}",
+                    status="ONLINE",
+                    agent_artifact_digest="sha256:" + "a" * 64,
+                    agent_capabilities=["usb_net"] if idx % 2 == 0 else [],
+                    extra={"agent_installed": True, "agent_version": "2.0.0", "cpu_load": float(idx)},
+                )
+            )
+            db_session.add(
+                HostCapabilityPolicy(
+                    host_id=hid,
+                    capability_id="usb_net",
+                    target_state="enabled" if idx % 2 == 0 else "disabled",
+                    convergence_stage="ready" if idx % 2 == 0 else "pending_converge",
+                    allowed_usb_ports=["1-1.2"],
+                    allowed_egresses=["direct"],
+                    usbnet_max_devices=4,
+                    policy_version=1,
+                    missing_items=[] if idx % 2 == 0 else ["disable_convergence_required"],
+                )
+            )
+        db_session.commit()
+
+        # 1) Default path (no query extensions)
+        r_plain = client.get("/api/v1/hosts", params={"skip": 0, "limit": 100}, headers=auth_headers)
+        assert r_plain.status_code == 200
+        plain_by_id = {h["id"]: h for h in r_plain.json()["items"]}
+        assert plain_by_id[f"{prefix}-00"]["capabilities"]["usb_net"]["ready"] is True
+        assert plain_by_id[f"{prefix}-01"]["capabilities"]["usb_net"]["target_state"] == "disabled"
+        assert plain_by_id[f"{prefix}-01"]["capabilities"]["usb_net"]["missing_count"] == 1
+        assert plain_by_id[f"{prefix}-00"]["capabilities"]["flash"]["target_state"] == "unconfigured"
+
+        # 2) query_hosts_page projection=list path (50 hosts < 100 KiB)
+        r_list = client.get(
+            "/api/v1/hosts",
+            params={"q": prefix, "projection": "list", "sort_by": "priority", "skip": 0, "limit": 50},
+            headers=auth_headers,
+        )
+        assert r_list.status_code == 200
+        assert len(r_list.content) < 100 * 1024, f"50-host projection=list exceeded 100 KiB: {len(r_list.content)} B"
+        items = r_list.json()["items"]
+        assert len(items) == 50
+        by_id = {h["id"]: h for h in items}
+        assert by_id[f"{prefix}-00"]["capabilities"]["usb_net"]["ready"] is True
+        assert by_id[f"{prefix}-01"]["capabilities"]["usb_net"]["ready"] is False
+
+        # 3) selection-preview keeps flash_prereqs_count compatible
+        r_preview = client.post(
+            "/api/v1/hosts/selection-preview",
+            json={"q": prefix},
+            headers=auth_headers,
+        )
+        assert r_preview.status_code == 200
+        preview_data = r_preview.json()["data"]
+        assert preview_data["total_matched"] == 50
+        assert preview_data["flash_prereqs_count"] == 50

@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -11,15 +12,24 @@ import {
   ExternalLink,
   FolderSync,
   HardDrive,
+  Layers,
+  Loader2,
   MemoryStick,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Server,
+  ShieldCheck,
   Sparkles,
   Usb,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
+import LiveConsole from '@/components/console/LiveConsole';
+import { api, toApiError } from '@/utils/api';
+import type { HostCapabilitiesConvergeResult } from '@/utils/api/hosts';
 import {
   Sheet,
   SheetBody,
@@ -39,10 +49,15 @@ import {
   formatLocalTime,
 } from '@/utils/format';
 import type {
+  HostCapabilitiesMatrix,
+  HostCapabilityPolicyPutPayload,
+  HostCapabilityStatus,
+  HostCapabilityTargetState,
   HostScriptPresence,
   ScriptPresenceItem,
   ScriptPresenceState,
 } from '@/utils/api/types';
+import { STATUS_CHIP } from '@/design-system/tokens';
 import type {
   AgentCodeSyncStatus,
   HostTableData,
@@ -80,6 +95,8 @@ interface HostDetailDrawerProps {
   totalCount?: number;
   onPrev?: () => void;
   onNext?: () => void;
+  /** 能力策略变更、收敛或受控回退完成后通知父页刷新主机列表/详情 */
+  onCapabilitiesUpdated?: (hostId: string | number) => void;
   /** 标签与格式化工具回调由抽屉内聚，便于独立复用 */
   reasonLabels: Record<string, string>;
   usbKernelErrorLabels: Record<string, string>;
@@ -153,6 +170,56 @@ function formatUsagePercent(value: number | null | undefined, digits = 1): strin
   return `${value.toFixed(digits)}%`;
 }
 
+const CAPABILITY_STAGE_LABEL: Record<string, { label: string; tone: string }> = {
+  ready: { label: '已就绪', tone: STATUS_CHIP.success },
+  disabled_by_policy: { label: '按策略禁用', tone: STATUS_CHIP.muted },
+  pending_verify: { label: '待心跳核验', tone: 'bg-info/10 text-info' },
+  in_progress: { label: '收敛中', tone: STATUS_CHIP.warning },
+  pending_converge: { label: '待收敛', tone: STATUS_CHIP.warning },
+  missing: { label: '未补齐', tone: STATUS_CHIP.warning },
+  conflict: { label: '策略冲突', tone: STATUS_CHIP.destructive },
+  blocked: { label: '阻塞', tone: STATUS_CHIP.destructive },
+  failed: { label: '失败', tone: STATUS_CHIP.destructive },
+  manual_required: { label: '待人工处理', tone: STATUS_CHIP.destructive },
+  rolled_back: { label: '已回退', tone: STATUS_CHIP.muted },
+  unconfigured: { label: '未配置', tone: STATUS_CHIP.muted },
+};
+
+const TARGET_STATE_LABELS: Record<HostCapabilityTargetState, string> = {
+  enabled: '启用',
+  disabled: '禁用',
+  unconfigured: '未配置',
+};
+
+function deriveFallbackCapabilities(host: HostTableData | null): HostCapabilityStatus[] {
+  if (!host?.capabilities) return [];
+  return Object.values(host.capabilities).map((s) => ({
+    capability_id: s.capability_id,
+    display_name: s.capability_id === 'usb_net' ? 'USB 反向供网 (usb_net)' : '刷机前置环境 (flash)',
+    target_state: (s.target_state as HostCapabilityTargetState) || 'unconfigured',
+    convergence_stage: s.convergence_stage || 'unconfigured',
+    reported: Boolean(s.reported),
+    ready: Boolean(s.ready),
+    policy_version: 0,
+    missing_items: s.missing_count > 0 ? [`共 ${s.missing_count} 项待补齐`] : [],
+    rollback_available: false,
+    verify_pubkey_configured: true,
+    confirmed_at: s.confirmed_at ?? null,
+  }));
+}
+
+function capabilityStageDisplay(cap: HostCapabilityStatus): { label: string; tone: string } {
+  if (cap.ready && cap.target_state !== 'disabled') {
+    return CAPABILITY_STAGE_LABEL.ready;
+  }
+  return (
+    CAPABILITY_STAGE_LABEL[cap.convergence_stage] ?? {
+      label: cap.convergence_stage,
+      tone: STATUS_CHIP.muted,
+    }
+  );
+}
+
 /**
  * 主机右侧标准详情抽屉（#4117 U3-1 / D2 / #465）。
  *
@@ -185,6 +252,7 @@ export function HostDetailDrawer({
   totalCount,
   onPrev,
   onNext,
+  onCapabilitiesUpdated,
   reasonLabels,
   usbKernelErrorLabels,
   probeTopologyLabels,
@@ -193,6 +261,263 @@ export function HostDetailDrawer({
 }: HostDetailDrawerProps) {
   const inRouter = useInRouterContext();
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
+  const [capMatrix, setCapMatrix] = useState<HostCapabilitiesMatrix | null>(null);
+  const [capLoading, setCapLoading] = useState(false);
+  const [capError, setCapError] = useState<string | null>(null);
+  const [capSelected, setCapSelected] = useState<string[]>(['usb_net', 'flash']);
+  const [editingCapId, setEditingCapId] = useState<string | null>(null);
+  const [editTargetState, setEditTargetState] = useState<HostCapabilityTargetState>('enabled');
+  const [editUsbPorts, setEditUsbPorts] = useState('');
+  const [editMaxDevices, setEditMaxDevices] = useState('4');
+  const [editEgresses, setEditEgresses] = useState<string[]>(['direct']);
+  const [policySaving, setPolicySaving] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<HostCapabilitiesConvergeResult | null>(null);
+  const [convergeLoading, setConvergeLoading] = useState(false);
+  const [rollbackCapId, setRollbackCapId] = useState<string | null>(null);
+  const [rollbackReason, setRollbackReason] = useState('');
+  const [rollbackLoading, setRollbackLoading] = useState(false);
+  const [capActionMessage, setCapActionMessage] = useState<string | null>(null);
+  const [activeCapConsoleId, setActiveCapConsoleId] = useState<string | null>(null);
+  const capPollTimerRef = useRef<number | null>(null);
+
+  const hostIdKey = host ? String(host.id) : null;
+  const [prevHostIdKey, setPrevHostIdKey] = useState<string | null>(hostIdKey);
+  if (prevHostIdKey !== hostIdKey) {
+    setPrevHostIdKey(hostIdKey);
+    setCapMatrix(null);
+    setCapError(null);
+    setEditingCapId(null);
+    setPolicyError(null);
+    setDryRunResult(null);
+    setRollbackCapId(null);
+    setRollbackReason('');
+    setCapActionMessage(null);
+    setActiveCapConsoleId(null);
+  }
+
+  const loadCapabilities = useCallback(async (targetHostId: string | number) => {
+    if (typeof api?.hostCapabilities?.get !== 'function') return;
+    setCapLoading(true);
+    setCapError(null);
+    try {
+      const matrix = await api.hostCapabilities.get(targetHostId);
+      setCapMatrix(matrix);
+      if (matrix.active_console_run_id) {
+        setActiveCapConsoleId(matrix.active_console_run_id);
+      }
+    } catch (err) {
+      setCapError(toApiError(err).message || '加载能力矩阵失败');
+    } finally {
+      setCapLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (capPollTimerRef.current != null) {
+      window.clearTimeout(capPollTimerRef.current);
+      capPollTimerRef.current = null;
+    }
+    if (!hostIdKey || typeof api?.hostCapabilities?.get !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    api.hostCapabilities
+      .get(hostIdKey)
+      .then((matrix) => {
+        if (cancelled) return;
+        setCapMatrix(matrix);
+        if (matrix.active_console_run_id) {
+          setActiveCapConsoleId(matrix.active_console_run_id);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCapError(toApiError(err).message || '加载能力矩阵失败');
+      });
+    return () => {
+      cancelled = true;
+      if (capPollTimerRef.current != null) {
+        window.clearTimeout(capPollTimerRef.current);
+        capPollTimerRef.current = null;
+      }
+    };
+  }, [hostIdKey]);
+
+  const pollCapabilityRunUntilTerminal = useCallback(
+    (targetHostId: string | number, runId: string) => {
+      if (typeof api?.hostCapabilities?.status !== 'function') return;
+      if (capPollTimerRef.current != null) {
+        window.clearTimeout(capPollTimerRef.current);
+      }
+      const tick = async () => {
+        try {
+          const st = await api.hostCapabilities.status(targetHostId);
+          const terminal =
+            st.console_status === 'SUCCESS' ||
+            st.console_status === 'FAILED' ||
+            st.console_status === 'CANCELED' ||
+            st.status === 'succeeded' ||
+            st.status === 'failed' ||
+            st.status === 'canceled' ||
+            st.status === 'lost';
+          if (terminal && (!st.console_run_id || st.console_run_id === runId || st.status === 'lost')) {
+            setCapActionMessage(
+              st.console_status === 'SUCCESS' || st.status === 'succeeded'
+                ? '能力任务已完成（等待新心跳或只读探针确认就绪）'
+                : st.console_status === 'CANCELED' || st.status === 'canceled' || st.status === 'lost'
+                  ? '能力任务已取消'
+                  : `能力任务结束：${st.console_status || st.status}`,
+            );
+            await loadCapabilities(targetHostId);
+            onCapabilitiesUpdated?.(targetHostId);
+            return;
+          }
+        } catch {
+          /* continue polling */
+        }
+        capPollTimerRef.current = window.setTimeout(() => void tick(), 1500);
+      };
+      capPollTimerRef.current = window.setTimeout(() => void tick(), 1500);
+    },
+    [loadCapabilities, onCapabilitiesUpdated],
+  );
+
+  const openPolicyEditor = (cap: HostCapabilityStatus) => {
+    setEditingCapId(cap.capability_id);
+    setEditTargetState(cap.target_state);
+    setEditUsbPorts((cap.allowed_usb_ports ?? []).join(', '));
+    setEditMaxDevices(cap.usbnet_max_devices != null ? String(cap.usbnet_max_devices) : '4');
+    setEditEgresses(cap.allowed_egresses?.length ? cap.allowed_egresses : ['direct']);
+    setPolicyError(null);
+  };
+
+  const handleSavePolicy = async (capId: string) => {
+    if (!host || typeof api?.hostCapabilities?.updatePolicy !== 'function') return;
+    setPolicySaving(true);
+    setPolicyError(null);
+    try {
+      const payload: HostCapabilityPolicyPutPayload = { target_state: editTargetState };
+      if (capId === 'usb_net') {
+        const parsedPorts = editUsbPorts
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const parsedMax = Number.parseInt(editMaxDevices, 10);
+        if (editTargetState === 'enabled') {
+          if (parsedPorts.length === 0) {
+            setPolicyError('启用 usb_net 时必须填写至少一个允许的 USB 端口（如 1-1.2）');
+            setPolicySaving(false);
+            return;
+          }
+          if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 32) {
+            setPolicyError('usbnet_max_devices 必须为 1–32 之间的整数');
+            setPolicySaving(false);
+            return;
+          }
+        }
+        if (parsedPorts.length > 0 || editTargetState === 'enabled') {
+          payload.allowed_usb_ports = parsedPorts;
+        }
+        if (Number.isFinite(parsedMax) && parsedMax >= 1 && parsedMax <= 32) {
+          payload.usbnet_max_devices = parsedMax;
+        }
+        if (editEgresses.length > 0) {
+          payload.allowed_egresses = editEgresses;
+        }
+      }
+      await api.hostCapabilities.updatePolicy(host.id, capId, payload);
+      setEditingCapId(null);
+      setCapActionMessage(`已保存 ${capId} 策略（${TARGET_STATE_LABELS[editTargetState]}）`);
+      await loadCapabilities(host.id);
+      onCapabilitiesUpdated?.(host.id);
+    } catch (err) {
+      setPolicyError(toApiError(err).message || '保存策略失败');
+    } finally {
+      setPolicySaving(false);
+    }
+  };
+
+  const handleDryRun = async () => {
+    if (!host || capSelected.length === 0 || typeof api?.hostCapabilities?.converge !== 'function') {
+      return;
+    }
+    setDryRunLoading(true);
+    setCapError(null);
+    setCapActionMessage(null);
+    try {
+      const res = await api.hostCapabilities.converge(host.id, {
+        capabilities: capSelected,
+        dry_run: true,
+      });
+      setDryRunResult(res);
+    } catch (err) {
+      setCapError(toApiError(err).message || '预检失败');
+    } finally {
+      setDryRunLoading(false);
+    }
+  };
+
+  const handleConvergeCapabilities = async () => {
+    if (!host || capSelected.length === 0 || typeof api?.hostCapabilities?.converge !== 'function') {
+      return;
+    }
+    setConvergeLoading(true);
+    setCapError(null);
+    setCapActionMessage(null);
+    setDryRunResult(null);
+    try {
+      const res = await api.hostCapabilities.converge(host.id, {
+        capabilities: capSelected,
+      });
+      if (res.console_run_id) {
+        setActiveCapConsoleId(res.console_run_id);
+        setCapActionMessage(`已启动能力收敛（RunConsole ${res.console_run_id}）`);
+        pollCapabilityRunUntilTerminal(host.id, res.console_run_id);
+      } else {
+        setCapActionMessage(
+          res.converged
+            ? '目标能力已就绪或按策略禁用（no-op）'
+            : `能力状态：${res.capability_status}`,
+        );
+        await loadCapabilities(host.id);
+        onCapabilitiesUpdated?.(host.id);
+      }
+    } catch (err) {
+      const ax = err as { response?: { status?: number; data?: { detail?: { console_run_id?: string } } } };
+      const existingCid = ax?.response?.status === 409 ? ax?.response?.data?.detail?.console_run_id : null;
+      if (existingCid) {
+        setActiveCapConsoleId(existingCid);
+        pollCapabilityRunUntilTerminal(host.id, existingCid);
+      } else {
+        setCapError(toApiError(err).message || '触发能力收敛失败');
+      }
+    } finally {
+      setConvergeLoading(false);
+    }
+  };
+
+  const handleConfirmRollback = async (capId: string) => {
+    if (!host || typeof api?.hostCapabilities?.rollback !== 'function') return;
+    setRollbackLoading(true);
+    setCapError(null);
+    setCapActionMessage(null);
+    try {
+      const res = await api.hostCapabilities.rollback(host.id, capId, {
+        reason: rollbackReason.trim() || undefined,
+      });
+      setRollbackCapId(null);
+      setRollbackReason('');
+      setActiveCapConsoleId(res.console_run_id);
+      setCapActionMessage(`已启动 ${capId} 受控回退（仅回退远端配置，不改写 DB 策略 target_state）`);
+      pollCapabilityRunUntilTerminal(host.id, res.console_run_id);
+    } catch (err) {
+      setCapError(toApiError(err).message || '触发受控回退失败');
+    } finally {
+      setRollbackLoading(false);
+    }
+  };
 
   const handleCopyIp = async (ip: string) => {
     try {
@@ -208,6 +533,11 @@ export function HostDetailDrawer({
     }
   };
 
+  const capabilityRows: HostCapabilityStatus[] =
+    capMatrix?.capabilities ?? deriveFallbackCapabilities(host);
+  const reportedCapSet = new Set(
+    capMatrix?.agent_capabilities ?? host?.agent_capabilities ?? [],
+  );
   const presenceItems = presence?.data ? sortScriptPresenceItems(presence.data.items) : [];
   const mountEntries = host?.mount_status ?? [];
   const aiPrompt = host
@@ -965,7 +1295,7 @@ export function HostDetailDrawer({
                             ) : host.health_probe.uhubctl_status === 'ok' ? (
                               <span className="text-success">全部已供电</span>
                             ) : host.health_probe.uhubctl_status === 'unavailable' ? (
-                              <span className="text-muted-foreground">未安装（可点刷机前置补装）</span>
+                              <span className="text-muted-foreground">未安装（可在下方主机能力前置中勾选 flash 收敛）</span>
                             ) : host.health_probe.uhubctl_status === 'skipped_unbound_hub' ? (
                               <span className="text-muted-foreground">已跳过（存在半枚举 Hub）</span>
                             ) : host.health_probe.uhubctl_status === 'timeout' ? (
@@ -1037,7 +1367,442 @@ export function HostDetailDrawer({
               </div>
             </section>
 
-            {/* 5. 脚本在位（抽屉打开时按需懒加载 + 链往 /script-management） */}
+            {/* 5. 主机能力前置矩阵、逐主机策略与受控回退（ADR-0071 / B17-U3） */}
+            <section
+              data-testid={`host-capabilities-${host.id}`}
+              className="rounded-lg border border-border bg-card p-3.5"
+            >
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-muted-foreground" />
+                  <h3 className="text-sm font-medium text-foreground">主机能力前置</h3>
+                  {capLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['usb_net', 'flash'] as const).map((capId) => {
+                    const active = capSelected.includes(capId);
+                    return (
+                      <button
+                        key={capId}
+                        type="button"
+                        data-testid={`host-cap-select-${capId}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          setCapSelected((prev) =>
+                            prev.includes(capId)
+                              ? prev.filter((c) => c !== capId)
+                              : [...prev, capId],
+                          )
+                        }
+                        className={cn(
+                          'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                          active
+                            ? 'border-primary/40 bg-primary/10 font-medium text-primary'
+                            : 'border-border text-muted-foreground hover:bg-muted',
+                        )}
+                      >
+                        {capId}
+                      </button>
+                    );
+                  })}
+                  {isAdmin && !host.retired_at ? (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="host-cap-dry-run"
+                        disabled={capSelected.length === 0 || dryRunLoading || convergeLoading}
+                        onClick={() => void handleDryRun()}
+                        className="h-7 px-2 text-xs"
+                      >
+                        {dryRunLoading ? '预检中…' : '预检 (dry_run)'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="host-cap-converge"
+                        disabled={capSelected.length === 0 || convergeLoading || dryRunLoading}
+                        onClick={() => void handleConvergeCapabilities()}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {convergeLoading ? '启动中…' : '收敛选中能力'}
+                      </Button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              {capError ? (
+                <div
+                  data-testid="host-cap-error"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{capError}</span>
+                </div>
+              ) : null}
+
+              {capActionMessage ? (
+                <div
+                  data-testid="host-cap-message"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-info bg-info/10 px-3 py-2 text-xs text-info"
+                >
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{capActionMessage}</span>
+                </div>
+              ) : null}
+
+              {dryRunResult ? (
+                <div
+                  data-testid="host-cap-dry-run-result"
+                  className="mb-2.5 space-y-1 rounded-md border border-border bg-muted/30 p-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between font-medium">
+                    <span>dry_run 预检结果：{dryRunResult.capability_status}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {dryRunResult.needs_converge ? '需执行收敛' : '无需写入动作'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.values(dryRunResult.capability_outcomes ?? {}).map((item) => (
+                      <span
+                        key={item.capability_id}
+                        className={cn(
+                          'rounded px-1.5 py-0.5 font-mono text-[11px]',
+                          item.status === 'converged' || item.status === 'disabled_by_policy'
+                            ? STATUS_CHIP.success
+                            : item.status === 'blocked' || item.status === 'failed'
+                              ? STATUS_CHIP.destructive
+                              : STATUS_CHIP.warning,
+                        )}
+                      >
+                        {item.capability_id}: {item.error_code || item.status}
+                        {item.missing_items?.length
+                          ? ` [${item.missing_items.join(', ')}]`
+                          : ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {capabilityRows.length > 0 ? (
+                <div className="space-y-2.5">
+                  {capabilityRows.map((cap) => {
+                    const stageInfo = capabilityStageDisplay(cap);
+                    const isEditing = editingCapId === cap.capability_id;
+                    const isRollbackOpen = rollbackCapId === cap.capability_id;
+                    const reported = cap.reported || reportedCapSet.has(cap.capability_id);
+                    return (
+                      <div
+                        key={cap.capability_id}
+                        data-testid={`host-cap-card-${cap.capability_id}`}
+                        className="rounded-md border border-border bg-muted/20 p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-semibold text-foreground">
+                            {cap.capability_id}
+                          </span>
+                          <span className="text-muted-foreground">{cap.display_name}</span>
+                          <span className={cn('rounded-full px-1.5 py-0.5 text-[11px] font-medium', stageInfo.tone)}>
+                            {stageInfo.label}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full px-1.5 py-0.5 text-[11px]',
+                              reported ? STATUS_CHIP.success : STATUS_CHIP.muted,
+                            )}
+                          >
+                            {reported ? '心跳已上报' : '心跳未上报'}
+                          </span>
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                            策略: {TARGET_STATE_LABELS[cap.target_state] ?? cap.target_state}
+                            {cap.policy_version > 0 ? ` v${cap.policy_version}` : ''}
+                          </span>
+                          {isAdmin && !host.retired_at ? (
+                            <div className="ml-auto flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                data-testid={`host-cap-edit-${cap.capability_id}`}
+                                onClick={() =>
+                                  isEditing ? setEditingCapId(null) : openPolicyEditor(cap)
+                                }
+                                className="h-6 gap-1 px-2 text-[11px]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                {isEditing ? '收起策略' : '编辑策略'}
+                              </Button>
+                              {cap.rollback_available ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  data-testid={`host-cap-rollback-${cap.capability_id}`}
+                                  onClick={() =>
+                                    setRollbackCapId(isRollbackOpen ? null : cap.capability_id)
+                                  }
+                                  className="h-6 gap-1 px-2 text-[11px]"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  受控回退
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                          {cap.target_version ? (
+                            <span>
+                              目标版本：<code className="font-mono text-foreground">{cap.target_version}</code>
+                            </span>
+                          ) : null}
+                          {cap.capability_id === 'usb_net' && cap.allowed_usb_ports?.length ? (
+                            <span>
+                              白名单端口：
+                              <code className="font-mono text-foreground">
+                                {cap.allowed_usb_ports.join(', ')}
+                              </code>
+                            </span>
+                          ) : null}
+                          {cap.capability_id === 'usb_net' && cap.usbnet_max_devices != null ? (
+                            <span>
+                              上限：<code className="font-mono text-foreground">{cap.usbnet_max_devices}</code>
+                            </span>
+                          ) : null}
+                          {cap.confirmed_at ? (
+                            <span>
+                              确认于 {formatHeartbeatLabel(cap.confirmed_at)}
+                              {cap.confirmed_instance_id ? ` (${cap.confirmed_instance_id})` : ''}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {cap.capability_id === 'usb_net' &&
+                        cap.target_state === 'enabled' &&
+                        !cap.verify_pubkey_configured ? (
+                          <div className="mt-1.5 rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive-text">
+                            控制面供网验签公钥未配置（verify_pubkey_configured=false），收敛前需先在服务端配置 STP_USBNET_GRANT_SIGNING_KEY。
+                          </div>
+                        ) : null}
+
+                        {cap.missing_items.length > 0 ? (
+                          <div
+                            data-testid={`host-cap-missing-${cap.capability_id}`}
+                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-warning"
+                          >
+                            <span>缺项：</span>
+                            {cap.missing_items.map((item) => (
+                              <span
+                                key={item}
+                                className="rounded bg-warning/10 px-1.5 py-0.5 font-mono"
+                              >
+                                {item}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {cap.last_error ? (
+                          <div className="mt-1 break-words text-[11px] text-destructive-text">
+                            最近错误：{cap.last_error}
+                          </div>
+                        ) : null}
+
+                        {isEditing ? (
+                          <div
+                            data-testid={`host-cap-editor-${cap.capability_id}`}
+                            className="mt-2.5 space-y-2 rounded border border-border bg-card p-2.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-medium text-muted-foreground">
+                                目标状态：
+                              </span>
+                              {(['enabled', 'disabled', 'unconfigured'] as const).map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  data-testid={`host-cap-target-${cap.capability_id}-${st}`}
+                                  onClick={() => setEditTargetState(st)}
+                                  className={cn(
+                                    'rounded border px-2 py-0.5 text-[11px] transition-colors',
+                                    editTargetState === st
+                                      ? 'border-primary bg-primary/10 font-medium text-primary'
+                                      : 'border-border text-muted-foreground hover:bg-muted',
+                                  )}
+                                >
+                                  {TARGET_STATE_LABELS[st]}
+                                </button>
+                              ))}
+                            </div>
+
+                            {cap.capability_id === 'usb_net' ? (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <label className="space-y-1 text-[11px]">
+                                  <span className="text-muted-foreground">
+                                    允许 USB 端口（逗号分隔，如 1-1.2, 1-1.3）
+                                  </span>
+                                  <Input
+                                    data-testid="host-cap-usbnet-ports-input"
+                                    value={editUsbPorts}
+                                    onChange={(e) => setEditUsbPorts(e.target.value)}
+                                    placeholder="1-1.2, 1-1.3"
+                                    className="h-7 font-mono text-xs"
+                                  />
+                                </label>
+                                <label className="space-y-1 text-[11px]">
+                                  <span className="text-muted-foreground">
+                                    最大供网设备数（1–32）
+                                  </span>
+                                  <Input
+                                    type="number"
+                                    min={1}
+                                    max={32}
+                                    data-testid="host-cap-usbnet-max-devices-input"
+                                    value={editMaxDevices}
+                                    onChange={(e) => setEditMaxDevices(e.target.value)}
+                                    className="h-7 font-mono text-xs"
+                                  />
+                                </label>
+                                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
+                                  <span className="text-[11px] text-muted-foreground">出口白名单：</span>
+                                  {(['direct', 'vpn'] as const).map((egress) => {
+                                    const active = editEgresses.includes(egress);
+                                    return (
+                                      <button
+                                        key={egress}
+                                        type="button"
+                                        data-testid={`host-cap-egress-${egress}`}
+                                        onClick={() =>
+                                          setEditEgresses((prev) =>
+                                            prev.includes(egress)
+                                              ? prev.filter((item) => item !== egress)
+                                              : [...prev, egress],
+                                          )
+                                        }
+                                        className={cn(
+                                          'rounded border px-2 py-0.5 font-mono text-[11px]',
+                                          active
+                                            ? 'border-primary/40 bg-primary/10 text-primary'
+                                            : 'border-border text-muted-foreground',
+                                        )}
+                                      >
+                                        {egress}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {policyError ? (
+                              <div
+                                data-testid="host-cap-policy-error"
+                                className="text-[11px] text-destructive-text"
+                              >
+                                {policyError}
+                              </div>
+                            ) : null}
+
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setEditingCapId(null)}
+                                className="h-7 px-2 text-xs"
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                data-testid={`host-cap-save-${cap.capability_id}`}
+                                disabled={policySaving}
+                                onClick={() => void handleSavePolicy(cap.capability_id)}
+                                className="h-7 px-2.5 text-xs"
+                              >
+                                {policySaving ? '保存中…' : '保存策略'}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {isRollbackOpen ? (
+                          <div
+                            data-testid={`host-cap-rollback-confirm-box-${cap.capability_id}`}
+                            className="mt-2.5 space-y-2 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs"
+                          >
+                            <div className="font-medium text-warning">
+                              受控配置回退说明：仅回退远端配置，不改写 DB 策略 target_state；若需停止下次收敛请同步调整策略。
+                            </div>
+                            <Input
+                              data-testid={`host-cap-rollback-reason-${cap.capability_id}`}
+                              value={rollbackReason}
+                              onChange={(e) => setRollbackReason(e.target.value)}
+                              placeholder="回退原因（可选）"
+                              className="h-7 bg-card text-xs"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setRollbackCapId(null)}
+                                className="h-7 px-2 text-xs"
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="destructive"
+                                data-testid={`host-cap-rollback-submit-${cap.capability_id}`}
+                                disabled={rollbackLoading}
+                                onClick={() => void handleConfirmRollback(cap.capability_id)}
+                                className="h-7 px-2.5 text-xs"
+                              >
+                                {rollbackLoading ? '回退中…' : '确认受控回退'}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">暂无能力前置数据</p>
+              )}
+
+              {activeCapConsoleId ? (
+                <div
+                  data-testid="host-cap-run-console"
+                  className="mt-3 rounded-md border border-border p-2"
+                >
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span className="font-mono">RunConsole: {activeCapConsoleId}</span>
+                  </div>
+                  <LiveConsole
+                    consoleRunId={activeCapConsoleId}
+                    height="220px"
+                    onStatusChange={(st) => {
+                      if (st === 'SUCCESS' || st === 'FAILED' || st === 'CANCELED') {
+                        void loadCapabilities(host.id);
+                        onCapabilitiesUpdated?.(host.id);
+                      }
+                    }}
+                  />
+                </div>
+              ) : null}
+            </section>
+
+            {/* 6. 脚本在位（抽屉打开时按需懒加载 + 链往 /script-management） */}
             {hasScriptPresenceLoader ? (
               <section
                 data-testid={`host-script-presence-${host.id}`}
