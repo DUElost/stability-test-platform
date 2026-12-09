@@ -1954,35 +1954,54 @@ def _build_source_job_terminal_info(
             if "lease_lost" in entry_reason:
                 info["lease_lost"] = True
 
+    prior_reasons: list[str] = []
     for audit in audit_rows:
         action = str(getattr(audit, "action", "") or "")
         details = getattr(audit, "details", None)
         details_map = details if isinstance(details, Mapping) else {}
         from_status = str(details_map.get("from_status") or "").strip().upper()
         to_status = str(details_map.get("to_status") or "").strip().upper()
-        if action in (
-            "job_running_timeout",
-            "patrol_stall_detected",
-            "step_trace_stall_detected",
-        ) or from_status == "UNKNOWN" or to_status == "UNKNOWN":
+        recovered_flag = details_map.get("recovered_from_unknown") is True
+        if (
+            action
+            in (
+                "job_running_timeout",
+                "patrol_stall_detected",
+                "step_trace_stall_detected",
+            )
+            or from_status == "UNKNOWN"
+            or to_status == "UNKNOWN"
+            or recovered_flag
+        ):
             info["unknown_recovered"] = True
-            if from_status == "UNKNOWN" and "previous_status" not in info:
+            if (from_status == "UNKNOWN" or recovered_flag) and "previous_status" not in info:
                 info["previous_status"] = "UNKNOWN"
+        prior_reason = str(details_map.get("prior_status_reason") or "").strip()
+        if prior_reason:
+            prior_reasons.append(prior_reason.lower())
 
-    reason_lower = str(info.get("reason") or "").lower()
+    reason_candidates = [str(info.get("reason") or "").lower(), *prior_reasons]
     err_lower = str(info.get("error_message") or "").lower()
-    if (
-        "unknown" in reason_lower
-        or reason_lower in {"late_completion_recovery", "host_heartbeat_timeout", "lease_expired"}
+    if any(
+        "unknown" in r
+        or r in {"late_completion_recovery", "host_heartbeat_timeout", "lease_expired"}
+        for r in reason_candidates
     ):
         info["unknown_recovered"] = True
         info.setdefault("previous_status", "UNKNOWN")
-    if "lease_lost" in reason_lower or err_lower == "device_lease_not_held" or reason_lower == "device_lease_not_held":
+    if (
+        any("lease_lost" in r or r == "device_lease_not_held" for r in reason_candidates)
+        or "lease_lost" in err_lower
+        or err_lower == "device_lease_not_held"
+    ):
         info["lease_lost"] = True
     if (
-        "graceful_shutdown" in reason_lower
+        any(
+            "graceful_shutdown" in r
+            or r in {"shutdown_atomic_unverified", "shutdown_disarm_window_elapsed"}
+            for r in reason_candidates
+        )
         or "graceful_shutdown" in err_lower
-        or reason_lower in {"shutdown_atomic_unverified", "shutdown_disarm_window_elapsed"}
         or err_lower in {"shutdown_atomic_unverified", "shutdown_disarm_window_elapsed"}
     ):
         info["graceful_shutdown"] = True

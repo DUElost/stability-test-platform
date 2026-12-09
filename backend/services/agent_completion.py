@@ -498,6 +498,9 @@ async def complete_agent_job(
         await db.rollback()
         return {"job_id": job_id, "status": current_status, "idempotent": True}
     else:
+        initial_status = job.status
+        prior_status_reason = str(getattr(job, "status_reason", None) or "").strip() or None
+        recovered_from_unknown = False
         valid_lease = None
         if job.status == JobStatus.UNKNOWN.value:
             # Explicit late-terminal reconciliation: a matching grace-held
@@ -536,6 +539,7 @@ async def complete_agent_job(
                 JobStateMachine.transition(
                     job, JobStatus.RUNNING, "late_completion_recovery",
                 )
+                recovered_from_unknown = True
                 valid_lease = candidate
         if valid_lease is None:
             valid_lease = await get_valid_runtime_lease(
@@ -659,6 +663,16 @@ async def complete_agent_job(
             "lease_converted_to_debt": bool(lease_outcome.converted_to_debt),
             "open_debt_count": lease_outcome.open_debt_count,
         }
+        prior_reason_lower = prior_status_reason.lower() if prior_status_reason else ""
+        if (
+            recovered_from_unknown
+            or initial_status == JobStatus.UNKNOWN.value
+            or "unknown" in prior_reason_lower
+            or prior_reason_lower == "late_completion_recovery"
+        ):
+            audit_details["recovered_from_unknown"] = True
+        if prior_status_reason:
+            audit_details["prior_status_reason"] = prior_status_reason
         if flash_integrity_skip_reason:
             # C15.2：空/未核验 evidence 不得清偿 flash_integrity；原因写入审计可见。
             audit_details["flash_integrity_close_skipped"] = flash_integrity_skip_reason

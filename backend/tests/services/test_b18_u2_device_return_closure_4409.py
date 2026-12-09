@@ -40,7 +40,8 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
 IS_PG = TEST_DATABASE_URL.startswith("postgresql")
 pytestmark = pytest.mark.skipif(not IS_PG, reason="B18 U2 closure tests require PostgreSQL")
 
-_NOW = datetime.now(timezone.utc)
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _ensure_open_source_index(db) -> None:
@@ -65,15 +66,16 @@ def _seed_host_device_plan(
     model: str = "Z2581",
 ) -> tuple[Host, Device, Plan]:
     _ensure_open_source_index(db)
+    now = _utc_now()
     suffix = uuid4().hex[:8]
     host = Host(
         id=f"b18u2-{suffix}",
         hostname=f"b18u2-{suffix}",
         status=HostStatus.ONLINE.value,
-        last_heartbeat=_NOW,
+        last_heartbeat=now,
         boot_id=f"boot-{suffix}",
         last_agent_instance_id=f"agent-b18u2-{suffix}",
-        created_at=_NOW,
+        created_at=now,
     )
     device = Device(
         serial=f"B18U2-{suffix}",
@@ -82,8 +84,8 @@ def _seed_host_device_plan(
         model=model,
         status="ONLINE",
         tags=[],
-        created_at=_NOW,
-        last_seen=_NOW,
+        created_at=now,
+        last_seen=now,
         lease_generation=1,
     )
     plan = Plan(name=f"b18u2-{suffix}", description="b18u2", created_by="test")
@@ -106,7 +108,10 @@ def _seed_job_and_lease(
     finishing_guard: dict | None = None,
     negotiated_capabilities: dict | None = None,
     with_lease: bool = True,
+    ended_at: datetime | None = None,
+    lease_expires_at: datetime | None = None,
 ) -> tuple[PlanRun, JobInstance, DeviceLease | None]:
+    now = _utc_now()
     run = PlanRun(
         plan_id=plan.id,
         status="RUNNING",
@@ -120,6 +125,11 @@ def _seed_job_and_lease(
     )
     db.add(run)
     db.flush()
+    resolved_ended_at = (
+        ended_at
+        if ended_at is not None
+        else (now if status in ("COMPLETED", "FAILED", "ABORTED") else None)
+    )
     job = JobInstance(
         plan_run_id=run.id,
         plan_id=plan.id,
@@ -128,8 +138,8 @@ def _seed_job_and_lease(
         status=status,
         status_reason=status_reason,
         pipeline_def=pipeline_def or {"lifecycle": {"init": [], "teardown": []}},
-        started_at=_NOW - timedelta(minutes=5),
-        ended_at=_NOW if status in ("COMPLETED", "FAILED", "ABORTED") else None,
+        started_at=now - timedelta(minutes=5),
+        ended_at=resolved_ended_at,
         disarm_results=disarm_results,
         finishing_guard=finishing_guard,
         negotiated_capabilities=negotiated_capabilities,
@@ -148,9 +158,9 @@ def _seed_job_and_lease(
             fencing_token=f"{device.id}:{gen}",
             lease_generation=gen,
             agent_instance_id=f"agent-{host.id}",
-            acquired_at=_NOW,
-            renewed_at=_NOW,
-            expires_at=_NOW + timedelta(hours=1),
+            acquired_at=now,
+            renewed_at=now,
+            expires_at=lease_expires_at if lease_expires_at is not None else now + timedelta(hours=1),
         )
         db.add(lease)
         db.flush()
@@ -177,7 +187,7 @@ def test_all_obligation_families_override_closure_and_return_state_consistency(
         source_fencing_token=f"{device.id}:1",
         cause="atomic_pre_register" if family == FLASH_INTEGRITY_FAMILY else "incomplete",
         evidence={"test": True},
-        now=_NOW,
+        now=_utc_now(),
     )
     # 模拟真实终态释放或直接核对欠账转换：建 MAINTENANCE 欠账租约并重算 return_state
     lease = (
@@ -185,9 +195,9 @@ def test_all_obligation_families_override_closure_and_return_state_consistency(
         .filter_by(device_id=device.id, status=LeaseStatus.ACTIVE.value)
         .one()
     )
-    dr._convert_active_job_to_debt_lease_sync(db_session, device, lease, now=_NOW)
+    dr._convert_active_job_to_debt_lease_sync(db_session, device, lease, now=_utc_now())
     dr._recompute_return_state_from_open_debts(
-        device, dr._open_debts_sync(db_session, device.id), now=_NOW
+        device, dr._open_debts_sync(db_session, device.id), now=_utc_now()
     )
     db_session.commit()
 
@@ -277,7 +287,7 @@ def test_upsert_open_debt_rejects_unregistered_family_fail_closed(db_session):
             source_fencing_token=None,
             cause="test",
             evidence=None,
-            now=_NOW,
+            now=_utc_now(),
         )
 
 
@@ -296,7 +306,7 @@ async def test_upsert_open_debt_async_rejects_unregistered_family_fail_closed(db
                 source_fencing_token=None,
                 cause="test",
                 evidence=None,
-                now=_NOW,
+                now=_utc_now(),
             )
 
 
@@ -351,7 +361,7 @@ def test_c15_2_atomic_completion_clears_flash_integrity_debt_and_ghost_return_st
         source_fencing_token=lease.fencing_token,
         cause="atomic_pre_register",
         evidence={"request_id": "req-c152"},
-        now=_NOW,
+        now=_utc_now(),
     )
     device.return_state = {FLASH_INTEGRITY_FAMILY: {"state": "debt", "source": "job", "job_id": job.id}}
     db_session.commit()
@@ -404,7 +414,7 @@ def test_recompute_return_state_clears_ghost_debt_when_no_open_rows(db_session):
         FLASH_INTEGRITY_FAMILY: {"state": "debt", "source": "job"},
         "power-cycle": {"state": "debt", "source": "stock"},
     }
-    dr._recompute_return_state_from_open_debts(device, [], now=_NOW)
+    dr._recompute_return_state_from_open_debts(device, [], now=_utc_now())
     assert FLASH_INTEGRITY_FAMILY not in device.return_state
     assert device.return_state["power-cycle"]["state"] == "unverified"
 
@@ -435,7 +445,7 @@ def test_cancel_pre_registration_scopes_to_source_job_id_and_preserves_prior_deb
         source_fencing_token=f"{device.id}:1",
         cause="atomic_pre_register",
         evidence={"request_id": "req-job1"},
-        now=_NOW - timedelta(minutes=10),
+        now=_utc_now() - timedelta(minutes=10),
     )
     device.return_state = {FLASH_INTEGRITY_FAMILY: {"state": "debt", "source": "job", "job_id": job1.id}}
 
@@ -467,7 +477,7 @@ def test_cancel_pre_registration_scopes_to_source_job_id_and_preserves_prior_deb
         source_fencing_token=lease2.fencing_token,
         cause="atomic_pre_register",
         evidence={"request_id": "req-job2"},
-        now=_NOW,
+        now=_utc_now(),
     )
     db_session.commit()
 
@@ -684,7 +694,7 @@ def test_heartbeat_filters_none_mode_and_retains_disarm_only_unverified(db_sessi
     host, device, plan = _seed_host_device_plan(db_session, platform="UNISOC", model="Z2581")
     _run, job, lease = _seed_job_and_lease(db_session, host=host, device=device, plan=plan)
     assert lease is not None
-    debt_lease = dr._convert_active_job_to_debt_lease_sync(db_session, device, lease, now=_NOW)
+    debt_lease = dr._convert_active_job_to_debt_lease_sync(db_session, device, lease, now=_utc_now())
     for fam in (FLASH_INTEGRITY_FAMILY, "monkey", "gpu", "power-cycle"):
         dr._upsert_open_debt_sync(
             db_session,
@@ -695,7 +705,7 @@ def test_heartbeat_filters_none_mode_and_retains_disarm_only_unverified(db_sessi
             source_fencing_token=debt_lease.fencing_token,
             cause="incomplete",
             evidence={},
-            now=_NOW,
+            now=_utc_now(),
         )
     db_session.commit()
 
@@ -707,7 +717,7 @@ def test_heartbeat_filters_none_mode_and_retains_disarm_only_unverified(db_sessi
     host2, dev2, plan2 = _seed_host_device_plan(db_session, platform="UNISOC", model="Z2581")
     _run2, job2, lease2 = _seed_job_and_lease(db_session, host=host2, device=dev2, plan=plan2)
     assert lease2 is not None
-    debt_lease2 = dr._convert_active_job_to_debt_lease_sync(db_session, dev2, lease2, now=_NOW)
+    debt_lease2 = dr._convert_active_job_to_debt_lease_sync(db_session, dev2, lease2, now=_utc_now())
     for fam in (FLASH_INTEGRITY_FAMILY, "monkey"):
         dr._upsert_open_debt_sync(
             db_session,
@@ -718,7 +728,7 @@ def test_heartbeat_filters_none_mode_and_retains_disarm_only_unverified(db_sessi
             source_fencing_token=debt_lease2.fencing_token,
             cause="incomplete",
             evidence={},
-            now=_NOW,
+            now=_utc_now(),
         )
     db_session.commit()
     assert dr.open_debts_for_host_sync(db_session, host2.id) == []
@@ -743,14 +753,14 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
         source_fencing_token=None,
         cause="not_executed",
         evidence={},
-        now=_NOW,
+        now=_utc_now(),
     )
 
     # 多种真实中断信号的 flash_integrity 来源 Job：force_abort / unknown_recovery / lease_lost / graceful_shutdown / clean FAILED
     cases = [
         (
             "force_abort",
-            {"status": JobStatus.ABORTED.value, "run_context": {"abort_requested": {"at": _NOW.isoformat(), "force": True}}},
+            {"status": JobStatus.ABORTED.value, "run_context": {"abort_requested": {"at": _utc_now().isoformat(), "force": True}}},
             "force_abort",
         ),
         (
@@ -787,7 +797,7 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
             source_fencing_token=None,
             cause="atomic_pre_register",
             evidence={},
-            now=_NOW,
+            now=_utc_now(),
         )
         created_devices.append((d.id, expected_blocker))
 
@@ -809,7 +819,7 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
             status="FAILED",
             event_type="RUN_COMPLETE",
             error_message="device_lease_not_held",
-            original_ts=_NOW,
+            original_ts=_utc_now(),
         )
     )
     dr._upsert_open_debt_sync(
@@ -821,7 +831,7 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
         source_fencing_token=None,
         cause="atomic_pre_register",
         evidence={},
-        now=_NOW,
+        now=_utc_now(),
     )
     created_devices.append((dev_trace.id, "lease_lost"))
 
@@ -837,7 +847,7 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
         source_fencing_token=None,
         cause="not_executed",
         evidence={},
-        now=_NOW,
+        now=_utc_now(),
     )
     db_session.commit()
 
@@ -904,3 +914,212 @@ def test_return_debts_api_and_gauges_preserve_source_job_terminal_signals(
         )._value.get()
         == 0
     )
+
+
+def test_complete_endpoint_preserves_unknown_late_recovery_signal_after_failed(
+    client, db_session, auth_headers, monkeypatch
+):
+    """B18-U2 R1 阻塞 #2 (a): UNKNOWN(lease_expired) + 过期 ACTIVE 租约经真实 /complete FAILED 后保留 unknown_recovery。"""
+    from backend.core import metrics as metrics_mod
+
+    monkeypatch.setattr(agent_completion.PlanAggregator, "on_job_terminal", AsyncMock())
+    monkeypatch.setattr(agent_completion, "broadcast_run_job_update", AsyncMock())
+    monkeypatch.setattr(task_queue, "get_queue", lambda: SimpleNamespace(enqueue=AsyncMock()))
+
+    now = _utc_now()
+    host, device, plan = _seed_host_device_plan(db_session, platform="MTK", model="MLD_LX3")
+    _run, job, lease = _seed_job_and_lease(
+        db_session,
+        host=host,
+        device=device,
+        plan=plan,
+        status=JobStatus.UNKNOWN.value,
+        status_reason="lease_expired",
+        ended_at=now - timedelta(seconds=30),
+        lease_expires_at=now - timedelta(seconds=30),
+    )
+    assert lease is not None
+    dr._upsert_open_debt_sync(
+        db_session,
+        device_id=device.id,
+        family=FLASH_INTEGRITY_FAMILY,
+        source_kind="job",
+        source_job_id=job.id,
+        source_fencing_token=lease.fencing_token,
+        cause="atomic_pre_register",
+        evidence={"request_id": "req-unknown-late"},
+        now=now,
+    )
+    db_session.commit()
+
+    resp = client.post(
+        f"/api/v1/agent/jobs/{job.id}/complete",
+        json={
+            "update": {
+                "status": "FAILED",
+                "exit_code": 1,
+                "error_message": "script_exit_1",
+            },
+            "fencing_token": lease.fencing_token,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    db_session.expire_all()
+    refreshed_job = db_session.get(JobInstance, job.id)
+    assert refreshed_job is not None
+    assert refreshed_job.status == JobStatus.FAILED.value
+    assert refreshed_job.status_reason == "script_exit_1"
+
+    audit = (
+        db_session.query(AuditLog)
+        .filter_by(action="job_terminalized", resource_id=str(job.id))
+        .order_by(AuditLog.id.desc())
+        .first()
+    )
+    assert audit is not None
+    assert audit.details.get("recovered_from_unknown") is True
+    assert audit.details.get("prior_status_reason") == "lease_expired"
+
+    resp_debts = client.get(f"/api/v1/devices/{device.id}/return-debts", headers=auth_headers)
+    assert resp_debts.status_code == 200, resp_debts.text
+    rows = resp_debts.json()["data"]
+    assert len(rows) == 1
+    assert rows[0]["discharge_capability"] == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+    assert rows[0]["discharge_blocker_reason"] == "unknown_recovery"
+
+    dr.refresh_device_return_debt_gauges(db_session)
+    assert (
+        metrics_mod.device_return_debt_stalled.labels(
+            family=FLASH_INTEGRITY_FAMILY, reason="unknown_recovery"
+        )._value.get()
+        >= 1
+    )
+
+
+def test_complete_endpoint_preserves_recovery_resume_unknown_signal_after_failed(
+    client, db_session, auth_headers, monkeypatch
+):
+    """B18-U2 R1 阻塞 #2 (b): RUNNING(recovery_resume_unknown) 经真实 /complete FAILED 后保留 unknown_recovery。"""
+    from backend.core import metrics as metrics_mod
+
+    monkeypatch.setattr(agent_completion.PlanAggregator, "on_job_terminal", AsyncMock())
+    monkeypatch.setattr(agent_completion, "broadcast_run_job_update", AsyncMock())
+    monkeypatch.setattr(task_queue, "get_queue", lambda: SimpleNamespace(enqueue=AsyncMock()))
+
+    now = _utc_now()
+    host, device, plan = _seed_host_device_plan(db_session, platform="MTK", model="MLD_LX3")
+    _run, job, lease = _seed_job_and_lease(
+        db_session,
+        host=host,
+        device=device,
+        plan=plan,
+        status=JobStatus.RUNNING.value,
+        status_reason="recovery_resume_unknown",
+    )
+    assert lease is not None
+    dr._upsert_open_debt_sync(
+        db_session,
+        device_id=device.id,
+        family=FLASH_INTEGRITY_FAMILY,
+        source_kind="job",
+        source_job_id=job.id,
+        source_fencing_token=lease.fencing_token,
+        cause="atomic_pre_register",
+        evidence={"request_id": "req-resume-unknown"},
+        now=now,
+    )
+    db_session.commit()
+
+    resp = client.post(
+        f"/api/v1/agent/jobs/{job.id}/complete",
+        json={
+            "update": {
+                "status": "FAILED",
+                "exit_code": 1,
+                "error_message": "script_exit_1",
+            },
+            "fencing_token": lease.fencing_token,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    db_session.expire_all()
+    refreshed_job = db_session.get(JobInstance, job.id)
+    assert refreshed_job is not None
+    assert refreshed_job.status == JobStatus.FAILED.value
+    assert refreshed_job.status_reason == "script_exit_1"
+
+    audit = (
+        db_session.query(AuditLog)
+        .filter_by(action="job_terminalized", resource_id=str(job.id))
+        .order_by(AuditLog.id.desc())
+        .first()
+    )
+    assert audit is not None
+    assert audit.details.get("recovered_from_unknown") is True
+    assert audit.details.get("prior_status_reason") == "recovery_resume_unknown"
+
+    resp_debts = client.get(f"/api/v1/devices/{device.id}/return-debts", headers=auth_headers)
+    assert resp_debts.status_code == 200, resp_debts.text
+    rows = resp_debts.json()["data"]
+    assert len(rows) == 1
+    assert rows[0]["discharge_capability"] == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+    assert rows[0]["discharge_blocker_reason"] == "unknown_recovery"
+
+    dr.refresh_device_return_debt_gauges(db_session)
+    assert (
+        metrics_mod.device_return_debt_stalled.labels(
+            family=FLASH_INTEGRITY_FAMILY, reason="unknown_recovery"
+        )._value.get()
+        >= 1
+    )
+
+
+def test_step_trace_error_message_with_lease_lost_substring_classified_as_lease_lost(
+    client, db_session, auth_headers
+):
+    """B18-U2 R1 观察 #3: StepTrace RUN_COMPLETE error_message 含 device_lease_lost/not_executed:lease_lost 识别为 lease_lost。"""
+    now = _utc_now()
+    for err_msg in ("device_lease_lost", "not_executed:lease_lost"):
+        host, device, plan = _seed_host_device_plan(db_session, platform="MTK", model="MLD_LX3")
+        _run, job, _ = _seed_job_and_lease(
+            db_session,
+            host=host,
+            device=device,
+            plan=plan,
+            status=JobStatus.FAILED.value,
+            status_reason="script_exit_1",
+            with_lease=False,
+        )
+        db_session.add(
+            StepTrace(
+                job_id=job.id,
+                step_id="__job__",
+                stage="post_process",
+                status="FAILED",
+                event_type="RUN_COMPLETE",
+                error_message=err_msg,
+                original_ts=now,
+            )
+        )
+        dr._upsert_open_debt_sync(
+            db_session,
+            device_id=device.id,
+            family=FLASH_INTEGRITY_FAMILY,
+            source_kind="job",
+            source_job_id=job.id,
+            source_fencing_token=None,
+            cause="atomic_pre_register",
+            evidence={},
+            now=now,
+        )
+        db_session.commit()
+
+        resp = client.get(f"/api/v1/devices/{device.id}/return-debts", headers=auth_headers)
+        assert resp.status_code == 200, resp.text
+        rows = resp.json()["data"]
+        assert len(rows) == 1
+        assert rows[0]["discharge_capability"] == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+        assert rows[0]["discharge_blocker_reason"] == "lease_lost"
+
