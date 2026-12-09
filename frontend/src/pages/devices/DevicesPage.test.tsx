@@ -2,7 +2,7 @@ import { render, screen, waitFor, within, fireEvent } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { deviceKeys } from '@/utils/api/queryKeys';
 import type {
   DeviceFacets,
@@ -29,6 +29,8 @@ const mockRetireBatch = vi.fn();
 const mockUnretireDevice = vi.fn();
 const mockReturnDebts = vi.fn();
 const mockReturnOverride = vi.fn();
+const mockRecentRuns = vi.fn();
+const mockActiveByDevice = vi.fn();
 const mockUseAuthSession = vi.fn(() => ({ data: { role: 'admin' } }));
 
 vi.mock('@/utils/api', async (importOriginal) => {
@@ -62,6 +64,11 @@ vi.mock('@/utils/api', async (importOriginal) => {
         unretire: (...args: unknown[]) => mockUnretireDevice(...args),
         returnDebts: (...args: unknown[]) => mockReturnDebts(...args),
         returnOverride: (...args: unknown[]) => mockReturnOverride(...args),
+        recentRuns: (...args: unknown[]) => mockRecentRuns(...args),
+      },
+      jobs: {
+        ...actual.api.jobs,
+        activeByDevice: (...args: unknown[]) => mockActiveByDevice(...args),
       },
     },
   };
@@ -277,6 +284,12 @@ describe('DevicesPage', () => {
       ],
     });
     mockReturnDebts.mockResolvedValue([]);
+    mockActiveByDevice.mockResolvedValue([]);
+    mockRecentRuns.mockImplementation(async (deviceId: number) => ({
+      device_id: deviceId,
+      serial: `DEV-${deviceId}`,
+      runs: [],
+    }));
     mockReturnOverride.mockResolvedValue({
       device_id: 1,
       families: ['power-cycle'],
@@ -863,6 +876,7 @@ describe('DevicesPage', () => {
     expect(screen.getByTestId('device-usbnet-indicator-1')).toHaveTextContent('USB 供网');
 
     fireEvent.click(screen.getByLabelText('选择设备 TEST-SERIAL'));
+    await user.click(await screen.findByTestId('device-bulk-more'));
     await user.click(await screen.findByTestId('device-bulk-usbnet-enable'));
 
     await waitFor(() => {
@@ -890,6 +904,7 @@ describe('DevicesPage', () => {
         },
       ],
     });
+    await user.click(await screen.findByTestId('device-bulk-more'));
     await user.click(await screen.findByTestId('device-bulk-usbnet-disable'));
     await waitFor(() => {
       expect(mockBulkUsbNet).toHaveBeenLastCalledWith([1], 'disable');
@@ -1500,5 +1515,140 @@ describe('DevicesPage — 按 PlanRun 筛选设备', () => {
       expect(screen.getByText('TST-01')).toBeInTheDocument();
       expect(screen.getByText('TST-02')).toBeInTheDocument();
     });
+  });
+});
+
+function PlanExecuteLocationEcho() {
+  const { pathname, search } = useLocation();
+  return <div data-testid="plan-execute-location">{`${pathname}${search}`}</div>;
+}
+
+describe('DevicesPage — B19 W2-U2 批量发起测试与抽屉懒加载任务动态', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUseAuthSession.mockReturnValue({ data: { role: 'user' } });
+    mockProjectsList.mockResolvedValue([]);
+    mockReturnDebts.mockResolvedValue([]);
+    mockActiveByDevice.mockResolvedValue([]);
+    mockRecentRuns.mockImplementation(async (deviceId: number) => ({
+      device_id: deviceId,
+      serial: `DEV-${deviceId}`,
+      runs: [],
+    }));
+  });
+
+  it('首屏不预拉 jobs/active-by-device 与 devices/{id}/runs；点行打开抽屉才懒加载', async () => {
+    const user = userEvent.setup();
+    setServerDevices([
+      {
+        id: 11,
+        serial: 'LAZY-DEV-11',
+        model: 'M1',
+        host_id: 'h1',
+        host_name: 'Host-1',
+        status: 'ONLINE',
+        project_key: 'proj-a',
+        tags: [],
+        last_seen: '2026-12-09T09:00:00Z',
+      },
+    ]);
+    const DevicesPage = (await import('./DevicesPage')).default;
+    render(<DevicesPage />, { wrapper: createWrapper(['/devices']) });
+
+    await waitFor(() => expect(screen.getByText('LAZY-DEV-11')).toBeInTheDocument());
+    expect(mockActiveByDevice).not.toHaveBeenCalled();
+    expect(mockRecentRuns).not.toHaveBeenCalled();
+
+    await user.click(screen.getByText('LAZY-DEV-11'));
+    await waitFor(() => {
+      expect(screen.getByTestId('fleet-device-drawer')).toBeInTheDocument();
+      expect(mockActiveByDevice).toHaveBeenCalledTimes(1);
+      expect(mockRecentRuns).toHaveBeenCalledWith(11, 5);
+    });
+  });
+
+  it('勾选单项目设备点「发起测试」透传 ?devices=&project=；混项目勾选省略 project', async () => {
+    const user = userEvent.setup();
+    setServerDevices([
+      {
+        id: 1,
+        serial: 'PROJ-A-01',
+        model: 'M1',
+        host_id: 'h1',
+        host_name: 'Host-1',
+        status: 'ONLINE',
+        project_key: 'proj-a',
+        tags: [],
+        last_seen: '2026-12-09T09:00:00Z',
+      },
+      {
+        id: 2,
+        serial: 'PROJ-A-02',
+        model: 'M1',
+        host_id: 'h1',
+        host_name: 'Host-1',
+        status: 'ONLINE',
+        project_key: 'proj-a',
+        tags: [],
+        last_seen: '2026-12-09T09:00:00Z',
+      },
+      {
+        id: 3,
+        serial: 'PROJ-B-03',
+        model: 'M2',
+        host_id: 'h2',
+        host_name: 'Host-2',
+        status: 'ONLINE',
+        project_key: 'proj-b',
+        tags: [],
+        last_seen: '2026-12-09T09:00:00Z',
+      },
+    ]);
+    const DevicesPage = (await import('./DevicesPage')).default;
+
+    // 场景 1：单项目勾选（普通用户也可用）
+    const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const firstRender = render(
+      <MemoryRouter initialEntries={['/devices']}>
+        <QueryClientProvider client={qc1}>
+          <Routes>
+            <Route path="/devices" element={<DevicesPage />} />
+            <Route path="/execution/plan-execute" element={<PlanExecuteLocationEcho />} />
+          </Routes>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('PROJ-A-01')).toBeInTheDocument());
+    fireEvent.click(screen.getByLabelText('选择设备 PROJ-A-01'));
+    fireEvent.click(screen.getByLabelText('选择设备 PROJ-A-02'));
+    await user.click(await screen.findByTestId('device-bulk-launch-test'));
+
+    expect(await screen.findByTestId('plan-execute-location')).toHaveTextContent(
+      '/execution/plan-execute?devices=1%2C2&project=proj-a',
+    );
+    firstRender.unmount();
+
+    // 场景 2：跨项目混选不透传 project
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <MemoryRouter initialEntries={['/devices']}>
+        <QueryClientProvider client={qc2}>
+          <Routes>
+            <Route path="/devices" element={<DevicesPage />} />
+            <Route path="/execution/plan-execute" element={<PlanExecuteLocationEcho />} />
+          </Routes>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('PROJ-A-01')).toBeInTheDocument());
+    fireEvent.click(screen.getByLabelText('选择设备 PROJ-A-01'));
+    fireEvent.click(screen.getByLabelText('选择设备 PROJ-B-03'));
+    await user.click(await screen.findByTestId('device-bulk-launch-test'));
+
+    expect(await screen.findByTestId('plan-execute-location')).toHaveTextContent(
+      '/execution/plan-execute?devices=1%2C3',
+    );
   });
 });
