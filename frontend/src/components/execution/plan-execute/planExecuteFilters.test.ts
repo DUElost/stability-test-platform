@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  UNMAPPED_PROJECT_FILTER,
   buildActiveFilterChips,
   clearActiveFilterChip,
   hasFilterQueryParams,
@@ -10,11 +11,12 @@ import {
 describe('planExecuteFilters', () => {
   it('parses and writes filter query params round-trip', () => {
     const input = new URLSearchParams(
-      'plan=7&devices=1,2&view=table&q=ABC&version=V104&model=ELA&product=MLD-NX3&host=h1&tags=回归,pool&ready=1',
+      'plan=7&devices=1,2&view=table&q=ABC&project=P525&version=V104&model=ELA&product=MLD-NX3&host=h1&tags=回归,pool&ready=1',
     );
     const parsed = parsePlanExecuteFilterParams(input);
     expect(parsed).toEqual({
       q: 'ABC',
+      project: 'P525',
       version: 'V104',
       model: 'ELA',
       product: 'MLD-NX3',
@@ -31,6 +33,7 @@ describe('planExecuteFilters', () => {
     expect(written.get('plan')).toBe('7');
     expect(written.get('devices')).toBe('1,2');
     expect(written.get('q')).toBe('ABC');
+    expect(written.get('project')).toBe('P525');
     expect(written.get('version')).toBe('V104');
     expect(written.get('model')).toBe('ELA');
     expect(written.get('product')).toBe('MLD-NX3');
@@ -94,10 +97,22 @@ describe('planExecuteFilters', () => {
       view: 'matrix' as const,
     };
     expect(clearActiveFilterChip({ ...base, product: 'MLD-NX3' }, 'product').product).toBe('all');
+    expect(clearActiveFilterChip({ ...base, project: 'P525' }, 'project').project).toBe('all');
     expect(clearActiveFilterChip(base, 'q').q).toBe('');
     expect(clearActiveFilterChip(base, 'version').version).toBe('all');
     expect(clearActiveFilterChip(base, 'host').host).toBe('all');
     expect(clearActiveFilterChip(base, 'ready').readyOnly).toBe(false);
     expect(clearActiveFilterChip(base, 'tag:回归').tags).toEqual(['pool']);
+
+    const unmappedChips = buildActiveFilterChips({
+      q: '',
+      project: UNMAPPED_PROJECT_FILTER,
+      version: 'all',
+      model: 'all',
+      host: 'all',
+      tags: [],
+      readyOnly: false,
+    });
+    expect(unmappedChips).toEqual([{ id: 'project', label: '项目:未归属' }]);
   });
 });

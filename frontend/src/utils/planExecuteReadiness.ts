@@ -7,6 +7,9 @@ export interface ReadinessDevice {
   model?: string | null;
   product?: string | null;
   host_id?: string | number | null;
+  /** ADR-0029 / ADR-0067：归属项目 key 与归属来源（用于按项目选机与预设预检） */
+  project_key?: string | null;
+  attribution_source?: 'mapped' | 'unmapped' | null;
   status: string;
   adb_connected?: boolean | null;
   adb_state?: string | null;

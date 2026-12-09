@@ -25,11 +25,16 @@ import {
 } from './networkPoolRequirements';
 import { SerialConflictBanner } from './SerialConflictBanner';
 import type { DuplicateMatch } from './planExecuteDuplicate';
+import type { SelectionProjectAttributionSummary } from './planExecutePlanOptions';
 import { RecentPlanRunsInline } from './RecentPlanRunsInline';
 import type { WallClockEstimate } from './planExecuteWallClock';
 
 interface DispatchCockpitProps {
   planName: string;
+  planProjectKey?: string | null;
+  planSpecialtyLabel?: string | null;
+  planContractWarningsCount?: number;
+  attributionSummary?: SelectionProjectAttributionSummary | null;
   executableStepCount: number;
   devices: ReadinessDevice[];
   capacityRows: CapacityPlanRow[];
@@ -63,6 +68,10 @@ interface DispatchCockpitProps {
 
 export function DispatchCockpit({
   planName,
+  planProjectKey,
+  planSpecialtyLabel,
+  planContractWarningsCount = 0,
+  attributionSummary,
   executableStepCount,
   devices,
   capacityRows,
@@ -175,6 +184,39 @@ export function DispatchCockpit({
           profile={preview?.project_log_profile ?? projection?.project_log_profile ?? null}
         />
 
+        {!preview && attributionSummary ? (
+          <div
+            data-testid="dispatch-prepreview-attribution"
+            data-outcome={attributionSummary.outcome}
+            className={cn(
+              'rounded-lg px-3 py-2 text-xs',
+              attributionSummary.outcome === 'device_derived_ready' ||
+                attributionSummary.outcome === 'plan_bound_match'
+                ? ALERT_BOX.info
+                : ALERT_BOX.warning,
+            )}
+          >
+            <div className="font-semibold">
+              {attributionSummary.outcome === 'device_derived_ready'
+                ? `待预览推导：通用方案 + 单项目设备（${attributionSummary.derivedProjectKey}）`
+                : attributionSummary.outcome === 'plan_bound_match'
+                  ? `待预览核验：全部有效设备归属绑定项目（${attributionSummary.boundProjectKey}）`
+                  : attributionSummary.outcome === 'all_serial_conflict'
+                    ? '待预览告警：所选设备均存在序列号冲突（#2649）'
+                    : '待预览提醒：设备跨项目或含未归属机型，预计安全回退默认日志配置'}
+            </div>
+            <p className="mt-0.5 text-[11px] opacity-90">
+              {attributionSummary.outcome === 'device_derived_ready'
+                ? `点击「生成执行预览」后，服务端将按 ADR-0067 判定 ${attributionSummary.derivedProjectKey} 预设命中（device_derived）并绑定 stp-l1-v3 确认指纹。`
+                : attributionSummary.outcome === 'plan_bound_match'
+                  ? `点击「生成执行预览」后，服务端将锁定 ${attributionSummary.boundProjectKey} 项目日志预设与 stp-l1-v3 确认指纹。`
+                  : attributionSummary.outcome === 'all_serial_conflict'
+                    ? '全部目标设备均为序列号冲突态，服务端将拒绝派发，请返回修改选机。'
+                    : `${attributionSummary.mappedProjectKeys.length > 0 ? `涉及项目：${attributionSummary.mappedProjectKeys.join(', ')}` : ''}${attributionSummary.unmappedCount > 0 ? `${attributionSummary.mappedProjectKeys.length > 0 ? ' · ' : ''}未映射设备 ${attributionSummary.unmappedCount} 台` : ''}；点击「生成执行预览」查看服务端权威回退结论（skipped_device_mismatch）。`}
+            </p>
+          </div>
+        ) : null}
+
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div className="rounded-lg border bg-card p-4">
             <p className={STAT.label}>本次设备</p>
@@ -285,8 +327,25 @@ export function DispatchCockpit({
                   />
                 </div>
                 <div className="border-t pt-3">
-                  <div className="font-medium">{planName}</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{planName}</span>
+                    {planSpecialtyLabel ? (
+                      <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                        {planSpecialtyLabel}
+                      </span>
+                    ) : null}
+                    {planProjectKey !== undefined ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        {planProjectKey ? planProjectKey : '通用方案'}
+                      </span>
+                    ) : null}
+                  </div>
                   <div className={cn('mt-1 text-xs', TEXT.subtitle)}>{executableStepCount} 个启用步骤</div>
+                  {planContractWarningsCount > 0 ? (
+                    <p className="mt-1 text-[11px] text-warning" data-testid="dispatch-plan-contract-warnings">
+                      存在 {planContractWarningsCount} 项标准前置软提示（不阻断发起，可点上方「编辑 Plan」补齐）。
+                    </p>
+                  ) : null}
                 </div>
                 <div className="space-y-2 border-t pt-3 text-xs">
                   <div className="flex justify-between gap-3">

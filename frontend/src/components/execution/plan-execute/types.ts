@@ -12,6 +12,7 @@ export interface PlanExecuteDraftV2 {
   deviceHostFilter: string;
   deviceModelFilter: string;
   deviceProductFilter?: string;
+  deviceProjectFilter?: string;
   deviceTagFilter: string[];
   readyOnly?: boolean;
   /** Serialized `key:dir`, e.g. `serial:asc` */

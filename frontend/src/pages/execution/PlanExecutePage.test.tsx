@@ -83,6 +83,10 @@ vi.mock('@/utils/api', async (importOriginal) => {
         previewRun: vi.fn(),
         run: vi.fn(),
         parameterProjection: vi.fn(),
+        listSpecialties: vi.fn().mockResolvedValue([]),
+      },
+      projects: {
+        listActive: vi.fn().mockResolvedValue([]),
       },
       planRuns: {
         list: vi.fn().mockResolvedValue([]),
@@ -2130,5 +2134,132 @@ describe('formatAtomicProtectionLost (B12-U9)', () => {
 
   it('非该原因码返回 null，不拦截既有错误展示', () => {
     expect(formatAtomicProtectionLost(new ApiError('OTHER', 'x'))).toBeNull();
+  });
+});
+
+describe('B19 W2-U4: URL 上下文透传（?project=&specialty=&plan=&devices=）与 ADR-0067 预设预览', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sessionStorage.clear();
+    localStorage.clear();
+    (api.planRuns.list as any).mockResolvedValue([]);
+    (api.plans.listSpecialties as any).mockResolvedValue([
+      { key: 'monkey', display_name: 'MONKEY', sort_order: 3 },
+      { key: 'mtbf', display_name: 'MTBF', sort_order: 1 },
+    ]);
+    (api.projects.listActive as any).mockResolvedValue([
+      { id: 1, project_key: 'P525', display_name: 'P525', status: 'ACTIVE' },
+      { id: 2, project_key: 'A57', display_name: 'A57', status: 'ACTIVE' },
+    ]);
+  });
+
+  it('消费 ?project=P525&specialty=monkey 过滤方案与选机池，且不被陈旧草稿覆盖', async () => {
+    sessionStorage.setItem(
+      'plan_execute_draft_v2',
+      JSON.stringify({ planId: 99, deviceIds: [3], phase: 'select', view: 'matrix' }),
+    );
+    renderPage({
+      initialEntry: '/execution/plan-execute?project=P525&specialty=monkey',
+      plans: [
+        { id: 10, name: 'Monkey 通用方案', specialty_key: 'monkey', project_key: null, steps: [{ step_key: 's1' }], updated_at: '2026-12-01T00:00:00Z' },
+        { id: 11, name: 'P525 Monkey 专属', specialty_key: 'monkey', project_key: 'P525', steps: [{ step_key: 's1' }], updated_at: '2026-12-02T00:00:00Z' },
+        { id: 12, name: 'A57 Monkey 专属', specialty_key: 'monkey', project_key: 'A57', steps: [{ step_key: 's1' }], updated_at: '2026-12-03T00:00:00Z' },
+        { id: 99, name: 'P525 MTBF 方案', specialty_key: 'mtbf', project_key: 'P525', steps: [{ step_key: 's1' }], updated_at: '2026-12-04T00:00:00Z' },
+      ],
+      devices: [
+        { id: 1, serial: 'P525-DEV-1', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'P525' },
+        { id: 2, serial: 'A57-DEV-2', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'A57' },
+      ],
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+
+    // Step 1: 显示上下文条，仅保留 P525 专属与通用 Monkey 方案（排除 A57 专属与 MTBF）
+    const ctxBanner = await screen.findByTestId('plan-select-context-banner');
+    expect(ctxBanner).toHaveTextContent('项目：P525');
+    expect(ctxBanner).toHaveTextContent('专项：MONKEY');
+    expect(screen.getByTestId('plan-select-item-11')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-select-item-10')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-select-item-12')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('plan-select-item-99')).not.toBeInTheDocument();
+
+    // 选择通用 Monkey 方案进入选机：默认按 P525 过滤，切表格视图核验仅见 P525-DEV-1 且带活动芯片
+    fireEvent.click(screen.getByTestId('plan-select-item-10'));
+    fireEvent.click(screen.getByRole('button', { name: /进入选机/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '表格' }));
+
+    expect(await screen.findByLabelText(/P525-DEV-1/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/A57-DEV-2/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('active-filter-chips')).toHaveTextContent('项目:P525');
+
+    // 清除项目筛选芯片后，跨项目设备 A57-DEV-2 立即重新可见
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选 项目:P525' }));
+    expect(await screen.findByLabelText(/A57-DEV-2/)).toBeInTheDocument();
+  });
+
+  it('消费 ?devices=1,2&project=P525（设备页批量入口）预选设备并闭环展示 device_derived 预览与 stp-l1-v3 派发', async () => {
+    renderPage({
+      initialEntry: '/execution/plan-execute?devices=1,2&project=P525',
+      plans: [
+        { id: 10, name: 'Monkey 通用方案', specialty_key: 'monkey', project_key: null, steps: [{ step_key: 'log_prepare' }], updated_at: '2026-12-01T00:00:00Z' },
+      ],
+      devices: [
+        { id: 1, serial: 'P525-DEV-1', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'P525' },
+        { id: 2, serial: 'P525-DEV-2', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'P525' },
+        { id: 3, serial: 'A57-DEV-3', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'A57' },
+      ],
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+
+    (api.plans.previewRun as any).mockResolvedValue({
+      plan_id: 10,
+      plan_name: 'Monkey 通用方案',
+      device_ids: [1, 2],
+      device_count: 2,
+      job_count: 2,
+      total_steps: 1,
+      confirmation_fingerprint: PREVIEW_FINGERPRINT,
+      project_log_profile: {
+        status: 'applied',
+        resolution_source: 'device_derived',
+        project_id: 1,
+        project_key: 'P525',
+        log_profile_version: 3,
+        effective_profile: { aee_mode: '3', mobilelog_size_mb: 2048 },
+        evaluated_device_ids: [1, 2],
+        excluded_serial_conflict_device_ids: [],
+        mismatch_summary: null,
+      },
+      parameter_projection: SETTINGS_PROJECTION,
+    });
+    (api.plans.run as any).mockResolvedValue({ id: 501 });
+
+    // Step 1 展示已预选 2 台设备
+    const ctxBanner = await screen.findByTestId('plan-select-context-banner');
+    expect(ctxBanner).toHaveTextContent('已预选 2 台设备');
+    fireEvent.click(screen.getByTestId('plan-select-item-10'));
+    fireEvent.click(screen.getByRole('button', { name: /进入选机/ }));
+
+    // Step 2 右栏展示通用方案单项目推导就绪
+    const attrHint = await screen.findByTestId('selection-project-attribution');
+    expect(attrHint).toHaveAttribute('data-outcome', 'device_derived_ready');
+    expect(attrHint).toHaveTextContent('P525');
+
+    // Step 3 先展示待预览推导提示，点生成执行预览后展示服务端 device_derived 权威结果与 KV 芯片
+    fireEvent.click(screen.getByRole('button', { name: /预览发起/ }));
+    expect(await screen.findByTestId('dispatch-prepreview-attribution')).toHaveTextContent('待预览推导');
+
+    fireEvent.click(screen.getByRole('button', { name: /生成执行预览/ }));
+    const banner = await screen.findByTestId('project-log-profile-banner');
+    expect(banner).toHaveAttribute('data-resolution-source', 'device_derived');
+    expect(screen.getByTestId('project-log-profile-effective-kv')).toHaveTextContent('aee_mode=3');
+    expect(screen.getByTestId('dispatch-fingerprint-ready')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /确认发起/ }));
+    await waitFor(() =>
+      expect(api.plans.run).toHaveBeenCalledWith(10, {
+        device_ids: [1, 2],
+        confirmation_fingerprint: PREVIEW_FINGERPRINT,
+      }),
+    );
   });
 });
