@@ -190,12 +190,22 @@ def test_install_script_deploys_wrapper_and_drops_broad_rules():
     assert 'rm -f "$INSTALL_DIR/agent/stp_agent_priv.py"' in text
 
 
+def _iter_play_tasks(tasks: list):
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        yield task
+        for key in ("block", "rescue", "always"):
+            if isinstance(task.get(key), list):
+                yield from _iter_play_tasks(task[key])
+
+
 def test_update_playbook_migrates_existing_hosts():
     plays = yaml.safe_load(UPDATE_PLAYBOOK.read_text(encoding="utf-8"))
     included = [
         task
         for play in plays
-        for task in play.get("tasks", [])
+        for task in _iter_play_tasks(play.get("tasks", []))
         if "agent_deploy/tasks/priv_wrapper.yml"
         in str(task.get("ansible.builtin.include_tasks", ""))
     ]

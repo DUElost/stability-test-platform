@@ -77,7 +77,7 @@ def _hot_update_direct(
     from backend.services.host_upgrade_gate import (
         HostUpgradeGateError,
         begin_host_upgrade,
-        end_host_upgrade,
+        hold_upgrade_gate_lease,
     )
 
     active_statuses = {
@@ -181,27 +181,35 @@ def _hot_update_direct(
                 continue
 
             try:
-                if plan.code_drift and code_tarball is None:
-                    build_t0 = time.monotonic()
-                    code_tarball = _build_tarball(kind="code")
-                    print(
-                        f"batch_code_tarball_size_bytes={len(code_tarball)} "
-                        f"build_seconds={time.monotonic() - build_t0:.1f}"
+                with hold_upgrade_gate_lease(db, host.id, holder) as keeper:
+                    if plan.code_drift and code_tarball is None:
+                        build_t0 = time.monotonic()
+                        code_tarball = _build_tarball(kind="code")
+                        print(
+                            f"batch_code_tarball_size_bytes={len(code_tarball)} "
+                            f"build_seconds={time.monotonic() - build_t0:.1f}"
+                        )
+                    if keeper.lease_lost or keeper.limit_reached:
+                        raise HostMaintenanceConflict(
+                            f"host {host.id} maintenance window lease lost before hot-update"
+                        )
+                    result = execute_hot_update(
+                        host_ip=host.ip or "",
+                        ssh_port=host.ssh_port or 22,
+                        ssh_user=creds.user,
+                        ssh_password=creds.password,
+                        ssh_key_path=creds.key_path,
+                        known_hosts_path=creds.known_hosts_path,
+                        code_version=expected,
+                        artifact_digest=plan.code_digest,
+                        code_drift=plan.code_drift,
+                        code_tarball=code_tarball if plan.code_drift else None,
                     )
-                result = execute_hot_update(
-                    host_ip=host.ip or "",
-                    ssh_port=host.ssh_port or 22,
-                    ssh_user=creds.user,
-                    ssh_password=creds.password,
-                    ssh_key_path=creds.key_path,
-                    known_hosts_path=creds.known_hosts_path,
-                    code_version=expected,
-                    artifact_digest=plan.code_digest,
-                    code_drift=plan.code_drift,
-                    code_tarball=code_tarball if plan.code_drift else None,
-                )
-            finally:
-                end_host_upgrade(db, host.id, holder)
+            except HostMaintenanceConflict as exc:
+                result = {
+                    "ok": False,
+                    "message": f"maintenance_window_lease_lost: {exc}",
+                }
             row["aborted_jobs"] = (
                 (gate["aborted_summary"] or {}).get("aborted_jobs", [])
             )

@@ -6,7 +6,7 @@ from backend.models.device_return_debt import DeviceReturnDebt
 from backend.models.finishing_guard_admission import FinishingGuardAdmission
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.network_session import DeviceNetworkSession
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.issue_fact import (
     CompatRerun,
     CompatRerunSupply,
@@ -69,6 +69,7 @@ __all__ = [
     "EventState",
     "EventType",
     "Host",
+    "HostCapabilityPolicy",
     "HostStatus",
     "IssueOccurrence",
     "IssueOccurrenceEvent",

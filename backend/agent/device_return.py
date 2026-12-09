@@ -24,6 +24,7 @@ INIT_CHECK_CAPABILITY_KEY = "return_init_check_available"
 _RETRY_SECONDS = 30 * 60
 _CONTINUE_RESULTS = {"confirmed", "executed_unverified"}
 _RETRY_RESULTS = {"failed", "incomplete", "not_executed", "unreported"}
+_UNVERIFIED_REJECTED_RESULT = "unverified_rejected"
 
 
 def registered_step(family: str, mode: str, extra_params: dict | None = None) -> dict:
@@ -178,6 +179,8 @@ class _Debt:
     families: list[str]
     usbnet_sessions: list[dict] = field(default_factory=list)
     attempts: dict[str, tuple[float, str]] = field(default_factory=dict)
+    attempt_epochs: dict[str, int] = field(default_factory=dict)
+    attempt_policies: dict[str, tuple[str, str, str, str]] = field(default_factory=dict)
     connection_epoch: int = -1
 
 
@@ -198,6 +201,7 @@ class ReturnDebtConsumer:
         self._online: set[str] = set()
         self._epochs: dict[str, int] = {}
         self._rejected: set[tuple[int, str]] = set()
+        self._unsupported_family_warned: set[tuple[int, str, str]] = set()
         self._pending: list[tuple[_Debt, list[str]]] = []
         self._inflight: set[int] = set()
         self._running = False
@@ -216,16 +220,28 @@ class ReturnDebtConsumer:
                 self._debts.clear()
                 return
             current: dict[int, _Debt] = {}
+            unsupported_warnings: list[tuple[int, str, str]] = []
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 did, serial, token = row.get("device_id"), row.get("serial"), row.get("fencing_token")
                 if type(did) is not int or not isinstance(serial, str) or not isinstance(token, str) or not token:
                     continue
-                if (did, self._token_digest(token)) in self._rejected:
+                token_digest = self._token_digest(token)
+                if (did, token_digest) in self._rejected:
                     continue
                 raw_families = row.get("families")
-                families = [f for f in raw_families if f in ONBOARDED] if isinstance(raw_families, list) else []
+                families: list[str] = []
+                if isinstance(raw_families, list):
+                    for family in raw_families:
+                        if isinstance(family, str) and family in ONBOARDED:
+                            families.append(family)
+                        else:
+                            family_key = family if isinstance(family, str) else repr(family)
+                            warn_key = (did, token_digest, family_key)
+                            if warn_key not in self._unsupported_family_warned:
+                                self._unsupported_family_warned.add(warn_key)
+                                unsupported_warnings.append((did, serial, family_key))
                 raw_usbnet_sessions = row.get("usbnet_sessions")
                 usbnet_sessions = (
                     [dict(s) for s in raw_usbnet_sessions if isinstance(s, dict)]
@@ -237,6 +253,13 @@ class ReturnDebtConsumer:
                 debt.usbnet_sessions = usbnet_sessions
                 current[did] = debt
             self._debts = current
+        for did, serial, family_key in unsupported_warnings:
+            logger.warning(
+                "return_debt_family_not_supported device_id=%s serial=%s family=%s",
+                did,
+                serial,
+                family_key,
+            )
         self._schedule()
 
     def reconnected(self, serials: list[str]) -> None:
@@ -245,6 +268,35 @@ class ReturnDebtConsumer:
     @staticmethod
     def _token_digest(token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()
+
+    def _family_policy_key(self, family: str) -> tuple[str, str, str, str]:
+        """Snapshot ONBOARDED version/strategy and resolved package SHA for re-evaluation."""
+        spec = ONBOARDED.get(family)
+        if not isinstance(spec, dict):
+            return ("", "", "", "")
+        script_name = str(spec.get("disarm_script") or "")
+        min_version = str(spec.get("disarm_min_version") or "")
+        pkg_sha = ""
+        spec_sha = spec.get("package_sha256")
+        if isinstance(spec_sha, str):
+            pkg_sha = spec_sha
+        resolve = getattr(self.registry, "resolve", None)
+        if callable(resolve) and script_name and min_version:
+            try:
+                entry = resolve(script_name, min_version)
+                entry_sha = getattr(entry, "package_sha256", None)
+                if isinstance(entry_sha, str) and entry_sha:
+                    pkg_sha = entry_sha
+            except Exception:
+                pass
+        verified = spec.get("verified_device_classes")
+        try:
+            verified_digest = hashlib.sha256(
+                json.dumps(verified or [], sort_keys=True, default=str).encode()
+            ).hexdigest()
+        except Exception:
+            verified_digest = ""
+        return (script_name, min_version, pkg_sha, verified_digest)
 
     def _schedule(self, *, reconnected: set[str] | None = None) -> None:
         with self._lock:
@@ -256,9 +308,20 @@ class ReturnDebtConsumer:
                     continue
                 # Retain a reconnect trigger while a job/permit prevents work.
                 # Repeated recovery callbacks in one connection epoch coalesce.
-                reconnect = debt.connection_epoch != self._epochs.get(debt.serial, 0)
-                due = [f for f in debt.families if reconnect or f not in debt.attempts or (
-                    debt.attempts[f][1] in _RETRY_RESULTS and now - debt.attempts[f][0] >= _RETRY_SECONDS)]
+                current_epoch = self._epochs.get(debt.serial, 0)
+                reconnect = debt.connection_epoch != current_epoch
+                due: list[str] = []
+                for f in debt.families:
+                    attempt = debt.attempts.get(f)
+                    if attempt is None or reconnect or debt.attempt_epochs.get(f) != current_epoch:
+                        due.append(f)
+                        continue
+                    prev_ts, prev_result = attempt
+                    if prev_result in (_UNVERIFIED_REJECTED_RESULT, "executed_unverified"):
+                        if debt.attempt_policies.get(f) != self._family_policy_key(f):
+                            due.append(f)
+                    elif prev_result in _RETRY_RESULTS and now - prev_ts >= _RETRY_SECONDS:
+                        due.append(f)
                 if due:
                     self._inflight.add(debt.device_id)
                     self._pending.append((debt, due))
@@ -311,6 +374,8 @@ class ReturnDebtConsumer:
                     if self._debts.get(debt.device_id) is not debt:
                         return
                     debt.connection_epoch = self._epochs.get(debt.serial, 0)
+                    debt.attempt_epochs[family] = debt.connection_epoch
+                    debt.attempt_policies[family] = self._family_policy_key(family)
                     debt.attempts[family] = (self.clock(), "unreported")
                 try:
                     extra_params: dict | None = None
@@ -371,11 +436,18 @@ class ReturnDebtConsumer:
                             if self._debts.get(debt.device_id) is debt:
                                 del self._debts[debt.device_id]
                         return
-                    value = "executed_unverified" if status == 422 else "unreported"
-                    logger.warning(
-                        "return_debt_report_http_error device_id=%s family=%s status=%s mapped=%s",
-                        debt.device_id, family, status, value,
-                    )
+                    if status == 422:
+                        value = _UNVERIFIED_REJECTED_RESULT
+                        logger.error(
+                            "return_debt_discharge_unverified_stalled device_id=%s family=%s status=422",
+                            debt.device_id, family,
+                        )
+                    else:
+                        value = "unreported"
+                        logger.warning(
+                            "return_debt_report_http_error device_id=%s family=%s status=%s mapped=%s",
+                            debt.device_id, family, status, value,
+                        )
                 except (requests.RequestException, PackageUnavailable) as exc:
                     value = "unreported"
                     logger.warning(

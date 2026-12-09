@@ -247,11 +247,23 @@ RESIDENT_BUDGETS = {
     "docs/development/ai/execution-contract-annex.md": (200, 20000),
     "backend/agent/AGENTS.md": (40, 5000),
     "backend/agent/aee/AGENTS.md": (100, 10000),
+    # 导航索引预算：防止地图与 ADR 索引退化为历史版本编年史，毒害 AI 会话首轮上下文。
+    # 历史版本演进留在各 ADR 正文与 git 历史，索引只保留当前状态、规范位版本号与一句话要点。
+    "docs/DOC-MAP.md": (120, 10000),
+    "docs/adr/README.md": (240, 32000),
+    "docs/README.md": (220, 22000),
+}
+
+#: S6 索引表格单行字节上限：(行前缀, 单行最大 UTF-8 字节数)。
+#: 防止单条 ADR / 地图条目被塞入多版本流水账（实测曾出现单行 >1500 字的编年史）。
+INDEX_ROW_BUDGETS: dict[str, tuple[str, int]] = {
+    "docs/DOC-MAP.md": ("|", 420),
+    "docs/adr/README.md": ("| [ADR-", 420),
 }
 
 
 def check_resident_budget(label: str, text: str) -> list[str]:
-    """S6: 根入口或 Harness 适配超过预算即阻塞。"""
+    """S6: 根入口、Harness 适配或核心导航索引超过预算即阻塞。"""
     max_lines, max_bytes = RESIDENT_BUDGETS[label]
     lines = len(text.splitlines())
     size = len(text.encode("utf-8"))
@@ -260,6 +272,22 @@ def check_resident_budget(label: str, text: str) -> list[str]:
         issues.append(f"S6 {label}: {lines} 行超过预算 {max_lines}")
     if size > max_bytes:
         issues.append(f"S6 {label}: {size} bytes 超过预算 {max_bytes}")
+    return issues
+
+
+def check_index_row_budget(label: str, text: str) -> list[str]:
+    """S6: 核心索引表的单行字节预算，防止把多版本编年史塞进索引单元格。"""
+    prefix, max_row_bytes = INDEX_ROW_BUDGETS[label]
+    issues = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.startswith(prefix):
+            continue
+        size = len(line.encode("utf-8"))
+        if size > max_row_bytes:
+            issues.append(
+                f"S6 {label} line {lineno}: 索引行 {size} bytes 超过单行上限 {max_row_bytes}"
+                "（索引只写当前状态/版本与一句话要点，历史沿革请写入正文）"
+            )
     return issues
 
 
@@ -1812,6 +1840,9 @@ def run_check(base: str | None = None) -> int:
             continue
         text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
         issues += check_resident_budget(rel, text)
+    for rel in INDEX_ROW_BUDGETS:
+        text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
+        issues += check_index_row_budget(rel, text)
     for rel in ROOT_HEADING_ALLOWLIST:
         if rel == "CLAUDE.md" and claude_is_link:
             continue  # 同上：symlink 形态的章节结构由 AGENTS.md 白名单约束
@@ -2047,6 +2078,30 @@ def run_self_test() -> int:
         "S6 超行数",
         lambda: check_resident_budget("AGENTS.md", "x\n" * 81),
         True,
+    )
+    expect(
+        "S6 索引行长预算内",
+        lambda: check_index_row_budget(
+            "docs/adr/README.md",
+            "| [ADR-0001](./ADR-0001.md) | 标题 | Accepted | P1 | M7 | v1.0：一句话摘要 |\n",
+        ),
+        False,
+    )
+    expect(
+        "S6 索引行长超限（编年史塞表）",
+        lambda: check_index_row_budget(
+            "docs/adr/README.md",
+            "| [ADR-0001](./ADR-0001.md) | 标题 | Accepted | P1 | M7 | " + ("长编年史" * 50) + " |\n",
+        ),
+        True,
+    )
+    expect(
+        "S6 非 ADR 主表行不触发 ADR 行长检查",
+        lambda: check_index_row_budget(
+            "docs/adr/README.md",
+            "| M7 | 进行中 | " + ("0051（v1.9）、" * 40) + " |\n",
+        ),
+        False,
     )
     expect(
         "S9 根章节白名单",
