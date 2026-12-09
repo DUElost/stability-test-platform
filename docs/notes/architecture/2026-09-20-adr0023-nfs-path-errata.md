@@ -1,6 +1,6 @@
 # ADR-0023：plan_snapshot `nfs_path` 幽灵缺口勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

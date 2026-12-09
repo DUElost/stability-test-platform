@@ -1,6 +1,6 @@
 # AGENTS.md 启动契约增量修订（#3516 的先行纠偏）
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision

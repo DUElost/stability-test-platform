@@ -1,7 +1,9 @@
 # UI 布局 P0 预览：PlanRun 详情深层 + Plan 执行密度
 
-Status: preview
+Status: implemented
 Class: feature
+
+> 状态校准（2026-12-09）：本批 P0 布局与密度调整及预览基础设施已合入 `main`；正文保留原预览验收时点快照。
 
 ## Decision
 

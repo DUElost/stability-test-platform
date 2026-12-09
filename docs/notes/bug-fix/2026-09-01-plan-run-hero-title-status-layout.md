@@ -1,6 +1,6 @@
 # PlanRun Hero：标题与状态块两行对齐
 
-Status: preview
+Status: implemented
 Class: bug-fix
 
 ## Decision

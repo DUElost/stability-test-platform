@@ -1,6 +1,6 @@
 # S15 门禁 + ADR-0033 flash 补登记（#2546 follow-up）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

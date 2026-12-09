@@ -1,6 +1,6 @@
 # 平台 Logo：宽画布裁切与多尺寸接入
 
-Status: accepted
+Status: implemented
 Class: feature
 
 ## Decision

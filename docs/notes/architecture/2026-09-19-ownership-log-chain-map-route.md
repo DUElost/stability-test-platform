@@ -1,6 +1,6 @@
 # ownership 表登记 log-chain-map 路由行（#2546 P1）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

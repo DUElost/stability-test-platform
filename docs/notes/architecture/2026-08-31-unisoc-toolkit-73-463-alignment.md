@@ -1,6 +1,6 @@
 # 展锐 (#73) 与方向 4 (#463) — toolkit 工具对齐
 
-Status: accepted
+Status: implemented
 Class: architecture
 
 > **权威**：[ADR-0032 v0.6 Accepted](../../adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md)

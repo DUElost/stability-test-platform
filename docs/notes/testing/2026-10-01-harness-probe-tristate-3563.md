@@ -1,6 +1,6 @@
 # Harness 探针三态与 CLI/IDE 矩阵（#3563 / #3516 G2）
 
-Status: proposed
+Status: implemented
 Class: testing
 
 <!-- 2026-10-01 追加（Owner 裁决后）：stderr 证据落盘 + 两形态不可跑处置 -->

@@ -1,6 +1,6 @@
 # PlanRun 列表真分页
 
-Status: accepted
+Status: implemented
 Class: feature
 
 ## Decision

@@ -1,6 +1,6 @@
 # Start-Log-Scan v2.1.0 与 B8 G2/G3 联合部署编排
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision

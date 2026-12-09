@@ -1,6 +1,6 @@
 # G4 权威指针、退役归属与强制力覆盖图（#3568 / #3516）
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision

@@ -1,9 +1,11 @@
 # backend-test 前移评估（#3572：#1525 触发规则已响 4 次）
 
-Status: proposed
+Status: implemented
 Class: process
 Issue: #3572
 Related: #1525（触发规则来源）、#2333（flake 分类输入）、#3573（frontend 类归因缺陷）
+
+> 状态校准（2026-12-09）：#3572 信息性前移已落地为 `.github/workflows/ci.yml` 的 `pr-backend-tests-informational`（#3572 已关单）；正文保留原评估时点快照。
 
 ## Decision
 
