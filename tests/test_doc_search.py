@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
+
+import pytest
 
 from tools.dev import doc_search as ds
 
@@ -245,3 +248,80 @@ def test_superseded_by_markdown_link_and_issue_url_extraction() -> None:
     assert "3800" in note_url.issues
     hits = ds.search_docs([(note_url, "body")], mode="trace", issue="3800")
     assert len(hits) == 1 and hits[0].record.path == note_url.path
+
+    # 文件名后缀 -<issue>.md 反查（排除年份段 2020-2039）
+    note_suffix = ds.parse_document(
+        "docs/notes/bug-fix/2026-09-15-drop-released-leases-2089.md",
+        "# 释放租约清理\n\nStatus: implemented\nClass: bug-fix\n\n## Decision\n\n无正文中井号。\n",
+    )
+    assert "2089" in note_suffix.issues
+    note_year = ds.parse_document(
+        "docs/notes/bug-fix/2026-09-15-review-2026.md",
+        "# 年度复盘\n\nStatus: implemented\nClass: bug-fix\n",
+    )
+    assert "2026" not in note_year.issues
+
+
+def test_false_l1_guards_and_living_status_priority() -> None:
+    """历史记录/已由…取代与已过期运维手册降 L4；Living 括号内含 Accepted 不被覆盖。"""
+    sup_design = ds.parse_document(
+        "docs/design/2026-08-project-registry-p25-mapping-workbench.md",
+        "# ADR-0029 P2.5\n\n- 状态：**历史记录**（v2.4；已由 ADR-0029 v2.5 取代）\n",
+    )
+    assert sup_design.tier == "L4"
+    assert sup_design.status == "superseded"
+    assert sup_design.superseded_by == "ADR-0029"
+
+    expired_op = ds.parse_document(
+        "docs/operations/2026-08-29-post-review-deploy-runbook.md",
+        "# 2026-08-29 部署手册\n\n> **已过期（2026-10-12）**：本文记录旧形态。\n"
+        "> 执行者不得按本文部署，必须改按 `control-plane-deploy` skill。\n",
+    )
+    assert expired_op.tier == "L4"
+    assert expired_op.status == "expired"
+    assert "control-plane-deploy" in expired_op.superseded_by
+
+    living_design = ds.parse_document(
+        "docs/design/2026-storage-roles-and-aliases.md",
+        "# 存储与部署角色\n\n- **状态**：Living（2026-11-22：同步 ADR-0064 Accepted v1.0）\n",
+    )
+    assert living_design.tier == "L1"
+    assert living_design.status == "Living"
+
+
+def test_corrupted_cache_falls_back_gracefully(tmp_path: Path, monkeypatch) -> None:
+    """缓存表 meta_json 损坏时，load_index 透明降级为纯内存扫描且不崩溃。"""
+    repo = _build_fixture_repo(tmp_path / "repo")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    ds.load_index(root=repo, use_cache=True)
+
+    db_path = ds._cache_db_path(repo)
+    assert db_path is not None and db_path.is_file()
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE docs SET meta_json = '{corrupted'")
+    conn.commit()
+    conn.close()
+
+    recovered = ds.load_index(root=repo, use_cache=True)
+    assert len(recovered) >= 5
+    assert any(r.path == "docs/adr/ADR-0061-device-return.md" for r, _ in recovered)
+
+
+def test_non_positive_limit_and_audit_suspect_l1(tmp_path: Path) -> None:
+    repo = _build_fixture_repo(tmp_path)
+    (repo / "docs" / "development").mkdir(parents=True)
+    (repo / "docs" / "development" / "old-guide.md").write_text(
+        "# 旧指南\n\n本文已由新方案取代，仅留存背景。\n\n## 正文\n",
+        encoding="utf-8",
+    )
+    index = ds.load_index(root=repo, use_cache=False)
+    assert ds.search_docs(index, "设备归还", mode="current", limit=0) == []
+    assert ds.search_docs(index, "设备归还", mode="current", limit=-1) == []
+
+    with pytest.raises(SystemExit) as exc_info:
+        ds.main(["设备归还", "--limit", "-1"])
+    assert exc_info.value.code == 2
+
+    report = ds.build_audit_report(index, root=repo)
+    assert "L1 导语疑似含过期/取代措辞" in report
+    assert "docs/development/old-guide.md" in report
