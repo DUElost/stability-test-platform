@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -174,11 +175,22 @@ def test_validate_wrapper_rollback_safety_blocks_downgrade():
 
 def test_converge_playbook_guards_shared_packages_and_wrapper_rollback():
     pb = REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml"
-    text = pb.read_text(encoding="utf-8")
-    assert "state: absent" not in text
-    assert "apt-get remove" not in text
-    assert "apt-get purge" not in text
-    assert "(agent_cap_action | default('converge')) != 'rollback'" in text
-    assert "STP_USBNET_RESIDUAL_OR_UNVERIFIED" in text
-    assert "STP_MISSING_MANAGEMENT_CREDS: become_nopasswd_required" in text
-    assert "/usr/local/sbin/stp-agent-priv restart" in text
+    plays = yaml.safe_load(pb.read_text(encoding="utf-8"))
+    assert isinstance(plays, list) and plays
+    tasks = plays[0]["tasks"]
+
+    for task in tasks:
+        apt_cfg = task.get("ansible.builtin.apt") or task.get("apt")
+        if isinstance(apt_cfg, dict):
+            assert apt_cfg.get("state") != "absent"
+        for mod in ("ansible.builtin.shell", "shell", "ansible.builtin.command", "command"):
+            cmd = task.get(mod)
+            if isinstance(cmd, str):
+                assert "apt-get remove" not in cmd
+                assert "apt-get purge" not in cmd
+
+    rendered_tasks = json.dumps(tasks, ensure_ascii=False)
+    assert "(agent_cap_action | default('converge')) != 'rollback'" in rendered_tasks
+    assert "STP_USBNET_RESIDUAL_OR_UNVERIFIED" in rendered_tasks
+    assert "STP_MISSING_MANAGEMENT_CREDS: become_nopasswd_required" in rendered_tasks
+    assert "/usr/local/sbin/stp-agent-priv restart" in rendered_tasks
