@@ -46,6 +46,9 @@ vi.mock('@/components/pipeline/PlanCanvas', () => ({
     planSettings?: {
       barrierMaxWaitSeconds: number | null;
     };
+    contractWarnings?: Array<{ code: string; message: string }>;
+    onSyncStandardPresteps?: () => void;
+    lastPrestepSyncChanges?: Array<{ script_name: string }> | null;
     onPlanSettingsChange?: (next: {
       patrolIntervalSeconds: number | null;
       timeoutSeconds: number | null;
@@ -58,6 +61,21 @@ vi.mock('@/components/pipeline/PlanCanvas', () => ({
     <div data-testid="plan-canvas">
       <button onClick={() => props.onTimeoutChange(11)}>草稿时长11</button>
       <button onClick={() => props.onTimeoutChange(22)}>草稿时长22</button>
+      {props.contractWarnings && props.contractWarnings.length > 0 && (
+        <div data-testid="mock-contract-warnings">{props.contractWarnings.length}</div>
+      )}
+      {props.onSyncStandardPresteps && (
+        <button
+          type="button"
+          data-testid="mock-sync-presteps-btn"
+          onClick={props.onSyncStandardPresteps}
+        >
+          一键补齐标准前置
+        </button>
+      )}
+      {props.lastPrestepSyncChanges && props.lastPrestepSyncChanges.length > 0 && (
+        <div data-testid="mock-sync-changes-count">{props.lastPrestepSyncChanges.length}</div>
+      )}
       <button type="button" onClick={() => props.onSelectStep?.('step_init_1')}>
         选中步骤1
       </button>
@@ -154,6 +172,7 @@ vi.mock('@/utils/api', () => ({
       create: vi.fn(),
       update: vi.fn(),
       listSpecialties: vi.fn(),
+      syncStandardPrestepsDraft: vi.fn(),
     },
     projects: {
       list: vi.fn(),
@@ -883,5 +902,111 @@ describe('B5 U3 编辑器投影代次与安全保存', () => {
     expect(payload.specialty_key).toBe('monkey');
     expect(payload.next_plan_id).toBeNull();
     expect(payload.watcher_policy).toEqual({ enabled: true });
+  });
+
+  it('B19 W2-U3: 编辑器页头面包屑显示「测试方案」，且一键补齐先写草稿、确认保存后 PUT 落库', async () => {
+    vi.mocked(api.plans.get).mockResolvedValue({
+      id: 42,
+      name: 'Monkey 待补齐',
+      description: '',
+      specialty_key: 'monkey',
+      contract_warnings: [
+        {
+          code: 'missing_standard_prestep',
+          severity: 'warning',
+          script_name: 'log_prepare',
+          stage: 'init',
+          recommended_min_version: '1.2.0',
+          message: '建议配置 log_prepare',
+        },
+      ],
+      steps: [
+        {
+          id: 1,
+          step_key: 'check_device',
+          stage: 'init',
+          sort_order: 0,
+          script_name: 'check_device',
+          script_version: '1.0.2',
+          params: {},
+          timeout_seconds: 180,
+          retry: 1,
+          enabled: true,
+        },
+      ],
+      created_at: '2026-11-26T00:00:00Z',
+      updated_at: '2026-11-26T00:00:00Z',
+    });
+    vi.mocked(api.plans.syncStandardPrestepsDraft).mockResolvedValue({
+      specialty_key: 'monkey',
+      applied: true,
+      changed: true,
+      steps: [
+        {
+          step_key: 'check_device',
+          stage: 'init',
+          sort_order: 0,
+          script_name: 'check_device',
+          script_version: '1.0.2',
+          params: {},
+          timeout_seconds: 180,
+          stall_seconds: null,
+          retry: 1,
+          enabled: true,
+        },
+        {
+          step_key: 'log_prepare',
+          stage: 'init',
+          sort_order: 1,
+          script_name: 'log_prepare',
+          script_version: '1.2.0',
+          params: {},
+          timeout_seconds: 120,
+          stall_seconds: null,
+          retry: 1,
+          enabled: true,
+        },
+      ],
+      changes: [
+        {
+          action: 'added',
+          script_name: 'log_prepare',
+          step_key: 'log_prepare',
+          from_version: null,
+          to_version: '1.2.0',
+          reason: '补齐缺失的标准前置步骤 log_prepare@1.2.0',
+        },
+      ],
+      contract_warnings: [],
+    });
+    vi.mocked(api.plans.update).mockResolvedValue({
+      id: 42,
+      name: 'Monkey 待补齐',
+      specialty_key: 'monkey',
+      contract_warnings: [],
+      steps: [],
+      created_at: '2026-11-26T00:00:00Z',
+      updated_at: '2026-11-26T01:00:00Z',
+    });
+
+    renderPage('/orchestration/plans/42');
+    expect(await screen.findByText('Monkey 待补齐')).toBeInTheDocument();
+    expect(screen.getByText('测试方案')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-contract-warnings')).toHaveTextContent('1');
+
+    fireEvent.click(screen.getByTestId('mock-sync-presteps-btn'));
+    await waitFor(() => expect(api.plans.syncStandardPrestepsDraft).toHaveBeenCalledTimes(1));
+    expect(api.plans.update).not.toHaveBeenCalled();
+    expect(await screen.findByTestId('mock-sync-changes-count')).toHaveTextContent('1');
+    expect(screen.queryByTestId('mock-contract-warnings')).not.toBeInTheDocument();
+    expect(screen.getByText('未保存')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存修改/ }));
+    await waitFor(() => expect(api.plans.update).toHaveBeenCalledTimes(1));
+    const payload = vi.mocked(api.plans.update).mock.calls[0][1];
+    expect(payload.steps?.map((s) => `${s.script_name}@${s.script_version}`)).toEqual([
+      'check_device@1.0.2',
+      'log_prepare@1.2.0',
+    ]);
   });
 });

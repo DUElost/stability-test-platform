@@ -264,6 +264,11 @@ export default function PlanEditPage() {
           suiteName={form.suiteName}
           onSuiteNameChange={form.setSuiteName}
           suites={form.suites || []}
+          contractWarnings={form.contractWarnings}
+          syncingPresteps={form.syncingPresteps}
+          onSyncStandardPresteps={() => void form.handleSyncStandardPresteps()}
+          lastPrestepSyncChanges={form.lastPrestepSyncChanges}
+          onDismissPrestepSync={form.dismissPrestepSyncSummary}
         />
       </div>
 

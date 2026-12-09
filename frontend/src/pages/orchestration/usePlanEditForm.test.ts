@@ -30,6 +30,7 @@ vi.mock('@/utils/api', async () => {
         create: vi.fn(),
         list: vi.fn().mockResolvedValue({ items: [], total: 0 }),
         listSpecialties: vi.fn().mockResolvedValue([{ key: 'SPEC', display_name: '专项' }]),
+        syncStandardPrestepsDraft: vi.fn(),
         parameterProjection: vi.fn().mockResolvedValue(undefined),
         draftParameterProjection: vi.fn().mockResolvedValue(undefined),
       },
@@ -446,5 +447,150 @@ describe('usePlanEditForm U6', () => {
     expect(result.current.projectKey).toBe('');
     expect(result.current.projection?.context.authority).toBe('unbound');
     expect(result.current.projection?.project_log_profile?.status).toBe('skipped_unbound_plan');
+  });
+
+  it('B19 W2-U3: 一键补齐标准前置仅更新草稿（零写库），确认保存后经 PUT 显式落库', async () => {
+    vi.mocked(api.plans.listSpecialties).mockResolvedValue([
+      {
+        key: 'monkey',
+        display_name: 'MONKEY',
+        sort_order: 3,
+        contract: {
+          offline_expected: false,
+          default_abnormal_offline_seconds: 1800,
+          requires_standard_presteps: true,
+          default_template: 'monkey',
+          standard_presteps: [
+            {
+              stage: 'init',
+              script_name: 'check_device',
+              recommended_min_version: '1.0.2',
+              default_timeout_seconds: 180,
+              default_retry: 1,
+              default_params: {},
+            },
+            {
+              stage: 'init',
+              script_name: 'sync_device_time',
+              recommended_min_version: '1.0.1',
+              default_timeout_seconds: 60,
+              default_retry: 1,
+              default_params: { timezone: 'Asia/Shanghai' },
+            },
+          ],
+        },
+      },
+    ]);
+    const monkeyPlan: Plan = {
+      ...basePlan,
+      specialty_key: 'monkey',
+      contract_warnings: [
+        {
+          code: 'missing_standard_prestep',
+          severity: 'warning',
+          script_name: 'sync_device_time',
+          stage: 'init',
+          recommended_min_version: '1.0.1',
+          message: '缺少 sync_device_time',
+        },
+      ],
+    };
+    vi.mocked(api.plans.get).mockResolvedValue(monkeyPlan);
+    vi.mocked(api.plans.syncStandardPrestepsDraft).mockResolvedValue({
+      specialty_key: 'monkey',
+      applied: true,
+      changed: true,
+      steps: [
+        {
+          step_key: 'step_init_1',
+          script_name: 'check_device',
+          script_version: '1.0.2',
+          stage: 'init',
+          sort_order: 0,
+          timeout_seconds: 30,
+          stall_seconds: null,
+          params: { secret: 'RAW_FACT', nested: { token: 'KEEP' } },
+          retry: 0,
+          enabled: true,
+        },
+        {
+          step_key: 'sync_device_time',
+          script_name: 'sync_device_time',
+          script_version: '1.0.1',
+          stage: 'init',
+          sort_order: 1,
+          timeout_seconds: 60,
+          stall_seconds: null,
+          params: { timezone: 'Asia/Shanghai' },
+          retry: 1,
+          enabled: true,
+        },
+      ],
+      changes: [
+        {
+          action: 'added',
+          script_name: 'sync_device_time',
+          step_key: 'sync_device_time',
+          from_version: null,
+          to_version: '1.0.1',
+          reason: '补齐缺失的标准前置步骤 sync_device_time@1.0.1',
+        },
+      ],
+      contract_warnings: [],
+    });
+    vi.mocked(api.plans.update).mockResolvedValue({
+      ...monkeyPlan,
+      contract_warnings: [],
+      updated_at: '2026-01-01T02:00:00Z',
+    });
+
+    const { result } = await readyHook();
+    expect(result.current.contractWarnings).toHaveLength(1);
+    expect(result.current.isDirty).toBe(false);
+
+    await act(async () => {
+      await result.current.handleSyncStandardPresteps();
+    });
+
+    expect(api.plans.syncStandardPrestepsDraft).toHaveBeenCalledTimes(1);
+    expect(api.plans.update).not.toHaveBeenCalled();
+    expect(api.plans.create).not.toHaveBeenCalled();
+    expect(result.current.isDirty).toBe(true);
+    expect(result.current.contractWarnings).toEqual([]);
+    expect(result.current.lastPrestepSyncChanges).toHaveLength(1);
+    expect(result.current.lifecycle.lifecycle.init.map((s) => s.step_id)).toEqual([
+      'step_init_1',
+      'sync_device_time',
+    ]);
+
+    await act(async () => {
+      await result.current.handleSave();
+    });
+
+    expect(api.plans.update).toHaveBeenCalledTimes(1);
+    const putPayload = vi.mocked(api.plans.update).mock.calls[0][1];
+    expect(putPayload.steps?.map((s) => `${s.script_name}@${s.script_version}`)).toEqual([
+      'check_device@1.0.2',
+      'sync_device_time@1.0.1',
+    ]);
+    expect(putPayload.steps?.[0].params).toEqual({ secret: 'RAW_FACT', nested: { token: 'KEEP' } });
+    expect(putPayload.steps?.[1].params).toEqual({ timezone: 'Asia/Shanghai' });
+  });
+
+  it('B19 W2-U3: 新建页 URL ?specialty=&project= 自动预填专项与项目归属', async () => {
+    function prefilledWrapper({ children }: { children: ReactNode }) {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+      });
+      return createElement(
+        MemoryRouter,
+        { initialEntries: ['/orchestration/plans/new?specialty=monkey&project=P525'] },
+        createElement(QueryClientProvider, { client }, children),
+      );
+    }
+
+    const { result } = renderHook(() => usePlanEditForm(null), { wrapper: prefilledWrapper });
+    await waitFor(() => expect(result.current.specialtyKey).toBe('monkey'));
+    expect(result.current.projectKey).toBe('P525');
   });
 });
