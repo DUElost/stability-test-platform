@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -17,6 +16,8 @@ import {
   Clock,
 } from 'lucide-react';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
+import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
 import { formatDurationSeconds, formatLocalDateTime } from '@/utils/format';
 import { InlineEmpty } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
@@ -33,10 +34,17 @@ import { ProjectFilterSelect, ProjectKeyBadge } from '@/components/project/Proje
 import { KPI_TONE, LAYOUT, STAT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 
-export default function ResultsPage() {
+interface ResultsPageProps {
+  /** B19 / W2-U1：内嵌在「结果与问题 · 结果概览」页签时省略外层 PageContainer / PageHeader */
+  embedded?: boolean;
+}
+
+export default function ResultsPage({ embedded = false }: ResultsPageProps = {}) {
   const navigate = useNavigate();
-  // ADR-0029：页面级项目筛选（D5 快照语义——后端按 plan_run.project_id 过滤）
-  const [projectKey, setProjectKey] = useState<string | undefined>(undefined);
+  // ADR-0029 / D4：页面级项目筛选同步 URL `?project=`（重定向 /results?project= 无损保留）
+  const { getString, updateParams } = useUrlFilterParams();
+  const projectKey = getString('project', '') || undefined;
+  const setProjectKey = (next: string | undefined) => updateParams({ project: next || undefined });
 
   const { data, isLoading, isError, error, refetch } = useQuery<ResultsSummary>({
     queryKey: ['results-summary', { projectKey: projectKey ?? null }],
@@ -48,40 +56,48 @@ export default function ResultsPage() {
   const stats = data?.runs_by_status;
 
   if (isError) {
+    const errorNode = (
+      <ErrorState
+        // 未知项目 key：按错误态渲染（后端统一 404），不吞成空数据
+        title={isProject404 ? '项目不存在' : '加载测试结果失败'}
+        description={isProject404
+          ? `项目 "${projectKey}" 不存在，请清除筛选或核对 key`
+          : toApiError(error).message}
+        onRetry={isProject404 ? undefined : () => void refetch()}
+        action={isProject404 ? (
+          <Button variant="outline" onClick={() => setProjectKey(undefined)}>
+            清除项目筛选
+          </Button>
+        ) : undefined}
+      />
+    );
+    if (embedded) {
+      return (
+        <div className={LAYOUT.pageGap} data-testid="results-overview-panel">
+          {errorNode}
+        </div>
+      );
+    }
     return (
       <PageContainer width="content" className={LAYOUT.pageGap}>
-        <PageHeader title="测试结果" subtitle="测试运行统计与风险分布概览" />
-        <ErrorState
-          // 未知项目 key：按错误态渲染（后端统一 404），不吞成空数据
-          title={isProject404 ? '项目不存在' : '加载测试结果失败'}
-          description={isProject404
-            ? `项目 "${projectKey}" 不存在，请清除筛选或核对 key`
-            : toApiError(error).message}
-          onRetry={isProject404 ? undefined : () => void refetch()}
-          action={isProject404 ? (
-            <Button variant="outline" onClick={() => setProjectKey(undefined)}>
-              清除项目筛选
-            </Button>
-          ) : undefined}
-        />
+        <PageHeader title={ENTITY_LABELS.resultsOverview} subtitle="测试运行统计与风险分布概览" />
+        {errorNode}
       </PageContainer>
     );
   }
 
-  return (
-    <PageContainer width="content" className={LAYOUT.pageGap}>
-      <PageHeader
-        title="测试结果"
-        subtitle="测试运行统计与风险分布概览"
-        action={
+  const content = (
+    <>
+      {embedded && (
+        <div className="flex items-center justify-end">
           <ProjectFilterSelect
             value={projectKey}
             onChange={setProjectKey}
             className="w-52"
             testId="results-project-filter"
           />
-        }
-      />
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <DashboardStatCard
@@ -194,6 +210,32 @@ export default function ResultsPage() {
           )}
         </CardContent>
       </Card>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className={LAYOUT.pageGap} data-testid="results-overview-panel">
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <PageContainer width="content" className={LAYOUT.pageGap}>
+      <PageHeader
+        title={ENTITY_LABELS.resultsOverview}
+        subtitle="测试运行统计与风险分布概览"
+        action={
+          <ProjectFilterSelect
+            value={projectKey}
+            onChange={setProjectKey}
+            className="w-52"
+            testId="results-project-filter"
+          />
+        }
+      />
+      {content}
     </PageContainer>
   );
 }

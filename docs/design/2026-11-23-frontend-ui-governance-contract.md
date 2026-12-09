@@ -1,9 +1,9 @@
-# 前端 UI 治理前置契约（v1.0）
+# 前端 UI 治理前置契约（v1.1）
 
-> **最后更新**：2026-11-23  
-> **状态**：Accepted v1.0（Owner 已完成 D1–D6 全部战略裁决；统一跟踪台账见 [#4117](https://github.com/DUElost/stability-test-platform/issues/4117)）  
-> **代码基线**：`origin/main@29ce5a060`  
-> **关联文档**：[`2026-08-21-frontend-page-shell-spec.md`](./2026-08-21-frontend-page-shell-spec.md)、[`writing-conventions.md`](../development/writing-conventions.md)（ADR-0059）、[`ADR-0029`](../adr/ADR-0029-project-taxonomy-and-param-layering.md)、[`ADR-0060`](../adr/ADR-0060-plan-parameter-meaning-and-effective-values.md)
+> **最后更新**：2026-12-09  
+> **状态**：Accepted v1.1（v1.0 由 Owner 完成 D1–D6 裁决，台账见 [#4117](https://github.com/DUElost/stability-test-platform/issues/4117)；v1.1 同步 [`2026-12-07-domain-and-frontend-ia-redesign.md`](./2026-12-07-domain-and-frontend-ia-redesign.md) 4 组 12 页导航、跨页查询键与 Wave 2/3 解冻范围，载体见 [#4432](https://github.com/DUElost/stability-test-platform/issues/4432)）  
+> **代码基线**：`origin/main@1b24a9680`  
+> **关联文档**：[`2026-12-07-domain-and-frontend-ia-redesign.md`](./2026-12-07-domain-and-frontend-ia-redesign.md)、[`2026-08-21-frontend-page-shell-spec.md`](./2026-08-21-frontend-page-shell-spec.md)、[`writing-conventions.md`](../development/writing-conventions.md)（ADR-0059）、[`ADR-0029`](../adr/ADR-0029-project-taxonomy-and-param-layering.md)、[`ADR-0060`](../adr/ADR-0060-plan-parameter-meaning-and-effective-values.md)
 
 本文的规则句按 ADR-0059（`docs/development/writing-conventions.md` §3）书写，只使用「必须 / 不得 / 建议 / 可以」并写明执行者。本文约束 `frontend/src/**` 中所有新写与改动的页面、组件及前端守卫测试；本契约生效后，`frontend/src/design-system/tokens.ts` 中「全站仅用原生 `<select>`」的历史 B4 注释正式废止，以本文 §2.1 为准。
 
@@ -59,7 +59,7 @@
 2. `PageContainer` 宽度档维持 4 档（`form` / `content` / `wide` / `bleed`）；自管理内部滚动与高密边距的页面，实施者必须使用 `scrollable={false}` 加 `flex-1 min-h-0`（或经 `PageContainer` 正式支持的紧凑边距变体），不得对 `width="bleed"` 叠加临时手写 `p-4 lg:p-6`，也不得使用 `h-[calc(100vh-...)]` 硬算高度。
 3. `AppShell` 顶栏为全站唯一紧凑单行页头（`48px`），所有业务页必须通过 `PageHeader` 或 `useHeaderSlot` 写入标题、面包屑或轻量动态上下文；实施者不得在列表页顶栏堆叠说明书式静态副标题，也不得在正文区自绘与顶栏重复的标题栏。
 4. 在物理设备（`/devices`）与 Agent host（`/hosts`）高密列表工作台页中，实施者必须将页面级创建与运维进度操作（例如「添加设备」「添加主机」「安装/热更新进度」）放置在页面内容区 `FilterWorkbench` 右侧操作区，不得将其与 `AppShell` 全局壳层工具混排在顶栏右侧；其余未迁移页的 `PageHeader.action` 可以保留兼容直至按批收口。
-5. 共享壳层维护者必须在 `AppShell` 全局工具区与左侧页面上下文区之间提供清晰分隔，将实时连接态常态静音为紧凑状态指示器（仅在断线异常态展开警示徽标），移除侧栏收起态悬浮覆盖内容区的居中展开按钮并持久化侧栏折叠态，且默认展开高频核心导航组（仅默认折叠「更多功能」）；同时必须消除 `HeaderSlotContext` 根级非 memo 重渲染与 `useSocketIO` 广播触发 `AppShell` 双重渲染、卸载误删全局 `online` 监听的缺陷。
+5. 共享壳层维护者必须在 `AppShell` 全局工具区与左侧页面上下文区之间提供清晰分隔，将实时连接态常态静音为紧凑状态指示器（仅在断线异常态展开警示徽标），移除侧栏收起态悬浮覆盖内容区的居中展开按钮并持久化侧栏折叠态，且默认展开 4 组 12 页侧栏导航的全部业务分组（概览与项目 / 测试与执行 / 分析报告 / 资源管理，不再保留默认折叠的「更多功能」分组）；同时必须消除 `HeaderSlotContext` 根级非 memo 重渲染与 `useSocketIO` 广播触发 `AppShell` 双重渲染、卸载误删全局 `online` 监听的缺陷。
 
 ### 3.2 视觉密度与首屏预算标准
 
@@ -87,7 +87,7 @@
 
 1. 本平台维持**页面级项目筛选**，实施者不得在 `AppShell` 顶栏引入全局项目切换器（遵守 ADR-0029 v2.5；支持多浏览器标签独立查看不同项目，点击侧栏导航默认进入全局视图）。
 2. 所有列表页、检索页与多页签页的筛选条件、页码、页容量及激活页签，实施者必须通过 `useUrlFilterParams` 同步至 URL Query Params。
-3. 跨页通用查询键必须统一使用下列键名：`project`、`host`、`q`、`status`、`plan`、`planRun`、`tab`、`page`、`pageSize`、`drawer`。
+3. 实施者必须统一使用下列跨页通用查询键名：`project`、`host`、`specialty`、`rootRun`、`devices`、`q`、`status`、`plan`、`planRun`、`tab`、`page`、`pageSize`、`drawer`。
 4. 当筛选条件导致列表为空时，实施者必须保留 `FilterWorkbench` 与「清除筛选」入口，不得卸载筛选栏退回首次引导空态。
 5. 实施者不得在 React render 阶段同步调用 `setSearchParams` 或父级 URL 更新回调；级联筛选失效清理必须在事件处理或受控 `useEffect` 中完成。
 
@@ -125,21 +125,17 @@
 2. **Phase 2（前后端联调）**：
    - 实施者必须联调 `#496`、`#3325`、`#83` 与 `#3514`，将 `DevicesPage`、`HostsPage` 与 `PlanRunDetailPage` 设备矩阵切换为服务端真分页、服务端检索与真实 facet 计数，并完成 3,750 设备多查看者真实浏览器规模验收。
 
-### 5.2 Phase 1 防返工冻结清单（9 页仅最小止血）
+### 5.2 防返工冻结清单（v1.1：5 页仅最小止血）
 
-在对应 `[L3]` 产品规划或模块定位拍板前，实施者对以下 9 个冻结页面仅可以执行明确的最小止血（修错态、错色、断链、越界、AI 入口与角标），不得进行整页信息架构重设计或深度 UI 精修：
+在对应 `[L3]` 产品规划或模块定位拍板前，实施者对以下 5 个冻结页面仅可以执行明确的最小止血（修错态、错色、断链、越界、AI 入口与角标），不得进行整页信息架构重设计或深度 UI 精修：
 
-1. `ResultsPage`
-2. `RunReportPage`
-3. `IssueTrackerPage`
-4. `Dashboard`
-5. `FileServerPage`
-6. `AssistantPage`
-7. `AssistantApprovalsPage`
-8. `SchedulesPage`
-9. `SettingsPage`（含 `/settings/ai-assistant` 归属）
+1. `RunReportPage`
+2. `FileServerPage`
+3. `AssistantPage`
+4. `AssistantApprovalsPage`
+5. `SettingsPage`（含 `/settings/ai-assistant` 归属）
 
-`DevicesPage`（1 号标杆页）与 `HostsPage`（2 号铺开页）已提前解锁，不属冻结清单；在 `DevicesPage` 完成 `stp-ui-review` 实机验收定调前，实施者不得启动 `HostsPage` 与 Wave 4 页面改造。
+`DevicesPage`（1 号标杆页）与 `HostsPage`（2 号铺开页）已于 Phase 1 解锁；自 v1.1 起，`Dashboard`、`ResultsPage`、`IssueTrackerPage` 与 `SchedulesPage` 已按 [`2026-12-07-domain-and-frontend-ia-redesign.md`](./2026-12-07-domain-and-frontend-ia-redesign.md) 解除 L3 冻结，实施者可以在 Wave 2 与 Wave 3 对应批次单元中改造这 4 页，不得在未声明批次单元内跨范围改写其余 5 个冻结页面的内部业务逻辑。
 
 ---
 
