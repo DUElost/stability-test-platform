@@ -25,10 +25,18 @@ from backend.agent.contracts.device_return import (
     DISARM_RESULT_NOT_EXECUTED,
     DISARM_RESULT_READBACK_FAILED,
     DISARM_RESULTS,
+    DISCHARGE_CAPABILITY_AUTO_DISCHARGE,
+    DISCHARGE_CAPABILITY_DISARM_ONLY_UNVERIFIED,
+    DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY,
+    DISCHARGE_CAPABILITY_REMEDIATION_FLASH,
     EXECUTING_DISARM,
     FAMILY_STEPS,
+    FLASH_INTEGRITY_FAMILY,
     LEASE_LOST_REASON,
+    OBLIGATION_FAMILIES,
     ONBOARDED,
+    classify_debt_discharge_capability,
+    is_split_disarm_step_for_family,
     map_step_outcome_to_disarm_result,
     note_footprint_started,
     select_disarm_steps,
@@ -1534,3 +1542,114 @@ class TestLastStepErrorInitialization3972:
         )
         assert entry["result"] == DISARM_RESULT_NOT_EXECUTED
         assert entry["reason"] == "execution_not_started"
+
+
+class TestObligationRegistryAndDischargeCapability4408:
+    """#4406 / #4408 B18 U1: four-state discharge capability and split disarm role."""
+
+    def test_four_state_discharge_capability_matrix(self):
+        # 1. auto_discharge: verified MTK power-cycle, verified MTK gpu, and dual-readback usb_net
+        assert classify_debt_discharge_capability(
+            "power-cycle",
+            platform="MTK",
+            model="MLD_LX2",
+            cause=DISARM_RESULT_NOT_EXECUTED,
+        ) == (DISCHARGE_CAPABILITY_AUTO_DISCHARGE, None)
+        assert classify_debt_discharge_capability(
+            "gpu",
+            platform="MTK",
+            model="MLD_LX3",
+            cause=DISARM_RESULT_FAILED,
+        ) == (DISCHARGE_CAPABILITY_AUTO_DISCHARGE, None)
+        assert classify_debt_discharge_capability(
+            "usb_net",
+            platform="UNISOC",
+            model="Z2581",
+            cause=DISARM_RESULT_FAILED,
+        ) == (DISCHARGE_CAPABILITY_AUTO_DISCHARGE, None)
+
+        # 2. disarm_only_unverified: onboarded family on unverified device class (#3837 Z2581)
+        cap, reason = classify_debt_discharge_capability(
+            "gpu",
+            platform="UNISOC",
+            model="Z2581",
+            cause=DISARM_RESULT_NOT_EXECUTED,
+        )
+        assert cap == DISCHARGE_CAPABILITY_DISARM_ONLY_UNVERIFIED
+        assert reason == "combination_unverified"
+
+        # 3. manual_override_only: non-onboarded standing family (monkey/sleep/mtbf)
+        cap, reason = classify_debt_discharge_capability(
+            "monkey",
+            platform="MTK",
+            model="MLD_LX2",
+            cause=DISARM_RESULT_INCOMPLETE,
+        )
+        assert cap == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+        assert reason == "no_auto_discharge_script"
+
+        # 4. remediation_flash vs manual_override_only on flash_integrity
+        clean_info = {"status": "FAILED", "force_abort": False}
+        assert classify_debt_discharge_capability(
+            FLASH_INTEGRITY_FAMILY,
+            platform="UNISOC",
+            model="Z2581",
+            cause="atomic_pre_register",
+            source_job_terminal_info=clean_info,
+            remediation_enabled=True,
+        ) == (DISCHARGE_CAPABILITY_REMEDIATION_FLASH, None)
+
+        cap_disabled, reason_disabled = classify_debt_discharge_capability(
+            FLASH_INTEGRITY_FAMILY,
+            platform="UNISOC",
+            model="Z2581",
+            cause="atomic_pre_register",
+            source_job_terminal_info=clean_info,
+            remediation_enabled=False,
+        )
+        assert cap_disabled == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+        assert reason_disabled == "remediation_disabled"
+
+        for blocked_info, expected_reason in (
+            ({"status": "ABORTED", "force_abort": True}, "force_abort"),
+            ({"status": "FAILED", "abort_intensity": "force"}, "force_abort"),
+            ({"status": "UNKNOWN"}, "unknown_recovery"),
+            ({"status": "FAILED", "unknown_recovered": True}, "unknown_recovery"),
+            ({"status": "FAILED", "lease_lost": True}, "lease_lost"),
+            ({"status": "FAILED", "graceful_shutdown": True}, "graceful_shutdown_unverified"),
+        ):
+            cap_blk, reason_blk = classify_debt_discharge_capability(
+                FLASH_INTEGRITY_FAMILY,
+                platform="MTK",
+                model="MLD_LX2",
+                cause="atomic_pre_register",
+                source_job_terminal_info=blocked_info,
+                remediation_enabled=True,
+            )
+            assert cap_blk == DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY
+            assert reason_blk == expected_reason
+
+        assert classify_debt_discharge_capability(
+            "unknown_family",
+            platform="MTK",
+            model="MLD_LX2",
+            cause="failed",
+        ) == (DISCHARGE_CAPABILITY_MANUAL_OVERRIDE_ONLY, "unregistered_family")
+
+    def test_is_split_disarm_step_for_family(self):
+        # Legacy unsplit gpu_finish@1.0.8 (#3837) and collect-only 1.1.0 are NOT split disarm
+        assert is_split_disarm_step_for_family("gpu", "gpu_finish", "1.0.8") is False
+        assert is_split_disarm_step_for_family("gpu", "gpu_finish", "1.1.0") is False
+        assert is_split_disarm_step_for_family("gpu", "gpu_disarm", "1.0.0") is True
+        assert is_split_disarm_step_for_family("gpu", "gpu_disarm", "") is False
+
+        assert is_split_disarm_step_for_family("power-cycle", "powercycle_finish", "1.0.8") is False
+        assert is_split_disarm_step_for_family("power-cycle", "powercycle_disarm", "1.0.8") is True
+        assert is_split_disarm_step_for_family("power-cycle", "powercycle_disarm", "1.0.12") is True
+
+        assert is_split_disarm_step_for_family("usb_net", "teardown_network", "1.0.0") is True
+        assert is_split_disarm_step_for_family("usb_net", "teardown_network", "0.9.0") is False
+
+        assert is_split_disarm_step_for_family("monkey", "monkey_teardown", "1.0.0") is False
+        assert is_split_disarm_step_for_family(FLASH_INTEGRITY_FAMILY, "flash_unisoc", "1.0.0") is False
+        assert set(OBLIGATION_FAMILIES) == set(FAMILY_STEPS) | {FLASH_INTEGRITY_FAMILY}
