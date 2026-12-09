@@ -35,7 +35,25 @@ Class: feature
 
 ## Verification
 
-- 待本地 Vitest、静态 UI 守卫、`check:quick` 与隔离 `stp-ui-review` Playwright 双视口双主题截图验收完成后据实回填。
+- **前端类型、Lint、死代码与单元测试（隔离 worktree）**：
+  - `npm --prefix frontend run type-check`（`tsc --noEmit && tsc --noEmit -p tsconfig.node.json`）：通过；
+  - `npx --prefix frontend eslint frontend/src --max-warnings 0`：0 errors / 0 warnings；
+  - `npm --prefix frontend run test -- --run`：168 个测试文件、1537 项用例全绿（含 `Sidebar.test.tsx`、`routeTitles.test.ts`、`useDocumentTitle.test.tsx`、`IssueTrackerPage.test.tsx`、`PlanListPage.test.tsx` 与新增 `legacyRedirects.test.tsx` 5 项）；
+  - `knip --include files --dependencies`：无未引用文件或依赖。
+- **静态契约守卫与全量本地门禁**：
+  - `.venv/bin/python scripts/run_pytest.py tests/test_frontend_filter_workbench_guard.py tests/test_frontend_product_layout.py tests/test_frontend_bulk_selection_guard_2614.py tests/test_frontend_device_table_virtual_guard_83.py tests/test_frontend_sticky_header_opacity.py`：28 passed；
+  - `.venv/bin/python tools/dev/check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_governance_surface.py --check --base origin/main`：全绿（S1–S15 / S5x）；
+  - `.venv/bin/python scripts/run_gates.py check:quick`：16/16 gates PASS。
+- **隔离预览栈 `stp-ui-review` 实机 Playwright 验收（UI 治理契约 §6.2）**：
+  - 启动 `.venv/bin/python tools/dev/ui_review_env.py up --sha cafd5d9a55c1d3fb59add95975b8021007795c33`；
+  - 定向 W2-U1 Playwright 探针 26/26 项通过（`failures: []`、`pageErrors: []`、`http5xx: []`）：
+    - admin 侧栏 4 组 12 页全部默认展开，非 admin 隐藏 `/network-supply` 与 `/storage`（10 项）；
+    - `/results?project=P525` 无损重定向至 `/issue-tracker?project=P525&tab=overview` 并挂载 `results-overview-panel`、`document.title === '结果与问题 | STP'`；
+    - `/test-suites?q=demo` 无损重定向至 `/orchestration/plans?q=demo&specialty=mtbf&tab=suites` 并挂载 `embedded-test-suites`、`document.title === '测试方案 | STP'`，切回「测试方案」页签清除 `tab`；
+    - `1440×900` 与 `1280×800` × 亮/暗双主题覆盖 `/`、`/issue-tracker?tab=overview`、`/orchestration/plans?specialty=mtbf&tab=suites`、`/devices`、`/hosts` 全部 `docOverflow === 0`；`/devices` 同排 6 枚筛选控件等高（`36px`，`delta = 0px`）；
+    - 通过 `read_file` 人工审阅 6 张亮/暗双主题截图，布局、对比度与页签状态正常；
+  - 仓库内置 `node tools/dev/ux_invariant_crawler.mjs --out-dir /tmp/ux-probe-w2-u1 --slow-ms 300`：`routesChecked: 14`、`errors: 0`；
+  - 验收完成后已执行 `.venv/bin/python tools/dev/ui_review_env.py down` 清理全部预览容器。
 
 ## Revisit
 
