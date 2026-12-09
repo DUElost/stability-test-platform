@@ -410,11 +410,19 @@ class TestRebindApi:
         assert db_session.get(Device, device.id).host_id == "rb-h1"
         assert _audit_rows(db_session, device.id) == []
 
-    def test_just_powered_off_device_rejected(self, client, db_session, admin_headers):
-        """B4-b：ADB 已断开但 last_seen 仍在静默期内 → 409 DEVICE_NOT_QUIET。"""
+    def test_just_powered_off_device_rejected(
+        self, client, db_session, admin_headers, monkeypatch,
+    ):
+        """B4-b：ADB 已断开但 last_seen 仍在静默期内 → 409 DEVICE_NOT_QUIET。
+
+        相对墙钟冻结：模块级 `_NOW` 在全量套件跑过 QUIET_PERIOD 后会漂出静默窗，
+        使本用例从 409 变成 200（pr-backend-tests-informational 约 46min 必现）。
+        """
+        fixed = datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr(device_rebind, "_utcnow", lambda: fixed)
         device = _device(
             db_session, "RB-RECENT-OFF",
-            adb_connected=False, last_seen=_NOW - timedelta(seconds=60),
+            adb_connected=False, last_seen=fixed - timedelta(seconds=60),
         )
         _host(db_session, "rb-h2")
         resp = _rebind(client, device.id, "rb-h2", admin_headers)
