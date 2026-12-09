@@ -24,8 +24,22 @@ export function disarmResultLabel(value: string): string {
   return DISARM_RESULT_LABELS[value] ?? value;
 }
 
-/** 已登记专项（ADR-0061 D1.7 当前五个）；未知 family 保留机器值展示。 */
-export const REGISTERED_FAMILIES = ['power-cycle', 'sleep', 'mtbf', 'gpu', 'monkey'] as const;
+/** 事件屏障义务族（仅在 returnState 存在条目时参与聚合，缺失不拉低已归还）。 */
+export const FLASH_INTEGRITY_FAMILY = 'flash_integrity' as const;
+export const EVENT_SCOPED_FAMILIES = [FLASH_INTEGRITY_FAMILY] as const;
+
+/** 常驻义务族（ADR-0061 / B13 / B18 U1 共享契约 6 族；缺失按未验证处理）。 */
+export const STANDING_FAMILIES = [
+  'power-cycle',
+  'sleep',
+  'mtbf',
+  'gpu',
+  'monkey',
+  'usb_net',
+] as const;
+
+/** 已登记全部义务族（覆盖 OBLIGATION_FAMILIES 全部 7 族）；未知 family 保留机器值展示。 */
+export const REGISTERED_FAMILIES = [...STANDING_FAMILIES, ...EVENT_SCOPED_FAMILIES] as const;
 
 export const FAMILY_LABELS: Record<string, string> = {
   'power-cycle': '开关机',
@@ -33,6 +47,8 @@ export const FAMILY_LABELS: Record<string, string> = {
   mtbf: 'MTBF',
   gpu: 'GPU',
   monkey: 'Monkey',
+  usb_net: 'USB 供网',
+  flash_integrity: '刷机完整性',
 };
 
 export function familyLabel(family: string): string {
@@ -76,16 +92,25 @@ export function debtSourceKindLabel(value: string): string {
 export type DeviceReturnAggregate = 'uninitialized' | 'debt' | 'unverified' | 'returned';
 
 /**
- * 设备级归还状态：欠账 > 未验证 > 已归还（ADR-0061 D1.4）。
+ * 设备级归还状态：欠账 > 未验证 > 已归还（ADR-0061 D1.4 / #4406 U4）。
  *
  * return_state 为空 = 未初始化（阶段 B 激活前），不得推断为已归还；
- * 任一已登记专项没有记录时按未验证处理（后端 device_aggregate_return_state 同口径）。
+ * 常驻族缺失按未验证处理，事件屏障族（flash_integrity）仅在存在对应条目时参与聚合，
+ * 与后端 `device_aggregate_return_state` 严格同构。
  */
 export function deviceReturnAggregate(
   returnState?: Record<string, ReturnStateEntry> | null,
 ): DeviceReturnAggregate {
   if (!returnState || Object.keys(returnState).length === 0) return 'uninitialized';
-  const states = REGISTERED_FAMILIES.map((family) => returnState[family]?.state ?? 'unverified');
+  const states: string[] = STANDING_FAMILIES.map(
+    (family) => returnState[family]?.state || 'unverified',
+  );
+  for (const family of EVENT_SCOPED_FAMILIES) {
+    const entry = returnState[family];
+    if (entry != null) {
+      states.push(entry.state || 'unverified');
+    }
+  }
   if (states.includes('debt')) return 'debt';
   if (states.some((state) => state !== 'returned')) return 'unverified';
   return 'returned';
@@ -97,6 +122,45 @@ export const DEVICE_RETURN_AGGREGATE_LABELS: Record<DeviceReturnAggregate, strin
   unverified: '未验证',
   returned: '已归还',
 };
+
+/** 欠账自动清偿能力提示（#4406 U1/U2/U4；缺省或未知值优雅降级不抛错）。 */
+export const DISCHARGE_CAPABILITY_LABELS: Record<string, string> = {
+  auto_discharge: '可自动清偿',
+  disarm_only_unverified: '可自动停服但机型未验证，需人工放行',
+  remediation_flash: '可受控自动重刷恢复',
+  manual_override_only: '仅支持人工放行',
+};
+
+export function dischargeCapabilityLabel(
+  capability: string | null | undefined,
+  family?: string,
+): string | null {
+  if (!capability) return null;
+  if (capability === 'manual_override_only' && family === FLASH_INTEGRITY_FAMILY) {
+    return '需确认无残留刷机进程后人工放行';
+  }
+  return DISCHARGE_CAPABILITY_LABELS[capability] ?? capability;
+}
+
+/** 欠账无法自动清偿的阻断原因提示（#4406 U1/U2/U4；未知值原样回退）。 */
+export const DISCHARGE_BLOCKER_REASON_LABELS: Record<string, string> = {
+  combination_unverified: '机型组合未验证',
+  no_auto_discharge_script: '无自动解除脚本',
+  remediation_disabled: '未启用自动重刷',
+  force_abort: '强制中止（force_abort）',
+  unknown_recovery: '失联恢复（unknown_recovery）',
+  lease_lost: '租约丢失（lease_lost）',
+  graceful_shutdown_unverified: '优雅关机未验证',
+  source_job_terminal_info_missing: '来源作业终态缺失',
+  source_job_not_clean_failed: '非洁净失败终态',
+  not_onboarded: '专项未接入',
+  unregistered_family: '未登记专项',
+};
+
+export function dischargeBlockerReasonLabel(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  return DISCHARGE_BLOCKER_REASON_LABELS[reason] ?? reason;
+}
 
 /** 人工放行原因类别（下拉固定四值，ADR-0061 D5.7 / #3723 U6）。 */
 export const OVERRIDE_REASON_OPTIONS: Array<{ value: string; label: string }> = [

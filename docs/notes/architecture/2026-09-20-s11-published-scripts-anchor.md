@@ -1,6 +1,6 @@
 # S11 补「已发布脚本不可删改」锚（e82515 F5）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

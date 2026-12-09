@@ -1,7 +1,9 @@
 # ADR-0036 通知投递语义契约（起草）
 
-Status: proposed
+Status: implemented
 Class: architecture
+
+> 状态校准（2026-12-09）：[ADR-0036](../../adr/ADR-0036-notification-delivery-semantics.md) 已 Accepted v1.0，D1–D9 投递契约已随 #1167 落地于 `backend/services/notification_delivery.py` 与迁移 `cc33dd44ee55`；正文保留原起草时点快照。
 
 ## Decision
 

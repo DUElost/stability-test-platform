@@ -1,6 +1,6 @@
 # 协调域外云端实施者 M2 与对称前检
 
-Status: proposed
+Status: implemented
 Class: process
 
 ## Decision

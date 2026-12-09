@@ -1,6 +1,6 @@
 # G2：Codex Stop 路径、质量反馈与 scoped 根继承
 
-Status: proposed
+Status: implemented
 Class: bug-fix
 - **Requirement**: [#3557](https://github.com/DUElost/stability-test-platform/issues/3557)，父载体 [#3516](https://github.com/DUElost/stability-test-platform/issues/3516)
 

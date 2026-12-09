@@ -23,6 +23,9 @@ Class: process
    - 支持 `current` / `trace` / `review` / `all` 四模式检索、`--class`/`--issue`/`--file`/`--since`/`--status`/`--include-archived` 过滤、多层级均衡配额、`--audit` 体检与 `--self-test` 自测，配套单元测试 `tests/test_doc_search.py`。
 4. **落地专用检索 Skill `.claude/skills/doc-lookup/SKILL.md`**：
    - 经 `.agents/skills` 软链共享给多 Harness，规范“先定意图选模式 → 先看卡片再精读 → L2/L3 结论须回源码核验 → 写前查重防碎片”的检索闭环；文案按 `docs/development/writing-conventions.md`（ADR-0059）编写并自查。
+5. **C 类 Agent Note 元数据状态校准（后续独立收口）**：
+   - 逐篇对照现行代码、ADR 头部、CI workflow 与 GitHub Issue 状态核验全部 69 份非 `implemented`/`legacy` 的 Note（52 份 `proposed`、11 份 `preview`、5 份 `accepted`、1 份 `in progress`）：将其中 **64 份**已实证落地的条目校准为 `Status: implemented`（8 份原起草/预览快照文首加一行 `状态校准（2026-12-09）` 引用块保留历史正文原貌），避免检索时将已合入特性误报为未落地草案；
+   - 保留 **5 份**确属未完结提案或活台账为 `Status: proposed`（`2026-09-03-platform-risk-register.md`、`2026-09-15-center-storage-and-merge-locus-proposal.md`、`2026-09-20-device-quarantine-proposal.md`、`2026-09-15-device-log-flow-issue-backlog.md`、`2026-09-20-dependency-convergence-739.md`）；另经核对 `docs/acceptance/2026-plan-c-sprint4-real-device.md` 仅 2 步被 #213 取代、其余仍为历史验收记录，维持原样。
 
 ## Alternatives
 
@@ -37,9 +40,10 @@ Class: process
 - `python scripts/run_pytest.py tests/test_adr_index_status_2989.py tests/test_governance_m7_board_3205.py tests/test_doc_search.py -v`（14 passed，含 0700/0600 独占缓存权限、设计草案排除出 current、英文 `Superseded by` 与 `/issues/<N>` URL 回归测试）
 - `python scripts/run_pytest.py tests/ -q`（完整 CI 同口径离线子集，排除 5 个 PG 容器测试）：**2758 passed, 19 skipped**
 - `ruff check backend/ tools/ scripts/ tests/`、`python -m compileall -q backend/ tools/ scripts/ tests/`、`check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_transitions.py`、`collapse-blank-pollution.py --check`（全部通过；隔离 worktree 未安装 `frontend/node_modules`，`eslint`/`tsc`/`knip` 交由 PR required CI 核验）
+- C 类状态校准轮（2026-12-09）：`doc_search.py --audit --no-cache` 确认 `docs/notes/` 状态收敛为 `implemented=1612 / legacy=51 / proposed=5`（0 `preview`/`accepted`/`in-progress`）；`check_governance_surface.py --check --base origin/main`（S1–S15、S5x 全绿）；`scripts/run_pytest.py tests/test_doc_search.py tests/test_excel_dependency_inventory.py tests/test_alert_count_claims_are_live.py tests/test_memory_lint.py -q`（69 passed）；`check:quick` 非前端 13/16 项门禁及 `ip-leak` / `invariant-diff` / `collapse-blank-pollution` 全绿（`schema-at-head` 因隔离环境未配 `DATABASE_URL` 跳过，`eslint`/`tsc`/`knip` 因 worktree 无 `frontend/node_modules` 交由 PR required CI）。
 
 ## Revisit
 
-- `docs/notes/` 当前仍有 51 份 `Status: proposed` 与 11 份 `Status: preview` 待按真实合入状态核销（可通过 `doc_search.py --audit` 跟踪），后续可在独立清理单中逐批校准。
+- 剩余 5 份 `Status: proposed` 均为真实未完结提案/活台账（`#777` Risk Register、`#2188` 中心存储 A 步与日志流转台账、设备隔离位提案、`#739` xlwt→openpyxl 阶段 1–3）；后续对应事项落地或否决时按 `docs/notes/README.md` 校准为 `implemented` 或 `rejected`。
 - 若未来 `docs/adr/` 数量增长超过 120 篇触及 `docs/adr/README.md` 的 240 行 / 32 KB S6 预算，届时按实际 ADR 规模同步调参，不得放宽单行 420 bytes 编年史上限。
 - 若后续需要承接含真实内网 IP/主机清单/个人运维笔记的私有知识库，可再独立评估外置私有 Vault，不与本仓公开文档混用。

@@ -17,14 +17,17 @@ import type {
   DeviceReturnOverrideResult,
 } from '@/utils/api/types';
 import {
+  FLASH_INTEGRITY_FAMILY,
   OVERRIDE_REASON_OPTIONS,
   REGISTERED_FAMILIES,
+  STANDING_FAMILIES,
   familyLabel,
 } from './deviceReturn';
 
 interface Props {
   isOpen: boolean;
   isSubmitting?: boolean;
+  hasOpenFlashIntegrity?: boolean;
   result: DeviceReturnOverrideResult | null;
   onClose: () => void;
   onSubmit: (payload: DeviceReturnOverrideRequest) => void;
@@ -41,6 +44,7 @@ const CHECKBOX = 'h-4 w-4 rounded border-border accent-primary';
 export function DeviceReturnOverrideDialog({
   isOpen,
   isSubmitting = false,
+  hasOpenFlashIntegrity = false,
   result,
   onClose,
   onSubmit,
@@ -49,9 +53,11 @@ export function DeviceReturnOverrideDialog({
   const [selected, setSelected] = useState<string[]>([]);
   const [reason, setReason] = useState('');
   const [evidence, setEvidence] = useState('');
+  const [confirmNoResidualFlashProcess, setConfirmNoResidualFlashProcess] = useState(false);
   const [familyError, setFamilyError] = useState('');
   const [reasonError, setReasonError] = useState('');
   const [evidenceError, setEvidenceError] = useState('');
+  const [flashConfirmError, setFlashConfirmError] = useState('');
   // React 官方「prop 变化时调整 state」模式：重新打开即清空上一次的输入/错误。
   const [wasOpen, setWasOpen] = useState(isOpen);
   if (isOpen !== wasOpen) {
@@ -61,17 +67,28 @@ export function DeviceReturnOverrideDialog({
       setSelected([]);
       setReason('');
       setEvidence('');
+      setConfirmNoResidualFlashProcess(false);
       setFamilyError('');
       setReasonError('');
       setEvidenceError('');
+      setFlashConfirmError('');
     }
   }
 
+  const selectableFamilies = hasOpenFlashIntegrity ? REGISTERED_FAMILIES : STANDING_FAMILIES;
+  const requiresFlashConfirm =
+    hasOpenFlashIntegrity && (allSelected || selected.includes(FLASH_INTEGRITY_FAMILY));
+
   const toggleFamily = (family: string) => {
     setFamilyError('');
-    setSelected((prev) =>
-      prev.includes(family) ? prev.filter((item) => item !== family) : [...prev, family],
-    );
+    const next = selected.includes(family)
+      ? selected.filter((item) => item !== family)
+      : [...selected, family];
+    setSelected(next);
+    if (!allSelected && !next.includes(FLASH_INTEGRITY_FAMILY)) {
+      setConfirmNoResidualFlashProcess(false);
+      setFlashConfirmError('');
+    }
   };
 
   const handleSubmit = (event: React.FormEvent) => {
@@ -90,11 +107,16 @@ export function DeviceReturnOverrideDialog({
       setEvidenceError('请填写证据引用（必填）');
       invalid = true;
     }
+    if (requiresFlashConfirm && !confirmNoResidualFlashProcess) {
+      setFlashConfirmError('请先确认目标宿主机无残留刷机进程');
+      invalid = true;
+    }
     if (invalid) return;
     onSubmit({
       families: allSelected ? null : families,
       reason_category: reason as DeviceReturnOverrideReason,
       evidence_ref: evidence.trim(),
+      ...(requiresFlashConfirm ? { confirm_no_residual_flash_process: true } : {}),
     });
   };
 
@@ -135,15 +157,20 @@ export function DeviceReturnOverrideDialog({
                   checked={allSelected}
                   disabled={isSubmitting}
                   onChange={(event) => {
-                    setAllSelected(event.target.checked);
+                    const checked = event.target.checked;
+                    setAllSelected(checked);
                     setFamilyError('');
+                    if (!checked && !selected.includes(FLASH_INTEGRITY_FAMILY)) {
+                      setConfirmNoResidualFlashProcess(false);
+                      setFlashConfirmError('');
+                    }
                   }}
                   aria-label="全部专项"
                 />
                 全部专项
               </label>
               <div className="mt-2 grid grid-cols-2 gap-1.5">
-                {REGISTERED_FAMILIES.map((family) => (
+                {selectableFamilies.map((family) => (
                   <label key={family} className="flex items-center gap-2 text-sm">
                     <input
                       type="checkbox"
@@ -159,6 +186,29 @@ export function DeviceReturnOverrideDialog({
               </div>
               {familyError ? <p className={FORM.error}>{familyError}</p> : null}
             </fieldset>
+
+            {requiresFlashConfirm ? (
+              <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-3">
+                <label className="flex items-start gap-2 text-sm font-medium text-foreground">
+                  <input
+                    type="checkbox"
+                    className={cn(CHECKBOX, 'mt-0.5 shrink-0')}
+                    checked={confirmNoResidualFlashProcess}
+                    disabled={isSubmitting}
+                    data-testid="return-override-flash-confirm"
+                    onChange={(event) => {
+                      setConfirmNoResidualFlashProcess(event.target.checked);
+                      setFlashConfirmError('');
+                    }}
+                  />
+                  <span>已确认目标宿主机无残留刷机进程</span>
+                </label>
+                <p className={FORM.hint}>
+                  ADR-0065 D6.5：放行刷机完整性欠账前，须确认目标宿主机无残留 spd_dump / flash_tool 等刷机进程。
+                </p>
+                {flashConfirmError ? <p className={FORM.error}>{flashConfirmError}</p> : null}
+              </div>
+            ) : null}
 
             <div>
               <label htmlFor="return-override-reason" className={FORM.label}>

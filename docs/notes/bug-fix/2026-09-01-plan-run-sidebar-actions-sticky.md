@@ -1,6 +1,6 @@
 # PlanRun 详情：侧栏操作条位置
 
-Status: preview
+Status: implemented
 Class: bug-fix
 
 ## Decision

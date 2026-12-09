@@ -1,6 +1,6 @@
 # ADR-0021 / 0033：幽灵 `script_meta` / `script_sha` 勘误
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

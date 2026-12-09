@@ -129,4 +129,145 @@ describe('DeviceReturnPanel', () => {
     expect(screen.getByTestId('return-override-result')).toHaveTextContent('已释放欠账租约');
     expect(screen.getByTestId('return-override-result')).toHaveTextContent('剩余 0 条');
   });
+
+  it('renders usb_net / flash_integrity rows, aggregate badge, and capability/blocker hints', async () => {
+    mockReturnDebts.mockResolvedValue([
+      {
+        id: 21,
+        family: 'usb_net',
+        source_kind: 'job',
+        source_job_id: 1001,
+        cause: 'failed',
+        created_at: '2026-12-09T01:00:00Z',
+        discharge_capability: 'auto_discharge',
+        discharge_blocker_reason: null,
+      },
+      {
+        id: 22,
+        family: 'gpu',
+        source_kind: 'job',
+        source_job_id: 1002,
+        cause: 'not_executed',
+        created_at: '2026-12-09T01:05:00Z',
+        discharge_capability: 'disarm_only_unverified',
+        discharge_blocker_reason: 'combination_unverified',
+      },
+      {
+        id: 23,
+        family: 'flash_integrity',
+        source_kind: 'job',
+        source_job_id: 1003,
+        cause: 'atomic_pre_register',
+        created_at: '2026-12-09T01:10:00Z',
+        discharge_capability: 'manual_override_only',
+        discharge_blocker_reason: 'force_abort',
+      },
+      {
+        id: 24,
+        family: 'flash_integrity',
+        source_kind: 'job',
+        source_job_id: 1004,
+        cause: 'atomic_pre_register',
+        created_at: '2026-12-09T01:15:00Z',
+        discharge_capability: 'remediation_flash',
+        discharge_blocker_reason: null,
+      },
+    ]);
+    render(
+      wrapper(
+        <DeviceReturnPanel
+          deviceId={12}
+          returnState={{
+            'power-cycle': { state: 'returned', source: 'job' },
+            sleep: { state: 'returned', source: 'job' },
+            mtbf: { state: 'returned', source: 'job' },
+            gpu: { state: 'debt', source: 'job' },
+            monkey: { state: 'returned', source: 'job' },
+            usb_net: { state: 'debt', source: 'job' },
+            flash_integrity: { state: 'debt', source: 'job' },
+          }}
+          isAdmin={false}
+        />,
+      ),
+    );
+
+    expect(screen.getByTestId('device-return-summary-12')).toHaveTextContent('欠账');
+    expect(screen.getByTestId('device-return-family-12-usb_net')).toHaveTextContent('USB 供网');
+    expect(screen.getByTestId('device-return-family-12-flash_integrity')).toHaveTextContent('刷机完整性');
+
+    const usbNetDebt = await screen.findByTestId('device-return-debt-21');
+    expect(usbNetDebt).toHaveTextContent('USB 供网');
+    expect(screen.getByTestId('device-return-debt-capability-21')).toHaveTextContent('可自动清偿');
+    expect(screen.queryByTestId('device-return-debt-blocker-21')).not.toBeInTheDocument();
+
+    const gpuDebt = screen.getByTestId('device-return-debt-22');
+    expect(gpuDebt).toHaveTextContent('GPU');
+    expect(screen.getByTestId('device-return-debt-capability-22')).toHaveTextContent(
+      '可自动停服但机型未验证，需人工放行',
+    );
+    expect(screen.getByTestId('device-return-debt-blocker-22')).toHaveTextContent('阻断：机型组合未验证');
+
+    const flashManualDebt = screen.getByTestId('device-return-debt-23');
+    expect(flashManualDebt).toHaveTextContent('刷机完整性');
+    expect(screen.getByTestId('device-return-debt-capability-23')).toHaveTextContent(
+      '需确认无残留刷机进程后人工放行',
+    );
+    expect(screen.getByTestId('device-return-debt-blocker-23')).toHaveTextContent(
+      '阻断：强制中止（force_abort）',
+    );
+
+    expect(screen.getByTestId('device-return-debt-capability-24')).toHaveTextContent(
+      '可受控自动重刷恢复',
+    );
+  });
+
+  it('passes open flash_integrity status to override dialog for D6.5 confirmation', async () => {
+    mockReturnDebts.mockResolvedValue([
+      {
+        id: 31,
+        family: 'flash_integrity',
+        source_kind: 'job',
+        source_job_id: 2001,
+        cause: 'atomic_pre_register',
+        created_at: '2026-12-09T02:00:00Z',
+        discharge_capability: 'manual_override_only',
+        discharge_blocker_reason: 'remediation_disabled',
+      },
+    ]);
+    mockReturnOverride.mockResolvedValue({
+      device_id: 15,
+      families: ['flash_integrity'],
+      closed_count: 1,
+      debt_lease_released: true,
+      open_debt_count: 0,
+    });
+    render(
+      wrapper(
+        <DeviceReturnPanel
+          deviceId={15}
+          returnState={{
+            flash_integrity: { state: 'debt', source: 'job' },
+          }}
+          isAdmin
+        />,
+      ),
+    );
+
+    await screen.findByTestId('device-return-debt-31');
+    await userEvent.click(screen.getByTestId('device-return-override-15'));
+    await userEvent.click(screen.getByLabelText('专项 刷机完整性'));
+    await userEvent.selectOptions(screen.getByLabelText('原因类别'), 'flashed');
+    await userEvent.type(screen.getByLabelText('证据引用'), 'flash-job-2001');
+    await userEvent.click(screen.getByTestId('return-override-flash-confirm'));
+    await userEvent.click(screen.getByTestId('return-override-submit'));
+
+    await waitFor(() =>
+      expect(mockReturnOverride).toHaveBeenCalledWith(15, {
+        families: ['flash_integrity'],
+        reason_category: 'flashed',
+        evidence_ref: 'flash-job-2001',
+        confirm_no_residual_flash_process: true,
+      }),
+    );
+  });
 });

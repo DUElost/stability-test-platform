@@ -1,6 +1,6 @@
 # PlanRun 侧栏：Hero 被 flex 纵向压扁
 
-Status: preview
+Status: implemented
 Class: bug-fix
 
 ## Decision

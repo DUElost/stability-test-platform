@@ -1,6 +1,6 @@
 # UNISOC 控制面 merge 废止 MTK `-merge_files_list`（ADR 修订，#4280）
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

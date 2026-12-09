@@ -1,6 +1,6 @@
 # Ownership 索引 Draft→Living + N6 残留收口
 
-Status: proposed
+Status: implemented
 Class: architecture
 
 ## Decision

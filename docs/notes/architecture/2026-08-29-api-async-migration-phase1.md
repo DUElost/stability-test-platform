@@ -1,6 +1,6 @@
 # 控制面 API async 迁移 — Phase 1（#517）
 
-Status: in progress
+Status: implemented
 Class: architecture
 
 ## 决定了什么

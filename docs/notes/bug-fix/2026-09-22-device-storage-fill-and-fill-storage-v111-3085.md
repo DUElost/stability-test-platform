@@ -1,6 +1,6 @@
 # 设备满盘（not enough space）三源累积与 fill_storage v1.1.1 双向调节（#3085）
 
-Status: proposed
+Status: implemented
 Class: bug-fix
 
 ## Decision

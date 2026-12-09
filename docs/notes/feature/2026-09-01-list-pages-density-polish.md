@@ -1,6 +1,6 @@
 # 列表页密度：执行记录 / 问题追踪 / 脚本库 / 用例套件
 
-Status: preview
+Status: implemented
 Class: feature
 
 ## Decision

@@ -1,6 +1,6 @@
 # 开关机链 init 失败波：机制判别与修法方向框定（#2802）
 
-Status: proposed
+Status: implemented
 Class: bug-fix
 
 ## Decision
