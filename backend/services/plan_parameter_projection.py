@@ -56,6 +56,7 @@ from backend.services.plan_dispatcher_core import (
     script_defaults,
 )
 from backend.services.project_log_profile import (
+    RESOLUTION_SOURCE_DEVICE_DERIVED,
     STATUS_APPLIED,
     STATUS_NOT_APPLICABLE,
     STATUS_PENDING_DEVICES,
@@ -1201,9 +1202,11 @@ def _project_log_profile_decisions(
     status = project_log_profile.get("status")
     if not status or status == STATUS_NOT_APPLICABLE:
         return []
-    pkey = project_log_profile.get("project_key") or "unknown"
+    pkey = project_log_profile.get("project_key")
     ver = project_log_profile.get("log_profile_version")
-    ver_tag = f"{pkey}@v{ver}" if ver is not None else str(pkey)
+    ver_tag = f"{pkey}@v{ver}" if pkey and ver is not None else (str(pkey) if pkey else "unknown")
+    resolution_source = project_log_profile.get("resolution_source")
+    is_device_derived = resolution_source == RESOLUTION_SOURCE_DEVICE_DERIVED
     if status == STATUS_PENDING_DEVICES:
         return [DispatchDecision(
             kind="project_log_profile",
@@ -1216,7 +1219,12 @@ def _project_log_profile_decisions(
     if status == STATUS_APPLIED:
         eval_ids = project_log_profile.get("evaluated_device_ids") or []
         excl_ids = project_log_profile.get("excluded_serial_conflict_device_ids") or []
-        factors = [f"已应用项目 {ver_tag} 日志预设（有效判定设备 {len(eval_ids)} 台）"]
+        headline = (
+            f"已按设备归属自动推导并应用项目 {ver_tag} 日志预设（有效判定设备 {len(eval_ids)} 台）"
+            if is_device_derived
+            else f"已应用项目 {ver_tag} 日志预设（有效判定设备 {len(eval_ids)} 台）"
+        )
+        factors = [headline]
         if excl_ids:
             factors.append(f"已按 #2649 剔除序列号冲突设备 {len(excl_ids)} 台")
         return [DispatchDecision(
@@ -1232,37 +1240,61 @@ def _project_log_profile_decisions(
         reasons: list[str] = []
         if unmapped:
             reasons.append(f"未映射设备 {unmapped} 台")
-        if other_cnt or other_keys:
-            reasons.append(
-                f"归属其他项目设备 {other_cnt} 台（{', '.join(other_keys)}）"
-                if other_keys
-                else f"归属其他项目设备 {other_cnt} 台"
+        if pkey:
+            if other_cnt or other_keys:
+                reasons.append(
+                    f"归属其他项目设备 {other_cnt} 台（{', '.join(other_keys)}）"
+                    if other_keys
+                    else f"归属其他项目设备 {other_cnt} 台"
+                )
+            detail = "；".join(reasons) if reasons else "目标设备与项目归属不一致"
+            text = f"项目 {ver_tag} 日志预设未生效（{detail}），已回退为脚本默认与步骤显式配置"
+        else:
+            if len(other_keys) > 1:
+                reasons.append(f"涉及多个项目（{', '.join(other_keys)}，共 {other_cnt} 台）")
+            elif other_keys:
+                reasons.append(f"已映射项目 {', '.join(other_keys)}（{other_cnt} 台）")
+            detail = "；".join(reasons) if reasons else "目标设备未唯一归属同一项目"
+            text = (
+                f"通用方案目标设备未唯一归属同一项目，项目日志预设未生效（{detail}），"
+                "已回退为脚本默认与步骤显式配置"
             )
-        detail = "；".join(reasons) if reasons else "目标设备与项目归属不一致"
         return [DispatchDecision(
             kind="project_log_profile",
             state="unset_definite",
-            factors=[
-                f"项目 {ver_tag} 日志预设未生效（{detail}），已回退为脚本默认与步骤显式配置"
-            ],
+            factors=[text],
         )]
     if status == STATUS_SKIPPED_UNBOUND_PLAN:
         return [DispatchDecision(
             kind="project_log_profile",
             state="unset_definite",
-            factors=["Plan 未绑定项目，未应用项目日志预设（回退为脚本默认与步骤显式配置）"],
+            factors=[
+                "Plan 未绑定项目（静态预估回退为脚本默认与步骤显式配置；"
+                "派发时若全部有效目标设备归属同一活跃 USER 项目将自动推导应用）"
+            ],
         )]
     if status == STATUS_SKIPPED_PROJECT_INACTIVE:
+        text = (
+            f"按设备推导的项目 {pkey or 'unknown'} 不存在、非 USER 或已归档，"
+            "未应用项目日志预设（回退为脚本默认与步骤显式配置）"
+            if is_device_derived
+            else "绑定项目不存在、非 USER 或已归档，未应用项目日志预设（回退为脚本默认与步骤显式配置）"
+        )
         return [DispatchDecision(
             kind="project_log_profile",
             state="unset_definite",
-            factors=["绑定项目不存在、非 USER 或已归档，未应用项目日志预设（回退为脚本默认与步骤显式配置）"],
+            factors=[text],
         )]
     if status == STATUS_SKIPPED_EMPTY_PROFILE:
+        text = (
+            f"按设备推导的项目 {pkey or 'unknown'} 未配置日志预设，已回退为脚本默认与步骤显式配置"
+            if is_device_derived
+            else f"绑定项目 {pkey or 'unknown'} 未配置日志预设，已回退为脚本默认与步骤显式配置"
+        )
         return [DispatchDecision(
             kind="project_log_profile",
             state="unset_definite",
-            factors=[f"绑定项目 {pkey} 未配置日志预设，已回退为脚本默认与步骤显式配置"],
+            factors=[text],
         )]
     return []
 

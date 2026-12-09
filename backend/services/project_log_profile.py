@@ -31,16 +31,151 @@ STATUS_SKIPPED_EMPTY_PROFILE = "skipped_empty_profile"
 STATUS_SKIPPED_DEVICE_MISMATCH = "skipped_device_mismatch"
 STATUS_PENDING_DEVICES = "pending_devices"
 
+RESOLUTION_SOURCE_PLAN_BOUND = "plan_bound"
+RESOLUTION_SOURCE_DEVICE_DERIVED = "device_derived"
+VALID_RESOLUTION_SOURCES = frozenset({
+    RESOLUTION_SOURCE_PLAN_BOUND,
+    RESOLUTION_SOURCE_DEVICE_DERIVED,
+})
+
+# ADR-0067 v1.1 D3.3 / D4.1：仅允许 5 个派发/预览态进入 run/preview、prepare_plan_run 与确认指纹；
+# ``pending_devices`` 与 ``skipped_unbound_plan`` 仅限无目标设备的静态投影入口。
 DISPATCH_STATUSES = frozenset({
     STATUS_APPLIED,
     STATUS_NOT_APPLICABLE,
-    STATUS_SKIPPED_UNBOUND_PLAN,
     STATUS_SKIPPED_PROJECT_INACTIVE,
     STATUS_SKIPPED_EMPTY_PROFILE,
     STATUS_SKIPPED_DEVICE_MISMATCH,
 })
 
-ALL_STATUSES = DISPATCH_STATUSES | {STATUS_PENDING_DEVICES}
+ALL_STATUSES = DISPATCH_STATUSES | {STATUS_PENDING_DEVICES, STATUS_SKIPPED_UNBOUND_PLAN}
+
+
+@dataclass(frozen=True)
+class DeviceAttributionSnapshot:
+    """单次 ``READ COMMITTED`` 归属读快照（ADR-0067 v1.1 D4.3）。
+
+    在单次 ``prepare_plan_run`` / ``preview_plan_dispatch_sync`` 内对
+    ``evaluated_device_ids`` 仅执行一次 ``Device ⟕ ProjectModel(is_active=TRUE) ⟕ TestProject``
+    查询，并在内存中同时服务：
+    1. 日志预设归属判定（路径 A / 路径 B 严格 100% 一致性）；
+    2. ``PlanRun.project_id`` 报表与项目矩阵归属冻结（Owner 2026-12-07 R1 选项 a）。
+    """
+
+    evaluated_device_ids: tuple[int, ...]
+    mapped_by_device: Mapping[int, frozenset[tuple[int, Optional[str]]]]
+
+
+def read_device_attribution_snapshot(
+    db: Session,
+    evaluated_device_ids: Iterable[int],
+) -> DeviceAttributionSnapshot:
+    """对有效设备集执行唯一一次 ``READ COMMITTED`` 归属读快照（ADR-0067 v1.1 D4.3）。"""
+    eval_ids = tuple(sorted(set(int(d) for d in evaluated_device_ids)))
+    if not eval_ids:
+        return DeviceAttributionSnapshot(evaluated_device_ids=(), mapped_by_device={})
+
+    rows = db.execute(
+        select(
+            Device.id,
+            ProjectModel.project_id.label("mapped_project_id"),
+            TestProject.project_key.label("mapped_project_key"),
+        )
+        .select_from(Device)
+        .outerjoin(
+            ProjectModel,
+            attribution_join_on(Device.model, Device.product),
+        )
+        .outerjoin(TestProject, TestProject.id == ProjectModel.project_id)
+        .where(Device.id.in_(eval_ids))
+    ).all()
+
+    buckets: dict[int, set[tuple[int, Optional[str]]]] = {}
+    for row in rows:
+        bucket = buckets.setdefault(int(row.id), set())
+        if row.mapped_project_id is not None:
+            bucket.add((int(row.mapped_project_id), row.mapped_project_key))
+
+    frozen_map = {did: frozenset(items) for did, items in buckets.items()}
+    return DeviceAttributionSnapshot(
+        evaluated_device_ids=eval_ids,
+        mapped_by_device=frozen_map,
+    )
+
+
+def infer_frozen_project_from_snapshot(
+    plan_project_id: Optional[int],
+    *,
+    project_log_profile: Optional[Mapping[str, Any]],
+    attribution_snapshot: Optional[DeviceAttributionSnapshot],
+) -> tuple[Optional[int], bool, list[str]]:
+    """基于单次归属读快照冻结 ``PlanRun.project_id``（ADR-0067 v1.1 D4.3，Owner R1 选项 a）。
+
+    - ``plan.project_id IS NOT NULL`` → 直接冻结 ``plan.project_id``（``project_inferred=False``）；
+    - ``plan.project_id IS NULL`` 且预设为 ``applied``（``device_derived``）→ 直取
+      ``derived_project_id``（``project_inferred=True``，无 ``project_mixed``），与
+      ``plan_snapshot["project_log_profile"]["project_id"]`` 无条件一致，不被已剔除的
+      ``#2649`` 冲突设备众数覆盖；
+    - ``plan.project_id IS NULL`` 且预设为 ``skipped_*`` / ``not_applicable`` → 按同一
+      归属读快照内 ``evaluated_device_ids`` 的设备计数众数冻结（全部未映射返回 ``None``；
+      存在多项目有效设备时写入 ``project_mixed``）。
+    返回 ``(frozen_project_id, project_inferred, mixed_project_keys)``。
+    """
+    if plan_project_id is not None:
+        return int(plan_project_id), False, []
+
+    if (
+        isinstance(project_log_profile, Mapping)
+        and project_log_profile.get("status") == STATUS_APPLIED
+        and project_log_profile.get("resolution_source") == RESOLUTION_SOURCE_DEVICE_DERIVED
+        and project_log_profile.get("project_id") is not None
+    ):
+        return int(project_log_profile["project_id"]), True, []
+
+    if attribution_snapshot is None or not attribution_snapshot.evaluated_device_ids:
+        return None, False, []
+
+    counts: dict[int, int] = {}
+    keys_by_pid: dict[int, str] = {}
+    for did in attribution_snapshot.evaluated_device_ids:
+        mapped = attribution_snapshot.mapped_by_device.get(did)
+        if not mapped:
+            continue
+        for pid, pkey in mapped:
+            counts[pid] = counts.get(pid, 0) + 1
+            if pkey:
+                keys_by_pid[pid] = pkey
+
+    if not counts:
+        return None, False, []
+
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    frozen = ranked[0][0]
+    mixed_keys = (
+        sorted(keys_by_pid.get(pid, f"project:{pid}") for pid in counts)
+        if len(counts) > 1
+        else []
+    )
+    return frozen, True, mixed_keys
+
+
+def _load_project_for_dispatch(
+    db: Session,
+    project_id: int,
+    *,
+    lock_for_share: bool,
+) -> Optional[TestProject]:
+    """按无环锁序 ``Plan (FOR SHARE) -> TestProject (FOR SHARE)`` 刷新并加载项目行。"""
+    stmt = select(TestProject).where(TestProject.id == project_id)
+    if lock_for_share:
+        bind = db.get_bind()
+        is_sqlite = bind is not None and bind.dialect.name.startswith("sqlite")
+        if not is_sqlite:
+            stmt = stmt.with_for_update(read=True)
+    return db.execute(
+        stmt,
+        execution_options={"populate_existing": True},
+    ).scalar_one_or_none()
 
 
 @dataclass(frozen=True)
@@ -171,6 +306,7 @@ def partition_serial_conflict_devices(
 def _resolution_payload(
     *,
     status: str,
+    resolution_source: Optional[str],
     project_id: Optional[int],
     project_key: Optional[str],
     log_profile_version: Optional[int],
@@ -181,6 +317,7 @@ def _resolution_payload(
 ) -> dict[str, Any]:
     return {
         "status": status,
+        "resolution_source": resolution_source,
         "project_id": project_id,
         "project_key": project_key,
         "log_profile_version": log_profile_version,
@@ -233,6 +370,7 @@ def resolve_project_log_profile_static(
     if not has_enabled_log_prepare_step(steps):
         return _resolution_payload(
             status=STATUS_NOT_APPLICABLE,
+            resolution_source=None,
             project_id=resolved_project_id,
             project_key=resolved_project_key,
             log_profile_version=resolved_version,
@@ -244,6 +382,7 @@ def resolve_project_log_profile_static(
     if plan_project_id is None and normalized_key is None:
         return _resolution_payload(
             status=STATUS_SKIPPED_UNBOUND_PLAN,
+            resolution_source=None,
             project_id=None,
             project_key=None,
             log_profile_version=None,
@@ -259,6 +398,7 @@ def resolve_project_log_profile_static(
     ):
         return _resolution_payload(
             status=STATUS_SKIPPED_PROJECT_INACTIVE,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=resolved_project_id,
             project_key=resolved_project_key,
             log_profile_version=resolved_version,
@@ -271,6 +411,7 @@ def resolve_project_log_profile_static(
     if not cleaned:
         return _resolution_payload(
             status=STATUS_SKIPPED_EMPTY_PROFILE,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=project.id,
             project_key=project.project_key,
             log_profile_version=int(project.log_profile_version),
@@ -281,6 +422,7 @@ def resolve_project_log_profile_static(
 
     return _resolution_payload(
         status=STATUS_PENDING_DEVICES,
+        resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
         project_id=project.id,
         project_key=project.project_key,
         log_profile_version=int(project.log_profile_version),
@@ -297,13 +439,20 @@ def resolve_project_log_profile_for_dispatch(
     *,
     evaluated_device_ids: list[int],
     excluded_serial_conflict_device_ids: list[int],
+    attribution_snapshot: Optional[DeviceAttributionSnapshot] = None,
+    lock_derived_project: bool = True,
 ) -> dict[str, Any]:
-    """preview 与 prepare_plan_run 共用的单次 D3.2 五条件判定器（ADR-0067 D3 / D4.3）。
+    """preview 与 prepare_plan_run 共用的单次 D3.2 双路径判定器（ADR-0067 v1.1 D3 / D4.3）。
 
-    前置条件：调用方在 ``prepare_plan_run`` 中已通过 ``load_plan_graph_for_confirmation``
-    按 ``Plan (FOR SHARE) -> TestProject (FOR SHARE)`` 锁定并将 ``TestProject`` 刷新入
-    session identity map；本函数经 ``db.get(TestProject, plan.project_id)`` 复用同一
-    已锁定实例，并仅执行一次 ``READ COMMITTED`` 归属查询。
+    前置条件：调用方已通过 ``load_plan_graph_for_confirmation`` 持有 ``Plan (FOR SHARE)``
+    （路径 A 同时已锁定并刷新 ``TestProject(id=plan.project_id) (FOR SHARE)``）。
+    - 路径 A（``plan.project_id IS NOT NULL``）：校验绑定项目为 ``USER+ACTIVE``、非空
+      ``log_profile`` 且 100% 有效设备归属该项目，命中时 ``resolution_source="plan_bound"``；
+    - 路径 B（通用 Plan，``plan.project_id IS NULL``）：基于单次 ``READ COMMITTED``
+      归属读快照校验 100% 有效设备唯一映射至同一 ``derived_project_id``，在已持
+      ``Plan (FOR SHARE)`` 下追加 ``TestProject(id=derived_project_id) (FOR SHARE)``
+      并重验已锁定行满足 ``USER+ACTIVE`` 与非空 ``log_profile``，命中时
+      ``resolution_source="device_derived"``；不得返回 ``skipped_unbound_plan``。
     """
     eval_ids = sorted(set(int(d) for d in evaluated_device_ids))
     excl_ids = sorted(set(int(d) for d in excluded_serial_conflict_device_ids))
@@ -320,6 +469,7 @@ def resolve_project_log_profile_for_dispatch(
     if not has_enabled_log_prepare_step(steps):
         return _resolution_payload(
             status=STATUS_NOT_APPLICABLE,
+            resolution_source=None,
             project_id=plan_project_id,
             project_key=resolved_project_key,
             log_profile_version=resolved_version,
@@ -328,17 +478,120 @@ def resolve_project_log_profile_for_dispatch(
             excluded_serial_conflict_device_ids=excl_ids,
         )
 
+    # ── 路径 B：通用测试方案（plan.project_id IS NULL，ADR-0067 v1.1 D3.2） ──
     if plan_project_id is None:
+        if not eval_ids:
+            return _resolution_payload(
+                status=STATUS_SKIPPED_DEVICE_MISMATCH,
+                resolution_source=None,
+                project_id=None,
+                project_key=None,
+                log_profile_version=None,
+                effective_profile=None,
+                evaluated_device_ids=eval_ids,
+                excluded_serial_conflict_device_ids=excl_ids,
+                mismatch_summary={
+                    "unmapped_count": 0,
+                    "other_project_keys": [],
+                    "other_project_device_count": 0,
+                },
+            )
+
+        snapshot = (
+            attribution_snapshot
+            if attribution_snapshot is not None
+            else read_device_attribution_snapshot(db, eval_ids)
+        )
+        unmapped_count = 0
+        mapped_device_count = 0
+        distinct_project_ids: set[int] = set()
+        distinct_project_keys: set[str] = set()
+        multi_project_device = False
+
+        for did in eval_ids:
+            mapped = snapshot.mapped_by_device.get(did)
+            if not mapped:
+                unmapped_count += 1
+                continue
+            mapped_device_count += 1
+            device_pids = {pid for pid, _ in mapped}
+            if len(device_pids) > 1:
+                multi_project_device = True
+            for pid, pkey in mapped:
+                distinct_project_ids.add(pid)
+                distinct_project_keys.add(pkey or f"project:{pid}")
+
+        if unmapped_count > 0 or multi_project_device or len(distinct_project_ids) != 1:
+            return _resolution_payload(
+                status=STATUS_SKIPPED_DEVICE_MISMATCH,
+                resolution_source=None,
+                project_id=None,
+                project_key=None,
+                log_profile_version=None,
+                effective_profile=None,
+                evaluated_device_ids=eval_ids,
+                excluded_serial_conflict_device_ids=excl_ids,
+                mismatch_summary={
+                    "unmapped_count": unmapped_count,
+                    "other_project_keys": sorted(distinct_project_keys),
+                    "other_project_device_count": mapped_device_count,
+                },
+            )
+
+        derived_project_id = next(iter(distinct_project_ids))
+        # ADR-0067 v1.1 D3.2 / D4.3：在已持 Plan (FOR SHARE) 下追加
+        # TestProject(id=derived_project_id) (FOR SHARE) 并基于锁定刷新行重验。
+        derived_project = _load_project_for_dispatch(
+            db, derived_project_id, lock_for_share=lock_derived_project,
+        )
+        derived_key = derived_project.project_key if derived_project is not None else None
+        derived_ver = (
+            int(derived_project.log_profile_version)
+            if derived_project is not None
+            else None
+        )
+        if (
+            derived_project is None
+            or derived_project.source != "USER"
+            or derived_project.status != "ACTIVE"
+        ):
+            return _resolution_payload(
+                status=STATUS_SKIPPED_PROJECT_INACTIVE,
+                resolution_source=RESOLUTION_SOURCE_DEVICE_DERIVED,
+                project_id=derived_project_id,
+                project_key=derived_key,
+                log_profile_version=derived_ver,
+                effective_profile=None,
+                evaluated_device_ids=eval_ids,
+                excluded_serial_conflict_device_ids=excl_ids,
+            )
+
+        cleaned = _safe_normalize_profile(derived_project.log_profile)
+        if not cleaned:
+            return _resolution_payload(
+                status=STATUS_SKIPPED_EMPTY_PROFILE,
+                resolution_source=RESOLUTION_SOURCE_DEVICE_DERIVED,
+                project_id=derived_project.id,
+                project_key=derived_project.project_key,
+                log_profile_version=int(derived_project.log_profile_version),
+                effective_profile=None,
+                evaluated_device_ids=eval_ids,
+                excluded_serial_conflict_device_ids=excl_ids,
+            )
+
         return _resolution_payload(
-            status=STATUS_SKIPPED_UNBOUND_PLAN,
-            project_id=None,
-            project_key=None,
-            log_profile_version=None,
-            effective_profile=None,
+            status=STATUS_APPLIED,
+            resolution_source=RESOLUTION_SOURCE_DEVICE_DERIVED,
+            project_id=derived_project.id,
+            project_key=derived_project.project_key,
+            log_profile_version=int(derived_project.log_profile_version),
+            effective_profile=cleaned,
             evaluated_device_ids=eval_ids,
             excluded_serial_conflict_device_ids=excl_ids,
+            mismatch_summary=None,
         )
 
+    # ── 路径 A：Plan 显式绑定项目（plan.project_id IS NOT NULL） ──────────────
     if (
         project is None
         or project.source != "USER"
@@ -346,6 +599,7 @@ def resolve_project_log_profile_for_dispatch(
     ):
         return _resolution_payload(
             status=STATUS_SKIPPED_PROJECT_INACTIVE,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=plan_project_id,
             project_key=resolved_project_key,
             log_profile_version=resolved_version,
@@ -358,6 +612,7 @@ def resolve_project_log_profile_for_dispatch(
     if not cleaned:
         return _resolution_payload(
             status=STATUS_SKIPPED_EMPTY_PROFILE,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=project.id,
             project_key=project.project_key,
             log_profile_version=int(project.log_profile_version),
@@ -369,6 +624,7 @@ def resolve_project_log_profile_for_dispatch(
     if not eval_ids:
         return _resolution_payload(
             status=STATUS_SKIPPED_DEVICE_MISMATCH,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=project.id,
             project_key=project.project_key,
             log_profile_version=int(project.log_profile_version),
@@ -382,28 +638,11 @@ def resolve_project_log_profile_for_dispatch(
             },
         )
 
-    # 单次 READ COMMITTED 读快照（ADR-0067 D4.3）：
-    # Device.model ⋈ ProjectModel(is_active=TRUE) ⋈ TestProject
-    rows = db.execute(
-        select(
-            Device.id,
-            ProjectModel.project_id.label("mapped_project_id"),
-            TestProject.project_key.label("mapped_project_key"),
-        )
-        .select_from(Device)
-        .outerjoin(
-            ProjectModel,
-            attribution_join_on(Device.model, Device.product),
-        )
-        .outerjoin(TestProject, TestProject.id == ProjectModel.project_id)
-        .where(Device.id.in_(eval_ids))
-    ).all()
-
-    mapped_by_device: dict[int, set[tuple[int, Optional[str]]]] = {}
-    for row in rows:
-        bucket = mapped_by_device.setdefault(int(row.id), set())
-        if row.mapped_project_id is not None:
-            bucket.add((int(row.mapped_project_id), row.mapped_project_key))
+    snapshot = (
+        attribution_snapshot
+        if attribution_snapshot is not None
+        else read_device_attribution_snapshot(db, eval_ids)
+    )
 
     unmapped_count = 0
     other_project_device_count = 0
@@ -411,7 +650,7 @@ def resolve_project_log_profile_for_dispatch(
     all_match = True
 
     for did in eval_ids:
-        mapped = mapped_by_device.get(did)
+        mapped = snapshot.mapped_by_device.get(did)
         if not mapped:
             unmapped_count += 1
             all_match = False
@@ -428,6 +667,7 @@ def resolve_project_log_profile_for_dispatch(
     if all_match:
         return _resolution_payload(
             status=STATUS_APPLIED,
+            resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
             project_id=project.id,
             project_key=project.project_key,
             log_profile_version=int(project.log_profile_version),
@@ -439,6 +679,7 @@ def resolve_project_log_profile_for_dispatch(
 
     return _resolution_payload(
         status=STATUS_SKIPPED_DEVICE_MISMATCH,
+        resolution_source=RESOLUTION_SOURCE_PLAN_BOUND,
         project_id=project.id,
         project_key=project.project_key,
         log_profile_version=int(project.log_profile_version),

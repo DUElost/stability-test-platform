@@ -352,7 +352,7 @@ class TestDeviceReturnTransientRetryAndLogging:
         assert "return_debt_token_rejected" in caplog.text
         assert 7 not in consumer409._debts
 
-        # HTTP 422 maps to executed_unverified with warning log
+        # HTTP 422 maps to unverified_rejected with ERROR stalled log (#4406 B18-U3)
         caplog.clear()
         consumer422, debt422, _ = self._make_consumer()
         resp422 = requests.Response()
@@ -362,10 +362,25 @@ class TestDeviceReturnTransientRetryAndLogging:
             "report_return_discharge",
             lambda *_a, **_kw: (_ for _ in ()).throw(requests.HTTPError(response=resp422)),
         )
-        with caplog.at_level(logging.WARNING, logger=device_return.logger.name):
+        with caplog.at_level(logging.ERROR, logger=device_return.logger.name):
             consumer422._execute(debt422, ["power-cycle"])
+        assert "return_debt_discharge_unverified_stalled" in caplog.text
+        assert debt422.attempts["power-cycle"] == (100.0, "unverified_rejected")
+
+        # Other HTTP errors (e.g. 500) still map to unreported with warning log
+        caplog.clear()
+        consumer500, debt500, _ = self._make_consumer()
+        resp500 = requests.Response()
+        resp500.status_code = 500
+        monkeypatch.setattr(
+            device_return,
+            "report_return_discharge",
+            lambda *_a, **_kw: (_ for _ in ()).throw(requests.HTTPError(response=resp500)),
+        )
+        with caplog.at_level(logging.WARNING, logger=device_return.logger.name):
+            consumer500._execute(debt500, ["power-cycle"])
         assert "return_debt_report_http_error" in caplog.text
-        assert debt422.attempts["power-cycle"] == (100.0, "executed_unverified")
+        assert debt500.attempts["power-cycle"] == (100.0, "unreported")
 
         # RequestException defers cleanly with retry_after_s log
         caplog.clear()

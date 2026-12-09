@@ -2077,6 +2077,8 @@ export type ProjectLogProfileStatus =
   | 'skipped_device_mismatch'
   | 'pending_devices';
 
+export type ProjectLogProfileResolutionSource = 'plan_bound' | 'device_derived';
+
 export interface ProjectLogProfileMismatchSummary {
   unmapped_count: number;
   other_project_keys: string[];
@@ -2085,6 +2087,7 @@ export interface ProjectLogProfileMismatchSummary {
 
 export interface ProjectLogProfileProjection {
   status: ProjectLogProfileStatus;
+  resolution_source?: ProjectLogProfileResolutionSource | null;
   project_id?: number | null;
   project_key?: string | null;
   log_profile_version?: number | null;

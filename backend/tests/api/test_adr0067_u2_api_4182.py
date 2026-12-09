@@ -214,14 +214,24 @@ def test_saved_projection_preview_run_v2_and_l2_l3_http_flow(
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["project_log_profile"]["status"] == "pending_devices"
 
-    # 旧 stp-l1-v1 被 API 422 拒绝并提示 stp-l1-v2
-    v1_resp = client.post(
+    # 旧 stp-l1-v1 与 stp-l1-v2 被 API 返回 409 PLAN_CONFIRMATION_CHANGED（ADR-0067 v1.1 D4.4）
+    for legacy_token in ("stp-l1-v1:" + "a" * 64, "stp-l1-v2:" + "b" * 64):
+        legacy_resp = client.post(
+            f"/api/v1/plans/{plan.id}/run",
+            headers=auth_headers,
+            json={"device_ids": [dev_ok.id], "confirmation_fingerprint": legacy_token},
+        )
+        assert legacy_resp.status_code == 409, legacy_resp.text
+        assert legacy_resp.json()["detail"]["code"] == "PLAN_CONFIRMATION_CHANGED"
+
+    # 非法格式字符串仍返回 422 并提示 stp-l1-v3:
+    bad_resp = client.post(
         f"/api/v1/plans/{plan.id}/run",
         headers=auth_headers,
-        json={"device_ids": [dev_ok.id], "confirmation_fingerprint": "stp-l1-v1:" + "a" * 64},
+        json={"device_ids": [dev_ok.id], "confirmation_fingerprint": "invalid-token"},
     )
-    assert v1_resp.status_code == 422
-    assert "stp-l1-v2:" in v1_resp.text
+    assert bad_resp.status_code == 422
+    assert "stp-l1-v3:" in bad_resp.text
 
     # Preview 含 #2649 正常设备 + 冲突设备
     prev = client.post(
@@ -233,10 +243,11 @@ def test_saved_projection_preview_run_v2_and_l2_l3_http_flow(
     pdata = prev.json()["data"]
     assert pdata["device_ids"] == [dev_ok.id, dev_sc.id]
     assert pdata["project_log_profile"]["status"] == "applied"
+    assert pdata["project_log_profile"]["resolution_source"] == "plan_bound"
     assert pdata["project_log_profile"]["evaluated_device_ids"] == [dev_ok.id]
     assert pdata["project_log_profile"]["excluded_serial_conflict_device_ids"] == [dev_sc.id]
     token = pdata["confirmation_fingerprint"]
-    assert token.startswith("stp-l1-v2:")
+    assert token.startswith("stp-l1-v3:")
 
     # 使用同一选择与 v2 指纹派发成功
     run_resp = client.post(
