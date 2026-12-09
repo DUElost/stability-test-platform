@@ -21,24 +21,31 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from backend.core import database as _core_database
 from backend.models.enums import JobStatus
 from backend.models.host import Host
 from backend.models.job import JobInstance
+from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan_run import PlanRun
 from backend.services.plan_run_context import abort_pending_job_ids
 from backend.services.host_maintenance import (
     HostMaintenanceConflict,
     acquire_maintenance_window,
     release_maintenance_window,
+    renew_maintenance_window,
+    start_maintenance_lease_keeper,
 )
 from backend.services.plan_run_abort import abort_jobs_for_host
 from backend.services.plan_run_devices import project_job_finishing
 from backend.services.plan_run_read_common import aware, iso as _iso_utc
+from backend.services.run_console import RunConsole
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +99,19 @@ class HostHasActiveJobsError(HostUpgradeGateError):
             detail={"active_jobs": active_jobs},
         )
         self.active_jobs = active_jobs
+
+
+class HostHasActiveManualNetworkSessionError(HostUpgradeGateError):
+    """未释放 source="manual"/"device" 设备供网会话阻塞改写配置或重启 Agent（ADR-0071 §4.2）。"""
+
+    code = "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+
+    def __init__(self, active_sessions: list[dict]) -> None:
+        super().__init__(
+            f"Host has {len(active_sessions)} unreleased manual/device network session(s)",
+            detail={"active_sessions": active_sessions},
+        )
+        self.active_sessions = active_sessions
 
 
 class HostAbortPendingError(HostUpgradeGateError):
@@ -239,6 +259,282 @@ def _drain_timeout_finishing_hint(
     }
 
 
+_UNRELEASED_NETWORK_SESSION_STATUSES = (
+    "RESERVED",
+    "PROVISIONING",
+    "ACTIVE",
+    "RELEASING",
+    "RELEASE_FAILED",
+)
+_MANUAL_BLOCKING_SESSION_SOURCES = ("manual", "device")
+
+
+def active_manual_network_sessions_for_host(
+    db: Session,
+    host_id: str,
+) -> list[dict[str, Any]]:
+    """查询主机上未释放的手动/设备级供网会话（ADR-0071 §4.2）。"""
+    rows = (
+        db.query(DeviceNetworkSession)
+        .filter(
+            DeviceNetworkSession.host_id == host_id,
+            DeviceNetworkSession.source.in_(_MANUAL_BLOCKING_SESSION_SOURCES),
+            DeviceNetworkSession.status.in_(_UNRELEASED_NETWORK_SESSION_STATUSES),
+        )
+        .order_by(DeviceNetworkSession.id)
+        .all()
+    )
+    return [
+        {
+            "id": sess.id,
+            "device_id": sess.device_id,
+            "resource_type": sess.resource_type,
+            "source": sess.source,
+            "status": sess.status,
+            "egress": sess.egress,
+        }
+        for sess in rows
+    ]
+
+
+def renew_host_upgrade_window(
+    db: Session,
+    host_id: str,
+    holder: str,
+    ttl_seconds: Optional[int] = None,
+) -> bool:
+    """续期当前 holder 持有的升级维护窗口（B17-U1 / ADR-0071 §2.2）。"""
+    return renew_maintenance_window(db, host_id, holder, ttl_seconds=ttl_seconds)
+
+
+def session_factory_for_db(db: Session) -> Callable[[], Session]:
+    """返回与当前请求/会话同源的独立 ``Session`` 工厂，供后台 keeper 线程安全续期。
+
+    兼容缺少 ``get_bind`` 方法的轻量测试替身（如 ``_FakeDB``），回退到当前模块 ``SessionLocal``。
+    """
+    get_bind = getattr(db, "get_bind", None)
+    bind = get_bind() if callable(get_bind) else None
+    if isinstance(bind, Engine):
+        return lambda: Session(bind, expire_on_commit=False)
+    return lambda: _core_database.SessionLocal()
+
+
+@contextmanager
+def hold_upgrade_gate_lease(
+    db: Session,
+    host_id: str,
+    holder: str,
+    *,
+    session_factory: Optional[Callable[[], Session]] = None,
+    ttl_seconds: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+) -> Iterator[Any]:
+    """在同步远端升级/脚本热更新期间持续续期并在结束时释放维护窗口（B17-U1 / ADR-0071 §2.2）。
+
+    若运行期间续期确认失锁（``lease_lost``）或达到续期上限（``limit_reached``），
+    退出上下文时 fail-closed 抛出 ``HostMaintenanceConflict``，禁止同步入口上报成功。
+    """
+    factory = session_factory or session_factory_for_db(db)
+    keeper = start_maintenance_lease_keeper(
+        host_id=host_id,
+        holder=holder,
+        session_factory=factory,
+        ttl_seconds=ttl_seconds,
+        interval_seconds=interval_seconds,
+    )
+    body_exc: Optional[BaseException] = None
+    try:
+        yield keeper
+    except BaseException as exc:
+        body_exc = exc
+        raise
+    finally:
+        try:
+            keeper.stop()
+        finally:
+            try:
+                db.expire_all()
+            except Exception:
+                pass
+            end_host_upgrade(db, host_id, holder)
+    if body_exc is None and (keeper.lease_lost or keeper.limit_reached):
+        raise HostMaintenanceConflict(
+            f"host {host_id} maintenance window lease lost during operation "
+            f"(holder={holder}, lease_lost={keeper.lease_lost}, "
+            f"limit_reached={keeper.limit_reached})"
+        )
+
+
+def _sync_run_terminal_status(run: Any, exc: Optional[BaseException]) -> None:
+    """在 ``on_after_release`` 落库审计前合并异常降级与清理期迟到的 ``cancel_requested``。"""
+    if run is None or not hasattr(run, "status"):
+        return
+    err_msg = f"on_complete_failed: {type(exc).__name__}: {exc}"[:500] if exc is not None else None
+
+    def _apply() -> None:
+        if exc is not None:
+            if getattr(run, "status", None) == "SUCCESS":
+                run.status = "FAILED"
+            if err_msg and not getattr(run, "error", None):
+                try:
+                    run.error = err_msg
+                except Exception:
+                    pass
+        elif getattr(run, "cancel_requested", False) and getattr(run, "status", None) == "SUCCESS":
+            run.status = "CANCELED"
+
+    lock = getattr(run, "_lock", None)
+    if lock is not None:
+        with lock:
+            _apply()
+    else:
+        _apply()
+
+
+def wrap_runconsole_with_upgrade_gate(
+    host_id: str,
+    gate_holder: Optional[str],
+    on_complete: Callable[[Any], None],
+    *,
+    session_factory: Callable[[], Session],
+    ttl_seconds: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+    max_duration_seconds: Optional[float] = None,
+    on_limit: Optional[Callable[[], None]] = None,
+    on_after_release: Optional[Callable[[Any], None]] = None,
+) -> tuple[Callable[[Any], None], Callable[[], None]]:
+    """绑定异步 RunConsole 回调与维护窗口续期/终态释锁（B17-U1 / ADR-0071 §2.2）。
+
+    返回 ``(wrapped_on_complete, abort_on_start_failure)``：
+    - 运行期间与 ``on_complete``（清理/回滚）期间均由 ``MaintenanceWindowLeaseKeeper`` 周期续期
+      （即使触及软上限通知 ``on_limit`` 仍持续保活至清理结束）；
+    - 仅在 ``on_complete`` 完成后才停 keeper 并释放同一 ``holder``；
+    - 释锁后先合并清理期 ``cancel_requested`` 与释锁/失锁/回调异常到 ``run.status``，再执行
+      ``on_after_release`` 持久化审计与清活跃记录，最后向上传播给 ``RunConsole._finalize``；
+    - 启动失败时停止续期并尽力释放同一 ``holder``。
+    """
+    if not gate_holder:
+        def _plain_complete(run: Any) -> None:
+            on_complete_exc: Optional[BaseException] = None
+            try:
+                on_complete(run)
+            except BaseException as exc:
+                on_complete_exc = exc
+            _sync_run_terminal_status(run, on_complete_exc)
+            if on_after_release is not None:
+                on_after_release(run)
+            if on_complete_exc is not None:
+                raise on_complete_exc
+
+        return _plain_complete, (lambda: None)
+
+    keeper_kwargs: dict[str, Any] = {
+        "host_id": host_id,
+        "holder": gate_holder,
+        "session_factory": session_factory,
+        "ttl_seconds": ttl_seconds,
+        "interval_seconds": interval_seconds,
+        "on_limit": on_limit,
+    }
+    if max_duration_seconds is not None:
+        keeper_kwargs["max_duration_seconds"] = max_duration_seconds
+    keeper = start_maintenance_lease_keeper(**keeper_kwargs)
+
+    def _release_holder(*, raise_on_error: bool) -> None:
+        close_db: Optional[Session] = None
+        try:
+            close_db = session_factory()
+            end_host_upgrade(close_db, host_id, gate_holder)
+        except Exception:
+            logger.warning(
+                "runconsole_upgrade_gate_release_failed host=%s holder=%s",
+                host_id,
+                gate_holder,
+                exc_info=True,
+            )
+            if close_db is not None:
+                try:
+                    close_db.rollback()
+                except Exception:
+                    pass
+            if raise_on_error:
+                raise
+        finally:
+            if close_db is not None:
+                try:
+                    close_db.close()
+                except Exception:
+                    pass
+
+    def _wrapped_on_complete(run: Any) -> None:
+        on_complete_exc: Optional[BaseException] = None
+        release_exc: Optional[BaseException] = None
+        try:
+            try:
+                on_complete(run)
+            except BaseException as exc:
+                on_complete_exc = exc
+        finally:
+            try:
+                keeper.stop()
+            finally:
+                try:
+                    _release_holder(raise_on_error=True)
+                except BaseException as exc:
+                    release_exc = exc
+
+        lease_exc: Optional[BaseException] = None
+        if keeper.limit_reached or keeper.lease_lost:
+            lease_exc = RuntimeError(
+                f"maintenance window lease interrupted host={host_id} holder={gate_holder}"
+            )
+        combined_exc = on_complete_exc or release_exc or lease_exc
+        _sync_run_terminal_status(run, combined_exc)
+        if on_after_release is not None:
+            on_after_release(run)
+        if combined_exc is not None:
+            raise combined_exc
+
+    def _abort_on_start_failure() -> None:
+        keeper.stop()
+        _release_holder(raise_on_error=False)
+
+    return _wrapped_on_complete, _abort_on_start_failure
+
+
+def active_runconsole_id(
+    lock: Any,
+    mapping: dict[str, str],
+    host_id: str,
+) -> Optional[str]:
+    """返回宿主机当前活动 ``console_run_id``，并在读取时剔除已终态记录。"""
+    with lock:
+        cid = mapping.get(host_id)
+        if cid is not None:
+            st = RunConsole.instance().status(cid)
+            if st is not None and st.get("status") in ("SUCCESS", "FAILED", "CANCELED"):
+                mapping.pop(host_id, None)
+                return None
+        return cid
+
+
+def register_active_runconsole_if_running(
+    lock: Any,
+    mapping: dict[str, str],
+    host_id: str,
+    console_run_id: str,
+    completed_event: Any,
+) -> None:
+    """仅在任务尚未进入完成回调或终态时登记活跃运行，防快速退出反序滞留 409。"""
+    with lock:
+        if completed_event.is_set():
+            return
+        st = RunConsole.instance().status(console_run_id)
+        if st is not None and st.get("status") in ("SUCCESS", "FAILED", "CANCELED"):
+            return
+        mapping[host_id] = console_run_id
+
+
 def active_jobs_for_host(db: Session, host_id: str) -> list[JobInstance]:
     return (
         db.query(JobInstance)
@@ -373,7 +669,7 @@ def begin_host_upgrade(
     if host.retired_at is not None:
         raise HostRetiredError(f"host {host_id} is retired")
 
-    if not acquire_maintenance_window(db, host_id, holder):
+    if not acquire_maintenance_window(db, host_id, holder, verify_stale_holder=True):
         db.rollback()
         raise HostMaintenanceConflict(
             f"host {host_id} already in maintenance window"
@@ -394,6 +690,12 @@ def begin_host_upgrade(
             for job in rows
         ]
         aborted_summary: Optional[dict] = None
+
+        # ADR-0071 §4.2–§4.3：先核查阻塞性 source="manual"/"device" 未释放供网会话，
+        # 存在即直接拒绝（包括 abort_running_jobs=True 时也不得无谓中止在跑 Job）。
+        active_manual_sessions = active_manual_network_sessions_for_host(db, host_id)
+        if active_manual_sessions:
+            raise HostHasActiveManualNetworkSessionError(active_manual_sessions)
 
         if active_summary:
             if not abort_running_jobs:

@@ -9,14 +9,12 @@ README = Path(__file__).resolve().parents[1] / "docs" / "adr" / "README.md"
 
 def _main_table_rows() -> list[str]:
     text = README.read_text(encoding="utf-8")
-    # 主清单表：从「当前 ADR 清单」到「里程碑看板」
-    m = re.search(
-        r"## 当前 ADR 清单\n\n\|.*?\n\|---.*?\n(.*?)(?:\n## |\Z)",
-        text,
-        re.S,
-    )
-    assert m, "找不到主 ADR 清单表"
-    return [ln for ln in m.group(1).splitlines() if ln.startswith("| [ADR-")]
+    # 主清单表：从「当前 ADR 清单」章节到下一个二级章节（允许标题与表格之间存在导语说明）
+    m_sec = re.search(r"## 当前 ADR 清单\b(.*?)(?:\n## |\Z)", text, re.S)
+    assert m_sec, "找不到「## 当前 ADR 清单」章节"
+    m_tbl = re.search(r"(?m)^\|.*?\n\|---.*?\n(.*)\Z", m_sec.group(1), re.S)
+    assert m_tbl, "找不到主 ADR 清单表"
+    return [ln for ln in m_tbl.group(1).splitlines() if ln.startswith("| [ADR-")]
 
 
 def test_adr_0045_notes_say_landed_not_pending() -> None:

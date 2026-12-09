@@ -1142,12 +1142,27 @@ def test_revoked_sessions_bounded_gc_policy(wrapper):
     assert kept_ids == ["keep-fresh", "keep-other-serial"]
 
 
+def _iter_play_tasks(tasks: list):
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        yield task
+        for key in ("block", "rescue", "always"):
+            if isinstance(task.get(key), list):
+                yield from _iter_play_tasks(task[key])
+
+
 def test_ansible_update_playbook_deploys_default_disabled_usbnet_conf_without_sudoers(wrapper):
     """D10.2/D10.6/D10.7：update_agent.yml 下发默认禁用 /etc/stp-usbnet.conf（root:root 非 g/o 可写）
     与 NetworkManager 防接管配置，且绝不新增或修改 sudoers 规则。"""
     text = UPDATE_PLAYBOOK.read_text(encoding="utf-8")
     plays = yaml.safe_load(text)
-    tasks = {t["name"]: t for play in plays for t in play.get("tasks", [])}
+    tasks = {
+        t["name"]: t
+        for play in plays
+        for t in _iter_play_tasks(play.get("tasks", []))
+        if "name" in t
+    }
 
     conf_task = tasks["Deploy root-owned /etc/stp-usbnet.conf template — default disabled (#4212)"]
     copy_spec = conf_task["ansible.builtin.copy"]

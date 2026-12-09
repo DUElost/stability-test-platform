@@ -99,10 +99,75 @@ class Host(Base):
     usbnet_max_devices = Column(Integer, nullable=True)
     usbnet_min_allowed_iat_by_egress = Column(JSONB, nullable=True)
 
+    # ADR-0071 / B17-U1：逐 Agent host 能力策略与收敛态（被动级联删除以兼容 DELETE /hosts/{id}）。
+    capability_policies = relationship(
+        "HostCapabilityPolicy",
+        back_populates="host",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
     __table_args__ = (
         UniqueConstraint("hostname", name="host_hostname_key"),
         # 心跳超时巡检（reconciler / watchdog）按 last_heartbeat 排序扫描
         Index("idx_host_last_heartbeat", "last_heartbeat"),
+    )
+
+
+class HostCapabilityPolicy(Base):
+    """控制面逐 Agent host 能力前置策略与收敛状态权威表（ADR-0071 / B17-U1）。"""
+
+    __tablename__ = "host_capability_policy"
+
+    id = Column(Integer, primary_key=True)
+    host_id = Column(
+        String(64),
+        ForeignKey("host.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=False,
+    )
+    capability_id = Column(String(64), nullable=False)
+    # enabled | disabled | unconfigured
+    target_state = Column(String(32), nullable=False, default="unconfigured")
+    allowed_usb_ports = Column(JSONB, nullable=True)
+    allowed_egresses = Column(JSONB, nullable=True)
+    usbnet_max_devices = Column(Integer, nullable=True)
+    egress_profiles = Column(JSONB, nullable=True)
+    policy_version = Column(Integer, nullable=False, default=1)
+    updated_by = Column(String(128), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+    # ADR-0071 §5.1 / §6.1 收敛态与受控回退快照列（由 B17-U1 一次性建齐供 U2/U3 复用）
+    convergence_stage = Column(String(40), nullable=False, default="unconfigured")
+    target_digest = Column(String(128), nullable=True)
+    current_digest = Column(String(128), nullable=True)
+    target_version = Column(String(64), nullable=True)
+    current_version = Column(String(64), nullable=True)
+    missing_items = Column(JSONB, nullable=False, default=list)
+    rollback_snapshot = Column(JSONB, nullable=True)
+    rollback_snapshot_digest = Column(String(128), nullable=True)
+    last_error = Column(Text, nullable=True)
+    last_converged_at = Column(DateTime(timezone=True), nullable=True)
+    confirmed_at = Column(DateTime(timezone=True), nullable=True)
+    confirmed_instance_id = Column(String(64), nullable=True)
+
+    host = relationship("Host", back_populates="capability_policies")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "host_id",
+            "capability_id",
+            name="uq_host_capability_policy_host_cap",
+        ),
+        Index(
+            "idx_host_capability_policy_cap_state",
+            "capability_id",
+            "target_state",
+        ),
     )
 
 

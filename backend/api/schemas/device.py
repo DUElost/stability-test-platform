@@ -626,3 +626,34 @@ class DeviceSelectionPreviewOut(BaseModel):
     retired_count: int = 0
     active_count: int = 0
     stale_count: int = 0
+
+
+class DeviceRecentRunOut(BaseModel):
+    """B16 W1-U4：单台设备的近期 PlanRun 历史条目（不含在跑占用态，占用态复用 ``jobs/active-by-device``）。"""
+
+    plan_run_id: int
+    root_plan_run_id: int
+    parent_plan_run_id: Optional[int] = None
+    chain_role: str
+    plan_id: int
+    plan_name: Optional[str] = None
+    is_generic_plan: bool = False
+    project_key: Optional[str] = None
+    specialty_key: Optional[str] = None
+    build_version: Optional[str] = None
+    run_status: str
+    run_type: str
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    job_id: Optional[int] = None
+    job_status: Optional[str] = None
+    job_started_at: Optional[datetime] = None
+    job_ended_at: Optional[datetime] = None
+
+
+class DeviceRecentRunsOut(BaseModel):
+    """B16 W1-U4：``GET /api/v1/devices/{device_id}/runs`` 响应模型。"""
+
+    device_id: int
+    serial: str
+    runs: List[DeviceRecentRunOut] = Field(default_factory=list)

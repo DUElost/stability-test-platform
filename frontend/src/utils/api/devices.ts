@@ -14,6 +14,7 @@ import type {
   DeviceLeaseReleaseResult,
   DeviceListItem,
   DeviceListPageQueryParams,
+  DeviceRecentRuns,
   DeviceReturnDebtItem,
   DeviceReturnOverrideRequest,
   DeviceReturnOverrideResult,
@@ -91,6 +92,14 @@ export const devices = {
     unwrapApiResponse(
       apiClient.get<ApiResponseEnvelope<DeviceReturnDebtItem[]>>(
         `/devices/${deviceId}/return-debts`,
+      ),
+    ),
+  /** B16 W1-U4：单台设备近期历史专项任务（默认 5 条；在跑占用复用 jobs/active-by-device）。 */
+  recentRuns: (deviceId: number, limit = 5) =>
+    unwrapApiResponse(
+      apiClient.get<ApiResponseEnvelope<DeviceRecentRuns>>(
+        `/devices/${deviceId}/runs`,
+        { params: { limit } },
       ),
     ),
   /** ADR-0061 D5.7 / #3723 U3：人工放行归还欠账（admin）。 */

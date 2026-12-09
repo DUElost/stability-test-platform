@@ -43,7 +43,7 @@ from backend.models.enums import (
     LeaseType,
     PlanRunStatus,
 )
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.job import JobInstance
 from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan import Plan, PlanStep
@@ -118,6 +118,11 @@ def _make_host(
     )
     db_session.add(host)
     db_session.flush()
+    if usbnet:
+        db_session.add(
+            HostCapabilityPolicy(host_id=host.id, capability_id="usb_net", target_state="enabled")
+        )
+        db_session.flush()
     return host
 
 

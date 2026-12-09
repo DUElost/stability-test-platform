@@ -12,7 +12,7 @@ from backend.core.settings.network_supply import reset_network_supply_settings_c
 from backend.models.device_lease import DeviceLease
 from backend.models.device_return_debt import DeviceReturnDebt
 from backend.models.enums import DeviceStatus, HostStatus, JobStatus, LeaseStatus, LeaseType
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.job import JobInstance
 from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan import Plan
@@ -69,6 +69,8 @@ def _make_host(db, host_id: str, *, status: str = HostStatus.ONLINE.value) -> Ho
         usbnet_max_devices=4,
     )
     db.add(h)
+    db.flush()
+    db.add(HostCapabilityPolicy(host_id=h.id, capability_id="usb_net", target_state="enabled"))
     db.flush()
     return h
 

@@ -9,6 +9,7 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
@@ -84,6 +85,44 @@ _RISK_RATING_RULES: list[dict[str, Any]] = [
 
 _RISK_SEVERITY_ORDER = {"S": 3, "A": 2, "B": 1}
 _DEFAULT_RISK_LEVEL = "B"
+
+# 单次发生（count=1）的风险评级匹配表（ADR-0045 词表 S / A / B；未命中返回 None）。
+# 附带 AEE 归一化缩略名 "ke"（Kernel (KE)）与 "hw reboot"（Hardware Reboot），
+# 均使用词边界匹配避免短关键词误命中 "none" / "kernel" 等无关词。
+_SINGLE_EVENT_RISK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])"), level)
+    for kw, level in [
+        *(
+            (rule["keyword"], rule["level"])
+            for rule in _RISK_RATING_RULES
+            if rule["threshold"] <= 1
+        ),
+        ("ke", "S"),
+        ("hw reboot", "S"),
+    ]
+)
+
+
+def classify_single_event_risk_level(label: Optional[str]) -> Optional[str]:
+    """按单次事件标签判定风险级别（``S`` / ``A`` / ``B``），无法判定时返回 ``None``。
+
+    与批量汇总 :func:`_classify_subtype` 不同：单次事实记录不得将未知/无匹配规则
+    静默降级为 ``B``（ADR-0045：缺失/未知表达为 ``None`` 而非低风险）。
+    """
+    if not isinstance(label, str):
+        return None
+    lowered = " ".join(label.strip().lower().split())
+    if not lowered:
+        return None
+    worst: Optional[str] = None
+    for pattern, level in _SINGLE_EVENT_RISK_PATTERNS:
+        if pattern.search(lowered):
+            if (
+                worst is None
+                or _RISK_SEVERITY_ORDER.get(level, 0) > _RISK_SEVERITY_ORDER.get(worst, 0)
+            ):
+                worst = level
+    return worst
 
 
 def _classify_subtype(subtype: str, count: int) -> str:

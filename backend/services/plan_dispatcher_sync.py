@@ -721,9 +721,9 @@ def _sync_allocate_devices(
                 )
                 continue
             if pool.resource_type == "usb_net":
-                if host is not None and not host_supports_usbnet(host):
+                if host is not None and not host_supports_usbnet(host, db=db):
                     last_reason = (
-                        f"host {host_id!r} does not declare 'usb_net' capability"
+                        f"host {host_id!r} does not have enabled 'usb_net' capability"
                     )
                     continue
                 if host_id:
@@ -1564,9 +1564,9 @@ def _sync_allocate_poolless_usbnet(
     for device_id in device_ids:
         host_id = device_host_map.get(device_id)
         host = hosts_by_id.get(host_id) if host_id else None
-        if host is None or not host_supports_usbnet(host):
+        if host is None or not host_supports_usbnet(host, db=db):
             raise AllocationError(
-                f"host {host_id!r} does not declare 'usb_net' capability"
+                f"host {host_id!r} does not have enabled 'usb_net' capability"
             )
         host_cap = effective_host_usbnet_hard_cap(host)
         cur_host_usb = host_usbnet_sets.setdefault(host_id, set())
@@ -1656,8 +1656,24 @@ def materialize_jobs_and_allocations(
                 DeviceNetworkSession.status == "ACTIVE",
             )
         ).scalars().all()
+        reused_host_ids = {
+            device_host_map.get(ms.device_id)
+            for ms in manual_rows
+            if device_host_map.get(ms.device_id)
+        }
+        reused_hosts_by_id = _load_hosts_by_id(db, reused_host_ids)
+        host_usbnet_ok_cache: dict[str, bool] = {}
         for ms in manual_rows:
-            if ms.egress in reqs.allowed_egresses:
+            if ms.egress not in reqs.allowed_egresses:
+                continue
+            hid = device_host_map.get(ms.device_id)
+            if not hid:
+                continue
+            if hid not in host_usbnet_ok_cache:
+                host_usbnet_ok_cache[hid] = host_supports_usbnet(
+                    reused_hosts_by_id.get(hid), db=db,
+                )
+            if host_usbnet_ok_cache[hid]:
                 reused_manual_devices[ms.device_id] = ms
 
     alloc_device_ids = [did for did in device_ids if did not in reused_manual_devices]

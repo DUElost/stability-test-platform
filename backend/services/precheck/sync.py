@@ -16,9 +16,13 @@ from backend.core.ssh_security import (
     resolve_host_ssh_credentials,
 )
 from backend.models.host import Host
-from backend.services.host_maintenance import (
-    HostMaintenanceConflict,
-    maintenance_window,
+from backend.services.host_maintenance import HostMaintenanceConflict
+from backend.services.host_upgrade_gate import (
+    HostHasActiveJobsError,
+    HostHasActiveManualNetworkSessionError,
+    HostUpgradeGateError,
+    begin_host_upgrade,
+    hold_upgrade_gate_lease,
 )
 from backend.services.agent_version_info import finalize_hot_update_outcome
 from backend.services.artifact_digest import plan_convergence
@@ -95,11 +99,33 @@ def sync_host_via_hot_update(host_id: str, db: Session) -> tuple[bool, Optional[
     # 远端，使 UI/API 与 --direct 通道进入 no-op 稳态。ADR-0040 D8 R1 起无 resources 层。
     plan = plan_convergence(host, force=True)
 
-    # #960：上传/rsync/重启期间占住主机维护窗口，期间不再向该主机派发或 claim。
-    # 拿不到窗口（已有热更新在跑）视为本次同步失败，由调用方按既有兜底处理。
+    # #960 + ADR-0071 §2.6/§4.2：与热更新共用 host_upgrade_gate——校验无活跃
+    # JobInstance 与未释放 source="manual"/"device" 设备供网会话并持有维护窗口；
+    # 本准入修复通道严禁安装系统包或特权 wrapper。
     holder = f"precheck-sync:{uuid.uuid4().hex[:8]}"
     try:
-        with maintenance_window(db, host_id, holder):
+        begin_host_upgrade(
+            db,
+            host_id,
+            holder=holder,
+            abort_running_jobs=False,
+            triggered_by="precheck_sync",
+        )
+    except HostMaintenanceConflict:
+        return False, "host_in_maintenance"
+    except HostHasActiveManualNetworkSessionError:
+        return False, "host_has_active_manual_network_sessions"
+    except HostHasActiveJobsError:
+        return False, "host_has_active_jobs"
+    except HostUpgradeGateError as exc:
+        return False, f"upgrade_gate_rejected:{exc.code.lower()}"
+
+    try:
+        with hold_upgrade_gate_lease(db, host_id, holder) as keeper:
+            if keeper.lease_lost or keeper.limit_reached:
+                raise HostMaintenanceConflict(
+                    f"host {host_id} maintenance window lease lost before hot-update"
+                )
             result = execute_hot_update(
                 code_version=get_agent_code_version(),
                 host_ip=host.ip,
@@ -111,8 +137,15 @@ def sync_host_via_hot_update(host_id: str, db: Session) -> tuple[bool, Optional[
                 artifact_digest=plan.code_digest,
                 code_drift=True,
             )
-    except HostMaintenanceConflict:
-        return False, "host_in_maintenance"
+    except HostMaintenanceConflict as exc:
+        finalize_hot_update_outcome(
+            db,
+            host,
+            {"ok": False, "message": f"maintenance_window_lease_lost: {exc}"},
+            entry="precheck_sync",
+            code_version=get_agent_code_version(),
+        )
+        return False, f"maintenance_window_lease_lost: {exc}"
     except Exception as exc:
         return False, f"hot_update_exception: {exc}"
 
