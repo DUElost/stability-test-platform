@@ -38,7 +38,7 @@ describe('useDocumentTitle (#2363)', () => {
 
   it('动态标题尚为空时退回路由默认，而不是清空标签', async () => {
     renderRoute('/execution/plan-runs/409', '');
-    await waitFor(() => expect(document.title).toBe('Plan Run 详情 | STP'));
+    await waitFor(() => expect(document.title).toBe('专项任务详情 | STP'));
   });
 
   it('页面不再 claim 时回到路由默认，不残留上一页的标题', async () => {
@@ -53,7 +53,7 @@ describe('useDocumentTitle (#2363)', () => {
     const { rerender } = render(<Harness pageTitle="STABILITY-1" />);
     await waitFor(() => expect(document.title).toBe('STABILITY-1 | STP'));
     rerender(<Harness />);
-    await waitFor(() => expect(document.title).toBe('问题追踪 | STP'));
+    await waitFor(() => expect(document.title).toBe('结果与问题 | STP'));
   });
 
 });

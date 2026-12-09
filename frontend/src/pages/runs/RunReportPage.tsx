@@ -6,6 +6,7 @@ import { jobReportKeys } from '@/utils/api/queryKeys';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { Button } from '@/components/ui/button';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { ErrorState } from '@/components/ui/error-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import {
@@ -129,7 +130,7 @@ export default function RunReportPage() {
                 { label: `PlanRun #${planRunId}`, path: `/execution/plan-runs/${planRunId}` },
                 { label: `Job #${report.run.id}` },
               ]
-            : [{ label: '测试结果', path: '/results' }, { label: `Job #${report.run.id}` }]
+            : [{ label: ENTITY_LABELS.issueTracker, path: '/issue-tracker?tab=overview' }, { label: `Job #${report.run.id}` }]
         }
         action={
           <div className="flex items-center gap-2">

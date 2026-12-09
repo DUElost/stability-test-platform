@@ -15,6 +15,7 @@ import { useAuthSession } from '@/hooks/useAuthSession';
 import { InlineError } from '@/components/ui/error-state';
 import { Skeleton } from '@/components/ui/skeleton';
 import { resolveAuthGate } from './authGate';
+import { LegacyResultsRedirect, LegacyTestSuitesRedirect } from './legacyRedirects';
 
 // Auth pages stay as static imports (always needed on first load)
 import LoginPage from '../pages/auth/LoginPage';
@@ -25,7 +26,6 @@ const Dashboard = lazy(() => import('../pages/Dashboard'));
 const RunReportPage = lazy(() => import('../pages/runs/RunReportPage'));
 const HostsPage = lazy(() => import('../pages/hosts/HostsPage'));
 const DevicesPage = lazy(() => import('../pages/devices/DevicesPage'));
-const ResultsPage = lazy(() => import('../pages/results/ResultsPage'));
 const NetworkSupplyPage = lazy(() => import('../pages/network-supply/NetworkSupplyPage'));
 const UsersPage = lazy(() => import('../pages/users/UsersPage'));
 const NotificationsPage = lazy(() => import('../pages/notifications/NotificationsPage'));
@@ -44,11 +44,10 @@ const PlanRunListPage = lazy(() => import('../pages/execution/PlanRunListPage'))
 const PlanRunDetailPage = lazy(() => import('../pages/execution/PlanRunDetailPage'));
 const PlanRunLogsPage = lazy(() => import('../pages/execution/PlanRunLogsPage'));
 const ScriptManagementPage = lazy(() => import('../pages/scripts/ScriptManagementPage'));
-// ADR-0029 P2 项目登记簿
+// ADR-0029 P2 项目管理
 const ProjectsPage = lazy(() => import('../pages/projects/ProjectsPage'));
 const ProjectDetailPage = lazy(() => import('../pages/projects/ProjectDetailPage'));
-// ADR-0030 P2 用例套件管理
-const TestSuitesPage = lazy(() => import('../pages/suites/TestSuitesPage'));
+// ADR-0030 P2 用例套件详情（列表收口至 /orchestration/plans?specialty=mtbf&tab=suites）
 const TestSuiteDetailPage = lazy(() => import('../pages/suites/TestSuiteDetailPage'));
 // ADR-0031 平台 AI 助手
 const AssistantPage = lazy(() => import('../pages/assistant/AssistantPage'));
@@ -184,16 +183,18 @@ export default function AppRouter() {
             <Route path="runs/:runId/report" element={<LegacyJobReportRedirect />} />
 
             <Route path="script-management" element={<ScriptManagementPage />} />
-            <Route path="test-suites" element={<TestSuitesPage />} />
+            {/* B19 / W2-U1：/test-suites 无损重定向至测试方案 MTBF 套件页签；详情页保持直连 */}
+            <Route path="test-suites" element={<LegacyTestSuitesRedirect />} />
             <Route path="test-suites/:suiteId" element={<TestSuiteDetailPage />} />
 
-            {/* ADR-0029 P2 项目登记簿（页面级筛选，无全局选择器） */}
+            {/* ADR-0029 P2 项目管理（页面级筛选，无全局选择器） */}
             <Route path="projects" element={<ProjectsPage />} />
             <Route path="projects/:projectKey" element={<ProjectDetailPage />} />
 
             <Route path="hosts" element={<HostsPage />} />
             <Route path="devices" element={<DevicesPage />} />
-            <Route path="results" element={<ResultsPage />} />
+            {/* B19 / W2-U1：/results 无损重定向至结果与问题「结果概览」页签 */}
+            <Route path="results" element={<LegacyResultsRedirect />} />
             <Route path="account/password" element={<ChangePasswordPage />} />
             {/* #1196：通知记录是普通用户的日常读取（后端 logs 端点本就仅要求登录）；
                 页面内部再按角色收窄——配置页签（渠道/规则）仅 admin 可见 */}

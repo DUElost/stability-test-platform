@@ -47,6 +47,12 @@ vi.mock('@/components/issues/HandoffWorkbench', () => ({
   ),
 }));
 
+vi.mock('@/pages/results/ResultsPage', () => ({
+  default: ({ embedded }: { embedded?: boolean }) => (
+    <div data-testid="results-page-stub" data-embedded={embedded ? 'true' : 'false'} />
+  ),
+}));
+
 import IssueTrackerPage from './IssueTrackerPage';
 
 function makeDraftItem(overrides: Record<string, unknown> = {}) {
@@ -185,6 +191,20 @@ describe('IssueTrackerPage', () => {
     fireEvent.click(screen.getByText('Crash on boot').closest('tr') as HTMLElement);
 
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('B19 W2-U1: ?tab=overview 渲染内嵌结果概览页签（承接 /results 重定向）', () => {
+    renderPage('/issue-tracker?tab=overview&project=P525');
+    expect(screen.getByTestId('results-page-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('results-page-stub')).toHaveAttribute('data-embedded', 'true');
+    expect(screen.queryByTestId('jira-submit-panel-stub')).not.toBeInTheDocument();
+  });
+
+  it('B19 W2-U1: 点击「结果概览」页签可切换至内嵌 ResultsPage', () => {
+    renderPage();
+    fireEvent.click(screen.getByTestId('issue-tracker-tab-overview'));
+    expect(screen.getByTestId('results-page-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('results-page-stub')).toHaveAttribute('data-embedded', 'true');
   });
 
   it('shows an inline error when the drafts query fails outright', async () => {
