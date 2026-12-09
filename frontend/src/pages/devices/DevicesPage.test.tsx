@@ -22,6 +22,7 @@ const mockAssignDevicesToProject = vi.fn();
 const mockCreateDevice = vi.fn();
 const mockBulkSwipeTrail = vi.fn();
 const mockBulkSkipOobe = vi.fn();
+const mockBulkShutdown = vi.fn();
 const mockBulkSilence = vi.fn();
 const mockBulkUsbNet = vi.fn();
 const mockRetireBatch = vi.fn();
@@ -54,6 +55,7 @@ vi.mock('@/utils/api', async (importOriginal) => {
         create: (...args: unknown[]) => mockCreateDevice(...args),
         bulkSwipeTrail: (...args: unknown[]) => mockBulkSwipeTrail(...args),
         bulkSkipOobe: (...args: unknown[]) => mockBulkSkipOobe(...args),
+        bulkShutdown: (...args: unknown[]) => mockBulkShutdown(...args),
         bulkSilence: (...args: unknown[]) => mockBulkSilence(...args),
         bulkUsbNet: (...args: unknown[]) => mockBulkUsbNet(...args),
         retireBatch: (...args: unknown[]) => mockRetireBatch(...args),
@@ -236,6 +238,12 @@ describe('DevicesPage', () => {
     mockBulkSkipOobe.mockResolvedValue({
       script_name: 'oobe_skip',
       script_version: '1.0.0',
+      ok: 1,
+      failed: 0,
+      skipped: 0,
+      results: [],
+    });
+    mockBulkShutdown.mockResolvedValue({
       ok: 1,
       failed: 0,
       skipped: 0,
@@ -766,6 +774,7 @@ describe('DevicesPage', () => {
     expect(screen.queryByTestId('device-bulk-swipe-trail-on')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-swipe-trail-off')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-skip-oobe')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('device-bulk-shutdown')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-silence-on')).not.toBeInTheDocument();
     expect(screen.queryByTestId('device-bulk-silence-off')).not.toBeInTheDocument();
   });
@@ -797,6 +806,21 @@ describe('DevicesPage', () => {
 
     await waitFor(() => {
       expect(mockBulkSkipOobe).toHaveBeenCalledWith([1]);
+    });
+  });
+
+  it('admin can quick-shutdown selected devices via more menu', async () => {
+    const user = userEvent.setup();
+    const DevicesPage = (await import('./DevicesPage')).default;
+    render(<DevicesPage />, { wrapper: createWrapper() });
+
+    await waitFor(() => expect(screen.getByText('TEST-SERIAL')).toBeInTheDocument());
+    fireEvent.click(screen.getByLabelText('选择设备 TEST-SERIAL'));
+    await user.click(await screen.findByTestId('device-bulk-more'));
+    await user.click(await screen.findByTestId('device-bulk-shutdown'));
+
+    await waitFor(() => {
+      expect(mockBulkShutdown).toHaveBeenCalledWith([1]);
     });
   });
 

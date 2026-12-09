@@ -790,6 +790,19 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "BulkSkipOobeResultItem",
     ),
+    # 设备页批量快捷设备关机响应（键集与后端 Out 逐名一致）。
+    (
+        "backend/api/schemas/device.py",
+        "BulkShutdownOut",
+        "frontend/src/utils/api/types.ts",
+        "BulkShutdownResult",
+    ),
+    (
+        "backend/api/schemas/device.py",
+        "BulkShutdownDeviceResult",
+        "frontend/src/utils/api/types.ts",
+        "BulkShutdownResultItem",
+    ),
     # 设备页批量静音 / 取消静音响应（复用脚本库 device_silence；键集与后端 Out 逐名一致）。
     (
         "backend/api/schemas/device.py",
@@ -916,6 +929,43 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "PlanRunSummaryOut",
         "frontend/src/utils/api/types.ts",
         "PlanRunTriggerResult",
+    ),
+    # ADR-0072 / B16 W1-U2：/specialties 契约扩展与无状态草稿前置合成响应模型双向对拍
+    (
+        "backend/api/routes/plans.py",
+        "SpecialtyOut",
+        "frontend/src/utils/api/types.ts",
+        "Specialty",
+    ),
+    (
+        "backend/api/routes/plans.py",
+        "SpecialtyContractOut",
+        "frontend/src/utils/api/types.ts",
+        "SpecialtyContract",
+    ),
+    (
+        "backend/api/routes/plans.py",
+        "StandardPrestepOut",
+        "frontend/src/utils/api/types.ts",
+        "StandardPrestepSpec",
+    ),
+    (
+        "backend/api/routes/plans.py",
+        "PlanContractWarningOut",
+        "frontend/src/utils/api/types.ts",
+        "PlanContractWarning",
+    ),
+    (
+        "backend/api/routes/plans.py",
+        "DraftPrestepChangeOut",
+        "frontend/src/utils/api/types.ts",
+        "DraftPrestepChange",
+    ),
+    (
+        "backend/api/routes/plans.py",
+        "SyncStandardPrestepsDraftOut",
+        "frontend/src/utils/api/types.ts",
+        "SyncStandardPrestepsDraftResponse",
     ),
     # U1 follow-up：三条 parameter-projection 端点声明 ApiResponse[ParameterProjection]。
     # 顶层字段与 types.ts 同名 interface 对齐；嵌套类型不在这条对拍面里。

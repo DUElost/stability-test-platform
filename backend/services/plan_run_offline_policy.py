@@ -18,12 +18,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional, Tuple
 
+from backend.agent.contracts.specialty_registry import (
+    DEFAULT_ABNORMAL_OFFLINE_SECONDS,
+    OFFLINE_EXPECTED_SPECIALTY_KEYS,
+    get_specialty_spec,
+)
 from backend.models.enums import JobStatus
 from backend.services.plan_run_read_common import aware
 
-DEFAULT_ABNORMAL_OFFLINE_SECONDS = 1800
-
-_OFFLINE_EXPECTED_SPECIALTIES = frozenset({"power-cycle"})
+# ADR-0072 D2.1：专项默认离线预期从共享注册表派生（覆盖 power-cycle / aging-ddr / flash），
+# 同时保留任意专项标签下的脚本级离线回退与快照 patrol.max_offline_seconds 覆写优先级。
+_OFFLINE_EXPECTED_SPECIALTIES = OFFLINE_EXPECTED_SPECIALTY_KEYS
 _OFFLINE_EXPECTED_SCRIPTS = frozenset({
     "powercycle_setup",
     "powercycle_check",
@@ -71,14 +76,24 @@ def resolve_run_offline_policy(
     plan_snapshot: Any,
     specialty_key: Optional[str] = None,
 ) -> Tuple[bool, int]:
-    """根据 PlanRun 快照与专项键解析 ``(offline_expected, threshold_seconds)``。"""
-    spec = (specialty_key or "").strip().lower()
-    if not spec and isinstance(plan_snapshot, dict):
+    """根据 PlanRun 快照与专项键解析 ``(offline_expected, threshold_seconds)``。
+
+    ADR-0072 D2.2：优先读取快照内冻结的 ``plan_snapshot["plan"]["specialty_key"]``
+    （含显式冻结为 ``None`` 的情形，不得回退活表入参）；仅当历史快照缺失该键时
+    才回退至调用方传入的活表 ``specialty_key``。
+    """
+    has_frozen_spec = False
+    spec = ""
+    if isinstance(plan_snapshot, dict):
         plan_meta = plan_snapshot.get("plan")
-        if isinstance(plan_meta, dict):
+        if isinstance(plan_meta, dict) and "specialty_key" in plan_meta:
+            has_frozen_spec = True
             spec = str(plan_meta.get("specialty_key") or "").strip().lower()
-        if not spec:
+        elif "specialty_key" in plan_snapshot:
+            has_frozen_spec = True
             spec = str(plan_snapshot.get("specialty_key") or "").strip().lower()
+    if not has_frozen_spec:
+        spec = (specialty_key or "").strip().lower()
 
     if spec in _OFFLINE_EXPECTED_SPECIALTIES:
         return True, 0
@@ -100,7 +115,13 @@ def resolve_run_offline_policy(
                 except (TypeError, ValueError):
                     pass
 
-    threshold = DEFAULT_ABNORMAL_OFFLINE_SECONDS if explicit_threshold is None else explicit_threshold
+    spec_obj = get_specialty_spec(spec)
+    default_threshold = (
+        spec_obj.default_abnormal_offline_seconds
+        if spec_obj is not None and not spec_obj.offline_expected
+        else DEFAULT_ABNORMAL_OFFLINE_SECONDS
+    )
+    threshold = default_threshold if explicit_threshold is None else explicit_threshold
     return False, threshold
 
 

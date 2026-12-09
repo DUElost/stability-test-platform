@@ -13,6 +13,9 @@ from pydantic import BaseModel
 
 from backend.api.routes.auth import get_current_active_user, User
 from backend.agent.contracts.legacy_aee import LEGACY_AEE_TEMPLATE_NAMES
+from backend.agent.contracts.specialty_registry import (
+    KNOWN_SPECIALTY_KEYS as KNOWN_SPECIALTY_KEYS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,16 +23,6 @@ router = APIRouter(prefix="/api/v1/pipeline", tags=["pipeline"])
 
 # Path to pipeline template JSON files
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "schemas" / "pipeline_templates"
-
-# Seeded specialty keys in DB (migrations e6f7g8h9i0j1 / i0j1k2l3m4n5 / j1k2l3m4n5o6 / k2l3m4n5o6p7).
-KNOWN_SPECIALTY_KEYS = frozenset({
-    "mtbf",
-    "power-cycle",
-    "monkey",
-    "sleep",
-    "gpu",
-    "ops",
-})
 
 _ALLOWED_PLAN_DEFAULT_KEYS = frozenset({
     "barrier_timeout_seconds",

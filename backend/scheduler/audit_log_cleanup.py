@@ -91,6 +91,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "archive_project",
     "audit_retention_pruned",  # SUMMARY_ACTION；字面量/常量两条路径都覆盖
     "bulk_assign_project_models",
+    "bulk_shutdown",
     "bulk_skip_oobe",
     "bulk_silence",
     "bulk_swipe_trail",
