@@ -134,9 +134,22 @@ def test_install_script_package_list_matches_preflight():
     assert "${pkg}t64" in text, "Debian 13 t64 改名需要兜底（同 preflight）"
 
 
+def _flatten_tasks(tasks: list) -> list:
+    out: list = []
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        out.append(item)
+        for key in ("block", "rescue", "always"):
+            sub = item.get(key)
+            if isinstance(sub, list):
+                out.extend(_flatten_tasks(sub))
+    return out
+
+
 def _playbook_tasks():
     data = yaml.safe_load(UPDATE_PLAYBOOK.read_text(encoding="utf-8"))
-    return data[0]["tasks"]
+    return _flatten_tasks(data[0]["tasks"])
 
 
 def _task_names(tasks) -> list:
@@ -159,18 +172,26 @@ def test_update_playbook_has_gated_flash_prereq_section():
         )
 
 
-def test_update_playbook_flash_prereq_section_is_after_gate_release():
-    """门禁释放之后：provisioning 失败不得让升级门禁悬挂（#1249 教训）。"""
+def test_update_playbook_flash_prereq_section_is_inside_upgrade_gate():
+    """ADR-0071 §2.6：刷机前置与 usbnet opt-in 段均不得早于 gate 获取，且必须位于 gate 释放之前。"""
     names = _task_names(_playbook_tasks())
+    acquire_idx = next(
+        i for i, n in enumerate(names) if n == "Request control-plane upgrade gate"
+    )
     release_idx = next(
-        i for i, n in enumerate(names) if "Release control-plane upgrade gate" in n
+        i for i, n in enumerate(names) if n == "Release control-plane upgrade gate"
     )
-    section_idx = next(
-        i for i, n in enumerate(names) if "#2133" in n or "#3493" in n
+    section_indices = [
+        i for i, n in enumerate(names) if "#2133" in n or "#3493" in n or "#4212" in n
+    ]
+    assert section_indices, "缺少 #2133 / #3493 / #4212 宿主配置段"
+    assert all(acquire_idx < idx < release_idx for idx in section_indices), (
+        f"刷机前置与 usbnet 段必须全部位于升级门禁持有期间（{acquire_idx} < idx < {release_idx}）"
     )
-    assert section_idx > release_idx, (
-        "刷机前置段必须位于升级门禁释放之后（否则失败会悬挂门禁）"
+    first_write_idx = next(
+        i for i, n in enumerate(names) if "Install and verify agent privilege wrapper" in n
     )
+    assert acquire_idx < first_write_idx, "升级门禁获取必须位于首笔远端写操作之前"
 
 
 def test_update_playbook_covers_dialout_rule_packages():
@@ -281,7 +302,7 @@ _MM_IGNORE_RULE_LINE = 'ATTRS{idVendor}=="0e8d", ENV{ID_MM_DEVICE_IGNORE}="1"'
 
 
 def _mm_rule_tasks(playbook: Path) -> list[dict]:
-    tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+    tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
     return [
         t for t in tasks
         if t.get("ansible.builtin.copy", {}).get("dest") == _MM_IGNORE_RULE_PATH
@@ -316,7 +337,7 @@ def test_update_playbook_mm_rule_is_opt_in_and_reloads_udev():
 
 
 def _adb_rule_tasks(playbook: Path) -> list[dict]:
-    tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+    tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
     return [
         t for t in tasks
         if t.get("ansible.builtin.copy", {}).get("dest") == _ADB_USB_RULE_PATH
@@ -385,7 +406,7 @@ def test_both_playbooks_trigger_udev_after_rule_change():
     本通道最要修的状态。因此：reload 仍按变更门控；trigger **不按 changed 门控**
     （ensure 链无条件跑；update 链只受 opt-in 开关门控）。"""
     for playbook in (ENSURE_PLAYBOOK, UPDATE_PLAYBOOK):
-        tasks = yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"]
+        tasks = _flatten_tasks(yaml.safe_load(playbook.read_text(encoding="utf-8"))[0]["tasks"])
         names = [t.get("name", "") for t in tasks]
         reload_idx = next(i for i, n in enumerate(names) if n == "Reload udev rules after rule change (#2133)")
         trigger_idx = next(

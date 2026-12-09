@@ -50,7 +50,7 @@ from backend.models.enums import (
     LeaseType,
     PlanRunStatus,
 )
-from backend.models.host import Device, Host
+from backend.models.host import Device, Host, HostCapabilityPolicy
 from backend.models.job import JobInstance, StepTrace
 from backend.models.network_session import DeviceNetworkSession
 from backend.models.plan import Plan
@@ -149,6 +149,9 @@ def _seed_host_device_pool(
     )
     db.add(host)
     db.flush()
+    if resource_type == "usb_net":
+        db.add(HostCapabilityPolicy(host_id=host.id, capability_id="usb_net", target_state="enabled"))
+        db.flush()
 
     device = Device(
         serial=serial,
