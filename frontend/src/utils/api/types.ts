@@ -323,6 +323,7 @@ export interface DeviceReturnOverrideRequest {
   families?: string[] | null;
   reason_category: DeviceReturnOverrideReason;
   evidence_ref: string;
+  confirm_no_residual_flash_process?: boolean;
 }
 
 export interface DeviceReturnOverrideResult {
@@ -333,7 +334,13 @@ export interface DeviceReturnOverrideResult {
   open_debt_count: number;
 }
 
-/** ADR-0061 D5.9 / #3723 U6：设备未关闭欠账条目（只读，后端不返回 evidence）。 */
+export type DebtDischargeCapability =
+  | 'auto_discharge'
+  | 'disarm_only_unverified'
+  | 'remediation_flash'
+  | 'manual_override_only';
+
+/** ADR-0061 D5.9 / #3723 U6 / #4406 U2：设备未关闭欠账条目（只读，后端不返回 evidence）。 */
 export interface DeviceReturnDebtItem {
   id: number;
   family: string;
@@ -341,6 +348,8 @@ export interface DeviceReturnDebtItem {
   source_job_id?: number | null;
   cause: string;
   created_at: string;
+  discharge_capability?: DebtDischargeCapability;
+  discharge_blocker_reason?: string | null;
 }
 
 export interface AgentReturnDischargeRequest {
