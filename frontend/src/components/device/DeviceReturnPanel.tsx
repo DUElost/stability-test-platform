@@ -17,10 +17,13 @@ import { TEXT } from '@/design-system';
 import { DeviceReturnOverrideDialog } from './DeviceReturnOverrideDialog';
 import {
   DEVICE_RETURN_AGGREGATE_LABELS,
+  FLASH_INTEGRITY_FAMILY,
   REGISTERED_FAMILIES,
   debtSourceKindLabel,
   deviceReturnAggregate,
   disarmResultLabel,
+  dischargeBlockerReasonLabel,
+  dischargeCapabilityLabel,
   familyLabel,
   familyReturnStateLabel,
   returnSourceLabel,
@@ -39,6 +42,13 @@ const BADGE: Record<string, string> = {
   unverified: 'bg-warning/20 text-warning',
   returned: 'bg-success/15 text-success',
   uninitialized: 'bg-muted text-muted-foreground',
+};
+
+const CAPABILITY_BADGE: Record<string, string> = {
+  auto_discharge: 'bg-success/15 text-success',
+  disarm_only_unverified: 'bg-warning/20 text-warning',
+  remediation_flash: 'bg-primary/15 text-primary',
+  manual_override_only: 'bg-destructive/15 text-destructive',
 };
 
 function familyRank(family: string): number {
@@ -90,6 +100,7 @@ export function DeviceReturnPanel({ deviceId, returnState, isAdmin }: Props) {
     ([a], [b]) => familyRank(a) - familyRank(b),
   );
   const debts = debtsQuery.data ?? [];
+  const hasOpenFlashIntegrity = debts.some((row) => row.family === FLASH_INTEGRITY_FAMILY);
 
   return (
     <div className="space-y-3" data-testid={'device-return-panel-' + deviceId}>
@@ -160,30 +171,54 @@ export function DeviceReturnPanel({ deviceId, returnState, isAdmin }: Props) {
           </p>
         ) : (
           <ul className="space-y-1" data-testid={'device-return-debts-' + deviceId}>
-            {debts.map((row) => (
-              <li
-                key={row.id}
-                className="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 text-xs"
-                data-testid={'device-return-debt-' + row.id}
-              >
-                <span className="font-medium text-foreground">{familyLabel(row.family)}</span>
-                <span className="text-destructive">{disarmResultLabel(row.cause)}</span>
-                <span className={TEXT.subtitle}>
-                  来源：
-                  {inRouter && row.source_job_id != null ? (
-                    <Link
-                      to={`/jobs/${row.source_job_id}/report`}
-                      className="text-primary hover:underline"
+            {debts.map((row) => {
+              const capabilityText = dischargeCapabilityLabel(row.discharge_capability, row.family);
+              const blockerText = dischargeBlockerReasonLabel(row.discharge_blocker_reason);
+              return (
+                <li
+                  key={row.id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 text-xs"
+                  data-testid={'device-return-debt-' + row.id}
+                >
+                  <span className="font-medium text-foreground">{familyLabel(row.family)}</span>
+                  <span className="text-destructive">{disarmResultLabel(row.cause)}</span>
+                  {capabilityText ? (
+                    <span
+                      data-testid={'device-return-debt-capability-' + row.id}
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 text-[11px]',
+                        CAPABILITY_BADGE[row.discharge_capability ?? ''] ??
+                          'bg-muted text-muted-foreground',
+                      )}
                     >
-                      {debtSourceText(row)}
-                    </Link>
-                  ) : (
-                    debtSourceText(row)
-                  )}
-                </span>
-                <span className={TEXT.subtitle}>建立：{formatDateTimeShort(row.created_at)}</span>
-              </li>
-            ))}
+                      {capabilityText}
+                    </span>
+                  ) : null}
+                  {blockerText ? (
+                    <span
+                      data-testid={'device-return-debt-blocker-' + row.id}
+                      className={TEXT.subtitle}
+                    >
+                      阻断：{blockerText}
+                    </span>
+                  ) : null}
+                  <span className={TEXT.subtitle}>
+                    来源：
+                    {inRouter && row.source_job_id != null ? (
+                      <Link
+                        to={`/jobs/${row.source_job_id}/report`}
+                        className="text-primary hover:underline"
+                      >
+                        {debtSourceText(row)}
+                      </Link>
+                    ) : (
+                      debtSourceText(row)
+                    )}
+                  </span>
+                  <span className={TEXT.subtitle}>建立：{formatDateTimeShort(row.created_at)}</span>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
@@ -191,6 +226,7 @@ export function DeviceReturnPanel({ deviceId, returnState, isAdmin }: Props) {
       <DeviceReturnOverrideDialog
         isOpen={dialogOpen}
         isSubmitting={mutation.isPending}
+        hasOpenFlashIntegrity={hasOpenFlashIntegrity}
         result={overrideResult}
         onClose={() => {
           setDialogOpen(false);
