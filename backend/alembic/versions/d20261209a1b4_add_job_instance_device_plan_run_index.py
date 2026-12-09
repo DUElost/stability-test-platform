@@ -5,7 +5,7 @@ historical PlanRuns that have executed ``job_instance`` rows without
 ``plan_run_target_device`` snapshot rows, avoiding full table scans.
 
 Revision ID: d20261209a1b4
-Revises: d20261207a1b2
+Revises: b17u1a2b3c4d
 Create Date: 2026-12-09
 """
 
@@ -15,7 +15,7 @@ from alembic import op
 
 
 revision = "d20261209a1b4"
-down_revision = "d20261207a1b2"
+down_revision = "b17u1a2b3c4d"
 branch_labels = None
 depends_on = None
 

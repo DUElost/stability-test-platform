@@ -24,7 +24,7 @@ Class: feature
    - 多版本混 Build 与未上报 Build 显式落入 `__mixed__`（`混合 Build`）/ `__unknown__`（`未上报 Build`）桶；返回规范 8 专项列（来自 `SPECIALTY_REGISTRY`）；全程 O(1) 批量查询无 N+1。
 
 3. **单台设备近期历史任务读接口（`GET /api/v1/devices/{device_id}/runs`）与覆盖索引迁移**：
-   - 新增可逆增量迁移 `backend/alembic/versions/d20261209a1b4_add_job_instance_device_plan_run_index.py`（接 `d20261207a1b2` 保持唯一线性 head）并在 `backend/models/job.py` 声明 `idx_job_instance_device_plan_run(device_id, plan_run_id)`；
+   - 新增可逆增量迁移 `backend/alembic/versions/d20261209a1b4_add_job_instance_device_plan_run_index.py`（接 `#4405` 合入后的 `b17u1a2b3c4d` 保持唯一线性 head）并在 `backend/models/job.py` 声明 `idx_job_instance_device_plan_run(device_id, plan_run_id)`；
    - 新增 `backend/services/device_run_history.py` 与 `DeviceRecentRunsOut` 族 Schema，增量挂载于 `backend/api/routes/devices.py`（登录可读，`limit` 默认 `5`、范围 `1..50`，未知或超 int32 设备 ID 返回 `404 DEVICE_NOT_FOUND`）；
    - 严格只返回近期历史 `PlanRun` 列表（含根树指针、通用方案标记、冻结归属/专项与单机冻结 `build_version`、关联 `job_id`/`job_status`），不重复实现既有 `GET /api/v1/jobs/active-by-device` 的实时占用语义；
    - 第 1 轮复核 B4 修正：主查询经 `plan_run_target_device`（`idx_prtd_device`）与 `job_instance`（`idx_job_instance_device_plan_run`）双索引 `UNION ALL + GROUP BY` 合并去重，既支持含 `QUEUED`/`PRECHECK` 的 ADR-0026+ 派发快照，也无缝覆盖早期仅含执行 `JobInstance` 的历史 Run，并在 `LIMIT` 前排除 `dispatch_rejected_devices` 拒绝态未执行 Job；其余关联批量预取，总 SQL 查询数 O(1)（零 N+1）。
@@ -44,7 +44,7 @@ Class: feature
 - 隔离 PostgreSQL（`testcontainers`，经 `.venv/bin/python scripts/run_pytest.py` + `unset TEST_DATABASE_URL`）：
   - 7 个套件（`test_b16_w1_u4_shadow_merge_context.py`、`test_b16_w1_u4_matrix_and_device_runs.py`、`test_shadow_merge.py`、`test_project_routes.py`、`test_devices.py`、`test_adr0072_specialty_registry_w1_u2.py`、`test_plan_run_offline_policy.py`）：**194 passed**（81.09s）；
   - 覆盖 B1（`External (EE)` + AEE `HWT` → `S`）、B2（实调 `POST /api/v1/plan-runs/{root}/attach-child` 跨专项不串混）、B3（`materialize_serial_rejected_jobs` 排除拒绝设备 + 兼容早期真实 Job）、B4（无目标快照早期历史可查 + 拒绝态排除 + 双索引 `EXPLAIN` 命中 `idx_prtd_device` 与 `idx_job_instance_device_plan_run`）、O(1) SQL 查询数守卫及全部原不变量。
-- 空库 PostgreSQL 迁移门禁（`tools/dev/check_pr_migrate.py`，`postgres:16` 一次性容器）：`alembic upgrade head`（唯一线性 head `d20261209a1b4`）+ `compare_metadata`（基线 5，新增 0，未命中 0）+ `check-seed-identity`（49 行 / 56 版本一致）通过。
+- 空库 PostgreSQL 迁移门禁（`tools/dev/check_pr_migrate.py`，`postgres:16` 一次性容器）：`alembic upgrade head`（唯一线性 head `d20261209a1b4`，父版本已重锚至 `b17u1a2b3c4d`）+ `compare_metadata`（基线 5，新增 0，未命中 0）+ `check-seed-identity`（49 行 / 56 版本一致）通过。
 - 根契约测试（`tests/test_api_response_shape_contract.py` + `tests/test_agent_import_boundary.py`）：**24 passed**（首版全量离线契约子集 **2750 passed, 19 skipped**；前端 API Vitest **10 files / 56 passed**，本次返修未改前端文件）。
 - 本地静态与治理门禁：
   - `scripts/run_gates.py check:quick`：**16/16 gates PASS**（含 `ruff`、`eslint --max-warnings 0`、`tsc`、`knip`、`compileall`、`layering` 5 kept / 0 broken、`orphan-models`、`gov-surface` S1–S15/S5x、`god-files` `projects.py` 376/378 行、`inner-imports` 602≤602、`tool-manifest`、`transitions`、`ai-work`）；
@@ -57,4 +57,4 @@ Class: feature
 
 - **Wave 2 (`W2-U2`) 与 Wave 3 (`W3-U2`) 消费接入**：`DeviceDetailDrawer` 对接 `devices.recentRuns`（并继续复用 `jobs/active-by-device`），`ProjectDetailPage` 对接 `projects.matrix` 渲染「Build × 专项」矩阵并支持空格直达 `/execution/plan-execute?project=&specialty=`；届时可按实机 UI 反馈微调默认 `limit_builds` 或补充可选筛选参数。
 - **UNISOC 事实落盘**：待 ADR-0062 §9.2 激活 UNISOC `shadow_merge` 路径后，复用本单元的 `_load_run_occurrence_context` 与 `_resolve_occurrence_risk_level` 即可自动覆盖 UNISOC 新首见 `IssueOccurrence`，无需另起分支逻辑。
-- **Alembic head 协调**：本 PR 合入前若其他带迁移 PR（如 `#4405`）先合入 `main`，需顺延重锚 `d20261209a1b4` 的 `down_revision` 保持单一线性 head。
+- **Alembic head 协调**：`#4405` 已合入 `main` 后，本 PR 已将 `d20261209a1b4` 的 `down_revision` 重锚至 `b17u1a2b3c4d`；若合入前 `main` 再新增迁移，须再次对齐单 head。
