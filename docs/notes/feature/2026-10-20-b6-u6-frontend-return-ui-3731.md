@@ -113,11 +113,7 @@ env -i PATH="$PATH" PYTHONPATH=. TESTING=1 JWT_SECRET_KEY=b6-isolated-test-only 
   3) 运行详情抽屉：显示未完成、已执行未验证、回读失败与原因；
   4) 派发预览：`device_return_debt` 告警显示 `U6-SERIAL-0001` 与
      「需清偿或人工放行后才能派发」。
-- 截图：[设备展开](2026-10-20-b6-u6-browser-evidence/01-devices-expanded.jpg)、
-  [放行校验](2026-10-20-b6-u6-browser-evidence/02-override-validation.jpg)、
-  [放行结果](2026-10-20-b6-u6-browser-evidence/03-override-result.jpg)、
-  [抽屉解除结果](2026-10-20-b6-u6-browser-evidence/04-run-drawer-disarm.jpg)、
-  [预览告警](2026-10-20-b6-u6-browser-evidence/05-dispatch-preview-warning.jpg)。
+- 截图（设备展开、放行校验、放行结果、抽屉解除结果、预览告警共 5 张）：原存 `2026-10-20-b6-u6-browser-evidence/`，一次性二进制验收截图已于 2026-12-09 文档治理清理，保留 git 历史可查。
 
 ## Revisit
 
