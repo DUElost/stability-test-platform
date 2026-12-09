@@ -53,10 +53,10 @@ DYNAMIC_FAMILY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-# G5 过渡出口标注（#4411）：U1 合入早于 U4（#4411）期间仅允许这 2 个待前端补齐的族；
-# 仅允许减不允许增，由 U4 同 PR 清零为 frozenset()。
-FRONTEND_PENDING_FAMILIES: frozenset[str] = frozenset({"usb_net", "flash_integrity"})
-_ALLOWED_TRANSITION_PENDING = frozenset({"usb_net", "flash_integrity"})
+# G5 过渡出口标注（#4411）：U4 已补齐前端全部义务族标签并清零过渡基线，
+# 守卫永久锁定 frontend/src/components/device/deviceReturn.ts 覆盖 OBLIGATION_FAMILIES 全集。
+FRONTEND_PENDING_FAMILIES: frozenset[str] = frozenset()
+_ALLOWED_TRANSITION_PENDING: frozenset[str] = frozenset()
 
 _REQUIRED_METADATA_FIELDS = (
     "kind",
