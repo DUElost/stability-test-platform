@@ -681,7 +681,7 @@ export default function ProjectDetailPage() {
         <div className="space-y-4" data-testid="project-tab-panel-config">
           {/* 归属规则（ADR-0029 v2.7） */}
           <Card data-testid="detail-rules">
-            <CardHeader className="flex items-center justify-between gap-2 pb-3">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
               <CardTitle className="flex items-center gap-2 text-sm font-medium">
                 <Link2 size={16} className="text-muted-foreground" />
                 归属规则

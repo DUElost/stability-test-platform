@@ -24,7 +24,10 @@ Refs: #4447
 
 ## Verification
 
-- 待运行 `type-check`、`eslint --max-warnings 0`、`knip`、Vitest、Python 前端静态守卫、`check:quick` 与隔离 `stp-ui-review` 双视口双主题实机截图审阅后更新。
+- 前端类型/静态检查与单测：`npm --prefix frontend run type-check`、`eslint --max-warnings 0`、`knip --include files --dependencies`（0 孤儿文件）、定向 Vitest `ProjectsPage.test.tsx` + `ProjectDetailPage.test.tsx` **39/39 passed**、全量 Vitest **170 文件 1591 用例通过**。
+- 仓级门禁：Python 前端静态守卫 `tests/test_frontend*.py` **31 passed**；`scripts/run_gates.py check:quick` **17/17 gates PASS**。
+- 隔离实机预览（`stp-ui-review`）：首轮实机探针捕获 flex-col 容器内 `StateTabs` 缺 `shrink-0` 导致长表页签塌缩，补齐 `shrink-0` 与计数内嵌并复测后，Playwright 双视口（`1440×900` & `1280×800`）双主题（亮/暗）定向探针 **19/19 PASS**（`docOverflow === 0`、0 `pageerror`、0 `console.error`、0 HTTP 5xx），人工审阅 6 张截图并顺手修正 `detail-rules` `CardHeader` 缺 `flex-row` 导致标题居中；预览容器经 `ui_review_env.py down` 清理。
+- 远端 required CI：待 PR 推送后观察 6 项 required checks。
 
 ## Revisit
 
