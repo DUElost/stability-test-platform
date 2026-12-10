@@ -1,4 +1,4 @@
-"""V2 基础设施分域 Settings（ADR-0042 / ADR-0074 / ADR-0076）。
+"""V2 基础设施与竖切 1 能力分域 Settings（ADR-0042 / ADR-0074 / ADR-0076）。
 
 全部运行期特性开关默认 False，确保 V1 生产环境零行为变化；仅在 8.31 V2 预演场或
 灰度验收环境按需显式开启。
@@ -63,6 +63,28 @@ class ObjectStoreSettings(DomainSettings):
         )
 
 
+class TelemetryAdmissionV2Settings(DomainSettings):
+    """V2 心跳 KV 卸载与零同步 RPC 纯异步准入配置（ADR-0074 D3 & D4）。"""
+
+    stp_v2_telemetry_kv_enabled: bool = False
+    stp_v2_telemetry_pg_fallback_interval_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=3600,
+    )
+    stp_v2_admission_enabled: bool = False
+    stp_v2_admission_wall_budget_seconds: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=120.0,
+    )
+    stp_v2_host_capability_max_age_seconds: int = Field(
+        default=180,
+        ge=15,
+        le=3600,
+    )
+
+
 @lru_cache(maxsize=1)
 def get_nats_settings() -> NatsSettings:
     return NatsSettings()
@@ -73,6 +95,12 @@ def get_object_store_settings() -> ObjectStoreSettings:
     return ObjectStoreSettings()
 
 
+@lru_cache(maxsize=1)
+def get_telemetry_admission_v2_settings() -> TelemetryAdmissionV2Settings:
+    return TelemetryAdmissionV2Settings()
+
+
 def reset_v2_infra_settings_cache() -> None:
     get_nats_settings.cache_clear()
     get_object_store_settings.cache_clear()
+    get_telemetry_admission_v2_settings.cache_clear()

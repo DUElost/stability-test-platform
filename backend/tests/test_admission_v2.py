@@ -1,0 +1,415 @@
+"""V2 零同步 RPC 纯异步准入引擎单元、事务与 8.31 并发压测（ADR-0074 D4）。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import os
+import time
+import uuid
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from backend.api.schemas.telemetry_v2 import HostCapabilitiesIn, PackageDigestIn
+from backend.core.database import normalize_async_database_url
+from backend.core.nats_bus import KV_HOST_CAPABILITIES, NatsBus, STREAM_COMMANDS
+from backend.core.proto_v2 import agent_v2_pb2
+from backend.core.settings.v2_infra import (
+    NatsSettings,
+    reset_v2_infra_settings_cache,
+)
+from backend.models.device_lease import DeviceLease
+from backend.models.enums import JobStatus, LeaseStatus, PlanRunStatus
+from backend.models.host import Device, Host
+from backend.models.job import JobInstance
+from backend.models.plan import Plan
+from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
+from backend.models.script import Script
+from backend.services.admission_v2 import (
+    admit_plan_run_v2,
+    evaluate_hosts_from_kv,
+    evaluate_plan_run_readiness_v2,
+)
+from backend.services.telemetry_kv import (
+    encode_kv_segment,
+    publish_host_capabilities,
+)
+
+
+class _FakeNatsBus:
+    def __init__(self, *, kv_delay_seconds: float = 0.0) -> None:
+        self.is_connected = True
+        self.kv_delay_seconds = kv_delay_seconds
+        self.kv: dict[str, dict[str, bytes]] = {KV_HOST_CAPABILITIES: {}}
+        self.core_events: list[tuple[str, bytes]] = []
+        self.js_events: list[tuple[str, bytes, str | None]] = []
+
+    async def kv_put(self, bucket: str, key: str, value: bytes) -> int:
+        self.kv.setdefault(bucket, {})[key] = value
+        return len(self.kv[bucket])
+
+    async def kv_get(self, bucket: str, key: str) -> bytes | None:
+        if self.kv_delay_seconds > 0:
+            await asyncio.sleep(self.kv_delay_seconds)
+        return self.kv.get(bucket, {}).get(key)
+
+    async def publish_core(self, subject: str, payload: bytes) -> None:
+        self.core_events.append((subject, payload))
+
+    async def publish_jetstream(
+        self, subject: str, payload: bytes, *, msg_id: str | None = None, **kwargs
+    ) -> object:
+        self.js_events.append((subject, payload, msg_id))
+        return object()
+
+
+@pytest.fixture(autouse=True)
+def _reset_v2_admission_settings():
+    reset_v2_infra_settings_cache()
+    yield
+    reset_v2_infra_settings_cache()
+
+
+@pytest.fixture
+async def async_db_factory(db_session):  # noqa: ARG001
+    async_url = normalize_async_database_url(os.environ["TEST_DATABASE_URL"])
+    engine = create_async_engine(async_url, poolclass=NullPool)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def _seed_precheck_run(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    host_id: str = "host-1",
+    retired_host: bool = False,
+    device_online: bool = True,
+    device_host_override: str | None = None,
+    script_active: bool = True,
+) -> tuple[int, str, int]:
+    now = datetime.now(timezone.utc)
+    attempt_id = f"att-{uuid.uuid4().hex[:10]}"
+    async with factory() as session:
+        host = Host(
+            id=host_id,
+            hostname=host_id,
+            name=host_id,
+            ip=f"198.51.100.{abs(hash(host_id)) % 200 + 1}",
+            status="ONLINE",
+            last_heartbeat=now,
+            last_agent_instance_id="inst-1",
+            retired_at=now if retired_host else None,
+        )
+        session.add(host)
+        if device_host_override and device_host_override != host_id:
+            session.add(
+                Host(
+                    id=device_host_override,
+                    hostname=device_host_override,
+                    name=device_host_override,
+                    ip="198.51.100.222",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                )
+            )
+        script = (
+            await session.execute(
+                select(Script).where(Script.name == "monkey_start", Script.version == "2.0.0")
+            )
+        ).scalar_one_or_none()
+        if script is None:
+            script = Script(
+                name="monkey_start",
+                display_name="Monkey Start",
+                category="stability",
+                script_type="python",
+                version="2.0.0",
+                nfs_path="/scripts/monkey_start/v2/run.py",
+                content_sha256="b" * 64,
+                package_sha256="a" * 64,
+                is_active=script_active,
+            )
+            session.add(script)
+        else:
+            script.is_active = script_active
+        plan = Plan(
+            name=f"plan-{uuid.uuid4().hex[:6]}",
+            description="v2 admission test",
+        )
+        session.add(plan)
+        await session.flush()
+
+        dev = Device(
+            serial=f"SER-{uuid.uuid4().hex[:8]}",
+            host_id=device_host_override or host_id,
+            model="NX3",
+            platform="MTK",
+            status="ONLINE" if device_online else "OFFLINE",
+            adb_state="device" if device_online else "offline",
+            adb_connected=device_online,
+            last_seen=now,
+        )
+        session.add(dev)
+        await session.flush()
+
+        pr = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.PRECHECK.value,
+            run_type="MANUAL",
+            plan_snapshot={
+                "plan_name": plan.name,
+                "plan": {"patrol_interval_seconds": 60},
+                "steps": [
+                    {
+                        "step_key": "s1",
+                        "stage": "patrol",
+                        "script_name": "monkey_start",
+                        "script_version": "2.0.0",
+                        "params": {},
+                        "timeout_seconds": 300,
+                    }
+                ],
+            },
+            run_context={},
+            enqueued_at=now - timedelta(seconds=10),
+            precheck_started_at=now,
+            admission_attempt_id=attempt_id,
+        )
+        session.add(pr)
+        await session.flush()
+
+        prh = PlanRunHost(plan_run_id=pr.id, host_id=host_id, status="QUEUED")
+        session.add(prh)
+        await session.flush()
+        session.add(
+            PlanRunTargetDevice(
+                plan_run_id=pr.id,
+                plan_run_host_id=prh.id,
+                device_id=dev.id,
+                host_id_snapshot=host_id,
+                sort_order=0,
+            )
+        )
+        await session.commit()
+        return pr.id, attempt_id, dev.id
+
+
+@pytest.mark.asyncio
+async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(async_db_factory):
+    """全量纯异步准入成功路径：KV 命中 → 单短异步事务落 Job+Lease → 发布 Protobuf 派发指令。"""
+    bus = _FakeNatsBus()
+    run_id, attempt_id, dev_id = await _seed_precheck_run(async_db_factory, host_id="host-ready")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-ready",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+
+    result = await admit_plan_run_v2(
+        run_id, attempt_id, bus=bus, session_factory=async_db_factory
+    )
+    assert result["outcome"] == "admitted"
+    assert result["jobs_created"] == 1
+    assert result["commands_published"] == 1
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr is not None
+        assert pr.status == PlanRunStatus.RUNNING.value
+        assert pr.total_job_count == 1
+        job = (await session.execute(select(JobInstance).where(JobInstance.plan_run_id == run_id))).scalar_one()
+        assert job.status == JobStatus.PENDING.value
+        assert job.device_id == dev_id
+        lease = (await session.execute(select(DeviceLease).where(DeviceLease.device_id == dev_id))).scalar_one()
+        assert lease.status == LeaseStatus.ACTIVE.value
+        assert lease.lease_generation == 1
+
+    # 校验发往 NATS STP_COMMANDS 的 Protobuf StageDispatchCommand 携带 execution_epoch=1 与 fencing token
+    dispatch_msgs = [m for m in bus.js_events if ".dispatch" in m[0]]
+    assert len(dispatch_msgs) == 1
+    env = agent_v2_pb2.Envelope()
+    env.ParseFromString(dispatch_msgs[0][1])
+    assert env.WhichOneof("payload") == "stage_dispatch"
+    assert env.stage_dispatch.plan_run_id == run_id
+    assert env.stage_dispatch.execution_epoch == 1
+    assert env.stage_dispatch.lease_fencing_token == 1
+
+
+@pytest.mark.asyncio
+async def test_admit_plan_run_v2_missing_packages_publishes_async_sync_and_requeues(async_db_factory):
+    """缺包主机绝不阻塞 SFTP：异步发 sync_packages 指令并将 PlanRun 写回 QUEUED 保留 enqueued_at。"""
+    bus = _FakeNatsBus()
+    run_id, attempt_id, _ = await _seed_precheck_run(async_db_factory, host_id="host-outdated")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-outdated",
+            agent_version="2.0.0",
+            installed_packages=[],
+        ),
+        bus=bus,
+    )
+
+    async with async_db_factory() as session:
+        enqueued_before = (await session.get(PlanRun, run_id)).enqueued_at
+
+    result = await admit_plan_run_v2(
+        run_id, attempt_id, bus=bus, session_factory=async_db_factory
+    )
+    assert result["outcome"] == "requeued"
+    assert result["queue_reason"] == "HOST_NOT_READY"
+    assert any("sync_packages" in subj for subj, _, _ in bus.js_events)
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr.status == PlanRunStatus.QUEUED.value
+        assert pr.enqueued_at == enqueued_before
+        assert pr.admission_attempt_id is None
+        assert pr.run_context["queue_blockers"][0]["reason"] == "packages_sync_pending"
+
+
+@pytest.mark.asyncio
+async def test_admit_plan_run_v2_retired_host_and_drift_fail_fast_and_wall_budget_requeues(async_db_factory):
+    """退役主机/跨机漂移确定性 FAILED；超墙钟预算自动回队 PRECHECK_STALE 不悬挂。"""
+    bus = _FakeNatsBus()
+
+    # 1) 退役主机 -> HOST_RETIRED fatal，不发同步指令
+    r_ret, att_ret, _ = await _seed_precheck_run(
+        async_db_factory, host_id="host-ret", retired_host=True
+    )
+    out_ret = await admit_plan_run_v2(r_ret, att_ret, bus=bus, session_factory=async_db_factory)
+    assert out_ret["outcome"] == "fatal"
+    assert out_ret["reason"] == "HOST_RETIRED"
+    assert bus.js_events == []
+
+    # 2) 设备跨主机漂移 -> device_host_drift fatal
+    r_drift, att_drift, _ = await _seed_precheck_run(
+        async_db_factory, host_id="host-d1", device_host_override="host-d2"
+    )
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-d1",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+    out_drift = await admit_plan_run_v2(
+        r_drift, att_drift, bus=bus, session_factory=async_db_factory
+    )
+    assert out_drift["outcome"] == "fatal"
+    assert out_drift["reason"] == "device_host_drift"
+
+    # 3) 超墙钟预算 -> 自动回队 QUEUED(PRECHECK_STALE)
+    slow_bus = _FakeNatsBus(kv_delay_seconds=0.3)
+    r_slow, att_slow, _ = await _seed_precheck_run(async_db_factory, host_id="host-slow")
+    out_slow = await admit_plan_run_v2(
+        r_slow,
+        att_slow,
+        bus=slow_bus,
+        session_factory=async_db_factory,
+        wall_budget_seconds=0.05,
+    )
+    assert out_slow["outcome"] == "requeued"
+    assert out_slow["queue_reason"] == "PRECHECK_STALE"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_plan_run_inactive_script_is_fatal(async_db_factory):
+    bus = _FakeNatsBus()
+    run_id, _, _ = await _seed_precheck_run(
+        async_db_factory, host_id="host-inact", script_active=False
+    )
+    out = await evaluate_plan_run_readiness_v2(
+        run_id, bus=bus, session_factory=async_db_factory
+    )
+    assert out.outcome == "fatal"
+    assert out.fatal_reason == "script_version_inactive_or_missing"
+
+
+@pytest.mark.asyncio
+async def test_50_concurrent_admissions_with_dead_hosts_p99_under_150ms_live_nats():
+    """ADR-0074 §5 量化验收：50 并发含失联/缺包主机准入实连 NATS，p99 <150ms 且零挂死。"""
+    live_url = os.getenv("STP_TEST_NATS_URL", "").strip()
+    if not live_url:
+        pytest.skip("STP_TEST_NATS_URL not set — skipping live 50-concurrent admission benchmark")
+
+    bus = NatsBus(NatsSettings(stp_v2_nats_enabled=True, stp_v2_nats_url=live_url))
+    await bus.connect(ensure_topology=True)
+    try:
+        prefix = f"adm-{uuid.uuid4().hex[:6]}"
+        ready_hosts = [f"{prefix}-ok-{i}" for i in range(10)]
+        outdated_hosts = [f"{prefix}-old-{i}" for i in range(5)]
+        dead_hosts = [f"{prefix}-dead-{i}" for i in range(5)]  # 从未写入 KV，模拟断连失联
+
+        expected = [{"name": "monkey_start", "version": "2.0.0", "sha256": "a" * 64, "kind": "script"}]
+
+        await asyncio.gather(
+            *(
+                publish_host_capabilities(
+                    HostCapabilitiesIn(
+                        host_id=h,
+                        agent_version="2.0.0",
+                        installed_packages=[
+                            PackageDigestIn(
+                                name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64
+                            )
+                        ],
+                    ),
+                    bus=bus,
+                )
+                for h in ready_hosts
+            ),
+            *(
+                publish_host_capabilities(
+                    HostCapabilitiesIn(host_id=h, agent_version="2.0.0", installed_packages=[]),
+                    bus=bus,
+                )
+                for h in outdated_hosts
+            ),
+        )
+
+        async def _eval_one(idx: int) -> tuple[float, str]:
+            # 每 5 个中混入失联主机与缺包主机，其余全就绪
+            if idx % 5 == 0:
+                hosts = [ready_hosts[idx % 10], dead_hosts[(idx // 5) % 5]]
+            elif idx % 5 == 1:
+                hosts = [ready_hosts[idx % 10], outdated_hosts[(idx // 5) % 5]]
+            else:
+                hosts = [ready_hosts[idx % 10], ready_hosts[(idx + 1) % 10]]
+            t0 = time.perf_counter()
+            res = await evaluate_hosts_from_kv(
+                plan_run_id=9000 + idx,
+                host_ids=hosts,
+                retired_host_ids=set(),
+                expected_scripts=expected,
+                required_capabilities=set(),
+                bus=bus,
+                publish_sync_commands=True,
+            )
+            return (time.perf_counter() - t0) * 1000.0, res.outcome
+
+        outcomes = await asyncio.gather(*(_eval_one(i) for i in range(50)))
+        latencies = sorted(lat for lat, _ in outcomes)
+        p99_ms = latencies[int(len(latencies) * 0.99) - 1]
+        assert p99_ms < 150.0, f"50-concurrent zero-RPC admission p99={p99_ms:.2f}ms >= 150ms"
+
+        # 确认缺包主机已收到 STP_COMMANDS 异步拉包指令
+        raw_sync = await bus.jetstream.get_last_msg(
+            STREAM_COMMANDS,
+            subject=f"stp.commands.host.{encode_kv_segment(outdated_hosts[0])}.sync_packages",
+        )
+        assert b"sync_packages" in raw_sync.data
+    finally:
+        await bus.close()
