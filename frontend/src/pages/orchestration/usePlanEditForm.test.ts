@@ -593,4 +593,222 @@ describe('usePlanEditForm U6', () => {
     await waitFor(() => expect(result.current.specialtyKey).toBe('monkey'));
     expect(result.current.projectKey).toBe('P525');
   });
+
+  it('B19 W2-U3 (R1-B1): 补齐请求在途时编辑步骤/参数或删除核心步骤，迟到响应不得覆盖最新草稿', async () => {
+    const monkeyPlan: Plan = {
+      ...basePlan,
+      specialty_key: 'monkey',
+      steps: [
+        ...basePlan.steps!,
+        {
+          id: 2,
+          step_key: 'aee_prepare',
+          script_name: 'aee_prepare',
+          script_version: '1.0.0',
+          stage: 'init',
+          sort_order: 1,
+          timeout_seconds: 60,
+          retry: 0,
+          enabled: true,
+          params: { mode: 'initial' },
+        },
+      ],
+    };
+    vi.mocked(api.plans.get).mockResolvedValue(monkeyPlan);
+
+    let resolveSync!: (value: Awaited<ReturnType<typeof api.plans.syncStandardPrestepsDraft>>) => void;
+    vi.mocked(api.plans.syncStandardPrestepsDraft).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    const { result } = await readyHook();
+    expect(result.current.lifecycle.lifecycle.init.map((s) => s.step_id)).toEqual([
+      'step_init_1',
+      'aee_prepare',
+    ]);
+
+    let pendingSync: Promise<void>;
+    act(() => {
+      pendingSync = result.current.handleSyncStandardPresteps();
+    });
+    expect(result.current.syncingPresteps).toBe(true);
+
+    // 模拟用户在补齐响应返回前删除核心步骤 aee_prepare、修改参数并新增自定义步骤
+    act(() => {
+      result.current.setLifecycle({
+        lifecycle: {
+          ...result.current.lifecycle.lifecycle,
+          init: [
+            {
+              ...result.current.lifecycle.lifecycle.init[0],
+              params: { secret: 'USER_EDITED' },
+            },
+            {
+              step_id: 'custom_user_step',
+              action: 'script:custom_step',
+              version: '1.0.0',
+              timeout_seconds: 90,
+              retry: 0,
+              enabled: true,
+              params: { flag: true },
+            },
+          ],
+        },
+      });
+    });
+
+    // 迟到响应携带旧基准（含已删除的 aee_prepare 与旧参数）返回
+    await act(async () => {
+      resolveSync({
+        specialty_key: 'monkey',
+        applied: true,
+        changed: true,
+        steps: [
+          {
+            step_key: 'step_init_1',
+            script_name: 'check_device',
+            script_version: '1.0.2',
+            stage: 'init',
+            sort_order: 0,
+            timeout_seconds: 30,
+            stall_seconds: null,
+            params: { secret: 'RAW_FACT' },
+            retry: 0,
+            enabled: true,
+          },
+          {
+            step_key: 'log_prepare',
+            script_name: 'log_prepare',
+            script_version: '1.2.0',
+            stage: 'init',
+            sort_order: 1,
+            timeout_seconds: 120,
+            stall_seconds: null,
+            params: {},
+            retry: 1,
+            enabled: true,
+          },
+          {
+            step_key: 'aee_prepare',
+            script_name: 'aee_prepare',
+            script_version: '1.0.0',
+            stage: 'init',
+            sort_order: 2,
+            timeout_seconds: 60,
+            stall_seconds: null,
+            params: { mode: 'initial' },
+            retry: 0,
+            enabled: true,
+          },
+        ],
+        changes: [
+          {
+            action: 'added',
+            script_name: 'log_prepare',
+            step_key: 'log_prepare',
+            from_version: null,
+            to_version: '1.2.0',
+            reason: '补齐缺失的标准前置步骤',
+          },
+        ],
+        contract_warnings: [],
+      });
+      await pendingSync!;
+    });
+
+    // 迟到响应必须被忽略：新增步骤与新参数保留，已删除的 aee_prepare 与迟到 log_prepare 均不得回填
+    expect(result.current.lifecycle.lifecycle.init.map((s) => s.step_id)).toEqual([
+      'step_init_1',
+      'custom_user_step',
+    ]);
+    expect(result.current.lifecycle.lifecycle.init[0].params).toEqual({ secret: 'USER_EDITED' });
+    expect(result.current.lastPrestepSyncChanges).toBeNull();
+    expect(result.current.syncingPresteps).toBe(false);
+  });
+
+  it('B19 W2-U3 (R1-B1): 补齐请求在途时切换专项至 flash，旧 monkey 迟到响应不得回填 log_prepare', async () => {
+    vi.mocked(api.plans.get).mockResolvedValue({
+      ...basePlan,
+      specialty_key: 'monkey',
+    });
+
+    let resolveMonkeySync!: (
+      value: Awaited<ReturnType<typeof api.plans.syncStandardPrestepsDraft>>,
+    ) => void;
+    vi.mocked(api.plans.syncStandardPrestepsDraft).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMonkeySync = resolve;
+        }),
+    );
+
+    const { result } = await readyHook();
+    expect(result.current.specialtyKey).toBe('monkey');
+
+    let pendingSync: Promise<void>;
+    act(() => {
+      pendingSync = result.current.handleSyncStandardPresteps();
+    });
+    expect(result.current.syncingPresteps).toBe(true);
+
+    // 切换专项到 flash，在途状态立即解除且标记旧请求过期
+    act(() => {
+      result.current.setSpecialtyKey('flash');
+    });
+    expect(result.current.specialtyKey).toBe('flash');
+    expect(result.current.syncingPresteps).toBe(false);
+
+    await act(async () => {
+      resolveMonkeySync({
+        specialty_key: 'monkey',
+        applied: true,
+        changed: true,
+        steps: [
+          {
+            step_key: 'step_init_1',
+            script_name: 'check_device',
+            script_version: '1.0.2',
+            stage: 'init',
+            sort_order: 0,
+            timeout_seconds: 30,
+            stall_seconds: null,
+            params: { secret: 'RAW_FACT', nested: { token: 'KEEP' } },
+            retry: 0,
+            enabled: true,
+          },
+          {
+            step_key: 'log_prepare',
+            script_name: 'log_prepare',
+            script_version: '1.2.0',
+            stage: 'init',
+            sort_order: 1,
+            timeout_seconds: 120,
+            stall_seconds: null,
+            params: {},
+            retry: 1,
+            enabled: true,
+          },
+        ],
+        changes: [
+          {
+            action: 'added',
+            script_name: 'log_prepare',
+            step_key: 'log_prepare',
+            from_version: null,
+            to_version: '1.2.0',
+            reason: '补齐缺失的标准前置步骤',
+          },
+        ],
+        contract_warnings: [],
+      });
+      await pendingSync!;
+    });
+
+    expect(result.current.specialtyKey).toBe('flash');
+    expect(result.current.lifecycle.lifecycle.init.map((s) => s.step_id)).toEqual(['step_init_1']);
+    expect(result.current.lastPrestepSyncChanges).toBeNull();
+  });
 });

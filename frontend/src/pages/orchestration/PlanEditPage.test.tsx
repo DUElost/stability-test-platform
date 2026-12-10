@@ -999,7 +999,7 @@ describe('B5 U3 编辑器投影代次与安全保存', () => {
     expect(api.plans.update).not.toHaveBeenCalled();
     expect(await screen.findByTestId('mock-sync-changes-count')).toHaveTextContent('1');
     expect(screen.queryByTestId('mock-contract-warnings')).not.toBeInTheDocument();
-    expect(screen.getByText('未保存')).toBeInTheDocument();
+    expect(await screen.findByText('未保存')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /保存修改/ }));
     await waitFor(() => expect(api.plans.update).toHaveBeenCalledTimes(1));

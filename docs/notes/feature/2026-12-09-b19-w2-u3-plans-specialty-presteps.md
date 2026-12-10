@@ -51,6 +51,9 @@ Class: feature
     - 通过 `read_file` 人工审阅 5 张亮/暗双主题截图（初轮截图捕获 `PageContainer` `flex-col` 下 `StateTabs` 纵向压扁及 `1280×800` 标题截断，补 `shrink-0` 并精简副标题后重建复验闭合）；
   - 仓库内置 `node tools/dev/ux_invariant_crawler.mjs --out-dir /tmp/ux-probe-w2-u3 --slow-ms 300`：`routesChecked: 14`、`errors: 0`；
   - 验收完成后已执行 `.venv/bin/python tools/dev/ui_review_env.py down` 清理全部预览容器。
+- **第 1 轮独立复核返修验证（PR #4439 R1 B1/B2）**：
+  - `usePlanEditForm.ts` 为无状态草稿补齐引入单调请求序列（`prestepSyncReqSeqRef`）、变更代次（`prestepMutationEpochRef`）及草稿快照引用校验（`prestepDraftSnapshotRef` + `setLifecycleRaw` 函数式基准比对），步骤增删改、参数编辑、专项切换、模板导入、远端重载、保存或路由切换均立即失效在途补齐结果并解除 `syncingPresteps` 阻塞；`PlanEditPage.test.tsx` 改为 `await screen.findByText('未保存')` 等待顶栏 effect 刷新；
+  - 复跑 `type-check` / `eslint --max-warnings 0` / `knip` 全绿；标准 4 文件 Vitest 组合（含新增 2 项 B1 延迟 Promise 回归）连续 3 轮均 **91/91 passed**；Python UI + `#3109` 守卫 **30 passed**；`check-internal-ip-leak.py`、`check_invariant_diff.py`、`check_governance_surface.py` 与 `check:quick` **16/16 PASS**。
 
 ## Revisit
 

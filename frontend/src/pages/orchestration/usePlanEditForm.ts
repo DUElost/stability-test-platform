@@ -99,13 +99,13 @@ export function usePlanEditForm(planId: number | null) {
   const [nextPlanId, setNextPlanId] = useState<number | null>(null);
   // ADR-0029（#405）：归属项目/专项；orig* 用于「仅变更字段进 update payload」
   const [projectKey, setProjectKey] = useState('');
-  const [specialtyKey, setSpecialtyKey] = useState('');
+  const [specialtyKey, setSpecialtyKeyRaw] = useState('');
   const [origProjectKey, setOrigProjectKey] = useState('');
   const [origSpecialtyKey, setOrigSpecialtyKey] = useState('');
   // ADR-0030 v1.4（#430）：套件绑定；空 = P0 文件真源模式
   const [suiteName, setSuiteName] = useState('');
   const [origSuiteName, setOrigSuiteName] = useState('');
-  const [lifecycle, setLifecycle] = useState<PipelineDef>(EMPTY_LIFECYCLE);
+  const [lifecycle, setLifecycleRaw] = useState<PipelineDef>(EMPTY_LIFECYCLE);
   const [patrolIntervalSeconds, setPatrolIntervalSeconds] = useState<number | null>(null);
   const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
   const [barrierTimeoutSeconds, setBarrierTimeoutSeconds] = useState<number | null>(null);
@@ -265,13 +265,13 @@ export function usePlanEditForm(planId: number | null) {
     setDescription(next.description || '');
     setNextPlanId(next.next_plan_id ?? null);
     setProjectKey(next.project_key || '');
-    setSpecialtyKey(next.specialty_key || '');
+    setSpecialtyKeyRaw(next.specialty_key || '');
     setSuiteName(next.suite_name || '');
     setOrigProjectKey(next.project_key || '');
     setOrigSpecialtyKey(next.specialty_key || '');
     setOrigSuiteName(next.suite_name || '');
     const lc = rebuildLifecycleFromPlan(next);
-    setLifecycle(lc);
+    setLifecycleRaw(lc);
     // 计划级设置从真实 Plan 加载，不用登记默认数字回填（#3653 §3.5 U6）。
     setPatrolIntervalSeconds(next.patrol_interval_seconds ?? null);
     setTimeoutSeconds(next.timeout_seconds ?? null);
@@ -291,9 +291,9 @@ export function usePlanEditForm(planId: number | null) {
     setDescription(draft.description);
     setNextPlanId(draft.nextPlanId);
     setProjectKey(draft.projectKey);
-    setSpecialtyKey(draft.specialtyKey);
+    setSpecialtyKeyRaw(draft.specialtyKey);
     setSuiteName(draft.suiteName);
-    setLifecycle(draft.lifecycle);
+    setLifecycleRaw(draft.lifecycle);
     setPatrolIntervalSeconds(draft.patrolIntervalSeconds);
     setTimeoutSeconds(draft.timeoutSeconds);
     setBarrierTimeoutSeconds(draft.barrierTimeoutSeconds);
@@ -343,7 +343,7 @@ export function usePlanEditForm(planId: number | null) {
     } else if (clonePlanId != null && cloneSeed) {
       applyDraftToNewForm(buildDraftFromClonePlan(cloneSeed));
     } else if (!templateParam && clonePlanId == null) {
-      if (specialtyParam) setSpecialtyKey(specialtyParam);
+      if (specialtyParam) setSpecialtyKeyRaw(specialtyParam);
       if (projectParam) setProjectKey(projectParam);
     }
   }
@@ -365,7 +365,37 @@ export function usePlanEditForm(planId: number | null) {
     }
   }, [isNew, templateParam, templateSeedIsError, templateSeedError, clonePlanId, cloneSeedIsError, cloneSeedError, toast]);
 
+  // B19 W2-U3 (R1-B1)：保护无状态补齐免受迟到响应覆盖。
+  // 任何步骤/参数/专项/模板/重载/切换 Plan 变更均推进代次并失效在途补齐结果。
+  const prestepMutationEpochRef = useRef(0);
+  const prestepSyncReqSeqRef = useRef(0);
+  const prestepDraftSnapshotRef = useRef({
+    planId,
+    isNew,
+    specialtyKey,
+    stepsSnapshot: lifecycleStepsOnlySnapshot(EMPTY_LIFECYCLE),
+    lifecycle: EMPTY_LIFECYCLE,
+    unmounted: false,
+  });
+
+  const invalidateInFlightPrestepSync = () => {
+    prestepMutationEpochRef.current += 1;
+    prestepSyncReqSeqRef.current += 1;
+    setSyncingPresteps(false);
+  };
+
+  const setSpecialtyKey = (next: string | ((prev: string) => string)) => {
+    invalidateInFlightPrestepSync();
+    setSpecialtyKeyRaw(next);
+  };
+
+  const setLifecycle = (next: PipelineDef | ((prev: PipelineDef) => PipelineDef)) => {
+    invalidateInFlightPrestepSync();
+    setLifecycleRaw(next);
+  };
+
   const applyTemplateNow = (tpl: PipelineTemplate) => {
+    invalidateInFlightPrestepSync();
     const draft = buildDraftFromTemplate(tpl, {
       existingName: name,
       existingProjectKey: projectKey,
@@ -404,6 +434,7 @@ export function usePlanEditForm(planId: number | null) {
 
   const reloadFromRemote = () => {
     if (!plan || isNew) return;
+    invalidateInFlightPrestepSync();
     applyPlanToForm(plan);
     setDismissedRemote(null);
   };
@@ -431,6 +462,36 @@ export function usePlanEditForm(planId: number | null) {
     () => lifecycleStepsOnlySnapshot(lifecycle),
     [lifecycle],
   );
+
+  useEffect(() => {
+    const prev = prestepDraftSnapshotRef.current;
+    if (
+      prev.planId !== planId ||
+      prev.isNew !== isNew ||
+      prev.specialtyKey !== specialtyKey ||
+      prev.stepsSnapshot !== currentStepsSnapshot ||
+      prev.lifecycle !== lifecycle
+    ) {
+      prestepMutationEpochRef.current += 1;
+      prestepDraftSnapshotRef.current = {
+        planId,
+        isNew,
+        specialtyKey,
+        stepsSnapshot: currentStepsSnapshot,
+        lifecycle,
+        unmounted: false,
+      };
+    }
+  }, [planId, isNew, specialtyKey, currentStepsSnapshot, lifecycle]);
+
+  useEffect(() => {
+    prestepDraftSnapshotRef.current.unmounted = false;
+    return () => {
+      prestepDraftSnapshotRef.current.unmounted = true;
+      prestepMutationEpochRef.current += 1;
+      prestepSyncReqSeqRef.current += 1;
+    };
+  }, []);
 
   const contractWarnings = useMemo<PlanContractWarning[]>(() => {
     if (
@@ -631,20 +692,49 @@ export function usePlanEditForm(planId: number | null) {
       toast.error('请先选择专项');
       return;
     }
+    const reqSeq = prestepSyncReqSeqRef.current + 1;
+    prestepSyncReqSeqRef.current = reqSeq;
+    const baseEpoch = prestepMutationEpochRef.current;
+    const basePlanId = planId;
+    const baseIsNew = isNew;
+    const baseSpecialtyKey = specialtyKey;
+    const baseLifecycle = lifecycle;
+    const baseStepsSnapshot = currentStepsSnapshot;
+
+    const isStaleSync = () => {
+      const latest = prestepDraftSnapshotRef.current;
+      return (
+        latest.unmounted ||
+        prestepSyncReqSeqRef.current !== reqSeq ||
+        prestepMutationEpochRef.current !== baseEpoch ||
+        latest.planId !== basePlanId ||
+        latest.isNew !== baseIsNew ||
+        latest.specialtyKey !== baseSpecialtyKey ||
+        latest.stepsSnapshot !== baseStepsSnapshot ||
+        latest.lifecycle !== baseLifecycle
+      );
+    };
+
     setSyncingPresteps(true);
     try {
       const res = await api.plans.syncStandardPrestepsDraft({
-        specialty_key: specialtyKey,
-        steps: buildStepsForApi(lifecycle),
+        specialty_key: baseSpecialtyKey,
+        steps: buildStepsForApi(baseLifecycle),
       });
+      if (isStaleSync()) {
+        if (!prestepDraftSnapshotRef.current.unmounted) {
+          toast.info('草稿或专项已变更，已忽略过期的标准前置补齐结果');
+        }
+        return;
+      }
       const nextLifecycle = res.changed
-        ? rebuildLifecycleFromStepInputs(res.steps, lifecycle)
-        : lifecycle;
+        ? rebuildLifecycleFromStepInputs(res.steps, baseLifecycle)
+        : baseLifecycle;
       if (res.changed) {
-        setLifecycle(nextLifecycle);
+        setLifecycleRaw((prev) => (prev === baseLifecycle ? nextLifecycle : prev));
       }
       setLastPrestepSync({
-        specialtyKey,
+        specialtyKey: baseSpecialtyKey,
         stepsSnapshot: lifecycleStepsOnlySnapshot(nextLifecycle),
         changes: res.changes,
         contractWarnings: res.contract_warnings,
@@ -657,10 +747,13 @@ export function usePlanEditForm(planId: number | null) {
         toast.success(`已在草稿中同步 ${res.changes.length} 项标准前置变更，请核对后保存`);
       }
     } catch (err: unknown) {
+      if (isStaleSync()) return;
       const msg = err instanceof Error && err.message ? err.message : '请稍后重试';
       toast.error(`补齐标准前置失败：${msg}`);
     } finally {
-      setSyncingPresteps(false);
+      if (!prestepDraftSnapshotRef.current.unmounted && prestepSyncReqSeqRef.current === reqSeq) {
+        setSyncingPresteps(false);
+      }
     }
   };
 
@@ -798,6 +891,7 @@ export function usePlanEditForm(planId: number | null) {
       queryClient.invalidateQueries({ queryKey: planKeys.allLists() });
       queryClient.setQueryData(planKeys.detail(saved.id), saved);
       // 回读以服务端保存结果为基准，避免把草稿中的安全投影写回事实
+      invalidateInFlightPrestepSync();
       applyPlanToForm(saved);
       setDismissedRemote(null);
       if (isNew) {
