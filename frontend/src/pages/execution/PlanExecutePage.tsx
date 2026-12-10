@@ -126,6 +126,9 @@ export default function PlanExecutePage() {
   const [prefillDevices, setPrefillDevices] = useState<string | null>(
     () => searchParams.get('devices'),
   );
+  // B19 W2-U4 (R1)：无 ?plan= 入口传入的关机 VBUS 候选设备暂存，选中 VBUS 方案时自动承接；
+  // 选中普通方案并进入选机时按不可用清理，不放宽普通方案离线准入。
+  const [pendingVbusPrefillIds, setPendingVbusPrefillIds] = useState<number[]>([]);
   const hasUrlDevices = prefillDevices != null;
   const hasUrlContext =
     urlPlanId != null || urlSpecialtyParam != null || urlProjectParam != null || hasUrlDevices;
@@ -193,9 +196,9 @@ export default function PlanExecutePage() {
 
   const handlePlanProjectFilterChange = (next: string) => {
     setPlanProjectFilter(next);
-    if (next === 'all') {
+    if (next === 'all' || next === GENERIC_PROJECT_FILTER) {
       setDeviceProjectFilter('all');
-    } else if (next !== GENERIC_PROJECT_FILTER) {
+    } else {
       setDeviceProjectFilter(next);
     }
   };
@@ -203,7 +206,9 @@ export default function PlanExecutePage() {
   const handleDeviceProjectFilterChange = (next: string) => {
     setDeviceProjectFilter(next);
     if (next === 'all') {
-      setPlanProjectFilter('all');
+      if (planProjectFilter !== GENERIC_PROJECT_FILTER) {
+        setPlanProjectFilter('all');
+      }
     } else if (next !== UNMAPPED_PROJECT_FILTER) {
       setPlanProjectFilter(next);
     }
@@ -731,10 +736,40 @@ export default function PlanExecutePage() {
         raw.split(',').map(Number).filter(n => Number.isInteger(n) && n > 0),
       )];
       if (wantedIds.length === 0) return;
-      const restored = restoreIds(
-        wantedIds,
-        (count, shown, more) => `上次执行的样机中 ${count} 台本次不可用：${shown}${more ? ' 等' : ''}`,
-      );
+
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      // B19 W2-U4 (R1)：若入口未带 ?plan=，暂留合法关机 VBUS 候选至用户选完方案再裁决
+      const vbusEligibleIds = !selectedPlan
+        ? new Set(
+            markVbusSelectable(devicesResp ?? [], true)
+              .filter(isSchedulable)
+              .map((d) => d.id),
+          )
+        : new Set<number>();
+
+      const restored: number[] = [];
+      const deferredVbus: number[] = [];
+      const lost: string[] = [];
+      for (const id of wantedIds) {
+        const device = byId.get(id);
+        if (device && isSchedulable(device)) {
+          restored.push(id);
+        } else if (!selectedPlan && device && vbusEligibleIds.has(id)) {
+          deferredVbus.push(id);
+        } else {
+          lost.push(device?.serial ?? `#${id}`);
+        }
+      }
+
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台本次不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+      if (deferredVbus.length > 0) {
+        setPendingVbusPrefillIds(deferredVbus);
+      }
       if (restored.length === 0) return;
       setSelectedDeviceIds(new Set(restored));
       if (selectedPlan && executableStepCount > 0) setPhase('select');
@@ -768,12 +803,61 @@ export default function PlanExecutePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [devLoading, plansLoading, allDevices, selectedPlan, executableStepCount, toast, initialDraft, draftConsumedRef, searchParams]);
 
+  // B19 W2-U4 (R1)：延迟承接无 ?plan= 入口带入的合法 VBUS 关机候选设备
+  useEffect(() => {
+    if (pendingVbusPrefillIds.length === 0 || devLoading || plansLoading) return;
+    if (selectedPlan && vbusFlashPlan) {
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      const accepted: number[] = [];
+      const lost: string[] = [];
+      for (const id of pendingVbusPrefillIds) {
+        const device = byId.get(id);
+        if (device && isSchedulable(device)) accepted.push(id);
+        else lost.push(device?.serial ?? `#${id}`);
+      }
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 一次性承接 VBUS 延迟预填，消费后清空
+      setPendingVbusPrefillIds([]);
+      if (accepted.length > 0) {
+        setSelectedDeviceIds((prev) => {
+          const next = new Set(prev);
+          for (const id of accepted) next.add(id);
+          return next;
+        });
+      }
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台本次不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+      return;
+    }
+    if (phase !== 'plan') {
+      // 普通方案离开选方案步骤后，关机设备按不可用处理并清空暂存（严禁放宽普通方案离线准入）
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      const lost = pendingVbusPrefillIds.map((id) => byId.get(id)?.serial ?? `#${id}`);
+      setPendingVbusPrefillIds([]);
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台为关机状态，非 VBUS 方案不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+    }
+  }, [pendingVbusPrefillIds, devLoading, plansLoading, selectedPlan, vbusFlashPlan, phase, allDevices, toast]);
+
   // 筛选 / 视图 / 上下文写入 URL（replace，保留 plan/devices）；与草稿并行
   useEffect(() => {
     setSearchParams((prev) => {
+      const urlProject =
+        deviceProjectFilter && deviceProjectFilter !== 'all'
+          ? deviceProjectFilter
+          : planProjectFilter === GENERIC_PROJECT_FILTER
+            ? GENERIC_PROJECT_FILTER
+            : 'all';
       const next = writeFilterParamsToSearch(prev, {
         q: deviceFilter,
-        project: deviceProjectFilter,
+        project: urlProject,
         version: deviceVersionFilter,
         model: deviceModelFilter,
         product: deviceProductFilter,
@@ -792,7 +876,7 @@ export default function PlanExecutePage() {
       else next.delete('sort');
       return next.toString() === prev.toString() ? prev : next;
     }, { replace: true });
-  }, [deviceFilter, deviceProjectFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly, view, tableSort, planSpecialtyFilter, setSearchParams]);
+  }, [deviceFilter, deviceProjectFilter, planProjectFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly, view, tableSort, planSpecialtyFilter, setSearchParams]);
 
   // 步骤 ≥2 时若已无选中样机，退回样机选择
   useEffect(() => {
@@ -1444,6 +1528,7 @@ export default function PlanExecutePage() {
             projectFilter={planProjectFilter}
             onProjectFilterChange={handlePlanProjectFilterChange}
             prefilledDeviceCount={selectedDeviceIds.size}
+            pendingVbusDeviceCount={pendingVbusPrefillIds.length}
             onClearContextFilters={() => {
               setPlanSpecialtyFilter('all');
               handlePlanProjectFilterChange('all');

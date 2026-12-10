@@ -53,6 +53,10 @@ Class: feature
     - 通过 `read_file` 人工审阅 5 张亮/暗双主题截图，布局、对比度与对齐均正常；
   - 仓库内置 `node tools/dev/ux_invariant_crawler.mjs --out-dir /tmp/ux-probe-w2-u4 --slow-ms 300`：`routesChecked: 14`、`errors: 0`；
   - 验收完成后已执行 `.venv/bin/python tools/dev/ui_review_env.py down` 清理全部预览容器。
+- **第 1 轮独立复核返修验证（PR #4440 R1 R1/R2 + N2/N3）**：
+  - `PlanExecutePage.tsx` + `PlanSelectPhase.tsx` 增加 `pendingVbusPrefillIds`，无 `?plan=` 的 `?devices=` 入口暂留合法关机 VBUS 候选并在选中 `is_vbus_flash=true` 方案后自动承接；选中普通方案进入选机时清空暂存并提示不可用，严守不放宽普通方案离线准入；
+  - `planExecuteFilters.ts` + `PlanExecutePage.tsx` 将「仅通用方案」（`__generic__`）双向同步至 `?project=__generic__` 且从设备项目筛选解析/芯片构造中严格隔离，刷新往返与选机池均不再丢失或误过滤；同步修正 `PlanExecutePage.test.tsx` 草稿键名（N2）与预检提示措辞（N3）；
+  - 复跑 `type-check` / `eslint --max-warnings 0` / `knip` 全绿；定向 5 套 Vitest（含新增 R1 三路对照与 R2 往返/隔离回归）**104/104 passed**；Python UI 静态守卫 **28 passed**；`check-internal-ip-leak.py`、`check_invariant_diff.py`、`check_governance_surface.py` 与 `check:quick` **16/16 PASS**。
 
 ## Revisit
 

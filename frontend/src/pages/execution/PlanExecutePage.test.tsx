@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PlanExecutePage from './PlanExecutePage';
 import { formatAtomicProtectionLost } from './atomicProtectionLost';
@@ -10,6 +10,11 @@ import { hostKeys } from '@/utils/api/queryKeys';
 import type { ParameterProjection } from '@/utils/api/types';
 
 const PREVIEW_FINGERPRINT = `stp-l1-v3:${'ab'.repeat(32)}`;
+
+function LocationSearchProbe() {
+  const loc = useLocation();
+  return <output data-testid="test-location-search">{loc.search}</output>;
+}
 
 // 合成服务端 L1 DTO；展示事实独立于列表返回的 raw Plan。
 const SETTINGS_PROJECTION: ParameterProjection = {
@@ -214,6 +219,7 @@ function renderPage({
       <MemoryRouter initialEntries={[initialEntry]}>
         <QueryClientProvider client={queryClient}>
           <PlanExecutePage />
+          <LocationSearchProbe />
         </QueryClientProvider>
       </MemoryRouter>,
     ),
@@ -2155,7 +2161,7 @@ describe('B19 W2-U4: URL 上下文透传（?project=&specialty=&plan=&devices=�
 
   it('消费 ?project=P525&specialty=monkey 过滤方案与选机池，且不被陈旧草稿覆盖', async () => {
     sessionStorage.setItem(
-      'plan_execute_draft_v2',
+      'stp.planExecute.draft.v2',
       JSON.stringify({ planId: 99, deviceIds: [3], phase: 'select', view: 'matrix' }),
     );
     renderPage({
@@ -2173,10 +2179,11 @@ describe('B19 W2-U4: URL 上下文透传（?project=&specialty=&plan=&devices=�
       hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
     });
 
-    // Step 1: 显示上下文条，仅保留 P525 专属与通用 Monkey 方案（排除 A57 专属与 MTBF）
+    // Step 1: 显示上下文条，不回填陈旧草稿 Plan #99，仅保留 P525 专属与通用 Monkey 方案
     const ctxBanner = await screen.findByTestId('plan-select-context-banner');
     expect(ctxBanner).toHaveTextContent('项目：P525');
     expect(ctxBanner).toHaveTextContent('专项：MONKEY');
+    expect(screen.getByRole('button', { name: /进入选机/ })).toBeDisabled();
     expect(screen.getByTestId('plan-select-item-11')).toBeInTheDocument();
     expect(screen.getByTestId('plan-select-item-10')).toBeInTheDocument();
     expect(screen.queryByTestId('plan-select-item-12')).not.toBeInTheDocument();
@@ -2261,5 +2268,113 @@ describe('B19 W2-U4: URL 上下文透传（?project=&specialty=&plan=&devices=�
         confirmation_fingerprint: PREVIEW_FINGERPRINT,
       }),
     );
+  });
+
+  it('R1: 无 ?plan= 入口传入合法 VBUS 关机候选设备时，选 VBUS 方案后自动承接；普通方案保持不可调度', async () => {
+    const vbusOfflineDevice = {
+      id: 1,
+      serial: 'VBUS-OFF-1',
+      host_id: 'h1',
+      status: 'OFFLINE',
+      adb_connected: false,
+      usb_presence: { state: 'powered_off', host_online: true },
+      project_key: 'P525',
+    };
+    const plansFixture = [
+      { id: 7, name: 'VBUS 刷机方案', specialty_key: 'flash', project_key: null, is_vbus_flash: true, steps: [{ step_key: 'flash' }], updated_at: '2026-12-01T00:00:00Z' },
+      { id: 8, name: '普通 Monkey 方案', specialty_key: 'monkey', project_key: null, is_vbus_flash: false, steps: [{ step_key: 'm1' }], updated_at: '2026-12-02T00:00:00Z' },
+    ];
+
+    // 路径 1：无 ?plan=（?devices=1）→ 先看到暂存提示，选中 VBUS 方案后自动勾选关机候选
+    const view1 = renderPage({
+      initialEntry: '/execution/plan-execute?devices=1',
+      plans: plansFixture,
+      devices: [vbusOfflineDevice],
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+    expect(await screen.findByTestId('plan-select-pending-vbus-hint')).toHaveTextContent('含 1 台关机 VBUS 候选');
+    fireEvent.click(screen.getByTestId('plan-select-item-7'));
+    await waitFor(() =>
+      expect(screen.getByTestId('plan-select-context-banner')).toHaveTextContent('已预选 1 台设备'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /进入选机/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '表格' }));
+    expect(await screen.findByRole('checkbox', { name: /VBUS-OFF-1/ })).toBeChecked();
+    view1.unmount();
+
+    // 路径 2：无 ?plan=（?devices=1）→ 选普通非 VBUS 方案并进入选机，不得放宽普通方案离线准入
+    const view2 = renderPage({
+      initialEntry: '/execution/plan-execute?devices=1',
+      plans: plansFixture,
+      devices: [vbusOfflineDevice],
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+    expect(await screen.findByTestId('plan-select-pending-vbus-hint')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('plan-select-item-8'));
+    fireEvent.click(screen.getByRole('button', { name: /进入选机/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '表格' }));
+    const checkboxNormal = await screen.findByRole('checkbox', { name: /VBUS-OFF-1/ });
+    expect(checkboxNormal).not.toBeChecked();
+    expect(checkboxNormal).toBeDisabled();
+    view2.unmount();
+
+    // 路径 3（对照）：显式 ?plan=7&devices=1 依然直接预选并进入选机
+    renderPage({
+      initialEntry: '/execution/plan-execute?plan=7&devices=1',
+      plans: plansFixture,
+      devices: [vbusOfflineDevice],
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '表格' }));
+    expect(await screen.findByRole('checkbox', { name: /VBUS-OFF-1/ })).toBeChecked();
+  });
+
+  it('R2: 「仅通用方案」筛选同步至 URL ?project=__generic__ 往返不丢失，且绝不污染设备项目筛选', async () => {
+    const plansFixture = [
+      { id: 10, name: 'Monkey 通用方案', specialty_key: 'monkey', project_key: null, steps: [{ step_key: 's1' }], updated_at: '2026-12-01T00:00:00Z' },
+      { id: 11, name: 'P525 Monkey 专属', specialty_key: 'monkey', project_key: 'P525', steps: [{ step_key: 's1' }], updated_at: '2026-12-02T00:00:00Z' },
+    ];
+    const devicesFixture = [
+      { id: 1, serial: 'P525-DEV-1', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'P525' },
+      { id: 2, serial: 'A57-DEV-2', host_id: 'h1', status: 'ONLINE', adb_connected: true, project_key: 'A57' },
+    ];
+
+    // 1. UI 选「仅通用方案」→ 仅保留通用方案，且 URL 写入 project=__generic__
+    const user = userEvent.setup();
+    const first = renderPage({
+      initialEntry: '/execution/plan-execute',
+      plans: plansFixture,
+      devices: devicesFixture,
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+    expect(await screen.findByTestId('plan-select-item-11')).toBeInTheDocument();
+    await user.click(screen.getByTestId('plan-select-project-filter'));
+    await user.click(await screen.findByRole('option', { name: '仅通用方案' }));
+
+    expect(screen.getByTestId('plan-select-item-10')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-select-item-11')).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId('test-location-search').textContent).toContain('project=__generic__'),
+    );
+    first.unmount();
+
+    // 2. 刷新/直接访问 ?project=__generic__ → Step 1 恢复「仅通用方案」，Step 2 设备列表保持全量可用且无 __generic__ 芯片
+    renderPage({
+      initialEntry: '/execution/plan-execute?project=__generic__',
+      plans: plansFixture,
+      devices: devicesFixture,
+      hosts: [{ id: 'h1', ip: '192.0.2.88', status: 'ONLINE' }],
+    });
+    expect(await screen.findByTestId('plan-select-context-banner')).toHaveTextContent('范围：仅通用方案');
+    expect(screen.getByTestId('plan-select-item-10')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-select-item-11')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('plan-select-item-10'));
+    fireEvent.click(screen.getByRole('button', { name: /进入选机/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '表格' }));
+
+    expect(await screen.findByLabelText(/P525-DEV-1/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/A57-DEV-2/)).toBeInTheDocument();
+    expect(screen.queryByText(/项目:__generic__/)).not.toBeInTheDocument();
   });
 });

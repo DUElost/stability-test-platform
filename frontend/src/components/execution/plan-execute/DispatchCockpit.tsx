@@ -207,7 +207,7 @@ export function DispatchCockpit({
             </div>
             <p className="mt-0.5 text-[11px] opacity-90">
               {attributionSummary.outcome === 'device_derived_ready'
-                ? `点击「生成执行预览」后，服务端将按 ADR-0067 判定 ${attributionSummary.derivedProjectKey} 预设命中（device_derived）并绑定 stp-l1-v3 确认指纹。`
+                ? `有效设备归属满足条件（${attributionSummary.derivedProjectKey}）；点击「生成执行预览」后，由服务端按 ADR-0067 校验项目状态与日志配置决定是否应用（device_derived）并绑定 stp-l1-v3 确认指纹。`
                 : attributionSummary.outcome === 'plan_bound_match'
                   ? `点击「生成执行预览」后，服务端将锁定 ${attributionSummary.boundProjectKey} 项目日志预设与 stp-l1-v3 确认指纹。`
                   : attributionSummary.outcome === 'all_serial_conflict'

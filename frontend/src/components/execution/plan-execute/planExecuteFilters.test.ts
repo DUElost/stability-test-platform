@@ -7,6 +7,7 @@ import {
   parsePlanExecuteFilterParams,
   writeFilterParamsToSearch,
 } from './planExecuteFilters';
+import { GENERIC_PROJECT_FILTER } from './planExecutePlanOptions';
 
 describe('planExecuteFilters', () => {
   it('parses and writes filter query params round-trip', () => {
@@ -114,5 +115,22 @@ describe('planExecuteFilters', () => {
       readyOnly: false,
     });
     expect(unmappedChips).toEqual([{ id: 'project', label: '项目:未归属' }]);
+  });
+
+  it('W2-U4 (R2): never leaks plan-only __generic__ scope into device project filter or chips', () => {
+    const params = new URLSearchParams(`project=${GENERIC_PROJECT_FILTER}&view=matrix`);
+    expect(hasFilterQueryParams(params)).toBe(false);
+    expect(parsePlanExecuteFilterParams(params).project).toBe('all');
+    expect(
+      buildActiveFilterChips({
+        q: '',
+        project: GENERIC_PROJECT_FILTER,
+        version: 'all',
+        model: 'all',
+        host: 'all',
+        tags: [],
+        readyOnly: false,
+      }),
+    ).toEqual([]);
   });
 });

@@ -30,6 +30,7 @@ interface PlanSelectPhaseProps {
   projectFilter?: string;
   onProjectFilterChange?: (value: string) => void;
   prefilledDeviceCount?: number;
+  pendingVbusDeviceCount?: number;
   onClearContextFilters?: () => void;
   selectedPlanId: number | null;
   onSelectPlan: (planId: number) => void;
@@ -114,6 +115,7 @@ export function PlanSelectPhase({
   projectFilter = 'all',
   onProjectFilterChange,
   prefilledDeviceCount = 0,
+  pendingVbusDeviceCount = 0,
   onClearContextFilters,
   selectedPlanId,
   onSelectPlan,
@@ -166,7 +168,8 @@ export function PlanSelectPhase({
   );
   const hasPlans = recent.length > 0 || all.length > 0;
   const hasActiveContextFilter = specialtyFilter !== 'all' || projectFilter !== 'all';
-  const showContextBanner = prefilledDeviceCount > 0 || hasActiveContextFilter;
+  const showContextBanner =
+    prefilledDeviceCount > 0 || pendingVbusDeviceCount > 0 || hasActiveContextFilter;
 
   return (
     <div
@@ -199,6 +202,15 @@ export function PlanSelectPhase({
                       <span className="inline-flex items-center gap-1 font-medium">
                         <Smartphone className="h-3.5 w-3.5" />
                         已预选 {prefilledDeviceCount} 台设备
+                      </span>
+                    )}
+                    {pendingVbusDeviceCount > 0 && (
+                      <span
+                        data-testid="plan-select-pending-vbus-hint"
+                        className="inline-flex items-center gap-1 font-medium"
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        含 {pendingVbusDeviceCount} 台关机 VBUS 候选（选中 VBUS 方案后自动勾选）
                       </span>
                     )}
                     {projectFilter !== 'all' && (

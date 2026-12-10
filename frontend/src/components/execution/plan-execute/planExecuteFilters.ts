@@ -1,4 +1,5 @@
 import type { DeviceViewMode } from './types';
+import { GENERIC_PROJECT_FILTER } from './planExecutePlanOptions';
 
 export const UNMAPPED_PROJECT_FILTER = '__unmapped__';
 
@@ -40,12 +41,15 @@ export function parsePlanExecuteFilterParams(params: URLSearchParams): PlanExecu
   const tags = tagsRaw
     ? [...new Set(tagsRaw.split(',').map((t) => t.trim()).filter(Boolean))]
     : [];
+  const rawProject = (params.get('project') || '').trim();
+  const deviceProject =
+    rawProject && rawProject !== GENERIC_PROJECT_FILTER ? rawProject : 'all';
   return {
     q: params.get('q') ?? '',
     version: params.get('version') || 'all',
     model: params.get('model') || 'all',
     product: params.get('product') || 'all',
-    project: params.get('project') || 'all',
+    project: deviceProject,
     host: params.get('host') || 'all',
     tags,
     readyOnly: params.get('ready') === '1',
@@ -53,9 +57,15 @@ export function parsePlanExecuteFilterParams(params: URLSearchParams): PlanExecu
   };
 }
 
-/** True when any selection-filter query is present (excludes plan/devices/view). */
+/** True when any selection-filter query is present (excludes plan/devices/view and plan-only __generic__ scope). */
 export function hasFilterQueryParams(params: URLSearchParams): boolean {
-  return FILTER_KEYS.some((key) => params.has(key));
+  return FILTER_KEYS.some((key) => {
+    if (!params.has(key)) return false;
+    if (key === 'project' && (params.get('project') || '').trim() === GENERIC_PROJECT_FILTER) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function writeFilterParamsToSearch(
@@ -99,7 +109,7 @@ export function buildActiveFilterChips(
   const chips: ActiveFilterChip[] = [];
   const q = state.q.trim();
   if (q) chips.push({ id: 'q', label: `搜索:${q}` });
-  if (state.project && state.project !== 'all') {
+  if (state.project && state.project !== 'all' && state.project !== GENERIC_PROJECT_FILTER) {
     chips.push({
       id: 'project',
       label: state.project === UNMAPPED_PROJECT_FILTER ? '项目:未归属' : `项目:${state.project}`,

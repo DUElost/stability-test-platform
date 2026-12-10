@@ -68,7 +68,7 @@ export function SelectedDevicesRail({
                 <p className="mt-0.5 opacity-90">
                   有效设备（{attributionSummary.evaluatedCount} 台）均归属{' '}
                   <span className="font-mono font-medium">{attributionSummary.derivedProjectKey}</span>
-                  ，生成预览时将按 ADR-0067 自动推导应用项目日志预设。
+                  ，归属满足自动推导前置，实际预设命中以服务端预览裁决为准。
                 </p>
               </>
             ) : attributionSummary.outcome === 'plan_bound_match' ? (
