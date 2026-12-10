@@ -349,14 +349,15 @@ export default function ProjectDetailPage() {
     },
     {
       key: 'plans',
-      label: '专项任务与方案',
-      count: project.total_run_count > 0 ? project.total_run_count : undefined,
+      label:
+        project.total_run_count > 0
+          ? `专项任务与方案（${project.total_run_count}）`
+          : '专项任务与方案',
       testId: 'project-detail-tab-plans',
     },
     {
       key: 'devices',
-      label: '项目设备池',
-      count: project.device_count,
+      label: `项目设备池（${project.device_count}）`,
       testId: 'project-detail-tab-devices',
     },
     {
@@ -400,7 +401,7 @@ export default function ProjectDetailPage() {
       />
 
       {/* 头部：facet + jira + status + admin actions */}
-      <Card>
+      <Card className="shrink-0">
         <CardContent className="py-4">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={project.status === 'ACTIVE' ? 'success' : 'secondary'}>
@@ -491,7 +492,7 @@ export default function ProjectDetailPage() {
       </Card>
 
       {/* KPI 带 */}
-      <Card data-testid="detail-kpi-strip">
+      <Card data-testid="detail-kpi-strip" className="shrink-0">
         <CardContent className="py-3">
           <div className="grid grid-cols-2 divide-x md:grid-cols-4">
             <div className="px-4 py-1 text-center">
@@ -534,6 +535,7 @@ export default function ProjectDetailPage() {
         onChange={(next) => setTab(resolveDetailTab(next))}
         testId="project-detail-tabs"
         ariaLabel="项目详情视图切换"
+        className="shrink-0"
       />
 
       {tab === 'matrix' ? (

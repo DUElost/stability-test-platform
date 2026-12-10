@@ -245,14 +245,15 @@ export default function ProjectsPage() {
   const tabItems = [
     {
       key: 'projects',
-      label: '项目列表',
-      count: projects ? projects.length : undefined,
+      label: projects ? `项目列表（${projects.length}）` : '项目列表',
       testId: 'projects-tab-list',
     },
     {
       key: 'models',
-      label: '机型归属管理',
-      count: modelsAttentionCount > 0 ? modelsAttentionCount : undefined,
+      label:
+        modelsAttentionCount > 0
+          ? `机型归属管理（${modelsAttentionCount}）`
+          : '机型归属管理',
       testId: 'projects-tab-models',
     },
   ];
@@ -276,7 +277,7 @@ export default function ProjectsPage() {
       />
 
       {/* KPI 带：稀疏数字条，待归属优先 */}
-      <Card data-testid="kpi-strip">
+      <Card data-testid="kpi-strip" className="shrink-0">
         <CardContent className="py-3.5">
           <div className="grid grid-cols-3 divide-x divide-border">
             <button
@@ -328,6 +329,7 @@ export default function ProjectsPage() {
         onChange={(next) => setTab(resolveTab(next))}
         testId="projects-tabs"
         ariaLabel="项目管理视图切换"
+        className="shrink-0"
       />
 
       {tab === 'projects' ? (
