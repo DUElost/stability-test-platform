@@ -187,6 +187,9 @@ describe('DispatchCockpit', () => {
     expect(banner).toHaveAttribute('data-resolution-source', 'device_derived');
     expect(screen.getByTestId('project-log-profile-source')).toHaveTextContent('来源：设备推导');
     expect(screen.getByTestId('project-log-profile-authority')).toHaveTextContent('honor-x@v2');
+    const kv = screen.getByTestId('project-log-profile-effective-kv');
+    expect(kv).toHaveTextContent('aee_mode=3');
+    expect(kv).toHaveTextContent('mobilelog_size_mb=2048');
   });
 
   it('shows generic plan mismatch copy when unbound plan selects cross-project devices', () => {
@@ -221,5 +224,115 @@ describe('DispatchCockpit', () => {
     const banner = screen.getByTestId('project-log-profile-mismatch');
     expect(banner).toHaveTextContent('通用方案目标设备未唯一归属同一项目');
     expect(banner).toHaveTextContent('honor-x, oppo-y');
+  });
+
+  it('B19 W2-U4: 展示纯未映射回退、空预设回退、未激活回退及预览前归属预检', () => {
+    const { rerender } = render(
+      <DispatchCockpit
+        planName="Generic Monkey Plan"
+        planProjectKey={null}
+        planSpecialtyLabel="MONKEY"
+        planContractWarningsCount={2}
+        attributionSummary={{
+          outcome: 'device_derived_ready',
+          isGenericPlan: true,
+          boundProjectKey: null,
+          derivedProjectKey: 'P525',
+          mappedProjectKeys: ['P525'],
+          evaluatedCount: 2,
+          unmappedCount: 0,
+          excludedSuspectCount: 0,
+        }}
+        executableStepCount={1}
+        devices={[{ id: 1, serial: 'DEV-1', status: 'ONLINE', project_key: 'P525' }]}
+        capacityRows={[]}
+        readyCount={1}
+        blockedCount={0}
+        warnings={[]}
+        selectedHostActiveJobs={0}
+        projection={projection}
+        note=""
+        preview={null}
+        wallClock={{ averageSeconds: null, sampleCount: 0 }}
+        recentRuns={[]}
+        recentRunsLoading={false}
+        duplicateMatch={null}
+        wifiPools={[]}
+        wifiPoolId={null}
+        onWifiPoolChange={vi.fn()}
+        onNoteChange={vi.fn()}
+        onEditPlan={vi.fn()}
+        onOpenRun={vi.fn()}
+        onRemoveBlocked={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('dispatch-prepreview-attribution')).toHaveTextContent('待预览推导：通用方案 + 单项目设备（P525）');
+    expect(screen.getByTestId('dispatch-plan-contract-warnings')).toHaveTextContent('2 项标准前置软提示');
+
+    // 预览返回 skipped_empty_profile（device_derived）后，隐藏预检卡并展示服务端权威结论
+    rerender(
+      <DispatchCockpit
+        planName="Generic Monkey Plan"
+        planProjectKey={null}
+        attributionSummary={{
+          outcome: 'device_derived_ready',
+          isGenericPlan: true,
+          boundProjectKey: null,
+          derivedProjectKey: 'P525',
+          mappedProjectKeys: ['P525'],
+          evaluatedCount: 2,
+          unmappedCount: 0,
+          excludedSuspectCount: 0,
+        }}
+        executableStepCount={1}
+        devices={[{ id: 1, serial: 'DEV-1', status: 'ONLINE', project_key: 'P525' }]}
+        capacityRows={[]}
+        readyCount={1}
+        blockedCount={0}
+        warnings={[]}
+        selectedHostActiveJobs={0}
+        projection={projection}
+        note=""
+        preview={{
+          plan_id: 7,
+          plan_name: 'Generic Monkey Plan',
+          device_ids: [1],
+          device_count: 1,
+          job_count: 1,
+          total_steps: 1,
+          lifecycle: { init: [], teardown: [] },
+          confirmation_fingerprint: fingerprint,
+          parameter_projection: projection,
+          project_log_profile: {
+            status: 'skipped_empty_profile',
+            resolution_source: 'device_derived',
+            project_id: 11,
+            project_key: 'P525',
+            log_profile_version: 1,
+            effective_profile: {},
+            evaluated_device_ids: [1],
+            excluded_serial_conflict_device_ids: [],
+            mismatch_summary: null,
+          },
+        }}
+        wallClock={{ averageSeconds: null, sampleCount: 0 }}
+        recentRuns={[]}
+        recentRunsLoading={false}
+        duplicateMatch={null}
+        wifiPools={[]}
+        wifiPoolId={null}
+        onWifiPoolChange={vi.fn()}
+        onNoteChange={vi.fn()}
+        onEditPlan={vi.fn()}
+        onOpenRun={vi.fn()}
+        onRemoveBlocked={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('dispatch-prepreview-attribution')).not.toBeInTheDocument();
+    const emptyBanner = screen.getByTestId('project-log-profile-banner');
+    expect(emptyBanner).toHaveAttribute('data-status', 'skipped_empty_profile');
+    expect(emptyBanner).toHaveTextContent('按设备推导的项目 P525 尚未配置非空日志预设键');
   });
 });

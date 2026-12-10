@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  FAST_REFETCH_MS,
+  GATE_ACTIVE_REFETCH_MS,
   isJobStuck,
   normalizeDispatchStateForRun,
   planRunJobStatusInvalidateKeys,
   planRunPrecheckInvalidateKeys,
   planRunRefreshKeys,
+  planRunTreeRefetchInterval,
   shouldShowDispatchGate,
+  SLOW_REFETCH_MS,
 } from './planRunDetailUtils';
 import { dedupKeys, planRunKeys } from '@/utils/api/queryKeys';
-import type { DeviceMatrixItem, PlanRun } from '@/utils/api/types';
+import type { DeviceMatrixItem, PlanRun, PlanRunTree } from '@/utils/api/types';
 
 function runningDevice(overrides: Partial<DeviceMatrixItem> = {}): DeviceMatrixItem {
   return {
@@ -110,6 +114,58 @@ describe('normalizeDispatchStateForRun', () => {
     }
     expect(keys).toContainEqual(dedupKeys.status(7));
     expect(keys).toContainEqual(planRunKeys.testCaseResults(7));
+    expect(keys).toContainEqual(planRunKeys.tree(7));
+  });
+});
+
+describe('planRunTreeRefetchInterval (W2-U5 terminal auto-stop)', () => {
+  const terminalRun = { id: 12, status: 'SUCCESS', run_context: null } as PlanRun;
+  const activeRun = { id: 12, status: 'RUNNING', run_context: null } as PlanRun;
+
+  it('stops polling when every node in the tree is terminal', () => {
+    const tree = {
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        { plan_run_id: 12, status: 'SUCCESS' },
+        { plan_run_id: 15, status: 'FAILED' },
+      ],
+    } as unknown as PlanRunTree;
+    expect(planRunTreeRefetchInterval(tree, terminalRun, true)).toBe(false);
+  });
+
+  it('uses slow refetch when current run is terminal but a child node is still active', () => {
+    const tree = {
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        { plan_run_id: 12, status: 'SUCCESS' },
+        { plan_run_id: 15, status: 'RUNNING' },
+      ],
+    } as unknown as PlanRunTree;
+    expect(planRunTreeRefetchInterval(tree, terminalRun, true)).toBe(SLOW_REFETCH_MS);
+  });
+
+  it('stops polling when tree has not loaded and current run is terminal, and polls fast when active', () => {
+    expect(planRunTreeRefetchInterval(undefined, terminalRun, true)).toBe(false);
+    expect(planRunTreeRefetchInterval(undefined, activeRun, false)).toBe(FAST_REFETCH_MS);
+  });
+
+  it('R1-B1: resumes tree polling when current run re-enters QUEUED via retry-dispatch despite stale terminal tree cache', () => {
+    const staleTerminalTree = {
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        { plan_run_id: 12, status: 'FAILED' },
+      ],
+    } as unknown as PlanRunTree;
+    const retriedQueuedRun = { id: 12, status: 'QUEUED', run_context: null } as PlanRun;
+    expect(planRunTreeRefetchInterval(staleTerminalTree, retriedQueuedRun, false)).toBe(
+      GATE_ACTIVE_REFETCH_MS,
+    );
+    expect(planRunTreeRefetchInterval(staleTerminalTree, activeRun, false)).toBe(
+      FAST_REFETCH_MS,
+    );
   });
 });
 

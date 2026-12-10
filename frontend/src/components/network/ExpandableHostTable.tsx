@@ -47,7 +47,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatLocalTime, parseIsoToDate } from '@/utils/format';
-import type { HostFacets, HostScriptPresence } from '@/utils/api/types';
+import type { HostCapabilitySummary, HostFacets, HostScriptPresence } from '@/utils/api/types';
 import { HostDetailDrawer, type HostPresenceLoad } from '@/components/host/HostDetailDrawer';
 
 export interface HostResources {
@@ -197,6 +197,9 @@ export interface HostTableData {
       last_marker?: string | null;
     };
   } | null;
+  /** ADR-0071 / B17-U3：Agent 心跳上报动态能力与能力前置摘要矩阵 */
+  agent_capabilities?: string[];
+  capabilities?: Record<string, HostCapabilitySummary>;
   /** Tooltip: adb/lease exclusions from device list (frontend-derived). */
   claim_hint?: string | null;
   active_tasks?: number;
@@ -210,8 +213,8 @@ interface ExpandableHostTableProps {
   isHotUpdating?: (hostId: string | number) => boolean;
   onInstall?: (hostId: string | number) => void;
   isInstalling?: (hostId: string | number) => boolean;
-  onFlashPrereqs?: (hostId: string | number) => void;
-  isFlashPrereqs?: (hostId: string | number) => boolean;
+  isCapabilitiesBusy?: (hostId: string | number) => boolean;
+  onCapabilitiesUpdated?: (hostId: string | number) => void;
   onEdit?: (host: HostTableData) => void;
   onDelete?: (host: HostTableData) => void;
   /** ADR-0038 D2：退役 / 解除退役（admin；原因由调用方收集）。 */
@@ -580,8 +583,8 @@ export function ExpandableHostTable({
   isHotUpdating,
   onInstall,
   isInstalling,
-  onFlashPrereqs,
-  isFlashPrereqs,
+  isCapabilitiesBusy,
+  onCapabilitiesUpdated,
   onEdit,
   onDelete,
   onRetire,
@@ -1722,6 +1725,62 @@ export function ExpandableHostTable({
                           >
                             {AGENT_SYNC_LABELS[host.agent_code_sync_status ?? 'unknown']}
                           </span>
+                          {host.capabilities && Object.keys(host.capabilities).length > 0 ? (
+                            <div
+                              data-testid={`host-capability-badges-${host.id}`}
+                              className="mt-0.5 flex flex-wrap gap-1"
+                            >
+                              {(['usb_net', 'flash'] as const).map((capId) => {
+                                const summary = host.capabilities?.[capId];
+                                if (!summary) return null;
+                                const shortName = capId === 'usb_net' ? '供网' : '刷机';
+                                let stateText = '未配置';
+                                let badgeCls = 'bg-muted/50 text-muted-foreground';
+                                if (summary.ready && summary.target_state !== 'disabled') {
+                                  stateText = '就绪';
+                                  badgeCls = 'bg-success/10 text-success';
+                                } else if (
+                                  summary.target_state === 'disabled' &&
+                                  summary.convergence_stage === 'disabled_by_policy'
+                                ) {
+                                  stateText = '禁用';
+                                  badgeCls = 'bg-muted/60 text-muted-foreground';
+                                } else if (summary.convergence_stage === 'conflict') {
+                                  stateText = '冲突';
+                                  badgeCls = 'bg-destructive/10 text-destructive-text';
+                                } else if (summary.convergence_stage === 'pending_verify') {
+                                  stateText = '待核验';
+                                  badgeCls = 'bg-info/10 text-info';
+                                } else if (summary.convergence_stage === 'in_progress') {
+                                  stateText = '收敛中';
+                                  badgeCls = 'bg-warning/10 text-warning';
+                                } else if (
+                                  summary.convergence_stage === 'blocked' ||
+                                  summary.convergence_stage === 'failed' ||
+                                  summary.convergence_stage === 'manual_required'
+                                ) {
+                                  stateText = '阻塞';
+                                  badgeCls = 'bg-destructive/10 text-destructive-text';
+                                } else if (summary.target_state === 'enabled') {
+                                  stateText = '缺项';
+                                  badgeCls = 'bg-warning/10 text-warning';
+                                }
+                                return (
+                                  <span
+                                    key={capId}
+                                    data-testid={`host-cap-badge-${host.id}-${capId}`}
+                                    title={`${capId}: 策略=${summary.target_state} / 阶段=${summary.convergence_stage} / 心跳=${summary.reported ? '已上报' : '未上报'}${summary.missing_count > 0 ? ` / 缺项=${summary.missing_count}` : ''}`}
+                                    className={cn(
+                                      'inline-flex items-center rounded px-1 py-0.5 text-[10px] font-medium leading-none',
+                                      badgeCls,
+                                    )}
+                                  >
+                                    {shortName}:{stateText}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : null}
                         </div>
                       ) : (
                         <span className="text-xs text-muted-foreground/40">未安装</span>
@@ -1740,35 +1799,18 @@ export function ExpandableHostTable({
                         {host.retired_at ? (
                           <span className="text-xs text-muted-foreground/40">已退役</span>
                         ) : host.status === 'ONLINE' && onHotUpdate ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onHotUpdate(host.id);
-                              }}
-                              disabled={isHotUpdating?.(host.id) || isFlashPrereqs?.(host.id)}
-                              aria-label={`${host.name ?? host.id} 热更新 Agent`}
-                              className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-1.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
-                            >
-                              {isHotUpdating?.(host.id) ? '更新中...' : '热更新'}
-                            </button>
-                            {onFlashPrereqs && host.agent_installed !== false ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onFlashPrereqs(host.id);
-                                }}
-                                disabled={isFlashPrereqs?.(host.id) || isHotUpdating?.(host.id)}
-                                aria-label={`${host.name ?? host.id} 补齐刷机前置`}
-                                title="补齐 dialout / udev / Qt 刷机依赖"
-                                className="inline-flex items-center gap-1 rounded-md bg-muted/60 px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
-                              >
-                                {isFlashPrereqs?.(host.id) ? '补齐中...' : '刷机前置'}
-                              </button>
-                            ) : null}
-                          </>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onHotUpdate(host.id);
+                            }}
+                            disabled={isHotUpdating?.(host.id) || isCapabilitiesBusy?.(host.id)}
+                            aria-label={`${host.name ?? host.id} 热更新 Agent`}
+                            className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-1.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {isHotUpdating?.(host.id) ? '更新中...' : '热更新'}
+                          </button>
                         ) : host.status !== 'ONLINE' && onInstall ? (
                           <button
                             type="button"
@@ -1968,6 +2010,7 @@ export function ExpandableHostTable({
               ? () => setActiveDrawerHostId(String(filteredHosts[activeDrawerIndex + 1].id))
               : undefined
           }
+          onCapabilitiesUpdated={onCapabilitiesUpdated}
           reasonLabels={REASON_LABELS}
           usbKernelErrorLabels={USB_KERNEL_ERROR_LABELS}
           probeTopologyLabels={PROBE_TOPOLOGY_LABELS}

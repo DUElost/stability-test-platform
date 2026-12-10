@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Host } from '@/utils/api/types';
-import { BULK_HOT_UPDATE_SKIP_LABEL, precheckBulkHotUpdate } from './bulkHotUpdate';
+import {
+  BULK_HOT_UPDATE_SKIP_LABEL,
+  classifyImmediateHotUpdateResult,
+  precheckBulkHotUpdate,
+} from './bulkHotUpdate';
 
 const target = (id: number) => ({ id, label: `host-${id}` });
 const detail = (overrides: Partial<Host> = {}): Host => ({
@@ -55,5 +59,46 @@ describe('ADR-0038 退役判据（#1807）', () => {
     expect(result.eligible.map((item) => item.id)).toEqual([1]);
     expect(result.skipped.map((item) => item.reason)).toEqual(['retired']);
     expect(BULK_HOT_UPDATE_SKIP_LABEL.retired).toBe('主机已退役');
+  });
+
+  it('skips hosts with active manual network supply sessions and classifies no-ID capability outcomes', async () => {
+    const getDetail = vi.fn(async () => detail());
+    const listManual = vi.fn(async (id: string | number) =>
+      id === 2
+        ? [{ id: 10, device_id: 2269, host_id: '2', resource_type: 'usb_net', egress_type: 'direct', source: 'manual', status: 'ACTIVE' }]
+        : [],
+    );
+
+    const res = await precheckBulkHotUpdate(
+      [target(1), target(2)],
+      getDetail,
+      undefined,
+      listManual as never,
+    );
+    expect(res.eligible.map((item) => item.id)).toEqual([1]);
+    expect(res.skipped).toEqual([{ id: 2, label: 'host-2', reason: 'manual_network_session' }]);
+    expect(BULK_HOT_UPDATE_SKIP_LABEL.manual_network_session).toBe('存在手动供网会话');
+
+    const blocked = classifyImmediateHotUpdateResult({
+      ok: true,
+      host_id: '1',
+      converged: false,
+      code_status: 'matched',
+      capability_status: 'blocked',
+      capability_console_run_id: null,
+      capability_outcomes: {
+        usb_net: {
+          capability_id: 'usb_net',
+          target_state: 'enabled',
+          status: 'blocked',
+          error_code: 'MISSING_MANAGEMENT_CREDS',
+          missing_items: ['ansible-playbook', 'sshpass'],
+        },
+      },
+      message: 'missing creds',
+    });
+    expect(blocked.bucket).toBe('partial_failed');
+    expect(blocked.detailMessage).toContain('代码已对齐，主机能力未就绪');
+    expect(blocked.detailMessage).toContain('MISSING_MANAGEMENT_CREDS');
   });
 });

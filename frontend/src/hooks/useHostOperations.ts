@@ -1,17 +1,31 @@
 /**
- * 主机运维操作编排：单台/批量安装与热更新共用，前端并发闸门（默认 2）。
- * 闸门语义：同时最多 N 台在跑（安装：trigger 后轮询至终态才释放槽位；
- * 热更新：同步 SSH，请求返回即终态，暂无 RunConsole 实时日志）。
+ * 主机运维操作编排：单台/批量安装、能力前置收敛与热更新共用，前端并发闸门（默认 2）。
+ * 闸门语义：同时最多 N 台在跑（存在 consoleRunId 时轮询至 RunConsole 终态才释放槽位，
+ * 确保维护窗口释放与后处理落库完成后再推进下一台）。
  */
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '@/utils/api';
 import type { HotUpdateResult } from '@/utils/api/hosts';
+import type { HostCapabilitiesMatrix, HostCapabilityOutcome } from '@/utils/api/types';
+import {
+  classifyImmediateHotUpdateResult,
+  deriveOutcomesFromMatrix,
+  formatHotUpdateCapabilityAlert,
+} from '@/pages/hosts/bulkHotUpdate';
 
-export type HostOpKind = 'install' | 'reinstall' | 'hot_update' | 'flash_prereqs';
+export type HostOpKind =
+  | 'install'
+  | 'reinstall'
+  | 'hot_update'
+  | 'capabilities_converge'
+  | 'flash_prereqs';
+
 export type HostOpStatus =
   | 'pending'
   | 'running'
   | 'success'
+  | 'partial_failed'
+  | 'pending_verify'
   | 'failed'
   /** #2255：显式取消（或运行记录丢失）是独立终态——取消 ≠ 失败 */
   | 'canceled'
@@ -24,6 +38,8 @@ export interface HostOpItem {
   status: HostOpStatus;
   consoleRunId?: string | null;
   error?: string;
+  capabilityStatus?: string;
+  capabilityOutcomes?: Record<string, HostCapabilityOutcome>;
 }
 
 export interface HostOpTarget {
@@ -48,8 +64,19 @@ export interface HotUpdateSkippedSeed {
   error: string;
 }
 
+export interface HotUpdateCapabilityIssueItem {
+  hostId: string;
+  label: string;
+  error: string;
+  capabilityStatus?: string;
+  capabilityOutcomes?: Record<string, HostCapabilityOutcome>;
+  result?: HotUpdateResult;
+}
+
 export interface HotUpdateBatchResult {
   succeeded: Array<{ hostId: string; label: string; result: HotUpdateResult }>;
+  partialFailed: HotUpdateCapabilityIssueItem[];
+  pendingVerify: HotUpdateCapabilityIssueItem[];
   failed: Array<{ hostId: string; label: string; error: string; httpStatus?: number }>;
   skipped: Array<{
     hostId: string;
@@ -218,6 +245,59 @@ export async function waitFlashPrereqsTerminal(
   };
 }
 
+/** 轮询至统一能力前置 RunConsole 终态（含 on_complete 释放窗口）。 */
+export async function waitCapabilitiesTerminal(
+  hostId: string,
+  opts: { pollMs?: number; timeoutMs?: number; expectedRunId?: string | null } = {},
+): Promise<{ ok: boolean; status: string; message?: string }> {
+  const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    try {
+      const st = await api.hostCapabilities.status(hostId);
+      const cs = st.console_status;
+      const runMatches =
+        !opts.expectedRunId || !st.console_run_id || st.console_run_id === opts.expectedRunId;
+      if (runMatches) {
+        if (cs === 'SUCCESS') return { ok: true, status: cs };
+        if (cs === 'FAILED' || cs === 'CANCELED') {
+          return { ok: false, status: cs, message: cs };
+        }
+        if (st.status === 'lost') {
+          return {
+            ok: false,
+            status: 'CANCELED',
+            message: '能力收敛运行记录已丢失（控制面重启或记录过期）',
+          };
+        }
+        const replay = TERMINAL_BY_SUMMARY[st.status];
+        if (replay) {
+          return { ok: replay === 'SUCCESS', status: replay, message: st.status };
+        }
+      }
+    } catch {
+      /* 短暂失败继续轮询 */
+    }
+    await sleep(pollMs);
+  }
+  return {
+    ok: false,
+    status: 'TIMEOUT',
+    message: `等待能力前置超时（${Math.round(timeoutMs / 1000)}s）`,
+  };
+}
+
+async function fetchCapabilityMatrixSafe(hostId: string): Promise<HostCapabilitiesMatrix | null> {
+  if (typeof api.hostCapabilities?.get !== 'function') return null;
+  try {
+    return await api.hostCapabilities.get(hostId);
+  } catch {
+    return null;
+  }
+}
+
 async function mapPool<T, R>(
   items: T[],
   concurrency: number,
@@ -288,12 +368,26 @@ export function useHostOperations(opts?: {
       error?: string,
     ) => {
       const prev = opsRef.current.find((o) => o.hostId === hostId);
-      if (prev && (prev.status === 'success' || prev.status === 'failed')) {
+      if (
+        prev &&
+        (prev.status === 'success' ||
+          prev.status === 'failed' ||
+          prev.status === 'partial_failed' ||
+          prev.status === 'pending_verify')
+      ) {
         return;
       }
       if (prev && prev.status === 'canceled') {
         // #2255：取消是终态，但允许另一通道补上说明（如「运行记录已丢失」），不改状态
         if (error && !prev.error) updateOp(hostId, { error });
+        return;
+      }
+      // 热更新与统一能力收敛由 status 轮询结合矩阵决定终态，不因 LiveConsole 事件提前覆写终态
+      if (
+        prev &&
+        (prev.kind === 'hot_update' || prev.kind === 'capabilities_converge') &&
+        prev.consoleRunId
+      ) {
         return;
       }
       updateOp(hostId, { status, error });
@@ -404,7 +498,7 @@ export function useHostOperations(opts?: {
     ): Promise<HotUpdateBatchResult | null> => {
       if (runningRef.current) return null;
       if (!targets.length && !opts?.skipped?.length) {
-        return { succeeded: [], failed: [], skipped: [] };
+        return { succeeded: [], partialFailed: [], pendingVerify: [], failed: [], skipped: [] };
       }
       runningRef.current = true;
       terminalNotifiedRef.current = new Set();
@@ -429,6 +523,8 @@ export function useHostOperations(opts?: {
       setPanelOpen(true);
 
       const succeeded: HotUpdateBatchResult['succeeded'] = [];
+      const partialFailed: HotUpdateBatchResult['partialFailed'] = [];
+      const pendingVerify: HotUpdateBatchResult['pendingVerify'] = [];
       const failed: HotUpdateBatchResult['failed'] = [];
       const skipped: HotUpdateBatchResult['skipped'] = skippedSeed.map((s) => ({
         hostId: s.hostId,
@@ -438,7 +534,9 @@ export function useHostOperations(opts?: {
       let completed = 0;
 
       try {
-        if (targets.length === 0) return { succeeded, failed, skipped };
+        if (targets.length === 0) {
+          return { succeeded, partialFailed, pendingVerify, failed, skipped };
+        }
 
         await mapPool(targets, concurrency, async (target) => {
           const hostId = String(target.hostId);
@@ -453,9 +551,154 @@ export function useHostOperations(opts?: {
             const result = await api.hotUpdate.trigger(target.hostId, {
               abortRunningJobs: Boolean(target.abortRunningJobs),
             });
-            updateOp(hostId, { status: 'success' });
-            succeeded.push({ hostId, label: target.label, result });
-            emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS');
+            const classified = classifyImmediateHotUpdateResult(result);
+
+            if (classified.bucket === 'wait_console' && result.capability_console_run_id) {
+              const capRunId = result.capability_console_run_id;
+              updateOp(hostId, {
+                status: 'running',
+                consoleRunId: capRunId,
+                capabilityStatus: result.capability_status,
+                capabilityOutcomes: result.capability_outcomes,
+              });
+
+              const terminal = await waitCapabilitiesTerminal(hostId, {
+                pollMs,
+                expectedRunId: capRunId,
+              });
+              const matrix = await fetchCapabilityMatrixSafe(hostId);
+              const derived = deriveOutcomesFromMatrix(
+                matrix,
+                result.capability_outcomes,
+                terminal.status,
+              );
+              const capStatus =
+                terminal.status === 'TIMEOUT' ? 'partial_failed' : derived.capabilityStatus;
+              const outcomes = derived.outcomes;
+              const finalResult: HotUpdateResult = {
+                ...result,
+                capability_status: capStatus as HotUpdateResult['capability_status'],
+                capability_outcomes: outcomes,
+                converged: capStatus === 'converged' || capStatus === 'disabled_by_policy',
+              };
+
+              if (terminal.status === 'CANCELED') {
+                const note =
+                  terminal.message && terminal.message !== 'CANCELED'
+                    ? terminal.message
+                    : '能力前置收敛已取消';
+                updateOp(hostId, {
+                  status: 'canceled',
+                  consoleRunId: capRunId,
+                  error: note,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                });
+                partialFailed.push({
+                  hostId,
+                  label: target.label,
+                  error: note,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                  result: finalResult,
+                });
+                emitTerminal({ ...item, status: 'canceled' }, false, 'CANCELED', note);
+              } else if (
+                !terminal.ok ||
+                capStatus === 'partial_failed' ||
+                capStatus === 'blocked'
+              ) {
+                const errText =
+                  terminal.status === 'TIMEOUT'
+                    ? terminal.message ?? '能力前置等待超时'
+                    : formatHotUpdateCapabilityAlert(capStatus, outcomes, result.message);
+                updateOp(hostId, {
+                  status: 'partial_failed',
+                  consoleRunId: capRunId,
+                  error: errText,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                });
+                partialFailed.push({
+                  hostId,
+                  label: target.label,
+                  error: errText,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                  result: finalResult,
+                });
+                emitTerminal({ ...item, status: 'partial_failed' }, false, 'PARTIAL_FAILED', errText);
+              } else if (capStatus === 'pending_verify') {
+                const pvText = formatHotUpdateCapabilityAlert(capStatus, outcomes, result.message);
+                updateOp(hostId, {
+                  status: 'pending_verify',
+                  consoleRunId: capRunId,
+                  error: pvText,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                });
+                pendingVerify.push({
+                  hostId,
+                  label: target.label,
+                  error: pvText,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                  result: finalResult,
+                });
+                emitTerminal({ ...item, status: 'pending_verify' }, true, 'PENDING_VERIFY', pvText);
+              } else {
+                updateOp(hostId, {
+                  status: 'success',
+                  consoleRunId: capRunId,
+                  capabilityStatus: capStatus,
+                  capabilityOutcomes: outcomes,
+                });
+                succeeded.push({ hostId, label: target.label, result: finalResult });
+                emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS');
+              }
+            } else if (classified.bucket === 'partial_failed') {
+              const errText = classified.detailMessage || '代码已对齐，主机能力未就绪';
+              updateOp(hostId, {
+                status: 'partial_failed',
+                error: errText,
+                capabilityStatus: classified.capabilityStatus,
+                capabilityOutcomes: classified.outcomes,
+              });
+              partialFailed.push({
+                hostId,
+                label: target.label,
+                error: errText,
+                capabilityStatus: classified.capabilityStatus,
+                capabilityOutcomes: classified.outcomes,
+                result,
+              });
+              emitTerminal({ ...item, status: 'partial_failed' }, false, 'PARTIAL_FAILED', errText);
+            } else if (classified.bucket === 'pending_verify') {
+              const pvText = classified.detailMessage || '代码已对齐，主机能力待心跳核验';
+              updateOp(hostId, {
+                status: 'pending_verify',
+                error: pvText,
+                capabilityStatus: classified.capabilityStatus,
+                capabilityOutcomes: classified.outcomes,
+              });
+              pendingVerify.push({
+                hostId,
+                label: target.label,
+                error: pvText,
+                capabilityStatus: classified.capabilityStatus,
+                capabilityOutcomes: classified.outcomes,
+                result,
+              });
+              emitTerminal({ ...item, status: 'pending_verify' }, true, 'PENDING_VERIFY', pvText);
+            } else {
+              updateOp(hostId, {
+                status: 'success',
+                capabilityStatus: classified.capabilityStatus,
+                capabilityOutcomes: classified.outcomes,
+              });
+              succeeded.push({ hostId, label: target.label, result });
+              emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS');
+            }
           } catch (err) {
             const conflict = extractHotUpdateConflict(err);
             if (conflict) {
@@ -489,9 +732,151 @@ export function useHostOperations(opts?: {
         runningRef.current = false;
       }
 
-      return { succeeded, failed, skipped };
+      return { succeeded, partialFailed, pendingVerify, failed, skipped };
     },
-    [concurrency, emitTerminal, updateOp],
+    [concurrency, emitTerminal, pollMs, updateOp],
+  );
+
+  const startCapabilityConvergeBatch = useCallback(
+    async (targets: HostOpTarget[], capabilities: string[]) => {
+      if (!targets.length || runningRef.current) return;
+      runningRef.current = true;
+      terminalNotifiedRef.current = new Set();
+
+      const initial: HostOpItem[] = targets.map((t) => ({
+        hostId: String(t.hostId),
+        label: t.label,
+        kind: 'capabilities_converge',
+        status: 'pending',
+        consoleRunId: null,
+      }));
+      setOps(initial);
+      setPanelOpen(true);
+
+      try {
+        await mapPool(initial, concurrency, async (item) => {
+          updateOp(item.hostId, { status: 'running' });
+          let consoleRunId: string | null;
+          let initialOutcomes: Record<string, HostCapabilityOutcome> | undefined;
+
+          try {
+            const res = await api.hostCapabilities.converge(item.hostId, { capabilities });
+            initialOutcomes = res.capability_outcomes;
+            if (!res.console_run_id) {
+              if (res.capability_status === 'pending_verify') {
+                const msg = formatHotUpdateCapabilityAlert(res.capability_status, initialOutcomes);
+                updateOp(item.hostId, {
+                  status: 'pending_verify',
+                  error: msg,
+                  capabilityStatus: res.capability_status,
+                  capabilityOutcomes: initialOutcomes,
+                });
+                emitTerminal(item, true, 'PENDING_VERIFY', msg);
+                return;
+              }
+              if (res.converged || res.capability_status === 'converged' || res.capability_status === 'disabled_by_policy') {
+                updateOp(item.hostId, {
+                  status: 'success',
+                  capabilityStatus: res.capability_status,
+                  capabilityOutcomes: initialOutcomes,
+                });
+                emitTerminal(item, true, 'SUCCESS');
+                return;
+              }
+              const msg = formatHotUpdateCapabilityAlert(
+                res.capability_status,
+                initialOutcomes,
+                res.message,
+              );
+              updateOp(item.hostId, {
+                status: 'partial_failed',
+                error: msg,
+                capabilityStatus: res.capability_status,
+                capabilityOutcomes: initialOutcomes,
+              });
+              emitTerminal(item, false, 'PARTIAL_FAILED', msg);
+              return;
+            }
+            consoleRunId = res.console_run_id;
+            updateOp(item.hostId, {
+              status: 'running',
+              consoleRunId,
+              capabilityStatus: res.capability_status,
+              capabilityOutcomes: initialOutcomes,
+            });
+          } catch (err) {
+            const cid = extract409ConsoleId(err);
+            if (cid) {
+              consoleRunId = cid;
+              updateOp(item.hostId, { status: 'running', consoleRunId: cid });
+            } else {
+              const message = extractErrorMessage(err);
+              updateOp(item.hostId, { status: 'failed', error: message });
+              emitTerminal(item, false, 'FAILED', message);
+              return;
+            }
+          }
+
+          const terminal = await waitCapabilitiesTerminal(item.hostId, {
+            pollMs,
+            expectedRunId: consoleRunId,
+          });
+          const matrix = await fetchCapabilityMatrixSafe(item.hostId);
+          const derived = deriveOutcomesFromMatrix(matrix, initialOutcomes, terminal.status);
+
+          if (terminal.status === 'CANCELED') {
+            const note =
+              terminal.message && terminal.message !== 'CANCELED'
+                ? terminal.message
+                : undefined;
+            updateOp(item.hostId, {
+              status: 'canceled',
+              consoleRunId,
+              error: note,
+              capabilityStatus: derived.capabilityStatus,
+              capabilityOutcomes: derived.outcomes,
+            });
+            emitTerminal(item, false, 'CANCELED', note);
+          } else if (!terminal.ok || derived.capabilityStatus === 'partial_failed' || derived.capabilityStatus === 'blocked') {
+            const msg =
+              terminal.status === 'TIMEOUT'
+                ? terminal.message ?? '能力收敛超时'
+                : formatHotUpdateCapabilityAlert(derived.capabilityStatus, derived.outcomes) ||
+                  terminal.message ||
+                  terminal.status;
+            updateOp(item.hostId, {
+              status: 'failed',
+              consoleRunId,
+              error: msg,
+              capabilityStatus: derived.capabilityStatus,
+              capabilityOutcomes: derived.outcomes,
+            });
+            emitTerminal(item, false, terminal.status, msg);
+          } else if (derived.capabilityStatus === 'pending_verify') {
+            const msg = formatHotUpdateCapabilityAlert('pending_verify', derived.outcomes);
+            updateOp(item.hostId, {
+              status: 'pending_verify',
+              consoleRunId,
+              error: msg,
+              capabilityStatus: 'pending_verify',
+              capabilityOutcomes: derived.outcomes,
+            });
+            emitTerminal(item, true, 'PENDING_VERIFY', msg);
+          } else {
+            updateOp(item.hostId, {
+              status: 'success',
+              consoleRunId,
+              capabilityStatus: derived.capabilityStatus,
+              capabilityOutcomes: derived.outcomes,
+            });
+            emitTerminal(item, true, 'SUCCESS');
+          }
+        });
+      } finally {
+        runningRef.current = false;
+      }
+    },
+    [concurrency, emitTerminal, pollMs, updateOp],
   );
 
   const closePanel = useCallback(() => {
@@ -631,6 +1016,7 @@ export function useHostOperations(opts?: {
     setPanelOpen,
     startInstallBatch,
     startHotUpdateBatch,
+    startCapabilityConvergeBatch,
     startFlashPrereqsBatch,
     markTerminal,
     closePanel,

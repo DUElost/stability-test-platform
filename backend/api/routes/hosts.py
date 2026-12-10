@@ -104,6 +104,7 @@ from backend.services.host_inventory_query import (
     build_host_out_readonly,
     build_host_selection_preview,
     derive_agent_installed,
+    load_host_capability_summaries,
     load_host_ledger_summary,
     normalize_host_filters,
     query_hosts_page,
@@ -180,6 +181,7 @@ def _host_to_out(
     now: datetime | None = None,
     ledger_device_count: int | None = None,
     ledger_latest_seen_at: datetime | None = None,
+    capabilities: dict[str, Any] | None = None,
     projection: str = "full",
 ) -> HostOut:
     """从 ORM 对象构造 HostOut，从 host.extra 中提取 capacity/health。
@@ -204,6 +206,7 @@ def _host_to_out(
         host_key_trust=host_key_trust,
         ledger_device_count=resolved_ledger,
         ledger_latest_seen_at=resolved_latest_seen,
+        capabilities=capabilities,
         projection=projection,
     )
 
@@ -497,6 +500,7 @@ def list_hosts(
         total = query.count()
         hosts = query.offset(skip).limit(limit).all()
         ledger_summary = load_host_ledger_summary(db, [str(h.id) for h in hosts])
+        cap_summaries = load_host_capability_summaries(db, hosts)
         items = [
             _host_to_out(
                 h,
@@ -504,6 +508,7 @@ def list_hosts(
                 now=now,
                 ledger_device_count=ledger_summary.get(str(h.id), (0, None))[0],
                 ledger_latest_seen_at=ledger_summary.get(str(h.id), (0, None))[1],
+                capabilities=cap_summaries.get(str(h.id), {}),
                 projection=norm_projection,
             )
             for h in hosts

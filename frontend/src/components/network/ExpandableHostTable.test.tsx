@@ -1045,4 +1045,34 @@ describe('B3-2 服务端分页模式（serverMode + 10 项 Facets + upgrade_pend
     expect(paginationBar.className).toContain('shrink-0');
     expect(paginationBar.parentElement).toBe(scrollBox?.parentElement);
   });
+
+  it('removes legacy inline flash-prereqs button and renders compact capability status badges', () => {
+    const capHost: HostTableData = {
+      ...host,
+      capabilities: {
+        usb_net: {
+          capability_id: 'usb_net',
+          target_state: 'enabled',
+          convergence_stage: 'ready',
+          reported: true,
+          ready: true,
+          missing_count: 0,
+        },
+        flash: {
+          capability_id: 'flash',
+          target_state: 'enabled',
+          convergence_stage: 'missing',
+          reported: false,
+          ready: false,
+          missing_count: 2,
+        },
+      },
+    };
+    render(<ExpandableHostTable hosts={[capHost]} onHotUpdate={vi.fn()} />);
+
+    expect(screen.queryByRole('button', { name: /刷机前置/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /热更新 Agent/ })).toBeInTheDocument();
+    expect(screen.getByTestId(`host-cap-badge-${capHost.id}-usb_net`)).toHaveTextContent('供网:就绪');
+    expect(screen.getByTestId(`host-cap-badge-${capHost.id}-flash`)).toHaveTextContent('刷机:缺项');
+  });
 });
