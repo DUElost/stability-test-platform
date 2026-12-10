@@ -28,7 +28,7 @@ class NatsSettings(DomainSettings):
 
 
 class ObjectStoreSettings(DomainSettings):
-    """单节点 S3 兼容对象存储配置（RustFS / 任意 S3 SigV4 服务端，ADR-0076 v1.1 D1）。"""
+    """单节点 S3 兼容对象存储配置（首选 SeaweedFS weed mini / 任意 S3 SigV4 服务端，ADR-0076 v1.1 D1）。"""
 
     stp_v2_object_store_enabled: bool = False
     stp_v2_object_store_endpoint: str = "127.0.0.1:9000"

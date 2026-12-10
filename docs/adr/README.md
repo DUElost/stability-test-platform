@@ -132,7 +132,7 @@
 | [ADR-0073](./ADR-0073-v2-six-stage-workflow-and-execution-model.md) | V2 六阶段测试工作流骨架与执行模型 | Accepted | P0 | M8 | v1.0：原生六阶段、`builtin:*`/`script:*`、刷机双模式、`5A/5B/5C` 与有界 `force` |
 | [ADR-0074](./ADR-0074-v2-control-plane-async-nats-jetstream.md) | V2 控制面纯异步单连接池与 NATS JetStream 一体化架构 | Accepted | P0 | M8 | v1.0：`PG + NATS JetStream`、单 `asyncpg` 池、KV 遥测卸载与零 RPC 准入 |
 | [ADR-0075](./ADR-0075-v2-go-agent-and-privilege-runtime.md) | V2 单二进制 Go Agent、Go 提权边界与 Protobuf 跨语言契约 | Accepted | P0 | M8 | v1.0：原生 ADB TCP 5037、外置脚本兼容、Pull 原子自更新与三阶真机验证 |
-| [ADR-0076](./ADR-0076-v2-zero-mount-object-store-and-log-funnel.md) | V2 全网 Agent 零挂载、15.4 单节点对象存储与单轨实时日志漏斗 | Accepted | P0 | M8 | v1.1：15.4 单节点 S3 对象存储（默认 Apache-2.0 RustFS；8.31 预演先行）、全网零挂载、PG 原生去重与同机本盘 B 段导出 |
+| [ADR-0076](./ADR-0076-v2-zero-mount-object-store-and-log-funnel.md) | V2 全网 Agent 零挂载、15.4 单节点对象存储与单轨实时日志漏斗 | Accepted | P0 | M8 | v1.1：15.4 单节点 S3 对象存储（首选 Apache-2.0 SeaweedFS `weed mini`，RustFS 备选；8.31 预演先行）、全网零挂载、PG 原生去重与同机本盘 B 段导出 |
 | [ADR-0077](./ADR-0077-v2-root-tree-finalization-and-jira-delivery.md) | V2 根任务树三维结束投影与双平台统一 JIRA 交付引擎 | Accepted | P1 | M8 | v1.0：`root_plan_run_id` 三维投影、MTK/UNISOC 双平台同构与按 Build 隔离导出 |
 | [ADR-0078](./ADR-0078-v2-frontend-openapi-ws-and-workbench.md) | V2 前端 OpenAPI 自动类型生成、原生 WS/SSE 增量推流与六阶段工作台 | Accepted | P1 | M8 | v1.0：OpenAPI 自动生成 TS 类型、原生 WS/SSE 增量推流与六阶段工作台 |
 

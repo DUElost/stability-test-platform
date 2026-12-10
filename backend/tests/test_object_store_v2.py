@@ -104,7 +104,7 @@ def test_object_store_requires_credentials_and_signs_against_public_endpoint():
 
 @pytest.mark.asyncio
 async def test_object_store_live_s3_presigned_put_stat_get():
-    """真实连接隔离 S3 对象存储容器（RustFS）验证预签名 PUT -> stat -> GET 全链路。"""
+    """真实连接隔离 S3 对象存储服务端（SeaweedFS / RustFS）验证预签名 PUT -> stat -> GET 全链路。"""
     endpoint = os.getenv("STP_TEST_S3_ENDPOINT", "").strip()
     if not endpoint:
         pytest.skip("STP_TEST_S3_ENDPOINT not set — skipping live S3 object store integration test")

@@ -1,8 +1,8 @@
 """V2 单节点 S3 兼容对象存储核心端口（ADR-0076 v1.1 D1）。
 
 位于 ``backend.core`` 层（遵循 ``.importlinter`` C1/C4，不依赖 FastAPI/Models/Services）。
-协议层仅依赖标准 S3 SigV4（客户端使用 Apache-2.0 ``minio`` Python S3 SDK，服务端默认
-Apache-2.0 单二进制 RustFS，兼容任意标准 S3 服务端）。
+协议层仅依赖标准 S3 SigV4（客户端使用 Apache-2.0 ``minio`` Python S3 SDK，服务端首选
+Apache-2.0 单二进制 SeaweedFS ``weed mini``，RustFS 保留为备选，兼容任意标准 S3 服务端）。
 职责边界：
 - 控制面仅承担鉴权、对象键安全校验、预签名 URL 离线 SigV4 签发与 ``stat_object`` 核验；
 - 大文件字节流（固件包 / 工具包 / 代表证据 ``zstd`` 归档 / 4C 自定义产物）由 Agent 直接经

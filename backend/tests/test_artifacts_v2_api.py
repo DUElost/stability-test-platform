@@ -298,7 +298,7 @@ def test_artifacts_v2_full_presign_complete_download_and_guards(monkeypatch, age
 
 @pytest.mark.asyncio
 async def test_artifacts_v2_live_api_with_s3_and_nats(monkeypatch, agent_headers):
-    """端到端实测 /api/v2/artifacts/* 对接真实 S3（RustFS）+ NATS JetStream（需同时配置两项测试环境）。"""
+    """端到端实测 /api/v2/artifacts/* 对接真实 S3（SeaweedFS / RustFS）+ NATS JetStream（需同时配置两项测试环境）。"""
     live_nats_url = os.getenv("STP_TEST_NATS_URL", "").strip()
     live_s3_endpoint = os.getenv("STP_TEST_S3_ENDPOINT", "").strip()
     if not live_nats_url or not live_s3_endpoint:

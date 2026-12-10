@@ -1,7 +1,8 @@
-# 本地开发 / CI 隔离 V2 基础设施栈（ADR-0074 / ADR-0076）
+# 本地开发 / CI 隔离 V2 基础设施栈（ADR-0074 / ADR-0076 v1.1）
 # 全部端口绑定回环 127.0.0.1 并使用非生产默认端口，绝不冲突本机生产 PG/Redis。
-# 对象存储采用 Apache-2.0 单二进制 S3 兼容服务端 RustFS（MinIO 社区版已转为源码模式
-# 并下架 dl.min.io 与公开容器镜像，而控制面仅依赖标准 S3 SigV4 协议，零服务端绑定）。
+# 对象存储采用 Apache-2.0 单二进制 S3 兼容服务端 SeaweedFS 4.57（weed mini 模式；
+# 8.31 实测 8 路并发写 110.3 MiB/s 为 RustFS 的 3.2x，且通过 kill -9 完整性门槛；
+# 遵循上游 PR #11384 仅设 GOMEMLIMIT=1GiB，刻意不设 -s3.readerCacheSizeMB 保持默认无界）。
 #
 # 启动：docker compose -f deploy/dev/docker-compose.v2.yml up -d
 # 清理：docker compose -f deploy/dev/docker-compose.v2.yml down -v
@@ -41,21 +42,30 @@ services:
       retries: 10
 
   object-store-v2:
-    image: rustfs/rustfs:1.0.7
+    image: chrislusf/seaweedfs:4.57
     environment:
-      RUSTFS_ACCESS_KEY: stp_v2_dev_admin
-      RUSTFS_SECRET_KEY: stp_v2_dev_secret_key
-      RUSTFS_ADDRESS: ":9000"
-      RUSTFS_CONSOLE_ADDRESS: ":9001"
-      RUSTFS_CONSOLE_ENABLE: "true"
-      RUSTFS_VOLUMES: "/data"
+      GOMEMLIMIT: "1GiB"
+    command:
+      - "mini"
+      - "-dir=/data"
+      - "-ip=127.0.0.1"
+      - "-ip.bind=0.0.0.0"
+      - "-master.volumeSizeLimitMB=256"
+      - "-master.garbageThreshold=0.1"
+      - "-volume.max=0"
+      - "-s3.port=9000"
+      - "-s3.config=/etc/seaweedfs/s3.json"
+      - "-s3.port.iceberg=0"
+      - "-s3.port.lance=0"
+      - "-admin.allowInsecureBind=false"
     ports:
       - "127.0.0.1:19000:9000"
-      - "127.0.0.1:19001:9001"
+      - "127.0.0.1:19333:9333"
     volumes:
       - stp_v2_s3_data:/data
+      - ./seaweedfs-s3.dev.json:/etc/seaweedfs/s3.json:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null 2>&1 || curl -sf http://127.0.0.1:9333/cluster/status >/dev/null 2>&1"]
       interval: 5s
       timeout: 3s
       retries: 12
