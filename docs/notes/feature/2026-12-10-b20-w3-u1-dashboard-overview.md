@@ -22,7 +22,10 @@ Refs: #4447
 
 ## Verification
 
-- 待本地运行 `type-check`、`eslint --max-warnings 0`、`knip`、Vitest、Python 前端静态守卫、`check:quick` 与隔离 `stp-ui-review` 双视口双主题实机截图审阅后更新。
+- 前端类型/静态检查与单测：`npm --prefix frontend run type-check`、`eslint --max-warnings 0`、`knip --include files --dependencies`（0 孤儿文件）、全量 Vitest **171 文件 1600 用例通过**（含新增 `Dashboard.test.tsx` 8 项与 `ResultsTrendsSection.test.tsx` 3 项）。
+- 仓级门禁：Python 前端静态守卫 `tests/test_frontend*.py` **31 passed**；`scripts/run_gates.py check:quick` **17/17 gates PASS**。
+- 隔离实机预览（`stp-ui-review`）：Playwright 双视口（`1440×900` & `1280×800`）双主题（亮/暗）定向探针 **14/14 通过**（`docOverflow === 0`、0 `pageerror`、0 `console.error`、0 HTTP 5xx），人工审阅首轮截图发现 `1280×800` 顶栏因副标题过长截断标题「运行概览」，已按 UI 契约 §3.1.3 精简顶栏副标题与动作按钮并复测确认；`tools/dev/ux_invariant_crawler.mjs` 巡检 **14 路由 0 错误**；预览容器经 `ui_review_env.py down` 清理。
+- 远端 required CI：待 PR 推送后观察 6 项 required checks。
 
 ## Revisit
 

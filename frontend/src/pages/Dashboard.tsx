@@ -152,10 +152,7 @@ export default function Dashboard() {
   if (summaryError && !summary) {
     return (
       <PageContainer width="wide" className={LAYOUT.pageGap}>
-        <PageHeader
-          title={ENTITY_LABELS.dashboard}
-          subtitle="聚焦在跑专项任务树与需立即处理的异常；历史统计已迁至结果与问题"
-        />
+        <PageHeader title={ENTITY_LABELS.dashboard} />
         <InlineError
           message="数据加载失败，请检查后端服务连接。"
           onRetry={() => void refetchSummary()}
@@ -168,23 +165,15 @@ export default function Dashboard() {
     <PageContainer width="wide" className={LAYOUT.pageGap}>
       <PageHeader
         title={ENTITY_LABELS.dashboard}
-        subtitle="聚焦在跑专项任务树与需立即处理的异常；历史统计已迁至「结果与问题」"
         action={
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
             <span
-              className={cn('hidden items-center gap-1 text-xs sm:inline-flex', TEXT.caption)}
+              className={cn('hidden items-center gap-1 text-xs md:inline-flex whitespace-nowrap', TEXT.caption)}
               data-testid="dashboard-updated-at"
             >
               <Clock size={12} aria-hidden />
               更新于 {formatTimeFromDate(summaryUpdatedAt ? new Date(summaryUpdatedAt) : null)}
             </span>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate('/projects')}
-            >
-              {ENTITY_LABELS.project}
-            </Button>
             <Button
               size="sm"
               onClick={() => navigate('/execution/plan-execute')}
@@ -535,7 +524,7 @@ export default function Dashboard() {
                               {formatListChainRoleLabel(run.chain_role, true) ?? '子任务'} · 点击进入整树监控
                             </span>
                           ) : (
-                            <span className={TEXT.caption}>单根任务运行中</span>
+                            <span className={TEXT.caption}>单根任务（无子任务）</span>
                           )}
                         </div>
                         <span className="inline-flex shrink-0 items-center font-medium text-primary">
