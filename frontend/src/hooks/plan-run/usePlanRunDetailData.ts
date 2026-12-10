@@ -253,6 +253,8 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
       qc.invalidateQueries({ queryKey: planRunKeys.timeline(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.logsByRun(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.devicesByRun(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
       invalidateSelectedJob();
     },
     onError: (err: unknown) => {
@@ -306,6 +308,8 @@ export function usePlanRunDetailData(id: number, filters: Filters) {
       qc.invalidateQueries({ queryKey: planRunKeys.detail(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.timeline(id) });
       qc.invalidateQueries({ queryKey: planRunKeys.logsByRun(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.tree(id) });
+      qc.invalidateQueries({ queryKey: planRunKeys.chain(id) });
     },
     onError: (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);

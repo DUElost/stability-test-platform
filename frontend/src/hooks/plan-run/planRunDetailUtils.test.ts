@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   FAST_REFETCH_MS,
+  GATE_ACTIVE_REFETCH_MS,
   isJobStuck,
   normalizeDispatchStateForRun,
   planRunJobStatusInvalidateKeys,
@@ -148,6 +149,23 @@ describe('planRunTreeRefetchInterval (W2-U5 terminal auto-stop)', () => {
   it('stops polling when tree has not loaded and current run is terminal, and polls fast when active', () => {
     expect(planRunTreeRefetchInterval(undefined, terminalRun, true)).toBe(false);
     expect(planRunTreeRefetchInterval(undefined, activeRun, false)).toBe(FAST_REFETCH_MS);
+  });
+
+  it('R1-B1: resumes tree polling when current run re-enters QUEUED via retry-dispatch despite stale terminal tree cache', () => {
+    const staleTerminalTree = {
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      nodes: [
+        { plan_run_id: 12, status: 'FAILED' },
+      ],
+    } as unknown as PlanRunTree;
+    const retriedQueuedRun = { id: 12, status: 'QUEUED', run_context: null } as PlanRun;
+    expect(planRunTreeRefetchInterval(staleTerminalTree, retriedQueuedRun, false)).toBe(
+      GATE_ACTIVE_REFETCH_MS,
+    );
+    expect(planRunTreeRefetchInterval(staleTerminalTree, activeRun, false)).toBe(
+      FAST_REFETCH_MS,
+    );
   });
 });
 

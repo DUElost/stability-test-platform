@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createElement, type ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   deriveChild: vi.fn(),
   attachChild: vi.fn(),
   detachChild: vi.fn(),
+  retryDispatch: vi.fn(),
   jobParameterProjection: vi.fn(),
   socketOpts: { current: undefined as { enabled?: boolean } | undefined },
 }));
@@ -59,7 +60,7 @@ vi.mock('@/utils/api', () => ({
       triggerExtract: vi.fn(),
       manualRetryJob: vi.fn(),
       manualExitJob: vi.fn(),
-      retryDispatch: vi.fn(),
+      retryDispatch: mocks.retryDispatch,
     },
   },
 }));
@@ -234,5 +235,95 @@ describe('usePlanRunDetailData (#3653 U4)', () => {
     await waitFor(() => expect(result.current.treeQ.isSuccess).toBe(true));
     expect(mocks.socketOpts.current?.enabled).toBe(false);
     expect(planRunKeys.tree(12)).toEqual(['plan-runs', 'tree', 12]);
+  });
+
+  it('W2-U5 (R1-B1): retryDispatch invalidates tree immediately and resumes non-terminal state from FAILED -> QUEUED', async () => {
+    mocks.get.mockResolvedValue({
+      id: 12,
+      plan_id: 7,
+      status: 'FAILED',
+      result_summary: { dispatch_failed: true },
+      parameter_projection: null,
+      plan_snapshot: null,
+    });
+    mocks.getTree.mockResolvedValue({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      planned_device_count: 1,
+      passed_device_count: 0,
+      failed_device_count: 0,
+      recoverable_online_count: 0,
+      device_log_summary: { total: 0, by_event_type: {}, representative_events: [] },
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'FAILED',
+          run_type: 'MANUAL',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+      ],
+      root_errors: [],
+      latest_devices: [],
+    });
+    mocks.retryDispatch.mockResolvedValue({ plan_run_id: 12, status: 'QUEUED' });
+
+    const { result } = renderHook(
+      () => usePlanRunDetailData(12, { ...filters, projectionJobId: null }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.isTerminal).toBe(true));
+    await waitFor(() => expect(result.current.treeQ.data?.nodes[0]?.status).toBe('FAILED'));
+    const treeCallsBefore = mocks.getTree.mock.calls.length;
+
+    // 后端重试后返回 QUEUED
+    mocks.get.mockResolvedValue({
+      id: 12,
+      plan_id: 7,
+      status: 'QUEUED',
+      result_summary: null,
+      parameter_projection: null,
+      plan_snapshot: null,
+    });
+    mocks.getTree.mockResolvedValue({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      planned_device_count: 1,
+      passed_device_count: 0,
+      failed_device_count: 0,
+      recoverable_online_count: 0,
+      device_log_summary: { total: 0, by_event_type: {}, representative_events: [] },
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'QUEUED',
+          run_type: 'MANUAL',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+      ],
+      root_errors: [],
+      latest_devices: [],
+    });
+
+    await act(async () => {
+      await result.current.retryDispatchMut.mutateAsync();
+    });
+
+    await waitFor(() => expect(result.current.isTerminal).toBe(false));
+    await waitFor(() => expect(result.current.treeQ.data?.nodes[0]?.status).toBe('QUEUED'));
+    expect(mocks.getTree.mock.calls.length).toBeGreaterThan(treeCallsBefore);
+    expect(mocks.socketOpts.current?.enabled).toBe(true);
   });
 });

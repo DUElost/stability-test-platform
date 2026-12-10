@@ -32,6 +32,9 @@ References: `docs/design/2026-12-07-domain-and-frontend-ia-redesign.md` v1.2 §3
 - **后端 UI 静态守卫与仓库门禁**：`.venv/bin/python scripts/run_pytest.py tests/test_frontend_filter_workbench_guard.py tests/test_frontend_product_layout.py tests/test_frontend_bulk_selection_guard_2614.py tests/test_frontend_device_table_virtual_guard_83.py tests/test_frontend_sticky_header_opacity.py` **28 passed**；`check-internal-ip-leak.py --check`、`check_invariant_diff.py --base origin/main`、`check_governance_surface.py --check --base origin/main`（S1–S15、S5x）与 `scripts/run_gates.py check:quick` **16/16 PASS**。
 - **隔离实机预览自检（`stp-ui-review`，UI 契约 §6.2）**：在独立预览栈经真实 `POST /api/v1/plan-runs/1/children` 派生 `catchup` 子任务 `#2` 后，Playwright 实测 **22/22 passed**（`1280×800` 与 `1440×900`、亮/暗双主题 `docOverflow === 0`，列表筛选栏主控件等高 `[36,36,36,36]`，详情页单树存在且旧 `PlanRunTreePanel` 为 0，整场汇总与子节点 Minimap 往返切换及提单深链无误，登录后 `pageErrors`/`consoleErrors`/`http5xx` 全为 0）；人工 `read_file` 审图 6 张并修复摘要表徽标与列表表头折行后复测通过；`ux_invariant_crawler.mjs` 14 路由 **0 errors**；验收完毕已执行 `ui_review_env.py down` 清理容器。
 - **远端 required CI**：推分支开 Draft PR 后以 GitHub Actions 实际完成态为准（当前 pending）。
+- **第 1 轮独立复核返修验证（PR #4442 R1 B1）**：
+  - `planRunDetailUtils.ts::planRunTreeRefetchInterval` 优先判断 `!isRunTerminal`（当前 Run 为非终态时无论旧树缓存状态如何必须恢复/维持轮询），仅当前 Run 终态时再按全树节点终态停轮询；`usePlanRunDetailData.ts` 在 `retryDispatchMut.onSuccess` 与 `abortMut.onSuccess` 同步失效 `planRunKeys.tree(id)` 与 `planRunKeys.chain(id)`，确保 `FAILED → QUEUED` 重试派发后侧栏与整场汇总立即刷新并恢复周期轮询；
+  - 复跑 `type-check` / `eslint --max-warnings 0` / `knip` 全绿；定向 5 套 Vitest（含新增 `planRunTreeRefetchInterval` 与 `retryDispatchMut` 交错回归）**71/71 passed**；Python UI 静态守卫 **28 passed**；`check-internal-ip-leak.py`、`check_invariant_diff.py`、`check_governance_surface.py` 与 `check:quick` **16/16 PASS**。
 
 ## Revisit
 

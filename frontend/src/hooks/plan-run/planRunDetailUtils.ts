@@ -146,22 +146,26 @@ export function planRunRefetchInterval(
 
 /**
  * ADR-0070 / B19 W2-U5：根任务树轮询策略。
- * 整树全部节点终态时自动停止轮询；当前节点已终态但同树仍有活跃子节点时降频慢轮询。
+ * - 若当前 Run 处于非终态（含 FAILED 经 retry-dispatch 重新入队 QUEUED），无论旧树缓存状态如何必须维持轮询；
+ * - 若当前 Run 已终态，则仅当整树全部节点均终态时自动停止轮询（false），同树仍有活跃子节点时降频慢轮询。
  */
 export function planRunTreeRefetchInterval(
   tree: PlanRunTree | undefined,
   run: PlanRun | undefined,
   isRunTerminal: boolean,
 ): number | false {
+  if (!isRunTerminal) {
+    return planRunRefetchInterval(run, false);
+  }
   const nodes = tree?.nodes;
   if (nodes && nodes.length > 0) {
     const allTreeTerminal = nodes.every((node) =>
       isPlanRunTerminal(node.status as PlanRunStatus),
     );
     if (allTreeTerminal) return false;
-    return isRunTerminal ? SLOW_REFETCH_MS : planRunRefetchInterval(run, false);
+    return SLOW_REFETCH_MS;
   }
-  return isRunTerminal ? false : planRunRefetchInterval(run, false);
+  return false;
 }
 
 /**
