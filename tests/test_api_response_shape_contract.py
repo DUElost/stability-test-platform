@@ -736,6 +736,18 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "RiskTrend",
     ),
+    (
+        "backend/api/routes/results.py",
+        "IssueLedgerItemOut",
+        "frontend/src/utils/api/types.ts",
+        "IssueLedgerItem",
+    ),
+    (
+        "backend/api/routes/results.py",
+        "IssueLedgerPageOut",
+        "frontend/src/utils/api/types.ts",
+        "IssueLedgerPage",
+    ),
     # 第 6 批：hosts.py——32↔32 MATCH（Union 判据批 4 已修，这里直接受益）。
     (
         "backend/api/schemas/host.py",
