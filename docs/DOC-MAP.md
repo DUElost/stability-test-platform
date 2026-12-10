@@ -1,6 +1,6 @@
 # 文档地图（Documentation Map）
 
-> **最后更新**：2026-12-09
+> **最后更新**：2026-12-10
 > **文档中心**：[`README.md`](./README.md)
 > **待删/归档清单**：[`DOC-RETIREMENT.md`](./DOC-RETIREMENT.md)
 
@@ -58,6 +58,7 @@ operations/README.md → production-minimum-deployment-checklist.md
 | **写作约定** | [`development/writing-conventions.md`](./development/writing-conventions.md) | 契约类文档与 SOP 写作约定（ADR-0059：术语、强度词、SOP 步骤） |
 | **语义归属索引** | [`design/2026-semantic-ownership.md`](./design/2026-semantic-ownership.md) | 跨域概念/关系归属表（Living；S15 锚点门禁） |
 | **日志链路契约** | [`design/2026-device-log-chain-contract.md`](./design/2026-device-log-chain-contract.md) | 设备日志全链地图（展开见 [`2026-log-chain-global-semantics.md`](./design/2026-log-chain-global-semantics.md) 与 [`2026-scan-upload-merge-contract.md`](./design/2026-scan-upload-merge-contract.md)） |
+| **V2 工作流与架构总纲** | [`design/2026-12-08-test-plan-workflow-skeleton.md`](./design/2026-12-08-test-plan-workflow-skeleton.md) | V2 六阶段测试工作流骨架、技术栈总纲与演进路线（宪章见 `ADR-0073`–`ADR-0078`） |
 | **前端 UI 契约** | [`design/2026-11-23-frontend-ui-governance-contract.md`](./design/2026-11-23-frontend-ui-governance-contract.md) | 前端 UI 治理前置契约（v1.0；组件分层、防返工冻结边界与验收门槛） |
 | **列表规模契约** | [`design/2026-11-24-list-pagination-and-facets-contract.md`](./design/2026-11-24-list-pagination-and-facets-contract.md) | 列表服务端分页、只读投影与 Facet 聚合契约（v1.0） |
 | **变更与踩坑追溯** | [`notes/README.md`](./notes/README.md) | PR 伴随决策与 bugfix 追溯笔记（按 `doc_search.py --mode trace` 检索） |

@@ -83,6 +83,34 @@
       "exit": "issue:#3230",
       "due": "2026-12-31",
       "status": "active"
+    },
+    {
+      "id": "v2-dual-db-pool-shrink",
+      "what": "V2 竖切 1 过渡态：控制面将双 SQLAlchemy 连接池先拆分为非对称池（async 30 + sync 10 = 40），并在 69 个同步 DB 文件迁清至 AsyncSessionLocal 后物理移除运行期 sync 引擎至 DB_POOL_ENGINES=1（ADR-0074 D2）",
+      "exit": "adr:ADR-0074#D2",
+      "due": "2027-06-30",
+      "status": "active"
+    },
+    {
+      "id": "v2-nats-redis-coexistence",
+      "what": "V2 绞杀者模式过渡态：控制面并行运行 NATS JetStream（V2 队列/总线/KV）与存量 Redis/SAQ/APScheduler（V1 兼容），直至竖切 4 全部 V1 调度与实时路径迁清后物理退役 Redis/SAQ/APScheduler（ADR-0074 D1）",
+      "exit": "adr:ADR-0074#D1",
+      "due": "2027-06-30",
+      "status": "active"
+    },
+    {
+      "id": "v2-ws-socketio-coexistence",
+      "what": "V2 绞杀者模式过渡态：控制面并存 FastAPI 原生 WebSocket/SSE（/ws/v2/dashboard）与旧 python-socketio（/socket.io/），前端经 VITE_V2_WS_ENABLED 按页面灰度切换，竖切 4 全量切完后移除 python-socketio 与 socket.io-client（ADR-0078 D2）",
+      "exit": "adr:ADR-0078#D2",
+      "due": "2027-06-30",
+      "status": "active"
+    },
+    {
+      "id": "v2-openapi-handwritten-types-bridge",
+      "what": "V2 前端类型收敛过渡态：新增 V2 端点强制使用 OpenAPI 自动生成的 schema.d.ts，存量 3,941 行手写 frontend/src/utils/api/types.ts 按业务域改为别名重导出直至竖切 4 清空（ADR-0078 D1）",
+      "exit": "adr:ADR-0078#D1",
+      "due": "2027-06-30",
+      "status": "active"
     }
   ]
 }

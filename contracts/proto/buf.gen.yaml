@@ -1,0 +1,10 @@
+version: v2
+plugins:
+  - local: protoc-gen-python
+    out: ../../backend/core/proto_v2
+  - local: protoc-gen-pyi
+    out: ../../backend/core/proto_v2
+  - local: protoc-gen-go
+    out: ../../agent-go/internal/proto/v2
+    opt:
+      - paths=source_relative

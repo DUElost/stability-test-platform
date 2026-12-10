@@ -21,6 +21,8 @@ extend-exclude = [
     # 门禁:tools/dev/check_tool_manifest.py(append-only) +
     #       tools/dev/check_script_packages.py(族树重建 sha == 最新未退役条目)
     "backend/agent/scripts",
+    "backend/core/proto_v2/*_pb2.py",  # protoc 自动生成的 V2 契约绑定（ADR-0075 D5）
+    "backend/core/proto_v2/*_pb2.pyi",
     "venv", "venv-wsl", ".venv",
 ]
 
