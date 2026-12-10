@@ -1,13 +1,14 @@
 # ADR-0076：V2 全网 Agent 零挂载、15.4 单节点对象存储与单轨实时日志漏斗
 
-- 状态：**Accepted** v1.0（2026-12-09 Owner 定型「15.4 存储机本机单节点 MinIO + 全网 Agent 零挂载 + 单轨实时日志漏斗」，2026-12-10 正式立项定稿）
+- 状态：**Accepted** v1.1（2026-12-09 Owner 定型「15.4 存储机本机单节点 S3 对象存储 + 全网 Agent 零挂载 + 单轨实时日志漏斗」，2026-12-10 v1.1 修订：因 MinIO 社区版下架 `dl.min.io`（HTTP 410 Gone）与公开容器镜像，D1 服务端实现泛化为标准 S3 SigV4 兼容单节点服务，首选 Apache-2.0 单二进制 RustFS，并记录 8.31 独立预演前置路径）
 - 优先级：P0
 - 目标里程碑：M8
 - 日期：2026-12-10
 - 版本记录：
-  - v1.0（2026-12-10）：初版定稿，确立全网 Agent 取消 NFS/CIFS 挂载、15.4 存储机本地物理盘部署单节点 MinIO、端侧单 Reconciler 基线冻结与 `collector_health`、PG 原生去重 + 预签名 HTTP PUT 代表直传、15.4 同机本盘 B 段导出至 SMB 共享，以及物理淘汰 `CURRENT`/`extract_task`/Watcher 文件拉取。
-- 决策者：Owner（2026-12-09 裁决拍板）；起草：Antigravity（本地工作面）
-- 标签：对象存储, MinIO, 零挂载, 日志漏斗, 去重, V2宪章
+  - v1.0（2026-12-10）：初版定稿，确立全网 Agent 取消 NFS/CIFS 挂载、15.4 存储机本地物理盘部署单节点对象存储、端侧单 Reconciler 基线冻结与 `collector_health`、PG 原生去重 + 预签名 HTTP PUT 代表直传、15.4 同机本盘 B 段导出至 SMB 共享，以及物理淘汰 `CURRENT`/`extract_task`/Watcher 文件拉取。
+  - v1.1（2026-12-10）：2026-12-10 实测确认 MinIO 社区版 `dl.min.io` 返回 `410 Gone` 且 Docker Hub / Quay 公开镜像已下架，仓库已归档只读；据此将 D1 服务端由「单节点 MinIO」修订为「轻量单节点 S3 兼容对象存储服务（首选 Apache-2.0 单二进制 RustFS，协议层遵循标准 S3 SigV4，兼容自编译 MinIO 等 S3 服务端）」，并登记 Owner 2026-12-10 裁定的「先在独立空载宿主机 8.31 预演，验收后再切 15.4」实施路径；四桶语义、零挂载、本地原件保护与 B 段导出不变量保持不变。
+- 决策者：Owner（2026-12-09 架构裁决、2026-12-10 8.31 预演裁决）；起草：Antigravity（本地工作面）
+- 标签：对象存储, S3, RustFS, 零挂载, 日志漏斗, 去重, V2宪章
 - 归属域：semantic-ownership center-storage-model
 - 关联：
   [`2026-12-08-test-plan-workflow-skeleton.md`](../design/2026-12-08-test-plan-workflow-skeleton.md)（§5.2、§8、§9.2、§10.2）；
@@ -36,31 +37,31 @@ Owner 于 2026-12-09 拍板在 **15.4 存储机本机部署单节点 MinIO** 并
 ### D1 全网 Agent Host 彻底零挂载与 15.4 本机对象存储拓扑
 
 1. V2 全部 Linux Agent Host 必须彻底取消对中心存储的任何 NFS / CIFS 挂载；Agent 对固件包、工具包、代表日志与自定义产物的全部跨机传输必须走标准 **HTTP/HTTPS 预签名 URL**（`GET`/`PUT`，带流式 `zstd` 压缩与 `SHA256` 校验，具备超时可控与断点重试能力）。
-2. 平台必须在 **15.4 存储机本机本地物理盘**部署轻量 **单节点 MinIO**（`stp-minio.service`），划分四个专用存储桶：
+2. 平台必须在 **15.4 存储机本机本地物理盘**部署轻量 **单节点 S3 兼容对象存储服务**（`stp-object-store.service`，默认实现采用 Apache-2.0 单二进制 RustFS；协议层仅依赖标准 S3 SigV4 预签名与 Bucket Lifecycle，不绑定特定服务端实现；竖切 1–3 预演阶段必须先在独立空载宿主机 8.31 完成全链路验收，不得提前改动 15.4 现网盘），划分四个专用存储桶：
    - `stp-firmware`：不可变版本固件包；
    - `stp-tools`：不可变厂商刷机/扫描工具包与自定义脚本包；
    - `stp-evidence`：每问题代表证据 `zstd` 归档（含原始异常目录与解压关键摘要）；
    - `stp-custom-artifacts`：阶段 4C 自定义脚本产物（配置自动生命周期 TTL，默认 14 天）。
-3. 运维部署层必须将 15.4 上 MinIO 的数据目录（如 `/data/stp-minio`）与现网对外暴露的 15.4 SMB 共享目录严格物理隔离，不得指向同一目录，确保现网 QA 与厂商 JIRA 消费路径零破坏。
-4. 控制面必须仅负责鉴权、元数据记账与签发短时效预签名 URL（默认 TTL ≤900s，指向 15.4 MinIO 内网地址），大文件字节流不得绕经控制面网卡与磁盘。
+3. 运维部署层必须将 15.4 上对象存储的数据目录（如 `/var/lib/stp-object-store` 或带配额的 `/home/stp-object-store`）与现网对外暴露的 15.4 SMB 共享目录（`/home/jxtinno`）严格物理隔离，不得指向同一目录，确保现网 QA 与厂商 JIRA 消费路径零破坏。
+4. 控制面必须仅负责鉴权、元数据记账与签发短时效预签名 URL（默认 TTL ≤900s，指向对象存储节点内网地址），大文件字节流不得绕经控制面网卡与磁盘。
 
 ### D2 端侧单轨采集：基线水线冻结与显性健康观测
 
 1. V2 执行引擎必须在「阶段 2 测试前置完成 → 阶段 3 测试启动点火前」才启动 4B 日志采集器，并在此刻强制冻结设备既有日志目录基线水线（仅采集水线之后的新增异常事件，根治 `#3936`/`#4033`/`#4078`）。
 2. 平台必须废除 `DeviceLogWatcher` 拉取文件支路，确立每平台（MTK / UNISOC）唯一 Reconciler 单采集者模型；`inotifyd`（若启用）仅可以作为零 I/O 唤醒信号，不得拷贝或命名事件目录（根治 `#3898`/`#3789`）。
 3. 端侧采集器必须持续上报显性 `CollectorHealthReport`（必须携带 `execution_epoch`、`lease_fencing_token`、`stream_seq` 与 `ok / permission_denied / storage_full / tool_missing / error` 状态），任何拉取或权限失败必须立即显性告警，不得静默吞错致盲（根治 `#3786`）；控制面必须拒绝任何旧 `execution_epoch` 的迟到健康上报，防止历史采集器消息污染当前作业收敛判断。
-4. **本地原件保护护栏（完整继承 ADR-0062 I4）**：全量原始异常目录必须首先落在 Agent 本地 HDD 缓冲；在「对应代表归档经 15.4 MinIO `stat_object` 与 `SHA256` 核验确认落盘，或对应发生已确认归并至已核验代表且保留期 `N` 天到期」之前，5C 清理与本地回收协程**不得**删除本地原件目录。
+4. **本地原件保护护栏（完整继承 ADR-0062 I4）**：全量原始异常目录必须首先落在 Agent 本地 HDD 缓冲；在「对应代表归档经对象存储 `stat_object` 与 `SHA256` 核验确认落盘，或对应发生已确认归并至已核验代表且保留期 `N` 天到期」之前，5C 清理与本地回收协程**不得**删除本地原件目录。
 
 ### D3 实时摘要流、日志流完成水线、PG 原生去重与代表直传
 
 1. Agent 端本地完成异常拉取与扫描解析后，必须经 NATS JetStream（`STP_EVENTS`）向控制面实时推送 ~2 KB 的结构化 `LogOccurrenceSummary`（必须携带 `execution_epoch`、`lease_fencing_token`、单作业单调递增 `stream_seq`、`platform`、`build_version`、`serial`、`occurrence_key`、`issue_signature`、`risk_level`、`event_dir_name` 与 `collector_health`，根治 `#4417`）。
 2. **显式日志流完成水线与迟到重投收敛**：作业结束执行 `5B` 尾段收取排空本地日志队列后，Agent 必须在唯一终态 `JobCompletionReport` 中显式声明 `log_stream_final_seq`、`log_occurrence_count` 与 `log_stream_complete`；控制面阶段 6 日志收敛门禁必须以「全部主/子作业已达终态 + NATS `STP_EVENTS` 消费水位达到各作业 `log_stream_final_seq` 且有效代次发生计数对齐 + 无未解决 `collector_health` 盲态 + 选定代表全部核验落盘」作为 `CONVERGED` 判据，不得仅凭静默等待时间推断收齐；任何迟到重投的重复摘要按 `occurrence_key` 幂等吸收，旧代次消息直接丢弃。
 3. 控制面必须将发生事实直接幂等落入 PostgreSQL 长期事实表（完整继承 ADR-0056 与 ADR-0062 I1），按 `(platform, build_version, issue_signature)` 在 DB 层原生实时完成去重计数（真实 `Count` 与 `DeviceCount`）与观测统一（废止 `JobLogSignal` vs `DLE` 双口径互斥 `#3886`）。
-4. 控制面必须仅对每个去重问题选定 1 份代表发生（支持代表上传失败时自动顺位切换候选发生），并经 NATS 下发携带 `(execution_epoch, lease_fencing_token)` 的 `RepresentativeUploadGrant`（含 15.4 MinIO 预签名 PUT URL）；Agent 必须边打包边 `zstd` 压缩并携带 `SHA256` 直传 15.4 MinIO，完成后经 `RepresentativeUploadReceipt` 与 `complete-upload` 校验对象元数据确认落盘，将跨网传输体积压缩 **96% 以上**。
+4. 控制面必须仅对每个去重问题选定 1 份代表发生（支持代表上传失败时自动顺位切换候选发生），并经 NATS 下发携带 `(execution_epoch, lease_fencing_token)` 的 `RepresentativeUploadGrant`（含对象存储预签名 PUT URL）；Agent 必须边打包边 `zstd` 压缩并携带 `SHA256` 直传对象存储，完成后经 `RepresentativeUploadReceipt` 与 `complete-upload` 校验对象元数据确认落盘，将跨网传输体积压缩 **96% 以上**。
 
 ### D4 15.4 同机本盘 B 段受控导出至 SMB 共享
 
-1. 工程师在平台确认 A 段冻结预览包（`PENDING_EXPORT`，详见 ADR-0077）后触发 B 段导出时，控制面必须通过 15.4 本机导出执行器直接读取同机 MinIO `stp-evidence` 代表对象，在 **15.4 本机本地磁盘**完成 `SHA256` 复核、解压/落盘代表目录并发布终稿 JIRA `.xls` 与 `export_receipt.json` 至指定 15.4 SMB 共享子目录（零跨网拷贝，零控制面单 `flock` 瓶颈 `#3328`）。
+1. 工程师在平台确认 A 段冻结预览包（`PENDING_EXPORT`，详见 ADR-0077）后触发 B 段导出时，控制面必须通过 15.4 本机导出执行器直接读取同机对象存储 `stp-evidence` 代表对象，在 **15.4 本机本地磁盘**完成 `SHA256` 复核、解压/落盘代表目录并发布终稿 JIRA `.xls` 与 `export_receipt.json` 至指定 15.4 SMB 共享子目录（零跨网拷贝，零控制面单 `flock` 瓶颈 `#3328`）。
 2. 15.4 SMB 共享出口目录结构与 `.xls` 格式必须保持对现有下游 QA 团队与厂商 JIRA 工具 100% 零改动兼容。
 
 ### D5 明确退役清单（停止打补丁）
@@ -78,7 +79,7 @@ Owner 于 2026-12-09 拍板在 **15.4 存储机本机部署单节点 MinIO** 并
 
 - **备选 A（把对象存储部署在控制面主机）**：不采用。会与控制面抢占磁盘容量、I/O 与网卡带宽，且 B 段导出到 15.4 SMB 仍需二次跨网拷贝。
 - **备选 B（保留 Agent 挂载并继续打补丁加固 CIFS）**：不采用。Linux 内核态网络文件系统在 78–150 节点弱稳态环境下存在固有的 D 态挂死与挂载漂移风险，属于架构级硬伤。
-- **选定方案（15.4 本机单节点 MinIO + 全网 Agent 零挂载）**：彻底根除内核挂载挂死；固件下发与代表日志直连 15.4 大容量盘，控制面零大文件流量；B 段导出在 15.4 同机本盘秒级完成，下游零感知。
+- **选定方案（15.4 本机单节点 S3 对象存储 + 全网 Agent 零挂载，先 8.31 预演后 15.4 切量）**：彻底根除内核挂载挂死；固件下发与代表日志直连对象存储大容量盘，控制面零大文件流量；B 段导出在 15.4 同机本盘秒级完成，下游零感知；默认服务端选用 Apache-2.0 单二进制 RustFS（规避 MinIO 社区版停供风险），协议层标准 S3 SigV4 零绑定。
 
 ---
 
@@ -91,7 +92,7 @@ Owner 于 2026-12-09 拍板在 **15.4 存储机本机部署单节点 MinIO** 并
 
 ## 5. 落地与验证
 
-- **竖切 1（`V2-S1`）**：落地 `backend/core/object_store.py`、`/api/v2/artifacts/*` 预签名接口与 15.4 `stp-minio.service` 隔离冒烟；
+- **竖切 1（`V2-S1`）**：落地 `backend/core/object_store.py`、`/api/v2/artifacts/*` 预签名接口、`deploy/dev/docker-compose.v2.yml` 隔离双容器验收与 `deploy/staging-v2/`（8.31）/`deploy/storage-154/`（15.4）`stp-object-store.service` 部署规范；
 - **竖切 3（`V2-S3`）**：上线端侧单轨实时摘要上报 + PG 原生去重 + 15.4 同机本盘 B 段导出，双平台验收后物理拆除全部 Agent 挂载与 `CURRENT`。
 
 ---

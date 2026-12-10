@@ -1,0 +1,78 @@
+"""V2 基础设施分域 Settings（ADR-0042 / ADR-0074 / ADR-0076）。
+
+全部运行期特性开关默认 False，确保 V1 生产环境零行为变化；仅在 8.31 V2 预演场或
+灰度验收环境按需显式开启。
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+
+from backend.core.settings.base import DomainSettings
+
+
+class NatsSettings(DomainSettings):
+    """NATS JetStream 连接与拓扑配置（ADR-0074 D1）。"""
+
+    stp_v2_nats_enabled: bool = False
+    stp_v2_nats_url: str = "nats://127.0.0.1:4222"
+    stp_v2_nats_token: str = ""
+    stp_v2_nats_connect_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    stp_v2_nats_kv_presence_ttl_seconds: int = Field(default=45, ge=5, le=600)
+    stp_v2_nats_stream_max_bytes: int = Field(
+        default=2147483648,
+        ge=16777216,
+    )
+
+
+class ObjectStoreSettings(DomainSettings):
+    """单节点 S3 兼容对象存储配置（RustFS / 任意 S3 SigV4 服务端，ADR-0076 v1.1 D1）。"""
+
+    stp_v2_object_store_enabled: bool = False
+    stp_v2_object_store_endpoint: str = "127.0.0.1:9000"
+    stp_v2_object_store_public_endpoint: str = ""
+    stp_v2_object_store_access_key: str = ""
+    stp_v2_object_store_secret_key: str = ""
+    stp_v2_object_store_secure: bool = False
+    stp_v2_object_store_region: str = "us-east-1"
+    stp_v2_object_store_presign_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    stp_v2_object_store_max_upload_bytes: int = Field(
+        default=4294967296,
+        ge=1024,
+    )
+    stp_v2_object_store_bucket_firmware: str = "stp-firmware"
+    stp_v2_object_store_bucket_tools: str = "stp-tools"
+    stp_v2_object_store_bucket_evidence: str = "stp-evidence"
+    stp_v2_object_store_bucket_custom_artifacts: str = "stp-custom-artifacts"
+    stp_v2_object_store_custom_ttl_days: int = Field(default=14, ge=1, le=365)
+
+    @property
+    def effective_public_endpoint(self) -> str:
+        """供 Agent / 浏览器直连签名的对外端点（未显式配置时回退至内部端点）。"""
+        return self.stp_v2_object_store_public_endpoint.strip() or self.stp_v2_object_store_endpoint.strip()
+
+    @property
+    def managed_buckets(self) -> tuple[str, ...]:
+        return (
+            self.stp_v2_object_store_bucket_firmware,
+            self.stp_v2_object_store_bucket_tools,
+            self.stp_v2_object_store_bucket_evidence,
+            self.stp_v2_object_store_bucket_custom_artifacts,
+        )
+
+
+@lru_cache(maxsize=1)
+def get_nats_settings() -> NatsSettings:
+    return NatsSettings()
+
+
+@lru_cache(maxsize=1)
+def get_object_store_settings() -> ObjectStoreSettings:
+    return ObjectStoreSettings()
+
+
+def reset_v2_infra_settings_cache() -> None:
+    get_nats_settings.cache_clear()
+    get_object_store_settings.cache_clear()

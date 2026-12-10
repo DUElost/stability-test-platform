@@ -1,0 +1,65 @@
+# 本地开发 / CI 隔离 V2 基础设施栈（ADR-0074 / ADR-0076）
+# 全部端口绑定回环 127.0.0.1 并使用非生产默认端口，绝不冲突本机生产 PG/Redis。
+# 对象存储采用 Apache-2.0 单二进制 S3 兼容服务端 RustFS（MinIO 社区版已转为源码模式
+# 并下架 dl.min.io 与公开容器镜像，而控制面仅依赖标准 S3 SigV4 协议，零服务端绑定）。
+#
+# 启动：docker compose -f deploy/dev/docker-compose.v2.yml up -d
+# 清理：docker compose -f deploy/dev/docker-compose.v2.yml down -v
+
+services:
+  postgres-v2:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: stp_v2_dev
+      POSTGRES_PASSWORD: stp_v2_dev_password
+      POSTGRES_DB: stp_v2_dev
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stp_v2_dev -d stp_v2_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats-v2:
+    image: nats:2.10-alpine
+    command:
+      - "-js"
+      - "-sd"
+      - "/data/jetstream"
+      - "-m"
+      - "8222"
+    ports:
+      - "127.0.0.1:14222:4222"
+      - "127.0.0.1:18222:8222"
+    volumes:
+      - stp_v2_nats_data:/data/jetstream
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz | grep -q ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  object-store-v2:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: stp_v2_dev_admin
+      RUSTFS_SECRET_KEY: stp_v2_dev_secret_key
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: "/data"
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes:
+      - stp_v2_s3_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  stp_v2_nats_data:
+  stp_v2_s3_data:

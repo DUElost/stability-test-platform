@@ -49,3 +49,7 @@ xlrd>=2.0.2,<3.0
 xlwt==1.3.0
 # ADR-0075 D5: V2 跨语言 Protobuf 契约运行时（contracts/proto/agent_v2.proto）
 protobuf>=5.29.0,<6.0
+# ADR-0074 D1: V2 控制面 NATS JetStream 纯异步客户端（总线/队列/KV 一体）
+nats-py>=2.9.0,<3.0
+# ADR-0076 D1: V2 对象存储预签名客户端（15.4 / 8.31 单节点 MinIO）
+minio>=7.2.10,<8.0

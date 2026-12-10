@@ -1,0 +1,26 @@
+[Unit]
+Description=Stability Test Platform V2 Single-Node S3 Object Store (RustFS, ADR-0076)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stp-s3
+Group=stp-s3
+EnvironmentFile=/etc/stp-object-store/s3.env
+# 强制：RUSTFS_VOLUMES 必须指向独立隔离目录（如 /var/lib/stp-object-store 或 /home/stp-object-store），
+# 绝对不得指向 15.4 现网 Samba 共享根目录 /home/jxtinno！
+ExecStart=/usr/local/bin/rustfs
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+MemoryMax=2G
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stp-object-store /var/log/stp-object-store
+
+[Install]
+WantedBy=multi-user.target
