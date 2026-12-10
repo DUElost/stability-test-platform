@@ -264,7 +264,7 @@ function ScriptFamilyDetailSheet({
                 </span>
               </div>
               <SheetDescription>
-                {family.displayName
+                {family.displayName && family.displayName !== family.name
                   ? `${family.displayName} · ADR-0051 只读脚本发布单元`
                   : 'ADR-0051 只读脚本发布单元（修改代码或默认参数须登记新版本并扫描入库）'}
               </SheetDescription>
@@ -930,7 +930,7 @@ export default function ScriptManagementPage() {
                               </span>
                             )}
                           </div>
-                          {family.displayName && (
+                          {family.displayName && family.displayName !== family.name && (
                             <span className={cn('mt-0.5 block truncate text-xs', TEXT.caption)}>
                               {family.displayName}
                             </span>

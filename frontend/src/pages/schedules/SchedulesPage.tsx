@@ -470,7 +470,7 @@ export default function SchedulesPage() {
                 className="rounded"
               />
               <label htmlFor="schedule-enabled" className={cn('text-sm', TEXT.body)}>
-                创建后立即启用
+                {editing ? '启用定时调度' : '创建后立即启用'}
               </label>
             </div>
           </div>
