@@ -117,7 +117,7 @@ describe('PlanListPage', () => {
     expect(await screen.findByText('还没有 Plan')).toBeInTheDocument();
   });
 
-  it('filters the list by specialty via the native select (#448)', async () => {
+  it('filters the list by specialty via the specialty tabs (#448 / W2-U3)', async () => {
     mocks.listPlans.mockResolvedValue([
       { id: 1, name: 'MLD-MTBF', steps: [], created_at: '2026-08-26T00:00:00Z', updated_at: '2026-08-26T00:00:00Z', specialty_key: 'mtbf' },
       { id: 2, name: '裸 Plan', steps: [], created_at: '2026-08-26T00:00:00Z', updated_at: '2026-08-26T00:00:00Z', specialty_key: null },
@@ -128,8 +128,7 @@ describe('PlanListPage', () => {
     // 初始不传 specialty_key（#3195：页大小 = 后端 `le` 上限 200）
     expect(mocks.listPlans).toHaveBeenLastCalledWith(0, 200, undefined, undefined);
 
-    fireEvent.click(screen.getByTestId('plan-specialty-filter'));
-    fireEvent.click(await screen.findByRole('option', { name: 'MTBF' }));
+    fireEvent.click(await screen.findByTestId('plan-specialty-tab-mtbf'));
 
     await waitFor(() =>
       expect(mocks.listPlans).toHaveBeenLastCalledWith(0, 200, undefined, 'mtbf'),
@@ -157,8 +156,7 @@ describe('PlanListPage', () => {
     renderPage();
     await screen.findByText('PAGED-MTBF-0');
 
-    fireEvent.click(screen.getByTestId('plan-specialty-filter'));
-    fireEvent.click(await screen.findByRole('option', { name: 'MTBF' }));
+    fireEvent.click(await screen.findByTestId('plan-specialty-tab-mtbf'));
 
     // 筛选生效后的第二页：页大小 200 + 偏移 200 + 原样透传的 specialty_key
     await waitFor(() =>
@@ -266,10 +264,10 @@ describe('PlanListPage grouping', () => {
     expect(mocks.listPlans).toHaveBeenCalledWith(0, 200, undefined, undefined);
     expect(mocks.listPlans).toHaveBeenCalledWith(200, 200, undefined, undefined);
 
-    // label 与数值在卡片内是兄弟节点，故定位到 KPI 栅格再断言（不是 label 的直接父级）
-    const kpiGrid = screen.getByText('Plan 总数').closest('div.grid');
-    expect(kpiGrid).not.toBeNull();
-    expect(within(kpiGrid as HTMLElement).getByText('260')).toBeInTheDocument();
+    // label 与数值在卡片内是兄弟节点，定位到「Plan 总数」卡片断言（全无 project_key 时通用方案也为 260）
+    const totalCard = screen.getByText('Plan 总数').closest('div.rounded-xl');
+    expect(totalCard).not.toBeNull();
+    expect(within(totalCard as HTMLElement).getByText('260')).toBeInTheDocument();
   });
 
   it('opens template picker dialog, filters by specialty, and navigates with ?template= (#4182)', async () => {
@@ -368,6 +366,166 @@ describe('PlanListPage grouping', () => {
 
     fireEvent.click(screen.getByTestId('plan-list-tab-plans'));
     expect(await screen.findByText('MTBF-NIGHTLY')).toBeInTheDocument();
+    expect(screen.queryByTestId('embedded-test-suites')).not.toBeInTheDocument();
+  });
+
+  it('B19 W2-U3: 展示 8 专项 Tab、专项契约摘要卡与基于默认模板新建入口', async () => {
+    mocks.listSpecialties.mockResolvedValue([
+      {
+        key: 'monkey',
+        display_name: 'MONKEY',
+        sort_order: 3,
+        contract: {
+          offline_expected: false,
+          default_abnormal_offline_seconds: 1800,
+          requires_standard_presteps: true,
+          default_template: 'monkey',
+          standard_presteps: [
+            {
+              stage: 'init',
+              script_name: 'check_device',
+              recommended_min_version: '1.0.2',
+              default_timeout_seconds: 180,
+              default_retry: 1,
+              default_params: {},
+            },
+            {
+              stage: 'init',
+              script_name: 'log_prepare',
+              recommended_min_version: '1.2.0',
+              default_timeout_seconds: 120,
+              default_retry: 1,
+              default_params: {},
+            },
+          ],
+        },
+      },
+      {
+        key: 'aging-ddr',
+        display_name: 'Aging DDR',
+        sort_order: 6,
+        contract: {
+          offline_expected: true,
+          default_abnormal_offline_seconds: 0,
+          requires_standard_presteps: true,
+          default_template: 'aging_ddr',
+          standard_presteps: [],
+        },
+      },
+      {
+        key: 'ops',
+        display_name: '运维',
+        sort_order: 10,
+        contract: {
+          offline_expected: false,
+          default_abnormal_offline_seconds: 1800,
+          requires_standard_presteps: false,
+          default_template: null,
+          standard_presteps: [],
+        },
+      },
+    ]);
+    mocks.listPlans.mockResolvedValue([]);
+
+    renderPage('/orchestration/plans?specialty=monkey');
+
+    const summary = await screen.findByTestId('plan-specialty-summary');
+    expect(summary).toHaveTextContent('MONKEY');
+    expect(summary).toHaveTextContent('异常离线默认阈值 30 分钟（1800s）');
+    expect(summary).toHaveTextContent('check_device ≥1.0.2');
+    expect(summary).toHaveTextContent('log_prepare ≥1.2.0');
+
+    fireEvent.click(screen.getByTestId('specialty-default-template-btn'));
+    expect(mocks.navigate).toHaveBeenCalledWith('/orchestration/plans/new?template=monkey', {
+      state: { from: '/orchestration/plans?specialty=monkey' },
+    });
+
+    // 切到预期离线专项 aging-ddr，验证离线策略文案变化
+    fireEvent.click(screen.getByTestId('plan-specialty-tab-aging-ddr'));
+    await waitFor(() =>
+      expect(screen.getByTestId('plan-specialty-summary')).toHaveTextContent('允许预期离线（重启 / 关机 / 刷机态不计异常离线）'),
+    );
+
+    // 切到 ops（无默认模板），不展示「基于默认模板新建」按钮
+    fireEvent.click(screen.getByTestId('plan-specialty-tab-ops'));
+    await waitFor(() =>
+      expect(screen.getByTestId('plan-specialty-summary')).toHaveTextContent('无强制稳定性标准前置要求'),
+    );
+    expect(screen.queryByTestId('specialty-default-template-btn')).not.toBeInTheDocument();
+  });
+
+  it('B19 W2-U3: 区分通用方案与项目专属方案分层、支持范围切换并展示 contract_warnings 徽章', async () => {
+    mocks.listPlans.mockResolvedValue([
+      {
+        id: 101,
+        name: 'Monkey 通用基准',
+        steps: [],
+        project_key: null,
+        specialty_key: 'monkey',
+        contract_warnings: [
+          {
+            code: 'missing_standard_prestep',
+            severity: 'warning',
+            script_name: 'log_prepare',
+            stage: 'init',
+            recommended_min_version: '1.2.0',
+            message: '建议在 init 阶段配置标准前置步骤 log_prepare',
+          },
+        ],
+        created_at: '2026-08-26T00:00:00Z',
+        updated_at: '2026-08-26T00:00:00Z',
+      },
+      {
+        id: 102,
+        name: 'P525 Monkey 专项',
+        steps: [],
+        project_key: 'P525',
+        specialty_key: 'monkey',
+        contract_warnings: [],
+        created_at: '2026-08-26T00:00:00Z',
+        updated_at: '2026-08-26T00:00:00Z',
+      },
+    ]);
+
+    renderPage();
+
+    const genericLayer = await screen.findByTestId('plan-layer-generic');
+    expect(within(genericLayer).getByText('Monkey 通用基准')).toBeInTheDocument();
+    expect(within(genericLayer).getByTestId('plan-warnings-badge-101')).toHaveTextContent('前置待补齐 (1)');
+
+    const projectLayer = screen.getByTestId('plan-layer-project');
+    expect(within(projectLayer).getByText('P525 Monkey 专项')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-warnings-badge-102')).not.toBeInTheDocument();
+
+    // 切至「仅通用方案」
+    fireEvent.click(screen.getByTestId('plan-scope-generic'));
+    expect(screen.getByTestId('plan-layer-generic')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-layer-project')).not.toBeInTheDocument();
+
+    // 切至「仅项目专属」
+    fireEvent.click(screen.getByTestId('plan-scope-project'));
+    expect(screen.queryByTestId('plan-layer-generic')).not.toBeInTheDocument();
+    expect(screen.getByTestId('plan-layer-project')).toBeInTheDocument();
+  });
+
+  it('B19 W2-U3: 从 MTBF 用例套件切往其他专项时自动退出套件子页签', async () => {
+    mocks.listSuites.mockResolvedValue([]);
+    mocks.listPlans.mockResolvedValue([
+      {
+        id: 201,
+        name: 'MONKEY-PLAN',
+        steps: [],
+        specialty_key: 'monkey',
+        created_at: '2026-08-26T00:00:00Z',
+        updated_at: '2026-08-26T00:00:00Z',
+      },
+    ]);
+
+    renderPage('/orchestration/plans?specialty=mtbf&tab=suites');
+    expect(await screen.findByTestId('embedded-test-suites')).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByTestId('plan-specialty-tab-monkey'));
+    expect(await screen.findByText('MONKEY-PLAN')).toBeInTheDocument();
     expect(screen.queryByTestId('embedded-test-suites')).not.toBeInTheDocument();
   });
 });
