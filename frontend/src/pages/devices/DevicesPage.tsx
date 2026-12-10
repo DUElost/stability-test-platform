@@ -484,6 +484,28 @@ export default function DevicesPage() {
     setCrossPagePreviewEntry(null);
   };
 
+  // B19 W2-U2：单项目筛选态或已选当页设备同属单一项目时透传 `?project=`，混项目/未归属不编造
+  const launchProjectKey = useMemo(() => {
+    if (effectiveProjectKey) return effectiveProjectKey;
+    if (isCrossPageMode || selectedPageDevices.length === 0) return undefined;
+    const hasUnassigned = selectedPageDevices.some((device) => !device.project_key?.trim());
+    if (hasUnassigned) return undefined;
+    const projectKeys = new Set(
+      selectedPageDevices.map((device) => device.project_key!.trim()),
+    );
+    return projectKeys.size === 1 ? Array.from(projectKeys)[0] : undefined;
+  }, [effectiveProjectKey, isCrossPageMode, selectedPageDevices]);
+
+  const handleLaunchTest = () => {
+    if (effectiveSelectedIds.length === 0 || crossPagePreview?.exceeds_limit) return;
+    const params = new URLSearchParams();
+    params.set('devices', effectiveSelectedIds.join(','));
+    if (launchProjectKey) {
+      params.set('project', launchProjectKey);
+    }
+    navigate(`/execution/plan-execute?${params.toString()}`);
+  };
+
   // 契约 §3.4 规则 1：跨页全选调用独立 selection-preview 冻结匹配 ID 与影响摘要（带筛选代次校验防旧回包覆盖）
   const handleSelectAllFiltered = async () => {
     const requestSeq = ++previewRequestSeqRef.current;
@@ -1139,6 +1161,8 @@ export default function DevicesPage() {
         canRetire={isAdmin}
         retirePending={retireMutation.isPending}
         exportPending={readOnlyExportPending}
+        launchTestDisabled={effectiveSelectedIds.length === 0}
+        onLaunchTest={handleLaunchTest}
         onSelectAllFiltered={() => void handleSelectAllFiltered()}
         onEditTags={() => setIsTagDialogOpen(true)}
         onAssignProject={() => setIsAssignDialogOpen(true)}

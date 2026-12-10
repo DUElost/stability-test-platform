@@ -242,7 +242,7 @@ describe('DeviceBulkActionBar', () => {
     expect(onSilenceOff).toHaveBeenCalledOnce();
   });
 
-  it('renders bulk USB-Net enable/disable buttons and invokes callbacks', async () => {
+  it('renders bulk USB-Net enable/disable items inside more menu and invokes callbacks', async () => {
     const user = userEvent.setup();
     const onEnable = vi.fn();
     const onDisable = vi.fn();
@@ -257,14 +257,82 @@ describe('DeviceBulkActionBar', () => {
         {...handlers}
       />,
     );
+    await user.click(screen.getByTestId('device-bulk-more'));
     const enableBtn = screen.getByTestId('device-bulk-usbnet-enable');
     const disableBtn = screen.getByTestId('device-bulk-usbnet-disable');
     expect(enableBtn).toHaveTextContent('开启 USB 供网');
     expect(disableBtn).toHaveTextContent('关闭 USB 供网');
     await user.click(enableBtn);
-    await user.click(disableBtn);
+    await user.click(screen.getByTestId('device-bulk-more'));
+    await user.click(screen.getByTestId('device-bulk-usbnet-disable'));
     expect(onEnable).toHaveBeenCalledOnce();
     expect(onDisable).toHaveBeenCalledOnce();
+  });
+
+  it('B19 W2-U2: 主区平铺按钮严格 ≤ 4 个，且普通用户可点击「发起测试」，超写上限时禁用', async () => {
+    const user = userEvent.setup();
+    const onLaunchTest = vi.fn();
+    const { rerender } = render(
+      <DeviceBulkActionBar
+        selectedCount={3}
+        filteredCount={10}
+        selectedFilteredCount={3}
+        canEditTags
+        canAssignProject
+        canUsbNet
+        canSwipeTrail
+        canSkipOobe
+        canShutdown
+        canSilence
+        canRetire
+        onLaunchTest={onLaunchTest}
+        {...handlers}
+      />,
+    );
+
+    const primaryContainer = screen.getByTestId('device-bulk-primary-actions');
+    const flatActionButtons = Array.from(primaryContainer.querySelectorAll('button')).filter(
+      (btn) => btn.getAttribute('data-testid') !== 'device-bulk-more',
+    );
+    expect(flatActionButtons.length).toBeLessThanOrEqual(4);
+    expect(flatActionButtons.map((b) => b.getAttribute('data-testid'))).toEqual([
+      'device-bulk-launch-test',
+      'device-bulk-tags',
+      'device-bulk-assign-project',
+      'device-bulk-export',
+    ]);
+
+    // 普通用户（非 admin）同样可点击发起测试
+    rerender(
+      <DeviceBulkActionBar
+        selectedCount={2}
+        filteredCount={10}
+        selectedFilteredCount={2}
+        canEditTags={false}
+        canAssignProject={false}
+        onLaunchTest={onLaunchTest}
+        {...handlers}
+      />,
+    );
+    const launchBtn = screen.getByTestId('device-bulk-launch-test');
+    expect(launchBtn).not.toBeDisabled();
+    await user.click(launchBtn);
+    expect(onLaunchTest).toHaveBeenCalledOnce();
+
+    // 跨页超出单次写上限时禁用发起测试
+    rerender(
+      <DeviceBulkActionBar
+        selectedCount={600}
+        filteredCount={600}
+        selectedFilteredCount={600}
+        selectionScope="all_filtered"
+        writeLimitExceeded
+        writeMaxAllowed={500}
+        onLaunchTest={onLaunchTest}
+        {...handlers}
+      />,
+    );
+    expect(screen.getByTestId('device-bulk-launch-test')).toBeDisabled();
   });
 
 });

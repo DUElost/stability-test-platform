@@ -130,18 +130,18 @@
 
 | 域 | 代表 Accepted ADR | 本表覆盖状态 |
 |---|---|---|
-| 控制面 / 执行分层 | 0001, 0006, 0014, 0016, 0017, 0018, 0054 | 已填关键行（ADR-0054 契约包边界 = §5.2 的 `agent-cp-contracts`）；其余见 TBD |
-| 状态机 / 租约 / 调度 | 0003, 0019, 0022, 0026, 0027, 0048, 0061, 0065 | 已填关键行（ADR-0061 设备归还 = §5.2 的 `device-return`；ADR-0065 统一收尾过渡态与临界区有界保护 = §5.2 的 `finishing-guard`） |
+| 控制面 / 执行分层 | 0001, 0006, 0014, 0016, 0017, 0018, 0054, 0073, 0074, 0075 | 已填关键行（ADR-0054/0075 跨语言契约 = `agent-cp-contracts`；ADR-0073 V2 六阶段 = `pipeline-action-model`；ADR-0074 控制面单异步池与 NATS = `control-plane-split`） |
+| 状态机 / 租约 / 调度 | 0003, 0019, 0022, 0026, 0027, 0048, 0061, 0065, 0073, 0074 | 已填关键行（ADR-0061 设备归还 = §5.2 的 `device-return`；ADR-0065 统一收尾过渡态与临界区有界保护 = §5.2 的 `finishing-guard`） |
 | Plan / 脚本 / 工具接入 | 0020, 0021, 0023, 0033, 0060, 0039→Proposed 不强制 | 已填 X1 相关 + flash；**不可变契约范围**此前无 owner（0020 正文 0 命中「不可变」）→ 本轮补 `script-version-immutability` |
-| 日志 / 存储 / merge | 0025, 0028, 0032 + design 契约；全链地图 [`2026-device-log-chain-contract.md`](./2026-device-log-chain-contract.md) | 已填 X2/X3；Contract = 路由入口 |
-| 后处理 / Jira | 0012 | 已填（深嵌口径见 §3） |
+| 日志 / 存储 / merge | 0025, 0028, 0032, 0062, 0076 + design 契约；全链地图 [`2026-device-log-chain-contract.md`](./2026-device-log-chain-contract.md) | 已填 X2/X3 + V2 零挂载对象存储（ADR-0076 归 `center-storage-model`）；Contract = 路由入口 |
+| 后处理 / Jira | 0012, 0077 | 已填（深嵌口径见 §3；V2 双平台统一交付引擎归 ADR-0077） |
 | 会话 / 安全 | 0024 | 已填 |
-| 主机身份 / 提权 / 退役 / 安装 | 0035, 0037, 0038, 0040, 0044, 0071 | 已填关键行（ADR-0071 在 `network-supply` / `host-privilege-wrapper` 增补主机能力前置收敛与全入口窗口互斥锚） |
+| 主机身份 / 提权 / 退役 / 安装 | 0035, 0037, 0038, 0040, 0044, 0071, 0075 | 已填关键行（ADR-0071 在 `network-supply` / `host-privilege-wrapper` 增补主机能力前置收敛与全入口窗口互斥锚；ADR-0075 补 V2 Go Agent 提权与自更新） |
 | 可观测 / 通知 | 0011, 0036 | 已填关键行 |
 | 项目 / 套件 / AI | 0029, 0030, 0031, 0067, 0072 | 已填（ADR-0067 v1.1 项目级日志预设与五层参数合并序、ADR-0072 v1.0 专项分类注册表与软契约 = §5.2 `project-taxonomy` 增补锚） |
 | 配置 / 词表 / 站点 | 0042, 0045, 0041 | 已填 |
 | 多 Harness 执行 | 0034, 0058；细则 `execution-contract` | 已填 |
-| Schema / 审计 / 前端扩展 | 0008, 0015, 0013 | 0008/0015 已填；0013 见 TBD 触发 |
+| Schema / 审计 / 前端扩展 | 0008, 0015, 0013, 0078 | 0008/0015/0078 已填实锚（`frontend-feature-expansion` 由 TBD 升格至 ADR-0078） |
 | 网络供给 / 资源池 | 0066, 0071 | 已填（ADR-0066 + ADR-0071 统一主机能力前置与 DB 即时准入锚定 §5.2 `network-supply`） |
 
 > **不是**全量名词 Inventory：只登记「会影响架构决策或已出现双标风险」的概念/关系。其余 Accepted ADR 以矩阵 **TBD** 占位，增补纪律见 §7。
@@ -152,9 +152,9 @@
 
 | key | kind | 一句话 | owner_anchor | 复议触发器 |
 |---|---|---|---|---|
-| `control-plane-split` | concept | 控制面 vs Agent 执行面分层 | `docs/adr/ADR-0001-control-plane-and-agent-architecture.md :: ## 决策` | 合并两面或改职责边界 |
-| `agent-cp-contracts` | concept | Agent/控制面共享定义的唯一归属（`backend/agent/contracts/` 契约包）；C3 单向边界（控制面只准 import 契约包，基线已清零） | `docs/adr/ADR-0054-agent-control-plane-shared-contracts.md :: ### D1 归属：\`backend/agent/contracts/\` 是双方共享定义的唯一归属` | ADR-0054 §7 三条：出现需独立演进的共享定义（重议备选 C）／契约新增第三方依赖（逐条评估）／`contracts/` 出现运行逻辑（D2 被突破） |
-| `pipeline-action-model` | concept | Pipeline / `script:` action 唯一执行模型 | `docs/adr/ADR-0014-pipeline-execution-engine.md :: ### 执行模型` | 恢复 `shell:` 等旁路 |
+| `control-plane-split` | concept | 控制面 vs Agent 执行面分层与 V2 控制面 `PG + NATS JetStream` 单异步池收敛 | `docs/adr/ADR-0001-control-plane-and-agent-architecture.md :: ## 决策`；V2 控制面宪章 `docs/adr/ADR-0074-v2-control-plane-async-nats-jetstream.md :: ## 2. 决策` | 合并两面、回退双连接池或改职责边界 |
+| `agent-cp-contracts` | concept | Agent/控制面共享定义（V1 `backend/agent/contracts/` 与 V2 唯一 Protobuf 契约 `contracts/proto/agent_v2.proto`、Go Agent 托管与自更新） | `docs/adr/ADR-0054-agent-control-plane-shared-contracts.md :: ### D1 归属：\`backend/agent/contracts/\` 是双方共享定义的唯一归属`；V2 Go Agent 与 Protobuf 契约 `docs/adr/ADR-0075-v2-go-agent-and-privilege-runtime.md :: ## 2. 决策` | ADR-0054 §7 三条或跨语言 Protobuf 契约出现旁路漂移 |
+| `pipeline-action-model` | concept | Pipeline 执行模型（V1 `script:` 与 V2 原生六阶段状态机、`builtin:*`/`script:*` 双形态及分级 `force` 中止） | `docs/adr/ADR-0014-pipeline-execution-engine.md :: ### 执行模型`；V2 六阶段宪章 `docs/adr/ADR-0073-v2-six-stage-workflow-and-execution-model.md :: ## 2. 决策` | 恢复 `shell:` 等旁路或回退三段混装 |
 | `device-lease` | concept | Device Lease / fencing / 容量 | `docs/adr/ADR-0019-android-device-lease-and-capacity-scheduling.md :: ### 1. Device Lease 模型` | 改租约粒度或锁模型 |
 | `plan-run-scaling` | concept | PlanRun 准入队列与四层调度不变量 | `docs/adr/ADR-0026-plan-execution-scaling.md :: ### 2. 四条不可破坏的不变量` | 破坏 QUEUED/permit 不变量 |
 | `run-terminal-semantics` | concept | 执行终态语义（v1.1 三态：完成不判红、有失败=黄、abort=红） | `docs/adr/ADR-0048-execution-status-semantics-v2.md :: ### D1 终态语义：完成不判红，abort 才红（v1.1 三态，owner 确认）` | 重新引入阈值轴/设备失败判红 |
@@ -169,13 +169,13 @@
 | `dle-record` | concept | 设备日志事件终态台账 | `docs/adr/ADR-0028-device-log-event-and-continuous-upload.md :: 唯一权威记录` | 改唯一记录主张 |
 | `log-signal-stream` | concept | 异常事件权威流 | `docs/adr/ADR-0018-infrastructure-layer-framework-adoption.md :: \`log_signal\` 是异常事件权威流` | 旁路上报 |
 | `dedup-pipeline-behavior` | concept | 并列 dedup/merge 行为与分区 | `docs/adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md :: ### D1：两条并列流水线，禁止交叉混用` | 混流水线 |
-| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（2026-11-02 由 ADR-0053 改归 ADR-0062；2026-11-04 v1.1：问题归并规则归扫描工具，平台只读工具输出；2026-11-16 v1.2：以登记的 MTK 日志证据、统计和缺口为交付出口，既有报表消费按分区限定；2026-11-23 v2.0 Accepted：UNISOC 并入 `DEDUP_FIRST`、中心挂载强门控与阶段 D 退出 `CURRENT`，按 §9.2 分阶段激活；2026-11-30 v2.1：UNISOC `CURRENT` 控制面 merge 废止 MTK `-merge_files_list`、改走 Scan-Result-GT（D6A，与 ADR-0032 v1.2 D11 同一裁决）） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）` | 修改上送选择、代表证据或留存边界；B8 阶段二切换上传或 §9.2 各阶段激活后同步现态契约 |
+| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（V1 归 ADR-0062 v2.2；V2 全网零挂载、15.4 单节点 MinIO 与单轨实时日志漏斗归 ADR-0076 v1.0） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）`；V2 零挂载对象存储与日志漏斗 `docs/adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel.md :: ## 2. 决策` | 修改上送选择、代表证据或留存边界；竖切 3 退役 `CURRENT` 与全网挂载后撤除 ADR-0062 过渡锚 |
 | `log-chain-map` | concept | 日志域全链**地图/路由入口**（Ownership Authority only；**非**第五内容权威） | `docs/design/2026-device-log-chain-contract.md :: ## 3. 阶段 owner 表（四层 + 后半段）` | 把 Contract 升格为内容宪法；与四层 ADR 抢定义权 |
 | `R-merge-locus` | relation | `Merge ─executed_at→ 控制面实例` | `docs/adr/ADR-0027-control-plane-horizontal-scaling.md :: 7. **merge（\`run_merge_sync\`）为实例绑定操作**` | B1/B2/多实例互斥 |
 | `R-merge-consumes-log` | relation | `Merge ─consumes→ scan/日志产物` | `docs/design/2026-scan-upload-merge-contract.md :: ## 控制面 merge` | 改输入集 |
 | `R-tool-hosted-by-tier` | relation | `工具实现 ─hosted_by→ Tier` | `docs/adr/ADR-0033-tool-kit-ecosystem-integration.md :: ### D1：确立严格的三层工具宿主分类与生命周期隔离` | 新宿主层 |
 | `flash-tool` | concept | 刷机工具族（0033 D1 已补登记） | `docs/adr/ADR-0033-tool-kit-ecosystem-integration.md :: 刷机补登记（v1.3 / #2546）`；提权 `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: D5 flash 链运行时提权收敛`；USB 切电刷机（v1.0 / #3892）`docs/adr/ADR-0063-vbus-cycle-flash-without-adb.md :: ## 2. 决策`；主机固件本地缓存与全局传输限流（v1.0 / #4076）`docs/adr/ADR-0064-host-firmware-cache-and-transfer-pacing.md :: ## 2. 决策`；刷机前置收敛收编与共享契约探针（v1.0）`docs/adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md :: ### 5. 心跳能力探针、`/hosts` 能力矩阵投影与统一前端承接` | 新刷机二进制入仓；再改 Tier |
-| `jira-post-completion` | concept | 后处理/Jira **平台核心闭环**（深嵌） | `docs/adr/ADR-0012-post-completion-pipeline-jira-automation.md :: 第 1 层（✅ 已实现）` | 第 2–3 层；客户方言回渗主干 |
+| `jira-post-completion` | concept | 后处理/Jira **平台核心闭环**（深嵌；V2 根任务树三维结束投影与 MTK/UNISOC 双平台统一交付引擎归 ADR-0077） | `docs/adr/ADR-0012-post-completion-pipeline-jira-automation.md :: 第 1 层（✅ 已实现）`；V2 根树与双平台交付 `docs/adr/ADR-0077-v2-root-tree-finalization-and-jira-delivery.md :: ## 2. 决策` | 第 2–3 层；客户方言回渗主干；或破坏按 Build 隔离导出 |
 | `session-cookie-csrf` | concept | Web 会话 / CSRF / refresh 吊销 | `docs/adr/ADR-0024-browser-session-security-hardening.md :: ## 决策` | 改 Secure/SameSite 边界 |
 | `host-privilege-wrapper` | concept | Agent 主机单一提权入口 | `docs/adr/ADR-0037-agent-host-privilege-boundary.md :: ## 2. 决策`；热更新集成授权管理通道与受控配置回退（v1.0）`docs/adr/ADR-0071-usb-net-host-prerequisites-on-hot-update.md :: ### 3. 逐 `Agent host` 策略权威源、授权边界与禁用即时准入阻断` | 宽 sudoers 回流 |
 | `host-retirement` | concept | 主机退役终态语义 | `docs/adr/ADR-0038-host-retirement-semantics.md :: ## 2. 决策` | DELETE 与 retire 再混 |
@@ -193,7 +193,7 @@
 | `schema-alembic-only` | concept | Schema 迁移唯一路径 | `docs/adr/ADR-0008-schema-migration-governance-alembic-only.md :: ## 决策` | 旁路迁移 |
 | `audit-log` | concept | 审计日志数据模型 | `docs/adr/ADR-0015-audit-log-system.md :: ### 数据模型` | 与 Y2 词表冲突时复核 |
 | `site-delivery` | concept | 独立站点交付与隔离边界 | `docs/adr/ADR-0041-independent-site-delivery-and-management.md :: ### D1. 以独立站点作为运行与故障隔离边界` | 多站倒逼工具入仓 |
-| `frontend-feature-expansion` | concept | 前端功能模块扩展（任务实例/问题/环境） | TBD → `docs/adr/ADR-0013-frontend-feature-expansion.md`（触碰前端 IA/模块边界时补锚；本轮不扩前端 Inventory） | 触碰 0013 或前端 IA 大改 |
+| `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流及六阶段工作台 | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架或绕过 ADR-0024 鉴权 |
 
 ---
 
@@ -285,6 +285,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-10 | **V2 宪章 ADR-0073–0078 全量入表（Accepted v1.0，Owner 2026-12-09 裁决授权）**：增补六阶段工作流（`ADR-0073` → `pipeline-action-model`）、控制面 `PG + NATS JetStream` 单异步池（`ADR-0074` → `control-plane-split`）、Go Agent/提权器与 Protobuf 跨语言契约（`ADR-0075` → `agent-cp-contracts`）、全网零挂载 15.4 MinIO 与单轨实时日志漏斗（`ADR-0076` → `center-storage-model`）、根任务树三维结束投影与双平台统一 JIRA 交付（`ADR-0077` → `jira-post-completion`）、OpenAPI 自动生成前端类型与原生 WS/SSE 六阶段工作台（`ADR-0078` → `frontend-feature-expansion`，该行由 `TBD` 正式升格实锚） |
 | 2026-12-08 | **ADR-0029 升至 v2.7（`project-taxonomy`）：归属增加 PRODUCT 维度**：`project_model` 回补 `match_type`（MODEL/PRODUCT），归属改为「先按 `device.product` 命中活跃 PRODUCT 成员行、miss 再按 `device.model` 命中 MODEL 行」；`uq_project_model_active` 按 `(match_type, lower(match_value))` 分键；全部归属读路径归口 `backend/services/project_attribution.py` 共享内核。首例：MLD-LX3-Movi / MLD-LX3-Entel → 新项目 V552SA（2026-12-07 Movi vbus 刷机战役派生需求，Agent Note `docs/notes/feature/2026-12-08-project-product-attribution.md`）。§5.2 `project-taxonomy` 行同步 v2.7 |
 | 2026-12-07 | **ADR-0071 入表（Accepted v1.0，归属域 `network-supply`，协同 `host-privilege-wrapper` / `flash-tool`）**：经 PR #4381 独立复核通过（`93ca05471`）并由 Owner 同日裁决接受；§5.1「主机身份 / 提权 / 退役 / 安装」与「网络供给 / 资源池」补 `0071`，§5.2 `network-supply`、`host-privilege-wrapper` 与 `flash-tool` 行补 ADR-0071 实锚（按 ADR-0058 拆批待实施） |
 | 2026-12-07 | **ADR-0072 入表（Accepted v1.0）与 ADR-0067 升至 Accepted v1.1（`project-taxonomy`，#4388 B16 W1-U1）**：经 PR `#4389` 第 2 轮权威独立复核（`83308b549`）与 R1 选项 a 增量闭合（`89e579c3a`）通过，Owner 同日裁决接受全文；§5.1「项目 / 套件 / AI」补 `0072`，§5.2 `project-taxonomy` 行补 ADR-0072 `## 2. 决策` 实锚并登记 ADR-0067 v1.1（通用 `Plan(project_id IS NULL)` 于 100% 有效设备单归属 `USER+ACTIVE` 项目时自动派生 `log_profile`、单次归属读快照与 R1 选项 a 报表归因对齐、`Plan → TestProject` `FOR SHARE` 锁序、`stp-l1-v3:` 协议升级），`plan-param-projection` 行同步注记 `stp-l1-v3:`（S15②/③/⑤） |
