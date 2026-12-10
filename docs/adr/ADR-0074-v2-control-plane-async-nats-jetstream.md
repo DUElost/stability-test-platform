@@ -63,10 +63,10 @@ Owner 于 2026-12-09 裁定 V2 控制面收束为 **`PostgreSQL + NATS JetStream
 2. V2 准入器必须仅从 NATS KV `host_capabilities` 与 PG 异步事务中核验主机就绪态；遇到缺包/版本落后主机时，准入器必须发布异步同步指令事件并按 ADR-0026 不变量 ④ 将 `PlanRun` 写回 `QUEUED`（附显式 `queue_blockers` 与退避时间），单次准入尝试必须施加有界墙钟上限（默认 ≤15s）。
 3. 阶段 B 落单事务必须继续保持 `Host` → `Device` 稳定行锁序，在单次短异步事务内完成设备复核、租约签发与作业物化。
 
-### D5 单调 `Execution Epoch` 与有界 `Resume` 恢复语义
+### D5 单调 `Execution Epoch`、有界 `Resume` 恢复与全链路防旧代次污染
 
-1. 每次作业派发与受控恢复必须携带严格递增的 `execution_epoch` 与 `lease_fencing_token`（ADR-0019）；控制面与 Agent 必须直接拒绝任何 `epoch` 落后于当前租约代次的心跳、状态上报或续跑指令（根治同实例双 worker 自毁 `#4253`）。
-2. 传输层瞬时抖动（如 503 或 NATS 重连）必须通过客户端指数退避与 NATS JetStream 确认重投消化，不得触发无界 `UNKNOWN ↔ RESUME` 状态翻转；超过有界恢复预算的失联作业必须确定性收敛至终态并走 ADR-0073 D5 归还链路（根治 `#4278`）。
+1. 每次作业派发与受控恢复必须携带严格递增的 `execution_epoch` 与 `lease_fencing_token`（ADR-0019）；所有有状态作业消息（含 `StageDispatchCommand`、`LaunchReceipt`、`StageProgressEvent`、`AbortCommand`、`JobCompletionReport`/`JobCompletionAck`、`CollectorHealthReport`、`LogOccurrenceSummary`、`RepresentativeUploadGrant`/`RepresentativeUploadReceipt`）必须强制携带 `(execution_epoch, lease_fencing_token)`，控制面与 Agent 必须直接拒绝或丢弃任何代次落后于当前租约代次的迟到重投消息（根治同实例双 worker 自毁 `#4253` 与旧采集器健康/日志污染当前收敛态）。
+2. 传输层瞬时抖动（如 503 或 NATS 重连）必须通过客户端本地 Outbox、指数退避与 NATS JetStream 确认重投消化，不得触发无界 `UNKNOWN ↔ RESUME` 状态翻转；作业进入围栏态 `UNKNOWN` 后，Agent 必须先经 `JobResumeRequest` / `JobResumeResponse` 完成代次提升与租约续签恢复为 `RUNNING`，**不得**由 `UNKNOWN` 直接上报 `COMPLETED`（继承 `07-execution-protocol.md` §1）；超过有界恢复预算的失联作业必须确定性收敛至 `FAILED` 并走 ADR-0073 D5 归还链路（根治 `#4278`）。
 
 ---
 

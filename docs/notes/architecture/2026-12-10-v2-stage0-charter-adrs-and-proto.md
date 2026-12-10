@@ -14,10 +14,11 @@ Class: architecture
    - 同步更新 `docs/adr/README.md`（主表 + 新增 `M8` 看板行）、`docs/DOC-MAP.md`、`docs/design/2026-semantic-ownership.md`（6 条实锚入表，且 `frontend-feature-expansion` 由 `TBD` 升格为 `ADR-0078` 实锚）；
    - 按 Owner 授权修订 `AGENTS.md` 硬不变量（保持 79 行 / 7.2 KB 在 S6 预算内）并同步更新 `tools/dev/check_governance_surface.py` 的 S11 锚点与双向自测样例；
    - 在 `docs/governance/transitions.json` 登记 4 条有界 Strangler-Fig 过渡台账（`v2-dual-db-pool-shrink`、`v2-nats-redis-coexistence`、`v2-ws-socketio-coexistence`、`v2-openapi-handwritten-types-bridge`），每条显式绑定退出 ADR 锚与到期日。
-3. **跨语言 Protobuf 契约与漂移守卫**：
+3. **跨语言 Protobuf 契约与字段级漂移守卫（含 R1 独立复核全量收口）**：
    - 新增唯一 Wire 契约源 `contracts/proto/agent_v2.proto`（含 `buf.yaml`、`buf.gen.yaml`）与自动生成的 Python 绑定 `backend/core/proto_v2/`（位于 `core` 层，遵循 `.importlinter` C1/C4）；
+   - 按 R1 复核补齐作业唯一终态契约（`JobCompletionReport` / `JobCompletionAck`）、`UNKNOWN → RUNNING` 围栏恢复握手（`JobResumeRequest` / `JobResumeResponse`）、与 `device_return.py` 1:1 对齐的 6 值逐专项解除结果（`DisarmResultStatus` + `FamilyDisarmResult`）、全量有状态采集/日志/上传消息的 `(execution_epoch, lease_fencing_token, stream_seq)` 强制字段与日志流完成水线，以及 `ADR-0073` 义务族补齐 `mtbf` 和 `ADR-0076` 显式写入 I4 原件保护护栏；
    - 在 `backend/requirements.txt` 引入 `protobuf>=5.29.0,<6.0` 并经 `scripts/ci/regenerate-lock.sh` 同步两份 `.lock` 文件；
-   - 新增 `tools/dev/gen_proto_v2.py`（支持无外部二进制依赖的 SHA256 + 描述符校验，并在本机存在 `protoc`/`grpc_tools.protoc` 时做逐字节重编译比对），接入 `scripts/run_gates.py` 的 `proto-drift` 门禁及 `backend/tests/test_proto_v2_contract.py` 序列化往返单测。
+   - 升级 `tools/dev/gen_proto_v2.py`：修复缺失父包 `google` 时 `find_spec` 崩溃缺陷，内置纯标准库二进制 `FileDescriptorProto` 解码器与 `.pyi` AST 字段级比对（即使无 `protoc` 且伪造 `_manifest.py` 摘要也能 100% 检出字段 Wire 类型/编号/枚举/注解漂移），接入 `scripts/run_gates.py`、`GATE_TO_CI_ANCHOR` 与 `.github/workflows/ci.yml` `lint` job，并在 `backend/tests/test_proto_v2_contract.py` 补充真实字段变异回归测试。
 
 ## Alternatives
 

@@ -48,14 +48,15 @@ Owner 于 2026-12-09 拍板在 **15.4 存储机本机部署单节点 MinIO** 并
 
 1. V2 执行引擎必须在「阶段 2 测试前置完成 → 阶段 3 测试启动点火前」才启动 4B 日志采集器，并在此刻强制冻结设备既有日志目录基线水线（仅采集水线之后的新增异常事件，根治 `#3936`/`#4033`/`#4078`）。
 2. 平台必须废除 `DeviceLogWatcher` 拉取文件支路，确立每平台（MTK / UNISOC）唯一 Reconciler 单采集者模型；`inotifyd`（若启用）仅可以作为零 I/O 唤醒信号，不得拷贝或命名事件目录（根治 `#3898`/`#3789`）。
-3. 端侧采集器必须持续上报显性 `collector_health`（含 `ok / permission_denied / storage_full / tool_missing` 与最近成功时间），任何拉取或权限失败必须立即显性告警，不得静默吞错致盲（根治 `#3786`）。
-4. 全量原始日志必须首先落在 Agent 本地 HDD 缓冲并按空间水位与保留期（默认 `N` 天）自动回收，不阻塞设备释放。
+3. 端侧采集器必须持续上报显性 `CollectorHealthReport`（必须携带 `execution_epoch`、`lease_fencing_token`、`stream_seq` 与 `ok / permission_denied / storage_full / tool_missing / error` 状态），任何拉取或权限失败必须立即显性告警，不得静默吞错致盲（根治 `#3786`）；控制面必须拒绝任何旧 `execution_epoch` 的迟到健康上报，防止历史采集器消息污染当前作业收敛判断。
+4. **本地原件保护护栏（完整继承 ADR-0062 I4）**：全量原始异常目录必须首先落在 Agent 本地 HDD 缓冲；在「对应代表归档经 15.4 MinIO `stat_object` 与 `SHA256` 核验确认落盘，或对应发生已确认归并至已核验代表且保留期 `N` 天到期」之前，5C 清理与本地回收协程**不得**删除本地原件目录。
 
-### D3 实时摘要流 + PG 原生去重 + 仅传每问题 1 份代表
+### D3 实时摘要流、日志流完成水线、PG 原生去重与代表直传
 
-1. Agent 端本地完成异常拉取与扫描解析后，必须经 NATS JetStream（`STP_EVENTS`）向控制面实时推送 ~2 KB 的结构化 `LogOccurrenceSummary`（必须携带 `platform`、`build_version`、`serial`、`occurrence_key`、`issue_signature`、`risk_level`、`event_dir_name` 与 `collector_health`，根治 `#4417`）。
-2. 控制面必须将发生事实直接幂等落入 PostgreSQL 长期事实表（完整继承 ADR-0056 与 ADR-0062 I1），按 `(platform, build_version, issue_signature)` 在 DB 层原生实时完成去重计数（真实 `Count` 与 `DeviceCount`）与观测统一（废止 `JobLogSignal` vs `DLE` 双口径互斥 `#3886`）。
-3. 控制面必须仅对每个去重问题选定 1 份代表发生（支持代表上传失败时自动顺位切换候选发生），并经 NATS 下发 `RepresentativeUploadGrant`（含 15.4 MinIO 预签名 PUT URL）；Agent 必须边打包边 `zstd` 压缩并携带 `SHA256` 直传 15.4 MinIO，完成后经 `complete-upload` 校验对象元数据确认落盘，将跨网传输体积压缩 **96% 以上**。
+1. Agent 端本地完成异常拉取与扫描解析后，必须经 NATS JetStream（`STP_EVENTS`）向控制面实时推送 ~2 KB 的结构化 `LogOccurrenceSummary`（必须携带 `execution_epoch`、`lease_fencing_token`、单作业单调递增 `stream_seq`、`platform`、`build_version`、`serial`、`occurrence_key`、`issue_signature`、`risk_level`、`event_dir_name` 与 `collector_health`，根治 `#4417`）。
+2. **显式日志流完成水线与迟到重投收敛**：作业结束执行 `5B` 尾段收取排空本地日志队列后，Agent 必须在唯一终态 `JobCompletionReport` 中显式声明 `log_stream_final_seq`、`log_occurrence_count` 与 `log_stream_complete`；控制面阶段 6 日志收敛门禁必须以「全部主/子作业已达终态 + NATS `STP_EVENTS` 消费水位达到各作业 `log_stream_final_seq` 且有效代次发生计数对齐 + 无未解决 `collector_health` 盲态 + 选定代表全部核验落盘」作为 `CONVERGED` 判据，不得仅凭静默等待时间推断收齐；任何迟到重投的重复摘要按 `occurrence_key` 幂等吸收，旧代次消息直接丢弃。
+3. 控制面必须将发生事实直接幂等落入 PostgreSQL 长期事实表（完整继承 ADR-0056 与 ADR-0062 I1），按 `(platform, build_version, issue_signature)` 在 DB 层原生实时完成去重计数（真实 `Count` 与 `DeviceCount`）与观测统一（废止 `JobLogSignal` vs `DLE` 双口径互斥 `#3886`）。
+4. 控制面必须仅对每个去重问题选定 1 份代表发生（支持代表上传失败时自动顺位切换候选发生），并经 NATS 下发携带 `(execution_epoch, lease_fencing_token)` 的 `RepresentativeUploadGrant`（含 15.4 MinIO 预签名 PUT URL）；Agent 必须边打包边 `zstd` 压缩并携带 `SHA256` 直传 15.4 MinIO，完成后经 `RepresentativeUploadReceipt` 与 `complete-upload` 校验对象元数据确认落盘，将跨网传输体积压缩 **96% 以上**。
 
 ### D4 15.4 同机本盘 B 段受控导出至 SMB 共享
 

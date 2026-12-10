@@ -73,15 +73,19 @@ Owner 于 2026-12-09 明确授权通过正式 V2 宪章 ADR 修订既有约束�
    - **4B 日志逐层筛选**：采集器必须在「阶段 2 完成 → 阶段 3 点火前」冻结基线水线后启动（细则见 ADR-0076），不得在刷机/前置期提前拉取旧 dump；
    - **4C 自定义脚本循环**：每个自定义脚本组必须持有独立执行周期、超时上限、非致命故障退避（4C 失败不得污染 4A `failure_streak` 或误杀主测试）及独立对象存储产物前缀 `stp-custom-artifacts/`。
 
-### D5 阶段 5 测试后置三分与分级 `force` 中止语义
+### D5 阶段 5 测试后置三分、分级 `force` 中止与终态确认闭环
 
 1. V2 执行引擎必须将测试后置显式三分为：
-   - **`5A Device Disarm`（强制解除）**：停止设备端压测执行体、恢复受控状态并经设备侧回读验证；全稳定性专项（`power-cycle`、`gpu`、`monkey`、`sleep`、`aging-ddr`、`usb_net`、`flash_integrity`）必须纳入统一 `OBLIGATION_FAMILIES`，仅 `5A` 未达成验证时控制面才可以建立 `MAINTENANCE` 欠账租约（继承 ADR-0019 / ADR-0061）；
+   - **`5A Device Disarm`（强制解除）**：停止设备端压测执行体、恢复受控状态并经设备侧回读验证；全部稳定性专项义务族（**`mtbf`、`power-cycle`、`gpu`、`monkey`、`sleep`、`aging-ddr`、`usb_net`、`flash_integrity`**，完整保留 `device_return.py` 既有 `mtbf_setup → mtbf_finish` 等 OSM/常驻执行体足迹关系）必须纳入统一 `OBLIGATION_FAMILIES`。步骤执行成功本身**不得**直接等同于设备已归还；仅当逐专项回读判定非 `confirmed` 时，控制面才必须按 ADR-0061 规则建立对应义务族的 `MAINTENANCE` 欠账租约（继承 ADR-0019 / ADR-0061）；
    - **`5B Result Collect`（尽力结果收取）**：执行终态尾段日志扫描与摘要上报；`5B` 失败必须记录证据缺口，但**不得**建立锁机 `MAINTENANCE` 欠账（根治 `#3837`/`#3867`/`#118`）；
-   - **`5C Agent Cleanup`（Agent 端清理）**：排空本地采集协程、释放主机锁与并发许可，严格遵守原件保留护栏。
-2. 控制面与 V2 执行引擎必须按以下两档执行 `force` 强制中止（根治 `#4420`）：
-   - **默认 `force=true`（`skip_disarm=false`）**：立即终止主循环与失控主步骤并跳过耗时的 `5B Result Collect`，但**必须**保留有界 `5A Device Disarm`（默认硬上限 ≤30s，执行快速停进程与基础解除）；若设备离线或超时 30s 未达成，立即停止等待、释放 `ACTIVE` 租约并按 ADR-0061 规则登记欠账；
-   - **极端硬跳过（`force=true` 且显式二次强确认 `skip_disarm=true`）**：立即强杀主进程、跳过 `5A` 与 `5B`，同步释放 `ACTIVE` 租约并将受影响设备显式登记为对应专项 `MAINTENANCE` 欠账（含操作人审计留痕）。
+   - **`5C Agent Cleanup`（Agent 端清理）**：排空本地采集协程、释放主机锁与并发许可，严格遵守 ADR-0062 I4 原件保留护栏。
+2. **唯一终态边界、逐专项 6 值解除语义与保租约 ACK 闭环（继承 `07-execution-protocol.md` §1/§3 与 ADR-0061 D3/D4）**：
+   - `StageProgressEvent` 仅承载非终态过程进度，控制面**不得**据此落作业终态或释放 `ACTIVE` 租约；
+   - V2 作业终态写入唯一入口必须为 `JobCompletionReport`（语义等价于 V1 `POST /api/v1/agent/jobs/{id}/complete`），必须携带 `execution_epoch`、`lease_fencing_token`、`terminal_payload_digest` 幂等摘要、`teardown_status` 元数据（遵循 ADR-0048：后置结果不改变作业 `terminal_status`）以及逐义务族的 `FamilyDisarmResult` 列表（完整保留 ADR-0061 六值机器语义：`confirmed` / `executed_unverified` / `failed` / `readback_failed` / `not_executed` / `incomplete`）；
+   - 控制面必须在单次原子事务内完成终态落库与同一入口租约处置（释租约或转 `MAINTENANCE` 欠账），并向 Agent 回发 `JobCompletionAck`；Agent 在收到终局 ACK（`ACCEPTED` / `IDEMPOTENT_DUPLICATE` / `STALE_EPOCH_OR_LEASE` / `PAYLOAD_CONFLICT`）前，必须将终态报告持久化于本地磁盘 Outbox 并重试，控制面在收到 Agent 终态 ACK 或超过保租约中止宽限前**不得**提前释放 `ACTIVE` 租约。
+3. 控制面与 V2 执行引擎必须按以下两档执行 `force` 强制中止（根治 `#4420`）：
+   - **默认 `force=true`（`skip_disarm=false`）**：立即终止主循环与失控主步骤并跳过耗时的 `5B Result Collect`，但**必须**保留有界 `5A Device Disarm`（默认硬上限 ≤30s，执行快速停进程与基础解除）；若设备离线或超时 30s 未达成，立即停止等待并经 `JobCompletionReport` 如实上报 `incomplete` / `not_executed`，由控制面在终态事务内释放 `ACTIVE` 租约并按 ADR-0061 规则登记欠账；
+   - **极端硬跳过（`force=true` 且显式二次强确认 `skip_disarm=true`）**：立即强杀主进程、跳过 `5A` 与 `5B`，经 `JobCompletionReport` 上报 `not_executed`（`skipped_by_operator=true`），由控制面同步释放 `ACTIVE` 租约并将受影响设备显式登记为对应专项 `MAINTENANCE` 欠账（含操作人审计留痕）。
 
 ### D6 必须继承的安全护栏与不变量
 

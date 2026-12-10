@@ -59,14 +59,31 @@ class StageExecutionOutcome(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     STAGE_OUTCOME_SKIPPED: _ClassVar[StageExecutionOutcome]
     STAGE_OUTCOME_TIMED_OUT: _ClassVar[StageExecutionOutcome]
 
-class DisarmVerificationStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+class DisarmResultStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
-    DISARM_STATUS_UNSPECIFIED: _ClassVar[DisarmVerificationStatus]
-    DISARM_STATUS_VERIFIED_CLEAN: _ClassVar[DisarmVerificationStatus]
-    DISARM_STATUS_TIMED_OUT: _ClassVar[DisarmVerificationStatus]
-    DISARM_STATUS_OFFLINE_UNVERIFIED: _ClassVar[DisarmVerificationStatus]
-    DISARM_STATUS_SKIPPED_BY_OPERATOR: _ClassVar[DisarmVerificationStatus]
-    DISARM_STATUS_FAILED: _ClassVar[DisarmVerificationStatus]
+    DISARM_RESULT_UNSPECIFIED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_CONFIRMED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_EXECUTED_UNVERIFIED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_FAILED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_READBACK_FAILED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_NOT_EXECUTED: _ClassVar[DisarmResultStatus]
+    DISARM_RESULT_INCOMPLETE: _ClassVar[DisarmResultStatus]
+
+class JobTerminalStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    JOB_TERMINAL_UNSPECIFIED: _ClassVar[JobTerminalStatus]
+    JOB_TERMINAL_COMPLETED: _ClassVar[JobTerminalStatus]
+    JOB_TERMINAL_FAILED: _ClassVar[JobTerminalStatus]
+    JOB_TERMINAL_ABORTED: _ClassVar[JobTerminalStatus]
+
+class TerminalAckStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    TERMINAL_ACK_UNSPECIFIED: _ClassVar[TerminalAckStatus]
+    TERMINAL_ACK_ACCEPTED: _ClassVar[TerminalAckStatus]
+    TERMINAL_ACK_IDEMPOTENT_DUPLICATE: _ClassVar[TerminalAckStatus]
+    TERMINAL_ACK_PAYLOAD_CONFLICT: _ClassVar[TerminalAckStatus]
+    TERMINAL_ACK_STALE_EPOCH_OR_LEASE: _ClassVar[TerminalAckStatus]
+    TERMINAL_ACK_RETRYABLE_ERROR: _ClassVar[TerminalAckStatus]
 WORKFLOW_STAGE_UNSPECIFIED: WorkflowStage
 WORKFLOW_STAGE_FLASH: WorkflowStage
 WORKFLOW_STAGE_PRE_TEST: WorkflowStage
@@ -102,12 +119,23 @@ STAGE_OUTCOME_FAILED: StageExecutionOutcome
 STAGE_OUTCOME_ABORTED: StageExecutionOutcome
 STAGE_OUTCOME_SKIPPED: StageExecutionOutcome
 STAGE_OUTCOME_TIMED_OUT: StageExecutionOutcome
-DISARM_STATUS_UNSPECIFIED: DisarmVerificationStatus
-DISARM_STATUS_VERIFIED_CLEAN: DisarmVerificationStatus
-DISARM_STATUS_TIMED_OUT: DisarmVerificationStatus
-DISARM_STATUS_OFFLINE_UNVERIFIED: DisarmVerificationStatus
-DISARM_STATUS_SKIPPED_BY_OPERATOR: DisarmVerificationStatus
-DISARM_STATUS_FAILED: DisarmVerificationStatus
+DISARM_RESULT_UNSPECIFIED: DisarmResultStatus
+DISARM_RESULT_CONFIRMED: DisarmResultStatus
+DISARM_RESULT_EXECUTED_UNVERIFIED: DisarmResultStatus
+DISARM_RESULT_FAILED: DisarmResultStatus
+DISARM_RESULT_READBACK_FAILED: DisarmResultStatus
+DISARM_RESULT_NOT_EXECUTED: DisarmResultStatus
+DISARM_RESULT_INCOMPLETE: DisarmResultStatus
+JOB_TERMINAL_UNSPECIFIED: JobTerminalStatus
+JOB_TERMINAL_COMPLETED: JobTerminalStatus
+JOB_TERMINAL_FAILED: JobTerminalStatus
+JOB_TERMINAL_ABORTED: JobTerminalStatus
+TERMINAL_ACK_UNSPECIFIED: TerminalAckStatus
+TERMINAL_ACK_ACCEPTED: TerminalAckStatus
+TERMINAL_ACK_IDEMPOTENT_DUPLICATE: TerminalAckStatus
+TERMINAL_ACK_PAYLOAD_CONFLICT: TerminalAckStatus
+TERMINAL_ACK_STALE_EPOCH_OR_LEASE: TerminalAckStatus
+TERMINAL_ACK_RETRYABLE_ERROR: TerminalAckStatus
 
 class PackageDigest(_message.Message):
     __slots__ = ("name", "version", "kind", "sha256")
@@ -289,8 +317,26 @@ class LaunchReceipt(_message.Message):
     verified: bool
     def __init__(self, job_id: _Optional[int] = ..., device_serial: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., specialty_key: _Optional[str] = ..., active_pid: _Optional[int] = ..., process_probe_evidence: _Optional[str] = ..., segment_id: _Optional[str] = ..., launched_at_unix_ms: _Optional[int] = ..., verified: bool = ...) -> None: ...
 
+class FamilyDisarmResult(_message.Message):
+    __slots__ = ("obligation_family", "result", "probe_evidence", "disarm_action_name", "disarm_action_version", "skipped_by_operator", "verified_at_unix_ms")
+    OBLIGATION_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    PROBE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
+    DISARM_ACTION_NAME_FIELD_NUMBER: _ClassVar[int]
+    DISARM_ACTION_VERSION_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_BY_OPERATOR_FIELD_NUMBER: _ClassVar[int]
+    VERIFIED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    obligation_family: str
+    result: DisarmResultStatus
+    probe_evidence: str
+    disarm_action_name: str
+    disarm_action_version: str
+    skipped_by_operator: bool
+    verified_at_unix_ms: int
+    def __init__(self, obligation_family: _Optional[str] = ..., result: _Optional[_Union[DisarmResultStatus, str]] = ..., probe_evidence: _Optional[str] = ..., disarm_action_name: _Optional[str] = ..., disarm_action_version: _Optional[str] = ..., skipped_by_operator: bool = ..., verified_at_unix_ms: _Optional[int] = ...) -> None: ...
+
 class StageProgressEvent(_message.Message):
-    __slots__ = ("job_id", "device_serial", "execution_epoch", "lease_fencing_token", "stage", "step_id", "outcome", "disarm_status", "message", "metrics_json", "emitted_at_unix_ms")
+    __slots__ = ("job_id", "device_serial", "execution_epoch", "lease_fencing_token", "stage", "step_id", "outcome", "disarm_results", "message", "metrics_json", "emitted_at_unix_ms")
     JOB_ID_FIELD_NUMBER: _ClassVar[int]
     DEVICE_SERIAL_FIELD_NUMBER: _ClassVar[int]
     EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
@@ -298,7 +344,7 @@ class StageProgressEvent(_message.Message):
     STAGE_FIELD_NUMBER: _ClassVar[int]
     STEP_ID_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
-    DISARM_STATUS_FIELD_NUMBER: _ClassVar[int]
+    DISARM_RESULTS_FIELD_NUMBER: _ClassVar[int]
     MESSAGE_FIELD_NUMBER: _ClassVar[int]
     METRICS_JSON_FIELD_NUMBER: _ClassVar[int]
     EMITTED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
@@ -309,11 +355,11 @@ class StageProgressEvent(_message.Message):
     stage: WorkflowStage
     step_id: str
     outcome: StageExecutionOutcome
-    disarm_status: DisarmVerificationStatus
+    disarm_results: _containers.RepeatedCompositeFieldContainer[FamilyDisarmResult]
     message: str
     metrics_json: str
     emitted_at_unix_ms: int
-    def __init__(self, job_id: _Optional[int] = ..., device_serial: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., stage: _Optional[_Union[WorkflowStage, str]] = ..., step_id: _Optional[str] = ..., outcome: _Optional[_Union[StageExecutionOutcome, str]] = ..., disarm_status: _Optional[_Union[DisarmVerificationStatus, str]] = ..., message: _Optional[str] = ..., metrics_json: _Optional[str] = ..., emitted_at_unix_ms: _Optional[int] = ...) -> None: ...
+    def __init__(self, job_id: _Optional[int] = ..., device_serial: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., stage: _Optional[_Union[WorkflowStage, str]] = ..., step_id: _Optional[str] = ..., outcome: _Optional[_Union[StageExecutionOutcome, str]] = ..., disarm_results: _Optional[_Iterable[_Union[FamilyDisarmResult, _Mapping]]] = ..., message: _Optional[str] = ..., metrics_json: _Optional[str] = ..., emitted_at_unix_ms: _Optional[int] = ...) -> None: ...
 
 class AbortCommand(_message.Message):
     __slots__ = ("command_id", "plan_run_id", "job_id", "device_serial", "execution_epoch", "lease_fencing_token", "force", "disarm_timeout_seconds", "skip_disarm", "operator", "reason", "issued_at_unix_ms")
@@ -343,8 +389,110 @@ class AbortCommand(_message.Message):
     issued_at_unix_ms: int
     def __init__(self, command_id: _Optional[str] = ..., plan_run_id: _Optional[int] = ..., job_id: _Optional[int] = ..., device_serial: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., force: bool = ..., disarm_timeout_seconds: _Optional[int] = ..., skip_disarm: bool = ..., operator: _Optional[str] = ..., reason: _Optional[str] = ..., issued_at_unix_ms: _Optional[int] = ...) -> None: ...
 
+class JobResumeRequest(_message.Message):
+    __slots__ = ("request_id", "job_id", "host_id", "device_serial", "current_execution_epoch", "lease_fencing_token", "resume_attempt", "requested_at_unix_ms")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    HOST_ID_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_SERIAL_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    RESUME_ATTEMPT_FIELD_NUMBER: _ClassVar[int]
+    REQUESTED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    job_id: int
+    host_id: str
+    device_serial: str
+    current_execution_epoch: int
+    lease_fencing_token: int
+    resume_attempt: int
+    requested_at_unix_ms: int
+    def __init__(self, request_id: _Optional[str] = ..., job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., current_execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., resume_attempt: _Optional[int] = ..., requested_at_unix_ms: _Optional[int] = ...) -> None: ...
+
+class JobResumeResponse(_message.Message):
+    __slots__ = ("request_id", "job_id", "granted", "granted_execution_epoch", "lease_fencing_token", "reject_reason", "responded_at_unix_ms")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    GRANTED_FIELD_NUMBER: _ClassVar[int]
+    GRANTED_EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    REJECT_REASON_FIELD_NUMBER: _ClassVar[int]
+    RESPONDED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    job_id: int
+    granted: bool
+    granted_execution_epoch: int
+    lease_fencing_token: int
+    reject_reason: str
+    responded_at_unix_ms: int
+    def __init__(self, request_id: _Optional[str] = ..., job_id: _Optional[int] = ..., granted: bool = ..., granted_execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., reject_reason: _Optional[str] = ..., responded_at_unix_ms: _Optional[int] = ...) -> None: ...
+
+class JobCompletionReport(_message.Message):
+    __slots__ = ("completion_id", "plan_run_id", "root_plan_run_id", "job_id", "host_id", "device_serial", "execution_epoch", "lease_fencing_token", "terminal_status", "termination_reason", "terminal_payload_digest", "teardown_status", "disarm_results", "log_stream_final_seq", "log_occurrence_count", "log_stream_complete", "has_launch_receipt", "metrics_json", "completed_at_unix_ms")
+    COMPLETION_ID_FIELD_NUMBER: _ClassVar[int]
+    PLAN_RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    ROOT_PLAN_RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    HOST_ID_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_SERIAL_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_STATUS_FIELD_NUMBER: _ClassVar[int]
+    TERMINATION_REASON_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_PAYLOAD_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    TEARDOWN_STATUS_FIELD_NUMBER: _ClassVar[int]
+    DISARM_RESULTS_FIELD_NUMBER: _ClassVar[int]
+    LOG_STREAM_FINAL_SEQ_FIELD_NUMBER: _ClassVar[int]
+    LOG_OCCURRENCE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    LOG_STREAM_COMPLETE_FIELD_NUMBER: _ClassVar[int]
+    HAS_LAUNCH_RECEIPT_FIELD_NUMBER: _ClassVar[int]
+    METRICS_JSON_FIELD_NUMBER: _ClassVar[int]
+    COMPLETED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    completion_id: str
+    plan_run_id: int
+    root_plan_run_id: int
+    job_id: int
+    host_id: str
+    device_serial: str
+    execution_epoch: int
+    lease_fencing_token: int
+    terminal_status: JobTerminalStatus
+    termination_reason: str
+    terminal_payload_digest: str
+    teardown_status: str
+    disarm_results: _containers.RepeatedCompositeFieldContainer[FamilyDisarmResult]
+    log_stream_final_seq: int
+    log_occurrence_count: int
+    log_stream_complete: bool
+    has_launch_receipt: bool
+    metrics_json: str
+    completed_at_unix_ms: int
+    def __init__(self, completion_id: _Optional[str] = ..., plan_run_id: _Optional[int] = ..., root_plan_run_id: _Optional[int] = ..., job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., terminal_status: _Optional[_Union[JobTerminalStatus, str]] = ..., termination_reason: _Optional[str] = ..., terminal_payload_digest: _Optional[str] = ..., teardown_status: _Optional[str] = ..., disarm_results: _Optional[_Iterable[_Union[FamilyDisarmResult, _Mapping]]] = ..., log_stream_final_seq: _Optional[int] = ..., log_occurrence_count: _Optional[int] = ..., log_stream_complete: bool = ..., has_launch_receipt: bool = ..., metrics_json: _Optional[str] = ..., completed_at_unix_ms: _Optional[int] = ...) -> None: ...
+
+class JobCompletionAck(_message.Message):
+    __slots__ = ("completion_id", "job_id", "execution_epoch", "lease_fencing_token", "ack_status", "lease_disposition", "opened_debt_families", "detail", "acked_at_unix_ms")
+    COMPLETION_ID_FIELD_NUMBER: _ClassVar[int]
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    ACK_STATUS_FIELD_NUMBER: _ClassVar[int]
+    LEASE_DISPOSITION_FIELD_NUMBER: _ClassVar[int]
+    OPENED_DEBT_FAMILIES_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    ACKED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    completion_id: str
+    job_id: int
+    execution_epoch: int
+    lease_fencing_token: int
+    ack_status: TerminalAckStatus
+    lease_disposition: str
+    opened_debt_families: _containers.RepeatedScalarFieldContainer[str]
+    detail: str
+    acked_at_unix_ms: int
+    def __init__(self, completion_id: _Optional[str] = ..., job_id: _Optional[int] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., ack_status: _Optional[_Union[TerminalAckStatus, str]] = ..., lease_disposition: _Optional[str] = ..., opened_debt_families: _Optional[_Iterable[str]] = ..., detail: _Optional[str] = ..., acked_at_unix_ms: _Optional[int] = ...) -> None: ...
+
 class CollectorHealthReport(_message.Message):
-    __slots__ = ("job_id", "host_id", "device_serial", "platform", "status", "detail", "baseline_frozen_at_unix_ms", "last_poll_ok_unix_ms")
+    __slots__ = ("job_id", "host_id", "device_serial", "platform", "status", "detail", "baseline_frozen_at_unix_ms", "last_poll_ok_unix_ms", "execution_epoch", "lease_fencing_token", "stream_seq")
     JOB_ID_FIELD_NUMBER: _ClassVar[int]
     HOST_ID_FIELD_NUMBER: _ClassVar[int]
     DEVICE_SERIAL_FIELD_NUMBER: _ClassVar[int]
@@ -353,6 +501,9 @@ class CollectorHealthReport(_message.Message):
     DETAIL_FIELD_NUMBER: _ClassVar[int]
     BASELINE_FROZEN_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     LAST_POLL_OK_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    STREAM_SEQ_FIELD_NUMBER: _ClassVar[int]
     job_id: int
     host_id: str
     device_serial: str
@@ -361,10 +512,13 @@ class CollectorHealthReport(_message.Message):
     detail: str
     baseline_frozen_at_unix_ms: int
     last_poll_ok_unix_ms: int
-    def __init__(self, job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., platform: _Optional[_Union[DevicePlatform, str]] = ..., status: _Optional[_Union[CollectorHealthStatus, str]] = ..., detail: _Optional[str] = ..., baseline_frozen_at_unix_ms: _Optional[int] = ..., last_poll_ok_unix_ms: _Optional[int] = ...) -> None: ...
+    execution_epoch: int
+    lease_fencing_token: int
+    stream_seq: int
+    def __init__(self, job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., platform: _Optional[_Union[DevicePlatform, str]] = ..., status: _Optional[_Union[CollectorHealthStatus, str]] = ..., detail: _Optional[str] = ..., baseline_frozen_at_unix_ms: _Optional[int] = ..., last_poll_ok_unix_ms: _Optional[int] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., stream_seq: _Optional[int] = ...) -> None: ...
 
 class LogOccurrenceSummary(_message.Message):
-    __slots__ = ("event_id", "plan_run_id", "root_plan_run_id", "job_id", "host_id", "device_serial", "platform", "build_version", "occurrence_key", "issue_signature", "risk_level", "event_dir_name", "summary_excerpt", "occurred_at_unix_ms", "collector_health")
+    __slots__ = ("event_id", "plan_run_id", "root_plan_run_id", "job_id", "host_id", "device_serial", "platform", "build_version", "occurrence_key", "issue_signature", "risk_level", "event_dir_name", "summary_excerpt", "occurred_at_unix_ms", "collector_health", "execution_epoch", "lease_fencing_token", "stream_seq")
     EVENT_ID_FIELD_NUMBER: _ClassVar[int]
     PLAN_RUN_ID_FIELD_NUMBER: _ClassVar[int]
     ROOT_PLAN_RUN_ID_FIELD_NUMBER: _ClassVar[int]
@@ -380,6 +534,9 @@ class LogOccurrenceSummary(_message.Message):
     SUMMARY_EXCERPT_FIELD_NUMBER: _ClassVar[int]
     OCCURRED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     COLLECTOR_HEALTH_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    STREAM_SEQ_FIELD_NUMBER: _ClassVar[int]
     event_id: str
     plan_run_id: int
     root_plan_run_id: int
@@ -395,10 +552,13 @@ class LogOccurrenceSummary(_message.Message):
     summary_excerpt: str
     occurred_at_unix_ms: int
     collector_health: CollectorHealthStatus
-    def __init__(self, event_id: _Optional[str] = ..., plan_run_id: _Optional[int] = ..., root_plan_run_id: _Optional[int] = ..., job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., platform: _Optional[_Union[DevicePlatform, str]] = ..., build_version: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., issue_signature: _Optional[str] = ..., risk_level: _Optional[_Union[RiskLevel, str]] = ..., event_dir_name: _Optional[str] = ..., summary_excerpt: _Optional[str] = ..., occurred_at_unix_ms: _Optional[int] = ..., collector_health: _Optional[_Union[CollectorHealthStatus, str]] = ...) -> None: ...
+    execution_epoch: int
+    lease_fencing_token: int
+    stream_seq: int
+    def __init__(self, event_id: _Optional[str] = ..., plan_run_id: _Optional[int] = ..., root_plan_run_id: _Optional[int] = ..., job_id: _Optional[int] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., platform: _Optional[_Union[DevicePlatform, str]] = ..., build_version: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., issue_signature: _Optional[str] = ..., risk_level: _Optional[_Union[RiskLevel, str]] = ..., event_dir_name: _Optional[str] = ..., summary_excerpt: _Optional[str] = ..., occurred_at_unix_ms: _Optional[int] = ..., collector_health: _Optional[_Union[CollectorHealthStatus, str]] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ..., stream_seq: _Optional[int] = ...) -> None: ...
 
 class RepresentativeUploadGrant(_message.Message):
-    __slots__ = ("grant_id", "occurrence_key", "issue_signature", "host_id", "device_serial", "bucket", "object_key", "presigned_put_url", "expires_at_unix_ms", "max_bytes")
+    __slots__ = ("grant_id", "occurrence_key", "issue_signature", "host_id", "device_serial", "bucket", "object_key", "presigned_put_url", "expires_at_unix_ms", "max_bytes", "execution_epoch", "lease_fencing_token")
     GRANT_ID_FIELD_NUMBER: _ClassVar[int]
     OCCURRENCE_KEY_FIELD_NUMBER: _ClassVar[int]
     ISSUE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
@@ -409,6 +569,8 @@ class RepresentativeUploadGrant(_message.Message):
     PRESIGNED_PUT_URL_FIELD_NUMBER: _ClassVar[int]
     EXPIRES_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
     grant_id: str
     occurrence_key: str
     issue_signature: str
@@ -419,10 +581,12 @@ class RepresentativeUploadGrant(_message.Message):
     presigned_put_url: str
     expires_at_unix_ms: int
     max_bytes: int
-    def __init__(self, grant_id: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., issue_signature: _Optional[str] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., bucket: _Optional[str] = ..., object_key: _Optional[str] = ..., presigned_put_url: _Optional[str] = ..., expires_at_unix_ms: _Optional[int] = ..., max_bytes: _Optional[int] = ...) -> None: ...
+    execution_epoch: int
+    lease_fencing_token: int
+    def __init__(self, grant_id: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., issue_signature: _Optional[str] = ..., host_id: _Optional[str] = ..., device_serial: _Optional[str] = ..., bucket: _Optional[str] = ..., object_key: _Optional[str] = ..., presigned_put_url: _Optional[str] = ..., expires_at_unix_ms: _Optional[int] = ..., max_bytes: _Optional[int] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ...) -> None: ...
 
 class RepresentativeUploadReceipt(_message.Message):
-    __slots__ = ("grant_id", "occurrence_key", "object_key", "sha256", "size_bytes", "zstd_verified", "uploaded_at_unix_ms", "error_message")
+    __slots__ = ("grant_id", "occurrence_key", "object_key", "sha256", "size_bytes", "zstd_verified", "uploaded_at_unix_ms", "error_message", "execution_epoch", "lease_fencing_token")
     GRANT_ID_FIELD_NUMBER: _ClassVar[int]
     OCCURRENCE_KEY_FIELD_NUMBER: _ClassVar[int]
     OBJECT_KEY_FIELD_NUMBER: _ClassVar[int]
@@ -431,6 +595,8 @@ class RepresentativeUploadReceipt(_message.Message):
     ZSTD_VERIFIED_FIELD_NUMBER: _ClassVar[int]
     UPLOADED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    LEASE_FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
     grant_id: str
     occurrence_key: str
     object_key: str
@@ -439,7 +605,9 @@ class RepresentativeUploadReceipt(_message.Message):
     zstd_verified: bool
     uploaded_at_unix_ms: int
     error_message: str
-    def __init__(self, grant_id: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., object_key: _Optional[str] = ..., sha256: _Optional[str] = ..., size_bytes: _Optional[int] = ..., zstd_verified: bool = ..., uploaded_at_unix_ms: _Optional[int] = ..., error_message: _Optional[str] = ...) -> None: ...
+    execution_epoch: int
+    lease_fencing_token: int
+    def __init__(self, grant_id: _Optional[str] = ..., occurrence_key: _Optional[str] = ..., object_key: _Optional[str] = ..., sha256: _Optional[str] = ..., size_bytes: _Optional[int] = ..., zstd_verified: bool = ..., uploaded_at_unix_ms: _Optional[int] = ..., error_message: _Optional[str] = ..., execution_epoch: _Optional[int] = ..., lease_fencing_token: _Optional[int] = ...) -> None: ...
 
 class AgentReleaseNotice(_message.Message):
     __slots__ = ("release_id", "target_version", "component", "presigned_download_url", "sha256", "health_window_seconds", "published_at_unix_ms")
@@ -480,7 +648,7 @@ class AgentReleaseResult(_message.Message):
     def __init__(self, release_id: _Optional[str] = ..., host_id: _Optional[str] = ..., component: _Optional[str] = ..., previous_version: _Optional[str] = ..., current_version: _Optional[str] = ..., rolled_back: bool = ..., detail: _Optional[str] = ..., reported_at_unix_ms: _Optional[int] = ...) -> None: ...
 
 class Envelope(_message.Message):
-    __slots__ = ("schema_version", "trace_id", "emitted_at_unix_ms", "host_register_request", "host_register_response", "host_capabilities", "host_telemetry", "device_telemetry", "stage_dispatch", "launch_receipt", "stage_progress", "abort_command", "collector_health", "log_occurrence_summary", "representative_upload_grant", "representative_upload_receipt", "agent_release_notice", "agent_release_result")
+    __slots__ = ("schema_version", "trace_id", "emitted_at_unix_ms", "host_register_request", "host_register_response", "host_capabilities", "host_telemetry", "device_telemetry", "stage_dispatch", "launch_receipt", "stage_progress", "abort_command", "job_resume_request", "job_resume_response", "job_completion_report", "job_completion_ack", "collector_health", "log_occurrence_summary", "representative_upload_grant", "representative_upload_receipt", "agent_release_notice", "agent_release_result")
     SCHEMA_VERSION_FIELD_NUMBER: _ClassVar[int]
     TRACE_ID_FIELD_NUMBER: _ClassVar[int]
     EMITTED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
@@ -493,6 +661,10 @@ class Envelope(_message.Message):
     LAUNCH_RECEIPT_FIELD_NUMBER: _ClassVar[int]
     STAGE_PROGRESS_FIELD_NUMBER: _ClassVar[int]
     ABORT_COMMAND_FIELD_NUMBER: _ClassVar[int]
+    JOB_RESUME_REQUEST_FIELD_NUMBER: _ClassVar[int]
+    JOB_RESUME_RESPONSE_FIELD_NUMBER: _ClassVar[int]
+    JOB_COMPLETION_REPORT_FIELD_NUMBER: _ClassVar[int]
+    JOB_COMPLETION_ACK_FIELD_NUMBER: _ClassVar[int]
     COLLECTOR_HEALTH_FIELD_NUMBER: _ClassVar[int]
     LOG_OCCURRENCE_SUMMARY_FIELD_NUMBER: _ClassVar[int]
     REPRESENTATIVE_UPLOAD_GRANT_FIELD_NUMBER: _ClassVar[int]
@@ -511,10 +683,14 @@ class Envelope(_message.Message):
     launch_receipt: LaunchReceipt
     stage_progress: StageProgressEvent
     abort_command: AbortCommand
+    job_resume_request: JobResumeRequest
+    job_resume_response: JobResumeResponse
+    job_completion_report: JobCompletionReport
+    job_completion_ack: JobCompletionAck
     collector_health: CollectorHealthReport
     log_occurrence_summary: LogOccurrenceSummary
     representative_upload_grant: RepresentativeUploadGrant
     representative_upload_receipt: RepresentativeUploadReceipt
     agent_release_notice: AgentReleaseNotice
     agent_release_result: AgentReleaseResult
-    def __init__(self, schema_version: _Optional[int] = ..., trace_id: _Optional[str] = ..., emitted_at_unix_ms: _Optional[int] = ..., host_register_request: _Optional[_Union[HostRegisterRequest, _Mapping]] = ..., host_register_response: _Optional[_Union[HostRegisterResponse, _Mapping]] = ..., host_capabilities: _Optional[_Union[HostCapabilitiesSnapshot, _Mapping]] = ..., host_telemetry: _Optional[_Union[HostTelemetrySnapshot, _Mapping]] = ..., device_telemetry: _Optional[_Union[DeviceTelemetryDelta, _Mapping]] = ..., stage_dispatch: _Optional[_Union[StageDispatchCommand, _Mapping]] = ..., launch_receipt: _Optional[_Union[LaunchReceipt, _Mapping]] = ..., stage_progress: _Optional[_Union[StageProgressEvent, _Mapping]] = ..., abort_command: _Optional[_Union[AbortCommand, _Mapping]] = ..., collector_health: _Optional[_Union[CollectorHealthReport, _Mapping]] = ..., log_occurrence_summary: _Optional[_Union[LogOccurrenceSummary, _Mapping]] = ..., representative_upload_grant: _Optional[_Union[RepresentativeUploadGrant, _Mapping]] = ..., representative_upload_receipt: _Optional[_Union[RepresentativeUploadReceipt, _Mapping]] = ..., agent_release_notice: _Optional[_Union[AgentReleaseNotice, _Mapping]] = ..., agent_release_result: _Optional[_Union[AgentReleaseResult, _Mapping]] = ...) -> None: ...
+    def __init__(self, schema_version: _Optional[int] = ..., trace_id: _Optional[str] = ..., emitted_at_unix_ms: _Optional[int] = ..., host_register_request: _Optional[_Union[HostRegisterRequest, _Mapping]] = ..., host_register_response: _Optional[_Union[HostRegisterResponse, _Mapping]] = ..., host_capabilities: _Optional[_Union[HostCapabilitiesSnapshot, _Mapping]] = ..., host_telemetry: _Optional[_Union[HostTelemetrySnapshot, _Mapping]] = ..., device_telemetry: _Optional[_Union[DeviceTelemetryDelta, _Mapping]] = ..., stage_dispatch: _Optional[_Union[StageDispatchCommand, _Mapping]] = ..., launch_receipt: _Optional[_Union[LaunchReceipt, _Mapping]] = ..., stage_progress: _Optional[_Union[StageProgressEvent, _Mapping]] = ..., abort_command: _Optional[_Union[AbortCommand, _Mapping]] = ..., job_resume_request: _Optional[_Union[JobResumeRequest, _Mapping]] = ..., job_resume_response: _Optional[_Union[JobResumeResponse, _Mapping]] = ..., job_completion_report: _Optional[_Union[JobCompletionReport, _Mapping]] = ..., job_completion_ack: _Optional[_Union[JobCompletionAck, _Mapping]] = ..., collector_health: _Optional[_Union[CollectorHealthReport, _Mapping]] = ..., log_occurrence_summary: _Optional[_Union[LogOccurrenceSummary, _Mapping]] = ..., representative_upload_grant: _Optional[_Union[RepresentativeUploadGrant, _Mapping]] = ..., representative_upload_receipt: _Optional[_Union[RepresentativeUploadReceipt, _Mapping]] = ..., agent_release_notice: _Optional[_Union[AgentReleaseNotice, _Mapping]] = ..., agent_release_result: _Optional[_Union[AgentReleaseResult, _Mapping]] = ...) -> None: ...
