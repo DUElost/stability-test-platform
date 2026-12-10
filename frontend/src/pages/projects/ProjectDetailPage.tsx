@@ -5,48 +5,73 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
-  Pencil,
-  Smartphone,
-  FileBox,
-  ListTodo,
+  ArrowRight,
   Link2,
+  Pencil,
+  Play,
   SlidersHorizontal,
+  Smartphone,
   TicketCheck,
   X,
 } from 'lucide-react';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { PageContainer, PageHeader } from '@/components/layout';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { StatusBadge } from '@/components/ui/status-badge';
-import { PageContainer, PageHeader } from '@/components/layout';
-import { ErrorState } from '@/components/ui/error-state';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { InlineEmpty } from '@/components/ui/empty-state';
+import { ErrorState } from '@/components/ui/error-state';
 import { Skeleton } from '@/components/ui/skeleton';
+import { StateTabs } from '@/components/ui/state-tabs';
+import { StatusBadge } from '@/components/ui/status-badge';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { LAYOUT, TEXT } from '@/design-system/tokens';
-import { cn } from '@/lib/utils';
-import { useDocumentTitle } from '@/hooks/useDocumentTitle';
-import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useConfirm } from '@/hooks/useConfirm';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { useToast } from '@/hooks/useToast';
+import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { cn } from '@/lib/utils';
 import { api, toApiError } from '@/utils/api';
 import { projectKeys } from '@/utils/api/queryKeys';
 import type { ProjectMatchType, ProjectUpdateInput } from '@/utils/api/types';
-import { formatLocalDateTime } from '@/utils/format';
 import EditProjectDialog from './components/EditProjectDialog';
-
-// v2.5 D12：JIRA 键宽松规范（大写字母开头的字母数字/连字符）——生产含中文键标「未验证」
-const JIRA_KEY_RE = /^[A-Z][A-Z0-9-]*$/;
-import { coverageSummary } from './inventoryDisplay';
+import { ProjectCoverageMatrixTab } from './components/ProjectCoverageMatrixTab';
+import { ProjectPlansAndRunsTab } from './components/ProjectPlansAndRunsTab';
 import { FACET_FIELD_ENTRIES } from './facetFields';
+import { coverageSummary } from './inventoryDisplay';
 import {
   LOG_PROFILE_FIELD_SPECS,
   formatLogProfileValue,
   normalizeLogProfile,
 } from './logProfileFields';
 
+// v2.5 D12：JIRA 键宽松规范（大写字母开头的字母数字/连字符）——生产含中文键标「未验证」
+const JIRA_KEY_RE = /^[A-Z][A-Z0-9-]*$/;
+
 /** 卡内列表的预览条数上限：超过它的项目改由卡脚提示 + 引导到全量页面（#3134）。 */
 const CARD_PREVIEW_LIMIT = 20;
+
+type ProjectDetailTabKey = 'matrix' | 'plans' | 'devices' | 'config';
+
+const VALID_DETAIL_TABS: ReadonlySet<string> = new Set([
+  'matrix',
+  'plans',
+  'devices',
+  'config',
+]);
+
+function resolveDetailTab(raw: string): ProjectDetailTabKey {
+  return VALID_DETAIL_TABS.has(raw) ? (raw as ProjectDetailTabKey) : 'matrix';
+}
 
 /** #3134：卡内列表被预览上限截断时的卡脚说明——说清总数与上限，并给出全量入口。 */
 function TruncationNote({
@@ -87,31 +112,53 @@ export default function ProjectDetailPage() {
   const backTarget = useBackTarget('/projects');
   useDocumentTitle(`项目 ${projectKey}`);
 
+  const { getString, updateParams } = useUrlFilterParams();
+  const tab = resolveDetailTab(getString('tab', 'matrix'));
+  const setTab = (next: ProjectDetailTabKey) => {
+    updateParams({ tab: next === 'matrix' ? undefined : next });
+  };
+
   const detailQ = useQuery({
     queryKey: projectKeys.detail(projectKey),
     queryFn: () => api.projects.get(projectKey),
   });
 
-  const devicesQ = useQuery({
-    queryKey: projectKeys.devicesOf(projectKey),
-    queryFn: () => api.devices.list(0, CARD_PREVIEW_LIMIT, undefined, undefined, projectKey),
-  });
-
-  // #3194：保留整个分页响应——截断判据要用过滤后 total（items 会把 legacy 计划算丢）
-  const plansQ = useQuery({
-    queryKey: projectKeys.plansOf(projectKey),
-    queryFn: () => api.plans.list(0, CARD_PREVIEW_LIMIT, projectKey),
+  const matrixQ = useQuery({
+    queryKey: projectKeys.matrix(projectKey, 20),
+    queryFn: () => api.projects.matrix(projectKey, 20),
+    enabled: Boolean(detailQ.data) && tab === 'matrix',
   });
 
   // ADR-0029 P2：项目级风险趋势（按天 S/A/B，run 级 DLE 权威聚合）
   const riskTrendQ = useQuery({
     queryKey: ['project-risk-trend', projectKey],
     queryFn: () => api.results.riskTrend(projectKey, 30),
+    enabled: Boolean(detailQ.data) && tab === 'matrix',
+  });
+
+  // #3194：保留整个分页响应——截断判据要用过滤后 total（items 会把 legacy 计划算丢）
+  const plansQ = useQuery({
+    queryKey: projectKeys.plansOf(projectKey),
+    queryFn: () => api.plans.list(0, CARD_PREVIEW_LIMIT, projectKey),
+    enabled: Boolean(detailQ.data) && tab === 'plans',
+  });
+
+  const runsQ = useQuery({
+    queryKey: ['plan-runs-list', 'project-detail', projectKey],
+    queryFn: () => api.planRuns.listPage({ skip: 0, limit: 20, projectKey }),
+    enabled: Boolean(detailQ.data) && tab === 'plans',
+  });
+
+  const devicesQ = useQuery({
+    queryKey: projectKeys.devicesOf(projectKey),
+    queryFn: () => api.devices.list(0, CARD_PREVIEW_LIMIT, undefined, undefined, projectKey),
+    enabled: Boolean(detailQ.data) && tab === 'devices',
   });
 
   const modelsQ = useQuery({
     queryKey: projectKeys.modelsOf(projectKey),
     queryFn: () => api.projects.modelsOf(projectKey),
+    enabled: Boolean(detailQ.data) && tab === 'config',
   });
 
   // G17 收尾：登记簿编辑入口（后端 PUT 仅 admin；fields_set 语义，显式 null 即清空）
@@ -121,12 +168,8 @@ export default function ProjectDetailPage() {
   const confirmDialog = useConfirm();
   const queryClient = useQueryClient();
   const [editOpen, setEditOpen] = useState(false);
-  // #1708：字段更新与 key 重命名必须**串行**提交。此前 onSubmit/onRename 在同一
-  // tick 发两个独立请求，无顺序保证——rename 先落地则 update 按旧 key 查 404，
-  // 而 rename 的 onSuccess 已关窗跳转，用户刚编辑的字段静默丢失。
-  // 顺序取 rename → 用新 key update（与 issue 建议一致）：重命名是最易失败的半步
-  // （key 冲突），失败时尚未写入字段；rename 已生效而 update 失败时用 PartialSaveError
-  // 带上新 key，仍跳转，避免把页面留在已失效的旧 URL。
+
+  // #1708：字段更新与 key 重命名必须串行提交：rename → 用新 key update。
   const saveMutation = useMutation({
     mutationFn: async ({
       payload,
@@ -160,12 +203,15 @@ export default function ProjectDetailPage() {
       void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     },
     onError: (error) => {
-      const message = toApiError(error instanceof PartialSaveError ? error.cause : error)
-        .message;
+      const message = toApiError(
+        error instanceof PartialSaveError ? error.cause : error,
+      ).message;
       if (error instanceof PartialSaveError) {
         setEditOpen(false);
         void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
-        toast.error(`已重命名为 ${error.renamedTo}，但字段保存失败: ${message || '请稍后重试'}`);
+        toast.error(
+          `已重命名为 ${error.renamedTo}，但字段保存失败: ${message || '请稍后重试'}`,
+        );
         navigate(`/projects/${error.renamedTo}`);
         return;
       }
@@ -190,7 +236,10 @@ export default function ProjectDetailPage() {
     },
   });
 
-  const handleRemoveRule = async (model: string, matchType: ProjectMatchType = 'MODEL') => {
+  const handleRemoveRule = async (
+    model: string,
+    matchType: ProjectMatchType = 'MODEL',
+  ) => {
     const ok = await confirmDialog({
       title: '移除归属规则',
       description: `移除${matchType === 'PRODUCT' ? '产品' : '型号'} ${model} 的归属规则？设备归属派生即时收敛；型号规则若仍命中该设备，设备回归型号归属。`,
@@ -217,7 +266,8 @@ export default function ProjectDetailPage() {
   const handleArchive = async () => {
     const ok = await confirmDialog({
       title: '归档项目',
-      description: '归档此项目？归档后从活跃列表消失（历史 Run 与设备归属保留），可在列表用状态筛选查看。',
+      description:
+        '归档此项目？归档后从活跃列表消失（历史 Run 与设备归属保留），可在列表用状态筛选查看。',
       variant: 'destructive',
       confirmText: '确认归档',
     });
@@ -266,7 +316,7 @@ export default function ProjectDetailPage() {
           }
           action={
             <Button variant="outline" onClick={() => navigate(backTarget)}>
-              <ArrowLeft className="h-4 w-4 mr-2" />
+              <ArrowLeft className="mr-2 h-4 w-4" />
               返回项目列表
             </Button>
           }
@@ -276,32 +326,80 @@ export default function ProjectDetailPage() {
     );
   }
 
-  // isLoading / isError 已 return；此处必然有值（TS 无法收窄 useQuery.data）
   const project = detailQ.data!;
   const devices = devicesQ.data?.items ?? [];
   const plans = plansQ.data?.items ?? [];
-  // #3194：截断判据与卡内列表必须是同一口径——列表端点是过滤后集合（设备默认隐藏
-  // 退役、计划排除 legacy AEE），判据就用其响应里的过滤后 total。原始计数
-  // （project.*_count）含列表点不进去的部分，拿它判截断会「未截断也报截断」。
   const devicesTotal = devicesQ.data?.total ?? 0;
   const plansTotal = plansQ.data?.total ?? 0;
   const devicesTruncated = devicesTotal > CARD_PREVIEW_LIMIT;
-  const plansTruncated = plansTotal > CARD_PREVIEW_LIMIT;
-  // 卡标题保留原始计数时必须注明口径：过滤后 total 小于原始计数，差的部分
-  // （退役设备 / legacy 计划）不在此列表显示，否则同屏两个数字再次互相矛盾。
   const devicesHiddenByFilter =
     devicesQ.data != null && devicesTotal < (project.device_count ?? 0);
-  const plansHiddenByFilter = plansQ.data != null && plansTotal < (project.plan_count ?? 0);
+
+  const normalizedProfile = normalizeLogProfile(project.log_profile);
+  const profileEntries = normalizedProfile
+    ? LOG_PROFILE_FIELD_SPECS.filter((spec) => normalizedProfile[spec.key] !== undefined)
+    : [];
+  const logProfileVersion = project.log_profile_version ?? 0;
+
+  const detailTabs = [
+    {
+      key: 'matrix',
+      label: 'Build × 专项矩阵',
+      testId: 'project-detail-tab-matrix',
+    },
+    {
+      key: 'plans',
+      label: '专项任务与方案',
+      count: project.total_run_count > 0 ? project.total_run_count : undefined,
+      testId: 'project-detail-tab-plans',
+    },
+    {
+      key: 'devices',
+      label: '项目设备池',
+      count: project.device_count,
+      testId: 'project-detail-tab-devices',
+    },
+    {
+      key: 'config',
+      label: '项目配置',
+      testId: 'project-detail-tab-config',
+    },
+  ];
 
   return (
     <PageContainer width="content" className={LAYOUT.pageGap}>
       <PageHeader
         title={project.display_name}
         subtitle={project.project_key}
-        breadcrumbs={[{ label: '项目登记簿', path: backTarget }]}
+        breadcrumbs={[{ label: ENTITY_LABELS.project, path: backTarget }]}
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                navigate(`/issue-tracker?tab=overview&project=${encodeURIComponent(projectKey)}`)
+              }
+            >
+              查看本项目结果
+            </Button>
+            {project.status === 'ACTIVE' ? (
+              <Button
+                size="sm"
+                data-testid="project-detail-launch-btn"
+                onClick={() =>
+                  navigate(`/execution/plan-execute?project=${encodeURIComponent(projectKey)}`)
+                }
+              >
+                <Play className="mr-1.5 h-3.5 w-3.5" />
+                发起测试
+              </Button>
+            ) : null}
+          </div>
+        }
       />
 
-      {/* 头部：facet + jira + status */}
+      {/* 头部：facet + jira + status + admin actions */}
       <Card>
         <CardContent className="py-4">
           <div className="flex flex-wrap items-center gap-2">
@@ -327,7 +425,7 @@ export default function ProjectDetailPage() {
             })}
             {project.jira_project_key ? (
               <Badge variant="info">
-                <TicketCheck className="h-3 w-3 mr-1" />
+                <TicketCheck className="mr-1 h-3 w-3" />
                 JIRA: {project.jira_project_key}
                 {!JIRA_KEY_RE.test(project.jira_project_key) && (
                   <span
@@ -357,7 +455,7 @@ export default function ProjectDetailPage() {
                 onClick={() => setEditOpen(true)}
                 disabled={project.status === 'ARCHIVED'}
               >
-                <Pencil className="h-3.5 w-3.5 mr-1" />
+                <Pencil className="mr-1 h-3.5 w-3.5" />
                 编辑
               </Button>
             ) : null}
@@ -366,7 +464,7 @@ export default function ProjectDetailPage() {
                 variant="ghost"
                 size="sm"
                 data-testid="archive-project-open"
-                onClick={() => handleArchive()}
+                onClick={() => void handleArchive()}
               >
                 <Archive size={14} className="mr-1.5" />
                 归档
@@ -392,114 +490,303 @@ export default function ProjectDetailPage() {
         </CardContent>
       </Card>
 
-      {/* 归属规则（规则就是项目的定义本身——提为主块） */}
-      <Card data-testid="detail-rules">
-        <CardHeader className="flex items-center justify-between gap-2 pb-3">
-          <CardTitle className="flex items-center gap-2 text-sm font-medium">
-            <Link2 size={16} className="text-muted-foreground" />
-            归属规则
-          </CardTitle>
-
-        </CardHeader>
+      {/* KPI 带 */}
+      <Card data-testid="detail-kpi-strip">
         <CardContent className="py-3">
-          {(project.match_products ?? []).length > 0 ? (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="detail-rules-products">
-              <span className="text-xs text-muted-foreground">产品规则（优先）</span>
-              {(project.match_products ?? []).map((product) => (
-                <span key={product} className="inline-flex items-center gap-1">
-                  <Badge variant="outline" className="font-mono text-xs border-primary/40 text-primary">
-                    {product}
-                  </Badge>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      aria-label={`移除产品规则 ${product}`}
-                      title="删除此 product 规则（删除后设备回退型号规则归属）"
-                      className="text-muted-foreground hover:text-destructive"
-                      onClick={() => handleRemoveRule(product, 'PRODUCT')}
-                    >
-                      <X size={12} />
-                    </button>
-                  )}
-                </span>
-              ))}
+          <div className="grid grid-cols-2 divide-x md:grid-cols-4">
+            <div className="px-4 py-1 text-center">
+              <p className="text-lg font-bold leading-none text-foreground">
+                {project.device_count}
+              </p>
+              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>设备</p>
             </div>
-          ) : null}
-          {(project.match_models ?? []).length > 0 || (project.match_products ?? []).length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(project.match_models ?? []).map((model) => (
-                <span key={model} className="inline-flex items-center gap-1">
-                  <Badge variant="outline" className="font-mono text-xs">
-                    {model}
-                  </Badge>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      aria-label={`移除规则 ${model}`}
-                      title="删除此型号规则（设备归属不动，心跳按新规则状态收敛）"
-                      className="text-muted-foreground hover:text-destructive"
-                      onClick={() => handleRemoveRule(model)}
-                    >
-                      <X size={12} />
-                    </button>
-                  )}
-                </span>
-              ))}
+            <div className="px-4 py-1 text-center">
+              <p className="text-lg font-bold leading-none text-foreground">
+                {project.plan_count}
+              </p>
+              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>专属方案</p>
             </div>
-          ) : (
-            <p className={cn('text-xs', TEXT.subtitle)} data-testid="rules-empty">
-              暂无归属规则
-            </p>
-          )}
-          {modelsQ.isLoading ? (
-            <Skeleton className="mt-2 h-5 w-40" />
-          ) : modelsQ.isError ? (
-            // 查询失败不得读成「当前没有设备归属此项目」——那是成功空结果的语义
-            <div
-              className={cn('mt-2 flex items-center justify-between gap-2 text-xs', TEXT.destructive)}
-              data-testid="models-load-error"
-            >
-              <span>归属型号加载失败，无法确认是否有设备归属此项目。</span>
-              <button
-                type="button"
-                onClick={() => void modelsQ.refetch()}
-                className="underline underline-offset-2"
+            <div className="px-4 py-1 text-center">
+              <p className="text-lg font-bold leading-none text-foreground">
+                {project.total_run_count}
+              </p>
+              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>历史任务</p>
+            </div>
+            <div className="px-4 py-1 text-center">
+              <p
+                className={cn(
+                  'text-lg font-bold leading-none',
+                  project.running_run_count > 0 ? 'text-success' : 'text-foreground',
+                )}
               >
-                重试
-              </button>
+                {project.running_run_count}
+              </p>
+              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>在跑任务</p>
             </div>
-          ) : modelsQ.data && modelsQ.data.length > 0 ? (
-            <p className={cn('mt-2 text-xs', TEXT.subtitle)} data-testid="hanging-models">
-              当前归属此项目的设备型号：{coverageSummary(modelsQ.data)}
-            </p>
-          ) : (
-            <p className={cn('mt-2 text-xs', TEXT.subtitle)} data-testid="hanging-models-empty">
-              当前没有设备归属此项目
-            </p>
-          )}
-          <Button
-            variant="link"
-            size="sm"
-            className="mt-1 h-auto p-0 text-xs"
-            onClick={() => navigate('/projects')}
-          >
-            在项目登记簿维护归属规则（型号 → 项目映射）
-          </Button>
+          </div>
         </CardContent>
       </Card>
 
-      {/* ADR-0067 D1：项目级日志预设（log_profile）只读展示与版本可见性 */}
-      {(() => {
-        const normalizedProfile = normalizeLogProfile(project.log_profile);
-        const profileEntries = normalizedProfile
-          ? LOG_PROFILE_FIELD_SPECS.filter(
-              (spec) => normalizedProfile[spec.key] !== undefined,
+      {/* 4 页签工作台 */}
+      <StateTabs
+        items={detailTabs}
+        activeKey={tab}
+        onChange={(next) => setTab(resolveDetailTab(next))}
+        testId="project-detail-tabs"
+        ariaLabel="项目详情视图切换"
+      />
+
+      {tab === 'matrix' ? (
+        <ProjectCoverageMatrixTab
+          projectKey={projectKey}
+          matrix={matrixQ.data}
+          matrixLoading={matrixQ.isLoading}
+          matrixError={matrixQ.isError}
+          matrixErrorMessage={matrixQ.error ? toApiError(matrixQ.error).message : undefined}
+          onRetryMatrix={() => void matrixQ.refetch()}
+          riskTrend={riskTrendQ.data}
+          riskTrendLoading={riskTrendQ.isLoading}
+          riskTrendError={riskTrendQ.isError}
+          onRetryRiskTrend={() => void riskTrendQ.refetch()}
+          onOpenPlanRun={(runId) => navigate(`/execution/plan-runs/${runId}`)}
+          onLaunchCell={(specialtyKey) =>
+            navigate(
+              `/execution/plan-execute?project=${encodeURIComponent(projectKey)}&specialty=${encodeURIComponent(specialtyKey)}`,
             )
-          : [];
-        const version = project.log_profile_version ?? 0;
-        return (
+          }
+          onLaunchProject={() =>
+            navigate(`/execution/plan-execute?project=${encodeURIComponent(projectKey)}`)
+          }
+        />
+      ) : null}
+
+      {tab === 'plans' ? (
+        <ProjectPlansAndRunsTab
+          projectKey={projectKey}
+          rawPlanCount={project.plan_count}
+          plans={plans}
+          plansTotal={plansTotal}
+          plansLoading={plansQ.isLoading}
+          plansError={plansQ.isError}
+          onRetryPlans={() => void plansQ.refetch()}
+          runs={runsQ.data?.items ?? []}
+          runsTotal={runsQ.data?.total ?? 0}
+          runsLoading={runsQ.isLoading}
+          runsError={runsQ.isError}
+          onRetryRuns={() => void runsQ.refetch()}
+          onOpenPlanRun={(runId) => navigate(`/execution/plan-runs/${runId}`)}
+          onOpenPlan={(planId) => navigate(`/orchestration/plans/${planId}`)}
+          onLaunchPlan={(planId) =>
+            navigate(
+              `/execution/plan-execute?project=${encodeURIComponent(projectKey)}&plan=${planId}`,
+            )
+          }
+        />
+      ) : null}
+
+      {tab === 'devices' ? (
+        <Card data-testid="project-tab-panel-devices">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+            <CardTitle className="flex items-center gap-2 text-sm font-medium">
+              <Smartphone size={16} className="text-muted-foreground" />
+              设备（{project.device_count}）
+              {devicesHiddenByFilter ? (
+                <span
+                  className="text-xs font-normal text-muted-foreground"
+                  data-testid="devices-count-scope"
+                >
+                  含退役未显示
+                </span>
+              ) : null}
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                to={`/devices?project=${encodeURIComponent(projectKey)}`}
+                className="inline-flex items-center text-xs font-medium text-primary hover:underline underline-offset-2"
+              >
+                在物理设备页筛选查看
+                <ArrowRight className="ml-1 h-3.5 w-3.5" />
+              </Link>
+            </div>
+          </CardHeader>
+          <CardContent className="py-3 pt-0">
+            {devicesQ.isLoading ? (
+              <Skeleton className="h-32 w-full" />
+            ) : devicesQ.isError ? (
+              <div
+                className={cn('flex items-center justify-between gap-2 text-xs', TEXT.destructive)}
+                data-testid="devices-load-error"
+              >
+                <span>设备列表加载失败，无法确认项目设备。</span>
+                <button
+                  type="button"
+                  onClick={() => void devicesQ.refetch()}
+                  className="underline underline-offset-2"
+                >
+                  重试
+                </button>
+              </div>
+            ) : devices.length === 0 ? (
+              <InlineEmpty bordered>该项目暂无设备</InlineEmpty>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-border">
+                <Table className="min-w-[540px]">
+                  <TableHeader>
+                    <TableRow className="border-b bg-muted/40 hover:bg-muted/40">
+                      <TableHead className="h-9 px-3 text-xs">设备串号</TableHead>
+                      <TableHead className="h-9 px-3 text-xs">型号</TableHead>
+                      <TableHead className="h-9 px-3 text-xs">产品 / 平台</TableHead>
+                      <TableHead className="h-9 px-3 text-xs text-right">状态</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {devices.map((device) => (
+                      <TableRow key={device.id} className="border-b last:border-0">
+                        <TableCell className="px-3 py-2 font-mono text-xs font-medium">
+                          {device.serial}
+                        </TableCell>
+                        <TableCell className={cn('px-3 py-2 text-xs', TEXT.subtitle)}>
+                          {device.model || '未知设备'}
+                        </TableCell>
+                        <TableCell
+                          className={cn('max-w-[200px] truncate px-3 py-2 font-mono text-xs', TEXT.caption)}
+                          title={[device.product, device.platform].filter(Boolean).join(' · ') || undefined}
+                        >
+                          {[device.product, device.platform].filter(Boolean).join(' · ') || '—'}
+                        </TableCell>
+                        <TableCell className="px-3 py-2 text-right">
+                          <StatusBadge kind="device" status={device.status} size="sm" />
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+            {!devicesQ.isLoading && !devicesQ.isError && devicesTruncated ? (
+              <TruncationNote
+                count={devicesTotal}
+                unit="台"
+                to={`/devices?project=${encodeURIComponent(projectKey)}`}
+                label="在物理设备页筛选查看"
+              />
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {tab === 'config' ? (
+        <div className="space-y-4" data-testid="project-tab-panel-config">
+          {/* 归属规则（ADR-0029 v2.7） */}
+          <Card data-testid="detail-rules">
+            <CardHeader className="flex items-center justify-between gap-2 pb-3">
+              <CardTitle className="flex items-center gap-2 text-sm font-medium">
+                <Link2 size={16} className="text-muted-foreground" />
+                归属规则
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="py-3 pt-0">
+              {(project.match_products ?? []).length > 0 ? (
+                <div
+                  className="mb-2 flex flex-wrap items-center gap-1.5"
+                  data-testid="detail-rules-products"
+                >
+                  <span className="text-xs text-muted-foreground">产品规则（优先）</span>
+                  {(project.match_products ?? []).map((product) => (
+                    <span key={product} className="inline-flex items-center gap-1">
+                      <Badge
+                        variant="outline"
+                        className="border-primary/40 font-mono text-xs text-primary"
+                      >
+                        {product}
+                      </Badge>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          aria-label={`移除产品规则 ${product}`}
+                          title="删除此 product 规则（删除后设备回退型号规则归属）"
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => void handleRemoveRule(product, 'PRODUCT')}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {(project.match_models ?? []).length > 0 ||
+              (project.match_products ?? []).length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(project.match_models ?? []).map((model) => (
+                    <span key={model} className="inline-flex items-center gap-1">
+                      <Badge variant="outline" className="font-mono text-xs">
+                        {model}
+                      </Badge>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          aria-label={`移除规则 ${model}`}
+                          title="删除此型号规则（设备归属不动，心跳按新规则状态收敛）"
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => void handleRemoveRule(model)}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className={cn('text-xs', TEXT.subtitle)} data-testid="rules-empty">
+                  暂无归属规则
+                </p>
+              )}
+              {modelsQ.isLoading ? (
+                <Skeleton className="mt-2 h-5 w-40" />
+              ) : modelsQ.isError ? (
+                <div
+                  className={cn(
+                    'mt-2 flex items-center justify-between gap-2 text-xs',
+                    TEXT.destructive,
+                  )}
+                  data-testid="models-load-error"
+                >
+                  <span>归属型号加载失败，无法确认是否有设备归属此项目。</span>
+                  <button
+                    type="button"
+                    onClick={() => void modelsQ.refetch()}
+                    className="underline underline-offset-2"
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : modelsQ.data && modelsQ.data.length > 0 ? (
+                <p className={cn('mt-2 text-xs', TEXT.subtitle)} data-testid="hanging-models">
+                  当前归属此项目的设备型号：{coverageSummary(modelsQ.data)}
+                </p>
+              ) : (
+                <p
+                  className={cn('mt-2 text-xs', TEXT.subtitle)}
+                  data-testid="hanging-models-empty"
+                >
+                  当前没有设备归属此项目
+                </p>
+              )}
+              <Button
+                variant="link"
+                size="sm"
+                className="mt-1 h-auto p-0 text-xs"
+                onClick={() => navigate('/projects?tab=models')}
+              >
+                前往「{ENTITY_LABELS.project} · 机型归属管理」维护映射规则
+              </Button>
+            </CardContent>
+          </Card>
+
+          {/* ADR-0067 v1.1：项目级日志预设（log_profile）只读展示与版本可见性 */}
           <Card data-testid="detail-log-profile">
-            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="flex items-center gap-2 text-sm font-medium">
                   <SlidersHorizontal size={16} className="text-muted-foreground" />
@@ -510,7 +797,7 @@ export default function ProjectDetailPage() {
                   className="font-mono text-[11px]"
                   data-testid="project-log-profile-version"
                 >
-                  v{version}
+                  v{logProfileVersion}
                 </Badge>
                 {project.source === 'SEED' ? (
                   <Badge variant="secondary" data-testid="project-log-profile-status">
@@ -538,7 +825,7 @@ export default function ProjectDetailPage() {
                 </Button>
               ) : null}
             </CardHeader>
-            <CardContent className="space-y-2 py-3">
+            <CardContent className="space-y-2 py-3 pt-0">
               {profileEntries.length > 0 && normalizedProfile ? (
                 <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
                   {profileEntries.map((spec) => (
@@ -558,263 +845,18 @@ export default function ProjectDetailPage() {
                 <p className={cn('text-xs', TEXT.subtitle)} data-testid="log-profile-empty">
                   {project.source === 'SEED'
                     ? '系统回填（SEED）项目不支持日志预设；请创建 USER 项目并映射型号后再配置。'
-                    : '未配置项目级日志预设；关联 Plan 将沿用脚本默认（如 4096 MB）或步骤显式覆盖。'}
+                    : '未配置项目级日志预设；关联测试方案将沿用脚本默认（如 4096 MB）或步骤显式覆盖。'}
                 </p>
               )}
               <p className={cn('text-[11px]', TEXT.subtitle)}>
-                生效范围：仅作用于绑定本项目且全部有效目标设备均归属本项目的 Plan（步骤显式覆盖优先级高于项目预设）；每次内容变更自动递增版本号并写入系统审计。
+                生效范围（ADR-0067 v1.1）：作用于绑定本项目的测试方案，以及所选有效目标设备 100% 归属本项目时派发的「通用测试方案」（步骤显式覆盖优先级高于项目预设）；每次内容变更自动递增版本号并写入系统审计。
               </p>
             </CardContent>
           </Card>
-        );
-      })()}
+        </div>
+      ) : null}
 
-      {/* KPI 带（与列表页/抽屉同款形态） */}
-      <Card data-testid="detail-kpi-strip">
-        <CardContent className="py-3">
-          <div className="grid grid-cols-2 divide-x md:grid-cols-4">
-            <div className="px-4 py-1 text-center">
-              <p className="text-lg font-bold leading-none text-foreground">{project.device_count}</p>
-              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>设备</p>
-            </div>
-            <div className="px-4 py-1 text-center">
-              <p className="text-lg font-bold leading-none text-foreground">{project.plan_count}</p>
-              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>Plan</p>
-            </div>
-            <div className="px-4 py-1 text-center">
-              <p className="text-lg font-bold leading-none text-foreground">{project.total_run_count}</p>
-              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>历史 Run</p>
-            </div>
-            <div className="px-4 py-1 text-center">
-              <p
-                className={cn(
-                  'text-lg font-bold leading-none',
-                  project.running_run_count > 0 ? 'text-success' : 'text-foreground',
-                )}
-              >
-                {project.running_run_count}
-              </p>
-              <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>在跑 Run</p>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* 设备块 */}
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <Smartphone size={16} className="text-muted-foreground" />
-              设备（{project.device_count}）
-              {devicesHiddenByFilter && (
-                <span
-                  className="text-xs font-normal text-muted-foreground"
-                  data-testid="devices-count-scope"
-                >
-                  含退役未显示
-                </span>
-              )}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="py-3">
-            {devicesQ.isLoading ? (
-              <Skeleton className="h-24 w-full" />
-            ) : devicesQ.isError ? (
-              // 查询失败不得读成「该项目暂无设备」——那是成功空结果的语义
-              <div
-                className={cn('flex items-center justify-between gap-2 text-xs', TEXT.destructive)}
-                data-testid="devices-load-error"
-              >
-                <span>设备列表加载失败，无法确认项目设备。</span>
-                <button
-                  type="button"
-                  onClick={() => void devicesQ.refetch()}
-                  className="underline underline-offset-2"
-                >
-                  重试
-                </button>
-              </div>
-            ) : devices.length === 0 ? (
-              <InlineEmpty>该项目暂无设备</InlineEmpty>
-            ) : (
-              <ul className="divide-y">
-                {devices.map((device) => (
-                  <li key={device.id} className="flex items-center justify-between py-2">
-                    <span className="font-mono text-xs">{device.serial}</span>
-                    <div className="flex items-center gap-2">
-                      <span className={cn('text-xs', TEXT.subtitle)}>
-                        {device.model || '未知设备'}
-                      </span>
-                      <StatusBadge kind="device" status={device.status} size="sm" />
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {!devicesQ.isLoading && !devicesQ.isError && devicesTruncated && (
-              <TruncationNote
-                count={devicesTotal}
-                unit="台"
-                to={`/devices?project=${encodeURIComponent(projectKey)}`}
-                label="在设备页筛选查看"
-              />
-            )}
-          </CardContent>
-        </Card>
-
-        {/* 计划块 */}
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <FileBox size={16} className="text-muted-foreground" />
-              计划（{project.plan_count}）
-              {plansHiddenByFilter && (
-                <span
-                  className="text-xs font-normal text-muted-foreground"
-                  data-testid="plans-count-scope"
-                >
-                  含 legacy 未显示
-                </span>
-              )}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="py-3">
-            {plansQ.isLoading ? (
-              <Skeleton className="h-24 w-full" />
-            ) : plansQ.isError ? (
-              // 查询失败不得读成「该项目暂无计划」——那是成功空结果的语义
-              <div
-                className={cn('flex items-center justify-between gap-2 text-xs', TEXT.destructive)}
-                data-testid="plans-load-error"
-              >
-                <span>计划列表加载失败，无法确认项目计划。</span>
-                <button
-                  type="button"
-                  onClick={() => void plansQ.refetch()}
-                  className="underline underline-offset-2"
-                >
-                  重试
-                </button>
-              </div>
-            ) : plans.length === 0 ? (
-              <InlineEmpty>该项目暂无计划</InlineEmpty>
-            ) : (
-              <ul className="divide-y">
-                {plans.map((plan) => (
-                  <li key={plan.id} className="flex items-center justify-between py-2">
-                    <span className="truncate text-sm">{plan.name}</span>
-                    <span className={cn('shrink-0 text-xs', TEXT.subtitle)}>
-                      {plan.steps?.length ?? 0} 步骤
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {!plansQ.isLoading && !plansQ.isError && plansTruncated && (
-              <TruncationNote
-                count={plansTotal}
-                unit="个"
-                to={`/orchestration/plans?project=${encodeURIComponent(projectKey)}`}
-                label="在 Plan 管理页筛选查看"
-              />
-            )}
-          </CardContent>
-        </Card>
-
-        {/* 结果块：最近跑得怎么样（v2.5 D13——KPI + S 级清单；堆叠趋势留给全局） */}
-        <Card className="lg:col-span-2">
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <ListTodo size={16} className="text-muted-foreground" />
-              最近 30 天
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            {riskTrendQ.isLoading ? (
-              <Skeleton className="h-24 w-full" />
-            ) : riskTrendQ.isError ? (
-              // 查询失败不得画成 0 Run / 0%——那是「全部失败 / 无数据」的语义
-              <div
-                className={cn('flex items-center justify-between gap-2 text-xs', TEXT.destructive)}
-                data-testid="risk-trend-load-error"
-              >
-                <span>结果数据加载失败，暂无法确认近 30 天运行情况。</span>
-                <button
-                  type="button"
-                  onClick={() => void riskTrendQ.refetch()}
-                  className="underline underline-offset-2"
-                >
-                  重试
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {/* KPI 行：run 数 / 成功率 / S 级事件数 */}
-                <div className="grid grid-cols-3 divide-x">
-                  <div className="px-4 text-center">
-                    <p className="text-lg font-bold leading-none text-foreground">
-                      {riskTrendQ.data?.total_runs ?? 0}
-                    </p>
-                    <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>Run</p>
-                  </div>
-                  <div className="px-4 text-center">
-                    {/* 无 Run 时成功率为 0/0——渲染成 0% 会与「全部失败」不可分，显示「—」 */}
-                    <p
-                      className="text-lg font-bold leading-none text-foreground"
-                      data-testid="success-rate-kpi"
-                    >
-                      {riskTrendQ.data?.total_runs === 0
-                        ? '—'
-                        : `${((riskTrendQ.data?.success_rate ?? 0) * 100).toFixed(0)}%`}
-                    </p>
-                    <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>成功率</p>
-                  </div>
-                  <div className="px-4 text-center">
-                    <p className={cn(
-                      'text-lg font-bold leading-none',
-                      (riskTrendQ.data?.s_runs?.length ?? 0) > 0 ? 'text-destructive' : 'text-foreground',
-                    )}>
-                      {riskTrendQ.data?.s_runs?.length ?? 0}
-                    </p>
-                    <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>S 级事件</p>
-                  </div>
-                </div>
-
-                {/* S 级事件清单（可点进 run） */}
-                {(riskTrendQ.data?.s_runs?.length ?? 0) > 0 ? (
-                  <div className="space-y-1">
-                    {riskTrendQ.data!.s_runs!.map((s) => (
-                      <button
-                        key={s.run_id}
-                        type="button"
-                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted/60"
-                        onClick={() => navigate(`/execution/plan-runs/${s.run_id}`)}
-                      >
-                        <span className="shrink-0 rounded bg-destructive/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-destructive">
-                          S
-                        </span>
-                        <span className="font-mono">#{s.run_id}</span>
-                        <span className="ml-auto text-muted-foreground">
-                          {s.started_at ? formatLocalDateTime(s.started_at) : ''}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p className={cn('text-xs', TEXT.subtitle)}>
-                    {riskTrendQ.data?.total_runs
-                      ? '近 30 天无 S 级事件'
-                      : '暂无运行数据——新 Run 派发完成后开始积累'}
-                  </p>
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* 编辑项目（G17 收尾：JIRA 键等登记簿字段的人工修正通道） */}
+      {/* 编辑项目（G17 收尾：JIRA 键与 log_profile 的人工修正通道） */}
       {isAdmin && project ? (
         <EditProjectDialog
           isOpen={editOpen}

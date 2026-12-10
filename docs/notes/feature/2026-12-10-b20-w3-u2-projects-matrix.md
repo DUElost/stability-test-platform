@@ -1,0 +1,31 @@
+# B20 W3-U2：项目管理 2 页签收纳与项目详情 4 页签（Build × 专项覆盖矩阵）
+
+Status: implemented
+Class: feature
+Refs: #4447
+
+## Decision
+
+按批次 B20（载体 #4447）与领域/前端 IA 重构总纲 v1.2 §5.4 实施 `W3-U2`：
+
+1. **`ProjectsPage` 拆分为 2 个 URL 同步页签（`?tab=projects|models`）**：
+   - 标题同源 `ENTITY_LABELS.project`（「项目管理」）；
+   - 「项目列表」页签聚焦项目卡片、生命周期/facet 筛选与卡片内「发起测试」直达入口（`/execution/plan-execute?project=:key`）；
+   - 低频「机型归属管理」页签收纳 `InventoryModelsTable`、`MapModelsDialog` 与 SEED 待转正队列（页签显示待归属 + SEED 待办计数，点击顶栏「待归属设备」KPI 亦可直切）。
+2. **`ProjectDetailPage` 拆分为 4 个 URL 同步页签（`?tab=matrix|plans|devices|config`）**：
+   - **Build × 专项矩阵（默认）**：由 `ProjectCoverageMatrixTab.tsx` 消费 Wave 1 W1-U4 `GET /api/v1/projects/{key}/matrix` 与近 30 天风险摘要；已测格显示根任务 ID、状态、全树设备/节点数与通用方案标记并直达 `/execution/plan-runs/:rootId`；未测空位格带入 `/execution/plan-execute?project=:key&specialty=:spec`；兼容 `single` / `mixed` / `unknown` 三桶与 `truncated` 截断提示，报错时渲染错误条不吞空矩阵；
+   - **专项任务与方案**：由 `ProjectPlansAndRunsTab.tsx` 按根任务树展示本项目近期专项任务（含经通用测试方案发起的跑次）与项目专属测试方案，并提供跳转通用方案库（`/orchestration/plans?project=__generic__`）与一键发起；
+   - **项目设备池**：以标准 `Table` 展示项目设备，保留 `#3194` 过滤后截断判据与 `#3497 F1` 错误态；
+   - **项目配置**：收纳 ADR-0029 v2.7 `MODEL`/`PRODUCT` 归属规则与 ADR-0067 v1.1 `log_profile` 展示/编辑，同步修正旧文案以准确说明通用测试方案单归属自动派生生效语义，不解除挂起的 `variables` / `storage_key`。
+
+## Alternatives
+
+- **在 `ProjectDetailPage` 继续单页垂直堆叠矩阵、任务、设备与配置卡片**：页面过长且在默认首屏并发发起全部 6 个查询；改为 4 个按需启用查询的 URL 页签可同时降低首屏负载与视觉噪音。
+
+## Verification
+
+- 待运行 `type-check`、`eslint --max-warnings 0`、`knip`、Vitest、Python 前端静态守卫、`check:quick` 与隔离 `stp-ui-review` 双视口双主题实机截图审阅后更新。
+
+## Revisit
+
+- 待生产部署后在 L4 联调验证 `Build × 专项` 空位格 → `/execution/plan-execute?project=&specialty=` → 派发完成回流矩阵全闭环。

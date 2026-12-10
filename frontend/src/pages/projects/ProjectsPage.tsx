@@ -1,20 +1,23 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FolderKanban, Layers, Plus, Link2, X } from 'lucide-react';
-import { Card, CardContent, CardHeader } from '@/components/ui/card';
+import { FolderKanban, Layers, Link2, Play, Plus, X } from 'lucide-react';
+import { PageContainer, PageHeader } from '@/components/layout';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { PageContainer, PageHeader } from '@/components/layout';
-import { ErrorState } from '@/components/ui/error-state';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty-state';
+import { ErrorState } from '@/components/ui/error-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
+import { StateTabs } from '@/components/ui/state-tabs';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 import { LAYOUT, STAT, TEXT } from '@/design-system/tokens';
-import { cn } from '@/lib/utils';
 import { useAuthSession } from '@/hooks/useAuthSession';
-import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { useConfirm } from '@/hooks/useConfirm';
+import { useListNavigationState } from '@/hooks/useListBackNavigation';
 import { useToast } from '@/hooks/useToast';
+import { useUrlFilterParams } from '@/hooks/useUrlFilterState';
+import { cn } from '@/lib/utils';
 import { api, toApiError } from '@/utils/api';
 import { projectKeys } from '@/utils/api/queryKeys';
 import type {
@@ -23,10 +26,16 @@ import type {
   ProjectMatchType,
   ProjectSummary,
 } from '@/utils/api/types';
-import InventoryModelsTable from './components/InventoryModelsTable';
 import CreateProjectDialog from './components/CreateProjectDialog';
+import InventoryModelsTable from './components/InventoryModelsTable';
 import MapModelsDialog from './components/MapModelsDialog';
 import { FACET_FIELDS, FACET_LABEL, type FacetField } from './facetFields';
+
+type ProjectsTabKey = 'projects' | 'models';
+
+function resolveTab(raw: string): ProjectsTabKey {
+  return raw === 'models' ? 'models' : 'projects';
+}
 
 function facetChipClass(active: boolean): string {
   return cn(
@@ -65,6 +74,13 @@ export default function ProjectsPage() {
   const queryClient = useQueryClient();
   const sessionQ = useAuthSession();
   const isAdmin = sessionQ.data?.role === 'admin';
+  const { getString, updateParams } = useUrlFilterParams();
+
+  const tab = resolveTab(getString('tab', 'projects'));
+  const setTab = (next: ProjectsTabKey) => {
+    updateParams({ tab: next === 'projects' ? undefined : next });
+  };
+
   const [facetFilters, setFacetFilters] = useState<Partial<Record<FacetField, string>>>({});
   // #709：默认只列 ACTIVE 项目；ARCHIVED/全部 作为复查入口显式切换。
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ARCHIVED' | 'ALL'>('ACTIVE');
@@ -81,6 +97,7 @@ export default function ProjectsPage() {
   const inventoryQ = useQuery({
     queryKey: projectKeys.inventoryModels(),
     queryFn: () => api.projects.inventoryModels(),
+    enabled: tab === 'models',
   });
 
   const summaryQ = useQuery({
@@ -160,8 +177,17 @@ export default function ProjectsPage() {
   });
 
   const previewMutation = useMutation({
-    mutationFn: ({ projectKey, reassign, values, matchType }: { projectKey: string; reassign: boolean; values: string[]; matchType: ProjectMatchType }) =>
-      api.projects.mapPreview(projectKey, values, reassign, matchType),
+    mutationFn: ({
+      projectKey,
+      reassign,
+      values,
+      matchType,
+    }: {
+      projectKey: string;
+      reassign: boolean;
+      values: string[];
+      matchType: ProjectMatchType;
+    }) => api.projects.mapPreview(projectKey, values, reassign, matchType),
     onSuccess: (preview) => setMapPreview(preview),
     onError: (err: unknown) => {
       toast.error(`预览失败: ${toApiError(err).message}`);
@@ -169,8 +195,17 @@ export default function ProjectsPage() {
   });
 
   const applyMutation = useMutation({
-    mutationFn: ({ projectKey, reassign, values, matchType }: { projectKey: string; reassign: boolean; values: string[]; matchType: ProjectMatchType }) =>
-      api.projects.mapApply(projectKey, values, reassign, matchType),
+    mutationFn: ({
+      projectKey,
+      reassign,
+      values,
+      matchType,
+    }: {
+      projectKey: string;
+      reassign: boolean;
+      values: string[];
+      matchType: ProjectMatchType;
+    }) => api.projects.mapApply(projectKey, values, reassign, matchType),
     onSuccess: (preview) => {
       invalidateProjects();
       setMapOpen(false);
@@ -203,61 +238,31 @@ export default function ProjectsPage() {
     };
   }, [projects]);
 
+  const unassignedCount = summaryQ.data?.unassigned_devices ?? 0;
+  const seedCount = (seedQ.data ?? []).length;
+  const modelsAttentionCount = unassignedCount + seedCount;
+
+  const tabItems = [
+    {
+      key: 'projects',
+      label: '项目列表',
+      count: projects ? projects.length : undefined,
+      testId: 'projects-tab-list',
+    },
+    {
+      key: 'models',
+      label: '机型归属管理',
+      count: modelsAttentionCount > 0 ? modelsAttentionCount : undefined,
+      testId: 'projects-tab-models',
+    },
+  ];
+
   return (
     <PageContainer width="content" className={LAYOUT.pageGap}>
       <PageHeader
-        title="项目登记簿"
-        subtitle="按客户与机型登记项目归属，维护 JIRA 集成。"
-      />
-
-      {/* KPI 带：稀疏数字条，待归属优先 */}
-      <Card data-testid="kpi-strip">
-        <CardContent className="py-3.5">
-          <div className="grid grid-cols-3 divide-x divide-border">
-            <div className="px-4">
-              <p className={STAT.label}>待归属设备</p>
-              <p
-                className={cn(
-                  STAT.value,
-                  'mt-2 text-2xl',
-                  (summaryQ.data?.unassigned_devices ?? 0) > 0
-                    ? 'text-warning'
-                    : 'text-success',
-                )}
-              >
-                {summaryQ.data?.unassigned_devices ?? '—'}
-              </p>
-            </div>
-            <div className="px-4">
-              <p className={STAT.label}>人工项目</p>
-              <p className={cn(STAT.value, 'mt-2 text-2xl')}>{totals.projects}</p>
-            </div>
-            <div className="px-4">
-              <p className={STAT.label}>在跑 Run</p>
-              <p
-                className={cn(
-                  STAT.value,
-                  'mt-2 text-2xl',
-                  totals.running > 0 ? 'text-success' : undefined,
-                )}
-              >
-                {totals.running}
-              </p>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* ── 主区块：人工项目 ───────────────────────────────── */}
-      <section aria-label="人工项目" className="space-y-3">
-        <div className="flex items-end justify-between gap-4">
-          <div>
-            <h2 className={cn('text-base font-semibold', TEXT.heading)}>项目</h2>
-            <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
-              {(projects ?? []).length} 个项目 · 点击卡片查看详情，JIRA 项目键等字段在详情页维护
-            </p>
-          </div>
-          {isAdmin ? (
+        title={ENTITY_LABELS.project}
+        action={
+          isAdmin ? (
             <Button
               size="sm"
               data-testid="create-project-open"
@@ -266,351 +271,454 @@ export default function ProjectsPage() {
               <Plus className="mr-1.5 h-4 w-4" />
               新建项目
             </Button>
-          ) : null}
-        </div>
+          ) : undefined
+        }
+      />
 
-        {/* #709：生命周期筛选，默认 ACTIVE；归档项目经此复查/解档 */}
-        <div
-          role="group"
-          aria-label="生命周期筛选"
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          <span className={cn('mr-0.5 text-xs', TEXT.subtitle)}>生命周期</span>
-          {([
-            ['ACTIVE', '在用'],
-            ['ARCHIVED', '已归档'],
-            ['ALL', '全部'],
-          ] as const).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              data-testid={`status-${value}`}
-              aria-pressed={statusFilter === value}
-              onClick={() => setStatusFilter(value)}
-              className={facetChipClass(statusFilter === value)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {/* facet 筛选：chip 单选（点选中值过滤，选「全部」恢复） */}
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-          {FACET_FIELDS.map((field) => (
-            <div
-              key={field}
-              role="group"
-              aria-label={`${FACET_LABEL[field]}筛选`}
-              className="flex flex-wrap items-center gap-1.5"
-            >
-              <span className={cn('mr-0.5 text-xs', TEXT.subtitle)}>
-                {FACET_LABEL[field]}
-              </span>
-              <button
-                type="button"
-                data-testid={`facet-${field}-all`}
-                aria-pressed={!facetFilters[field]}
-                onClick={() => setFacetFilters((prev) => ({ ...prev, [field]: undefined }))}
-                className={facetChipClass(!facetFilters[field])}
-              >
-                全部
-              </button>
-              {facetOptions(projects ?? [], field).map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  data-testid={`facet-${field}-${value}`}
-                  aria-pressed={facetFilters[field] === value}
-                  onClick={() =>
-                    setFacetFilters((prev) => ({
-                      ...prev,
-                      [field]: prev[field] === value ? undefined : value,
-                    }))
-                  }
-                  className={facetChipClass(facetFilters[field] === value)}
-                >
-                  {value}
-                </button>
-              ))}
-            </div>
-          ))}
-        </div>
-
-        {activeFacetCount > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className={TEXT.subtitle}>命中 {filtered.length} 个：</span>
-            {Object.entries(facetFilters)
-              .filter(([, v]) => v)
-              .map(([k, v]) => (
-                <Badge key={k} variant="secondary" className="gap-1 py-1 pl-2.5 pr-1">
-                  {FACET_LABEL[k as FacetField]}: {v}
-                  <button
-                    type="button"
-                    aria-label={`清除${FACET_LABEL[k as FacetField]}筛选`}
-                    data-testid={`facet-clear-${k}`}
-                    className="rounded-full p-0.5 hover:bg-muted"
-                    onClick={() => setFacetFilters((prev) => ({ ...prev, [k]: undefined }))}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </Badge>
-              ))}
+      {/* KPI 带：稀疏数字条，待归属优先 */}
+      <Card data-testid="kpi-strip">
+        <CardContent className="py-3.5">
+          <div className="grid grid-cols-3 divide-x divide-border">
             <button
               type="button"
-              data-testid="facet-clear-all"
-              onClick={() => setFacetFilters({})}
-              className={cn(TEXT.subtitle, 'underline-offset-2 hover:underline')}
+              onClick={() => setTab('models')}
+              className="px-4 text-left transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-l-md"
+              aria-label="切换至机型归属管理"
             >
-              清空全部
-            </button>
-          </div>
-        )}
-
-        {isLoading ? (
-          <PageSkeleton.Cards count={3} layout="grid" />
-        ) : isError ? (
-          <ErrorState
-            title="加载项目失败"
-            description={(error as Error)?.message || '请检查网络连接或稍后重试'}
-            onRetry={() => void refetch()}
-          />
-        ) : filtered.length === 0 && !projects?.length ? (
-          <EmptyState
-            title="暂无项目"
-            description="点击右上角「新建项目」创建第一个项目；再到下方「型号映射」把勾选的型号归入它。"
-            icon={<FolderKanban className="w-16 h-16" />}
-          />
-        ) : filtered.length === 0 ? (
-          <EmptyState
-            title="没有匹配的项目"
-            description="点击筛选项的「全部」或清空全部后重试。"
-            icon={<Layers className="w-16 h-16" />}
-          />
-        ) : (
-          <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-            {filtered.map((project) => (
-              <Card
-                key={project.project_key}
-                data-testid="project-card"
-                role="button"
-                tabIndex={0}
-                className="cursor-pointer transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => navigate(`/projects/${project.project_key}`, { state: listNavState })}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    navigate(`/projects/${project.project_key}`, { state: listNavState });
-                  }
-                }}
+              <p className={STAT.label}>待归属设备</p>
+              <p
+                className={cn(
+                  STAT.value,
+                  'mt-2 text-2xl',
+                  summaryQ.isError
+                    ? 'text-muted-foreground'
+                    : unassignedCount > 0
+                      ? 'text-warning'
+                      : 'text-success',
+                )}
               >
-                <CardContent className="py-5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-3">
-                      <div
-                        data-testid={`project-avatar-${project.project_key}`}
-                        aria-hidden
-                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-sm font-semibold text-primary"
-                      >
-                        {project.display_name.slice(0, 1).toUpperCase()}
-                      </div>
-                      <div className="min-w-0">
-                        <h3 className={cn('truncate font-medium', TEXT.heading)}>
-                          {project.display_name}
-                        </h3>
-                        <p className={cn('font-mono text-xs', TEXT.subtitle)}>
-                          {project.project_key}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="shrink-0 text-right">
-                      <p className={cn(STAT.value, 'text-2xl')}>{project.device_count}</p>
-                      <p className={cn('mt-1', STAT.label)}>台设备</p>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {project.status === 'ARCHIVED' ? (
-                      <Badge variant="secondary" className="text-[11px] font-normal">
-                        已归档
-                      </Badge>
-                    ) : project.running_run_count > 0 ? (
-                      <Badge variant="success" className="text-[11px] font-normal">
-                        {project.running_run_count} 在跑
-                      </Badge>
-                    ) : (
-                      <Badge variant="outline" className="text-[11px] font-normal">
-                        空闲
-                      </Badge>
-                    )}
-                    {FACET_FIELDS.map((field) => {
-                      const value = project[field];
-                      if (Array.isArray(value)) {
-                        if (value.length === 0) return null;
-                        return (
-                          <Badge key={field} variant="outline" className="text-[11px] font-normal">
-                            {FACET_LABEL[field]}: {value.join('、')}
-                          </Badge>
-                        );
-                      }
-                      if (!value) return null;
-                      return (
-                        <Badge key={field} variant="outline" className="text-[11px] font-normal">
-                          {FACET_LABEL[field]}: {value}
-                        </Badge>
-                      );
-                    })}
-                  </div>
-
-                  {(project.match_models ?? []).length > 0 ? (
-                    <p
-                      className={cn(
-                        'mt-2 truncate font-mono text-[11px]',
-                        TEXT.subtitle,
-                      )}
-                      title={(project.match_models ?? []).join(' · ')}
-                    >
-                      映射型号：{(project.match_models ?? []).join(' · ')}
-                    </p>
-                  ) : null}
-                  {(project.match_products ?? []).length > 0 ? (
-                    <p
-                      className={cn(
-                        'mt-1 truncate font-mono text-[11px]',
-                        TEXT.subtitle,
-                      )}
-                      title={(project.match_products ?? []).join(' · ')}
-                      data-testid="project-match-products"
-                    >
-                      映射产品：{(project.match_products ?? []).join(' · ')}
-                    </p>
-                  ) : null}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* ── 主区块：归属规则（规则目标 vs 实际台数） ────────── */}
-      <Card data-testid="inventory-section">
-        <CardHeader className="pb-3">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className={cn('text-sm font-medium', TEXT.heading)}>归属规则</h2>
-              <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
-                勾选型号批量归入项目；规则目标与实际台数不一致（⚠）即页面待办
+                {summaryQ.isError ? '—' : (summaryQ.data?.unassigned_devices ?? '—')}
+              </p>
+            </button>
+            <div className="px-4">
+              <p className={STAT.label}>人工项目</p>
+              <p className={cn(STAT.value, 'mt-2 text-2xl')}>
+                {isError ? '—' : totals.projects}
               </p>
             </div>
-            {isAdmin ? (
-              <Button
-                size="sm"
-                variant="outline"
-                data-testid="map-models-open"
-                onClick={() => {
-                  setMapPreview(null);
-                  setMapOpen(true);
-                }}
+            <div className="px-4">
+              <p className={STAT.label}>在跑专项任务</p>
+              <p
+                className={cn(
+                  STAT.value,
+                  'mt-2 text-2xl',
+                  !isError && totals.running > 0 ? 'text-success' : undefined,
+                )}
               >
-                <Link2 className="mr-1.5 h-4 w-4" />
-                映射所选型号{selectedModels.length ? `（${selectedModels.length}）` : ''}
-              </Button>
-            ) : null}
+                {isError ? '—' : totals.running}
+              </p>
+            </div>
           </div>
-        </CardHeader>
-        <CardContent>
-          <InventoryModelsTable
-            models={inventoryQ.data}
-            summary={summaryQ.data}
-            selectedModels={selectedModels}
-            onSelectedModelsChange={setSelectedModels}
-            isLoading={inventoryQ.isLoading}
-            isError={inventoryQ.isError}
-            errorMessage={(inventoryQ.error as Error)?.message}
-            onRetry={() => {
-              void inventoryQ.refetch();
-              void summaryQ.refetch();
-            }}
-          />
         </CardContent>
       </Card>
 
-      {/* ── 次区块：SEED 待转正队列 ────────────────────────── */}
-      {(seedQ.data ?? []).length > 0 && (
-        <Card data-testid="seed-queue">
-          <CardHeader className="pb-3">
-            <div>
-              <h2 className={cn('text-sm font-medium', TEXT.heading)}>待转正（SEED 回填）</h2>
-              <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
-                P1 脚本灌入的归属标签；转正为人工项目后出现在上方列表与筛选下拉，
-                持有设备按型号预填归属规则
-              </p>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-2">
-              {seedQ.data?.map((seed) => (
-                <div
-                  key={seed.project_key}
-                  className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2"
+      <StateTabs
+        items={tabItems}
+        activeKey={tab}
+        onChange={(next) => setTab(resolveTab(next))}
+        testId="projects-tabs"
+        ariaLabel="项目管理视图切换"
+      />
+
+      {tab === 'projects' ? (
+        <section aria-label="人工项目" className="space-y-3" data-testid="projects-list-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* #709：生命周期筛选，默认 ACTIVE；归档项目经此复查/解档 */}
+            <div
+              role="group"
+              aria-label="生命周期筛选"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <span className={cn('mr-0.5 text-xs', TEXT.subtitle)}>生命周期</span>
+              {([
+                ['ACTIVE', '在用'],
+                ['ARCHIVED', '已归档'],
+                ['ALL', '全部'],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  data-testid={`status-${value}`}
+                  aria-pressed={statusFilter === value}
+                  onClick={() => setStatusFilter(value)}
+                  className={facetChipClass(statusFilter === value)}
                 >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium">{seed.display_name}</span>
-                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                        {seed.project_key}
-                      </span>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className={cn('text-xs', TEXT.subtitle)}>
+              点击卡片进入项目覆盖矩阵与配置
+            </p>
+          </div>
+
+          {/* facet 筛选：chip 单选（点选中值过滤，选「全部」恢复） */}
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+            {FACET_FIELDS.map((field) => (
+              <div
+                key={field}
+                role="group"
+                aria-label={`${FACET_LABEL[field]}筛选`}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span className={cn('mr-0.5 text-xs', TEXT.subtitle)}>
+                  {FACET_LABEL[field]}
+                </span>
+                <button
+                  type="button"
+                  data-testid={`facet-${field}-all`}
+                  aria-pressed={!facetFilters[field]}
+                  onClick={() => setFacetFilters((prev) => ({ ...prev, [field]: undefined }))}
+                  className={facetChipClass(!facetFilters[field])}
+                >
+                  全部
+                </button>
+                {facetOptions(projects ?? [], field).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    data-testid={`facet-${field}-${value}`}
+                    aria-pressed={facetFilters[field] === value}
+                    onClick={() =>
+                      setFacetFilters((prev) => ({
+                        ...prev,
+                        [field]: prev[field] === value ? undefined : value,
+                      }))
+                    }
+                    className={facetChipClass(facetFilters[field] === value)}
+                  >
+                    {value}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+
+          {activeFacetCount > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={TEXT.subtitle}>命中 {filtered.length} 个：</span>
+              {Object.entries(facetFilters)
+                .filter(([, v]) => v)
+                .map(([k, v]) => (
+                  <Badge key={k} variant="secondary" className="gap-1 py-1 pl-2.5 pr-1">
+                    {FACET_LABEL[k as FacetField]}: {v}
+                    <button
+                      type="button"
+                      aria-label={`清除${FACET_LABEL[k as FacetField]}筛选`}
+                      data-testid={`facet-clear-${k}`}
+                      className="rounded-full p-0.5 hover:bg-muted"
+                      onClick={() => setFacetFilters((prev) => ({ ...prev, [k]: undefined }))}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </Badge>
+                ))}
+              <button
+                type="button"
+                data-testid="facet-clear-all"
+                onClick={() => setFacetFilters({})}
+                className={cn(TEXT.subtitle, 'underline-offset-2 hover:underline')}
+              >
+                清空全部
+              </button>
+            </div>
+          )}
+
+          {isLoading ? (
+            <PageSkeleton.Cards count={3} layout="grid" />
+          ) : isError ? (
+            <ErrorState
+              title="加载项目失败"
+              description={(error as Error)?.message || '请检查网络连接或稍后重试'}
+              onRetry={() => void refetch()}
+            />
+          ) : filtered.length === 0 && !projects?.length ? (
+            <EmptyState
+              title="暂无项目"
+              description="点击右上角「新建项目」创建第一个项目；再到「机型归属管理」页签把设备型号归入项目。"
+              icon={<FolderKanban className="w-16 h-16" />}
+            />
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              title="没有匹配的项目"
+              description="点击筛选项的「全部」或清空全部后重试。"
+              icon={<Layers className="w-16 h-16" />}
+            />
+          ) : (
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
+              {filtered.map((project) => (
+                <Card
+                  key={project.project_key}
+                  data-testid="project-card"
+                  role="button"
+                  tabIndex={0}
+                  className="cursor-pointer transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() =>
+                    navigate(`/projects/${project.project_key}`, { state: listNavState })
+                  }
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      navigate(`/projects/${project.project_key}`, { state: listNavState });
+                    }
+                  }}
+                >
+                  <CardContent className="py-5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <div
+                          data-testid={`project-avatar-${project.project_key}`}
+                          aria-hidden
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-sm font-semibold text-primary"
+                        >
+                          {project.display_name.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className={cn('truncate font-medium', TEXT.heading)}>
+                            {project.display_name}
+                          </h3>
+                          <p className={cn('font-mono text-xs', TEXT.subtitle)}>
+                            {project.project_key}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p className={cn(STAT.value, 'text-2xl')}>{project.device_count}</p>
+                        <p className={cn('mt-1', STAT.label)}>台设备</p>
+                      </div>
                     </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {seed.device_count} 台设备
-                      {(seed.match_models ?? []).length > 0
-                        ? ` · ${(seed.match_models ?? []).length} 个型号`
-                        : ''}
-                    </p>
-                  </div>
-                  {seed.project_key === 'LEGACY' ? (
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="text-xs text-muted-foreground" title="无型号设备兜底">
-                        兜底标签
-                      </span>
-                      {isAdmin && (
+
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      {project.status === 'ARCHIVED' ? (
+                        <Badge variant="secondary" className="text-[11px] font-normal">
+                          已归档
+                        </Badge>
+                      ) : project.running_run_count > 0 ? (
+                        <Badge variant="success" className="text-[11px] font-normal">
+                          {project.running_run_count} 在跑
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-[11px] font-normal">
+                          空闲
+                        </Badge>
+                      )}
+                      {FACET_FIELDS.map((field) => {
+                        const value = project[field];
+                        if (Array.isArray(value)) {
+                          if (value.length === 0) return null;
+                          return (
+                            <Badge
+                              key={field}
+                              variant="outline"
+                              className="text-[11px] font-normal"
+                            >
+                              {FACET_LABEL[field]}: {value.join('、')}
+                            </Badge>
+                          );
+                        }
+                        if (!value) return null;
+                        return (
+                          <Badge
+                            key={field}
+                            variant="outline"
+                            className="text-[11px] font-normal"
+                          >
+                            {FACET_LABEL[field]}: {value}
+                          </Badge>
+                        );
+                      })}
+                    </div>
+
+                    {(project.match_models ?? []).length > 0 ? (
+                      <p
+                        className={cn(
+                          'mt-2 truncate font-mono text-[11px]',
+                          TEXT.subtitle,
+                        )}
+                        title={(project.match_models ?? []).join(' · ')}
+                      >
+                        映射型号：{(project.match_models ?? []).join(' · ')}
+                      </p>
+                    ) : null}
+                    {(project.match_products ?? []).length > 0 ? (
+                      <p
+                        className={cn(
+                          'mt-1 truncate font-mono text-[11px]',
+                          TEXT.subtitle,
+                        )}
+                        title={(project.match_products ?? []).join(' · ')}
+                        data-testid="project-match-products"
+                      >
+                        映射产品：{(project.match_products ?? []).join(' · ')}
+                      </p>
+                    ) : null}
+
+                    {project.status === 'ACTIVE' ? (
+                      <div className="mt-3 flex items-center justify-end border-t border-border/60 pt-2.5">
                         <Button
                           size="sm"
                           variant="ghost"
-                          data-testid={`seed-abandon-${seed.project_key}`}
-                          disabled={abandonSeedMutation.isPending}
-                          onClick={() => void handleAbandonSeed(seed)}
+                          className="h-7 px-2 text-xs"
+                          data-testid={`project-quick-launch-${project.project_key}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(
+                              `/execution/plan-execute?project=${encodeURIComponent(project.project_key)}`,
+                            );
+                          }}
                         >
-                          放弃
+                          <Play className="mr-1 h-3 w-3" />
+                          发起测试
                         </Button>
-                      )}
-                    </div>
-                  ) : isAdmin ? (
-                    <div className="flex shrink-0 items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        data-testid={`seed-promote-${seed.project_key}`}
-                        disabled={promoteMutation.isPending}
-                        onClick={() => void handlePromote(seed)}
-                      >
-                        转为项目
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        data-testid={`seed-abandon-${seed.project_key}`}
-                        disabled={abandonSeedMutation.isPending}
-                        onClick={() => void handleAbandonSeed(seed)}
-                      >
-                        放弃
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
+                      </div>
+                    ) : null}
+                  </CardContent>
+                </Card>
               ))}
             </div>
-          </CardContent>
-        </Card>
+          )}
+        </section>
+      ) : (
+        <div className="space-y-4" data-testid="projects-models-panel">
+          {/* ── 归属规则（规则目标 vs 实际台数） ────────── */}
+          <Card data-testid="inventory-section">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className={cn('text-sm font-medium', TEXT.heading)}>归属规则</h2>
+                  <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
+                    勾选型号批量归入项目（ADR-0029 v2.7 支持 product 优先、model 回退）；规则目标与实际台数不一致（⚠）即页面待办
+                  </p>
+                </div>
+                {isAdmin ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid="map-models-open"
+                    onClick={() => {
+                      setMapPreview(null);
+                      setMapOpen(true);
+                    }}
+                  >
+                    <Link2 className="mr-1.5 h-4 w-4" />
+                    映射所选型号{selectedModels.length ? `（${selectedModels.length}）` : ''}
+                  </Button>
+                ) : null}
+              </div>
+            </CardHeader>
+            <CardContent>
+              <InventoryModelsTable
+                models={inventoryQ.data}
+                summary={summaryQ.data}
+                selectedModels={selectedModels}
+                onSelectedModelsChange={setSelectedModels}
+                isLoading={inventoryQ.isLoading}
+                isError={inventoryQ.isError}
+                errorMessage={(inventoryQ.error as Error)?.message}
+                onRetry={() => {
+                  void inventoryQ.refetch();
+                  void summaryQ.refetch();
+                }}
+              />
+            </CardContent>
+          </Card>
+
+          {/* ── 次区块：SEED 待转正队列 ────────────────────────── */}
+          {(seedQ.data ?? []).length > 0 && (
+            <Card data-testid="seed-queue">
+              <CardHeader className="pb-3">
+                <div>
+                  <h2 className={cn('text-sm font-medium', TEXT.heading)}>
+                    待转正（SEED 回填）
+                  </h2>
+                  <p className={cn('mt-0.5 text-xs', TEXT.subtitle)}>
+                    P1 脚本灌入的归属标签；转正为人工项目后出现在项目列表与筛选下拉，
+                    持有设备按型号预填归属规则
+                  </p>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-2">
+                  {seedQ.data?.map((seed) => (
+                    <div
+                      key={seed.project_key}
+                      className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium">
+                            {seed.display_name}
+                          </span>
+                          <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                            {seed.project_key}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {seed.device_count} 台设备
+                          {(seed.match_models ?? []).length > 0
+                            ? ` · ${(seed.match_models ?? []).length} 个型号`
+                            : ''}
+                        </p>
+                      </div>
+                      {seed.project_key === 'LEGACY' ? (
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className="text-xs text-muted-foreground"
+                            title="无型号设备兜底"
+                          >
+                            兜底标签
+                          </span>
+                          {isAdmin && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`seed-abandon-${seed.project_key}`}
+                              disabled={abandonSeedMutation.isPending}
+                              onClick={() => void handleAbandonSeed(seed)}
+                            >
+                              放弃
+                            </Button>
+                          )}
+                        </div>
+                      ) : isAdmin ? (
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            data-testid={`seed-promote-${seed.project_key}`}
+                            disabled={promoteMutation.isPending}
+                            onClick={() => void handlePromote(seed)}
+                          >
+                            转为项目
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`seed-abandon-${seed.project_key}`}
+                            disabled={abandonSeedMutation.isPending}
+                            onClick={() => void handleAbandonSeed(seed)}
+                          >
+                            放弃
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
       )}
 
       <CreateProjectDialog
