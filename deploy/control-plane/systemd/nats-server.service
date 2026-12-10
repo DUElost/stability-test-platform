@@ -1,0 +1,26 @@
+[Unit]
+Description=Stability Test Platform V2 NATS JetStream Server (ADR-0074)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stp-nats
+Group=stp-nats
+ExecStart=/usr/local/bin/nats-server -c /etc/stp-nats/nats-server.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+MemoryMax=1G
+StateDirectory=stp-nats
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stp-nats
+
+[Install]
+WantedBy=multi-user.target
