@@ -1,0 +1,352 @@
+# 统一主机能力前置收敛与受控回退（ADR-0071 / B17-U2）
+#
+# 由控制面 RunConsole（wrap_runconsole_with_upgrade_gate 持锁续期）调用：
+# - 仅变更实际缺失或策略偏离的项；全部满足时跳过写入与重启；
+# - 禁用/回退严禁卸载共享系统包（dnsmasq-base / iptables / flash 包 / udev 规则）；
+# - 回退严禁降级 /usr/local/sbin/stp-agent-priv；
+# - usb_net 变更前先执行只读残余核验（台账 + br-stpusb-* + usbnet-status）。
+---
+- name: Converge or roll back host capabilities
+  hosts: linux_hosts
+  gather_facts: false
+  become: false
+
+  tasks:
+    - name: Verify passwordless sudo availability when non-root without become password
+      ansible.builtin.shell: |
+        if ! sudo -n true >/dev/null 2>&1; then
+          echo "STP_MISSING_MANAGEMENT_CREDS: become_nopasswd_required"
+          exit 1
+        fi
+      changed_when: false
+      when:
+        - (ansible_user | default('')) != 'root'
+        - (ansible_become_password | default('') | length) == 0
+
+    # ── 1. flash 能力前置（与 ensure_flash_prereqs.yml / group_vars 同源）─────
+    - name: Check dialout group exists (#2133)
+      become: true
+      ansible.builtin.command: getent group dialout
+      register: agent_flash_dialout_group
+      changed_when: false
+      failed_when: false
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Ensure agent user is in dialout group (#2133)
+      become: true
+      ansible.builtin.user:
+        name: "{{ agent_user }}"
+        groups: dialout
+        append: true
+      register: agent_flash_dialout
+      failed_when: false
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_dialout_group.rc | default(1) == 0
+
+    - name: Check agent user is a dialout member (#2133/#2353)
+      become: true
+      ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx dialout
+      register: agent_flash_dialout_member
+      changed_when: false
+      failed_when: false
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Check plugdev group exists (#3493)
+      become: true
+      ansible.builtin.command: getent group plugdev
+      register: agent_flash_plugdev_group
+      changed_when: false
+      failed_when: false
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Ensure agent user is in plugdev group (#3493)
+      become: true
+      ansible.builtin.user:
+        name: "{{ agent_user }}"
+        groups: plugdev
+        append: true
+      register: agent_flash_plugdev
+      failed_when: false
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_plugdev_group.rc | default(1) == 0
+
+    - name: Check agent user is a plugdev member (#3493)
+      become: true
+      ansible.builtin.shell: id -nG {{ agent_user }} | tr ' ' '\n' | grep -qx plugdev
+      register: agent_flash_plugdev_member
+      changed_when: false
+      failed_when: false
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Ensure MTK ttyACM udev rule — 0660 + dialout (#2133/#2284)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
+        content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", GROUP=\"dialout\", MODE=\"0660\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_flash_udev_rule_0660
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_dialout_member.rc | default(1) == 0
+
+    - name: Ensure MTK ttyACM udev rule — 0666 fallback, not a dialout member (#2133/#2353)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/98-ttyacm-mtk.rules
+        content: "KERNEL==\"ttyACM*\", ATTRS{idVendor}==\"0e8d\", MODE=\"0666\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_flash_udev_rule_0666
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_dialout_member.rc | default(1) != 0
+
+    - name: Ensure ModemManager ignores MTK devices — 99-ttyacms.rules (ADR-0040 D8)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/99-ttyacms.rules
+        content: "ATTRS{idVendor}==\"0e8d\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_flash_udev_mm_rule
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Ensure Android USB udev rule — 0660 + plugdev (#3493)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/90-android.rules
+        content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0660\", GROUP=\"plugdev\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_flash_adb_rule_0660
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_plugdev_member.rc | default(1) == 0
+
+    - name: Ensure Android USB udev rule — 0666 fallback, not a plugdev member (#3493)
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/90-android.rules
+        content: "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", MODE=\"0666\"\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: agent_flash_adb_rule_0666
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - agent_flash_plugdev_member.rc | default(1) != 0
+
+    - name: Reload udev rules after rule change (#2133)
+      become: true
+      ansible.builtin.command: udevadm control --reload
+      changed_when: false
+      failed_when: false
+      when:
+        - agent_ensure_flash_prereqs | default(false) | bool
+        - >-
+          (agent_flash_udev_rule_0660.changed | default(false))
+          or (agent_flash_udev_rule_0666.changed | default(false))
+          or (agent_flash_udev_mm_rule.changed | default(false))
+          or (agent_flash_adb_rule_0660.changed | default(false))
+          or (agent_flash_adb_rule_0666.changed | default(false))
+
+    - name: Trigger udev to re-apply rules on plugged devices (#3493)
+      become: true
+      ansible.builtin.command: udevadm trigger
+      changed_when: false
+      failed_when: false
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    - name: Ensure flash prerequisite packages (#2133)
+      become: true
+      ansible.builtin.shell: |
+        set -o pipefail
+        pkg_installed() {
+          [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]
+        }
+        if ! command -v dpkg-query >/dev/null 2>&1; then
+          echo "SKIP: non-dpkg host"; exit 0
+        fi
+        missing=""
+        for pkg in {{ (agent_flash_prereq_packages + agent_flash_prereq_packages_v6 + agent_flash_prereq_packages_unisoc + agent_flash_prereq_packages_vbus) | join(' ') }}; do
+          if ! pkg_installed "$pkg"; then
+            case "$pkg" in
+              *-0) pkg_installed "${pkg}t64" || missing="$missing $pkg" ;;
+              *) missing="$missing $pkg" ;;
+            esac
+          fi
+        done
+        if [ -z "$missing" ]; then echo "OK: flash prereq packages present"; exit 0; fi
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing
+        echo "INSTALLED:$missing"
+      args:
+        executable: /bin/bash
+      register: agent_flash_prereq_pkgs
+      changed_when: "'INSTALLED:' in agent_flash_prereq_pkgs.stdout"
+      when: agent_ensure_flash_prereqs | default(false) | bool
+
+    # ── 2. usb_net 能力前置收敛 / 受控回退（ADR-0071 §3/§4/§6）───────────────
+    - name: Read-only residual check before usb_net configuration change (ADR-0071 §4.2)
+      become: true
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, os, subprocess, sys
+        from pathlib import Path
+        ACTIVE = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
+        install_dir = "{{ agent_install_dir | default('/opt/stability-test-agent') }}"
+        for p in (Path(install_dir) / "usbnet-sessions.json", Path("/run/stp-agent/usbnet-sessions.json")):
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                for sid, row in (data.get("sessions") or {}).items():
+                    if isinstance(row, dict) and row.get("status") in ACTIVE:
+                        print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: ledger session {sid}")
+                        sys.exit(2)
+        ip_proc = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False)
+        if ip_proc.returncode != 0:
+            print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: ip link show failed")
+            sys.exit(2)
+        if any("br-stpusb-" in ln for ln in ip_proc.stdout.splitlines()):
+            print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: active br-stpusb bridge in kernel")
+            sys.exit(2)
+        priv = "/usr/local/sbin/stp-agent-priv"
+        if os.path.isfile(priv) and os.access(priv, os.X_OK):
+            st = subprocess.run([priv, "usbnet-status"], capture_output=True, text=True, check=False)
+            if st.returncode == 0:
+                payload = json.loads(st.stdout or "{}")
+                if payload.get("active_bindings"):
+                    print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv active_bindings non-empty")
+                    sys.exit(2)
+            elif "STP_USBNET_DISABLED" not in f"{st.stdout} {st.stderr}":
+                print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: usbnet-status rc={st.returncode}")
+                sys.exit(2)
+        print("OK: usbnet idle")
+        PY
+      changed_when: false
+      when: agent_configure_usbnet | default(false) | bool
+
+    - name: Install and verify agent privilege wrapper for usb_net (ADR-0037)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../roles/agent_deploy/tasks/priv_wrapper.yml"
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_usbnet_enabled | default(false) | bool
+        - (agent_cap_action | default('converge')) != 'rollback'
+
+    - name: Ensure dnsmasq-base and iptables are installed when usbnet is enabled
+      become: true
+      ansible.builtin.apt:
+        name: "{{ agent_usbnet_packages }}"
+        state: present
+        install_recommends: false
+        update_cache: true
+        cache_valid_time: 86400
+      register: agent_usbnet_pkgs_task
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_usbnet_enabled | default(false) | bool
+
+    - name: Deploy root-owned /etc/stp-usbnet.conf per host policy
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/stp-usbnet.conf
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              'usbnet_enabled': (agent_usbnet_enabled | default(false) | bool),
+              'host_id': agent_host_id,
+              'control_plane_verify_pubkey': (agent_usbnet_verify_pubkey | default('')),
+              'allowed_usb_ports': (agent_usbnet_allowed_usb_ports | default([])),
+              'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
+              'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
+              'egress_profiles': (
+                agent_usbnet_egress_profiles | default({
+                  'direct': {
+                    'bridge': 'br-stpusb-dir',
+                    'subnet_cidr': '10.200.0.0/22',
+                    'upstream_dns': ['223.5.5.5', '114.114.114.114'],
+                    'uplink_iface': none,
+                    'local_dns_forward': false,
+                    'vpn_gateway_ips': [],
+                  },
+                })
+              ),
+            } | to_nice_json
+          }}
+      register: agent_usbnet_conf_task
+      when: agent_configure_usbnet | default(false) | bool
+
+    - name: Check if NetworkManager conf.d directory exists
+      become: true
+      ansible.builtin.stat:
+        path: /etc/NetworkManager/conf.d
+      register: agent_usbnet_nm_conf_dir
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_usbnet_enabled | default(false) | bool
+
+    - name: Prevent NetworkManager from auto-managing STP USB-net interfaces
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/99-stp-usbnet-unmanaged.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by STP Ansible (ADR-0037 D10.6 / ADR-0071)
+          [keyfile]
+          unmanaged-devices=interface-name:br-stpusb-*;driver:rndis_host;driver:cdc_ncm
+      register: agent_usbnet_nm_dropin
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_usbnet_enabled | default(false) | bool
+        - agent_usbnet_nm_conf_dir.stat.isdir | default(false)
+
+    - name: Reload NetworkManager after usbnet unmanaged drop-in change
+      become: true
+      ansible.builtin.command: systemctl reload NetworkManager
+      changed_when: false
+      failed_when: false
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_usbnet_enabled | default(false) | bool
+        - agent_usbnet_nm_dropin.changed | default(false)
+
+    - name: Check agent .env exists for per-host STP_USB_NET_ENABLED sync
+      become: true
+      ansible.builtin.stat:
+        path: "{{ agent_install_dir }}/.env"
+      register: agent_env_file_stat
+      when: agent_configure_usbnet | default(false) | bool
+
+    - name: Sync per-host STP_USB_NET_ENABLED in agent .env (protected key)
+      become: true
+      ansible.builtin.lineinfile:
+        path: "{{ agent_install_dir }}/.env"
+        regexp: "^STP_USB_NET_ENABLED="
+        line: "STP_USB_NET_ENABLED={{ agent_usbnet_env_value | default('false') }}"
+      register: agent_usbnet_env_task
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - agent_env_file_stat.stat.exists | default(false)
+
+    # ── 3. 按实际变更触发选择性重启（ADR-0071 §2.7）─────────────────────────
+    - name: Restart agent service only when capability configuration changed
+      become: true
+      ansible.builtin.command: /usr/local/sbin/stp-agent-priv restart
+      register: agent_cap_restart
+      when: >-
+        (agent_flash_dialout.changed | default(false))
+        or (agent_flash_plugdev.changed | default(false))
+        or (agent_usbnet_conf_task.changed | default(false))
+        or (agent_usbnet_env_task.changed | default(false))
+        or (agent_priv_wrapper_copy.changed | default(false))

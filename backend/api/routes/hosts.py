@@ -52,7 +52,23 @@ from backend.services.flash_prereqs import (
     get_active_flash_prereqs_console_id,
     start_ensure_flash_prereqs_runconsole,
 )
-from backend.services.host_maintenance import HostMaintenanceConflict
+from backend.services.host_capabilities import (
+    CapabilityServiceError,
+    build_host_capability_summary_map,
+    capability_outcome_snapshot,
+    check_management_credentials,
+    evaluate_host_capabilities_plan,
+    get_active_capability_console_id,
+    get_host_capability_matrix,
+    start_capability_runconsole,
+    upsert_host_capability_policy,
+    validate_wrapper_rollback_safety,
+    verify_usbnet_host_idle_readonly,
+)
+from backend.services.host_maintenance import (
+    HostMaintenanceConflict,
+    start_maintenance_lease_keeper,
+)
 from backend.services.host_retirement import (
     clear_device_intent,
     retire_host,
@@ -61,16 +77,11 @@ from backend.services.host_retirement import (
 )
 from backend.api.error_handlers import UPGRADE_GATE_DOMAIN_ERRORS, raise_upgrade_gate_http
 from backend.services.host_upgrade_gate import (
-    ABORT_POLL_TIMEOUT_SECONDS,
     ACTIVE_JOB_STATUSES as _ACTIVE_JOB_STATUSES,
-    HostAbortDrainTimeoutError,
-    HostAbortPendingError,
-    HostHasActiveJobsError,
-    HostHasActiveManualNetworkSessionError,
-    HostRetiredError,
     begin_host_upgrade,
     end_host_upgrade,
     hold_upgrade_gate_lease,
+    session_factory_for_db,
 )
 from backend.services.artifact_digest import (
     ARTIFACT_KIND_CODE,
@@ -78,13 +89,22 @@ from backend.services.artifact_digest import (
     plan_convergence,
 )
 from backend.services.agent_version_info import finalize_hot_update_outcome
-from backend.api.schemas.host import HostPaginatedResponse
+from backend.api.schemas.host import (
+    HostCapabilitiesConvergeIn,
+    HostCapabilitiesMatrixOut,
+    HostCapabilityPolicyPutIn,
+    HostCapabilityRollbackIn,
+    HostCapabilityStatusOut,
+    HostPaginatedResponse,
+)
+from backend.models.host import HostCapabilityPolicy
 from backend.services.host_inventory_query import (
     HostQueryError,
     build_host_facets,
     build_host_out_readonly,
     build_host_selection_preview,
     derive_agent_installed,
+    load_host_capability_summaries,
     load_host_ledger_summary,
     normalize_host_filters,
     query_hosts_page,
@@ -161,6 +181,7 @@ def _host_to_out(
     now: datetime | None = None,
     ledger_device_count: int | None = None,
     ledger_latest_seen_at: datetime | None = None,
+    capabilities: dict[str, Any] | None = None,
     projection: str = "full",
 ) -> HostOut:
     """从 ORM 对象构造 HostOut，从 host.extra 中提取 capacity/health。
@@ -185,6 +206,7 @@ def _host_to_out(
         host_key_trust=host_key_trust,
         ledger_device_count=resolved_ledger,
         ledger_latest_seen_at=resolved_latest_seen,
+        capabilities=capabilities,
         projection=projection,
     )
 
@@ -231,6 +253,7 @@ def _host_to_out(
             for j in active_jobs
         ]
         out.active_job_count = len(active_jobs)
+        out.capabilities = build_host_capability_summary_map(db, h)
     return out
 
 
@@ -477,6 +500,7 @@ def list_hosts(
         total = query.count()
         hosts = query.offset(skip).limit(limit).all()
         ledger_summary = load_host_ledger_summary(db, [str(h.id) for h in hosts])
+        cap_summaries = load_host_capability_summaries(db, hosts)
         items = [
             _host_to_out(
                 h,
@@ -484,6 +508,7 @@ def list_hosts(
                 now=now,
                 ledger_device_count=ledger_summary.get(str(h.id), (0, None))[0],
                 ledger_latest_seen_at=ledger_summary.get(str(h.id), (0, None))[1],
+                capabilities=cap_summaries.get(str(h.id), {}),
                 projection=norm_projection,
             )
             for h in hosts
@@ -892,6 +917,56 @@ def update_host_watcher_admin_state(
     return _host_to_out(host)
 
 
+def _apply_blocked_creds_outcomes(
+    outcomes: dict[str, dict[str, Any]],
+    targets: list[str],
+    *,
+    error_code: str,
+    missing_items: list[str],
+    message: str,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    updated = {k: dict(v) for k, v in outcomes.items()}
+    for cid in targets:
+        cur = dict(updated.get(cid) or {"capability_id": cid, "target_state": "enabled"})
+        cur.update(
+            {
+                "status": "blocked",
+                "error_code": error_code,
+                "missing_items": list(missing_items),
+                "message": message,
+            }
+        )
+        updated[cid] = cur
+    statuses = {str(v.get("status")) for v in updated.values()}
+    if "converged" in statuses or "disabled_by_policy" in statuses:
+        overall = "partial_failed"
+    else:
+        overall = "blocked"
+    return overall, updated
+
+
+def _apply_in_progress_outcomes(
+    outcomes: dict[str, dict[str, Any]],
+    targets: list[str],
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    updated = {k: dict(v) for k, v in outcomes.items()}
+    for cid in targets:
+        cur = dict(updated.get(cid) or {"capability_id": cid, "target_state": "enabled"})
+        cur.update(
+            {
+                "status": "in_progress",
+                "error_code": None,
+                "message": "convergence started in RunConsole",
+            }
+        )
+        updated[cid] = cur
+    return "in_progress", updated
+
+
+def _raise_capability_http(exc: CapabilityServiceError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from None
+
+
 @router.post("/{host_id}/hot-update")
 def host_hot_update(
     host_id: str,
@@ -916,14 +991,12 @@ def host_hot_update(
             "审计留痕 outcome=deployed；D8 起 host-resources 层已退役、不再下发）。"
         ),
     ),
+    code_only: bool = Query(
+        False,
+        description="ADR-0071 §2.1: 显式代码专用模式，跳过主机能力前置检查与收敛。",
+    ),
 ):
-    """热更新：同步 Agent 代码到目标主机并重启服务。
-
-    ADR-0021 D8 — soft-lock policy:
-        active_job_count == 0 → 直接 hot-update
-        active_job_count > 0  → 默认 409, 列出 active_jobs;
-                                ?abort_running_jobs=true 走 abort 串联.
-    """
+    """热更新：同步 Agent 代码到目标主机并重启服务，同时按策略收敛主机能力前置（ADR-0071）。"""
     host = db.get(Host, host_id)
     if not host:
         raise HTTPException(status_code=404, detail="host not found")
@@ -940,37 +1013,122 @@ def host_hot_update(
             detail="Host has no IP address configured",
         )
 
-    # ── ADR-0040 D3 no-op gate：desired == current → 不动作不留痕不占窗口 ──
-    # no-op 不触碰主机，无需维护窗口与活跃 Job 门禁；结果走统一 finalize
-    # 通道留痕（converged），deployed_at 不刷新（D2 语义修订）。
-    plan = plan_convergence(host, force=force)
-    if plan.converged and plan.no_op_result is not None:
-        # ADR-0040 v1.1「判据唯一性」：面向运维的动作信号**唯一**由 digest 产生；
-        # revision（`VERSION` = 仓库 HEAD）只是溯源文本，**不得**出现 drift / 待更新
-        # 一类口径，也不构成需要动作的事实。故这里不回传、不告警 revision 差异
-        # ——#2057 期间临时加的 `code_revision_stale` 字段与 WARNING 已按该裁决移除
-        #（#2155 收口）；`code_version` 保留为纯溯源值。
-        finalize_hot_update_outcome(
-            db,
-            host,
-            plan.no_op_result,
-            entry="ui_api",
-            user_id=current_user.id if current_user else None,
-            username=current_user.username if current_user else None,
+    if host.retired_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HOST_RETIRED",
+                "message": (
+                    f"Host {host_id} is retired; unretire it before hot-update "
+                    "(ADR-0038 D5)."
+                ),
+            },
         )
-        return {
-            "ok": True,
-            "host_id": host_id,
-            "converged": True,
-            "reason": plan.no_op_result["reason"],
-            "message": plan.no_op_result["message"],
-            "duration_ms": plan.no_op_result["duration_ms"],
-            "artifact_digest": plan.code_digest,
-            "code_version": get_agent_code_version(),
-            "abort_summary": None,
-        }
 
-    # ── ADR-0021 D7/D8 门禁 + #960 维护窗口（统一实现：host_upgrade_gate）────
+    plan = plan_convergence(host, force=force)
+    cap_plan = (
+        None
+        if code_only
+        else evaluate_host_capabilities_plan(db, host, explicit_request=False)
+    )
+    needs_cap_converge = bool(cap_plan is not None and cap_plan.needs_converge)
+
+    # ── 代码已对齐且无需进入 RunConsole 收敛能力（零窗口分支 / 无 ID 阻塞分支）──
+    if plan.converged and plan.no_op_result is not None:
+        if code_only:
+            finalize_hot_update_outcome(
+                db,
+                host,
+                plan.no_op_result,
+                entry="ui_api",
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
+            return {
+                "ok": True,
+                "host_id": host_id,
+                "converged": False,
+                "code_status": "matched",
+                "capability_status": "skipped",
+                "capability_console_run_id": None,
+                "capability_room": None,
+                "capability_outcomes": {},
+                "reason": plan.no_op_result["reason"],
+                "message": plan.no_op_result["message"],
+                "duration_ms": plan.no_op_result["duration_ms"],
+                "artifact_digest": plan.code_digest,
+                "code_version": get_agent_code_version(),
+                "abort_summary": None,
+            }
+
+        assert cap_plan is not None
+        if not needs_cap_converge:
+            finalize_hot_update_outcome(
+                db,
+                host,
+                plan.no_op_result,
+                entry="ui_api",
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
+            cap_status = cap_plan.capability_status
+            active_cid = (
+                cap_plan.active_console_run_id if cap_status == "in_progress" else None
+            )
+            overall_converged = cap_status in ("converged", "disabled_by_policy")
+            return {
+                "ok": True,
+                "host_id": host_id,
+                "converged": overall_converged,
+                "code_status": "matched",
+                "capability_status": cap_status,
+                "capability_console_run_id": active_cid,
+                "capability_room": f"console:{active_cid}" if active_cid else None,
+                "capability_outcomes": cap_plan.capability_outcomes,
+                "reason": plan.no_op_result["reason"],
+                "message": plan.no_op_result["message"],
+                "duration_ms": plan.no_op_result["duration_ms"],
+                "artifact_digest": plan.code_digest,
+                "code_version": get_agent_code_version(),
+                "abort_summary": None,
+            }
+
+        # code_status == "matched" 且需要收敛能力：先核管理通道凭据（缺凭据走 HTTP 200 无 ID 阻塞/部分失败）
+        creds_ok, missing_items, _http_st, creds_msg = check_management_credentials(host)
+        if not creds_ok:
+            cap_status, cap_outcomes = _apply_blocked_creds_outcomes(
+                cap_plan.capability_outcomes,
+                cap_plan.converge_targets,
+                error_code="MISSING_MANAGEMENT_CREDS",
+                missing_items=missing_items,
+                message=creds_msg,
+            )
+            finalize_hot_update_outcome(
+                db,
+                host,
+                {**plan.no_op_result, "converged": False},
+                entry="ui_api",
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
+            return {
+                "ok": True,
+                "host_id": host_id,
+                "converged": False,
+                "code_status": "matched",
+                "capability_status": cap_status,
+                "capability_console_run_id": None,
+                "capability_room": None,
+                "capability_outcomes": cap_outcomes,
+                "reason": plan.no_op_result["reason"],
+                "message": creds_msg,
+                "duration_ms": plan.no_op_result["duration_ms"],
+                "artifact_digest": plan.code_digest,
+                "code_version": get_agent_code_version(),
+                "abort_summary": None,
+            }
+
+    # ── 需要进入 host_upgrade_gate 维护窗口（code_drift 或 needs_cap_converge）──
     holder = f"ui:{current_user.username if current_user else 'api'}:{uuid.uuid4().hex[:8]}"
     try:
         gate = begin_host_upgrade(
@@ -982,199 +1140,245 @@ def host_hot_update(
             audit_user_id=current_user.id if current_user else None,
             audit_username=current_user.username if current_user else None,
         )
-    except HostAbortPendingError as exc:
-        pending_detail = {
-            "code": "HOST_ABORT_PENDING",
-            "message": (
-                f"Abort is still draining for {len(exc.active_jobs)} job(s) "
-                f"on host {host_id}. Retry in approximately "
-                f"{exc.retry_after_seconds}s."
-            ),
-            "active_jobs": exc.active_jobs,
-            "retry_after_seconds": exc.retry_after_seconds,
-        }
-        if getattr(exc, "finishing_kind", None) is not None:
-            pending_detail["finishing_kind"] = exc.finishing_kind
-        if getattr(exc, "finishing_deadline_at", None) is not None:
-            pending_detail["finishing_deadline_at"] = exc.finishing_deadline_at
-        if getattr(exc, "suggested_retry_window_seconds", None) is not None:
-            pending_detail["suggested_retry_window_seconds"] = (
-                exc.suggested_retry_window_seconds
-            )
-        raise HTTPException(status_code=409, detail=pending_detail) from None
-    except HostHasActiveJobsError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "HOST_HAS_ACTIVE_JOBS",
-                "message": (
-                    f"Host {host_id} has {len(exc.active_jobs)} active job(s). "
-                    "Pass ?abort_running_jobs=true to abort them then hot-update."
-                ),
-                "active_jobs": exc.active_jobs,
-            },
-        ) from None
-    except HostHasActiveManualNetworkSessionError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "HOST_HAS_ACTIVE_NETWORK_SESSIONS",
-                "message": (
-                    f"Host {host_id} has {len(exc.active_sessions)} unreleased "
-                    "manual/device network session(s). Disable or release them before hot-update."
-                ),
-                "active_sessions": exc.active_sessions,
-            },
-        ) from None
-    except HostRetiredError:
-        # ADR-0038 D5：执行/配置类动作对退役主机拒绝（先解除退役再操作）
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "HOST_RETIRED",
-                "message": (
-                    f"Host {host_id} is retired; unretire it before hot-update "
-                    "(ADR-0038 D5)."
-                ),
-            },
-        ) from None
-    except HostAbortDrainTimeoutError as exc:
-        raise HTTPException(
-            status_code=504,
-            detail={
-                "code": "ABORT_DRAIN_TIMEOUT",
-                "message": (
-                    f"Aborted jobs but {len(exc.lingering_jobs)} job(s) on host "
-                    f"{host_id} did not reach a terminal state within "
-                    f"{ABORT_POLL_TIMEOUT_SECONDS}s. Investigate the agent or retry."
-                ),
-                "lingering_jobs": exc.lingering_jobs,
-                "abort_summary": exc.abort_summary,
-            },
-        ) from None
-    except HostMaintenanceConflict:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "HOST_IN_MAINTENANCE",
-                "message": (
-                    f"Host {host_id} is already in a maintenance window "
-                    "(another upgrade is in progress). Retry later."
-                ),
-            },
-        ) from None
+    except UPGRADE_GATE_DOMAIN_ERRORS as exc:
+        raise_upgrade_gate_http(host_id, exc)
 
     aborted_summary = gate["aborted_summary"]
-
-    # 窗口自此处已持有：任何后续失败路径都必须在 finally 释放
+    handoff_to_runconsole = False
     lease_entered = False
+    code_version = get_agent_code_version()
+    result: dict[str, Any]
+    code_status: str
+
     try:
-        # ── SSH credentials ────────────────────────────────────────────────
-        try:
-            creds, _migrated = resolve_host_ssh_credentials(
-                host, inventory_lookup=_resolve_ssh_creds,
-            )
-        except SshSecurityConfigError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        if not creds.password and not creds.key_path:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Host has no SSH credentials configured and is not found "
-                    "in Ansible inventory. Set ssh_password or ssh_key_path via "
-                    "PUT /api/v1/hosts/{host_id}."
-                ),
-            )
-
-        agent_secret = _get_syncable_agent_secret() if sync_agent_secret else ""
-        code_version = get_agent_code_version()
-
-        record_audit(
-            db,
-            action="hot_update",
-            resource_type="host",
-            resource_id=None,
-            details={
-                "host_id": host_id,
-                "ip": host.ip,
-                "abort_running_jobs": abort_running_jobs,
-                "sync_agent_secret": sync_agent_secret,
-                "force": force,
-                "aborted_jobs": (
-                    aborted_summary["aborted_jobs"] if aborted_summary else []
-                ),
-                "code_version": code_version,
-            },
-            user_id=current_user.id if current_user else None,
-            username=current_user.username if current_user else None,
-        )
-        db.commit()
-
-        # #960/#1249 + ADR-0071 §2.2：维护窗口已由 begin_host_upgrade 持有 —— 上传/rsync/重启
-        # 期间由 keeper 周期续期防止跨 TTL 失效；失锁时禁止上报成功（409），结束/异常路径在 finally 释放。
-        lease_entered = True
-        try:
-            with hold_upgrade_gate_lease(db, host_id, holder) as keeper:
-                if keeper.lease_lost or keeper.limit_reached:
-                    raise HostMaintenanceConflict(
-                        f"host {host_id} maintenance window lease lost before hot-update"
-                    )
-                result = execute_hot_update(
-                    host_ip=host.ip or "",
-                    ssh_port=host.ssh_port or 22,
-                    ssh_user=creds.user,
-                    ssh_password=creds.password,
-                    ssh_key_path=creds.key_path,
-                    known_hosts_path=creds.known_hosts_path,
-                    sync_agent_secret=sync_agent_secret,
-                    agent_secret=agent_secret,
-                    code_version=code_version,
-                    artifact_digest=plan.code_digest,
-                    code_drift=plan.code_drift,
+        if not plan.converged:
+            try:
+                creds, _migrated = resolve_host_ssh_credentials(
+                    host, inventory_lookup=_resolve_ssh_creds,
                 )
-        except HostMaintenanceConflict as exc:
-            lease_err_result = {
-                "ok": False,
-                "message": f"maintenance window lease lost: {exc}",
-            }
+            except SshSecurityConfigError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if not creds.password and not creds.key_path:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Host has no SSH credentials configured and is not found "
+                        "in Ansible inventory. Set ssh_password or ssh_key_path via "
+                        "PUT /api/v1/hosts/{host_id}."
+                    ),
+                )
+
+            agent_secret = _get_syncable_agent_secret() if sync_agent_secret else ""
+
+            record_audit(
+                db,
+                action="hot_update",
+                resource_type="host",
+                resource_id=None,
+                details={
+                    "host_id": host_id,
+                    "ip": host.ip,
+                    "abort_running_jobs": abort_running_jobs,
+                    "sync_agent_secret": sync_agent_secret,
+                    "force": force,
+                    "code_only": code_only,
+                    "aborted_jobs": (
+                        aborted_summary["aborted_jobs"] if aborted_summary else []
+                    ),
+                    "code_version": code_version,
+                },
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
+            db.commit()
+
+            try:
+                if not needs_cap_converge:
+                    lease_entered = True
+                    with hold_upgrade_gate_lease(db, host_id, holder) as keeper:
+                        if keeper.lease_lost or keeper.limit_reached:
+                            raise HostMaintenanceConflict(
+                                f"host {host_id} maintenance window lease lost before hot-update"
+                            )
+                        result = execute_hot_update(
+                            host_ip=host.ip or "",
+                            ssh_port=host.ssh_port or 22,
+                            ssh_user=creds.user,
+                            ssh_password=creds.password,
+                            ssh_key_path=creds.key_path,
+                            known_hosts_path=creds.known_hosts_path,
+                            sync_agent_secret=sync_agent_secret,
+                            agent_secret=agent_secret,
+                            code_version=code_version,
+                            artifact_digest=plan.code_digest,
+                            code_drift=plan.code_drift,
+                        )
+                else:
+                    # 需要无缝移交同一 holder 给后续 RunConsole：同步阶段只启 keeper，不释放窗口。
+                    keeper = start_maintenance_lease_keeper(
+                        host_id=host_id,
+                        holder=holder,
+                        session_factory=session_factory_for_db(db),
+                    )
+                    try:
+                        if keeper.lease_lost or keeper.limit_reached:
+                            raise HostMaintenanceConflict(
+                                f"host {host_id} maintenance window lease lost before hot-update"
+                            )
+                        result = execute_hot_update(
+                            host_ip=host.ip or "",
+                            ssh_port=host.ssh_port or 22,
+                            ssh_user=creds.user,
+                            ssh_password=creds.password,
+                            ssh_key_path=creds.key_path,
+                            known_hosts_path=creds.known_hosts_path,
+                            sync_agent_secret=sync_agent_secret,
+                            agent_secret=agent_secret,
+                            code_version=code_version,
+                            artifact_digest=plan.code_digest,
+                            code_drift=plan.code_drift,
+                        )
+                    finally:
+                        keeper.stop()
+                        db.expire_all()
+                    if keeper.lease_lost or keeper.limit_reached:
+                        raise HostMaintenanceConflict(
+                            f"host {host_id} maintenance window lease lost during hot-update"
+                        )
+            except HostMaintenanceConflict as exc:
+                lease_err_result = {
+                    "ok": False,
+                    "message": f"maintenance window lease lost: {exc}",
+                }
+                finalize_hot_update_outcome(
+                    db,
+                    host,
+                    lease_err_result,
+                    entry="ui_api",
+                    code_version=code_version,
+                    user_id=current_user.id if current_user else None,
+                    username=current_user.username if current_user else None,
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "HOST_MAINTENANCE_LEASE_LOST",
+                        "message": str(exc),
+                    },
+                ) from None
+
             finalize_hot_update_outcome(
                 db,
                 host,
-                lease_err_result,
+                result,
                 entry="ui_api",
                 code_version=code_version,
                 user_id=current_user.id if current_user else None,
                 username=current_user.username if current_user else None,
             )
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "HOST_MAINTENANCE_LEASE_LOST",
-                    "message": str(exc),
-                },
-            ) from None
 
-        # ADR-0040 D5：结果审计 + deployed_at 语义 + 指标统一走 finalize 通道
-        finalize_hot_update_outcome(
-            db,
-            host,
-            result,
-            entry="ui_api",
-            code_version=code_version,
-            user_id=current_user.id if current_user else None,
-            username=current_user.username if current_user else None,
-        )
+            if not result["ok"]:
+                raise HTTPException(status_code=502, detail=result["message"])
+            code_status = "updated"
+        else:
+            # code_status == "matched"，但 needs_cap_converge == True
+            assert plan.no_op_result is not None
+            result = dict(plan.no_op_result)
+            code_status = "matched"
+            finalize_hot_update_outcome(
+                db,
+                host,
+                {**plan.no_op_result, "converged": False},
+                entry="ui_api",
+                code_version=code_version,
+                user_id=current_user.id if current_user else None,
+                username=current_user.username if current_user else None,
+            )
+
+        # ── 能力层评估 / 异步 RunConsole 收敛（移交同一 holder）──
+        cap_console_run_id: Optional[str] = None
+        cap_room: Optional[str] = None
+        if code_only:
+            cap_status = "skipped"
+            cap_outcomes: dict[str, dict[str, Any]] = {}
+        elif not needs_cap_converge:
+            assert cap_plan is not None
+            cap_status = cap_plan.capability_status
+            cap_outcomes = cap_plan.capability_outcomes
+        else:
+            assert cap_plan is not None
+            creds_ok, missing_items, _http_st, creds_msg = check_management_credentials(host)
+            if not creds_ok:
+                cap_status, cap_outcomes = _apply_blocked_creds_outcomes(
+                    cap_plan.capability_outcomes,
+                    cap_plan.converge_targets,
+                    error_code="MISSING_MANAGEMENT_CREDS",
+                    missing_items=missing_items,
+                    message=creds_msg,
+                )
+            else:
+                started = start_capability_runconsole(
+                    host_id,
+                    capabilities=cap_plan.converge_targets,
+                    action="converge",
+                    initiated_by=current_user.username if current_user else None,
+                    gate_holder=holder,
+                )
+                if started.get("ok"):
+                    handoff_to_runconsole = True
+                    cap_console_run_id = started["console_run_id"]
+                    cap_room = started["room"]
+                    cap_status, cap_outcomes = _apply_in_progress_outcomes(
+                        cap_plan.capability_outcomes,
+                        cap_plan.converge_targets,
+                    )
+                elif started.get("code") in (
+                    "MISSING_MANAGEMENT_CREDS",
+                    "MISSING_POLICY",
+                    "USBNET_GRANT_KEY_NOT_CONFIGURED",
+                ):
+                    cap_status, cap_outcomes = _apply_blocked_creds_outcomes(
+                        cap_plan.capability_outcomes,
+                        cap_plan.converge_targets,
+                        error_code=str(started["code"]),
+                        missing_items=list(started.get("missing_items") or []),
+                        message=str(started.get("message") or ""),
+                    )
+                elif started.get("code") == "CAPABILITY_CONVERGE_BUSY":
+                    cap_console_run_id = started.get("console_run_id")
+                    cap_room = f"console:{cap_console_run_id}" if cap_console_run_id else None
+                    cap_status, cap_outcomes = _apply_in_progress_outcomes(
+                        cap_plan.capability_outcomes,
+                        cap_plan.converge_targets,
+                    )
+                else:
+                    cap_status, cap_outcomes = _apply_blocked_creds_outcomes(
+                        cap_plan.capability_outcomes,
+                        cap_plan.converge_targets,
+                        error_code=str(started.get("code") or "CAPABILITY_CONVERGE_FAILED"),
+                        missing_items=list(started.get("missing_items") or []),
+                        message=str(started.get("message") or "capability convergence failed"),
+                    )
+                    if "converged" not in {v.get("status") for v in cap_outcomes.values()}:
+                        cap_status = "partial_failed"
     finally:
-        if not lease_entered:
+        if not lease_entered and not handoff_to_runconsole:
             end_host_upgrade(db, host_id, holder)
 
-    if not result["ok"]:
-        raise HTTPException(status_code=502, detail=result["message"])
+    code_converged = (code_status == "matched") or (
+        code_status == "updated" and bool(result.get("converged"))
+    )
+    overall_converged = code_converged and cap_status in ("converged", "disabled_by_policy")
 
     return {
         "ok": True,
         "host_id": host_id,
-        "converged": bool(result.get("converged")),
+        "converged": overall_converged,
+        "code_status": code_status,
+        "capability_status": cap_status,
+        "capability_console_run_id": cap_console_run_id,
+        "capability_room": cap_room,
+        "capability_outcomes": cap_outcomes,
         "reason": result.get("reason", ""),
         "message": result["message"],
         "duration_ms": result.get("duration_ms"),
@@ -1183,7 +1387,7 @@ def host_hot_update(
         "env_keys_synced": result.get("env_keys_synced", []),
         "env_paths_missing": result.get("env_paths_missing", {}),
         "env_keys_retired": result.get("env_keys_retired", []),
-        "code_version": result.get("code_version", ""),
+        "code_version": result.get("code_version", code_version),
         "priv_mode": result.get("priv_mode", "unknown"),
         "abort_summary": aborted_summary,
     }
@@ -1560,7 +1764,517 @@ def host_install_cancel(
     }
 
 
-# ── 刷机前置归位（主机页；ADR-0037 D5 / #2133）──────────────────────────
+# ── 主机能力策略、统一前置收敛与受控回退（ADR-0071 / B17-U2）──────────────
+
+
+@router.get("/{host_id}/capabilities", response_model=HostCapabilitiesMatrixOut)
+def get_host_capabilities(
+    host_id: str,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """查询主机已注册能力策略与收敛详情（缺行等价 unconfigured）。"""
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(status_code=404, detail="host not found")
+    return get_host_capability_matrix(db, host)
+
+
+@router.put("/{host_id}/capabilities/{cap_id}/policy", response_model=HostCapabilityStatusOut)
+def put_host_capability_policy(
+    host_id: str,
+    cap_id: str,
+    payload: HostCapabilityPolicyPutIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """创建或更新逐主机能力策略（缺行按 unconfigured upsert；公钥只从服务端读取）。"""
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(status_code=404, detail="host not found")
+    try:
+        return upsert_host_capability_policy(
+            db,
+            host,
+            cap_id,
+            target_state=payload.target_state,
+            allowed_usb_ports=payload.allowed_usb_ports,
+            allowed_egresses=payload.allowed_egresses,
+            usbnet_max_devices=payload.usbnet_max_devices,
+            egress_profiles=payload.egress_profiles,
+            updated_by=current_user.username if current_user else None,
+            actor_id=current_user.id if current_user else None,
+            request=request,
+        )
+    except CapabilityServiceError as exc:
+        _raise_capability_http(exc)
+
+
+@router.post("/{host_id}/capabilities/converge")
+def converge_host_capabilities(
+    host_id: str,
+    payload: HostCapabilitiesConvergeIn | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """统一能力前置只读检查或 RunConsole 收敛入口（兼容 OFFLINE + SSH 可达主机）。"""
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(status_code=404, detail="host not found")
+    if host.retired_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HOST_RETIRED",
+                "message": f"Host {host_id} is retired; unretire it before capability convergence.",
+            },
+        )
+    req = payload or HostCapabilitiesConvergeIn()
+    explicit = req.capabilities is not None and len(req.capabilities) > 0
+    try:
+        cap_plan = evaluate_host_capabilities_plan(
+            db,
+            host,
+            requested_capabilities=req.capabilities if explicit else None,
+            explicit_request=explicit,
+        )
+    except CapabilityServiceError as exc:
+        _raise_capability_http(exc)
+
+    if req.dry_run:
+        creds_ok, missing_items, _st, creds_msg = check_management_credentials(host)
+        outcomes = cap_plan.capability_outcomes
+        cap_status = cap_plan.capability_status
+        if not creds_ok and cap_plan.needs_converge:
+            cap_status, outcomes = _apply_blocked_creds_outcomes(
+                outcomes,
+                cap_plan.converge_targets,
+                error_code="MISSING_MANAGEMENT_CREDS",
+                missing_items=missing_items,
+                message=creds_msg,
+            )
+        return {
+            "ok": True,
+            "host_id": host_id,
+            "dry_run": True,
+            "needs_converge": cap_plan.needs_converge,
+            "capability_status": cap_status,
+            "capability_outcomes": outcomes,
+        }
+
+    if not cap_plan.needs_converge:
+        if cap_plan.capability_status in ("blocked", "partial_failed"):
+            first_err = next(
+                (v for v in cap_plan.capability_outcomes.values() if v.get("error_code")),
+                {},
+            )
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": first_err.get("error_code") or "CAPABILITY_BLOCKED",
+                    "message": first_err.get("message") or "capability convergence blocked",
+                    "missing_items": first_err.get("missing_items") or [],
+                    "capability_outcomes": cap_plan.capability_outcomes,
+                },
+            )
+        if cap_plan.capability_status == "in_progress" and cap_plan.active_console_run_id:
+            cid = cap_plan.active_console_run_id
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "capability convergence already in progress",
+                    "console_run_id": cid,
+                    "room": f"console:{cid}",
+                },
+            )
+        return {
+            "ok": True,
+            "host_id": host_id,
+            "converged": cap_plan.capability_status in ("converged", "disabled_by_policy"),
+            "capability_status": cap_plan.capability_status,
+            "console_run_id": None,
+            "room": None,
+            "status": "idle",
+            "capability_outcomes": cap_plan.capability_outcomes,
+        }
+
+    if not host.ip:
+        raise HTTPException(status_code=400, detail="Host has no IP address configured")
+
+    creds_ok, missing_items, http_status, creds_msg = check_management_credentials(host)
+    if not creds_ok:
+        raise HTTPException(
+            status_code=http_status,
+            detail={
+                "code": "MISSING_MANAGEMENT_CREDS",
+                "missing_items": missing_items,
+                "message": creds_msg,
+            },
+        )
+
+    existing_cid = get_active_capability_console_id(host_id)
+    if existing_cid:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "capability convergence already in progress",
+                "console_run_id": existing_cid,
+                "room": f"console:{existing_cid}",
+            },
+        )
+
+    username = current_user.username if current_user else "api"
+    holder = f"capabilities:{username}:{uuid.uuid4().hex[:8]}"
+    try:
+        begin_host_upgrade(
+            db,
+            host_id,
+            holder=holder,
+            abort_running_jobs=req.abort_running_jobs,
+            triggered_by=username,
+            audit_user_id=current_user.id if current_user else None,
+            audit_username=current_user.username if current_user else None,
+        )
+    except UPGRADE_GATE_DOMAIN_ERRORS as exc:
+        raise_upgrade_gate_http(host_id, exc)
+
+    handoff = False
+    try:
+        # 对禁用 usb_net 收敛先执行远端只读残余核验三分支，防止有孤立网桥/台账时误写禁用
+        usb_policy = (
+            db.query(HostCapabilityPolicy)
+            .filter(
+                HostCapabilityPolicy.host_id == host_id,
+                HostCapabilityPolicy.capability_id == "usb_net",
+            )
+            .first()
+        )
+        if (
+            "usb_net" in cap_plan.converge_targets
+            and usb_policy is not None
+            and usb_policy.target_state == "disabled"
+        ):
+            probe = verify_usbnet_host_idle_readonly(host)
+            if probe["status"] != "idle":
+                usb_policy.convergence_stage = (
+                    "conflict" if probe["status"] == "residual_detected" else "pending_verify"
+                )
+                usb_policy.last_error = f"usb_net_idle_check:{probe['reason']}"
+                usb_policy.missing_items = list(probe.get("residuals") or [probe["reason"]])
+                db.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "USBNET_HOST_RESIDUAL_OR_UNVERIFIED",
+                        "probe_status": probe["status"],
+                        "reason": probe["reason"],
+                        "residuals": probe.get("residuals") or [],
+                        "message": f"Refusing usb_net disable convergence: {probe['reason']}",
+                    },
+                )
+
+        started = start_capability_runconsole(
+            host_id,
+            capabilities=cap_plan.converge_targets,
+            action="converge",
+            initiated_by=current_user.username if current_user else None,
+            gate_holder=holder,
+        )
+        if not started.get("ok"):
+            if started.get("code") == "CAPABILITY_CONVERGE_BUSY":
+                cid = started.get("console_run_id")
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": started.get("message", "busy"),
+                        "console_run_id": cid,
+                        "room": f"console:{cid}" if cid else None,
+                    },
+                )
+            raise HTTPException(
+                status_code=int(started.get("http_status") or 400),
+                detail={
+                    "code": started.get("code") or "CAPABILITY_CONVERGE_FAILED",
+                    "missing_items": started.get("missing_items") or [],
+                    "message": started.get("message", "start failed"),
+                },
+            )
+        handoff = True
+    finally:
+        if not handoff:
+            end_host_upgrade(db, host_id, holder)
+
+    console_run_id = started["console_run_id"]
+    room = started["room"]
+    record_audit(
+        db,
+        action="host_capability_converge_request",
+        resource_type="host",
+        resource_id=host_id,
+        details={
+            "host_id": host_id,
+            "capabilities": cap_plan.converge_targets,
+            "console_run_id": console_run_id,
+        },
+        user_id=current_user.id if current_user else None,
+        username=current_user.username if current_user else None,
+    )
+    db.commit()
+    _, cap_outcomes = _apply_in_progress_outcomes(
+        cap_plan.capability_outcomes,
+        cap_plan.converge_targets,
+    )
+    return {
+        "ok": True,
+        "host_id": host_id,
+        "converged": False,
+        "capability_status": "in_progress",
+        "console_run_id": console_run_id,
+        "room": room,
+        "status": "running",
+        "capability_outcomes": cap_outcomes,
+        "message": "capability convergence started",
+    }
+
+
+@router.get("/{host_id}/capabilities/status")
+def host_capabilities_status(
+    host_id: str,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+):
+    """查询主机能力收敛/回退 RunConsole 运行状态（活动运行优先，其次审计回放）。"""
+    active_run_id = get_active_capability_console_id(host_id)
+    if active_run_id:
+        snapshot = capability_outcome_snapshot(active_run_id)
+        console_status = snapshot.get("status")
+        return {
+            "host_id": host_id,
+            "status": _install_status_summary(
+                console_status, bool(snapshot["found"]), True
+            ),
+            "console_run_id": active_run_id,
+            "console_status": console_status,
+            "console_found": bool(snapshot["found"]),
+            "exit_code": snapshot.get("exit_code"),
+            "room": f"console:{active_run_id}",
+            "log_path": snapshot.get("log_path"),
+        }
+
+    request_row, outcome_row = _latest_console_audits(
+        db, host_id, "host_capability_converge_request", "host_capability_converge"
+    )
+    if request_row is None:
+        return {
+            "host_id": host_id,
+            "status": _install_status_summary(None, False, False),
+            "console_run_id": None,
+            "console_status": None,
+            "console_found": False,
+            "exit_code": None,
+            "room": None,
+            "log_path": None,
+        }
+    request_details = dict(request_row.details or {})
+    started_run_id = request_details.get("console_run_id")
+    if outcome_row is not None and outcome_row.timestamp >= request_row.timestamp:
+        details = dict(outcome_row.details or {})
+        console_status = _outcome_console_status(details)
+        run_id = details.get("console_run_id") or started_run_id
+        return {
+            "host_id": host_id,
+            "status": _install_status_summary(console_status, True, True),
+            "console_run_id": run_id,
+            "console_status": console_status,
+            "console_found": False,
+            "exit_code": details.get("rc"),
+            "room": None,
+            "log_path": details.get("log_path")
+            or (str(RunConsole.instance().log_file_path(run_id)) if run_id else None),
+        }
+    return {
+        "host_id": host_id,
+        "status": _install_status_summary(None, False, True),
+        "console_run_id": started_run_id,
+        "console_status": None,
+        "console_found": False,
+        "exit_code": None,
+        "room": None,
+        "log_path": (
+            str(RunConsole.instance().log_file_path(started_run_id))
+            if started_run_id
+            else None
+        ),
+    }
+
+
+@router.post("/{host_id}/capabilities/{cap_id}/rollback")
+def rollback_host_capability(
+    host_id: str,
+    cap_id: str,
+    payload: HostCapabilityRollbackIn | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """受控单机能力配置回退：持维护窗口、只读核验空闲、不卸载共享包、阻断低版 wrapper 降级。"""
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(status_code=404, detail="host not found")
+    if host.retired_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HOST_RETIRED",
+                "message": f"Host {host_id} is retired; unretire it before capability rollback.",
+            },
+        )
+    if cap_id not in ("usb_net", "flash"):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "UNKNOWN_CAPABILITY", "message": f"Unknown capability {cap_id!r}"},
+        )
+    policy = (
+        db.query(HostCapabilityPolicy)
+        .filter(
+            HostCapabilityPolicy.host_id == host_id,
+            HostCapabilityPolicy.capability_id == cap_id,
+        )
+        .first()
+    )
+    if policy is None or not isinstance(policy.rollback_snapshot, dict) or not policy.rollback_snapshot:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "NO_ROLLBACK_SNAPSHOT",
+                "message": f"No rollback snapshot available for {host_id}/{cap_id}",
+            },
+        )
+
+    req = payload or HostCapabilityRollbackIn()
+    snapshot = dict(policy.rollback_snapshot)
+    candidate_wrapper_caps = (
+        req.target_wrapper_capabilities
+        if req.target_wrapper_capabilities is not None
+        else snapshot.get("wrapper_capabilities")
+    )
+    try:
+        validate_wrapper_rollback_safety(candidate_wrapper_caps)
+    except CapabilityServiceError as exc:
+        _raise_capability_http(exc)
+
+    if not host.ip:
+        raise HTTPException(status_code=400, detail="Host has no IP address configured")
+
+    creds_ok, missing_items, http_status, creds_msg = check_management_credentials(host)
+    if not creds_ok:
+        raise HTTPException(
+            status_code=http_status,
+            detail={
+                "code": "MISSING_MANAGEMENT_CREDS",
+                "missing_items": missing_items,
+                "message": creds_msg,
+            },
+        )
+
+    existing_cid = get_active_capability_console_id(host_id)
+    if existing_cid:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "capability operation already in progress",
+                "console_run_id": existing_cid,
+                "room": f"console:{existing_cid}",
+            },
+        )
+
+    username = current_user.username if current_user else "api"
+    holder = f"rollback:{username}:{uuid.uuid4().hex[:8]}"
+    try:
+        begin_host_upgrade(
+            db,
+            host_id,
+            holder=holder,
+            abort_running_jobs=False,
+            triggered_by=username,
+            audit_user_id=current_user.id if current_user else None,
+            audit_username=current_user.username if current_user else None,
+        )
+    except UPGRADE_GATE_DOMAIN_ERRORS as exc:
+        raise_upgrade_gate_http(host_id, exc)
+
+    handoff = False
+    try:
+        if cap_id == "usb_net":
+            probe = verify_usbnet_host_idle_readonly(host)
+            if probe["status"] != "idle":
+                policy.convergence_stage = "manual_required"
+                policy.last_error = f"rollback_idle_check:{probe['reason']}"
+                policy.missing_items = list(probe.get("residuals") or [probe["reason"]])
+                db.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "USBNET_HOST_RESIDUAL_OR_UNVERIFIED",
+                        "probe_status": probe["status"],
+                        "reason": probe["reason"],
+                        "residuals": probe.get("residuals") or [],
+                        "message": f"Refusing usb_net rollback: {probe['reason']}",
+                    },
+                )
+
+        started = start_capability_runconsole(
+            host_id,
+            capabilities=[cap_id],
+            action="rollback",
+            initiated_by=current_user.username if current_user else None,
+            gate_holder=holder,
+            rollback_snapshot=snapshot,
+        )
+        if not started.get("ok"):
+            raise HTTPException(
+                status_code=int(started.get("http_status") or 400),
+                detail={
+                    "code": started.get("code") or "CAPABILITY_ROLLBACK_FAILED",
+                    "missing_items": started.get("missing_items") or [],
+                    "message": started.get("message", "rollback start failed"),
+                },
+            )
+        handoff = True
+    finally:
+        if not handoff:
+            end_host_upgrade(db, host_id, holder)
+
+    console_run_id = started["console_run_id"]
+    room = started["room"]
+    record_audit(
+        db,
+        action="host_capability_converge_request",
+        resource_type="host",
+        resource_id=host_id,
+        details={
+            "host_id": host_id,
+            "action": "rollback",
+            "capabilities": [cap_id],
+            "reason": req.reason,
+            "console_run_id": console_run_id,
+        },
+        user_id=current_user.id if current_user else None,
+        username=current_user.username if current_user else None,
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "host_id": host_id,
+        "capability_id": cap_id,
+        "status": "running",
+        "console_run_id": console_run_id,
+        "room": room,
+        "message": "capability rollback started",
+    }
+
+
+# ── 刷机前置归位（主机页兼容委托路由；ADR-0037 D5 / ADR-0071 §5.4）──────────
 
 
 @router.post("/{host_id}/flash-prereqs/ensure")
@@ -1569,10 +2283,7 @@ def host_ensure_flash_prereqs(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """补齐刷机前置：dialout + MTK ttyACM udev + Qt/X 运行库（Ansible，RunConsole）。
-
-    不绑在热更新默认路径上；常规 hot-update 不触碰系统包面。
-    """
+    """补齐刷机前置（委托统一能力前置引擎）：dialout + MTK ttyACM udev + Qt/X 运行库。"""
     missing = [
         cmd for cmd in ("ansible-playbook", "sshpass")
         if not shutil.which(cmd)
@@ -1580,10 +2291,14 @@ def host_ensure_flash_prereqs(
     if missing:
         raise HTTPException(
             status_code=501,
-            detail=(
-                f"刷机前置归位缺少依赖：{', '.join(missing)}。"
-                f"控制平面请执行：apt install ansible-core sshpass。"
-            ),
+            detail={
+                "code": "MISSING_MANAGEMENT_CREDS",
+                "missing_items": missing,
+                "message": (
+                    f"刷机前置归位缺少依赖：{', '.join(missing)}。"
+                    "控制平面请执行：apt install ansible-core sshpass。"
+                ),
+            },
         )
 
     host = db.get(Host, host_id)

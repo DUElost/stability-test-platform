@@ -756,6 +756,31 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "HostSelectionPreview",
     ),
+    # ADR-0071 / B17-U3：主机能力矩阵、分项状态与结果契约双向对拍
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilitySummaryOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilitySummary",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilityStatusOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilityStatus",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilitiesMatrixOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilitiesMatrix",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilityOutcomeOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilityOutcome",
+    ),
     # #2187 opt-in devices.py：设备目录行 MATCH 登记（该文件多数端点仍走
     # 裸 DeviceOut/无信封的 #2129 前遗产，信封化属独立面，不在本台账内扩张）。
     (

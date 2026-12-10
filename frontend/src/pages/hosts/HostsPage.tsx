@@ -239,6 +239,8 @@ function mapHostToTableData(host: Host): HostTableData {
     agent_code_deployed: host.agent_code_deployed ?? null,
     agent_code_deployed_at: host.agent_code_deployed_at ?? null,
     agent_code_sync_status: host.agent_code_sync_status ?? 'unknown',
+    agent_capabilities: host.agent_capabilities ?? [],
+    capabilities: host.capabilities ?? {},
     resources: host.status === 'ONLINE' ? {
       cpu_load: asNumber(extra.cpu_load),
       cpu_cores: optionalNumber(extra.cpu_cores),
@@ -710,7 +712,7 @@ export default function HostsPage() {
     setPanelOpen: setOpPanelOpen,
     startInstallBatch,
     startHotUpdateBatch,
-    startFlashPrereqsBatch,
+    startCapabilityConvergeBatch,
     cancelInstall,
     markTerminal,
     closePanel,
@@ -719,25 +721,29 @@ export default function HostsPage() {
     concurrency: 2,
     onTerminal: (ev) => {
       if (ev.kind === 'hot_update') {
-        if (ev.ok) {
+        if (ev.ok || ev.status === 'PARTIAL_FAILED' || ev.status === 'PENDING_VERIFY') {
           queryClient.invalidateQueries({ queryKey: hostKeys.list() });
           queryClient.invalidateQueries({ queryKey: ['host-detail', ev.hostId] });
         }
         return;
       }
-      if (ev.kind === 'flash_prereqs') {
-        if (ev.ok) {
-          toast.success(`主机 ${ev.label} 刷机前置已补齐`);
+      if (ev.kind === 'capabilities_converge') {
+        if (ev.status === 'PENDING_VERIFY') {
+          toast.info(`主机 ${ev.label} 能力前置写入完成，等待心跳核验`);
           queryClient.invalidateQueries({ queryKey: hostKeys.list() });
+          queryClient.invalidateQueries({ queryKey: ['host-detail', ev.hostId] });
+        } else if (ev.ok) {
+          toast.success(`主机 ${ev.label} 能力前置已收敛`);
+          queryClient.invalidateQueries({ queryKey: hostKeys.list() });
+          queryClient.invalidateQueries({ queryKey: ['host-detail', ev.hostId] });
         } else if (ev.status === 'CANCELED') {
-          // #3193：与 install 批次（#2255）同口径——取消 / 运行记录丢失 ≠ 失败，不得报红
           toast.info(
             ev.error
-              ? `主机 ${ev.label} 的刷机前置已中止：${ev.error}`
-              : `主机 ${ev.label} 的刷机前置已取消（取消不是失败，可随时复跑）`,
+              ? `主机 ${ev.label} 的能力收敛已中止：${ev.error}`
+              : `主机 ${ev.label} 的能力收敛已取消（取消不是失败，可随时复跑）`,
           );
         } else {
-          toast.error(`主机 ${ev.label} 刷机前置失败：${ev.error || ev.status}`);
+          toast.error(`主机 ${ev.label} 能力前置收敛失败：${ev.error || ev.status}`);
         }
         return;
       }
@@ -887,6 +893,14 @@ export default function HostsPage() {
     }
     if (result.failed[0]) {
       toast.error(`主机 ${label} 热更新失败: ${result.failed[0].error}`);
+      return;
+    }
+    if (result.partialFailed[0]) {
+      toast.error(`主机 ${label} ${result.partialFailed[0].error}`);
+      return;
+    }
+    if (result.pendingVerify[0]) {
+      toast.info(`主机 ${label} ${result.pendingVerify[0].error}`);
       return;
     }
     const data = result.succeeded[0]?.result;
@@ -1069,6 +1083,7 @@ export default function HostsPage() {
         firstInstall: crossPagePreview.first_install_count,
         reinstall: crossPagePreview.reinstall_count,
         hotUpdate: crossPagePreview.hot_update_count,
+        capabilitiesConverge: crossPagePreview.flash_prereqs_count,
         flashPrereqs: crossPagePreview.flash_prereqs_count,
       };
     }
@@ -1078,8 +1093,9 @@ export default function HostsPage() {
     let firstInstall = 0;
     let reinstall = 0;
     let hotUpdate = 0;
-    let flashPrereqs = 0;
+    let capabilitiesConverge = 0;
     for (const h of selected) {
+      if (h.retired_at) continue;
       if (h.status === 'ONLINE') {
         hotUpdate += 1;
       } else if (h.agent_installed) {
@@ -1088,7 +1104,7 @@ export default function HostsPage() {
         firstInstall += 1;
       }
       if (h.agent_installed) {
-        flashPrereqs += 1;
+        capabilitiesConverge += 1;
       }
     }
     return {
@@ -1096,7 +1112,8 @@ export default function HostsPage() {
       firstInstall,
       reinstall,
       hotUpdate,
-      flashPrereqs,
+      capabilitiesConverge,
+      flashPrereqs: capabilitiesConverge,
     };
   }, [crossPagePreview, visibleSelectedHostIds, hosts]);
 
@@ -1108,14 +1125,14 @@ export default function HostsPage() {
   const hotUpdateOpPending = hostOps.some(
     (op) => op.kind === 'hot_update' && (op.status === 'pending' || op.status === 'running'),
   );
-  const flashPrereqsPending = hostOps.some(
+  const capabilitiesPending = hostOps.some(
     (op) =>
-      op.kind === 'flash_prereqs' &&
+      op.kind === 'capabilities_converge' &&
       (op.status === 'pending' || op.status === 'running'),
   );
   const hotUpdatePanelOps = hostOps.some((op) => op.kind === 'hot_update');
 
-  const resolveFlashPrereqsTargetsFromRecords = (records: Host[]) => {
+  const resolveCapabilityTargetsFromRecords = (records: Host[]) => {
     return records
       .map((full) => {
         if (full.retired_at || !full.agent_installed) return null;
@@ -1128,33 +1145,20 @@ export default function HostsPage() {
       .filter((t): t is NonNullable<typeof t> => t != null);
   };
 
-  const handleFlashPrereqs = async (hostId: number | string) => {
-    const records = await resolveHostRecordsForIds([hostId], hosts);
-    const targets = resolveFlashPrereqsTargetsFromRecords(records);
-    if (!targets.length) {
-      toast.info('仅已安装 Agent 的主机可补齐刷机前置');
-      return;
-    }
-    const ok = await confirmDialog({
-      description: `确定对主机「${targets[0].label}」补齐刷机前置（dialout / udev / Qt 库）？不会热更新代码。`,
-    });
-    if (!ok) return;
-    await startFlashPrereqsBatch(targets);
-  };
-
-  const handleBulkFlashPrereqs = async () => {
+  const handleBulkCapabilitiesConverge = async (capabilities: string[]) => {
+    if (!capabilities.length) return;
     const records = await resolveHostRecordsForIds(Array.from(visibleSelectedHostIds), hosts);
-    const targets = resolveFlashPrereqsTargetsFromRecords(records);
+    const targets = resolveCapabilityTargetsFromRecords(records);
     if (!targets.length) {
-      toast.info('选中主机中没有可补齐刷机前置的目标（需已安装 Agent）');
+      toast.info('选中主机中没有可执行能力收敛的目标（需已安装 Agent 且未退役）');
       return;
     }
     const scopePrefix = selectionScope === 'all_filtered' ? '（跨页已冻结集合）' : '';
     const ok = await confirmDialog({
-      description: `确定对 ${targets.length} 台主机补齐刷机前置${scopePrefix}（dialout / udev / Qt 库）？不会热更新代码。`,
+      description: `确定对 ${targets.length} 台主机收敛能力前置 [${capabilities.join(', ')}]${scopePrefix}？仅调整前置配置与依赖，不重传代码。`,
     });
     if (!ok) return;
-    await startFlashPrereqsBatch(targets);
+    await startCapabilityConvergeBatch(targets, capabilities);
     clearSelection();
   };
 
@@ -1182,12 +1186,30 @@ export default function HostsPage() {
 
     setBulkHotUpdateProgress({ phase: 'checking', completed: 0, total: targets.length });
     try {
+      const listManual =
+        typeof api.networkSupply?.listSessions === 'function'
+          ? async (hostId: string | number) => {
+              try {
+                const rows = await api.networkSupply.listSessions({
+                  host_id: String(hostId),
+                  source: 'manual',
+                });
+                return (rows ?? []).filter((s) => s.status !== 'RELEASED');
+              } catch {
+                return [];
+              }
+            }
+          : undefined;
       const precheck = await precheckBulkHotUpdate(
         targets,
         api.hosts.getDetail,
         (completed, total) => setBulkHotUpdateProgress({ phase: 'checking', completed, total }),
+        listManual,
       );
       const activeJobs = precheck.skipped.filter((item) => item.reason === 'active_jobs').length;
+      const manualBlocked = precheck.skipped.filter(
+        (item) => item.reason === 'manual_network_session',
+      ).length;
       const unavailable = precheck.skipped.filter(
         (item) => item.reason === 'offline' || item.reason === 'not_installed',
       ).length;
@@ -1201,7 +1223,7 @@ export default function HostsPage() {
 
       if (precheck.eligible.length === 0) {
         toast.info(
-          `没有可安全热更新的主机：活跃 Job ${activeJobs} 台，离线/未安装 ${unavailable} 台，预检失败 ${checkFailed} 台`,
+          `没有可安全热更新的主机：活跃 Job ${activeJobs} 台，手动供网 ${manualBlocked} 台，离线/未安装 ${unavailable} 台，预检失败 ${checkFailed} 台`,
         );
         const skippedOnly = await startHotUpdateBatch([], { skipped: skippedSeeds });
         if (skippedOnly) {
@@ -1221,8 +1243,8 @@ export default function HostsPage() {
         title: '确认安全批量热更新',
         description:
           `预检完成${scopePrefix}：可热更新 ${precheck.eligible.length} 台；` +
-          `将跳过活跃 Job ${activeJobs} 台、离线/未安装 ${unavailable} 台、预检失败 ${checkFailed} 台。` +
-          '系统将以并发 2 逐台重启 Agent，执行期间不会中止任何 Job。是否继续？',
+          `将跳过活跃 Job ${activeJobs} 台、手动供网 ${manualBlocked} 台、离线/未安装 ${unavailable} 台、预检失败 ${checkFailed} 台。` +
+          '系统将以并发 2 逐台执行代码热更新及能力前置收敛，执行期间不会中止任何 Job。是否继续？',
         confirmText: `热更新 ${precheck.eligible.length} 台`,
       });
       if (!ok) return;
@@ -1243,6 +1265,7 @@ export default function HostsPage() {
       const remainingIds = new Set<string | number>([
         ...result.skipped.map((item) => resolveSelectedHostId(item.hostId, hosts)),
         ...result.failed.map((item) => resolveSelectedHostId(item.hostId, hosts)),
+        ...result.partialFailed.map((item) => resolveSelectedHostId(item.hostId, hosts)),
       ]);
       previewRequestSeqRef.current += 1;
       setCrossPagePreviewEntry(null);
@@ -1251,8 +1274,15 @@ export default function HostsPage() {
       queryClient.invalidateQueries({ queryKey: ['host-detail'] });
 
       const skippedCount = result.skipped.length;
-      const summary = `安全批量热更新完成：成功 ${result.succeeded.length} 台，跳过 ${skippedCount} 台，失败 ${result.failed.length} 台`;
-      if (result.failed.length > 0) toast.error(summary);
+      const partialCount = result.partialFailed.length;
+      const pvCount = result.pendingVerify.length;
+      const summary =
+        `安全批量热更新完成：成功 ${result.succeeded.length} 台` +
+        (partialCount > 0 ? `，能力未就绪 ${partialCount} 台` : '') +
+        (pvCount > 0 ? `，待核验 ${pvCount} 台` : '') +
+        `，跳过 ${skippedCount} 台，失败 ${result.failed.length} 台`;
+      if (result.failed.length > 0 || partialCount > 0) toast.error(summary);
+      else if (pvCount > 0) toast.info(summary);
       else toast.success(summary);
     } finally {
       setBulkHotUpdateProgress(null);
@@ -1319,14 +1349,14 @@ export default function HostsPage() {
           onClick={() => setOpPanelOpen(true)}
           className="h-7 px-2.5 text-xs"
         >
-          {hostOps.some((o) => o.kind === 'flash_prereqs')
-            ? '刷机前置进度'
+          {hostOps.some((o) => o.kind === 'capabilities_converge')
+            ? '能力前置进度'
             : hotUpdatePanelOps
               ? '热更新进度'
               : '安装进度'}
-          {installPending || hotUpdateOpPending || flashPrereqsPending
+          {installPending || hotUpdateOpPending || capabilitiesPending
             ? ` (${hostOps.filter((o) => o.status === 'pending' || o.status === 'running').length} 进行中)`
-            : ` (${hostOps.filter((o) => o.status === 'success').length} 成功 / ${hostOps.filter((o) => o.status === 'failed').length} 失败${hostOps.some((o) => o.status === 'canceled') ? ` / ${hostOps.filter((o) => o.status === 'canceled').length} 已取消` : ''}${hostOps.some((o) => o.status === 'skipped') ? ` / ${hostOps.filter((o) => o.status === 'skipped').length} 跳过` : ''})`}
+            : ` (${hostOps.filter((o) => o.status === 'success').length} 成功 / ${hostOps.filter((o) => o.status === 'failed' || o.status === 'partial_failed').length} 失败${hostOps.some((o) => o.status === 'pending_verify') ? ` / ${hostOps.filter((o) => o.status === 'pending_verify').length} 待核验` : ''}${hostOps.some((o) => o.status === 'canceled') ? ` / ${hostOps.filter((o) => o.status === 'canceled').length} 已取消` : ''}${hostOps.some((o) => o.status === 'skipped') ? ` / ${hostOps.filter((o) => o.status === 'skipped').length} 跳过` : ''})`}
         </Button>
       )}
       {isAdmin && (
@@ -1496,10 +1526,13 @@ export default function HostsPage() {
         isInstalling={(hostId: string | number) =>
           isHostOpBusy(hostId, ['install', 'reinstall'])
         }
-        onFlashPrereqs={isAdmin ? handleFlashPrereqs : undefined}
-        isFlashPrereqs={(hostId: string | number) =>
-          isHostOpBusy(hostId, 'flash_prereqs')
+        isCapabilitiesBusy={(hostId: string | number) =>
+          isHostOpBusy(hostId, 'capabilities_converge')
         }
+        onCapabilitiesUpdated={(hostId) => {
+          queryClient.invalidateQueries({ queryKey: hostKeys.list() });
+          queryClient.invalidateQueries({ queryKey: ['host-detail', hostId] });
+        }}
         onEdit={isAdmin ? handleEdit : undefined}
         onDelete={isAdmin ? handleDelete : undefined}
         onRetire={isAdmin ? handleRetire : undefined}
@@ -1531,14 +1564,14 @@ export default function HostsPage() {
           filteredTotal={filteredTotal}
           crossPagePreviewLoading={crossPagePreviewLoading}
           onSelectAllFiltered={handleSelectAllFiltered}
-          installPending={installPending || hotUpdateOpPending || flashPrereqsPending}
+          installPending={installPending || hotUpdateOpPending || capabilitiesPending}
           hotUpdatePending={
             bulkHotUpdateProgress != null ||
             hotUpdateOpPending ||
             installPending ||
-            flashPrereqsPending
+            capabilitiesPending
           }
-          flashPrereqsPending={flashPrereqsPending || installPending || hotUpdateOpPending}
+          capabilitiesPending={capabilitiesPending || installPending || hotUpdateOpPending}
           hotUpdateProgressLabel={bulkHotUpdateProgress
             ? `${bulkHotUpdateProgress.phase === 'checking' ? '预检' : '热更新'} ${bulkHotUpdateProgress.completed}/${bulkHotUpdateProgress.total}`
             : hotUpdateOpPending
@@ -1546,7 +1579,7 @@ export default function HostsPage() {
               : undefined}
           onInstall={handleBulkInstall}
           onHotUpdate={handleSelectedHotUpdate}
-          onFlashPrereqs={handleBulkFlashPrereqs}
+          onConvergeCapabilities={handleBulkCapabilitiesConverge}
           onDelete={handleBulkDelete}
           onClear={clearSelection}
         />

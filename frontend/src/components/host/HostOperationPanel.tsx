@@ -37,8 +37,11 @@ function statusChip(status: HostOpItem['status']): string {
   switch (status) {
     case 'success':
       return STATUS_CHIP.success;
+    case 'partial_failed':
     case 'failed':
       return STATUS_CHIP.destructive;
+    case 'pending_verify':
+      return 'bg-info/10 text-info';
     case 'canceled':
       // 取消 ≠ 失败：中性色，别用红色报警
       return STATUS_CHIP.muted;
@@ -58,6 +61,10 @@ function statusLabel(status: HostOpItem['status']): string {
       return '进行中';
     case 'success':
       return '成功';
+    case 'partial_failed':
+      return '能力未就绪';
+    case 'pending_verify':
+      return '待核验';
     case 'failed':
       return '失败';
     case 'canceled':
@@ -102,20 +109,26 @@ export default function HostOperationPanel({
   const summary = useMemo(() => {
     let running = 0;
     let success = 0;
+    let partialFailed = 0;
+    let pendingVerify = 0;
     let failed = 0;
     let canceled = 0;
     let skipped = 0;
     for (const op of ops) {
       if (op.status === 'pending' || op.status === 'running') running += 1;
       else if (op.status === 'success') success += 1;
+      else if (op.status === 'partial_failed') partialFailed += 1;
+      else if (op.status === 'pending_verify') pendingVerify += 1;
       else if (op.status === 'failed') failed += 1;
       else if (op.status === 'canceled') canceled += 1;
       else if (op.status === 'skipped') skipped += 1;
     }
-    return { running, success, failed, canceled, skipped };
+    return { running, success, partialFailed, pendingVerify, failed, canceled, skipped };
   }, [ops]);
 
   const isHotUpdateBatch = ops.length > 0 && ops.every((op) => op.kind === 'hot_update');
+  const isCapabilityBatch =
+    ops.length > 0 && ops.every((op) => op.kind === 'capabilities_converge');
 
   const autoExpanded = useMemo(() => {
     const auto = new Set<string>();
@@ -176,7 +189,11 @@ export default function HostOperationPanel({
             ) : (
               <Download className="h-4 w-4" />
             )}
-            {isHotUpdateBatch ? '热更新进度' : '主机操作进度'}
+            {isHotUpdateBatch
+              ? '热更新进度'
+              : isCapabilityBatch
+                ? '主机能力前置收敛进度'
+                : '主机操作进度'}
           </DialogTitle>
           <DialogDescription asChild>
             <div className={cn('flex flex-wrap items-center gap-3 text-sm', TEXT.subtitle)}>
@@ -186,6 +203,16 @@ export default function HostOperationPanel({
               <span>
                 成功 <b className="font-mono text-foreground">{summary.success}</b>
               </span>
+              {summary.partialFailed > 0 && (
+                <span data-testid="host-op-summary-partial-failed">
+                  未就绪/阻塞 <b className="font-mono text-destructive-text">{summary.partialFailed}</b>
+                </span>
+              )}
+              {summary.pendingVerify > 0 && (
+                <span data-testid="host-op-summary-pending-verify">
+                  待核验 <b className="font-mono text-info">{summary.pendingVerify}</b>
+                </span>
+              )}
               <span>
                 失败 <b className="font-mono text-foreground">{summary.failed}</b>
               </span>
@@ -252,11 +279,13 @@ export default function HostOperationPanel({
                     <span className={cn('text-[11px]', TEXT.subtle)}>
                       {op.kind === 'hot_update'
                         ? '热更新'
-                        : op.kind === 'flash_prereqs'
-                          ? '刷机前置'
-                          : op.kind === 'reinstall'
-                            ? '重新安装'
-                            : '首次安装'}
+                        : op.kind === 'capabilities_converge'
+                          ? '能力前置'
+                          : op.kind === 'flash_prereqs'
+                            ? '刷机前置'
+                            : op.kind === 'reinstall'
+                              ? '重新安装'
+                              : '首次安装'}
                     </span>
                     {(op.status === 'pending' || op.status === 'running') && (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
@@ -272,6 +301,7 @@ export default function HostOperationPanel({
                   </button>
                   {onCancelInstall &&
                     op.kind !== 'hot_update' &&
+                    op.kind !== 'capabilities_converge' &&
                     op.kind !== 'flash_prereqs' &&
                     // #2255 残余：只在**真正在跑**的行渲染取消。pending 是排队态（并发闸门
                     // 之下尚未 trigger，没有 console run），点取消必然 409——现场表现为
@@ -289,8 +319,42 @@ export default function HostOperationPanel({
                 </div>
 
                 {op.error && (
-                  <div className={cn('border-t px-3 py-1.5 text-xs text-destructive')}>
+                  <div
+                    data-testid={`host-op-error-${op.hostId}`}
+                    className={cn(
+                      'border-t px-3 py-1.5 text-xs',
+                      op.status === 'pending_verify' ? 'text-info' : 'text-destructive',
+                    )}
+                  >
                     {op.error}
+                  </div>
+                )}
+
+                {op.capabilityOutcomes && Object.keys(op.capabilityOutcomes).length > 0 && (
+                  <div
+                    data-testid={`host-op-outcomes-${op.hostId}`}
+                    className="flex flex-wrap gap-1.5 border-t bg-muted/20 px-3 py-1.5 text-[11px]"
+                  >
+                    {Object.values(op.capabilityOutcomes).map((outcome) => (
+                      <span
+                        key={outcome.capability_id}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono',
+                          outcome.status === 'converged' || outcome.status === 'disabled_by_policy'
+                            ? STATUS_CHIP.success
+                            : outcome.status === 'pending_verify'
+                              ? 'bg-info/10 text-info'
+                              : outcome.status === 'in_progress' || outcome.status === 'pending_converge'
+                                ? STATUS_CHIP.warning
+                                : STATUS_CHIP.destructive,
+                        )}
+                      >
+                        {outcome.capability_id}: {outcome.error_code || outcome.status}
+                        {outcome.missing_items?.length
+                          ? ` [${outcome.missing_items.join(', ')}]`
+                          : ''}
+                      </span>
+                    ))}
                   </div>
                 )}
 
@@ -329,9 +393,11 @@ export default function HostOperationPanel({
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     {op.kind === 'hot_update'
                       ? '正在热更新…'
-                      : op.kind === 'flash_prereqs'
-                        ? '正在补齐刷机前置…'
-                        : '正在启动安装…'}
+                      : op.kind === 'capabilities_converge'
+                        ? '正在收敛主机能力…'
+                        : op.kind === 'flash_prereqs'
+                          ? '正在补齐刷机前置…'
+                          : '正在启动安装…'}
                   </div>
                 )}
               </div>

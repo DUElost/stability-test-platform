@@ -159,6 +159,85 @@ export interface Host {
   /** 台账在册（未退役）设备数与最近活跃时间（用于按 72h 窗口区分长期空置主机与近期失联空树主机） */
   ledger_device_count?: number | null;
   ledger_latest_seen_at?: string | null;
+  /** Agent 心跳宣告能力矩阵与按能力聚合摘要（B17-U2 / #4392） */
+  agent_capabilities?: string[];
+  capabilities?: Record<string, HostCapabilitySummary>;
+}
+
+export interface HostCapabilitySummary {
+  capability_id: string;
+  target_state: string;
+  convergence_stage: string;
+  reported: boolean;
+  ready: boolean;
+  missing_count: number;
+  confirmed_at?: string | null;
+}
+
+export type HostCapabilityTargetState = 'enabled' | 'disabled' | 'unconfigured';
+
+export interface HostCapabilityStatus {
+  capability_id: string;
+  display_name: string;
+  target_state: HostCapabilityTargetState;
+  convergence_stage: string;
+  reported: boolean;
+  ready: boolean;
+  policy_version: number;
+  allowed_usb_ports?: string[] | null;
+  allowed_egresses?: string[] | null;
+  usbnet_max_devices?: number | null;
+  egress_profiles?: Record<string, unknown> | null;
+  target_digest?: string | null;
+  current_digest?: string | null;
+  target_version?: string | null;
+  current_version?: string | null;
+  missing_items: string[];
+  rollback_available: boolean;
+  rollback_snapshot_digest?: string | null;
+  verify_pubkey_configured: boolean;
+  last_error?: string | null;
+  last_converged_at?: string | null;
+  confirmed_at?: string | null;
+  confirmed_instance_id?: string | null;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface HostCapabilitiesMatrix {
+  host_id: string;
+  agent_capabilities: string[];
+  capabilities: HostCapabilityStatus[];
+  active_console_run_id?: string | null;
+  active_room?: string | null;
+}
+
+export interface HostCapabilityOutcome {
+  capability_id: string;
+  target_state: string;
+  status: string;
+  error_code?: string | null;
+  missing_items: string[];
+  message?: string | null;
+}
+
+export interface HostCapabilityPolicyPutPayload {
+  target_state: HostCapabilityTargetState;
+  allowed_usb_ports?: string[] | null;
+  allowed_egresses?: string[] | null;
+  usbnet_max_devices?: number | null;
+  egress_profiles?: Record<string, unknown> | null;
+}
+
+export interface HostCapabilitiesConvergePayload {
+  capabilities?: string[];
+  dry_run?: boolean;
+  abort_running_jobs?: boolean;
+}
+
+export interface HostCapabilityRollbackPayload {
+  reason?: string;
+  target_wrapper_capabilities?: string[];
 }
 
 /** #496 / #4117 B2-2：`GET /hosts/facets` 10 项全局计数模型。 */

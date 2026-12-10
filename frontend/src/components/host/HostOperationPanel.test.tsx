@@ -215,4 +215,47 @@ describe('HostOperationPanel', () => {
     // 汇总把取消单独计数，不计入失败
     expect(screen.getByTestId('host-op-summary-canceled')).toHaveTextContent('已取消 1');
   });
+
+  it('renders partial_failed / pending_verify summaries and capability outcome chips (B17-U3)', () => {
+    render(
+      <HostOperationPanel
+        open
+        ops={[
+          {
+            hostId: 'h-block',
+            label: 'host-blocked',
+            kind: 'hot_update',
+            status: 'partial_failed',
+            error: '代码已对齐，主机能力未就绪：usb_net MISSING_MANAGEMENT_CREDS',
+            capabilityOutcomes: {
+              usb_net: {
+                capability_id: 'usb_net',
+                target_state: 'enabled',
+                status: 'blocked',
+                error_code: 'MISSING_MANAGEMENT_CREDS',
+                missing_items: ['ansible-playbook', 'sshpass'],
+              },
+            },
+          },
+          {
+            hostId: 'h-pv',
+            label: 'host-pv',
+            kind: 'hot_update',
+            status: 'pending_verify',
+            error: '代码已对齐，主机能力待心跳核验',
+            consoleRunId: 'con-pv',
+          },
+        ]}
+        onClose={vi.fn()}
+        onTerminalStatus={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('host-op-summary-partial-failed')).toHaveTextContent('未就绪/阻塞 1');
+    expect(screen.getByTestId('host-op-summary-pending-verify')).toHaveTextContent('待核验 1');
+    expect(screen.getByTestId('host-op-outcomes-h-block')).toHaveTextContent(
+      'usb_net: MISSING_MANAGEMENT_CREDS [ansible-playbook, sshpass]',
+    );
+    expect(screen.getByTestId('host-op-row-h-pv')).toHaveTextContent('待核验');
+  });
 });
