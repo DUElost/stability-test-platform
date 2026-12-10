@@ -1808,4 +1808,130 @@ describe('PlanRunDetailPage', () => {
       });
     });
   });
+
+  it('W2-U5: 移除旧双树并存，左侧唯一树导航支持在整场汇总与单次子节点 Minimap 间切换', async () => {
+    mocks.getTree.mockResolvedValue({
+      root_plan_run_id: 12,
+      request_plan_run_id: 12,
+      planned_device_count: 3,
+      passed_device_count: 2,
+      failed_device_count: 1,
+      recoverable_online_count: 1,
+      device_log_summary: {
+        total: 4,
+        by_event_type: { AEE: 3, ANR: 1 },
+        representative_events: [
+          {
+            id: 'ev-1',
+            plan_run_id: 15,
+            device_serial: 'DEV-BBBB',
+            event_type: 'AEE',
+            event_subtype: 'JE',
+            detected_at: '2026-12-03T01:25:00Z',
+          },
+        ],
+      },
+      nodes: [
+        {
+          plan_run_id: 12,
+          plan_id: 7,
+          parent_plan_run_id: null,
+          root_plan_run_id: 12,
+          chain_role: 'root',
+          chain_index: 0,
+          status: 'PARTIAL_SUCCESS',
+          run_type: 'SCHEDULE',
+          target_device_scope: null,
+          started_at: '2026-12-03T00:00:00Z',
+          ended_at: '2026-12-03T01:00:00Z',
+          scan_status: 'done',
+          merge_status: 'done',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: true,
+        },
+        {
+          plan_run_id: 15,
+          plan_id: 7,
+          parent_plan_run_id: 12,
+          root_plan_run_id: 12,
+          chain_role: 'catchup',
+          chain_index: 1,
+          status: 'SUCCESS',
+          run_type: 'MANUAL',
+          target_device_scope: 'failed_only',
+          started_at: '2026-12-03T01:10:00Z',
+          ended_at: '2026-12-03T01:40:00Z',
+          scan_status: 'done',
+          merge_status: 'done',
+          physical_root_plan_run_id: 12,
+          is_request_anchor: false,
+        },
+      ],
+      root_errors: [],
+      latest_devices: [
+        {
+          device_id: 1,
+          device_serial: 'DEV-AAAA',
+          host_id: 'host-101',
+          device_status: 'ONLINE',
+          has_active_lease: false,
+          is_recoverable_online: false,
+          recovery_blocker: 'job_not_recoverable',
+          plan_run_id: 12,
+          job_id: 3001,
+          job_status: 'COMPLETED',
+          ended_at: '2026-12-03T01:00:00Z',
+        },
+        {
+          device_id: 2,
+          device_serial: 'DEV-BBBB',
+          host_id: 'host-101',
+          device_status: 'ONLINE',
+          has_active_lease: false,
+          is_recoverable_online: true,
+          recovery_blocker: null,
+          plan_run_id: 15,
+          job_id: 4002,
+          job_status: 'FAILED',
+          ended_at: '2026-12-03T01:40:00Z',
+        },
+      ],
+    });
+
+    renderPage();
+
+    // 左侧唯一树导航渲染，且不再存在旧右侧主区 PlanRunTreePanel
+    expect(await screen.findByTestId('plan-run-tree-sidebar')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-run-tree-panel')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('device-overview')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-node-context-bar')).toBeInTheDocument();
+
+    // 点击「整场汇总」→ 主区切为整场汇总视图，隐藏单节点 Minimap
+    fireEvent.click(screen.getByTestId('plan-run-tree-summary-item'));
+    expect(await screen.findByTestId('plan-run-tree-summary-view')).toBeInTheDocument();
+    expect(screen.queryByTestId('device-overview')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tree-summary-kpi-planned')).toHaveTextContent('3');
+    expect(screen.getByTestId('tree-summary-kpi-passed')).toHaveTextContent('2');
+    expect(screen.getByTestId('tree-summary-kpi-failed')).toHaveTextContent('1');
+    expect(screen.getByTestId('tree-summary-kpi-recoverable')).toHaveTextContent('1');
+    expect(screen.getByTestId('tree-summary-device-2')).toHaveTextContent('在线可补跑');
+    expect(screen.getByTestId('tree-summary-log-section')).toHaveTextContent('累计 4 条归档日志事件');
+
+    // 点击「按根树提单导出」→ 透传拓扑序 planRunIds 至提单工作台
+    fireEvent.click(screen.getByTestId('tree-summary-handoff-btn'));
+    expect(mocks.navigate).toHaveBeenCalledWith('/issue-tracker?tab=handoff&planRunIds=12,15');
+
+    // 点击左侧子节点 #15 → 导航至子节点详情 Minimap
+    fireEvent.click(screen.getByTestId('tree-node-select-15'));
+    expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-runs/15', { state: null });
+
+    // 点击整场汇总设备表中的子节点设备 #2 → 直达该子节点抽屉深链
+    fireEvent.click(screen.getByTestId('tree-summary-device-2'));
+    expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-runs/15?drawer=4002', { state: null });
+
+    // 点击左侧当前节点 #12 → 切回当前节点 Minimap
+    fireEvent.click(screen.getByTestId('tree-node-select-12'));
+    expect(await screen.findByTestId('device-overview')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-run-tree-summary-view')).not.toBeInTheDocument();
+  });
 });

@@ -140,6 +140,8 @@ export const planRunKeys = {
   testCaseResults: (id: number, opts?: { limit?: number }) =>
     ['plan-run-test-case-results', id, { limit: opts?.limit ?? 500 }] as const,
   chain: (id: number) => ['plan-run-chain', id] as const,
+  /** ADR-0070 / B19 W2-U5：根级主/子 PlanRun 树聚合键。 */
+  tree: (id: number) => ['plan-runs', 'tree', id] as const,
   logs: (id: number, stage: string, severity: string, page: number, search = '') =>
     ['plan-run-logs', id, stage, severity, page, search] as const,
   /** Partial key — invalidates all log queries for a PlanRun. */

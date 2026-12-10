@@ -87,7 +87,7 @@ const sampleRuns = [
   },
 ];
 
-function pageOf(items = sampleRuns, overrides: Record<string, unknown> = {}) {
+function pageOf(items: readonly unknown[] = sampleRuns, overrides: Record<string, unknown> = {}) {
   return {
     items,
     total: items.length,
@@ -246,5 +246,90 @@ describe('PlanRunListPage', () => {
         expect.objectContaining({ skip: 50, limit: 50 }),
       );
     });
+  });
+
+  it('W2-U5: defaults to collapsible root task tree and switches to flat view cleanly', async () => {
+    const user = userEvent.setup();
+    const treeRuns = [
+      {
+        ...sampleRuns[0],
+        id: 200,
+        plan_name: 'MTBF 72h 主计划',
+        root_plan_run_id: 200,
+        parent_plan_run_id: null,
+        chain_role: 'root',
+        status: 'PARTIAL_SUCCESS',
+        ended_at: '2026-09-02T01:00:00Z',
+      },
+      {
+        ...sampleRuns[1],
+        id: 201,
+        plan_name: 'MTBF 72h 补跑',
+        root_plan_run_id: 200,
+        parent_plan_run_id: 200,
+        chain_role: 'catchup',
+        chain_index: 1,
+        status: 'SUCCESS',
+      },
+      {
+        ...sampleRuns[2],
+        id: 205,
+        plan_name: '独立巡检',
+        root_plan_run_id: null,
+        parent_plan_run_id: null,
+      },
+    ];
+    listPageMock.mockResolvedValue(pageOf(treeRuns));
+    renderPage();
+
+    // 默认「根任务树」视图：主计划可见并折叠子任务
+    expect(await screen.findByText('MTBF 72h 主计划')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-view-tree')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('plan-run-tree-children-badge-200')).toHaveTextContent('含 1 个子任务');
+    expect(screen.queryByTestId('plan-run-child-row-201')).not.toBeInTheDocument();
+
+    // 点击展开按钮展示缩进子行
+    const toggleBtn = screen.getByTestId('plan-run-tree-toggle-200');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('plan-run-child-row-201')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-role-badge-201')).toHaveTextContent('补跑');
+
+    // 再次点击收起
+    await user.click(toggleBtn);
+    expect(screen.queryByTestId('plan-run-child-row-201')).not.toBeInTheDocument();
+
+    // 全部展开 / 全部收起按钮
+    await user.click(screen.getByTestId('plan-run-tree-expand-all'));
+    expect(screen.getByTestId('plan-run-child-row-201')).toBeInTheDocument();
+    await user.click(screen.getByTestId('plan-run-tree-expand-all'));
+    expect(screen.queryByTestId('plan-run-child-row-201')).not.toBeInTheDocument();
+
+    // 切换至「平铺列表」：全部行按平铺展开并保留根树提示
+    await user.click(screen.getByTestId('plan-run-view-flat'));
+    expect(screen.getByTestId('plan-run-view-flat')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('plan-run-row-201')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-root-ref-201')).toHaveTextContent('根树 #200');
+  });
+
+  it('W2-U5: preserves orphan child runs in tree view when root is filtered out', async () => {
+    const filteredOrphanRuns = [
+      {
+        ...sampleRuns[1],
+        id: 305,
+        plan_name: '掉队补跑失败',
+        root_plan_run_id: 300,
+        parent_plan_run_id: 300,
+        chain_role: 'catchup',
+        status: 'FAILED',
+      },
+    ];
+    listPageMock.mockResolvedValue(pageOf(filteredOrphanRuns));
+    renderPage();
+
+    expect(await screen.findByText('掉队补跑失败')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-row-305')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-root-ref-305')).toHaveTextContent('根树 #300');
   });
 });
