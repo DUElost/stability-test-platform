@@ -1,0 +1,454 @@
+syntax = "proto3";
+
+package stp.agent.v2;
+
+option go_package = "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2;agentv2";
+
+// ============================================================================
+// Stability Test Platform V2 Cross-Language Wire Contract
+// Authoritative ADRs: ADR-0073, ADR-0074, ADR-0075, ADR-0076, ADR-0077
+// Inherited Guardrails: ADR-0019 (fencing), ADR-0048 (terminal separation),
+//   ADR-0061 (6-value per-family disarm), 07-execution-protocol (terminal ACK).
+//
+// Single source of truth for Control Plane (Python: backend/core/proto_v2/)
+// and Go Agent (Go: agent-go/internal/proto/v2/) over NATS JetStream.
+// Regenerate via: .venv/bin/python tools/dev/gen_proto_v2.py
+// ============================================================================
+
+enum WorkflowStage {
+  WORKFLOW_STAGE_UNSPECIFIED = 0;
+  WORKFLOW_STAGE_FLASH = 1;
+  WORKFLOW_STAGE_PRE_TEST = 2;
+  WORKFLOW_STAGE_TEST_LAUNCH = 3;
+  WORKFLOW_STAGE_LOOP_4A_MONITOR = 4;
+  WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL = 5;
+  WORKFLOW_STAGE_LOOP_4C_CUSTOM = 6;
+  WORKFLOW_STAGE_POST_5A_DISARM = 7;
+  WORKFLOW_STAGE_POST_5B_COLLECT = 8;
+  WORKFLOW_STAGE_POST_5C_CLEANUP = 9;
+}
+
+enum ActionKind {
+  ACTION_KIND_UNSPECIFIED = 0;
+  // Native driver built into Go Agent binary (builtin:<driver>)
+  ACTION_KIND_BUILTIN = 1;
+  // External Python/Shell script or vendor tool via os/exec (script:<name>)
+  ACTION_KIND_SCRIPT = 2;
+}
+
+enum DevicePlatform {
+  DEVICE_PLATFORM_UNSPECIFIED = 0;
+  DEVICE_PLATFORM_MTK = 1;
+  DEVICE_PLATFORM_UNISOC = 2;
+  DEVICE_PLATFORM_OTHER = 3;
+}
+
+enum CollectorHealthStatus {
+  COLLECTOR_HEALTH_UNSPECIFIED = 0;
+  COLLECTOR_HEALTH_OK = 1;
+  COLLECTOR_HEALTH_PERMISSION_DENIED = 2;
+  COLLECTOR_HEALTH_STORAGE_FULL = 3;
+  COLLECTOR_HEALTH_TOOL_MISSING = 4;
+  COLLECTOR_HEALTH_ERROR = 5;
+}
+
+enum RiskLevel {
+  RISK_LEVEL_UNSPECIFIED = 0;
+  RISK_LEVEL_S = 1;
+  RISK_LEVEL_A = 2;
+  RISK_LEVEL_B = 3;
+  RISK_LEVEL_UNKNOWN = 4;
+}
+
+enum StageExecutionOutcome {
+  STAGE_OUTCOME_UNSPECIFIED = 0;
+  STAGE_OUTCOME_RUNNING = 1;
+  STAGE_OUTCOME_SUCCEEDED = 2;
+  STAGE_OUTCOME_FAILED = 3;
+  STAGE_OUTCOME_ABORTED = 4;
+  STAGE_OUTCOME_SKIPPED = 5;
+  STAGE_OUTCOME_TIMED_OUT = 6;
+}
+
+// Aligned 1:1 with ADR-0061 / backend/agent/contracts/device_return.py 6-value disarm semantics.
+enum DisarmResultStatus {
+  DISARM_RESULT_UNSPECIFIED = 0;
+  DISARM_RESULT_CONFIRMED = 1;
+  DISARM_RESULT_EXECUTED_UNVERIFIED = 2;
+  DISARM_RESULT_FAILED = 3;
+  DISARM_RESULT_READBACK_FAILED = 4;
+  DISARM_RESULT_NOT_EXECUTED = 5;
+  DISARM_RESULT_INCOMPLETE = 6;
+}
+
+// Authoritative Agent-reported Job terminal statuses (07-execution-protocol §1).
+// Agent never reports UNKNOWN directly; UNKNOWN is a Control Plane fenced state.
+enum JobTerminalStatus {
+  JOB_TERMINAL_UNSPECIFIED = 0;
+  JOB_TERMINAL_COMPLETED = 1;
+  JOB_TERMINAL_FAILED = 2;
+  JOB_TERMINAL_ABORTED = 3;
+}
+
+enum TerminalAckStatus {
+  TERMINAL_ACK_UNSPECIFIED = 0;
+  TERMINAL_ACK_ACCEPTED = 1;
+  TERMINAL_ACK_IDEMPOTENT_DUPLICATE = 2;
+  TERMINAL_ACK_PAYLOAD_CONFLICT = 3;
+  TERMINAL_ACK_STALE_EPOCH_OR_LEASE = 4;
+  TERMINAL_ACK_RETRYABLE_ERROR = 5;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Host Identity & Async Capabilities Declaration (ADR-0074 D4 / ADR-0075 D5)
+// ----------------------------------------------------------------------------
+
+message PackageDigest {
+  string name = 1;
+  string version = 2;
+  // "script" or "tool"
+  string kind = 3;
+  string sha256 = 4;
+}
+
+message HostCapabilitiesSnapshot {
+  string host_id = 1;
+  string agent_version = 2;
+  string priv_version = 3;
+  repeated string capabilities = 4;
+  repeated PackageDigest installed_packages = 5;
+  uint32 flash_k_lane_limit = 6;
+  uint32 vbus_slot_count = 7;
+  int64 reported_at_unix_ms = 8;
+}
+
+message HostRegisterRequest {
+  string host_id = 1;
+  string agent_instance_id = 2;
+  // Per-host mTLS certificate or Ed25519 public key fingerprint
+  string auth_key_fingerprint = 3;
+  HostCapabilitiesSnapshot capabilities = 4;
+}
+
+message HostRegisterResponse {
+  bool accepted = 1;
+  uint32 assigned_heartbeat_interval_ms = 2;
+  string reject_reason = 3;
+}
+
+// ----------------------------------------------------------------------------
+// 2. High-Frequency Telemetry for NATS KV Offload (ADR-0074 D3)
+// ----------------------------------------------------------------------------
+
+message DeviceTelemetryDelta {
+  string serial = 1;
+  string host_id = 2;
+  string adb_state = 3;
+  bool boot_completed = 4;
+  string product = 5;
+  string model = 6;
+  string build_version = 7;
+  DevicePlatform platform = 8;
+  int32 battery_level = 9;
+  float temperature_c = 10;
+  uint64 data_free_mb = 11;
+  string usb_path = 12;
+  int64 observed_at_unix_ms = 13;
+}
+
+message HostTelemetrySnapshot {
+  string host_id = 1;
+  string agent_instance_id = 2;
+  float cpu_percent = 3;
+  float memory_percent = 4;
+  uint64 hdd_free_gb = 5;
+  uint32 active_jobs = 6;
+  repeated DeviceTelemetryDelta devices = 7;
+  int64 observed_at_unix_ms = 8;
+}
+
+// ----------------------------------------------------------------------------
+// 3. Six-Stage Execution, LaunchReceipt, Tiered Abort & Terminal Closure
+//    (ADR-0073 / ADR-0074 D5 / ADR-0061 / 07-execution-protocol §1 & §3)
+// ----------------------------------------------------------------------------
+
+message StageStepSpec {
+  string step_id = 1;
+  WorkflowStage stage = 2;
+  ActionKind action_kind = 3;
+  string action_name = 4;
+  string action_version = 5;
+  string params_json = 6;
+  uint32 timeout_seconds = 7;
+  // Loop cadence for 4A monitor or 4C custom script tracks
+  uint32 interval_seconds = 8;
+  // True for 4C custom loops and 5B result collection (never creates debt lease)
+  bool non_fatal = 9;
+  repeated PackageDigest required_packages = 10;
+}
+
+message StageDispatchCommand {
+  string command_id = 1;
+  int64 plan_run_id = 2;
+  int64 root_plan_run_id = 3;
+  int64 job_id = 4;
+  string host_id = 5;
+  string device_serial = 6;
+  // Monotonic execution epoch + ADR-0019 lease fencing token
+  uint64 execution_epoch = 7;
+  uint64 lease_fencing_token = 8;
+  string specialty_key = 9;
+  // Effective test duration anchored at Stage 3 LaunchReceipt completion
+  uint32 effective_duration_seconds = 10;
+  repeated StageStepSpec steps = 11;
+  int64 dispatched_at_unix_ms = 12;
+}
+
+message LaunchReceipt {
+  int64 job_id = 1;
+  string device_serial = 2;
+  uint64 execution_epoch = 3;
+  uint64 lease_fencing_token = 4;
+  string specialty_key = 5;
+  int32 active_pid = 6;
+  string process_probe_evidence = 7;
+  string segment_id = 8;
+  int64 launched_at_unix_ms = 9;
+  bool verified = 10;
+}
+
+// Per-obligation-family device return verification record (ADR-0061 D1/D4).
+// Step success NEVER implies device returned; each obligation family is reported explicitly.
+message FamilyDisarmResult {
+  // e.g. "mtbf", "power-cycle", "gpu", "monkey", "sleep", "aging-ddr", "usb_net", "flash_integrity"
+  string obligation_family = 1;
+  DisarmResultStatus result = 2;
+  string probe_evidence = 3;
+  string disarm_action_name = 4;
+  string disarm_action_version = 5;
+  bool skipped_by_operator = 6;
+  int64 verified_at_unix_ms = 7;
+}
+
+// Non-terminal stage/step progress event only. Must NOT be used to settle Job terminal state.
+message StageProgressEvent {
+  int64 job_id = 1;
+  string device_serial = 2;
+  uint64 execution_epoch = 3;
+  uint64 lease_fencing_token = 4;
+  WorkflowStage stage = 5;
+  string step_id = 6;
+  StageExecutionOutcome outcome = 7;
+  // Optional 5A per-family progress snapshots; authoritative settlement lives in JobCompletionReport.
+  repeated FamilyDisarmResult disarm_results = 8;
+  string message = 9;
+  string metrics_json = 10;
+  int64 emitted_at_unix_ms = 11;
+}
+
+message AbortCommand {
+  string command_id = 1;
+  int64 plan_run_id = 2;
+  int64 job_id = 3;
+  string device_serial = 4;
+  uint64 execution_epoch = 5;
+  uint64 lease_fencing_token = 6;
+  // ADR-0073 D5: force=true skips 5B collect, but keeps bounded 5A disarm
+  // (default <= 30s) unless skip_disarm=true is explicitly confirmed.
+  bool force = 7;
+  uint32 disarm_timeout_seconds = 8;
+  bool skip_disarm = 9;
+  string operator = 10;
+  string reason = 11;
+  int64 issued_at_unix_ms = 12;
+}
+
+// Explicit fenced recovery handshake for UNKNOWN -> RUNNING before late completion (07-execution-protocol §1).
+message JobResumeRequest {
+  string request_id = 1;
+  int64 job_id = 2;
+  string host_id = 3;
+  string device_serial = 4;
+  uint64 current_execution_epoch = 5;
+  uint64 lease_fencing_token = 6;
+  uint32 resume_attempt = 7;
+  int64 requested_at_unix_ms = 8;
+}
+
+message JobResumeResponse {
+  string request_id = 1;
+  int64 job_id = 2;
+  bool granted = 3;
+  uint64 granted_execution_epoch = 4;
+  uint64 lease_fencing_token = 5;
+  string reject_reason = 6;
+  int64 responded_at_unix_ms = 7;
+}
+
+// Single authoritative V2 Job terminal completion boundary (equivalent to V1 /jobs/{id}/complete).
+// Agent persists this payload in a durable local outbox until a terminal JobCompletionAck is received.
+message JobCompletionReport {
+  string completion_id = 1;
+  int64 plan_run_id = 2;
+  int64 root_plan_run_id = 3;
+  int64 job_id = 4;
+  string host_id = 5;
+  string device_serial = 6;
+  uint64 execution_epoch = 7;
+  uint64 lease_fencing_token = 8;
+  JobTerminalStatus terminal_status = 9;
+  string termination_reason = 10;
+  // Idempotency digest (07-execution-protocol §1); conflicting payload for same job -> PAYLOAD_CONFLICT.
+  string terminal_payload_digest = 11;
+  // Teardown metadata (ADR-0048: teardown result does NOT alter terminal_status).
+  string teardown_status = 12;
+  // Authoritative per-family 6-value disarm results settled atomically with lease disposition.
+  repeated FamilyDisarmResult disarm_results = 13;
+  // Explicit 4B log-stream completion watermark for Stage 6 convergence (ADR-0076 D3).
+  uint64 log_stream_final_seq = 14;
+  uint64 log_occurrence_count = 15;
+  bool log_stream_complete = 16;
+  bool has_launch_receipt = 17;
+  string metrics_json = 18;
+  int64 completed_at_unix_ms = 19;
+}
+
+// Durable Control Plane acknowledgement confirming atomic terminal persistence & lease disposition.
+message JobCompletionAck {
+  string completion_id = 1;
+  int64 job_id = 2;
+  uint64 execution_epoch = 3;
+  uint64 lease_fencing_token = 4;
+  TerminalAckStatus ack_status = 5;
+  // "released", "converted_to_maintenance_debt", or "already_settled"
+  string lease_disposition = 6;
+  repeated string opened_debt_families = 7;
+  string detail = 8;
+  int64 acked_at_unix_ms = 9;
+}
+
+// ----------------------------------------------------------------------------
+// 4. 4B Real-Time Log Funnel & Presigned MinIO Evidence Upload (ADR-0076)
+// ----------------------------------------------------------------------------
+
+message CollectorHealthReport {
+  int64 job_id = 1;
+  string host_id = 2;
+  string device_serial = 3;
+  DevicePlatform platform = 4;
+  CollectorHealthStatus status = 5;
+  string detail = 6;
+  int64 baseline_frozen_at_unix_ms = 7;
+  int64 last_poll_ok_unix_ms = 8;
+  // Mandatory epoch/fencing & sequence so late messages from stale epochs are rejected (ADR-0074 D5).
+  uint64 execution_epoch = 9;
+  uint64 lease_fencing_token = 10;
+  uint64 stream_seq = 11;
+}
+
+message LogOccurrenceSummary {
+  string event_id = 1;
+  int64 plan_run_id = 2;
+  int64 root_plan_run_id = 3;
+  int64 job_id = 4;
+  string host_id = 5;
+  string device_serial = 6;
+  DevicePlatform platform = 7;
+  string build_version = 8;
+  string occurrence_key = 9;
+  string issue_signature = 10;
+  RiskLevel risk_level = 11;
+  string event_dir_name = 12;
+  string summary_excerpt = 13;
+  int64 occurred_at_unix_ms = 14;
+  CollectorHealthStatus collector_health = 15;
+  uint64 execution_epoch = 16;
+  uint64 lease_fencing_token = 17;
+  // Monotonic per-job sequence starting at 1; paired with JobCompletionReport.log_stream_final_seq.
+  uint64 stream_seq = 18;
+}
+
+message RepresentativeUploadGrant {
+  string grant_id = 1;
+  string occurrence_key = 2;
+  string issue_signature = 3;
+  string host_id = 4;
+  string device_serial = 5;
+  string bucket = 6;
+  string object_key = 7;
+  string presigned_put_url = 8;
+  int64 expires_at_unix_ms = 9;
+  uint64 max_bytes = 10;
+  uint64 execution_epoch = 11;
+  uint64 lease_fencing_token = 12;
+}
+
+message RepresentativeUploadReceipt {
+  string grant_id = 1;
+  string occurrence_key = 2;
+  string object_key = 3;
+  string sha256 = 4;
+  uint64 size_bytes = 5;
+  bool zstd_verified = 6;
+  int64 uploaded_at_unix_ms = 7;
+  string error_message = 8;
+  uint64 execution_epoch = 9;
+  uint64 lease_fencing_token = 10;
+}
+
+// ----------------------------------------------------------------------------
+// 5. Pull-Based Atomic Self-Update & Health Rollback (ADR-0075 D4)
+// ----------------------------------------------------------------------------
+
+message AgentReleaseNotice {
+  string release_id = 1;
+  string target_version = 2;
+  // "stp-agent" or "stp-agent-priv"
+  string component = 3;
+  string presigned_download_url = 4;
+  string sha256 = 5;
+  uint32 health_window_seconds = 6;
+  int64 published_at_unix_ms = 7;
+}
+
+message AgentReleaseResult {
+  string release_id = 1;
+  string host_id = 2;
+  string component = 3;
+  string previous_version = 4;
+  string current_version = 5;
+  bool rolled_back = 6;
+  string detail = 7;
+  int64 reported_at_unix_ms = 8;
+}
+
+// ----------------------------------------------------------------------------
+// 6. Top-Level Versioned Envelope for NATS JetStream Payloads
+// ----------------------------------------------------------------------------
+
+message Envelope {
+  uint32 schema_version = 1;
+  string trace_id = 2;
+  int64 emitted_at_unix_ms = 3;
+  oneof payload {
+    HostRegisterRequest host_register_request = 10;
+    HostRegisterResponse host_register_response = 11;
+    HostCapabilitiesSnapshot host_capabilities = 12;
+    HostTelemetrySnapshot host_telemetry = 13;
+    DeviceTelemetryDelta device_telemetry = 14;
+    StageDispatchCommand stage_dispatch = 20;
+    LaunchReceipt launch_receipt = 21;
+    StageProgressEvent stage_progress = 22;
+    AbortCommand abort_command = 23;
+    JobResumeRequest job_resume_request = 24;
+    JobResumeResponse job_resume_response = 25;
+    JobCompletionReport job_completion_report = 26;
+    JobCompletionAck job_completion_ack = 27;
+    CollectorHealthReport collector_health = 30;
+    LogOccurrenceSummary log_occurrence_summary = 31;
+    RepresentativeUploadGrant representative_upload_grant = 32;
+    RepresentativeUploadReceipt representative_upload_receipt = 33;
+    AgentReleaseNotice agent_release_notice = 40;
+    AgentReleaseResult agent_release_result = 41;
+  }
+}

@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { useHeaderSlotSetter } from '@/contexts/HeaderSlotContext';
 import { useBackTarget } from '@/hooks/useListBackNavigation';
 import { STATUS_CHIP } from '@/design-system/tokens';
+import { ENTITY_LABELS } from '@/constants/entityLabels';
 
 interface PlanEditHeaderFormLike {
   name: string;
@@ -61,7 +62,7 @@ export function usePlanEditHeaderSlot(form: PlanEditHeaderFormLike, ready: boole
         </Button>
 
         <div className="flex items-center gap-2 text-[13px] text-muted-foreground min-w-0">
-          <span className="whitespace-nowrap">测试计划</span>
+          <span className="whitespace-nowrap">{ENTITY_LABELS.plan}</span>
           <ChevronRight className="w-3.5 h-3.5 text-border shrink-0" />
           <strong className="text-foreground font-bold text-base truncate">
             {form.name || (form.isNew ? '新建 Plan' : '未命名 Plan')}

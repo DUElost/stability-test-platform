@@ -6,7 +6,12 @@ import type {
   PipelineTemplate,
   PlanStepCreate,
 } from '@/utils/api';
-import type { WatcherPolicy, WatcherUnavailableAction } from '@/utils/api/types';
+import type {
+  PlanContractWarning,
+  Specialty,
+  WatcherPolicy,
+  WatcherUnavailableAction,
+} from '@/utils/api/types';
 
 export const EMPTY_LIFECYCLE: PipelineDef = {
   lifecycle: {
@@ -476,4 +481,184 @@ export function hasEnabledMtbfSteps(lifecycle: PipelineDef): boolean {
     ...(lc.teardown ?? []),
   ];
   return all.some((s) => s.enabled !== false && (s.action ?? '').startsWith('script:mtbf_'));
+}
+
+const LOG_CLEANUP_INIT_SCRIPTS = new Set(['clean_env', 'monkey_setup', 'gpu_setup']);
+
+function parseSemverTuple(version: string | null | undefined): number[] | null {
+  if (!version) return null;
+  const raw = version.trim();
+  if (!raw) return null;
+  const tokens = raw.split('.');
+  const out: number[] = [];
+  for (const token of tokens) {
+    if (!/^\d+$/.test(token)) return null;
+    out.push(Number(token));
+  }
+  return out.length > 0 ? out : null;
+}
+
+function compareSemverTuples(a: number[], b: number[]): number {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  return 0;
+}
+
+function pickHigherVersion(a: string, b: string): string {
+  const ta = parseSemverTuple(a);
+  const tb = parseSemverTuple(b);
+  if (!ta && !tb) return a;
+  if (!ta) return b;
+  if (!tb) return a;
+  return compareSemverTuples(tb, ta) > 0 ? b : a;
+}
+
+function isVersionLower(current: string | null | undefined, target: string): boolean {
+  const cur = parseSemverTuple(current);
+  const tgt = parseSemverTuple(target);
+  if (!cur || !tgt) return false;
+  return compareSemverTuples(cur, tgt) < 0;
+}
+
+/** ADR-0072：返回当前专项声明的标准公共前置脚本名集合（flash/ops 返回空集）。 */
+export function standardPrestepScriptNames(specialty: Specialty | undefined): Set<string> {
+  if (!specialty?.contract?.requires_standard_presteps) return new Set();
+  return new Set(specialty.contract.standard_presteps.map((p) => p.script_name));
+}
+
+/**
+ * ADR-0072 D3.3：将无状态草稿前置合成接口返回的 PlanStepCreate[] 还原为编辑态 PipelineDef。
+ * 保留计划级 patrol 间隔与 timeout_seconds，字段缺省规则与 rebuildLifecycleFromPlan 对齐。
+ */
+export function rebuildLifecycleFromStepInputs(
+  steps: PlanStepCreate[],
+  baseLifecycle: PipelineDef,
+): PipelineDef {
+  const init: PipelineStep[] = [];
+  const patrol: PipelineStep[] = [];
+  const teardown: PipelineStep[] = [];
+
+  const indexed = steps.map((step, originalIndex) => ({ step, originalIndex }));
+  indexed.sort(
+    (a, b) =>
+      a.step.stage.localeCompare(b.step.stage) ||
+      (a.step.sort_order ?? 0) - (b.step.sort_order ?? 0) ||
+      a.originalIndex - b.originalIndex,
+  );
+
+  for (const { step: s } of indexed) {
+    const stepDef: PipelineStep = {
+      step_id: s.step_key,
+      action: `script:${s.script_name}`,
+      version: s.script_version,
+      params: s.params ? (structuredClone(s.params) as Record<string, unknown>) : {},
+      ...(s.timeout_seconds != null ? { timeout_seconds: s.timeout_seconds } : {}),
+      retry: s.retry ?? 0,
+      enabled: s.enabled !== false,
+      ...(s.stall_seconds != null ? { stall_seconds: s.stall_seconds } : {}),
+      ...(s.atomic_group ? { atomic_group: s.atomic_group } : {}),
+      ...(s.skip_satisfies_delivery ? { skip_satisfies_delivery: true } : {}),
+    };
+    if (s.stage === 'init') init.push(stepDef);
+    else if (s.stage === 'patrol') patrol.push(stepDef);
+    else teardown.push(stepDef);
+  }
+
+  return {
+    lifecycle: {
+      init,
+      ...(patrol.length > 0
+        ? {
+            patrol: {
+              interval_seconds: baseLifecycle.lifecycle.patrol?.interval_seconds ?? 60,
+              steps: patrol,
+            },
+          }
+        : {}),
+      teardown,
+      ...(baseLifecycle.lifecycle.timeout_seconds != null
+        ? { timeout_seconds: baseLifecycle.lifecycle.timeout_seconds }
+        : {}),
+    },
+  };
+}
+
+/**
+ * ADR-0072 D3.2：客户端草稿态软契约警告实时预览（非阻断，镜像 backend/services/plan_contract.py）。
+ * 仅用于编辑期间的实时软提示；落库事实与权威校验仍以服务端返回为准。
+ */
+export function evaluateDraftContractWarnings(
+  specialty: Specialty | undefined,
+  lifecycle: PipelineDef,
+): PlanContractWarning[] {
+  const contract = specialty?.contract;
+  if (!specialty || !contract?.requires_standard_presteps) return [];
+
+  const enabledInit = (lifecycle.lifecycle.init ?? []).filter((s) => s.enabled !== false);
+  const warnings: PlanContractWarning[] = [];
+
+  for (const prestep of contract.standard_presteps) {
+    const matches = enabledInit.filter((st) => {
+      const name = st.action?.startsWith('script:') ? st.action.slice(7).trim() : (st.action ?? '').trim();
+      return name === prestep.script_name;
+    });
+    if (matches.length === 0) {
+      warnings.push({
+        code: 'missing_standard_prestep',
+        severity: 'warning',
+        script_name: prestep.script_name,
+        stage: prestep.stage,
+        current_version: null,
+        recommended_min_version: prestep.recommended_min_version,
+        message: `稳定性专项「${specialty.display_name}」建议在 init 阶段配置标准前置步骤 ${prestep.script_name}（推荐 >= ${prestep.recommended_min_version}）`,
+      });
+      continue;
+    }
+
+    let bestVer = (matches[0].version ?? '').trim();
+    for (let i = 1; i < matches.length; i += 1) {
+      bestVer = pickHigherVersion(bestVer, (matches[i].version ?? '').trim());
+    }
+    if (isVersionLower(bestVer, prestep.recommended_min_version)) {
+      warnings.push({
+        code: 'outdated_standard_prestep',
+        severity: 'warning',
+        script_name: prestep.script_name,
+        stage: prestep.stage,
+        current_version: bestVer,
+        recommended_min_version: prestep.recommended_min_version,
+        message: `标准前置步骤 ${prestep.script_name}@${bestVer} 低于推荐版本 ${prestep.recommended_min_version}`,
+      });
+    }
+  }
+
+  const cleanupIndices: number[] = [];
+  const logPrepareIndices: number[] = [];
+  enabledInit.forEach((st, idx) => {
+    const name = st.action?.startsWith('script:') ? st.action.slice(7).trim() : (st.action ?? '').trim();
+    if (LOG_CLEANUP_INIT_SCRIPTS.has(name)) cleanupIndices.push(idx);
+    if (name === 'log_prepare') logPrepareIndices.push(idx);
+  });
+
+  if (cleanupIndices.length > 0 && logPrepareIndices.length > 0) {
+    const lastCleanupIdx = cleanupIndices[cleanupIndices.length - 1];
+    const firstLogIdx = logPrepareIndices[0];
+    if (firstLogIdx < lastCleanupIdx) {
+      warnings.push({
+        code: 'standard_prestep_order',
+        severity: 'warning',
+        script_name: 'log_prepare',
+        stage: 'init',
+        current_version: null,
+        recommended_min_version: null,
+        message: '建议将 log_prepare 排布在 clean_env / 日志清理步骤之后，避免日志开启后被后续清理步骤清除',
+      });
+    }
+  }
+
+  return warnings;
 }

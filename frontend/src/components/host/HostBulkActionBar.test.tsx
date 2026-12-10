@@ -152,4 +152,31 @@ describe('HostBulkActionBar', () => {
     expect(screen.getByTestId('host-bulk-scope-badge')).toHaveTextContent('跨页已冻结');
     expect(screen.queryByTestId('host-bulk-select-all-filtered')).not.toBeInTheDocument();
   });
+
+  it('removes legacy standalone flash-prereqs button and renders unified capability selector', () => {
+    const onConverge = vi.fn();
+    render(
+      <HostBulkActionBar
+        counts={{
+          selected: 2,
+          firstInstall: 0,
+          reinstall: 0,
+          hotUpdate: 2,
+          capabilitiesConverge: 2,
+        }}
+        isAdmin
+        onInstall={vi.fn()}
+        onHotUpdate={vi.fn()}
+        onConvergeCapabilities={onConverge}
+        onClear={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('host-bulk-flash-prereqs')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /刷机前置/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('host-bulk-cap-toggle-flash'));
+    fireEvent.click(screen.getByTestId('host-bulk-capabilities-converge'));
+    expect(onConverge).toHaveBeenCalledWith(['usb_net']);
+  });
 });

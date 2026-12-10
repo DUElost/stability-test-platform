@@ -653,3 +653,41 @@ def test_resolve_smoke_targets_no_devices_exits():
             device_id_explicit=False,
             target_host_id_explicit=False,
         )
+
+
+def test_seed_and_smoke_hot_update_remains_compatible_with_capability_200_shapes():
+    """ADR-0071 §2.3 / #4392 §3 U3: seed_and_smoke only checks HTTP 200 for code deploy."""
+    from backend.scripts.seed_and_smoke import hot_update
+
+    for payload in (
+        {
+            "ok": True,
+            "converged": False,
+            "code_status": "matched",
+            "capability_status": "blocked",
+            "capability_console_run_id": None,
+            "capability_outcomes": {
+                "usb_net": {
+                    "capability_id": "usb_net",
+                    "status": "blocked",
+                    "error_code": "MISSING_MANAGEMENT_CREDS",
+                }
+            },
+            "duration_ms": 0,
+        },
+        {
+            "ok": True,
+            "converged": False,
+            "code_status": "updated",
+            "capability_status": "in_progress",
+            "capability_console_run_id": "con-123",
+            "capability_room": "console:con-123",
+            "duration_ms": 1200,
+        },
+    ):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = payload
+        client = MagicMock()
+        client.post.return_value = resp
+        assert hot_update(client, "host-1") is True
+        client.post.assert_called_once_with("/api/v1/hosts/host-1/hot-update")

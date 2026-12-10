@@ -14,7 +14,13 @@ import {
   type PipelineTemplate,
   type ScriptEntry,
 } from '@/utils/api';
-import type { ParameterProjection, DraftParameterProjectionRequest } from '@/utils/api/types';
+import type {
+  DraftPrestepChange,
+  DraftParameterProjectionRequest,
+  ParameterProjection,
+  PlanContractWarning,
+  Specialty,
+} from '@/utils/api/types';
 import { projectKeys } from '@/utils/api/queryKeys';
 import { planKeys } from '@/utils/api/queryKeys';
 import {
@@ -24,10 +30,12 @@ import {
   buildStepsForApi,
   cloneWatcherPolicy,
   draftSnapshot,
+  evaluateDraftContractWarnings,
   findStepInLifecycle,
   lifecycleStepsOnlySnapshot,
   planDraftSnapshot,
   rebuildLifecycleFromPlan,
+  rebuildLifecycleFromStepInputs,
   validatePlanSettingsDraft,
   validateStepRuntimeDraft,
   type PlanFormDraft,
@@ -69,6 +77,8 @@ export function usePlanEditForm(planId: number | null) {
   const queryClient = useQueryClient();
 
   const templateParam = isNew ? (searchParams.get('template') || '').trim() || null : null;
+  const specialtyParam = isNew ? (searchParams.get('specialty') || '').trim() || null : null;
+  const projectParam = isNew ? (searchParams.get('project') || '').trim() || null : null;
   const rawCloneParam = isNew ? searchParams.get('clone') : null;
   const parsedCloneId = rawCloneParam != null && rawCloneParam.trim() !== '' ? Number(rawCloneParam) : Number.NaN;
   const clonePlanId = isNew && Number.isInteger(parsedCloneId) && parsedCloneId > 0 ? parsedCloneId : null;
@@ -76,19 +86,26 @@ export function usePlanEditForm(planId: number | null) {
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [pendingTemplate, setPendingTemplate] = useState<PipelineTemplate | null>(null);
   const [appliedSeedKey, setAppliedSeedKey] = useState<string | null>(null);
+  const [syncingPresteps, setSyncingPresteps] = useState(false);
+  const [lastPrestepSync, setLastPrestepSync] = useState<{
+    specialtyKey: string;
+    stepsSnapshot: string;
+    changes: DraftPrestepChange[];
+    contractWarnings: PlanContractWarning[];
+  } | null>(null);
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [nextPlanId, setNextPlanId] = useState<number | null>(null);
   // ADR-0029（#405）：归属项目/专项；orig* 用于「仅变更字段进 update payload」
   const [projectKey, setProjectKey] = useState('');
-  const [specialtyKey, setSpecialtyKey] = useState('');
+  const [specialtyKey, setSpecialtyKeyRaw] = useState('');
   const [origProjectKey, setOrigProjectKey] = useState('');
   const [origSpecialtyKey, setOrigSpecialtyKey] = useState('');
   // ADR-0030 v1.4（#430）：套件绑定；空 = P0 文件真源模式
   const [suiteName, setSuiteName] = useState('');
   const [origSuiteName, setOrigSuiteName] = useState('');
-  const [lifecycle, setLifecycle] = useState<PipelineDef>(EMPTY_LIFECYCLE);
+  const [lifecycle, setLifecycleRaw] = useState<PipelineDef>(EMPTY_LIFECYCLE);
   const [patrolIntervalSeconds, setPatrolIntervalSeconds] = useState<number | null>(null);
   const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
   const [barrierTimeoutSeconds, setBarrierTimeoutSeconds] = useState<number | null>(null);
@@ -248,13 +265,13 @@ export function usePlanEditForm(planId: number | null) {
     setDescription(next.description || '');
     setNextPlanId(next.next_plan_id ?? null);
     setProjectKey(next.project_key || '');
-    setSpecialtyKey(next.specialty_key || '');
+    setSpecialtyKeyRaw(next.specialty_key || '');
     setSuiteName(next.suite_name || '');
     setOrigProjectKey(next.project_key || '');
     setOrigSpecialtyKey(next.specialty_key || '');
     setOrigSuiteName(next.suite_name || '');
     const lc = rebuildLifecycleFromPlan(next);
-    setLifecycle(lc);
+    setLifecycleRaw(lc);
     // 计划级设置从真实 Plan 加载，不用登记默认数字回填（#3653 §3.5 U6）。
     setPatrolIntervalSeconds(next.patrol_interval_seconds ?? null);
     setTimeoutSeconds(next.timeout_seconds ?? null);
@@ -263,6 +280,7 @@ export function usePlanEditForm(planId: number | null) {
     setAutoArchiveIntervalSeconds(next.auto_archive_interval_seconds ?? null);
     setWatcherPolicy(cloneWatcherPolicy(next.watcher_policy));
     setSelectedStepKey(null);
+    setLastPrestepSync(null);
     setOrigSnapshot(planDraftSnapshot(next));
     setOrigStepsSnapshot(lifecycleStepsOnlySnapshot(lc));
     setBaseUpdatedAt(next.updated_at);
@@ -273,9 +291,9 @@ export function usePlanEditForm(planId: number | null) {
     setDescription(draft.description);
     setNextPlanId(draft.nextPlanId);
     setProjectKey(draft.projectKey);
-    setSpecialtyKey(draft.specialtyKey);
+    setSpecialtyKeyRaw(draft.specialtyKey);
     setSuiteName(draft.suiteName);
-    setLifecycle(draft.lifecycle);
+    setLifecycleRaw(draft.lifecycle);
     setPatrolIntervalSeconds(draft.patrolIntervalSeconds);
     setTimeoutSeconds(draft.timeoutSeconds);
     setBarrierTimeoutSeconds(draft.barrierTimeoutSeconds);
@@ -283,6 +301,7 @@ export function usePlanEditForm(planId: number | null) {
     setAutoArchiveIntervalSeconds(draft.autoArchiveIntervalSeconds);
     setWatcherPolicy(cloneWatcherPolicy(draft.watcherPolicy));
     setSelectedStepKey(null);
+    setLastPrestepSync(null);
   };
 
   if (prevPlanState?.plan !== plan || prevPlanState?.isNew !== isNew) {
@@ -298,24 +317,34 @@ export function usePlanEditForm(planId: number | null) {
       setBaseUpdatedAt(undefined);
       setDismissedRemote(null);
       setAppliedSeedKey(null);
+      setLastPrestepSync(null);
     }
   }
 
-  // #4182 Phase 2：URL 种子（?template= / ?clone=）只应用一次，避免覆盖用户后续编辑。
+  // #4182 Phase 2 + W2-U3：URL 种子（?template= / ?clone= / ?specialty=&project=）只应用一次，避免覆盖用户后续编辑。
   const currentSeedKey = isNew
     ? templateParam && templateSeed
-      ? `template:${templateParam}`
+      ? `template:${templateParam}:${projectParam ?? ''}`
       : clonePlanId != null && cloneSeed
         ? `clone:${clonePlanId}`
-        : null
+        : !templateParam && clonePlanId == null && (specialtyParam || projectParam)
+          ? `query:${projectParam ?? ''}:${specialtyParam ?? ''}`
+          : null
     : null;
 
   if (currentSeedKey && appliedSeedKey !== currentSeedKey) {
     setAppliedSeedKey(currentSeedKey);
     if (templateParam && templateSeed) {
-      applyDraftToNewForm(buildDraftFromTemplate(templateSeed));
+      applyDraftToNewForm(
+        buildDraftFromTemplate(templateSeed, {
+          existingProjectKey: projectParam ?? undefined,
+        }),
+      );
     } else if (clonePlanId != null && cloneSeed) {
       applyDraftToNewForm(buildDraftFromClonePlan(cloneSeed));
+    } else if (!templateParam && clonePlanId == null) {
+      if (specialtyParam) setSpecialtyKeyRaw(specialtyParam);
+      if (projectParam) setProjectKey(projectParam);
     }
   }
 
@@ -336,7 +365,37 @@ export function usePlanEditForm(planId: number | null) {
     }
   }, [isNew, templateParam, templateSeedIsError, templateSeedError, clonePlanId, cloneSeedIsError, cloneSeedError, toast]);
 
+  // B19 W2-U3 (R1-B1)：保护无状态补齐免受迟到响应覆盖。
+  // 任何步骤/参数/专项/模板/重载/切换 Plan 变更均推进代次并失效在途补齐结果。
+  const prestepMutationEpochRef = useRef(0);
+  const prestepSyncReqSeqRef = useRef(0);
+  const prestepDraftSnapshotRef = useRef({
+    planId,
+    isNew,
+    specialtyKey,
+    stepsSnapshot: lifecycleStepsOnlySnapshot(EMPTY_LIFECYCLE),
+    lifecycle: EMPTY_LIFECYCLE,
+    unmounted: false,
+  });
+
+  const invalidateInFlightPrestepSync = () => {
+    prestepMutationEpochRef.current += 1;
+    prestepSyncReqSeqRef.current += 1;
+    setSyncingPresteps(false);
+  };
+
+  const setSpecialtyKey = (next: string | ((prev: string) => string)) => {
+    invalidateInFlightPrestepSync();
+    setSpecialtyKeyRaw(next);
+  };
+
+  const setLifecycle = (next: PipelineDef | ((prev: PipelineDef) => PipelineDef)) => {
+    invalidateInFlightPrestepSync();
+    setLifecycleRaw(next);
+  };
+
   const applyTemplateNow = (tpl: PipelineTemplate) => {
+    invalidateInFlightPrestepSync();
     const draft = buildDraftFromTemplate(tpl, {
       existingName: name,
       existingProjectKey: projectKey,
@@ -375,6 +434,7 @@ export function usePlanEditForm(planId: number | null) {
 
   const reloadFromRemote = () => {
     if (!plan || isNew) return;
+    invalidateInFlightPrestepSync();
     applyPlanToForm(plan);
     setDismissedRemote(null);
   };
@@ -391,6 +451,80 @@ export function usePlanEditForm(planId: number | null) {
       teardown: lc.teardown?.length ?? 0,
     };
   }, [lifecycle]);
+
+  // ADR-0072（W2-U3）：当前选中专项元数据、非阻断软契约警告与无状态草稿前置补齐。
+  const selectedSpecialty = useMemo<Specialty | undefined>(
+    () => (specialties ?? []).find((s) => s.key === specialtyKey),
+    [specialties, specialtyKey],
+  );
+
+  const currentStepsSnapshot = useMemo(
+    () => lifecycleStepsOnlySnapshot(lifecycle),
+    [lifecycle],
+  );
+
+  useEffect(() => {
+    const prev = prestepDraftSnapshotRef.current;
+    if (
+      prev.planId !== planId ||
+      prev.isNew !== isNew ||
+      prev.specialtyKey !== specialtyKey ||
+      prev.stepsSnapshot !== currentStepsSnapshot ||
+      prev.lifecycle !== lifecycle
+    ) {
+      prestepMutationEpochRef.current += 1;
+      prestepDraftSnapshotRef.current = {
+        planId,
+        isNew,
+        specialtyKey,
+        stepsSnapshot: currentStepsSnapshot,
+        lifecycle,
+        unmounted: false,
+      };
+    }
+  }, [planId, isNew, specialtyKey, currentStepsSnapshot, lifecycle]);
+
+  useEffect(() => {
+    prestepDraftSnapshotRef.current.unmounted = false;
+    return () => {
+      prestepDraftSnapshotRef.current.unmounted = true;
+      prestepMutationEpochRef.current += 1;
+      prestepSyncReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const contractWarnings = useMemo<PlanContractWarning[]>(() => {
+    if (
+      lastPrestepSync &&
+      lastPrestepSync.specialtyKey === specialtyKey &&
+      lastPrestepSync.stepsSnapshot === currentStepsSnapshot
+    ) {
+      return lastPrestepSync.contractWarnings;
+    }
+    if (
+      !isNew &&
+      !isDirty &&
+      plan &&
+      (plan.specialty_key || '') === specialtyKey &&
+      plan.contract_warnings != null
+    ) {
+      return plan.contract_warnings;
+    }
+    return evaluateDraftContractWarnings(selectedSpecialty, lifecycle);
+  }, [lastPrestepSync, specialtyKey, currentStepsSnapshot, isNew, isDirty, plan, selectedSpecialty, lifecycle]);
+
+  const lastPrestepSyncChanges = useMemo<DraftPrestepChange[] | null>(() => {
+    if (
+      !lastPrestepSync ||
+      lastPrestepSync.specialtyKey !== specialtyKey ||
+      lastPrestepSync.changes.length === 0
+    ) {
+      return null;
+    }
+    return lastPrestepSync.changes;
+  }, [lastPrestepSync, specialtyKey]);
+
+  const dismissPrestepSyncSummary = () => setLastPrestepSync(null);
 
   const nextPlanName = useMemo(() => {
     if (nextPlanId == null) return null;
@@ -424,29 +558,26 @@ export function usePlanEditForm(planId: number | null) {
     ),
   );
 
-  const handleStepUpdate = useCallback(
-    (next: PipelineStep) => {
-      if (!selectedStep || selectedRef.phase == null) return;
-      const phase = selectedRef.phase;
-      const lc = { ...lifecycle.lifecycle };
-      if (phase === 'patrol') {
-        const steps = [...(lc.patrol?.steps ?? [])];
-        steps[selectedRef.index] = next;
-        lc.patrol = {
-          interval_seconds: patrolIntervalSeconds ?? lc.patrol?.interval_seconds ?? 60,
-          steps,
-        };
-      } else {
-        const phaseKey = phase as 'init' | 'teardown';
-        const steps = [...(lc[phaseKey] ?? [])];
-        steps[selectedRef.index] = next;
-        lc[phaseKey] = steps;
-      }
-      setLifecycle({ lifecycle: lc });
-      if (next.step_id !== selectedStep.step_id) setSelectedStepKey(next.step_id);
-    },
-    [selectedRef, selectedStep, lifecycle, patrolIntervalSeconds],
-  );
+  const handleStepUpdate = (next: PipelineStep) => {
+    if (!selectedStep || selectedRef.phase == null) return;
+    const phase = selectedRef.phase;
+    const lc = { ...lifecycle.lifecycle };
+    if (phase === 'patrol') {
+      const steps = [...(lc.patrol?.steps ?? [])];
+      steps[selectedRef.index] = next;
+      lc.patrol = {
+        interval_seconds: patrolIntervalSeconds ?? lc.patrol?.interval_seconds ?? 60,
+        steps,
+      };
+    } else {
+      const phaseKey = phase as 'init' | 'teardown';
+      const steps = [...(lc[phaseKey] ?? [])];
+      steps[selectedRef.index] = next;
+      lc[phaseKey] = steps;
+    }
+    setLifecycle({ lifecycle: lc });
+    if (next.step_id !== selectedStep.step_id) setSelectedStepKey(next.step_id);
+  };
 
   const handlePatrolIntervalChange = (seconds: number | null) => {
     setPatrolIntervalSeconds(seconds);
@@ -554,6 +685,77 @@ export function usePlanEditForm(planId: number | null) {
   }, [projectionIdentity, projectionIsDraft, projectionRequest, planId, isNew, planLoading, basePlan]);
   const projection = projectionResult?.identity === projectionIdentity ? projectionResult.data : undefined;
   const projectionUnavailable = projectionResult?.identity === projectionIdentity && projectionResult.unavailable;
+
+  const handleSyncStandardPresteps = async () => {
+    if (syncingPresteps) return;
+    if (!specialtyKey) {
+      toast.error('请先选择专项');
+      return;
+    }
+    const reqSeq = prestepSyncReqSeqRef.current + 1;
+    prestepSyncReqSeqRef.current = reqSeq;
+    const baseEpoch = prestepMutationEpochRef.current;
+    const basePlanId = planId;
+    const baseIsNew = isNew;
+    const baseSpecialtyKey = specialtyKey;
+    const baseLifecycle = lifecycle;
+    const baseStepsSnapshot = currentStepsSnapshot;
+
+    const isStaleSync = () => {
+      const latest = prestepDraftSnapshotRef.current;
+      return (
+        latest.unmounted ||
+        prestepSyncReqSeqRef.current !== reqSeq ||
+        prestepMutationEpochRef.current !== baseEpoch ||
+        latest.planId !== basePlanId ||
+        latest.isNew !== baseIsNew ||
+        latest.specialtyKey !== baseSpecialtyKey ||
+        latest.stepsSnapshot !== baseStepsSnapshot ||
+        latest.lifecycle !== baseLifecycle
+      );
+    };
+
+    setSyncingPresteps(true);
+    try {
+      const res = await api.plans.syncStandardPrestepsDraft({
+        specialty_key: baseSpecialtyKey,
+        steps: buildStepsForApi(baseLifecycle),
+      });
+      if (isStaleSync()) {
+        if (!prestepDraftSnapshotRef.current.unmounted) {
+          toast.info('草稿或专项已变更，已忽略过期的标准前置补齐结果');
+        }
+        return;
+      }
+      const nextLifecycle = res.changed
+        ? rebuildLifecycleFromStepInputs(res.steps, baseLifecycle)
+        : baseLifecycle;
+      if (res.changed) {
+        setLifecycleRaw((prev) => (prev === baseLifecycle ? nextLifecycle : prev));
+      }
+      setLastPrestepSync({
+        specialtyKey: baseSpecialtyKey,
+        stepsSnapshot: lifecycleStepsOnlySnapshot(nextLifecycle),
+        changes: res.changes,
+        contractWarnings: res.contract_warnings,
+      });
+      if (!res.applied) {
+        toast.info('当前专项无需补齐标准公共前置步骤');
+      } else if (!res.changed) {
+        toast.info('标准前置步骤已符合当前专项契约，无需调整');
+      } else {
+        toast.success(`已在草稿中同步 ${res.changes.length} 项标准前置变更，请核对后保存`);
+      }
+    } catch (err: unknown) {
+      if (isStaleSync()) return;
+      const msg = err instanceof Error && err.message ? err.message : '请稍后重试';
+      toast.error(`补齐标准前置失败：${msg}`);
+    } finally {
+      if (!prestepDraftSnapshotRef.current.unmounted && prestepSyncReqSeqRef.current === reqSeq) {
+        setSyncingPresteps(false);
+      }
+    }
+  };
 
   const handleSave = async (): Promise<Plan | null> => {
     if (!name.trim()) {
@@ -689,6 +891,7 @@ export function usePlanEditForm(planId: number | null) {
       queryClient.invalidateQueries({ queryKey: planKeys.allLists() });
       queryClient.setQueryData(planKeys.detail(saved.id), saved);
       // 回读以服务端保存结果为基准，避免把草稿中的安全投影写回事实
+      invalidateInFlightPrestepSync();
       applyPlanToForm(saved);
       setDismissedRemote(null);
       if (isNew) {
@@ -905,6 +1108,12 @@ export function usePlanEditForm(planId: number | null) {
     reloadFromRemote,
     dismissRemoteChange,
     draftStepCounts,
+    selectedSpecialty,
+    contractWarnings,
+    syncingPresteps,
+    lastPrestepSyncChanges,
+    dismissPrestepSyncSummary,
+    handleSyncStandardPresteps,
     nextPlanName,
     selectedRef,
     selectedStep,

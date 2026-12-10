@@ -2,7 +2,15 @@ import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import PlanCanvas from './PlanCanvas';
-import type { PipelineDef, PipelineStep, ScriptEntry, ParameterProjection } from '@/utils/api/types';
+import type {
+  DraftPrestepChange,
+  ParameterProjection,
+  PipelineDef,
+  PipelineStep,
+  PlanContractWarning,
+  ScriptEntry,
+  Specialty,
+} from '@/utils/api/types';
 
 // PlanCanvas 是纯受控组件：所有编辑都以「新 lifecycle 对象」回吐给父级。
 // 断言因此打在 onLifecycleChange 的入参上，而不是 DOM 顺序 —— DOM 只能证明
@@ -77,6 +85,13 @@ interface HarnessProps {
   onTimeoutChange?: (next: number | null) => void;
   suiteName?: string;
   onSuiteNameChange?: (next: string) => void;
+  specialtyKey?: string;
+  specialties?: Specialty[];
+  contractWarnings?: PlanContractWarning[];
+  syncingPresteps?: boolean;
+  onSyncStandardPresteps?: () => void;
+  lastPrestepSyncChanges?: DraftPrestepChange[] | null;
+  onDismissPrestepSync?: () => void;
 }
 
 /** 把受控 props 接回本地 state，让多步交互（改完再点）能像真页面一样连续。 */
@@ -93,6 +108,13 @@ function Harness({
   onTimeoutChange,
   suiteName,
   onSuiteNameChange,
+  specialtyKey,
+  specialties,
+  contractWarnings,
+  syncingPresteps,
+  onSyncStandardPresteps,
+  lastPrestepSyncChanges,
+  onDismissPrestepSync,
 }: HarnessProps) {
   const [lifecycle, setLifecycle] = useState(initialLifecycle);
   const [selected, setSelected] = useState<string | null>(initialSelected);
@@ -124,6 +146,13 @@ function Harness({
       }}
       suiteName={suiteName}
       onSuiteNameChange={onSuiteNameChange}
+      specialtyKey={specialtyKey}
+      specialties={specialties}
+      contractWarnings={contractWarnings}
+      syncingPresteps={syncingPresteps}
+      onSyncStandardPresteps={onSyncStandardPresteps}
+      lastPrestepSyncChanges={lastPrestepSyncChanges}
+      onDismissPrestepSync={onDismissPrestepSync}
       nextPlanName={nextPlanName}
       isCurrentEditing={isCurrentEditing}
       lifecycle={lifecycle}
@@ -741,6 +770,173 @@ describe('PlanCanvas', () => {
     it('已绑定套件后隐藏提醒', () => {
       render(<Harness lifecycle={mtbfLifecycle} suiteName="MTBF-legacy" onSuiteNameChange={vi.fn()} />);
       expect(screen.queryByTestId('mtbf-suite-required-notice')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('B19 W2-U3: Init 标准前置默认收起、软契约提示与一键补齐', () => {
+    const SPECIALTIES: Specialty[] = [
+      {
+        key: 'monkey',
+        display_name: 'MONKEY',
+        sort_order: 3,
+        contract: {
+          offline_expected: false,
+          default_abnormal_offline_seconds: 1800,
+          requires_standard_presteps: true,
+          default_template: 'monkey',
+          standard_presteps: [
+            {
+              stage: 'init',
+              script_name: 'check_device',
+              recommended_min_version: '1.0.2',
+              default_timeout_seconds: 180,
+              default_retry: 1,
+              default_params: {},
+            },
+            {
+              stage: 'init',
+              script_name: 'log_prepare',
+              recommended_min_version: '1.2.0',
+              default_timeout_seconds: 120,
+              default_retry: 1,
+              default_params: {},
+            },
+          ],
+        },
+      },
+      {
+        key: 'flash',
+        display_name: '刷机',
+        sort_order: 7,
+        contract: {
+          offline_expected: true,
+          default_abnormal_offline_seconds: 0,
+          requires_standard_presteps: false,
+          default_template: 'flash_unisoc',
+          standard_presteps: [],
+        },
+      },
+    ];
+
+    const splitLifecycle: PipelineDef = {
+      lifecycle: {
+        init: [
+          makeStep({ step_id: 's_check', action: 'script:check_device', version: '1.0.2' }),
+          makeStep({ step_id: 's_clean', action: 'script:clean_env', version: '1.0.0' }),
+          makeStep({ step_id: 's_log', action: 'script:log_prepare', version: '1.2.0' }),
+          makeStep({ step_id: 's_monkey', action: 'script:monkey_launch', version: '5.2.0' }),
+        ],
+        teardown: [],
+      },
+    };
+
+    it('稳定性专项将 Init 拆为默认收起的标准前置与核心步骤，并保持真实执行顺序索引', () => {
+      const onLifecycleChange = vi.fn();
+      render(
+        <Harness
+          lifecycle={splitLifecycle}
+          specialtyKey="monkey"
+          specialties={SPECIALTIES}
+          onLifecycleChange={onLifecycleChange}
+        />,
+      );
+
+      const standardSection = screen.getByTestId('standard-presteps-section');
+      const coreSection = screen.getByTestId('core-init-steps-section');
+
+      // 默认收起：核心步骤可见，标准前置行未渲染（仅展示摘要）
+      expect(screen.getByTestId('toggle-standard-presteps-btn')).toHaveAttribute('aria-expanded', 'false');
+      expect(standardSection).toHaveTextContent('check_device@1.0.2 · log_prepare@1.2.0');
+      expect(within(standardSection).queryByText('script:check_device')).not.toBeInTheDocument();
+      expect(within(coreSection).getByText('script:clean_env')).toBeInTheDocument();
+      expect(within(coreSection).getByText('script:monkey_launch')).toBeInTheDocument();
+
+      // 展开后可见标准前置行，且上移 log_prepare（真实索引 2）与 clean_env（索引 1）交换
+      fireEvent.click(screen.getByTestId('toggle-standard-presteps-btn'));
+      expect(screen.getByTestId('toggle-standard-presteps-btn')).toHaveAttribute('aria-expanded', 'true');
+      expect(within(standardSection).getByText('script:log_prepare')).toBeInTheDocument();
+
+      fireEvent.click(within(rowOf('log_prepare')).getByLabelText('上移'));
+      expect(lastLifecycle(onLifecycleChange).lifecycle.init.map((s) => s.step_id)).toEqual([
+        's_check',
+        's_log',
+        's_clean',
+        's_monkey',
+      ]);
+    });
+
+    it('选中标准前置步骤时自动展开收起区块', () => {
+      render(
+        <Harness
+          lifecycle={splitLifecycle}
+          specialtyKey="monkey"
+          specialties={SPECIALTIES}
+          initialSelected="s_check"
+        />,
+      );
+      expect(screen.getByTestId('toggle-standard-presteps-btn')).toHaveAttribute('aria-expanded', 'true');
+      expect(within(screen.getByTestId('standard-presteps-section')).getByText('script:check_device')).toBeInTheDocument();
+    });
+
+    it('flash 等免标准前置专项保持平铺 Init 渲染，不渲染标准前置折叠区', () => {
+      render(
+        <Harness
+          lifecycle={splitLifecycle}
+          specialtyKey="flash"
+          specialties={SPECIALTIES}
+          onSyncStandardPresteps={vi.fn()}
+        />,
+      );
+      expect(screen.queryByTestId('standard-presteps-section')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('core-init-steps-section')).not.toBeInTheDocument();
+      expect(screen.getByText('script:check_device')).toBeInTheDocument();
+    });
+
+    it('展示非阻断软契约提示、触发一键补齐回调并展示草稿变更摘要', () => {
+      const onSync = vi.fn();
+      const onDismiss = vi.fn();
+      render(
+        <Harness
+          lifecycle={splitLifecycle}
+          specialtyKey="monkey"
+          specialties={SPECIALTIES}
+          contractWarnings={[
+            {
+              code: 'missing_standard_prestep',
+              severity: 'warning',
+              script_name: 'sync_device_time',
+              stage: 'init',
+              recommended_min_version: '1.0.1',
+              message: '稳定性专项「MONKEY」建议配置 sync_device_time（推荐 >= 1.0.1）',
+            },
+          ]}
+          onSyncStandardPresteps={onSync}
+          lastPrestepSyncChanges={[
+            {
+              action: 'added',
+              script_name: 'sync_device_time',
+              step_key: 'sync_device_time',
+              from_version: null,
+              to_version: '1.0.1',
+              reason: '补齐缺失的标准前置步骤 sync_device_time@1.0.1',
+            },
+          ]}
+          onDismissPrestepSync={onDismiss}
+        />,
+      );
+
+      const banner = screen.getByTestId('plan-contract-warnings');
+      expect(banner).toHaveTextContent('不阻断保存');
+      expect(banner).toHaveTextContent('sync_device_time');
+
+      fireEvent.click(screen.getByTestId('sync-standard-presteps-btn'));
+      expect(onSync).toHaveBeenCalledTimes(1);
+
+      const diffBanner = screen.getByTestId('prestep-sync-changes-banner');
+      expect(diffBanner).toHaveTextContent('新增');
+      expect(diffBanner).toHaveTextContent('零数据库写入');
+      fireEvent.click(screen.getByTestId('dismiss-prestep-sync-btn'));
+      expect(onDismiss).toHaveBeenCalledTimes(1);
     });
   });
 });

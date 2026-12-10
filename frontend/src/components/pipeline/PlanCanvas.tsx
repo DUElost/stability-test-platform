@@ -1,20 +1,61 @@
-import { useId } from 'react';
-import type { PipelineDef, PipelinePhase, PipelineStep, ScriptEntry, ProjectSummary, Specialty, TestSuiteSummary, ParameterProjection } from '@/utils/api/types';
-import { ArrowDown, ArrowUp, Copy, Trash2, AlertTriangle } from 'lucide-react';
+import { useId, useState } from 'react';
+import type {
+  DraftPrestepChange,
+  ParameterProjection,
+  PipelineDef,
+  PipelinePhase,
+  PipelineStep,
+  PlanContractWarning,
+  ProjectSummary,
+  ScriptEntry,
+  Specialty,
+  TestSuiteSummary,
+} from '@/utils/api/types';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Layers,
+  Loader2,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   ALERT_BANNER,
+  ALERT_BOX,
   PIPELINE_EDITOR,
   PIPELINE_PHASE_HEAD,
   STATUS_CHIP,
   TEXT,
 } from '@/design-system/tokens';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { formatStepTimeout, stepTimeoutHint } from './stepTiming';
 import {
   PlanSettingsEditor,
   type PlanSettingsValues,
 } from '@/components/parameters/PlanSettingsEditor';
-import { hasEnabledMtbfSteps, parsePlanPositiveIntInput } from '@/pages/orchestration/planEditUtils';
+import {
+  hasEnabledMtbfSteps,
+  parsePlanPositiveIntInput,
+  standardPrestepScriptNames,
+} from '@/pages/orchestration/planEditUtils';
+
+const CHANGE_ACTION_LABELS: Record<DraftPrestepChange['action'], string> = {
+  added: '新增',
+  upgraded: '升级',
+  reordered: '重排',
+  enabled: '启用',
+};
+
+function stepScriptName(step: PipelineStep): string {
+  const action = step.action ?? '';
+  return action.startsWith('script:') ? action.slice(7).trim() : action.trim();
+}
 
 const PHASE_LABELS: Record<PipelinePhase, string> = {
   init: 'Init',
@@ -55,6 +96,12 @@ interface PlanCanvasProps {
   suiteName?: string;
   onSuiteNameChange?: (next: string) => void;
   suites?: TestSuiteSummary[];
+  /** ADR-0072（W2-U3）：非阻断软契约警告与无状态草稿前置补齐 */
+  contractWarnings?: PlanContractWarning[];
+  syncingPresteps?: boolean;
+  onSyncStandardPresteps?: () => void;
+  lastPrestepSyncChanges?: DraftPrestepChange[] | null;
+  onDismissPrestepSync?: () => void;
   readOnly?: boolean;
 }
 
@@ -126,12 +173,25 @@ export default function PlanCanvas({
   suiteName,
   onSuiteNameChange,
   suites,
+  contractWarnings,
+  syncingPresteps = false,
+  onSyncStandardPresteps,
+  lastPrestepSyncChanges,
+  onDismissPrestepSync,
   readOnly,
 }: PlanCanvasProps) {
   const totalSteps =
     (lifecycle.lifecycle.init?.length ?? 0) +
     (lifecycle.lifecycle.patrol?.steps?.length ?? 0) +
     (lifecycle.lifecycle.teardown?.length ?? 0);
+
+  const selectedSpecialty = (specialties ?? []).find((s) => s.key === specialtyKey);
+  const standardPrestepNames = standardPrestepScriptNames(selectedSpecialty);
+  const hasStandardPrestepContract = Boolean(
+    selectedSpecialty?.contract?.requires_standard_presteps && standardPrestepNames.size > 0,
+  );
+  const warnings = contractWarnings ?? [];
+  const syncChanges = lastPrestepSyncChanges ?? [];
 
   const handleAddStep = (phase: PipelinePhase) => {
     if (readOnly) return;
@@ -230,6 +290,94 @@ export default function PlanCanvas({
             hideTimingInputs
           />
         ) : null}
+
+        {warnings.length > 0 && (
+          <div
+            role="status"
+            data-testid="plan-contract-warnings"
+            className={cn('rounded-[10px] px-3.5 py-2.5 text-xs', ALERT_BOX.warning)}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  专项标准前置提示（{warnings.length} 项 · 软提示，不阻断保存）
+                </span>
+              </div>
+              {!readOnly && onSyncStandardPresteps && hasStandardPrestepContract && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="sync-standard-presteps-btn"
+                  disabled={syncingPresteps}
+                  onClick={onSyncStandardPresteps}
+                  className="h-7 bg-card text-foreground hover:bg-accent"
+                >
+                  {syncingPresteps ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary" />
+                  )}
+                  一键补齐标准前置（草稿）
+                </Button>
+              )}
+            </div>
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-[11px] leading-relaxed">
+              {warnings.map((w, idx) => (
+                <li key={`${w.code}:${w.script_name}:${idx}`}>{w.message}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {syncChanges.length > 0 && (
+          <div
+            role="status"
+            data-testid="prestep-sync-changes-banner"
+            className={cn('rounded-[10px] px-3.5 py-2.5 text-xs', ALERT_BOX.info)}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>草稿前置已同步（{syncChanges.length} 项变更 · 未写库）</span>
+              </div>
+              {onDismissPrestepSync && (
+                <button
+                  type="button"
+                  data-testid="dismiss-prestep-sync-btn"
+                  aria-label="关闭同步摘要"
+                  onClick={onDismissPrestepSync}
+                  className="rounded p-0.5 opacity-80 transition hover:bg-muted/50 hover:opacity-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <ul className="mt-1.5 space-y-0.5 text-[11px] leading-relaxed">
+              {syncChanges.map((change, idx) => (
+                <li key={`${change.action}:${change.step_key}:${idx}`} className="flex flex-wrap items-center gap-1.5">
+                  <span className={cn('rounded px-1.5 py-px text-[10px] font-semibold', STATUS_CHIP.primary)}>
+                    {CHANGE_ACTION_LABELS[change.action] ?? change.action}
+                  </span>
+                  <span className="font-mono font-medium">{change.script_name}</span>
+                  {change.from_version && change.to_version && change.from_version !== change.to_version ? (
+                    <span className="font-mono opacity-80">
+                      v{change.from_version} → v{change.to_version}
+                    </span>
+                  ) : change.to_version ? (
+                    <span className="font-mono opacity-80">v{change.to_version}</span>
+                  ) : null}
+                  <span className="opacity-90">— {change.reason}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1.5 text-[11px] opacity-85">
+              仅更新当前编辑器草稿（零数据库写入）；确认步骤与参数无误后，请点击顶栏「保存修改 / 创建」落库。
+            </p>
+          </div>
+        )}
+
         {(['init', 'patrol', 'teardown'] as PipelinePhase[]).map(phase => {
           const steps = getPhaseSteps(lifecycle, phase);
           return (
@@ -244,6 +392,10 @@ export default function PlanCanvas({
               onDuplicateStep={idx => handleDuplicateStep(phase, idx)}
               onRemoveStep={idx => handleRemoveStep(phase, idx)}
               patrolIntervalSeconds={phase === 'patrol' ? patrolIntervalSeconds : null}
+              standardPrestepNames={phase === 'init' ? standardPrestepNames : undefined}
+              hasStandardPrestepContract={phase === 'init' && hasStandardPrestepContract}
+              syncingPresteps={syncingPresteps}
+              onSyncStandardPresteps={phase === 'init' ? onSyncStandardPresteps : undefined}
               readOnly={readOnly}
             />
           );
@@ -510,6 +662,10 @@ interface PhaseSectionProps {
   onDuplicateStep: (idx: number) => void;
   onRemoveStep: (idx: number) => void;
   patrolIntervalSeconds: number | null;
+  standardPrestepNames?: Set<string>;
+  hasStandardPrestepContract?: boolean;
+  syncingPresteps?: boolean;
+  onSyncStandardPresteps?: () => void;
   readOnly?: boolean;
 }
 
@@ -523,14 +679,60 @@ function PhaseSection({
   onDuplicateStep,
   onRemoveStep,
   patrolIntervalSeconds,
+  standardPrestepNames,
+  hasStandardPrestepContract = false,
+  syncingPresteps = false,
+  onSyncStandardPresteps,
   readOnly,
 }: PhaseSectionProps) {
+  const [standardExpanded, setStandardExpanded] = useState(false);
+  const [autoExpandedForKey, setAutoExpandedForKey] = useState<string | null>(null);
+
   const subTitle =
     phase === 'init'
       ? `一次性初始化 · ${steps.length} ${steps.length === 1 ? 'Step' : 'Steps'}`
       : phase === 'patrol'
       ? `↻ 每 ${patrolIntervalSeconds ?? 60}s 循环 · ${steps.length} ${steps.length === 1 ? 'Step' : 'Steps'}`
       : `收尾清理 · ${steps.length} ${steps.length === 1 ? 'Step' : 'Steps'}`;
+
+  const shouldSplitInit =
+    phase === 'init' &&
+    hasStandardPrestepContract &&
+    standardPrestepNames != null &&
+    standardPrestepNames.size > 0;
+
+  const indexedSteps = steps.map((step, origIndex) => ({ step, origIndex }));
+  const standardItems = shouldSplitInit
+    ? indexedSteps.filter(({ step }) => standardPrestepNames.has(stepScriptName(step)))
+    : [];
+  const coreItems = shouldSplitInit
+    ? indexedSteps.filter(({ step }) => !standardPrestepNames.has(stepScriptName(step)))
+    : indexedSteps;
+
+  const selectedInStandard =
+    shouldSplitInit &&
+    standardItems.some(({ step }) => Boolean(step.step_id) && step.step_id === selectedStepKey);
+  if (selectedInStandard && selectedStepKey && autoExpandedForKey !== selectedStepKey) {
+    setAutoExpandedForKey(selectedStepKey);
+    setStandardExpanded(true);
+  }
+  const isStandardOpen = standardExpanded;
+
+  const renderStepRow = (step: PipelineStep, origIndex: number) => (
+    <StepRow
+      key={step.step_id || `${phase}_${origIndex}`}
+      phase={phase}
+      step={step}
+      index={origIndex}
+      total={steps.length}
+      selected={!!step.step_id && step.step_id === selectedStepKey}
+      onSelect={() => onSelectStep(step.step_id)}
+      onMove={delta => onMoveStep(origIndex, delta)}
+      onDuplicate={() => onDuplicateStep(origIndex)}
+      onRemove={() => onRemoveStep(origIndex)}
+      readOnly={readOnly}
+    />
+  );
 
   return (
     <div className={cn('overflow-hidden', PIPELINE_EDITOR.card)}>
@@ -543,22 +745,100 @@ function PhaseSection({
         <span>{PHASE_LABELS[phase]}</span>
         <span className="text-[12px] font-medium opacity-70">{subTitle}</span>
       </div>
-      <div className="px-4 py-2.5 grid gap-1.5">
-        {steps.map((step, idx) => (
-          <StepRow
-            key={step.step_id || `${phase}_${idx}`}
-            phase={phase}
-            step={step}
-            index={idx}
-            total={steps.length}
-            selected={!!step.step_id && step.step_id === selectedStepKey}
-            onSelect={() => onSelectStep(step.step_id)}
-            onMove={delta => onMoveStep(idx, delta)}
-            onDuplicate={() => onDuplicateStep(idx)}
-            onRemove={() => onRemoveStep(idx)}
-            readOnly={readOnly}
-          />
-        ))}
+      <div className="px-4 py-2.5 grid gap-2">
+        {shouldSplitInit ? (
+          <>
+            <div
+              data-testid="standard-presteps-section"
+              className="rounded-lg border border-border bg-muted/25"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <button
+                  type="button"
+                  data-testid="toggle-standard-presteps-btn"
+                  aria-expanded={isStandardOpen}
+                  onClick={() => setStandardExpanded((prev) => !prev)}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-semibold text-foreground transition hover:text-primary"
+                >
+                  {isStandardOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <Layers className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span className="shrink-0">标准前置步骤</span>
+                  <span className={cn('shrink-0 rounded-full px-1.5 py-px text-[10px] font-semibold', STATUS_CHIP.muted)}>
+                    {standardItems.length} 步
+                  </span>
+                  {!isStandardOpen && standardItems.length > 0 && (
+                    <span className={cn('truncate font-mono text-[11px] font-normal', TEXT.caption)}>
+                      {standardItems
+                        .map(({ step }) => {
+                          const sname = stepScriptName(step);
+                          const ver = step.version ? `@${step.version.replace(/^v/, '')}` : '';
+                          return `${sname}${ver}`;
+                        })
+                        .join(' · ')}
+                    </span>
+                  )}
+                  {!isStandardOpen && standardItems.length === 0 && (
+                    <span className={cn('truncate text-[11px] font-normal', TEXT.caption)}>
+                      未配置标准前置 · 展开查看或点击右侧一键补齐
+                    </span>
+                  )}
+                </button>
+                {!readOnly && onSyncStandardPresteps && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="init-sync-standard-presteps-btn"
+                    disabled={syncingPresteps}
+                    onClick={onSyncStandardPresteps}
+                    className="h-6 shrink-0 px-2 text-[11px] text-primary hover:bg-primary/10 hover:text-primary"
+                  >
+                    {syncingPresteps ? (
+                      <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="mr-1 h-3 w-3" />
+                    )}
+                    一键补齐
+                  </Button>
+                )}
+              </div>
+
+              {isStandardOpen && (
+                <div className="grid gap-1.5 border-t border-border px-2.5 py-2">
+                  {standardItems.length === 0 ? (
+                    <p className={cn('px-1 py-1 text-[11px]', TEXT.caption)}>
+                      当前 Init 尚未包含标准公共前置步骤；仍按显式 PlanStep 落库，可点击上方「一键补齐」生成草稿。
+                    </p>
+                  ) : (
+                    standardItems.map(({ step, origIndex }) => renderStepRow(step, origIndex))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div data-testid="core-init-steps-section" className="grid gap-1.5">
+              <div className="flex items-center justify-between px-0.5 text-[11px]">
+                <span className={cn('font-semibold uppercase tracking-wide', TEXT.subtitle)}>
+                  专项核心步骤
+                </span>
+                <span className={TEXT.caption}>{coreItems.length} 步</span>
+              </div>
+              {coreItems.length === 0 ? (
+                <p className={cn('rounded-md border border-dashed border-border px-3 py-2 text-center text-[11px]', TEXT.caption)}>
+                  暂无专项核心步骤，点击下方按钮添加。
+                </p>
+              ) : (
+                coreItems.map(({ step, origIndex }) => renderStepRow(step, origIndex))
+              )}
+            </div>
+          </>
+        ) : (
+          steps.map((step, idx) => renderStepRow(step, idx))
+        )}
         {!readOnly && (
           <button
             type="button"

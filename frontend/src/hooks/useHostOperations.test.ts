@@ -16,6 +16,13 @@ vi.mock('@/utils/api', () => ({
       ensure: vi.fn(),
       status: vi.fn(),
     },
+    hostCapabilities: {
+      get: vi.fn(),
+      updatePolicy: vi.fn(),
+      converge: vi.fn(),
+      status: vi.fn(),
+      rollback: vi.fn(),
+    },
   },
 }));
 
@@ -29,6 +36,9 @@ describe('useHostOperations', () => {
     vi.mocked(api.hotUpdate.trigger).mockReset();
     vi.mocked(api.flashPrereqs.ensure).mockReset();
     vi.mocked(api.flashPrereqs.status).mockReset();
+    vi.mocked(api.hostCapabilities.get).mockReset();
+    vi.mocked(api.hostCapabilities.converge).mockReset();
+    vi.mocked(api.hostCapabilities.status).mockReset();
   });
 
   afterEach(() => {
@@ -454,5 +464,146 @@ describe('useHostOperations', () => {
 
     expect(result.current.ops[0].status).toBe('canceled');
     expect(result.current.ops[0].error).toContain('运行记录已丢失');
+  });
+
+  it('waits for capability_console_run_id terminal status and classifies pending_verify vs no-ID blocked (B17-U3)', async () => {
+    vi.mocked(api.hotUpdate.trigger)
+      .mockResolvedValueOnce({
+        ok: true,
+        host_id: 'h-run',
+        converged: false,
+        code_status: 'matched',
+        capability_status: 'in_progress',
+        capability_console_run_id: 'con-cap-1',
+        capability_room: 'console:con-cap-1',
+        capability_outcomes: {
+          usb_net: {
+            capability_id: 'usb_net',
+            target_state: 'enabled',
+            status: 'in_progress',
+            missing_items: [],
+          },
+        },
+        message: 'matched',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        host_id: 'h-noid',
+        converged: false,
+        code_status: 'matched',
+        capability_status: 'blocked',
+        capability_console_run_id: null,
+        capability_outcomes: {
+          usb_net: {
+            capability_id: 'usb_net',
+            target_state: 'enabled',
+            status: 'blocked',
+            error_code: 'MISSING_MANAGEMENT_CREDS',
+            missing_items: ['ansible-playbook'],
+          },
+        },
+        message: 'missing creds',
+      });
+
+    vi.mocked(api.hostCapabilities.status)
+      .mockResolvedValueOnce({
+        host_id: 'h-run',
+        status: 'running',
+        console_run_id: 'con-cap-1',
+        console_status: 'RUNNING',
+        console_found: true,
+      })
+      .mockResolvedValueOnce({
+        host_id: 'h-run',
+        status: 'succeeded',
+        console_run_id: 'con-cap-1',
+        console_status: 'SUCCESS',
+        console_found: false,
+      });
+
+    vi.mocked(api.hostCapabilities.get).mockResolvedValueOnce({
+      host_id: 'h-run',
+      agent_capabilities: [],
+      capabilities: [
+        {
+          capability_id: 'usb_net',
+          display_name: 'usb_net',
+          target_state: 'enabled',
+          convergence_stage: 'pending_verify',
+          reported: false,
+          ready: false,
+          policy_version: 1,
+          missing_items: ['heartbeat_verify'],
+          rollback_available: true,
+          verify_pubkey_configured: true,
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useHostOperations({ concurrency: 1, pollMs: 10 }));
+    let batchResult: HotUpdateBatchResult | null = null;
+    await act(async () => {
+      batchResult = await result.current.startHotUpdateBatch([
+        { hostId: 'h-run', label: 'host-run' },
+        { hostId: 'h-noid', label: 'host-noid' },
+      ]);
+    });
+
+    expect(batchResult!.succeeded).toHaveLength(0);
+    expect(batchResult!.pendingVerify).toHaveLength(1);
+    expect(batchResult!.pendingVerify[0].hostId).toBe('h-run');
+    expect(batchResult!.partialFailed).toHaveLength(1);
+    expect(batchResult!.partialFailed[0].hostId).toBe('h-noid');
+    expect(batchResult!.partialFailed[0].error).toContain('代码已对齐，主机能力未就绪');
+    expect(batchResult!.partialFailed[0].error).toContain('MISSING_MANAGEMENT_CREDS');
+    expect(result.current.ops.find((o) => o.hostId === 'h-run')?.status).toBe('pending_verify');
+    expect(result.current.ops.find((o) => o.hostId === 'h-noid')?.status).toBe('partial_failed');
+  });
+
+  it('startCapabilityConvergeBatch runs unified converge and waits for console terminal', async () => {
+    vi.mocked(api.hostCapabilities.converge).mockResolvedValueOnce({
+      ok: true,
+      host_id: 'c1',
+      capability_status: 'in_progress',
+      console_run_id: 'con-cap-c1',
+      room: 'console:con-cap-c1',
+      capability_outcomes: {},
+    });
+    vi.mocked(api.hostCapabilities.status).mockResolvedValueOnce({
+      host_id: 'c1',
+      status: 'canceled',
+      console_run_id: 'con-cap-c1',
+      console_status: 'CANCELED',
+      console_found: false,
+    });
+    vi.mocked(api.hostCapabilities.get).mockResolvedValueOnce({
+      host_id: 'c1',
+      agent_capabilities: [],
+      capabilities: [],
+    });
+
+    const onTerminal = vi.fn();
+    const { result } = renderHook(() =>
+      useHostOperations({ concurrency: 1, pollMs: 10, onTerminal }),
+    );
+    await act(async () => {
+      await result.current.startCapabilityConvergeBatch(
+        [{ hostId: 'c1', label: 'host-c1' }],
+        ['usb_net', 'flash'],
+      );
+    });
+
+    expect(api.hostCapabilities.converge).toHaveBeenCalledWith('c1', {
+      capabilities: ['usb_net', 'flash'],
+    });
+    expect(result.current.ops[0].status).toBe('canceled');
+    expect(onTerminal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hostId: 'c1',
+        kind: 'capabilities_converge',
+        ok: false,
+        status: 'CANCELED',
+      }),
+    );
   });
 });

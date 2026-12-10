@@ -9,6 +9,7 @@ import {
   ExternalLink,
   HardDrive,
   Pencil,
+  Rocket,
   Server,
   Smartphone,
   Sparkles,
@@ -37,6 +38,7 @@ import { deviceProductText } from '@/utils/deviceProduct';
 import { formatBytes, formatDateTimeFull } from '@/utils/format';
 import type { DeviceUsbPresence } from '@/utils/api/types';
 import { DeviceReturnPanel } from './DeviceReturnPanel';
+import { DeviceRunActivitySection } from './DeviceRunActivitySection';
 import type { DeviceTableData } from './ExpandableDeviceTable';
 
 interface DeviceDetailDrawerProps {
@@ -406,7 +408,15 @@ export function DeviceDetailDrawer({
               ) : null}
             </section>
 
-            {/* 2. 设备归还状态（仅抽屉打开时挂载并按需拉取 return-debts） */}
+            {/* 2. 当前在跑任务（jobs/active-by-device）与近 5 次专项任务（devices/{id}/runs） */}
+            <DeviceRunActivitySection
+              deviceId={device.id}
+              deviceSerial={device.serial}
+              deviceStatus={device.status}
+              inRouter={inRouter}
+            />
+
+            {/* 3. 设备归还状态（仅抽屉打开时挂载并按需拉取 return-debts） */}
             <section className="rounded-lg border border-border bg-card p-3.5">
               <DeviceReturnPanel
                 deviceId={device.id}
@@ -552,12 +562,26 @@ export function DeviceDetailDrawer({
 
           <SheetFooter className="justify-between">
             {inRouter ? (
-              <Button variant="outline" size="sm" asChild className="gap-1.5">
-                <Link to={`/assistant?prompt=${encodeURIComponent(aiPrompt)}`}>
-                  <Sparkles className="h-3.5 w-3.5 text-primary" />
-                  向 AI 助手提问
-                </Link>
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {!device.retired_at ? (
+                  <Button size="sm" asChild className="gap-1.5" data-testid="fleet-device-drawer-launch-test">
+                    <Link
+                      to={`/execution/plan-execute?devices=${device.id}${
+                        device.project_key ? `&project=${encodeURIComponent(device.project_key)}` : ''
+                      }`}
+                    >
+                      <Rocket className="h-3.5 w-3.5" />
+                      发起测试
+                    </Link>
+                  </Button>
+                ) : null}
+                <Button variant="outline" size="sm" asChild className="gap-1.5">
+                  <Link to={`/assistant?prompt=${encodeURIComponent(aiPrompt)}`}>
+                    <Sparkles className="h-3.5 w-3.5 text-primary" />
+                    向 AI 助手提问
+                  </Link>
+                </Button>
+              </div>
             ) : (
               <span />
             )}
