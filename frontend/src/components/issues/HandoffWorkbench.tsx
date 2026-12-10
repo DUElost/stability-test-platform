@@ -553,9 +553,9 @@ export default function HandoffWorkbench({
               setActionError(null);
             }}
             className={cn(
-              'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+              'rounded-md border border-transparent px-3 py-1 text-xs font-medium transition-colors',
               platform === 'mtk'
-                ? 'bg-background text-foreground shadow-xs'
+                ? 'border-border/80 bg-background text-foreground shadow-xs'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >
@@ -570,9 +570,9 @@ export default function HandoffWorkbench({
               setActionError(null);
             }}
             className={cn(
-              'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+              'rounded-md border border-transparent px-3 py-1 text-xs font-medium transition-colors',
               platform === 'unisoc'
-                ? 'bg-background text-foreground shadow-xs'
+                ? 'border-border/80 bg-background text-foreground shadow-xs'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >
@@ -597,15 +597,40 @@ export default function HandoffWorkbench({
                 展锐（UNISOC）15.4 Yloginfo 自动导出正在独立需求 #4299 推进中
               </div>
               <p className={cn('text-xs leading-relaxed', TEXT.subtitle)}>
-                现行控制面 `/api/v1/jira/handoff/*` 后端强校验仅允许字面 `mtk`（非 `mtk` 均由后端 400 硬拦截），
-                不会绕过覆盖率门禁或向 15.4 共享根写入任何未校验产物。
+                现行控制面{' '}
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+                  /api/v1/jira/handoff/*
+                </code>{' '}
+                后端强校验仅允许字面{' '}
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+                  mtk
+                </code>
+                （非 mtk 均由后端 400 硬拦截），不会绕过覆盖率门禁或向 15.4 共享根写入任何未校验产物。
               </p>
             </div>
           </div>
-          <ol className={cn('list-decimal space-y-1 pl-6 text-xs', TEXT.body)}>
-            <li>在专项任务详情页核对目标主机 Agent `Scan-Result-GT` 版本（需 2026.12.01+ 以规避 Assert CausedBy 乱码）。</li>
-            <li>确认目标 PlanRun 进入终态后，按 `unisoc-stability-result-collect` SOP 执行过滤 ADB 扫描并上送 org 报表。</li>
-            <li>在控制面触发 merge 与冻结 DLE 后，按标准流程完成 15.4 `Yloginfo` / Ngong 交付。</li>
+          <ol className={cn('list-decimal space-y-1.5 pl-6 text-xs', TEXT.body)}>
+            <li>
+              在专项任务详情页核对目标主机 Agent{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                Scan-Result-GT
+              </code>{' '}
+              版本（需 2026.12.01+ 以规避 Assert CausedBy 乱码）。
+            </li>
+            <li>
+              确认目标 PlanRun 进入终态后，按{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                unisoc-stability-result-collect
+              </code>{' '}
+              SOP 执行过滤 ADB 扫描并上送 org 报表。
+            </li>
+            <li>
+              在控制面触发 merge 与冻结 DLE 后，按标准流程完成 15.4{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                Yloginfo
+              </code>{' '}
+              / Ngong 交付。
+            </li>
           </ol>
         </div>
       ) : (

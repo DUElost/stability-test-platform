@@ -28,8 +28,11 @@ Refs: #4447
 
 ## Verification
 
-- 后端与契约测试：`scripts/run_pytest.py backend/tests/api/test_results.py backend/tests/api/test_jira_handoff_api.py tests/test_api_response_shape_contract.py` **36 passed**。
-- 前端与全量验证、隔离实机预览（`stp-ui-review`）待本轮运行后补录。
+- 后端与契约测试：`scripts/run_pytest.py backend/tests/api/test_results.py backend/tests/api/test_jira_handoff_api.py tests/test_api_response_shape_contract.py` **36 passed**（含隔离 PostgreSQL 根树展开、风险分桶精确划分、历史事实行不可变性与 `root_plan_run_id` / `platform` / 20 节点上限负向校验）。
+- 前端质量与单测：`npm --prefix frontend run type-check`、`eslint --max-warnings 0`、`knip --include files --dependencies`（0 问题）、定向 Vitest **2 files / 15 passed**、全量 Vitest **170 files / 1598 passed**；Python 前端静态守卫 `tests/test_frontend*.py` **31 passed**。
+- 仓级门禁：`scripts/run_gates.py check:quick` **17/17 gates PASS**（`layering` 5 kept / 0 broken）。
+- 隔离实机预览（`stp-ui-review`）：Playwright 双视口（`1440×900` & `1280×800`）双主题定向探针 **22/22 PASS**（3 主页签非塌缩、`问题台账` + `任务自动草稿`、`结果导出` 根树选择与 UNISOC 指引、旧版手工工具折叠、`/results` 重定向、`docOverflow === 0`、0 `pageerror` / 0 `console.error` / 0 5xx），`ux_invariant_crawler.mjs` **14 routes / 0 errors**；人工审阅全部 8 张截图并修复 UNISOC 指引中字面反引号与平台切换胶囊边框；预览容器已通过 `ui_review_env.py down` 清理。
+- 远端 required CI：待 PR 推送后观察 6 项 required checks。
 
 ## Revisit
 
