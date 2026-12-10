@@ -13,12 +13,15 @@ import {
 import { cn } from '@/lib/utils';
 import { SEGMENTED, TEXT } from '@/design-system/tokens';
 import { Check, ChevronDown, RotateCcw, X } from 'lucide-react';
-import type { ActiveFilterChip } from './planExecuteFilters';
+import { UNMAPPED_PROJECT_FILTER, type ActiveFilterChip } from './planExecuteFilters';
 import type { DeviceViewMode } from './types';
 
 interface DeviceFilterBarProps {
   deviceFilter: string;
   onDeviceFilterChange: (value: string) => void;
+  deviceProjectFilter?: string;
+  onProjectChange?: (value: string) => void;
+  projectOptions?: string[];
   deviceVersionFilter: string;
   onVersionChange: (value: string) => void;
   deviceModelFilter: string;
@@ -55,6 +58,9 @@ interface DeviceFilterBarProps {
 export function DeviceFilterBar({
   deviceFilter,
   onDeviceFilterChange,
+  deviceProjectFilter = 'all',
+  onProjectChange,
+  projectOptions = [],
   deviceVersionFilter,
   onVersionChange,
   deviceModelFilter,
@@ -158,6 +164,21 @@ export function DeviceFilterBar({
         </Button>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {onProjectChange && (
+            <SearchableSelect
+              value={deviceProjectFilter}
+              onChange={onProjectChange}
+              options={[
+                ...projectOptions.map((value) => ({ value, label: value })),
+                { value: UNMAPPED_PROJECT_FILTER, label: '未归属项目' },
+              ]}
+              allLabel="全部项目"
+              searchPlaceholder="筛选项目..."
+              ariaLabel="项目筛选"
+              testId="plan-execute-project-filter"
+              className="w-36"
+            />
+          )}
           <SearchableSelect
             value={deviceVersionFilter}
             onChange={onVersionChange}

@@ -1,10 +1,14 @@
 import type { DeviceViewMode } from './types';
+import { GENERIC_PROJECT_FILTER } from './planExecutePlanOptions';
+
+export const UNMAPPED_PROJECT_FILTER = '__unmapped__';
 
 export interface PlanExecuteFilterState {
   q: string;
   version: string;
   model: string;
   product?: string;
+  project?: string;
   host: string;
   tags: string[];
   readyOnly: boolean;
@@ -16,6 +20,7 @@ export type ActiveFilterChipId =
   | 'version'
   | 'model'
   | 'product'
+  | 'project'
   | 'host'
   | 'ready'
   | `tag:${string}`;
@@ -25,7 +30,7 @@ export interface ActiveFilterChip {
   label: string;
 }
 
-const FILTER_KEYS = ['q', 'version', 'model', 'product', 'host', 'tags', 'ready'] as const;
+const FILTER_KEYS = ['q', 'version', 'model', 'product', 'project', 'host', 'tags', 'ready'] as const;
 
 export function parseViewParam(value: string | null): DeviceViewMode {
   return value === 'table' ? 'table' : 'matrix';
@@ -36,11 +41,15 @@ export function parsePlanExecuteFilterParams(params: URLSearchParams): PlanExecu
   const tags = tagsRaw
     ? [...new Set(tagsRaw.split(',').map((t) => t.trim()).filter(Boolean))]
     : [];
+  const rawProject = (params.get('project') || '').trim();
+  const deviceProject =
+    rawProject && rawProject !== GENERIC_PROJECT_FILTER ? rawProject : 'all';
   return {
     q: params.get('q') ?? '',
     version: params.get('version') || 'all',
     model: params.get('model') || 'all',
     product: params.get('product') || 'all',
+    project: deviceProject,
     host: params.get('host') || 'all',
     tags,
     readyOnly: params.get('ready') === '1',
@@ -48,9 +57,15 @@ export function parsePlanExecuteFilterParams(params: URLSearchParams): PlanExecu
   };
 }
 
-/** True when any selection-filter query is present (excludes plan/devices/view). */
+/** True when any selection-filter query is present (excludes plan/devices/view and plan-only __generic__ scope). */
 export function hasFilterQueryParams(params: URLSearchParams): boolean {
-  return FILTER_KEYS.some((key) => params.has(key));
+  return FILTER_KEYS.some((key) => {
+    if (!params.has(key)) return false;
+    if (key === 'project' && (params.get('project') || '').trim() === GENERIC_PROJECT_FILTER) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function writeFilterParamsToSearch(
@@ -71,6 +86,9 @@ export function writeFilterParamsToSearch(
   if (state.product && state.product !== 'all') next.set('product', state.product);
   else next.delete('product');
 
+  if (state.project && state.project !== 'all') next.set('project', state.project);
+  else next.delete('project');
+
   if (state.host && state.host !== 'all') next.set('host', state.host);
   else next.delete('host');
 
@@ -85,12 +103,18 @@ export function writeFilterParamsToSearch(
 }
 
 export function buildActiveFilterChips(
-  state: Pick<PlanExecuteFilterState, 'q' | 'version' | 'model' | 'product' | 'host' | 'tags' | 'readyOnly'>,
+  state: Pick<PlanExecuteFilterState, 'q' | 'version' | 'model' | 'product' | 'project' | 'host' | 'tags' | 'readyOnly'>,
   opts?: { hostLabel?: string },
 ): ActiveFilterChip[] {
   const chips: ActiveFilterChip[] = [];
   const q = state.q.trim();
   if (q) chips.push({ id: 'q', label: `搜索:${q}` });
+  if (state.project && state.project !== 'all' && state.project !== GENERIC_PROJECT_FILTER) {
+    chips.push({
+      id: 'project',
+      label: state.project === UNMAPPED_PROJECT_FILTER ? '项目:未归属' : `项目:${state.project}`,
+    });
+  }
   if (state.version && state.version !== 'all') {
     chips.push({ id: 'version', label: `版本:${state.version}` });
   }
@@ -115,6 +139,7 @@ export function clearActiveFilterChip(
   chipId: ActiveFilterChipId,
 ): PlanExecuteFilterState {
   if (chipId === 'q') return { ...state, q: '' };
+  if (chipId === 'project') return { ...state, project: 'all' };
   if (chipId === 'version') return { ...state, version: 'all' };
   if (chipId === 'model') return { ...state, model: 'all' };
   if (chipId === 'product') return { ...state, product: 'all' };
