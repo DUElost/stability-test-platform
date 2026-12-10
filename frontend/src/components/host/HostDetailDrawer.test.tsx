@@ -1,7 +1,18 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostDetailDrawer } from './HostDetailDrawer';
 import type { HostTableData } from '@/components/network/ExpandableHostTable';
+import type { HostCapabilityStatus } from '@/utils/api';
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const mocks = vi.hoisted(() => ({
   getCapabilities: vi.fn(),
@@ -220,6 +231,10 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
     expect(await screen.findByTestId('mock-live-console-con-conv-9')).toBeInTheDocument();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('shows explicit DB-unchanged notice for controlled rollback and attaches RunConsole', async () => {
     renderDrawer();
     await screen.findByTestId('host-cap-rollback-usb_net');
@@ -240,5 +255,318 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
       }),
     );
     expect(await screen.findByTestId('mock-live-console-con-rb-1')).toBeInTheDocument();
+  });
+
+  it('drops stale policy save and late load responses when switching from host A to host B', async () => {
+    const hostA: HostTableData = { ...sampleHost, id: 'h-A', name: 'Host-A', ip: '192.168.15.61' };
+    const hostB: HostTableData = { ...sampleHost, id: 'h-B', name: 'Host-B', ip: '192.168.15.62' };
+
+    const usbNetA: HostCapabilityStatus = {
+      ...baseMatrix.capabilities[0],
+      allowed_usb_ports: ['1-1.2'],
+      usbnet_max_devices: 4,
+    };
+    const usbNetB: HostCapabilityStatus = {
+      ...baseMatrix.capabilities[0],
+      target_state: 'disabled',
+      convergence_stage: 'disabled_by_policy',
+      ready: true,
+      missing_items: [],
+      allowed_usb_ports: ['2-1.1'],
+      usbnet_max_devices: 2,
+    };
+    const matrixA = {
+      ...baseMatrix,
+      host_id: 'h-A',
+      capabilities: [usbNetA, baseMatrix.capabilities[1]],
+    };
+    const matrixB = {
+      ...baseMatrix,
+      host_id: 'h-B',
+      capabilities: [usbNetB, baseMatrix.capabilities[1]],
+    };
+
+    const lateLoadA = createDeferred<typeof matrixA>();
+    const lateSaveA = createDeferred<HostCapabilityStatus>();
+    const saveB = createDeferred<HostCapabilityStatus>();
+    const loadB = createDeferred<typeof matrixB>();
+    let aGetCalls = 0;
+
+    mocks.getCapabilities.mockImplementation((hostId: string) => {
+      if (hostId === 'h-A') {
+        aGetCalls += 1;
+        return aGetCalls === 1 ? Promise.resolve(matrixA) : lateLoadA.promise;
+      }
+      if (hostId === 'h-B') {
+        return loadB.promise;
+      }
+      return Promise.resolve(baseMatrix);
+    });
+    mocks.updatePolicy.mockImplementation((hostId: string) => {
+      if (hostId === 'h-A') return lateSaveA.promise;
+      return saveB.promise;
+    });
+
+    const onUpdated = vi.fn();
+    const { rerender } = render(
+      <HostDetailDrawer
+        host={hostA}
+        onClose={vi.fn()}
+        isAdmin
+        onCapabilitiesUpdated={onUpdated}
+        reasonLabels={{}}
+        usbKernelErrorLabels={{}}
+        probeTopologyLabels={{}}
+        probeVerdictLabels={{}}
+        formatHeartbeatLabel={(v) => v ?? '—'}
+      />,
+    );
+
+    await screen.findByTestId('host-capabilities-h-A');
+    // Start a converge dry_run / explicit reload race? Wait: click dry_run and edit+save on A.
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+    fireEvent.change(screen.getByTestId('host-cap-usbnet-ports-input'), {
+      target: { value: '1-9.9' },
+    });
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    expect(mocks.updatePolicy).toHaveBeenCalledTimes(1);
+
+    // Switch to host B while A's save is still in-flight; B's matrix resolves first.
+    rerender(
+      <HostDetailDrawer
+        host={hostB}
+        onClose={vi.fn()}
+        isAdmin
+        onCapabilitiesUpdated={onUpdated}
+        reasonLabels={{}}
+        usbKernelErrorLabels={{}}
+        probeTopologyLabels={{}}
+        probeVerdictLabels={{}}
+        formatHeartbeatLabel={(v) => v ?? '—'}
+      />,
+    );
+
+    await act(async () => {
+      loadB.resolve(matrixB);
+    });
+
+    const sectionB = await screen.findByTestId('host-capabilities-h-B');
+    expect(sectionB).toHaveTextContent('按策略禁用');
+
+    // Open B's policy editor before A's late responses arrive.
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+    expect(screen.getByTestId('host-cap-usbnet-ports-input')).toHaveValue('2-1.1');
+
+    // Late resolution of host A's updatePolicy & load must NOT overwrite B's state or close editor.
+    await act(async () => {
+      lateSaveA.resolve({
+        ...usbNetA,
+        allowed_usb_ports: ['1-9.9'],
+        policy_version: 9,
+      });
+      lateLoadA.resolve(matrixA);
+    });
+
+    expect(screen.getByTestId('host-capabilities-h-B')).toHaveTextContent('按策略禁用');
+    expect(screen.getByTestId('host-cap-usbnet-ports-input')).toHaveValue('2-1.1');
+    expect(screen.queryByTestId('host-cap-message')).not.toBeInTheDocument();
+    expect(onUpdated).not.toHaveBeenCalledWith('h-A');
+    expect(aGetCalls).toBe(1);
+
+    // Editing and saving on B writes B's payload, never A's ports.
+    fireEvent.change(screen.getByTestId('host-cap-usbnet-ports-input'), {
+      target: { value: '2-2.2' },
+    });
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    expect(mocks.updatePolicy).toHaveBeenLastCalledWith('h-B', 'usb_net', {
+      target_state: 'disabled',
+      allowed_usb_ports: ['2-2.2'],
+      usbnet_max_devices: 2,
+      allowed_egresses: ['direct'],
+    });
+
+    await act(async () => {
+      saveB.resolve({
+        ...usbNetB,
+        allowed_usb_ports: ['2-2.2'],
+      });
+    });
+    await waitFor(() => expect(onUpdated).toHaveBeenCalledWith('h-B'));
+    expect(onUpdated).not.toHaveBeenCalledWith('h-A');
+  });
+
+  it('cancels in-flight polling and ignores late status/dry_run results across host switches', async () => {
+    vi.useFakeTimers();
+    const hostA: HostTableData = { ...sampleHost, id: 'h-poll-A', name: 'Poll-A', ip: '192.168.15.71' };
+    const hostB: HostTableData = { ...sampleHost, id: 'h-poll-B', name: 'Poll-B', ip: '192.168.15.72' };
+
+    const pollADeferred = createDeferred<{
+      host_id: string;
+      status: string;
+      console_run_id: string;
+      console_status: string;
+      console_found: boolean;
+    }>();
+    const dryRunADeferred = createDeferred<{
+      ok: boolean;
+      host_id: string;
+      dry_run: boolean;
+      needs_converge: boolean;
+      capability_status: string;
+      capability_outcomes: Record<string, unknown>;
+    }>();
+
+    mocks.getCapabilities.mockImplementation((hostId: string) =>
+      Promise.resolve({ ...baseMatrix, host_id: hostId }),
+    );
+    mocks.converge.mockImplementation((hostId: string, body: { dry_run?: boolean }) => {
+      if (hostId === 'h-poll-A' && body.dry_run) {
+        return dryRunADeferred.promise;
+      }
+      return Promise.resolve({
+        ok: true,
+        host_id: hostId,
+        capability_status: 'in_progress',
+        console_run_id: 'con-poll-A',
+        room: 'console:con-poll-A',
+        status: 'running',
+        capability_outcomes: {},
+      });
+    });
+    mocks.capStatus.mockImplementation((hostId: string) => {
+      if (hostId === 'h-poll-A') {
+        return pollADeferred.promise;
+      }
+      return Promise.resolve({
+        host_id: hostId,
+        status: 'idle',
+        console_run_id: null,
+        console_status: null,
+        console_found: false,
+      });
+    });
+
+    const onUpdated = vi.fn();
+    const { rerender } = render(
+      <HostDetailDrawer
+        host={hostA}
+        onClose={vi.fn()}
+        isAdmin
+        onCapabilitiesUpdated={onUpdated}
+        reasonLabels={{}}
+        usbKernelErrorLabels={{}}
+        probeTopologyLabels={{}}
+        probeVerdictLabels={{}}
+        formatHeartbeatLabel={(v) => v ?? '—'}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('host-capabilities-h-poll-A')).toBeInTheDocument();
+
+    // 1) Start dry_run on host A and switch to host B before dry_run settles.
+    fireEvent.click(screen.getByTestId('host-cap-dry-run'));
+    rerender(
+      <HostDetailDrawer
+        host={hostB}
+        onClose={vi.fn()}
+        isAdmin
+        onCapabilitiesUpdated={onUpdated}
+        reasonLabels={{}}
+        usbKernelErrorLabels={{}}
+        probeTopologyLabels={{}}
+        probeVerdictLabels={{}}
+        formatHeartbeatLabel={(v) => v ?? '—'}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('host-capabilities-h-poll-B')).toBeInTheDocument();
+
+    await act(async () => {
+      dryRunADeferred.resolve({
+        ok: true,
+        host_id: 'h-poll-A',
+        dry_run: true,
+        needs_converge: true,
+        capability_status: 'partial_failed',
+        capability_outcomes: {},
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('host-cap-dry-run-result')).not.toBeInTheDocument();
+
+    // 2) Start RunConsole converge + polling on host B, trigger in-flight status(), then switch back to A.
+    const pollBDeferred = createDeferred<{
+      host_id: string;
+      status: string;
+      console_run_id: string;
+      console_status: string;
+      console_found: boolean;
+    }>();
+    mocks.capStatus.mockImplementation((hostId: string) => {
+      if (hostId === 'h-poll-B') {
+        return pollBDeferred.promise;
+      }
+      return pollADeferred.promise;
+    });
+
+    fireEvent.click(screen.getByTestId('host-cap-converge'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('mock-live-console-con-poll-A')).toBeInTheDocument();
+
+    // Trigger first status poll tick for host B so status('h-poll-B') is in-flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(mocks.capStatus).toHaveBeenCalledWith('h-poll-B');
+
+    // Switch back to host A while host B's poll is still pending.
+    rerender(
+      <HostDetailDrawer
+        host={hostA}
+        onClose={vi.fn()}
+        isAdmin
+        onCapabilitiesUpdated={onUpdated}
+        reasonLabels={{}}
+        usbKernelErrorLabels={{}}
+        probeTopologyLabels={{}}
+        probeVerdictLabels={{}}
+        formatHeartbeatLabel={(v) => v ?? '—'}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('host-capabilities-h-poll-A')).toBeInTheDocument();
+
+    // Resolve host B's stale poll after switch back to host A.
+    await act(async () => {
+      pollBDeferred.resolve({
+        host_id: 'h-poll-B',
+        status: 'succeeded',
+        console_run_id: 'con-poll-A',
+        console_status: 'SUCCESS',
+        console_found: false,
+      });
+      await Promise.resolve();
+    });
+
+    // Host A must not show host B's action banner or invoke updates for B.
+    expect(screen.queryByTestId('host-cap-message')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('host-cap-dry-run-result')).not.toBeInTheDocument();
+    expect(onUpdated).not.toHaveBeenCalled();
+
+    // Advancing timers must not reschedule polls for host B.
+    const statusCallsBefore = mocks.capStatus.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+    expect(mocks.capStatus.mock.calls.length).toBe(statusCallsBefore);
   });
 });

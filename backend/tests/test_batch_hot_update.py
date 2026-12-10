@@ -457,3 +457,119 @@ def test_direct_mode_capability_blocked_and_runconsole_wait_exit_codes(
     )
     assert rc_ignored == 0
     reset_network_supply_settings_cache()
+
+
+def test_direct_mode_waits_for_existing_in_progress_runconsole_when_code_matched(
+    db_session, sample_host, monkeypatch, capsys
+):
+    """R1 counterexample: matched code + in_progress RunConsole MUST wait for terminal state."""
+    digest = "sha256:" + "e" * 64
+    sample_host.status = HostStatus.ONLINE.value
+    sample_host.ip = "10.217.88.11"
+    sample_host.agent_artifact_digest = digest
+    usb_policy = HostCapabilityPolicy(
+        host_id=sample_host.id,
+        capability_id="usb_net",
+        target_state="enabled",
+        convergence_stage="in_progress",
+        allowed_usb_ports=["1-1.2"],
+        allowed_egresses=["direct"],
+        usbnet_max_devices=4,
+        policy_version=1,
+        missing_items=[],
+    )
+    db_session.add(usb_policy)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "backend.services.artifact_digest.plan_convergence",
+        lambda _h, force=False: ConvergencePlan(
+            code_digest=digest,
+            code_drift=False,
+            converged=True,
+            no_op_result={
+                "ok": True,
+                "converged": True,
+                "reason": "digest-matched",
+                "message": "converged: artifact digest matched",
+                "duration_ms": 0,
+                "deps_refreshed": False,
+                "env_keys_synced": [],
+                "env_paths_missing": {},
+                "env_keys_retired": [],
+                "code_version": "",
+                "priv_mode": "unknown",
+                "artifact_digest": digest,
+                "phases": {"digest": 0},
+            },
+        ),
+    )
+
+    # Case 1: Active RunConsole finishes as FAILED after 2 polls -> partial_failed & rc=1
+    poll_state = {"active_checks": 0, "terminal": "FAILED", "stage": "failed"}
+
+    def _fake_active_id(hid: str) -> str | None:
+        if hid != sample_host.id:
+            return None
+        poll_state["active_checks"] += 1
+        if poll_state["active_checks"] < 3:
+            return "con-existing-1"
+        row = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        row.convergence_stage = poll_state["stage"]
+        db_session.commit()
+        return None
+
+    def _fake_snap(run_id: str) -> dict:
+        assert run_id == "con-existing-1"
+        if poll_state["active_checks"] < 3:
+            return {"found": True, "status": "RUNNING"}
+        return {"found": True, "status": poll_state["terminal"]}
+
+    monkeypatch.setattr(hc_svc, "get_active_capability_console_id", _fake_active_id)
+    monkeypatch.setattr(hc_svc, "capability_outcome_snapshot", _fake_snap)
+
+    rc_failed = bhu._hot_update_direct(
+        include_active=False,
+        abort_running_jobs=False,
+        allow_pending_verify=True,
+        capability_poll_interval=0.01,
+    )
+    out_failed = capsys.readouterr().out
+    assert rc_failed == 1
+    assert poll_state["active_checks"] >= 3
+    assert "WAIT " in out_failed
+    assert "con-existing-1" in out_failed
+    assert "partial_failed=1" in out_failed
+
+    # Case 2: Active RunConsole finishes as SUCCESS -> pending_verify -> rc=1 by default
+    usb_policy.convergence_stage = "in_progress"
+    db_session.commit()
+    poll_state.update({"active_checks": 0, "terminal": "SUCCESS", "stage": "pending_verify"})
+
+    rc_pv = bhu._hot_update_direct(
+        include_active=False,
+        abort_running_jobs=False,
+        allow_pending_verify=False,
+        capability_poll_interval=0.01,
+    )
+    out_pv = capsys.readouterr().out
+    assert rc_pv == 1
+    assert poll_state["active_checks"] >= 3
+    assert "pending_verify=1" in out_pv
+
+    # Case 3: With allow_pending_verify=True and console SUCCESS -> pending_verify -> rc=0
+    usb_policy.convergence_stage = "in_progress"
+    db_session.commit()
+    poll_state.update({"active_checks": 0, "terminal": "SUCCESS", "stage": "pending_verify"})
+
+    rc_allowed = bhu._hot_update_direct(
+        include_active=False,
+        abort_running_jobs=False,
+        allow_pending_verify=True,
+        capability_poll_interval=0.01,
+    )
+    assert rc_allowed == 0

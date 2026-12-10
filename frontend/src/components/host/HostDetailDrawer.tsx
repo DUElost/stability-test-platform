@@ -281,79 +281,151 @@ export function HostDetailDrawer({
   const [capActionMessage, setCapActionMessage] = useState<string | null>(null);
   const [activeCapConsoleId, setActiveCapConsoleId] = useState<string | null>(null);
   const capPollTimerRef = useRef<number | null>(null);
-
   const hostIdKey = host ? String(host.id) : null;
+  const activeHostIdRef = useRef<string | null>(hostIdKey);
+  const capSessionEpochRef = useRef(0);
+  const capLoadSeqRef = useRef(0);
+  const capPollSeqRef = useRef(0);
+  const policySaveSeqRef = useRef(0);
+  const dryRunSeqRef = useRef(0);
+  const convergeSeqRef = useRef(0);
+  const rollbackSeqRef = useRef(0);
+
+  const isCapSessionCurrent = useCallback(
+    (targetHostId: string | number, expectedEpoch: number) =>
+      activeHostIdRef.current === String(targetHostId) &&
+      capSessionEpochRef.current === expectedEpoch,
+    [],
+  );
+
   const [prevHostIdKey, setPrevHostIdKey] = useState<string | null>(hostIdKey);
   if (prevHostIdKey !== hostIdKey) {
     setPrevHostIdKey(hostIdKey);
     setCapMatrix(null);
+    setCapLoading(false);
     setCapError(null);
+    setCapSelected(['usb_net', 'flash']);
     setEditingCapId(null);
+    setPolicySaving(false);
     setPolicyError(null);
+    setDryRunLoading(false);
     setDryRunResult(null);
+    setConvergeLoading(false);
     setRollbackCapId(null);
     setRollbackReason('');
+    setRollbackLoading(false);
     setCapActionMessage(null);
     setActiveCapConsoleId(null);
   }
 
-  const loadCapabilities = useCallback(async (targetHostId: string | number) => {
-    if (typeof api?.hostCapabilities?.get !== 'function') return;
-    setCapLoading(true);
-    setCapError(null);
-    try {
-      const matrix = await api.hostCapabilities.get(targetHostId);
-      setCapMatrix(matrix);
-      if (matrix.active_console_run_id) {
-        setActiveCapConsoleId(matrix.active_console_run_id);
-      }
-    } catch (err) {
-      setCapError(toApiError(err).message || '加载能力矩阵失败');
-    } finally {
-      setCapLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (capPollTimerRef.current != null) {
-      window.clearTimeout(capPollTimerRef.current);
-      capPollTimerRef.current = null;
-    }
-    if (!hostIdKey || typeof api?.hostCapabilities?.get !== 'function') {
-      return;
-    }
-    let cancelled = false;
-    api.hostCapabilities
-      .get(hostIdKey)
-      .then((matrix) => {
-        if (cancelled) return;
+  const loadCapabilities = useCallback(
+    async (targetHostId: string | number, expectedEpoch?: number) => {
+      if (typeof api?.hostCapabilities?.get !== 'function') return;
+      const epoch = expectedEpoch ?? capSessionEpochRef.current;
+      if (!isCapSessionCurrent(targetHostId, epoch)) return;
+      const loadSeq = ++capLoadSeqRef.current;
+      setCapLoading(true);
+      setCapError(null);
+      try {
+        const matrix = await api.hostCapabilities.get(targetHostId);
+        if (!isCapSessionCurrent(targetHostId, epoch) || capLoadSeqRef.current !== loadSeq) {
+          return;
+        }
         setCapMatrix(matrix);
         if (matrix.active_console_run_id) {
           setActiveCapConsoleId(matrix.active_console_run_id);
         }
-      })
-      .catch((err) => {
-        if (cancelled) return;
+      } catch (err) {
+        if (!isCapSessionCurrent(targetHostId, epoch) || capLoadSeqRef.current !== loadSeq) {
+          return;
+        }
         setCapError(toApiError(err).message || '加载能力矩阵失败');
-      });
+      } finally {
+        if (isCapSessionCurrent(targetHostId, epoch) && capLoadSeqRef.current === loadSeq) {
+          setCapLoading(false);
+        }
+      }
+    },
+    [isCapSessionCurrent],
+  );
+
+  useEffect(() => {
+    const sessionEpoch = ++capSessionEpochRef.current;
+    activeHostIdRef.current = hostIdKey;
+    capPollSeqRef.current += 1;
+    capLoadSeqRef.current += 1;
+    policySaveSeqRef.current += 1;
+    dryRunSeqRef.current += 1;
+    convergeSeqRef.current += 1;
+    rollbackSeqRef.current += 1;
+    if (capPollTimerRef.current != null) {
+      window.clearTimeout(capPollTimerRef.current);
+      capPollTimerRef.current = null;
+    }
+
+    if (hostIdKey && typeof api?.hostCapabilities?.get === 'function') {
+      const targetHostId = hostIdKey;
+      const loadSeq = ++capLoadSeqRef.current;
+      api.hostCapabilities
+        .get(targetHostId)
+        .then((matrix) => {
+          if (
+            !isCapSessionCurrent(targetHostId, sessionEpoch) ||
+            capLoadSeqRef.current !== loadSeq
+          ) {
+            return;
+          }
+          setCapMatrix(matrix);
+          if (matrix.active_console_run_id) {
+            setActiveCapConsoleId(matrix.active_console_run_id);
+          }
+        })
+        .catch((err) => {
+          if (
+            !isCapSessionCurrent(targetHostId, sessionEpoch) ||
+            capLoadSeqRef.current !== loadSeq
+          ) {
+            return;
+          }
+          setCapError(toApiError(err).message || '加载能力矩阵失败');
+        });
+    }
+
     return () => {
-      cancelled = true;
+      capSessionEpochRef.current += 1;
+      activeHostIdRef.current = null;
+      capPollSeqRef.current += 1;
+      capLoadSeqRef.current += 1;
+      policySaveSeqRef.current += 1;
+      dryRunSeqRef.current += 1;
+      convergeSeqRef.current += 1;
+      rollbackSeqRef.current += 1;
       if (capPollTimerRef.current != null) {
         window.clearTimeout(capPollTimerRef.current);
         capPollTimerRef.current = null;
       }
     };
-  }, [hostIdKey]);
+  }, [hostIdKey, isCapSessionCurrent]);
 
   const pollCapabilityRunUntilTerminal = useCallback(
-    (targetHostId: string | number, runId: string) => {
+    (targetHostId: string | number, runId: string, expectedEpoch?: number) => {
       if (typeof api?.hostCapabilities?.status !== 'function') return;
+      const epoch = expectedEpoch ?? capSessionEpochRef.current;
+      if (!isCapSessionCurrent(targetHostId, epoch)) return;
+      const pollSeq = ++capPollSeqRef.current;
       if (capPollTimerRef.current != null) {
         window.clearTimeout(capPollTimerRef.current);
+        capPollTimerRef.current = null;
       }
       const tick = async () => {
+        if (!isCapSessionCurrent(targetHostId, epoch) || capPollSeqRef.current !== pollSeq) {
+          return;
+        }
         try {
           const st = await api.hostCapabilities.status(targetHostId);
+          if (!isCapSessionCurrent(targetHostId, epoch) || capPollSeqRef.current !== pollSeq) {
+            return;
+          }
           const terminal =
             st.console_status === 'SUCCESS' ||
             st.console_status === 'FAILED' ||
@@ -370,18 +442,27 @@ export function HostDetailDrawer({
                   ? '能力任务已取消'
                   : `能力任务结束：${st.console_status || st.status}`,
             );
-            await loadCapabilities(targetHostId);
+            await loadCapabilities(targetHostId, epoch);
+            if (!isCapSessionCurrent(targetHostId, epoch) || capPollSeqRef.current !== pollSeq) {
+              return;
+            }
             onCapabilitiesUpdated?.(targetHostId);
             return;
           }
         } catch {
+          if (!isCapSessionCurrent(targetHostId, epoch) || capPollSeqRef.current !== pollSeq) {
+            return;
+          }
           /* continue polling */
+        }
+        if (!isCapSessionCurrent(targetHostId, epoch) || capPollSeqRef.current !== pollSeq) {
+          return;
         }
         capPollTimerRef.current = window.setTimeout(() => void tick(), 1500);
       };
       capPollTimerRef.current = window.setTimeout(() => void tick(), 1500);
     },
-    [loadCapabilities, onCapabilitiesUpdated],
+    [isCapSessionCurrent, loadCapabilities, onCapabilitiesUpdated],
   );
 
   const openPolicyEditor = (cap: HostCapabilityStatus) => {
@@ -395,47 +476,61 @@ export function HostDetailDrawer({
 
   const handleSavePolicy = async (capId: string) => {
     if (!host || typeof api?.hostCapabilities?.updatePolicy !== 'function') return;
+    const targetHostId = host.id;
+    const savedTargetState = editTargetState;
+    const payload: HostCapabilityPolicyPutPayload = { target_state: savedTargetState };
+    if (capId === 'usb_net') {
+      const parsedPorts = editUsbPorts
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const parsedMax = Number.parseInt(editMaxDevices, 10);
+      if (savedTargetState === 'enabled') {
+        if (parsedPorts.length === 0) {
+          setPolicyError('启用 usb_net 时必须填写至少一个允许的 USB 端口（如 1-1.2）');
+          return;
+        }
+        if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 32) {
+          setPolicyError('usbnet_max_devices 必须为 1–32 之间的整数');
+          return;
+        }
+      }
+      if (parsedPorts.length > 0 || savedTargetState === 'enabled') {
+        payload.allowed_usb_ports = parsedPorts;
+      }
+      if (Number.isFinite(parsedMax) && parsedMax >= 1 && parsedMax <= 32) {
+        payload.usbnet_max_devices = parsedMax;
+      }
+      if (editEgresses.length > 0) {
+        payload.allowed_egresses = editEgresses;
+      }
+    }
+
+    const epoch = capSessionEpochRef.current;
+    const saveSeq = ++policySaveSeqRef.current;
     setPolicySaving(true);
     setPolicyError(null);
     try {
-      const payload: HostCapabilityPolicyPutPayload = { target_state: editTargetState };
-      if (capId === 'usb_net') {
-        const parsedPorts = editUsbPorts
-          .split(/[\s,]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const parsedMax = Number.parseInt(editMaxDevices, 10);
-        if (editTargetState === 'enabled') {
-          if (parsedPorts.length === 0) {
-            setPolicyError('启用 usb_net 时必须填写至少一个允许的 USB 端口（如 1-1.2）');
-            setPolicySaving(false);
-            return;
-          }
-          if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 32) {
-            setPolicyError('usbnet_max_devices 必须为 1–32 之间的整数');
-            setPolicySaving(false);
-            return;
-          }
-        }
-        if (parsedPorts.length > 0 || editTargetState === 'enabled') {
-          payload.allowed_usb_ports = parsedPorts;
-        }
-        if (Number.isFinite(parsedMax) && parsedMax >= 1 && parsedMax <= 32) {
-          payload.usbnet_max_devices = parsedMax;
-        }
-        if (editEgresses.length > 0) {
-          payload.allowed_egresses = editEgresses;
-        }
+      await api.hostCapabilities.updatePolicy(targetHostId, capId, payload);
+      if (!isCapSessionCurrent(targetHostId, epoch) || policySaveSeqRef.current !== saveSeq) {
+        return;
       }
-      await api.hostCapabilities.updatePolicy(host.id, capId, payload);
       setEditingCapId(null);
-      setCapActionMessage(`已保存 ${capId} 策略（${TARGET_STATE_LABELS[editTargetState]}）`);
-      await loadCapabilities(host.id);
-      onCapabilitiesUpdated?.(host.id);
+      setCapActionMessage(`已保存 ${capId} 策略（${TARGET_STATE_LABELS[savedTargetState]}）`);
+      await loadCapabilities(targetHostId, epoch);
+      if (!isCapSessionCurrent(targetHostId, epoch) || policySaveSeqRef.current !== saveSeq) {
+        return;
+      }
+      onCapabilitiesUpdated?.(targetHostId);
     } catch (err) {
+      if (!isCapSessionCurrent(targetHostId, epoch) || policySaveSeqRef.current !== saveSeq) {
+        return;
+      }
       setPolicyError(toApiError(err).message || '保存策略失败');
     } finally {
-      setPolicySaving(false);
+      if (isCapSessionCurrent(targetHostId, epoch) && policySaveSeqRef.current === saveSeq) {
+        setPolicySaving(false);
+      }
     }
   };
 
@@ -443,19 +538,31 @@ export function HostDetailDrawer({
     if (!host || capSelected.length === 0 || typeof api?.hostCapabilities?.converge !== 'function') {
       return;
     }
+    const targetHostId = host.id;
+    const selectedCaps = [...capSelected];
+    const epoch = capSessionEpochRef.current;
+    const dryRunSeq = ++dryRunSeqRef.current;
     setDryRunLoading(true);
     setCapError(null);
     setCapActionMessage(null);
     try {
-      const res = await api.hostCapabilities.converge(host.id, {
-        capabilities: capSelected,
+      const res = await api.hostCapabilities.converge(targetHostId, {
+        capabilities: selectedCaps,
         dry_run: true,
       });
+      if (!isCapSessionCurrent(targetHostId, epoch) || dryRunSeqRef.current !== dryRunSeq) {
+        return;
+      }
       setDryRunResult(res);
     } catch (err) {
+      if (!isCapSessionCurrent(targetHostId, epoch) || dryRunSeqRef.current !== dryRunSeq) {
+        return;
+      }
       setCapError(toApiError(err).message || '预检失败');
     } finally {
-      setDryRunLoading(false);
+      if (isCapSessionCurrent(targetHostId, epoch) && dryRunSeqRef.current === dryRunSeq) {
+        setDryRunLoading(false);
+      }
     }
   };
 
@@ -463,59 +570,88 @@ export function HostDetailDrawer({
     if (!host || capSelected.length === 0 || typeof api?.hostCapabilities?.converge !== 'function') {
       return;
     }
+    const targetHostId = host.id;
+    const selectedCaps = [...capSelected];
+    const epoch = capSessionEpochRef.current;
+    const convergeSeq = ++convergeSeqRef.current;
+    dryRunSeqRef.current += 1;
+    setDryRunLoading(false);
     setConvergeLoading(true);
     setCapError(null);
     setCapActionMessage(null);
     setDryRunResult(null);
     try {
-      const res = await api.hostCapabilities.converge(host.id, {
-        capabilities: capSelected,
+      const res = await api.hostCapabilities.converge(targetHostId, {
+        capabilities: selectedCaps,
       });
+      if (!isCapSessionCurrent(targetHostId, epoch) || convergeSeqRef.current !== convergeSeq) {
+        return;
+      }
       if (res.console_run_id) {
         setActiveCapConsoleId(res.console_run_id);
         setCapActionMessage(`已启动能力收敛（RunConsole ${res.console_run_id}）`);
-        pollCapabilityRunUntilTerminal(host.id, res.console_run_id);
+        pollCapabilityRunUntilTerminal(targetHostId, res.console_run_id, epoch);
       } else {
         setCapActionMessage(
           res.converged
             ? '目标能力已就绪或按策略禁用（no-op）'
             : `能力状态：${res.capability_status}`,
         );
-        await loadCapabilities(host.id);
-        onCapabilitiesUpdated?.(host.id);
+        await loadCapabilities(targetHostId, epoch);
+        if (!isCapSessionCurrent(targetHostId, epoch) || convergeSeqRef.current !== convergeSeq) {
+          return;
+        }
+        onCapabilitiesUpdated?.(targetHostId);
       }
     } catch (err) {
+      if (!isCapSessionCurrent(targetHostId, epoch) || convergeSeqRef.current !== convergeSeq) {
+        return;
+      }
       const ax = err as { response?: { status?: number; data?: { detail?: { console_run_id?: string } } } };
       const existingCid = ax?.response?.status === 409 ? ax?.response?.data?.detail?.console_run_id : null;
       if (existingCid) {
         setActiveCapConsoleId(existingCid);
-        pollCapabilityRunUntilTerminal(host.id, existingCid);
+        pollCapabilityRunUntilTerminal(targetHostId, existingCid, epoch);
       } else {
         setCapError(toApiError(err).message || '触发能力收敛失败');
       }
     } finally {
-      setConvergeLoading(false);
+      if (isCapSessionCurrent(targetHostId, epoch) && convergeSeqRef.current === convergeSeq) {
+        setConvergeLoading(false);
+      }
     }
   };
 
   const handleConfirmRollback = async (capId: string) => {
     if (!host || typeof api?.hostCapabilities?.rollback !== 'function') return;
+    const targetHostId = host.id;
+    const trimmedReason = rollbackReason.trim();
+    const epoch = capSessionEpochRef.current;
+    const rollbackSeq = ++rollbackSeqRef.current;
     setRollbackLoading(true);
     setCapError(null);
     setCapActionMessage(null);
     try {
-      const res = await api.hostCapabilities.rollback(host.id, capId, {
-        reason: rollbackReason.trim() || undefined,
+      const res = await api.hostCapabilities.rollback(targetHostId, capId, {
+        reason: trimmedReason || undefined,
       });
+      if (!isCapSessionCurrent(targetHostId, epoch) || rollbackSeqRef.current !== rollbackSeq) {
+        return;
+      }
       setRollbackCapId(null);
       setRollbackReason('');
       setActiveCapConsoleId(res.console_run_id);
       setCapActionMessage(`已启动 ${capId} 受控回退（仅回退远端配置，不改写 DB 策略 target_state）`);
-      pollCapabilityRunUntilTerminal(host.id, res.console_run_id);
+      pollCapabilityRunUntilTerminal(targetHostId, res.console_run_id, epoch);
     } catch (err) {
+      if (!isCapSessionCurrent(targetHostId, epoch) || rollbackSeqRef.current !== rollbackSeq) {
+        return;
+      }
       setCapError(toApiError(err).message || '触发受控回退失败');
     } finally {
-      setRollbackLoading(false);
+      if (isCapSessionCurrent(targetHostId, epoch) && rollbackSeqRef.current === rollbackSeq) {
+        setRollbackLoading(false);
+      }
     }
   };
 
@@ -1789,12 +1925,19 @@ export function HostDetailDrawer({
                     <span className="font-mono">RunConsole: {activeCapConsoleId}</span>
                   </div>
                   <LiveConsole
+                    key={`${host.id}:${activeCapConsoleId}`}
                     consoleRunId={activeCapConsoleId}
                     height="220px"
                     onStatusChange={(st) => {
+                      const targetHostId = host.id;
+                      const epoch = capSessionEpochRef.current;
+                      if (!isCapSessionCurrent(targetHostId, epoch)) return;
                       if (st === 'SUCCESS' || st === 'FAILED' || st === 'CANCELED') {
-                        void loadCapabilities(host.id);
-                        onCapabilitiesUpdated?.(host.id);
+                        void loadCapabilities(targetHostId, epoch).then(() => {
+                          if (isCapSessionCurrent(targetHostId, epoch)) {
+                            onCapabilitiesUpdated?.(targetHostId);
+                          }
+                        });
                       }
                     }}
                   />

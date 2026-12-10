@@ -239,6 +239,38 @@ def _wait_direct_capability_console(
     return "TIMEOUT"
 
 
+def _await_and_derive_direct_capability_status(
+    db: Any,
+    host_cls: Any,
+    host: Any,
+    *,
+    run_id: str,
+    initial_outcomes: dict[str, Any] | None,
+    timeout_sec: float,
+    poll_interval: float,
+    row: dict[str, Any],
+) -> tuple[str, dict[str, dict[str, Any]], Any]:
+    """Wait for an active direct RunConsole and derive final capability status/outcomes."""
+    cs = _wait_direct_capability_console(
+        host.id,
+        run_id,
+        timeout_sec=timeout_sec,
+        poll_interval=poll_interval,
+    )
+    db.expire_all()
+    refreshed_host = db.get(host_cls, host.id) or host
+    if cs == "TIMEOUT":
+        row["capability_error"] = f"capability RunConsole {run_id} timed out"
+        return "partial_failed", dict(initial_outcomes or {}), refreshed_host
+    matrix = hc_svc.get_host_capability_matrix(db, refreshed_host)
+    cap_status, cap_outcomes = _derive_capability_status_from_matrix(
+        matrix,
+        console_status=cs,
+        initial_outcomes=initial_outcomes,
+    )
+    return cap_status, cap_outcomes, refreshed_host
+
+
 def _apply_blocked_outcomes(
     base_outcomes: dict[str, dict[str, Any]],
     targets: list[str],
@@ -298,6 +330,9 @@ def _summarize_and_exit(
     pending_verify = sum(
         1 for r in results if r.get("capability_status") == "pending_verify"
     )
+    in_progress = sum(
+        1 for r in results if r.get("capability_status") == "in_progress"
+    )
 
     summary_parts = [
         f"SUMMARY ok={ok}",
@@ -314,7 +349,7 @@ def _summarize_and_exit(
 
     for row in results:
         cap_status = row.get("capability_status")
-        if cap_status in ("partial_failed", "blocked", "pending_verify"):
+        if cap_status in ("partial_failed", "blocked", "pending_verify", "in_progress"):
             detail = _format_capability_issue_detail(row)
             run_id = row.get("capability_console_run_id") or "-"
             print(
@@ -326,7 +361,7 @@ def _summarize_and_exit(
     if fail > 0:
         return 1
     if not ignore_capabilities:
-        if partial_failed > 0 or blocked > 0:
+        if partial_failed > 0 or blocked > 0 or in_progress > 0:
             return 1
         if pending_verify > 0 and not allow_pending_verify:
             return 1
@@ -441,21 +476,39 @@ def _hot_update_direct(
                     continue
 
                 assert cap_plan is not None
-                cap_status = cap_plan.capability_status
+                cap_console_run_id: str | None = None
+                target_host = host
+                if cap_plan.capability_status == "in_progress" and cap_plan.active_console_run_id:
+                    cap_console_run_id = cap_plan.active_console_run_id
+                    print(
+                        f"  WAIT {host.hostname} capability_console_run_id={cap_console_run_id} "
+                        f"(initial capability_status={cap_plan.capability_status})"
+                    )
+                    cap_status, cap_outcomes, target_host = _await_and_derive_direct_capability_status(
+                        db,
+                        Host,
+                        host,
+                        run_id=cap_console_run_id,
+                        initial_outcomes=cap_plan.capability_outcomes,
+                        timeout_sec=capability_timeout,
+                        poll_interval=capability_poll_interval,
+                        row=row,
+                    )
+                else:
+                    cap_status = cap_plan.capability_status
+                    cap_outcomes = cap_plan.capability_outcomes
                 overall_converged = cap_status in ("converged", "disabled_by_policy")
                 finalize_hot_update_outcome(
                     db,
-                    host,
+                    target_host,
                     {**plan.no_op_result, "converged": overall_converged},
                     entry="batch_direct",
                 )
                 row["ok"] = True
                 row["code_status"] = "matched"
                 row["capability_status"] = cap_status
-                row["capability_console_run_id"] = (
-                    cap_plan.active_console_run_id if cap_status == "in_progress" else None
-                )
-                row["capability_outcomes"] = cap_plan.capability_outcomes
+                row["capability_console_run_id"] = cap_console_run_id
+                row["capability_outcomes"] = cap_outcomes
                 row["converged"] = overall_converged
                 print(
                     f"  {'CONVERGED' if overall_converged else 'PARTIAL'} "
@@ -662,8 +715,27 @@ def _hot_update_direct(
                     cap_outcomes: dict[str, dict[str, Any]] = {}
                 elif not needs_cap_converge:
                     assert cap_plan is not None
-                    cap_status = cap_plan.capability_status
-                    cap_outcomes = cap_plan.capability_outcomes
+                    if cap_plan.capability_status == "in_progress" and cap_plan.active_console_run_id:
+                        cap_console_run_id = cap_plan.active_console_run_id
+                        print(
+                            f"  WAIT {host.hostname} capability_console_run_id={cap_console_run_id} "
+                            f"(initial capability_status={cap_plan.capability_status})"
+                        )
+                        cap_status, cap_outcomes, _refreshed = (
+                            _await_and_derive_direct_capability_status(
+                                db,
+                                Host,
+                                host,
+                                run_id=cap_console_run_id,
+                                initial_outcomes=cap_plan.capability_outcomes,
+                                timeout_sec=capability_timeout,
+                                poll_interval=capability_poll_interval,
+                                row=row,
+                            )
+                        )
+                    else:
+                        cap_status = cap_plan.capability_status
+                        cap_outcomes = cap_plan.capability_outcomes
                 else:
                     assert cap_plan is not None
                     creds_ok, missing_items, _st, creds_msg = hc_svc.check_management_credentials(host)
@@ -686,27 +758,18 @@ def _hot_update_direct(
                         if started.get("ok"):
                             handoff_to_runconsole = True
                             cap_console_run_id = started["console_run_id"]
-                            cs = _wait_direct_capability_console(
-                                host.id,
-                                cap_console_run_id,
-                                timeout_sec=capability_timeout,
-                                poll_interval=capability_poll_interval,
-                            )
-                            db.expire_all()
-                            refreshed_host = db.get(Host, host.id) or host
-                            if cs == "TIMEOUT":
-                                cap_status = "partial_failed"
-                                cap_outcomes = cap_plan.capability_outcomes
-                                row["capability_error"] = (
-                                    f"capability RunConsole {cap_console_run_id} timed out"
-                                )
-                            else:
-                                matrix = hc_svc.get_host_capability_matrix(db, refreshed_host)
-                                cap_status, cap_outcomes = _derive_capability_status_from_matrix(
-                                    matrix,
-                                    console_status=cs,
+                            cap_status, cap_outcomes, _refreshed = (
+                                _await_and_derive_direct_capability_status(
+                                    db,
+                                    Host,
+                                    host,
+                                    run_id=cap_console_run_id,
                                     initial_outcomes=cap_plan.capability_outcomes,
+                                    timeout_sec=capability_timeout,
+                                    poll_interval=capability_poll_interval,
+                                    row=row,
                                 )
+                            )
                         elif started.get("code") in (
                             "MISSING_MANAGEMENT_CREDS",
                             "MISSING_POLICY",
