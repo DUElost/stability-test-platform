@@ -17,6 +17,13 @@ export interface ProjectLogProfileBannerProps {
   compact?: boolean;
 }
 
+function formatEffectiveProfileValue(value: unknown): string {
+  if (Array.isArray(value)) return value.join(',');
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (value == null) return 'null';
+  return String(value);
+}
+
 export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLogProfileBannerProps) {
   if (!profile || profile.status === 'not_applicable') return null;
 
@@ -69,11 +76,28 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
       </div>
 
       {isApplied ? (
-        <p className={cn('mt-1 text-[11px]', TEXT.subtitle)}>
-          {isDeviceDerived ? '通用方案按设备归属自动推导 · ' : ''}
-          生效键：{effectiveKeys.length > 0 ? effectiveKeys.join(', ') : '无'}
-          {evaluatedIds.length > 0 ? ` · 校验设备 ${evaluatedIds.length} 台` : ''}
-        </p>
+        <div className="mt-1 space-y-1">
+          <p className={cn('text-[11px]', TEXT.subtitle)}>
+            {isDeviceDerived ? '通用方案按设备归属自动推导 · ' : ''}
+            生效键：{effectiveKeys.length > 0 ? effectiveKeys.join(', ') : '无'}
+            {evaluatedIds.length > 0 ? ` · 校验设备 ${evaluatedIds.length} 台` : ''}
+          </p>
+          {!compact && effectiveKeys.length > 0 ? (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              data-testid="project-log-profile-effective-kv"
+            >
+              {effectiveKeys.map((key) => (
+                <span
+                  key={key}
+                  className="rounded border border-info/30 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground"
+                >
+                  {key}={formatEffectiveProfileValue(profile.effective_profile[key])}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {profile.status === 'pending_devices' ? (
@@ -89,7 +113,9 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
               已安全回退为脚本默认与步骤覆写，不应用 {profile.project_key} 日志预设：
               {mismatch ? (
                 <>
-                  {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
+                  {mismatch.unmapped_count > 0
+                    ? ` 未映射设备 ${mismatch.unmapped_count} 台${mismatch.other_project_keys.length === 0 ? '（无可用项目预设）' : ''}`
+                    : ''}
                   {mismatch.other_project_device_count > 0
                     ? ` 归属其他项目设备 ${mismatch.other_project_device_count} 台（${mismatch.other_project_keys.join(', ') || '未知'}）`
                     : ''}
@@ -101,7 +127,9 @@ export function ProjectLogProfileBanner({ profile, compact = false }: ProjectLog
               通用方案目标设备未唯一归属同一项目，已安全回退为脚本默认与步骤覆写：
               {mismatch ? (
                 <>
-                  {mismatch.unmapped_count > 0 ? ` 未映射设备 ${mismatch.unmapped_count} 台` : ''}
+                  {mismatch.unmapped_count > 0
+                    ? ` 未映射设备 ${mismatch.unmapped_count} 台${mismatch.other_project_keys.length === 0 ? '（无可用项目预设）' : ''}`
+                    : ''}
                   {mismatch.other_project_keys.length > 1
                     ? ` 涉及多个项目（${mismatch.other_project_keys.join(', ')}，共 ${mismatch.other_project_device_count} 台）`
                     : mismatch.other_project_keys.length === 1

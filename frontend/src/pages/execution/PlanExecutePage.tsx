@@ -15,7 +15,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useToast } from '@/hooks/useToast';
 import { usePagination } from '@/hooks/usePagination';
 import { api, ApiError, fetchAllDevices, fetchAllHosts, fetchAllPlans, type HostActiveJob, type PlanRunPreview } from '@/utils/api';
-import { deviceKeys, hostKeys, jobKeys, planKeys, planRunKeys } from '@/utils/api/queryKeys';
+import { deviceKeys, hostKeys, jobKeys, planKeys, planRunKeys, projectKeys } from '@/utils/api/queryKeys';
 import { Smartphone, ExternalLink, RefreshCw, Trash2, ChevronLeft } from 'lucide-react';
 import { PageContainer, PageHeader } from '@/components/layout';
 import { ALERT_BANNER, TEXT } from '@/design-system/tokens';
@@ -57,6 +57,7 @@ import {
   formatSerialsClipboard,
 } from '@/components/execution/plan-execute/planExecuteExport';
 import {
+  UNMAPPED_PROJECT_FILTER,
   buildActiveFilterChips,
   clearActiveFilterChip,
   hasFilterQueryParams,
@@ -65,6 +66,10 @@ import {
   writeFilterParamsToSearch,
   type ActiveFilterChipId,
 } from '@/components/execution/plan-execute/planExecuteFilters';
+import {
+  GENERIC_PROJECT_FILTER,
+  summarizeSelectionProjectAttribution,
+} from '@/components/execution/plan-execute/planExecutePlanOptions';
 import {
   shouldHandleEnterPrimary,
   shouldHandleEscapePhaseBack,
@@ -112,22 +117,38 @@ export default function PlanExecutePage() {
   const selectAllFilteredRef = useRef<() => void>(() => {});
   const primaryDisabledRef = useRef(false);
 
-  const urlPlanId = searchParams.get('plan') ? Number(searchParams.get('plan')) : null;
+  const rawPlanParam = searchParams.get('plan');
+  const parsedUrlPlanId = rawPlanParam ? Number(rawPlanParam) : Number.NaN;
+  const urlPlanId = Number.isInteger(parsedUrlPlanId) && parsedUrlPlanId > 0 ? parsedUrlPlanId : null;
+  const urlSpecialtyParam = (searchParams.get('specialty') || '').trim() || null;
+  const urlProjectParam = (searchParams.get('project') || '').trim() || null;
+  // 复跑/设备页批量预填（?devices=1,2,3）：只消费一次（lazy initializer 等价于旧 ref 模式）
+  const [prefillDevices, setPrefillDevices] = useState<string | null>(
+    () => searchParams.get('devices'),
+  );
+  // B19 W2-U4 (R1)：无 ?plan= 入口传入的关机 VBUS 候选设备暂存，选中 VBUS 方案时自动承接；
+  // 选中普通方案并进入选机时按不可用清理，不放宽普通方案离线准入。
+  const [pendingVbusPrefillIds, setPendingVbusPrefillIds] = useState<number[]>([]);
+  const hasUrlDevices = prefillDevices != null;
+  const hasUrlContext =
+    urlPlanId != null || urlSpecialtyParam != null || urlProjectParam != null || hasUrlDevices;
+
   const [selectedPlanId, setSelectedPlanId] = useState<number | null>(
-    // 规则：?plan= 与草稿不一致时以 URL 为准；设备集仍由草稿恢复
-    urlPlanId ?? initialDraft?.planId ?? null,
+    // 规则：URL 显式带 ?plan= 时以 URL 为准；若带入 ?project=/?specialty=/?devices= 上下文则不回填陈旧草稿 Plan
+    urlPlanId ?? (hasUrlContext ? null : initialDraft?.planId ?? null),
   );
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<Set<number>>(new Set());
   const [phase, setPhase] = useState<ExecutePhase>('plan');
   const [nodeSearch, setNodeSearch] = useState('');
   const [planSearch, setPlanSearch] = useState('');
-  // 复跑预填（?devices=1,2,3，来自 PlanRun 详情「复跑」）：只消费一次（lazy initializer 等价于旧 ref 模式）
-  const [prefillDevices, setPrefillDevices] = useState<string | null>(
-    () => searchParams.get('devices'),
+  const [planSpecialtyFilter, setPlanSpecialtyFilter] = useState<string>(
+    () => urlSpecialtyParam ?? 'all',
+  );
+  const [planProjectFilter, setPlanProjectFilter] = useState<string>(() =>
+    urlProjectParam && urlProjectParam !== UNMAPPED_PROJECT_FILTER ? urlProjectParam : 'all',
   );
 
   // 恢复优先级：URL 筛选参数 >（?devices= 时默认空筛选）> 草稿
-  const hasUrlDevices = prefillDevices != null;
   const hasUrlFilters = hasFilterQueryParams(searchParams);
   const urlFilterState = parsePlanExecuteFilterParams(searchParams);
   const [view, setView] = useState<DeviceViewMode>(() => (
@@ -140,6 +161,15 @@ export default function PlanExecutePage() {
   ));
   const [deviceFilter, setDeviceFilter] = useState(() => (
     hasUrlFilters ? urlFilterState.q : (hasUrlDevices ? '' : initialDraft?.deviceFilter ?? '')
+  ));
+  const [deviceProjectFilter, setDeviceProjectFilter] = useState(() => (
+    urlProjectParam && urlProjectParam !== GENERIC_PROJECT_FILTER
+      ? urlProjectParam
+      : hasUrlFilters
+        ? urlFilterState.project ?? 'all'
+        : hasUrlDevices
+          ? 'all'
+          : initialDraft?.deviceProjectFilter ?? 'all'
   ));
   const [deviceVersionFilter, setDeviceVersionFilter] = useState(() => (
     hasUrlFilters ? urlFilterState.version : (hasUrlDevices ? 'all' : initialDraft?.deviceVersionFilter ?? 'all')
@@ -164,6 +194,26 @@ export default function PlanExecutePage() {
     return parseTableSortParam(initialDraft?.tableSort ?? null);
   });
 
+  const handlePlanProjectFilterChange = (next: string) => {
+    setPlanProjectFilter(next);
+    if (next === 'all' || next === GENERIC_PROJECT_FILTER) {
+      setDeviceProjectFilter('all');
+    } else {
+      setDeviceProjectFilter(next);
+    }
+  };
+
+  const handleDeviceProjectFilterChange = (next: string) => {
+    setDeviceProjectFilter(next);
+    if (next === 'all') {
+      if (planProjectFilter !== GENERIC_PROJECT_FILTER) {
+        setPlanProjectFilter('all');
+      }
+    } else if (next !== UNMAPPED_PROJECT_FILTER) {
+      setPlanProjectFilter(next);
+    }
+  };
+
   const draftSnapshot = useMemo<PlanExecuteDraftV2>(() => ({
     planId: selectedPlanId,
     deviceIds: Array.from(selectedDeviceIds),
@@ -174,6 +224,7 @@ export default function PlanExecutePage() {
     deviceHostFilter,
     deviceModelFilter,
     deviceProductFilter,
+    deviceProjectFilter,
     deviceTagFilter,
     readyOnly,
     tableSort: formatTableSortParam(tableSort),
@@ -187,6 +238,7 @@ export default function PlanExecutePage() {
     deviceHostFilter,
     deviceModelFilter,
     deviceProductFilter,
+    deviceProjectFilter,
     deviceTagFilter,
     readyOnly,
     tableSort,
@@ -234,6 +286,18 @@ export default function PlanExecutePage() {
     queryFn: () => fetchAllPlans(),
   });
 
+  // W2-U4：专项与项目字典（非阻塞辅助筛选数据源）
+  const { data: specialties = [] } = useQuery({
+    queryKey: ['specialties'],
+    queryFn: () => api.plans.listSpecialties(),
+    staleTime: 300_000,
+  });
+  const { data: activeProjects = [] } = useQuery({
+    queryKey: projectKeys.active(),
+    queryFn: () => api.projects.listActive(),
+    staleTime: 60_000,
+  });
+
   const { data: hostsList, isError: hostsError, refetch: refetchHosts } = useQuery({
     // #2053：就绪度里的 `retired_at` 门禁必须**拿得到**退役主机——默认的
     // fetchAllHosts(false) 会被后端过滤，hostMap 里查不到该设备，
@@ -248,6 +312,12 @@ export default function PlanExecutePage() {
   });
 
   const selectedPlan = plans?.find(p => p.id === selectedPlanId);
+  const selectedPlanSpecialtyLabel = useMemo(() => {
+    const key = selectedPlan?.specialty_key;
+    if (!key) return null;
+    const matched = specialties.find((s) => s.key.toLowerCase() === key.toLowerCase());
+    return matched?.display_name ?? key;
+  }, [selectedPlan?.specialty_key, specialties]);
   const executableStepCount =
     selectedPlan?.steps?.filter((step) => step.enabled !== false).length ?? 0;
   const networkRequirements = useMemo(
@@ -411,6 +481,23 @@ export default function PlanExecutePage() {
     () => allDevices.filter((device: DeviceSummary) => selectedDeviceIds.has(device.id)),
     [allDevices, selectedDeviceIds],
   );
+  const selectionAttribution = useMemo(
+    () => summarizeSelectionProjectAttribution(selectedDevices, selectedPlan?.project_key),
+    [selectedDevices, selectedPlan?.project_key],
+  );
+  const projectOptions = useMemo(() => {
+    const keys = new Set<string>();
+    for (const p of activeProjects) {
+      if (p.project_key) keys.add(p.project_key);
+    }
+    for (const p of plans ?? []) {
+      if (p.project_key) keys.add(p.project_key);
+    }
+    for (const d of allDevices) {
+      if (d.project_key) keys.add(d.project_key);
+    }
+    return Array.from(keys).sort();
+  }, [activeProjects, plans, allDevices]);
   const hostMap = useMemo(() => new Map((hostsList ?? []).map(host => [String(host.id), host])), [hostsList]);
 
   const devicesInHostScope = useMemo(
@@ -534,7 +621,11 @@ export default function PlanExecutePage() {
         )
         .filter(
           (d: DeviceSummary) =>
-            (deviceVersionFilter === 'all' || d.build_display_id === deviceVersionFilter)
+            (deviceProjectFilter === 'all'
+              || (deviceProjectFilter === UNMAPPED_PROJECT_FILTER
+                ? !d.project_key
+                : d.project_key === deviceProjectFilter))
+            && (deviceVersionFilter === 'all' || d.build_display_id === deviceVersionFilter)
             && (deviceHostFilter === 'all' || String(d.host_id ?? 'unassigned') === deviceHostFilter)
             && (deviceModelFilter === 'all' || d.model === deviceModelFilter)
             && (deviceProductFilter === 'all' || d.product === deviceProductFilter)
@@ -543,6 +634,7 @@ export default function PlanExecutePage() {
     [
       allDevices,
       filterKeyword,
+      deviceProjectFilter,
       deviceVersionFilter,
       deviceHostFilter,
       deviceModelFilter,
@@ -586,15 +678,15 @@ export default function PlanExecutePage() {
   }, [filteredDevices.length, devicePageSize, devicePage, goToDevicePage, setDeviceTotal]);
 
   // React 官方"adjust state when prop changes"模式：devicePageResetKey 为稳定字符串
-  // 比较（6 个筛选条件序列化），筛选变化时受控回到第 1 页；无引用比较问题。
-  const devicePageResetKey = JSON.stringify([deviceFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly]);
+  // 比较（7 个筛选条件序列化），筛选变化时受控回到第 1 页；无引用比较问题。
+  const devicePageResetKey = JSON.stringify([deviceFilter, deviceProjectFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly]);
   const [prevDevicePageResetKey, setPrevDevicePageResetKey] = useState(devicePageResetKey);
   if (prevDevicePageResetKey !== devicePageResetKey) {
     setPrevDevicePageResetKey(devicePageResetKey);
     goToDevicePage(1);
   }
 
-  useEffect(() => { lastClickedDeviceIdRef.current = null; }, [deviceFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly]);
+  useEffect(() => { lastClickedDeviceIdRef.current = null; }, [deviceFilter, deviceProjectFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- 设备集剪枝 + 用户提示，需在 effect 中做
@@ -644,19 +736,50 @@ export default function PlanExecutePage() {
         raw.split(',').map(Number).filter(n => Number.isInteger(n) && n > 0),
       )];
       if (wantedIds.length === 0) return;
-      const restored = restoreIds(
-        wantedIds,
-        (count, shown, more) => `上次执行的样机中 ${count} 台本次不可用：${shown}${more ? ' 等' : ''}`,
-      );
+
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      // B19 W2-U4 (R1)：若入口未带 ?plan=，暂留合法关机 VBUS 候选至用户选完方案再裁决
+      const vbusEligibleIds = !selectedPlan
+        ? new Set(
+            markVbusSelectable(devicesResp ?? [], true)
+              .filter(isSchedulable)
+              .map((d) => d.id),
+          )
+        : new Set<number>();
+
+      const restored: number[] = [];
+      const deferredVbus: number[] = [];
+      const lost: string[] = [];
+      for (const id of wantedIds) {
+        const device = byId.get(id);
+        if (device && isSchedulable(device)) {
+          restored.push(id);
+        } else if (!selectedPlan && device && vbusEligibleIds.has(id)) {
+          deferredVbus.push(id);
+        } else {
+          lost.push(device?.serial ?? `#${id}`);
+        }
+      }
+
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台本次不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+      if (deferredVbus.length > 0) {
+        setPendingVbusPrefillIds(deferredVbus);
+      }
       if (restored.length === 0) return;
       setSelectedDeviceIds(new Set(restored));
       if (selectedPlan && executableStepCount > 0) setPhase('select');
       return;
     }
 
-    // 草稿恢复
+    // 草稿恢复（带入 ?project=/?specialty= 上下文且无 ?plan= 时跳过陈旧草稿恢复）
     if (draftConsumedRef.current) return;
     draftConsumedRef.current = true;
+    if (urlPlanId == null && (urlProjectParam != null || urlSpecialtyParam != null)) return;
     const draft = initialDraft;
     if (!draft) return;
     const restored = restoreIds(
@@ -680,11 +803,61 @@ export default function PlanExecutePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [devLoading, plansLoading, allDevices, selectedPlan, executableStepCount, toast, initialDraft, draftConsumedRef, searchParams]);
 
-  // 筛选 / 视图写入 URL（replace，保留 plan/devices）；与草稿并行
+  // B19 W2-U4 (R1)：延迟承接无 ?plan= 入口带入的合法 VBUS 关机候选设备
+  useEffect(() => {
+    if (pendingVbusPrefillIds.length === 0 || devLoading || plansLoading) return;
+    if (selectedPlan && vbusFlashPlan) {
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      const accepted: number[] = [];
+      const lost: string[] = [];
+      for (const id of pendingVbusPrefillIds) {
+        const device = byId.get(id);
+        if (device && isSchedulable(device)) accepted.push(id);
+        else lost.push(device?.serial ?? `#${id}`);
+      }
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 一次性承接 VBUS 延迟预填，消费后清空
+      setPendingVbusPrefillIds([]);
+      if (accepted.length > 0) {
+        setSelectedDeviceIds((prev) => {
+          const next = new Set(prev);
+          for (const id of accepted) next.add(id);
+          return next;
+        });
+      }
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台本次不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+      return;
+    }
+    if (phase !== 'plan') {
+      // 普通方案离开选方案步骤后，关机设备按不可用处理并清空暂存（严禁放宽普通方案离线准入）
+      const byId = new Map(allDevices.map((device: DeviceSummary) => [device.id, device]));
+      const lost = pendingVbusPrefillIds.map((id) => byId.get(id)?.serial ?? `#${id}`);
+      setPendingVbusPrefillIds([]);
+      if (lost.length > 0) {
+        const shown = lost.slice(0, 5).join('、');
+        toast.info(
+          `上次执行的样机中 ${lost.length} 台为关机状态，非 VBUS 方案不可用：${shown}${lost.length > 5 ? ' 等' : ''}`,
+        );
+      }
+    }
+  }, [pendingVbusPrefillIds, devLoading, plansLoading, selectedPlan, vbusFlashPlan, phase, allDevices, toast]);
+
+  // 筛选 / 视图 / 上下文写入 URL（replace，保留 plan/devices）；与草稿并行
   useEffect(() => {
     setSearchParams((prev) => {
+      const urlProject =
+        deviceProjectFilter && deviceProjectFilter !== 'all'
+          ? deviceProjectFilter
+          : planProjectFilter === GENERIC_PROJECT_FILTER
+            ? GENERIC_PROJECT_FILTER
+            : 'all';
       const next = writeFilterParamsToSearch(prev, {
         q: deviceFilter,
+        project: urlProject,
         version: deviceVersionFilter,
         model: deviceModelFilter,
         product: deviceProductFilter,
@@ -693,12 +866,17 @@ export default function PlanExecutePage() {
         readyOnly,
         view,
       });
+      if (planSpecialtyFilter && planSpecialtyFilter !== 'all') {
+        next.set('specialty', planSpecialtyFilter);
+      } else {
+        next.delete('specialty');
+      }
       const sortParam = formatTableSortParam(tableSort);
       if (sortParam) next.set('sort', sortParam);
       else next.delete('sort');
       return next.toString() === prev.toString() ? prev : next;
     }, { replace: true });
-  }, [deviceFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly, view, tableSort, setSearchParams]);
+  }, [deviceFilter, deviceProjectFilter, planProjectFilter, deviceVersionFilter, deviceHostFilter, deviceModelFilter, deviceProductFilter, deviceTagFilter, readyOnly, view, tableSort, planSpecialtyFilter, setSearchParams]);
 
   // 步骤 ≥2 时若已无选中样机，退回样机选择
   useEffect(() => {
@@ -945,6 +1123,7 @@ export default function PlanExecutePage() {
     () => buildActiveFilterChips(
       {
         q: deviceFilter,
+        project: deviceProjectFilter,
         version: deviceVersionFilter,
         model: deviceModelFilter,
         product: deviceProductFilter,
@@ -954,13 +1133,14 @@ export default function PlanExecutePage() {
       },
       { hostLabel: hostFilterLabel },
     ),
-    [deviceFilter, deviceVersionFilter, deviceModelFilter, deviceProductFilter, deviceHostFilter, deviceTagFilter, readyOnly, hostFilterLabel],
+    [deviceFilter, deviceProjectFilter, deviceVersionFilter, deviceModelFilter, deviceProductFilter, deviceHostFilter, deviceTagFilter, readyOnly, hostFilterLabel],
   );
 
   const applyFilterChipClear = (chipId: ActiveFilterChipId) => {
     const next = clearActiveFilterChip(
       {
         q: deviceFilter,
+        project: deviceProjectFilter,
         version: deviceVersionFilter,
         model: deviceModelFilter,
         product: deviceProductFilter,
@@ -972,6 +1152,7 @@ export default function PlanExecutePage() {
       chipId,
     );
     setDeviceFilter(next.q);
+    handleDeviceProjectFilterChange(next.project ?? 'all');
     setDeviceVersionFilter(next.version);
     setDeviceModelFilter(next.model);
     setDeviceProductFilter(next.product ?? 'all');
@@ -982,6 +1163,7 @@ export default function PlanExecutePage() {
 
   const resetAllDeviceFilters = () => {
     setDeviceFilter('');
+    handleDeviceProjectFilterChange('all');
     setDeviceVersionFilter('all');
     setDeviceModelFilter('all');
     setDeviceProductFilter('all');
@@ -1020,6 +1202,7 @@ export default function PlanExecutePage() {
     pendingLocateIdRef.current = deviceId;
     setDeviceHostFilter('all');
     setReadyOnly(false);
+    handleDeviceProjectFilterChange('all');
     setDeviceVersionFilter('all');
     setDeviceModelFilter('all');
     setDeviceProductFilter('all');
@@ -1338,6 +1521,18 @@ export default function PlanExecutePage() {
             onRetryPlans={() => void refetchPlans()}
             planSearch={planSearch}
             onPlanSearchChange={setPlanSearch}
+            specialties={specialties}
+            specialtyFilter={planSpecialtyFilter}
+            onSpecialtyFilterChange={setPlanSpecialtyFilter}
+            projectOptions={projectOptions}
+            projectFilter={planProjectFilter}
+            onProjectFilterChange={handlePlanProjectFilterChange}
+            prefilledDeviceCount={selectedDeviceIds.size}
+            pendingVbusDeviceCount={pendingVbusPrefillIds.length}
+            onClearContextFilters={() => {
+              setPlanSpecialtyFilter('all');
+              handlePlanProjectFilterChange('all');
+            }}
             selectedPlanId={selectedPlanId}
             onSelectPlan={(planId) => {
               setSelectedPlanId(planId);
@@ -1404,6 +1599,9 @@ export default function PlanExecutePage() {
                     <DeviceFilterBar
                       deviceFilter={deviceFilter}
                       onDeviceFilterChange={setDeviceFilter}
+                      deviceProjectFilter={deviceProjectFilter}
+                      onProjectChange={handleDeviceProjectFilterChange}
+                      projectOptions={projectOptions}
                       deviceVersionFilter={deviceVersionFilter}
                       onVersionChange={setDeviceVersionFilter}
                       deviceProductFilter={deviceProductFilter}
@@ -1519,6 +1717,7 @@ export default function PlanExecutePage() {
                     readinessByDeviceId={deviceReadinessByDeviceId}
                     hostMap={hostMap}
                     highlightId={highlightId}
+                    attributionSummary={selectionAttribution}
                     presets={presets}
                     onLocate={locateSelectedDevice}
                     onRemove={(id) => removeDeviceIds([id])}
@@ -1537,6 +1736,10 @@ export default function PlanExecutePage() {
         {phase === 'dispatch' && (
           <DispatchCockpit
             planName={selectedPlan?.name || '未选择'}
+            planProjectKey={selectedPlan?.project_key}
+            planSpecialtyLabel={selectedPlanSpecialtyLabel}
+            planContractWarningsCount={selectedPlan?.contract_warnings?.length ?? 0}
+            attributionSummary={selectionAttribution}
             executableStepCount={executableStepCount}
             devices={selectedDevices}
             capacityRows={capacityPlanRows}

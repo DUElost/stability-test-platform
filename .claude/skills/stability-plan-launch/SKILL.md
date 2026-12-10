@@ -3,9 +3,10 @@ name: stability-plan-launch
 description: >-
   稳定性测试专项 Plan（Monkey / MTBF / PowerCycle / Sleep / GPU / Aging DDR / DDR / Standby）
   的建单、前置编排与放量开跑 SOP（脚本与设备前检 → init 强制加入 sync_device_time 同步控制面时钟
-  → 干跑预览 → 单机冒烟验收 → 批量放量）。触发时机：新建或修改稳定性测试 Plan、排查专项前置步骤
-  缺失（如未同步设备时间或未开 AEE 日志）、准备启动新一轮稳定性专项 PlanRun、或为存量稳定性 Plan
-  补齐 sync_device_time 前置步骤。
+  → 干跑预览 → 单机冒烟验收 → 批量放量；含 next_plan_id 组合链同池串行与装包成功宇宙门禁）。
+  触发时机：新建或修改稳定性测试 Plan、排查专项前置步骤缺失（如未同步设备时间或未开 AEE
+  日志）、准备启动新一轮稳定性专项 PlanRun、编排 Monkey→Sleep→Powercycle 等组合链、
+  或为存量稳定性 Plan 补齐 sync_device_time 前置步骤。
 ---
 
 # 稳定性测试专项建单与开跑 SOP
@@ -21,6 +22,10 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
 
 > 警告：执行者不得在未完成干跑预览与单机冒烟验收的情况下，直接对整批设备触发新编排的稳定性 PlanRun。
 > 脚本版本未注册、墙钟预算不足或设备租约残留会导致整批准入失败或设备悬挂占用。
+
+> 警告：Owner 要求同一批设备按顺序跑多段稳定性专项时，执行者必须用 `Plan.next_plan_id`
+> 组合链在同一设备池上串行衔接。执行者不得把各段拆成互斥设备池并行开跑——拆池会少跑后段、
+> 误触发多路 force abort，并按 ADR-0061 批量落下「归还欠账」。
 
 ## 一、脚本激活态与目标设备前检
 
@@ -38,6 +43,14 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
    `curl -s -H "Authorization: Bearer $TOK" "http://127.0.0.1:8000/api/v1/hosts/<host_id>" | jq '{id,status,active_job_count}'`
    预期：目标设备均为 `ONLINE` 且无未释放的 `ACTIVE` 设备租约，目标 Agent host 为 `ONLINE`。
 5. 如果目标设备处于 `BUSY` 且关联作业已卡死或离线，停止建单开跑，先按 `diagnose-device-stall` 排查或按 `device-lease-release` 释放异常租约。
+6. 如果开跑链路包含装包（如 `install_apk` PlanRun），汇总装包成功设备 id 为「装包成功宇宙」，
+   仅用该宇宙与当前 `ONLINE` 空闲设备求交集作为稳测派发池：
+   `GET /api/v1/plan-runs/<apk_run_id>/jobs`（或当次装包结果产物）中 `status=COMPLETED` 的 `device_id`。
+   预期：派发池与装包失败集合的交集为空。
+7. 如果装包失败在同一 Agent host 上成批出现，且失败报文为空或停在 `Performing Streamed Install`，
+   将该主机失败设备剔出稳测池并单独分诊（设备 / USB Hub 通道），不得把整仓 APK 或控制面派发判为根因。
+8. 如果目标设备存在未关闭的「归还欠账」（`MAINTENANCE` 租约、holder=`platform`、reason=`归还欠账`），
+   停止稳测派发，先按 `device-lease-release` 中「归还欠账与 force abort」出口清偿或人工放行。
 
 ## 二、编排稳定性 Plan（强制 `init` 前置顺序）
 
@@ -64,6 +77,9 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
 - 为存量稳定性 Plan 追加或更新步骤时，操作者必须同步核对 `specialty_key`、精确 `script_version`、
   `barrier_timeout_seconds`（含长耗时 `init` 前置时抬高预算）、以及 `stall_seconds`（仅可用于具备
   `progress_stamps` 能力的脚本）。
+- 组合链（例如 Monkey → Sleep ADB → Powercycle ADB）中，操作者必须只对链首 Plan 派发设备；
+  后段 Plan 只通过 `next_plan_id` 在同设备上衔接。操作者必须在落库后用 `GET /api/v1/plans/<id>`
+  核对链首 `next_plan_id` 指向下一段、末段 `next_plan_id` 为空。
 
 按顺序执行以下步骤：
 
@@ -73,12 +89,15 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
    `script_version="1.0.1"` 与 `params.timezone="Asia/Shanghai"`。
 2. 如果接口返回 422 `INVALID_SCRIPT_REFS` 或壁钟预算校验错误，停止派发，核对脚本版本激活态或放大
    对应步骤 `timeout_seconds` 后重试第 1 步。
+3. 如果本 Requirement 是组合链，创建或更新各段 Plan 后写入 `next_plan_id`，并用
+   `GET /api/v1/plans/<chain_head_id>` 核对整链指针。
+   预期：链首到次末段均有非空 `next_plan_id`，末段为 `null`；各段 `specialty_key` 与模板一致。
 
 ## 三、干跑预览、单机冒烟与放量
 
 按顺序执行以下步骤：
 
-1. 对目标 Plan 执行干跑预览（不占设备）：
+1. 对目标 Plan（组合链则对链首）执行干跑预览（不占设备）：
    `curl -s -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' http://127.0.0.1:8000/api/v1/plans/<plan_id>/run/preview -d '{"device_ids":[<sample_device_id>]}'`
    预期：返回 HTTP 200 且无阻断性错误。
 2. 如果第 1 步返回错误，停止触发 PlanRun，先修正 Plan 配置或设备状态后重跑第 1 步。
@@ -88,17 +107,27 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
 
 3. 挑 1 台空闲 `ONLINE` 设备触发单机冒烟 PlanRun：
    `curl -s -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' http://127.0.0.1:8000/api/v1/plans/<plan_id>/run -d '{"device_ids":[<sample_device_id>],"note":"single-device smoke before rollout"}'`
-   预期：返回新建的 `plan_run_id`，随后通过 `GET /api/v1/plan-runs/<run_id>/timeline` 观测到 `init` 阶段的
-   `check_device` 与 `sync_device_time` 均完成且 `device_failed=0`。
+   预期：返回新建的 `plan_run_id`，随后通过 `GET /api/v1/plan-runs/<run_id>/timeline` 或
+   `GET /api/v1/plan-runs/<run_id>/jobs` 的 `step_traces` 观测到 `init` 阶段的 `check_device`、
+   `sync_device_time` 与 `log_prepare` 均完成且 `device_failed=0`。
 4. 检查该台 Agent host 上 `sync_device_time` 的包核验标记与运行日志：
    `ls -la /opt/stability-test-agent/tools_cache/sync_device_time/1.0.1/.stp-verified`
    `grep -h -E 'time_source|drift_after_seconds|method' /opt/stability-test-agent/logs/runs/<job_id>/init_sync_device_time.out.log`
    预期：`.stp-verified` 存在；日志中 `"success": true`、`"time_source": "control_plane"`、
    `"timezone_after": "Asia/Shanghai"` 且 `|drift_after_seconds| <= 5`。
-5. 如果日志中 `host_clock_skew_warning` 为 `true` 或 `time_source` 回落为 `host_fallback`，停止对问题
+5. 从冒烟 Job 的 `log_prepare` `step_traces` 输出核对 AEE / 日志前置：
+   MTK 预期 `"success": true` 且回读 `aee_mode`（或 `target_aee_mode`）为约定值（常见 `"3"`）、
+   `warnings` 为空；展锐预期走 `ylog` 路径且 `unisoc_sysdump_config` 未因配置错误失败
+   （非展锐平台上 `unisoc_sysdump_config` 为 `SKIPPED`/`non_unisoc_platform` 属预期）。
+6. 如果日志中 `host_clock_skew_warning` 为 `true` 或 `time_source` 回落为 `host_fallback`，停止对问题
    Agent host 放量，先检查该主机 NTP 同步（`timedatectl status`）与 `API_URL` 连通性。
-6. 确认单机冒烟通过后，按批触发全量目标设备的稳定性 PlanRun。
-   预期：PlanRun 进入 `RUNNING`，各设备 `init` 阶段顺利通过 `sync_device_time` 并进入 `patrol` 巡检。
+7. 确认单机冒烟通过后，仅对装包成功宇宙∩空闲 `ONLINE` 设备按批触发全量稳定性 PlanRun
+   （组合链只对链首 Plan 派发）。
+   预期：PlanRun 进入 `RUNNING`，各设备 `init` 阶段顺利通过 `sync_device_time` 与 `log_prepare`
+   并进入 `patrol` 巡检。
+8. 放量后汇总链首 PlanRun 全量 Job 的 `step_traces`：统计 `sync_device_time` 与 `log_prepare`
+   的完成/失败数，并抽样核对 `time_source`、`|drift_after_seconds|`、`aee_mode`。
+   预期：目标设备上两步失败数为 0；`|drift_after_seconds| <= 5`；MTK 的 `aee_mode` 达约定值。
 
 ## 四、常见阻断与排障出口
 
@@ -108,4 +137,7 @@ PowerCycle、Sleep、GPU、Aging DDR、DDR、Standby 等）。刷机类前置 Pl
 | precheck 报 `script_verify_failed` | Agent host 无法从中心存储拉取包或整包 sha 不匹配 | 操作者必须核对 `/mnt/stp-aee/packages/sync_device_time/1.0.1.tar.gz` 与控制面 `package_sha256` 一致性 |
 | `sync_device_time` 报 `cmd_alarm` 被拒且 `adb root unavailable` | 纯 `user` 无 root 固件裁剪了 `com.android.shell` 的 `SET_TIME` 权限 | 操作者不得静默跳过校时。操作者必须记录 `device_sdk` / `device_build_type` / `device_debuggable` 并升级交由 Owner 裁决该机型适配策略 |
 | `host_clock_skew_warning=true` | 该 Agent host 自身时钟偏离控制面超过阈值（设备已按控制面时钟校齐） | 操作者建议在批次间隙排查该主机 `systemd-timesyncd` 与 NTP 同步状态 |
+| 多段专项被拆成互斥设备池并行 | 未使用 `next_plan_id` 同池组合链 | 操作者必须中止误拆 PlanRun，清「归还欠账」后按本节组合链规则只对链首放量 |
+| 装包失败机进入稳测池 | 未按装包成功宇宙过滤 | 操作者必须从派发池剔除失败 id；单主机成批空输出失败时按 USB/设备通道分诊 |
+| 开跑被「归还欠账」阻断 | 前序 force abort 等路径留下 `MAINTENANCE` 欠账租约 | 操作者转入 `device-lease-release`「归还欠账与 force abort」出口 |
 | 专项完结后日志去重与 Jira 交付 | 进入收尾阶段 | 操作者转入 `monkey-aee-dedup-handoff` 执行跨 PlanRun 去重汇总与交付 |

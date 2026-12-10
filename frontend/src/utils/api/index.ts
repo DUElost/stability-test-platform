@@ -8,7 +8,7 @@ export {
   registerAuthFailureHandler,
 } from './client';
 export { auth } from './auth';
-export { hosts, scriptPresence, heartbeat, hotUpdate, agentInstall, flashPrereqs, fetchHostList, fetchAllHosts, coerceHostList } from './hosts';
+export { hosts, scriptPresence, heartbeat, hotUpdate, agentInstall, flashPrereqs, hostCapabilities, fetchHostList, fetchAllHosts, coerceHostList } from './hosts';
 export { jobs } from './jobs';
 export { devices, fetchAllDevices, fetchAllDevicePages, type DeviceListFilters } from './devices';
 export { projects, assignDevicesToProject } from './projects';
@@ -57,6 +57,14 @@ export type {
   PlanRunAbortRequest, PlanRunAbortResult, PlanRunCapabilities,
   JobActionCapabilities, StructuredApiError, ApiErrorCapabilities,
   HostActiveJob,
+  HostCapabilitySummary,
+  HostCapabilityTargetState,
+  HostCapabilityStatus,
+  HostCapabilitiesMatrix,
+  HostCapabilityOutcome,
+  HostCapabilityPolicyPutPayload,
+  HostCapabilitiesConvergePayload,
+  HostCapabilityRollbackPayload,
   TestSuiteSummary,
   SystemSettings,
   AiMessageRole, AiMessageStatus, AiActionStatus,
@@ -71,7 +79,7 @@ export type {
 } from './types';
 
 import { auth } from './auth';
-import { hosts, scriptPresence, heartbeat, hotUpdate, agentInstall, flashPrereqs } from './hosts';
+import { hosts, scriptPresence, heartbeat, hotUpdate, agentInstall, flashPrereqs, hostCapabilities } from './hosts';
 import { jobs } from './jobs';
 import { devices } from './devices';
 import { projects, assignDevicesToProject } from './projects';
@@ -99,6 +107,7 @@ export const api = {
   hotUpdate,
   agentInstall,
   flashPrereqs,
+  hostCapabilities,
   devices,
   projects,
   assignDevicesToProject,

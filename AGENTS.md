@@ -25,15 +25,14 @@
 
 ## 硬不变量
 
-- ASGI 入口是 `socketio.ASGIApp(sio_server, fastapi_app)`；不要拆成相互覆盖的挂载。
-- Pipeline 顶层只接受 `lifecycle`，action 唯一格式是 `script:<name>`。
-- Plan 不存 lifecycle；dispatcher 从 PlanStep 与 Plan 时间字段组装
-  `pipeline_def.lifecycle`。
-- Redis 只承载队列与瞬时跨进程通信，不作为业务事实存储。
+- ASGI 入口过渡期保持 `socketio.ASGIApp(sio_server, fastapi_app)` 与原生 WS 并存（ADR-0078）；不得拆成相互覆盖的挂载。
+- V1 Pipeline 顶层只接受 `lifecycle`（`script:<name>`）；V2 按 ADR-0073 支持原生六阶段与 `builtin:*`/`script:*` 双形态。
+- Plan 不存 lifecycle；V1 dispatcher 组装 `pipeline_def.lifecycle`，V2 组装六阶段定义。
+- NATS JetStream（ADR-0074）与过渡 Redis 只承载队列/总线/瞬时态，不作为业务事实存储。
 - 生产类环境（production 与 internal）必须满足 secure cookie、受限 SameSite 和 CSRF guard；唯一例外是 internal 无 TLS 内网部署豁免 Secure 启动强制（ADR-0024 v1.1，#46 TLS 落地后收窄）。
 - Pydantic 只使用 v2 API；新建数据库业务表名使用单数（历史复数表例外见 `docs/design/05-data-model.md`）。
 - 已存在脚本版本的 `default_params` 不可原地修改；参数变化通过新版本表达。
-- 前端 API 类型以 `frontend/src/utils/api/types.ts` 为入口，并与后端 schema 同步。
+- 前端 API 类型新端点强制走 OpenAPI 自动生成（ADR-0078），存量以 `frontend/src/utils/api/types.ts` 过渡收敛。
 
 ## 开始任务时
 
@@ -66,6 +65,7 @@
 | 执行状态机与 Agent 终态协议 | [`07-execution-protocol.md`](docs/design/07-execution-protocol.md) |
 | 存储角色与路径 | [`2026-storage-roles-and-aliases.md`](docs/design/2026-storage-roles-and-aliases.md) |
 | 环境变量清单 | [`environment-variables.md`](docs/development/environment-variables.md) |
+| V2 工作流总纲与宪章 | [`2026-12-08-test-plan-workflow-skeleton.md`](docs/design/2026-12-08-test-plan-workflow-skeleton.md)（ADR-0073–0078） |
 | ADR 状态 | [`docs/adr/README.md`](docs/adr/README.md) |
 
 ## 提交前

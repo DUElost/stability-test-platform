@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   RotateCw,
   Server,
+  Wifi,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -20,10 +21,10 @@ import { api, toApiError } from '@/utils/api';
 import { formatTimeLabel } from '@/utils/format';
 import { STATUS_CHIP, SURFACE, TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
-import type { HostActiveJob } from '@/utils/api/types';
+import type { HostActiveJob, NetworkSession } from '@/utils/api/types';
 
 interface Props {
-  /** When set, the dialog is open and will fetch live `active_jobs`. */
+  /** When set, the dialog is open and will fetch live `active_jobs` & manual network sessions. */
   hostId: number | string | null;
   onClose: () => void;
   /** Called when user confirms; `abortRunningJobs` is true iff the user
@@ -84,6 +85,29 @@ function ActiveJobRow({ job }: { job: HostActiveJob }) {
   );
 }
 
+function ManualSessionRow({ session }: { session: NetworkSession }) {
+  return (
+    <div
+      data-testid={`hot-update-manual-session-${session.id}`}
+      className="grid grid-cols-[64px_1fr_auto_auto] items-center gap-2 border-b px-3 py-1.5 text-xs last:border-b-0"
+    >
+      <span className={cn('font-mono text-[11px]', TEXT.subtitle)}>#{session.id}</span>
+      <span className={cn('truncate font-mono text-[11px]', TEXT.body)}>
+        Device #{session.device_id}
+        {session.resource_type ? (
+          <span className={cn('ml-2', TEXT.subtle)}>· {session.resource_type}</span>
+        ) : null}
+      </span>
+      <span className={cn('rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase', STATUS_CHIP.warning)}>
+        {session.status}
+      </span>
+      <span className={cn('font-mono text-[10.5px]', TEXT.subtle)}>
+        {session.expires_at ? `到期 ${fmtTime(session.expires_at)}` : 'manual'}
+      </span>
+    </div>
+  );
+}
+
 export default function HostHotUpdateConfirmDialog({
   hostId,
   onClose,
@@ -138,29 +162,59 @@ export default function HostHotUpdateConfirmDialog({
     },
   });
 
+  const canCheckManualSessions =
+    hostId != null && typeof api.networkSupply?.listSessions === 'function';
+
+  // ADR-0071 §4.2–4.3：预检未释放 source="manual" 设备供网会话，存在即阻塞提示（避免先 abort Job 后仍被拒）。
+  const manualSessionsQ = useQuery({
+    queryKey: ['host-manual-network-sessions', hostId],
+    queryFn: async () => {
+      try {
+        const rows = await api.networkSupply.listSessions({
+          host_id: String(hostId!),
+          source: 'manual',
+        });
+        return (rows ?? []).filter((s) => s.status !== 'RELEASED');
+      } catch {
+        return [] as NetworkSession[];
+      }
+    },
+    enabled: canCheckManualSessions,
+    staleTime: 0,
+    refetchOnMount: 'always',
+  });
+
   const open = hostId != null;
+  const isCheckingPrecheck =
+    detailQ.isLoading || (canCheckManualSessions && manualSessionsQ.isLoading);
   const detail = detailQ.data;
   const activeCount = detail?.active_job_count ?? 0;
   const hasActive = activeCount > 0;
+  const manualSessions = manualSessionsQ.data ?? [];
+  const hasManualSessions = manualSessions.length > 0;
+
+  const capabilityItems = detail?.capabilities ? Object.values(detail.capabilities) : [];
+  const pendingCapabilities = capabilityItems.filter(
+    (c) =>
+      (c.target_state === 'enabled' && !c.ready) ||
+      (c.target_state === 'disabled' && c.convergence_stage !== 'disabled_by_policy') ||
+      c.convergence_stage === 'conflict' ||
+      c.convergence_stage === 'blocked' ||
+      c.convergence_stage === 'failed',
+  );
 
   // v3: abort 收口中 — 所有 active job 均已标记 abort_requested (abort reaper 待收割).
   const allAbortPending = hasActive && (detail?.active_jobs ?? []).every((j) => j.abort_pending);
 
-  // Confirm rules:
-  //   - loading host detail        → disabled
-  //   - hot-update mutation flying → disabled
-  //   - all-abort-pending          → disabled (abort 收口中,等待 reaper 收割)
-  //   - active=0                   → enabled (direct hot-update)
-  //   - active>0 + NOT opted in    → disabled (forces user to acknowledge)
-  //   - active>0 + opted in        → enabled (abort_running_jobs=true)
   const confirmDisabled =
-    detailQ.isLoading ||
+    isCheckingPrecheck ||
     isHotUpdatePending ||
     allAbortPending ||
+    hasManualSessions ||
     (hasActive && !abortChecked);
 
   const handleConfirm = () => {
-    if (!hostId) return;
+    if (!hostId || hasManualSessions) return;
     onConfirm(hostId, { abortRunningJobs: hasActive && abortChecked });
   };
 
@@ -176,114 +230,178 @@ export default function HostHotUpdateConfirmDialog({
             热更新主机 {hostId != null ? `#${hostId}` : ''}
           </AlertDialogTitle>
           <AlertDialogDescription>
-            将同步最新代码到 Agent 并重启服务。重启会中断该主机当前所有 Agent 进程。
+            将同步最新代码到 Agent 并按主机策略评估/收敛能力前置；必要时会重启服务并中断当前 Agent 进程。
           </AlertDialogDescription>
         </AlertDialogHeader>
 
-        {/* Active-jobs section */}
+        {/* Active-jobs & manual-session precheck section */}
         <section className={cn('space-y-2 rounded-lg border border-border p-3', SURFACE.subtle)}>
-          {detailQ.isLoading ? (
+          {isCheckingPrecheck ? (
             <div
               data-testid="host-detail-loading"
               className={cn('flex items-center justify-center py-4 text-xs', TEXT.subtitle)}
             >
-              <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> 拉取活跃 Job…
+              <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> 拉取活跃 Job 与供网会话…
             </div>
           ) : detailQ.isError ? (
             <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}>
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {detailQ.error ? toApiError(detailQ.error).message : '拉取主机失败'}
             </div>
-          ) : !hasActive ? (
-            <div
-              data-testid="host-no-active-jobs"
-              className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-success bg-success/10 text-success')}
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              该主机当前无活跃 Job,可直接执行热更新
-            </div>
-          ) : allAbortPending ? (
-            <>
-              <div
-                data-testid="host-abort-draining-banner"
-                className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}
-              >
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                <span>
-                  Abort 收口中 —{' '}
-                  <b
-                    data-testid="host-active-job-count"
-                    className="font-mono"
-                  >
-                    {activeCount}
-                  </b>{' '}
-                  个 Job 正在退出{countdown > 0 ? (
-                    <span data-testid="host-retry-after">
-                      , 预计 <b className="font-mono">{countdown}</b> 秒后可重试
-                    </span>
-                  ) : ', 请稍后重试'}
-                </span>
-              </div>
-
-              <div className="rounded-md border border-border bg-card">
-                <div className={cn('flex items-center gap-2 border-b px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider', SURFACE.subtle, TEXT.subtitle)}>
-                  <Server className="h-3 w-3" /> 收口中的 Job
-                </div>
-                <div className="max-h-40 overflow-y-auto">
-                  {detail?.active_jobs?.map((j) => (
-                    <ActiveJobRow key={j.id} job={j} />
-                  ))}
-                </div>
-              </div>
-            </>
           ) : (
             <>
-              <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}>
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  该主机仍有{' '}
-                  <b
-                    data-testid="host-active-job-count"
-                    className="font-mono"
+              {hasManualSessions ? (
+                <>
+                  <div
+                    data-testid="host-manual-sessions-banner"
+                    className={cn('flex items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}
                   >
-                    {activeCount}
-                  </b>{' '}
-                  个活跃 Job — 默认拒绝热更新(避免破坏运行中的测试)
-                </span>
-              </div>
+                    <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      存在{' '}
+                      <b data-testid="host-manual-session-count" className="font-mono">
+                        {manualSessions.length}
+                      </b>{' '}
+                      个未释放手动供网会话（<code className="font-mono">source=manual</code>
+                      ）— 控制面将拒绝热更新与能力收敛（含{' '}
+                      <code className="font-mono">abort_running_jobs</code>
+                      ），请先在设备页释放占用会话。
+                    </span>
+                  </div>
+                  <div className="rounded-md border border-border bg-card">
+                    <div className={cn('flex items-center gap-2 border-b px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider', SURFACE.subtle, TEXT.subtitle)}>
+                      <Wifi className="h-3 w-3" /> 阻塞热更新的手动供网会话
+                    </div>
+                    <div className="max-h-32 overflow-y-auto">
+                      {manualSessions.map((s) => (
+                        <ManualSessionRow key={s.id} session={s} />
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : null}
 
-              <div className="rounded-md border border-border bg-card">
-                <div className={cn('flex items-center gap-2 border-b px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider', SURFACE.subtle, TEXT.subtitle)}>
-                  <Server className="h-3 w-3" /> 受影响 Job
+              {!hasActive && !hasManualSessions ? (
+                <div
+                  data-testid="host-no-active-jobs"
+                  className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-success bg-success/10 text-success')}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  该主机当前无活跃 Job 与手动供网会话，可直接执行热更新
                 </div>
-                <div className="max-h-40 overflow-y-auto">
-                  {detail?.active_jobs?.map((j) => (
-                    <ActiveJobRow key={j.id} job={j} />
-                  ))}
-                </div>
-              </div>
+              ) : null}
 
-              <label
-                data-testid="host-hot-update-abort-toggle-label"
-                className={cn('flex cursor-pointer items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}
-              >
-                <input
-                  type="checkbox"
-                  data-testid="host-hot-update-abort-toggle"
-                  checked={abortChecked}
-                  onChange={(e) => setAbortChecked(e.target.checked)}
-                  className="mt-0.5 h-3.5 w-3.5 cursor-pointer accent-destructive"
-                />
-                <span>
-                  我已知悉:确认后将先 abort 上述 {activeCount} 个 Job
-                  (释放设备租约、Agent 自然退出 ≤45s),然后执行热更新。
-                  <span className="block text-[10.5px] opacity-90">
-                    所有受影响的 PlanRun 会被标记为
-                    <b className="font-mono">FAILED</b> /{' '}
-                    <b className="font-mono">DEGRADED</b>。
-                  </span>
-                </span>
-              </label>
+              {hasActive && allAbortPending ? (
+                <>
+                  <div
+                    data-testid="host-abort-draining-banner"
+                    className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    <span>
+                      Abort 收口中 —{' '}
+                      <b
+                        data-testid="host-active-job-count"
+                        className="font-mono"
+                      >
+                        {activeCount}
+                      </b>{' '}
+                      个 Job 正在退出{countdown > 0 ? (
+                        <span data-testid="host-retry-after">
+                          , 预计 <b className="font-mono">{countdown}</b> 秒后可重试
+                        </span>
+                      ) : ', 请稍后重试'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-md border border-border bg-card">
+                    <div className={cn('flex items-center gap-2 border-b px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider', SURFACE.subtle, TEXT.subtitle)}>
+                      <Server className="h-3 w-3" /> 收口中的 Job
+                    </div>
+                    <div className="max-h-40 overflow-y-auto">
+                      {detail?.active_jobs?.map((j) => (
+                        <ActiveJobRow key={j.id} job={j} />
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : hasActive ? (
+                <>
+                  <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}>
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      该主机仍有{' '}
+                      <b
+                        data-testid="host-active-job-count"
+                        className="font-mono"
+                      >
+                        {activeCount}
+                      </b>{' '}
+                      个活跃 Job — 默认拒绝热更新(避免破坏运行中的测试)
+                    </span>
+                  </div>
+
+                  <div className="rounded-md border border-border bg-card">
+                    <div className={cn('flex items-center gap-2 border-b px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider', SURFACE.subtle, TEXT.subtitle)}>
+                      <Server className="h-3 w-3" /> 受影响 Job
+                    </div>
+                    <div className="max-h-40 overflow-y-auto">
+                      {detail?.active_jobs?.map((j) => (
+                        <ActiveJobRow key={j.id} job={j} />
+                      ))}
+                    </div>
+                  </div>
+
+                  {!hasManualSessions ? (
+                    <label
+                      data-testid="host-hot-update-abort-toggle-label"
+                      className={cn('flex cursor-pointer items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid="host-hot-update-abort-toggle"
+                        checked={abortChecked}
+                        onChange={(e) => setAbortChecked(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 cursor-pointer accent-destructive"
+                      />
+                      <span>
+                        我已知悉:确认后将先 abort 上述 {activeCount} 个 Job
+                        (释放设备租约、Agent 自然退出 ≤45s),然后执行热更新。
+                        <span className="block text-[10.5px] opacity-90">
+                          所有受影响的 PlanRun 会被标记为
+                          <b className="font-mono">FAILED</b> /{' '}
+                          <b className="font-mono">DEGRADED</b>。
+                        </span>
+                      </span>
+                    </label>
+                  ) : null}
+                </>
+              ) : null}
+
+              {pendingCapabilities.length > 0 ? (
+                <div
+                  data-testid="host-hot-update-capability-preview"
+                  className={cn('rounded border border-border bg-card px-3 py-2 text-xs', TEXT.body)}
+                >
+                  <div className="font-medium">关联能力前置状态</div>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {pendingCapabilities.map((c) => (
+                      <span
+                        key={c.capability_id}
+                        className={cn(
+                          'rounded px-1.5 py-0.5 font-mono text-[11px]',
+                          c.convergence_stage === 'conflict' || c.convergence_stage === 'blocked'
+                            ? STATUS_CHIP.destructive
+                            : STATUS_CHIP.warning,
+                        )}
+                      >
+                        {c.capability_id}: {c.target_state}/{c.convergence_stage}
+                        {c.missing_count > 0 ? ` (缺${c.missing_count})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </>
           )}
         </section>
@@ -298,20 +416,22 @@ export default function HostHotUpdateConfirmDialog({
           </Button>
           <Button
             data-testid="host-hot-update-confirm"
-            variant={hasActive && abortChecked ? 'destructive' : 'default'}
+            variant={hasActive && abortChecked && !hasManualSessions ? 'destructive' : 'default'}
             disabled={confirmDisabled}
             onClick={handleConfirm}
           >
             {isHotUpdatePending && (
               <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
             )}
-            {allAbortPending
-              ? 'Abort 收口中…'
-              : hasActive && abortChecked
-              ? '中止 Job 并热更新'
-              : hasActive
-              ? '需先勾选确认'
-              : '执行热更新'}
+            {hasManualSessions
+              ? '手动供网会话阻塞中'
+              : allAbortPending
+                ? 'Abort 收口中…'
+                : hasActive && abortChecked
+                  ? '中止 Job 并热更新'
+                  : hasActive
+                    ? '需先勾选确认'
+                    : '执行热更新'}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

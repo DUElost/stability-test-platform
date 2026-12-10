@@ -3,6 +3,12 @@ import { fetchAllPages } from './paginate';
 import type {
   ApiResponseEnvelope,
   Host,
+  HostCapabilitiesConvergePayload,
+  HostCapabilitiesMatrix,
+  HostCapabilityOutcome,
+  HostCapabilityPolicyPutPayload,
+  HostCapabilityRollbackPayload,
+  HostCapabilityStatus,
   HostFacets,
   HostFilterQueryParams,
   HostListPageQueryParams,
@@ -168,7 +174,7 @@ export const heartbeat = {
 
 export interface HotUpdateResult {
   ok: boolean;
-  host_id: number;
+  host_id: string | number;
   message: string;
   duration_ms?: number;
   deps_refreshed?: boolean;
@@ -178,7 +184,29 @@ export interface HotUpdateResult {
   converged?: boolean;
   reason?: string;
   artifact_digest?: string;
-  // Present when the request was issued with abort_running_jobs=true.
+  // ADR-0071 §2.1: frozen code vs capability layer fields.
+  code_status?: 'matched' | 'updated' | 'failed';
+  capability_status?:
+    | 'converged'
+    | 'disabled_by_policy'
+    | 'in_progress'
+    | 'partial_failed'
+    | 'blocked'
+    | 'pending_verify'
+    | 'skipped';
+  capability_console_run_id?: string | null;
+  capability_room?: string | null;
+  capability_outcomes?: Record<string, HostCapabilityOutcome>;
+  env_keys_synced?: string[];
+  env_paths_missing?: Record<string, unknown>;
+  env_keys_retired?: string[];
+  priv_mode?: string;
+  abort_summary?: {
+    plan_runs?: number[];
+    aborted_jobs?: number[];
+    drained_lingering_jobs?: number[];
+  } | null;
+  // Present when the request was issued with abort_running_jobs=true (legacy alias).
   aborted?: {
     plan_runs?: number[];
     aborted_jobs?: number[];
@@ -213,15 +241,18 @@ export const hotUpdate = {
    */
   trigger: (
     hostId: number | string,
-    opts: { abortRunningJobs?: boolean } = {},
-  ) =>
-    apiClient.post<HotUpdateResult>(
+    opts: { abortRunningJobs?: boolean; force?: boolean; codeOnly?: boolean } = {},
+  ) => {
+    const params: Record<string, boolean> = {};
+    if (opts.abortRunningJobs) params.abort_running_jobs = true;
+    if (opts.force) params.force = true;
+    if (opts.codeOnly) params.code_only = true;
+    return apiClient.post<HotUpdateResult>(
       `/hosts/${hostId}/hot-update`,
       undefined,
-      opts.abortRunningJobs
-        ? { params: { abort_running_jobs: true } }
-        : undefined,
-    ).then(r => r.data),
+      Object.keys(params).length > 0 ? { params } : undefined,
+    ).then(r => r.data);
+  },
 };
 
 // ADR-0044：安装由 RunConsole 自持——不再有 SAQ 作业面（saq_key/作业状态已移除）。
@@ -282,5 +313,66 @@ export const flashPrereqs = {
   status: (hostId: number | string) =>
     apiClient
       .get<FlashPrereqsStatus>(`/hosts/${hostId}/flash-prereqs/status`)
+      .then((r) => r.data),
+};
+
+export interface HostCapabilitiesConvergeResult {
+  ok: boolean;
+  host_id: string;
+  dry_run?: boolean;
+  needs_converge?: boolean;
+  converged?: boolean;
+  capability_status: string;
+  console_run_id?: string | null;
+  room?: string | null;
+  status?: string;
+  capability_outcomes: Record<string, HostCapabilityOutcome>;
+  message?: string;
+}
+
+export type HostCapabilitiesStatus = AgentInstallStatus;
+
+export interface HostCapabilityRollbackResult {
+  ok: boolean;
+  host_id: string;
+  capability_id: string;
+  status: string;
+  console_run_id: string;
+  room: string;
+  message: string;
+}
+
+/** 统一主机能力前置接口（ADR-0071 / B17-U2+U3）。 */
+export const hostCapabilities = {
+  get: (hostId: number | string) =>
+    apiClient
+      .get<HostCapabilitiesMatrix>(`/hosts/${hostId}/capabilities`)
+      .then((r) => r.data),
+  updatePolicy: (
+    hostId: number | string,
+    capId: string,
+    payload: HostCapabilityPolicyPutPayload,
+  ) =>
+    apiClient
+      .put<HostCapabilityStatus>(`/hosts/${hostId}/capabilities/${capId}/policy`, payload)
+      .then((r) => r.data),
+  converge: (
+    hostId: number | string,
+    payload: HostCapabilitiesConvergePayload = {},
+  ) =>
+    apiClient
+      .post<HostCapabilitiesConvergeResult>(`/hosts/${hostId}/capabilities/converge`, payload)
+      .then((r) => r.data),
+  status: (hostId: number | string) =>
+    apiClient
+      .get<HostCapabilitiesStatus>(`/hosts/${hostId}/capabilities/status`)
+      .then((r) => r.data),
+  rollback: (
+    hostId: number | string,
+    capId: string,
+    payload: HostCapabilityRollbackPayload = {},
+  ) =>
+    apiClient
+      .post<HostCapabilityRollbackResult>(`/hosts/${hostId}/capabilities/${capId}/rollback`, payload)
       .then((r) => r.data),
 };

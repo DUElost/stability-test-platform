@@ -115,6 +115,34 @@ vi.mock('../../utils/api', async (importOriginal) => {
         console_found: true,
       }),
     },
+    hostCapabilities: {
+      get: vi.fn().mockResolvedValue({
+        host_id: 'h1',
+        agent_capabilities: [],
+        capabilities: [],
+      }),
+      updatePolicy: vi.fn().mockResolvedValue({}),
+      converge: vi.fn().mockResolvedValue({
+        ok: true,
+        host_id: 'h1',
+        capability_status: 'in_progress',
+        console_run_id: 'con-cap',
+        room: 'console:con-cap',
+        capability_outcomes: {},
+      }),
+      status: vi.fn().mockResolvedValue({
+        host_id: 'h1',
+        log_path: '/var/log/stp/con-cap.log',
+        status: 'succeeded',
+        console_run_id: 'con-cap',
+        console_status: 'SUCCESS',
+        console_found: true,
+      }),
+      rollback: vi.fn().mockResolvedValue({}),
+    },
+    networkSupply: {
+      listSessions: vi.fn().mockResolvedValue([]),
+    },
     scriptPresence: {
       summary: vi.fn().mockResolvedValue({
         counts: { present: 0, missing: 0, mismatch: 0, unknown: 0, n_a: 0, maintenance: 0 },
@@ -1277,7 +1305,7 @@ describe('ADR-0038 退役前端（#1807）', () => {
     );
   });
 
-  it('#3193 取消的刷机前置走 info 提示，不报失败', async () => {
+  it('#3193 取消的统一能力收敛走 info 提示，不报失败，且不再渲染旧刷机前置按钮', async () => {
     const { api } = await import('../../utils/api');
     mockHostsListPage.mockResolvedValue({
       items: [
@@ -1297,11 +1325,11 @@ describe('ADR-0038 退役前端（#1807）', () => {
     });
     mockHostsFacets.mockResolvedValue(defaultFacets(1));
     mocks.confirm.mockResolvedValue(true);
-    vi.mocked(api.flashPrereqs.status).mockResolvedValueOnce({
+    vi.mocked(api.hostCapabilities.status).mockResolvedValueOnce({
       host_id: 'h-fp',
-      log_path: '/var/log/stp/con-fp.log',
+      log_path: '/var/log/stp/con-cap.log',
       status: 'canceled',
-      console_run_id: 'con-fp',
+      console_run_id: 'con-cap',
       console_status: 'CANCELED',
       console_found: false,
     });
@@ -1310,15 +1338,16 @@ describe('ADR-0038 退役前端（#1807）', () => {
     render(<HostsPage />, { wrapper: createWrapper() });
 
     fireEvent.click(await screen.findByTestId('select-all-hosts'));
-    fireEvent.click(await screen.findByTestId('host-bulk-flash-prereqs'));
+    expect(screen.queryByTestId('host-bulk-flash-prereqs')).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId('host-bulk-capabilities-converge'));
 
     await waitFor(() =>
       expect(mocks.toast.info).toHaveBeenCalledWith(
-        expect.stringContaining('刷机前置已取消'),
+        expect.stringContaining('能力收敛已取消'),
       ),
     );
     expect(mocks.toast.error).not.toHaveBeenCalledWith(
-      expect.stringContaining('刷机前置失败'),
+      expect.stringContaining('能力前置收敛失败'),
     );
   });
 });
