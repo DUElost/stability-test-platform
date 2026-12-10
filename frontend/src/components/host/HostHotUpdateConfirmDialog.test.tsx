@@ -5,12 +5,16 @@ import HostHotUpdateConfirmDialog from './HostHotUpdateConfirmDialog';
 
 const mocks = vi.hoisted(() => ({
   getDetail: vi.fn(),
+  listSessions: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/utils/api', () => ({
   api: {
     hosts: {
       getDetail: mocks.getDetail,
+    },
+    networkSupply: {
+      listSessions: mocks.listSessions,
     },
   },
 }));
@@ -42,6 +46,7 @@ function renderDialog(props: {
 describe('HostHotUpdateConfirmDialog', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.listSessions.mockResolvedValue([]);
   });
 
   it('renders nothing when hostId is null', () => {
@@ -241,5 +246,54 @@ describe('HostHotUpdateConfirmDialog', () => {
     ).toBe(5000);
     // 收口完成（active=0）→ 停
     expect(fn({ state: { data: { active_job_count: 0, active_jobs: [] } } })).toBe(false);
+  });
+
+  it('blocks hot-update and lists unreleased source=manual sessions even when active_job_count=0 (ADR-0071 §4.2)', async () => {
+    mocks.getDetail.mockResolvedValueOnce({
+      id: 'host-manual-1',
+      active_job_count: 0,
+      active_jobs: [],
+      capabilities: {
+        usb_net: {
+          capability_id: 'usb_net',
+          target_state: 'enabled',
+          convergence_stage: 'missing',
+          reported: false,
+          ready: false,
+          missing_count: 2,
+        },
+      },
+    });
+    mocks.listSessions.mockResolvedValueOnce([
+      {
+        id: 88,
+        device_id: 2269,
+        host_id: 'host-manual-1',
+        resource_type: 'usb_net',
+        egress_type: 'direct',
+        source: 'manual',
+        status: 'ACTIVE',
+        expires_at: '2026-12-09T23:00:00Z',
+      },
+    ]);
+
+    const onConfirm = vi.fn();
+    renderDialog({ hostId: 'host-manual-1', onConfirm });
+
+    expect(await screen.findByTestId('host-manual-sessions-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('host-manual-session-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('hot-update-manual-session-88')).toHaveTextContent('Device #2269');
+    expect(screen.queryByTestId('host-no-active-jobs')).not.toBeInTheDocument();
+    expect(screen.getByTestId('host-hot-update-capability-preview')).toHaveTextContent(
+      'usb_net: enabled/missing',
+    );
+
+    const confirm = screen.getByTestId('host-hot-update-confirm');
+    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveTextContent('手动供网会话阻塞中');
+    expect(mocks.listSessions).toHaveBeenCalledWith({
+      host_id: 'host-manual-1',
+      source: 'manual',
+    });
   });
 });

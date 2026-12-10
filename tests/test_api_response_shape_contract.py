@@ -756,6 +756,31 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "HostSelectionPreview",
     ),
+    # ADR-0071 / B17-U3：主机能力矩阵、分项状态与结果契约双向对拍
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilitySummaryOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilitySummary",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilityStatusOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilityStatus",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilitiesMatrixOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilitiesMatrix",
+    ),
+    (
+        "backend/api/schemas/host.py",
+        "HostCapabilityOutcomeOut",
+        "frontend/src/utils/api/types.ts",
+        "HostCapabilityOutcome",
+    ),
     # #2187 opt-in devices.py：设备目录行 MATCH 登记（该文件多数端点仍走
     # 裸 DeviceOut/无信封的 #2129 前遗产，信封化属独立面，不在本台账内扩张）。
     (
@@ -1236,12 +1261,6 @@ _MODEL_UNREGISTERED: dict[str, str] = {
     "ScriptPresenceFullSweepOut": "前端无消费者（#3333 全量按需重采，admin/运维触发面；"
     "日常消费走 summary/hosts 两个读端点）；形状由 backend/tests/api/test_script_presence_api.py 钉，"
     "接入前端时在 types.ts 建 interface 并转登记 _MODEL_PAIRS",
-    "HostCapabilitiesMatrixOut": "前端消费者在 B17-U3 接入；形状由 "
-    "backend/tests/api/test_b17_u2_host_capabilities_api.py 钉，"
-    "B17-U3 接入前端时在 types.ts 建 interface 并转登记 _MODEL_PAIRS",
-    "HostCapabilityStatusOut": "前端消费者在 B17-U3 接入；形状由 "
-    "backend/tests/api/test_b17_u2_host_capabilities_api.py 钉，"
-    "B17-U3 接入前端时在 types.ts 建 interface 并转登记 _MODEL_PAIRS",
     "PaginatedResponse": "通用分页壳（items: List[Any]，schemas/base.py）——"
     "声明面无业务字段，内层形状由其成员模型对拍承担，不为壳本身建 TS 配对",
     "HostPaginatedResponse": "继承 PaginatedResponse 的主机分页壳（仅增可选只读翻页令牌 snapshot_id，"
