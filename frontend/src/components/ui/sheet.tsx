@@ -79,7 +79,7 @@ const SheetOverlay = React.forwardRef<
 SheetOverlay.displayName = "SheetOverlay"
 
 const sheetContentVariants = cva(
-  "fixed z-50 flex flex-col overflow-hidden bg-card text-card-foreground shadow-2xl transition ease-in-out focus:outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:duration-200 data-[state=open]:duration-200",
+  "fixed z-50 flex flex-col overflow-hidden bg-popover text-popover-foreground shadow-[var(--shadow-popover)] transition ease-in-out focus:outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:duration-200 data-[state=open]:duration-200",
   {
     variants: {
       side: {

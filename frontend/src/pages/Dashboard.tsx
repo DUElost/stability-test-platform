@@ -27,7 +27,6 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { DASHBOARD_SUBSCRIPTION } from '@/config';
 import { ENTITY_LABELS } from '@/constants/entityLabels';
-import { ENTITY_STATUS_COLORS } from '@/design-system/colors';
 import { ALERT_BOX, KPI_TONE, LAYOUT, STAT, STATUS_CHIP, TEXT } from '@/design-system/tokens';
 import { useRealtimeDashboard } from '@/hooks/useRealtimeDashboard';
 import { cn } from '@/lib/utils';
@@ -306,12 +305,11 @@ export default function Dashboard() {
           loading={activeRunsQ.isLoading}
           valueClassName={cn(
             STAT.value,
-            !activeRunsQ.isError && activeTreeRows.length > 0
-              ? ENTITY_STATUS_COLORS.execution.running
-              : undefined,
+            !activeRunsQ.isError && activeTreeRows.length > 0 ? 'text-primary' : undefined,
           )}
-          icon={<Zap className={ENTITY_STATUS_COLORS.execution.running} />}
+          icon={<Zap />}
           iconWellClassName={STAT.iconWellPrimary}
+          accentBarClassName="bg-primary"
           onClick={() => navigate('/execution/plan-runs')}
           ariaLabel="查看全部专项任务"
         />
@@ -325,8 +323,9 @@ export default function Dashboard() {
               : `测试中 · 空闲 ${deviceStats.idle} / 共 ${deviceStats.total}`
           }
           loading={summaryLoading}
-          icon={<Smartphone className={ENTITY_STATUS_COLORS.device.idle} />}
+          icon={<Smartphone />}
           iconWellClassName={STAT.iconWellSuccess}
+          accentBarClassName="bg-success"
           onClick={() => navigate('/devices')}
           ariaLabel="查看物理设备列表"
         />
@@ -346,16 +345,11 @@ export default function Dashboard() {
             STAT.value,
             !riskError && sRiskCount > 0 ? KPI_TONE.destructive.value : undefined,
           )}
-          icon={
-            <ShieldAlert
-              className={
-                sRiskCount > 0 ? ENTITY_STATUS_COLORS.alert.high : ENTITY_STATUS_COLORS.alert.none
-              }
-            />
-          }
+          icon={<ShieldAlert />}
           iconWellClassName={
-            sRiskCount > 0 ? STAT.iconWellDestructive : STAT.iconWellMuted
+            sRiskCount > 0 ? STAT.iconWellDestructive : STAT.iconWellSuccess
           }
+          accentBarClassName={sRiskCount > 0 ? 'bg-destructive' : 'bg-success'}
           onClick={() => navigate('/issue-tracker?tab=overview')}
           ariaLabel="查看结果与问题"
         />
@@ -374,8 +368,11 @@ export default function Dashboard() {
           icon={<Server />}
           iconWellClassName={
             hostStats && hostStats.degraded > 0
-              ? 'bg-warning/10 text-warning'
+              ? STAT.iconWellWarning
               : STAT.iconWellMuted
+          }
+          accentBarClassName={
+            hostStats && hostStats.degraded > 0 ? 'bg-warning' : 'bg-info'
           }
           onClick={() => navigate('/hosts')}
           ariaLabel="查看主机集群列表"
@@ -454,7 +451,7 @@ export default function Dashboard() {
                           navigate(`/execution/plan-runs/${targetRootId}`);
                         }
                       }}
-                      className="flex cursor-pointer flex-col gap-2.5 rounded-lg border border-border p-3.5 transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex cursor-pointer flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5 transition-colors hover:border-primary/35 hover:bg-primary/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -612,7 +609,7 @@ export default function Dashboard() {
                       navigate(`/projects/${project.project_key}`);
                     }
                   }}
-                  className="flex cursor-pointer flex-col gap-2 rounded-lg border border-border p-3.5 transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex cursor-pointer flex-col gap-2 rounded-lg border border-border bg-card p-3.5 transition-colors hover:border-primary/35 hover:bg-primary/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">

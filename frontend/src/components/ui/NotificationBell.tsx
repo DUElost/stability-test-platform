@@ -18,9 +18,9 @@ const SEVERITY_ICON = {
 } as const;
 
 const SEVERITY_COLOR = {
-  critical: 'text-destructive',
-  warning: 'text-warning',
-  info: 'text-info',
+  critical: 'text-destructive-text',
+  warning: 'text-warning-text',
+  info: 'text-info-text',
 } as const;
 
 const SOURCE_LABEL = {
@@ -58,14 +58,24 @@ export function NotificationBell() {
   });
 
   useEffect(() => {
+    if (!open) return;
     const handleClick = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handleClick);
-    return () => document.removeEventListener('mousedown', handleClick);
-  }, []);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open]);
 
   const unread = unreadQ.data?.unread ?? 0;
   const logs = logsQ.data?.items ?? [];
@@ -97,13 +107,18 @@ export function NotificationBell() {
   return (
     <div ref={ref} className="relative">
       <button
+        type="button"
         onClick={() => setOpen(!open)}
-        className={cn('relative p-2 rounded-lg transition-colors', INTERACTIVE.iconButton)}
+        className={cn(
+          'relative inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          INTERACTIVE.iconButton,
+        )}
         aria-label="通知"
+        aria-expanded={open}
       >
-        <Bell className="w-5 h-5" />
+        <Bell className="h-4 w-4" />
         {unread > 0 && (
-          <span className="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[18px] h-[18px] px-1 text-[10px] font-bold text-destructive-foreground bg-destructive rounded-full">
+          <span className="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[16px] h-4 px-1 text-[10px] font-semibold tabular-nums text-destructive-foreground bg-destructive rounded-full">
             {unread > 99 ? '99+' : unread}
           </span>
         )}
@@ -111,10 +126,9 @@ export function NotificationBell() {
 
       {open && (
         <div className={cn(
-          'absolute right-0 top-full mt-2 w-[min(24rem,calc(100vw-2rem))] rounded-xl border overflow-hidden',
-          SURFACE.elevated,
+          'surface-popover absolute right-0 top-full mt-2 w-[min(24rem,calc(100vw-2rem))] border bg-popover text-popover-foreground overflow-hidden',
           BORDER.default,
-          ELEVATION.lg,
+          ELEVATION.dropdown,
         )}>
           <div className={cn('flex items-center justify-between px-4 py-3 border-b', BORDER.default)}>
             <span className={cn('text-sm font-semibold', TEXT.heading)}>通知</span>

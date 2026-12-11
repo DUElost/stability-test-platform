@@ -7,9 +7,8 @@
  * 只能断言「用了哪个类」，**值本身对不对**必须有另一条判据。
  *
  * 本文件直接读 `index.css` 的令牌定义、按 WCAG 2.x 相对亮度公式算对比度，
- * 把「已裁决达标的取值」钉住：改亮度会让这里红，而不是等用户在界面上发觉。
- * 与 `dependencies-and-quality.md` 里既有的「只降亮度不改色相」修法配套
- * （`--muted-foreground` 46.9%→42%、`--primary` 60%→53.3% 同源）。
+ * 覆盖全站 4 套视觉主题（precision / cockpit / studio / obsidian）× 浅/深双模式
+ * 共 8 组色板矩阵，把「已裁决达标的取值」机械钉住：任何主题改亮度不达 AA 都会立即红灯。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -51,14 +50,24 @@ function themeBlock(selector: string): string {
   throw new Error(`选择器 ${selector} 的花括号未闭合`);
 }
 
-/** 解析块内 `--name: H S% L%;` 形态的令牌（十六进制/其它形态跳过）。 */
-function tokensOf(selector: string): Record<string, Hsl> {
+/** 解析块内 `--name: H S% L%;` 形态的令牌。 */
+function rawTokensOf(selector: string): Record<string, Hsl> {
   const out: Record<string, Hsl> = {};
   const re = /--([\w-]+):\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%\s*;/g;
   for (const m of themeBlock(selector).matchAll(re)) {
     out[m[1]] = { h: Number(m[2]), s: Number(m[3]), l: Number(m[4]) };
   }
   return out;
+}
+
+/** 按真实 CSS 级联解析最终生效令牌：先基线 `:root` / `.dark`，再叠加主题覆写。 */
+function resolvedTokens(preset: string, mode: 'light' | 'dark'): Record<string, Hsl> {
+  const base = mode === 'light' ? rawTokensOf(':root') : { ...rawTokensOf(':root'), ...rawTokensOf('.dark') };
+  if (preset === 'precision') return base;
+  const lightOverride = rawTokensOf(`:root[data-ui-theme="${preset}"]`);
+  if (mode === 'light') return { ...base, ...lightOverride };
+  const darkOverride = rawTokensOf(`.dark[data-ui-theme="${preset}"]`);
+  return { ...base, ...lightOverride, ...darkOverride };
 }
 
 function hslToRgb({ h, s, l }: Hsl): [number, number, number] {
@@ -96,35 +105,54 @@ function contrast(fg: Hsl, bg: Hsl): number {
 }
 
 const AA_NORMAL_TEXT = 4.5;
+const PRESETS = ['precision', 'cockpit', 'studio', 'obsidian'] as const;
+const MODES = ['light', 'dark'] as const;
 
-// [主题, 前景令牌, 背景令牌, 最低对比度, 说明]
-const CASES: [string, string, string, number, string][] = [
-  [':root', 'destructive-text', 'background', AA_NORMAL_TEXT, '#2027 错误正文（白底）'],
-  [':root', 'destructive-text', 'card', AA_NORMAL_TEXT, '#2027 错误正文（卡片底）'],
-  [':root', 'destructive-text', 'muted', AA_NORMAL_TEXT, '#2027 错误正文（浅灰底）'],
-  ['.dark', 'destructive-text', 'background', AA_NORMAL_TEXT, '#2027 错误正文（深色底）'],
-  ['.dark', 'destructive-text', 'card', AA_NORMAL_TEXT, '#2027 错误正文（深色卡片）'],
-  // 顺手钉住此前已按同一修法裁决过的取值，防回落
-  [':root', 'muted-foreground', 'background', AA_NORMAL_TEXT, '次要文字（白底）'],
-  [':root', 'primary', 'background', AA_NORMAL_TEXT, '主色文字（白底）'],
-  ['.dark', 'muted-foreground', 'card', AA_NORMAL_TEXT, '次要文字（深色卡片）'],
+// [前景令牌, 背景令牌, 最低对比度, 说明]
+const PAIRS: [string, string, number, string][] = [
+  ['foreground', 'background', AA_NORMAL_TEXT, '正文（背景）'],
+  ['foreground', 'card', AA_NORMAL_TEXT, '正文（卡片）'],
+  ['muted-foreground', 'background', AA_NORMAL_TEXT, '次要文字（背景）'],
+  ['muted-foreground', 'card', AA_NORMAL_TEXT, '次要文字（卡片）'],
+  ['muted-foreground', 'muted', AA_NORMAL_TEXT, '次要文字（浅灰底）'],
+  ['primary', 'background', AA_NORMAL_TEXT, '主色文字（背景）'],
+  ['primary', 'card', AA_NORMAL_TEXT, '主色文字（卡片）'],
+  ['primary-foreground', 'primary', AA_NORMAL_TEXT, '主按钮文字'],
+  ['destructive-text', 'background', AA_NORMAL_TEXT, '#2027 错误正文（背景）'],
+  ['destructive-text', 'card', AA_NORMAL_TEXT, '#2027 错误正文（卡片）'],
+  ['destructive-text', 'muted', AA_NORMAL_TEXT, '#2027 错误正文（浅灰底）'],
+  ['warning-text', 'card', AA_NORMAL_TEXT, '警告正文（卡片）'],
+  ['warning-text', 'muted', AA_NORMAL_TEXT, '警告正文（浅灰底）'],
+  ['success-text', 'card', AA_NORMAL_TEXT, '成功正文（卡片）'],
+  ['success-text', 'muted', AA_NORMAL_TEXT, '成功正文（浅灰底）'],
+  ['info-text', 'card', AA_NORMAL_TEXT, '信息正文（卡片）'],
+  ['info-text', 'muted', AA_NORMAL_TEXT, '信息正文（浅灰底）'],
+  ['sidebar-foreground', 'sidebar', AA_NORMAL_TEXT, '侧栏文字'],
+  ['sidebar-active-foreground', 'sidebar-active', AA_NORMAL_TEXT, '侧栏激活项文字'],
 ];
 
-describe('主题色对比度（WCAG AA）', () => {
-  it.each(CASES)('%s：%s on %s ≥ %s（%s）', (theme, fg, bg, min, why) => {
-    const tokens = tokensOf(theme);
-    expect(tokens[fg], `${theme} 缺少令牌 --${fg}`).toBeDefined();
-    expect(tokens[bg], `${theme} 缺少令牌 --${bg}`).toBeDefined();
-    const ratio = contrast(tokens[fg], tokens[bg]);
-    // why 一并带进失败信息，方便判断该调哪一侧
-    expect(ratio, `${why}：--${fg} on --${bg} = ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(min);
-  });
+describe('4 主题 × 浅/深双模式 WCAG AA 对比度矩阵', () => {
+  for (const preset of PRESETS) {
+    for (const mode of MODES) {
+      describe(`${preset} (${mode})`, () => {
+        const tokens = resolvedTokens(preset, mode);
 
-  it('destructive-text 与 destructive 是两个用途不同的令牌（不合并）', () => {
-    const light = tokensOf(':root');
-    const dark = tokensOf('.dark');
-    // 文字令牌必须比填充令牌更深（亮色）/更亮（深色），否则 AA 无从谈起
-    expect(light['destructive-text'].l).toBeLessThan(light.destructive.l);
-    expect(dark['destructive-text'].l).toBeGreaterThan(dark.destructive.l);
+        it.each(PAIRS)('%s on %s ≥ %s（%s）', (fg, bg, min, why) => {
+          expect(tokens[fg], `${preset}/${mode} 缺少令牌 --${fg}`).toBeDefined();
+          expect(tokens[bg], `${preset}/${mode} 缺少令牌 --${bg}`).toBeDefined();
+          const ratio = contrast(tokens[fg], tokens[bg]);
+          expect(ratio, `${preset}/${mode} ${why}：--${fg} on --${bg} = ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(min);
+        });
+      });
+    }
+  }
+
+  it.each(PRESETS)('%s：语义文字令牌与填充令牌保持亮度分离（亮色更深 / 深色更亮）', (preset) => {
+    const light = resolvedTokens(preset, 'light');
+    const dark = resolvedTokens(preset, 'dark');
+    for (const key of ['destructive', 'warning', 'success', 'info'] as const) {
+      expect(light[`${key}-text`].l).toBeLessThan(light[key].l);
+      expect(dark[`${key}-text`].l).toBeGreaterThan(dark[key].l);
+    }
   });
 });

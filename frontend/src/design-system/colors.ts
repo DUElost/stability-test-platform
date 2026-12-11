@@ -7,14 +7,14 @@
 
 /**
  * 状态文字颜色
- * 用于状态文字、图标等前景色
+ * 用于状态文字、图标等前景色（统一采用 WCAG AA 达标语义文字令牌）
  */
 export const STATUS_TEXT_COLORS = {
   primary: 'text-primary',
-  success: 'text-success',
-  warning: 'text-warning',
-  error: 'text-destructive',
-  info: 'text-info',
+  success: 'text-success-text',
+  warning: 'text-warning-text',
+  error: 'text-destructive-text',
+  info: 'text-info-text',
   muted: 'text-muted-foreground',
   default: 'text-foreground',
 } as const;
@@ -113,25 +113,25 @@ export const PLAN_RUN_HERO_SURFACE = {
 } as const;
 
 export const FINISHING_BADGE_COLORS =
-  'bg-sky-100 text-sky-900 hover:bg-sky-100 dark:bg-sky-950 dark:text-sky-200 dark:hover:bg-sky-950';
+  'border-info/35 bg-info/15 text-info-text hover:bg-info/20';
 
 export const PLAN_RUN_HERO_BADGE = {
   QUEUED: 'border-border bg-card text-muted-foreground',
-  PRECHECK: 'border-info/40 bg-card text-info',
+  PRECHECK: 'border-info/40 bg-card text-info-text',
   RUNNING: 'border-primary/40 bg-card text-primary',
-  SUCCESS: 'border-success/40 bg-card text-success',
-  PARTIAL_SUCCESS: 'border-warning/40 bg-card text-warning',
-  FAILED: 'border-destructive/40 bg-card text-destructive',
+  SUCCESS: 'border-success/40 bg-card text-success-text',
+  PARTIAL_SUCCESS: 'border-warning/40 bg-card text-warning-text',
+  FAILED: 'border-destructive/40 bg-card text-destructive-text',
 } as const;
 
 /** PlanRun Topbar 状态胶囊（含 ring） */
 export const PLAN_RUN_STATUS_PILL: Record<PlanRunHeroStatus, string> = {
-  QUEUED: 'bg-muted/40 text-muted-foreground ring-border',
-  PRECHECK: 'bg-info/10 text-info ring-info/30',
-  RUNNING: 'bg-warning/10 text-warning ring-warning/30',
-  SUCCESS: 'bg-success/10 text-success ring-success/30',
-  PARTIAL_SUCCESS: 'bg-warning/10 text-warning ring-warning/30',
-  FAILED: 'bg-destructive/10 text-destructive ring-destructive/30',
+  QUEUED: 'bg-muted/60 text-muted-foreground ring-border',
+  PRECHECK: 'bg-info/12 text-info-text ring-info/30',
+  RUNNING: 'bg-warning/12 text-warning-text ring-warning/30',
+  SUCCESS: 'bg-success/12 text-success-text ring-success/30',
+  PARTIAL_SUCCESS: 'bg-warning/12 text-warning-text ring-warning/30',
+  FAILED: 'bg-destructive/12 text-destructive-text ring-destructive/30',
 } as const;
 
 export type PlanRunHeroStatus = keyof typeof PLAN_RUN_HERO_SURFACE;
