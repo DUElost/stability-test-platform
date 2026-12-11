@@ -18,7 +18,7 @@ Class: feature
    - 彻底废止 PRECHECK 阶段的同步 `verify_scripts` RPC 与同步 SFTP 推脚本；
    - 并发读取 NATS KV `host_capabilities` 核验主机新鲜度、能力集与包摘要：缺包主机异步发布 `sync_packages`（发布异常捕获并记入 blocker，绝不阻断回队 `QUEUED`）；
    - Phase B 单短异步事务按 `PlanRun → PlanRunHost → Host → Device` 稳定锁序原子物化 `JobInstance`、`DeviceLease` 并在同事务持久化 `run_context["v2_dispatch_outbox"]`（携带完整的 `StageStepSpec`、参数 JSON、专项 `specialty_key`、`effective_duration_seconds` 与包摘要）；
-   - NATS 发布失败或提交后触发墙钟超时均如实返回 `dispatch_pending`，支持同 `attempt_id` 幂等重入或 `flush_pending_dispatches_v2` 后台补发，直至发布确认后清空 outbox 并转 `completed`。
+   - NATS 发布失败或提交后触发墙钟超时均如实返回 `dispatch_pending`，支持同 `attempt_id` 幂等重入或 `flush_pending_dispatches_v2` 后台补发，直至发布确认后清空 outbox 并转 `completed`；补发发前与写回均在 `PlanRun FOR NO KEY UPDATE` 下复验 `PlanRun=RUNNING`、run/host 级 `abort_requested`、`Job=PENDING` 与 `ACTIVE` 租约代次匹配，已中止或失租作业零发送并标记 `dispatch_state.status="cancelled"`。
 4. **V2 路由与生命周期接线**：新增 `backend/api/schemas/telemetry_v2.py`、`backend/api/routes/telemetry_v2.py` 并在 `backend/main.py` 按开关装配。
 
 ## Alternatives

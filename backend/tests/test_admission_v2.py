@@ -10,12 +10,13 @@ import time
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from backend.api.schemas.telemetry_v2 import HostCapabilitiesIn, PackageDigestIn
-from backend.core.database import normalize_async_database_url
+from backend.core.database import normalize_async_database_url, normalize_sync_database_url
 from backend.core.nats_bus import KV_HOST_CAPABILITIES, NatsBus, STREAM_COMMANDS
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import (
@@ -29,12 +30,14 @@ from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
+import backend.services.admission_v2 as admission_v2_mod
 from backend.services.admission_v2 import (
     admit_plan_run_v2,
     evaluate_hosts_from_kv,
     evaluate_plan_run_readiness_v2,
     flush_pending_dispatches_v2,
 )
+from backend.services.plan_run_abort import abort_plan_run
 from backend.services.telemetry_kv import (
     encode_kv_segment,
     publish_host_capabilities,
@@ -396,6 +399,326 @@ async def test_wall_budget_timeout_after_commit_reports_dispatch_pending_not_req
     assert sweep["commands_published"] == 1
     assert sweep["commands_pending"] == 0
     assert len(bus.js_events) == 1
+
+
+def _run_formal_abort_sync(
+    plan_run_id: int,
+    *,
+    reason: str = "r4_r2_test_abort",
+    host_id: str | None = None,
+) -> None:
+    """使用独立同步 PG 会话调用真实 ``abort_plan_run`` 服务并提交，复现正式中止交错。"""
+    sync_url = normalize_sync_database_url(os.environ["TEST_DATABASE_URL"])
+    engine = create_engine(sync_url, poolclass=NullPool)
+    try:
+        with Session(engine) as sync_db:
+            abort_plan_run(plan_run_id, db=sync_db, reason=reason, host_id=host_id)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r4_r2_targeted_flush_after_formal_abort_plan_run_sends_zero_and_cancels(
+    async_db_factory,
+):
+    """R4-R2 反例 1：正式 abort_plan_run 提交后，定点 flush 绝不发送执行指令，且不写成 completed。"""
+    bus = _FakeNatsBus(fail_js_publish=True)
+    run_id, attempt_id, _ = await _seed_precheck_run(async_db_factory, host_id="host-r4-abort-1")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-r4-abort-1",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+
+    res1 = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res1["outcome"] == "dispatch_pending"
+
+    # 调用正式中止服务：PENDING 作业转 ABORTED、PlanRun 转 FAILED
+    _run_formal_abort_sync(run_id, reason="targeted_flush_abort")
+
+    bus.fail_js_publish = False
+    flush_out = await flush_pending_dispatches_v2(
+        bus=bus, session_factory=async_db_factory, plan_run_id=run_id
+    )
+    assert flush_out["commands_published"] == 0
+    assert flush_out["commands_pending"] == 0
+    assert flush_out["commands_cancelled"] == 1
+    assert bus.js_events == []
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        job = (await session.execute(select(JobInstance).where(JobInstance.plan_run_id == run_id))).scalar_one()
+        assert pr is not None
+        assert pr.status == PlanRunStatus.FAILED.value
+        assert job.status == JobStatus.ABORTED.value
+        assert "v2_dispatch_outbox" not in pr.run_context
+        assert pr.run_context["dispatch_state"]["status"] == "cancelled"
+        assert pr.run_context["abort_requested"]["reason"] == "targeted_flush_abort"
+
+
+@pytest.mark.asyncio
+async def test_r4_r2_scan_interleaving_abort_before_flush_sends_zero_and_cancels(
+    async_db_factory, monkeypatch
+):
+    """R4-R2 反例 2：扫描选中 RUNNING 后、进入 flush 前正式 abort 提交，flush 必须零发送并标 cancelled。"""
+    bus = _FakeNatsBus(fail_js_publish=True)
+    run_id, attempt_id, _ = await _seed_precheck_run(async_db_factory, host_id="host-r4-abort-scan")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-r4-abort-scan",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+
+    res1 = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res1["outcome"] == "dispatch_pending"
+
+    real_flush = admission_v2_mod._flush_dispatch_outbox_async
+    aborted_once = {"done": False}
+
+    async def _interleaved_flush(session_factory, *, bus, plan_run_id):
+        if plan_run_id == run_id and not aborted_once["done"]:
+            aborted_once["done"] = True
+            _run_formal_abort_sync(run_id, reason="scan_interleave_abort")
+        return await real_flush(session_factory, bus=bus, plan_run_id=plan_run_id)
+
+    monkeypatch.setattr(admission_v2_mod, "_flush_dispatch_outbox_async", _interleaved_flush)
+
+    bus.fail_js_publish = False
+    sweep = await flush_pending_dispatches_v2(bus=bus, session_factory=async_db_factory)
+    assert aborted_once["done"] is True
+    assert sweep["runs_scanned"] == 1
+    assert sweep["commands_published"] == 0
+    assert sweep["commands_pending"] == 0
+    assert sweep["commands_cancelled"] == 1
+    assert bus.js_events == []
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr is not None
+        assert pr.status == PlanRunStatus.FAILED.value
+        assert "v2_dispatch_outbox" not in pr.run_context
+        assert pr.run_context["dispatch_state"]["status"] == "cancelled"
+        assert pr.run_context["abort_requested"]["reason"] == "scan_interleave_abort"
+
+
+@pytest.mark.asyncio
+async def test_r4_r2_same_attempt_retry_after_abort_and_released_lease_send_zero(async_db_factory):
+    """R4-R2 补充：同 attempt 重试遇已中止 Run，或租约已释放时，均零发送并标 cancelled。"""
+    # Part A：正式 abort 后以相同 attempt_id 重入 admit_plan_run_v2
+    bus1 = _FakeNatsBus(fail_js_publish=True)
+    run_a, att_a, _ = await _seed_precheck_run(async_db_factory, host_id="host-r4-retry-abort")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-r4-retry-abort",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus1,
+    )
+    res_a1 = await admit_plan_run_v2(run_a, att_a, bus=bus1, session_factory=async_db_factory)
+    assert res_a1["outcome"] == "dispatch_pending"
+
+    _run_formal_abort_sync(run_a, reason="retry_after_abort")
+    bus1.fail_js_publish = False
+    res_a2 = await admit_plan_run_v2(run_a, att_a, bus=bus1, session_factory=async_db_factory)
+    assert res_a2["outcome"] == "cancelled"
+    assert res_a2["commands_published"] == 0
+    assert res_a2["commands_cancelled"] == 1
+    assert bus1.js_events == []
+
+    # Part B：PlanRun 仍 RUNNING 但租约已被释放（无匹配 ACTIVE 租约）
+    bus2 = _FakeNatsBus(fail_js_publish=True)
+    run_b, att_b, dev_b = await _seed_precheck_run(async_db_factory, host_id="host-r4-unleased")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-r4-unleased",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus2,
+    )
+    res_b1 = await admit_plan_run_v2(run_b, att_b, bus=bus2, session_factory=async_db_factory)
+    assert res_b1["outcome"] == "dispatch_pending"
+
+    async with async_db_factory() as session:
+        lease = (await session.execute(select(DeviceLease).where(DeviceLease.device_id == dev_b))).scalar_one()
+        lease.status = LeaseStatus.RELEASED.value
+        await session.commit()
+
+    bus2.fail_js_publish = False
+    flush_b = await flush_pending_dispatches_v2(
+        bus=bus2, session_factory=async_db_factory, plan_run_id=run_b
+    )
+    assert flush_b["commands_published"] == 0
+    assert flush_b["commands_cancelled"] == 1
+    assert bus2.js_events == []
+    async with async_db_factory() as session:
+        pr_b = await session.get(PlanRun, run_b)
+        assert pr_b is not None
+        assert "v2_dispatch_outbox" not in pr_b.run_context
+        assert pr_b.run_context["dispatch_state"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_r4_r2_host_scoped_abort_cancels_only_aborted_host_and_flushes_healthy_host(
+    async_db_factory,
+):
+    """R4-R2 多机 host 级中止：仅剪除被中止主机作业，未中止主机仍正常补发。"""
+    now = datetime.now(timezone.utc)
+    attempt_id = f"att-multi-{uuid.uuid4().hex[:8]}"
+    async with async_db_factory() as session:
+        for hid, ip_tail in (("host-multi-1", 101), ("host-multi-2", 102)):
+            session.add(
+                Host(
+                    id=hid,
+                    hostname=hid,
+                    name=hid,
+                    ip=f"198.51.100.{ip_tail}",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    last_agent_instance_id="inst-m",
+                )
+            )
+        script = (
+            await session.execute(
+                select(Script).where(Script.name == "monkey_start", Script.version == "2.0.0")
+            )
+        ).scalar_one_or_none()
+        if script is None:
+            session.add(
+                Script(
+                    name="monkey_start",
+                    display_name="Monkey Start",
+                    category="stability",
+                    script_type="python",
+                    version="2.0.0",
+                    nfs_path="/scripts/monkey_start/v2/run.py",
+                    content_sha256="b" * 64,
+                    package_sha256="a" * 64,
+                    is_active=True,
+                )
+            )
+        plan = Plan(name=f"plan-multi-{uuid.uuid4().hex[:6]}", description="multi-host abort test")
+        session.add(plan)
+        await session.flush()
+
+        dev1 = Device(
+            serial=f"SER-M1-{uuid.uuid4().hex[:6]}",
+            host_id="host-multi-1",
+            model="NX3",
+            platform="MTK",
+            status="ONLINE",
+            adb_state="device",
+            adb_connected=True,
+            last_seen=now,
+        )
+        dev2 = Device(
+            serial=f"SER-M2-{uuid.uuid4().hex[:6]}",
+            host_id="host-multi-2",
+            model="NX3",
+            platform="MTK",
+            status="ONLINE",
+            adb_state="device",
+            adb_connected=True,
+            last_seen=now,
+        )
+        session.add_all([dev1, dev2])
+        await session.flush()
+
+        pr = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.PRECHECK.value,
+            run_type="MANUAL",
+            plan_snapshot={
+                "plan_name": plan.name,
+                "plan": {"specialty_key": "monkey", "timeout_seconds": 1800, "patrol_interval_seconds": 60},
+                "steps": [
+                    {
+                        "step_key": "s1",
+                        "stage": "patrol",
+                        "script_name": "monkey_start",
+                        "script_version": "2.0.0",
+                        "params": {},
+                        "timeout_seconds": 300,
+                    }
+                ],
+            },
+            run_context={},
+            enqueued_at=now - timedelta(seconds=10),
+            precheck_started_at=now,
+            admission_attempt_id=attempt_id,
+        )
+        session.add(pr)
+        await session.flush()
+        prh1 = PlanRunHost(plan_run_id=pr.id, host_id="host-multi-1", status="QUEUED")
+        prh2 = PlanRunHost(plan_run_id=pr.id, host_id="host-multi-2", status="QUEUED")
+        session.add_all([prh1, prh2])
+        await session.flush()
+        session.add_all(
+            [
+                PlanRunTargetDevice(
+                    plan_run_id=pr.id,
+                    plan_run_host_id=prh1.id,
+                    device_id=dev1.id,
+                    host_id_snapshot="host-multi-1",
+                    sort_order=0,
+                ),
+                PlanRunTargetDevice(
+                    plan_run_id=pr.id,
+                    plan_run_host_id=prh2.id,
+                    device_id=dev2.id,
+                    host_id_snapshot="host-multi-2",
+                    sort_order=1,
+                ),
+            ]
+        )
+        await session.commit()
+        run_id = pr.id
+
+    bus = _FakeNatsBus(fail_js_publish=True)
+    for hid in ("host-multi-1", "host-multi-2"):
+        await publish_host_capabilities(
+            HostCapabilitiesIn(
+                host_id=hid,
+                agent_version="2.0.0",
+                installed_packages=[
+                    PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+                ],
+            ),
+            bus=bus,
+        )
+
+    res1 = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res1["outcome"] == "dispatch_pending"
+    assert res1["commands_pending"] == 2
+
+    # 仅中止 host-multi-1，host-multi-2 仍有效
+    _run_formal_abort_sync(run_id, host_id="host-multi-1", reason="host_upgrade")
+
+    bus.fail_js_publish = False
+    flush_out = await flush_pending_dispatches_v2(
+        bus=bus, session_factory=async_db_factory, plan_run_id=run_id
+    )
+    assert flush_out["commands_published"] == 1
+    assert flush_out["commands_cancelled"] == 1
+    assert flush_out["commands_pending"] == 0
+    assert len(bus.js_events) == 1
+    assert "host-multi-2" in bus.js_events[0][0]
+    assert "host-multi-1" not in bus.js_events[0][0]
 
 
 @pytest.mark.asyncio

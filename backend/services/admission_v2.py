@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -48,6 +49,7 @@ from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 from backend.services.errors import NotFound, ServiceUnavailable
 from backend.services.plan_dispatcher_core import build_lifecycle_from_snapshot
+from backend.services.plan_run_context import abort_pending_job_ids, run_abort_pending
 from backend.services.state_machine import PlanRunStateMachine
 from backend.services.telemetry_kv import encode_kv_segment, read_host_capabilities
 from backend.services.vbus_flash_admission import is_vbus_flash_snapshot
@@ -956,27 +958,167 @@ async def _commit_admission_tx_async(
     return "admitted", {"jobs_created": len(dispatches)}, dispatches
 
 
+@dataclass(frozen=True)
+class _OutboxFlushResult:
+    published: int
+    remaining: int
+    cancelled: int
+    error: Optional[str]
+    state: str  # "completed" | "dispatch_pending" | "cancelled" | "empty" | "not_found"
+
+
+async def _partition_eligible_outbox_items(
+    session: AsyncSession,
+    *,
+    plan_run_id: int,
+    run_ctx: dict[str, Any],
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按 PG 现时事实过滤可派发 outbox 条目：仅放行 PENDING、未被 abort 覆盖且持有匹配 ACTIVE 租约的作业。"""
+    if not items:
+        return [], []
+
+    item_job_ids = sorted({int(it["job_id"]) for it in items if it.get("job_id") is not None})
+    if not item_job_ids:
+        return [], list(items)
+
+    job_rows = (
+        await session.execute(
+            select(JobInstance).where(JobInstance.id.in_(item_job_ids))
+        )
+    ).scalars().all()
+    jobs_by_id = {int(j.id): j for j in job_rows}
+
+    lease_rows = (
+        await session.execute(
+            select(DeviceLease).where(
+                DeviceLease.job_id.in_(item_job_ids),
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            )
+        )
+    ).scalars().all()
+    active_lease_by_job = {int(ls.job_id): ls for ls in lease_rows if ls.job_id is not None}
+
+    aborted_job_ids = abort_pending_job_ids(
+        run_ctx,
+        [(int(it["job_id"]), str(it.get("host_id") or "")) for it in items if it.get("job_id") is not None],
+    )
+
+    eligible: list[dict[str, Any]] = []
+    cancelled: list[dict[str, Any]] = []
+    for it in items:
+        raw_jid = it.get("job_id")
+        if raw_jid is None:
+            cancelled.append(it)
+            continue
+        jid = int(raw_jid)
+        job = jobs_by_id.get(jid)
+        lease = active_lease_by_job.get(jid)
+        expected_gen = int(it.get("lease_fencing_token") or 0)
+        if (
+            job is None
+            or int(job.plan_run_id) != plan_run_id
+            or job.status != JobStatus.PENDING.value
+            or jid in aborted_job_ids
+            or lease is None
+            or int(lease.lease_generation or 0) != expected_gen
+        ):
+            cancelled.append(it)
+        else:
+            eligible.append(it)
+    return eligible, cancelled
+
+
 async def _flush_dispatch_outbox_async(
     session_factory: Callable[[], Any],
     *,
     bus: NatsBus,
     plan_run_id: int,
-) -> tuple[int, int, Optional[str]]:
+) -> _OutboxFlushResult:
     """幂等冲刷 ``PlanRun.run_context['v2_dispatch_outbox']`` 至 NATS ``STP_COMMANDS``（R4）。
 
-    返回 ``(published_now, remaining_pending, last_error)``。
+    发前与写回均在 ``PlanRun FOR NO KEY UPDATE`` 下复验 PG 生命周期事实：
+    - PlanRun 非 ``RUNNING`` 或处于 run 级 ``abort_requested`` 在窗 → 零发布，清空 outbox 并标记
+      ``dispatch_state.status="cancelled"``（绝不写成 ``completed``）；
+    - 逐作业校验 ``JobInstance.status == PENDING``、未被 host/run abort 覆盖且 ``ACTIVE`` 租约
+      代次匹配；已中止/已终态/失租条目立即剪除不发送。
     """
+    # Step 1：发前在行锁下复验 PlanRun、Abort、Job 与 ACTIVE Lease 事实
+    eligible: list[dict[str, Any]] = []
+    pre_cancelled_count = 0
     async with session_factory() as session:
-        pr = await session.get(PlanRun, plan_run_id)
+        pr = (
+            await session.execute(
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
         if pr is None:
-            return 0, 0, None
-        pending = list((pr.run_context or {}).get("v2_dispatch_outbox") or [])
+            await session.rollback()
+            return _OutboxFlushResult(0, 0, 0, None, "not_found")
 
-    if not pending:
-        return 0, 0, None
+        run_ctx = dict(pr.run_context or {})
+        pending = list(run_ctx.get("v2_dispatch_outbox") or [])
+        if not pending:
+            await session.rollback()
+            return _OutboxFlushResult(0, 0, 0, None, "empty")
 
+        run_abort = run_abort_pending(run_ctx)
+        if pr.status != PlanRunStatus.RUNNING.value or run_abort:
+            reason = f"cancelled_before_dispatch:status={pr.status}:abort={run_abort}"
+            run_ctx.pop("v2_dispatch_outbox", None)
+            dispatch_state = dict(run_ctx.get("dispatch_state") or {})
+            dispatch_state["status"] = "cancelled"
+            dispatch_state["last_error"] = reason
+            run_ctx["dispatch_state"] = dispatch_state
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+            logger.info(
+                "v2_dispatch_outbox_cancelled_before_publish plan_run=%d cancelled=%d reason=%s",
+                plan_run_id,
+                len(pending),
+                reason,
+            )
+            return _OutboxFlushResult(0, 0, len(pending), reason, "cancelled")
+
+        eligible, cancelled_items = await _partition_eligible_outbox_items(
+            session,
+            plan_run_id=plan_run_id,
+            run_ctx=run_ctx,
+            items=pending,
+        )
+        pre_cancelled_count = len(cancelled_items)
+        if not eligible:
+            reason = "all_pending_jobs_cancelled_or_unleased"
+            run_ctx.pop("v2_dispatch_outbox", None)
+            dispatch_state = dict(run_ctx.get("dispatch_state") or {})
+            dispatch_state["status"] = "cancelled"
+            dispatch_state["last_error"] = reason
+            run_ctx["dispatch_state"] = dispatch_state
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+            logger.info(
+                "v2_dispatch_outbox_all_jobs_cancelled plan_run=%d cancelled=%d",
+                plan_run_id,
+                pre_cancelled_count,
+            )
+            return _OutboxFlushResult(0, 0, pre_cancelled_count, reason, "cancelled")
+
+        if cancelled_items:
+            run_ctx["v2_dispatch_outbox"] = eligible
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+        else:
+            await session.rollback()
+
+    # Step 2：仅对已复验仍有效的作业发布 Protobuf StageDispatchCommand
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    encoded = [_build_stage_dispatch_envelope(item, now_ms=now_ms) for item in pending]
+    encoded = [_build_stage_dispatch_envelope(item, now_ms=now_ms) for item in eligible]
     results = await asyncio.gather(
         *(
             bus.publish_jetstream(subject, payload, msg_id=cmd_id)
@@ -1000,36 +1142,79 @@ async def _flush_dispatch_outbox_async(
         else:
             succeeded_ids.add(cmd_id)
 
+    # Step 3：写回阶段在行锁下复读最新中止/终态事实，绝不把并发已中止任务写成 completed
     now = datetime.now(timezone.utc)
     async with session_factory() as session:
         pr = (
             await session.execute(
-                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if pr is None:
-            return len(succeeded_ids), 0, first_error
+            return _OutboxFlushResult(len(succeeded_ids), 0, pre_cancelled_count, first_error, "not_found")
 
         run_ctx = dict(pr.run_context or {})
         current_outbox = list(run_ctx.get("v2_dispatch_outbox") or [])
-        remaining = [
+        unsent = [
             item for item in current_outbox if str(item.get("command_id")) not in succeeded_ids
         ]
         dispatch_state = dict(run_ctx.get("dispatch_state") or {})
-        if not remaining:
+        run_abort_now = run_abort_pending(run_ctx)
+        if pr.status != PlanRunStatus.RUNNING.value or run_abort_now:
+            reason = f"cancelled_during_dispatch:status={pr.status}:abort={run_abort_now}"
             run_ctx.pop("v2_dispatch_outbox", None)
-            dispatch_state["status"] = "completed"
-            dispatch_state["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
-            dispatch_state["last_error"] = None
+            dispatch_state["status"] = "cancelled"
+            dispatch_state["last_error"] = reason
+            run_ctx["dispatch_state"] = dispatch_state
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+            return _OutboxFlushResult(
+                len(succeeded_ids),
+                0,
+                pre_cancelled_count + len(unsent),
+                reason,
+                "cancelled",
+            )
+
+        remaining_eligible, post_cancelled = await _partition_eligible_outbox_items(
+            session,
+            plan_run_id=plan_run_id,
+            run_ctx=run_ctx,
+            items=unsent,
+        )
+        total_cancelled = pre_cancelled_count + len(post_cancelled)
+        if not remaining_eligible:
+            run_ctx.pop("v2_dispatch_outbox", None)
+            if succeeded_ids:
+                dispatch_state["status"] = "completed"
+                dispatch_state["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+                dispatch_state["last_error"] = None
+                final_state = "completed"
+            else:
+                dispatch_state["status"] = "cancelled"
+                dispatch_state["last_error"] = "all_pending_jobs_cancelled_or_unleased"
+                final_state = "cancelled"
         else:
-            run_ctx["v2_dispatch_outbox"] = remaining
+            run_ctx["v2_dispatch_outbox"] = remaining_eligible
             dispatch_state["status"] = "dispatch_pending"
             dispatch_state["last_error"] = first_error
+            final_state = "dispatch_pending"
+
         run_ctx["dispatch_state"] = dispatch_state
         pr.run_context = run_ctx
         flag_modified(pr, "run_context")
         await session.commit()
-        return len(succeeded_ids), len(remaining), first_error
+        return _OutboxFlushResult(
+            len(succeeded_ids),
+            len(remaining_eligible),
+            total_cancelled,
+            first_error,
+            final_state,
+        )
 
 
 async def flush_pending_dispatches_v2(
@@ -1053,26 +1238,33 @@ async def flush_pending_dispatches_v2(
                 )
             ).all()
             for row_id, run_ctx in rows:
-                if isinstance(run_ctx, dict) and run_ctx.get("v2_dispatch_outbox"):
+                if (
+                    isinstance(run_ctx, dict)
+                    and run_ctx.get("v2_dispatch_outbox")
+                    and not run_abort_pending(run_ctx)
+                ):
                     target_ids.append(int(row_id))
 
     total_published = 0
     total_pending = 0
+    total_cancelled = 0
     errors: dict[int, str] = {}
     for rid in sorted(target_ids):
-        pub_cnt, rem_cnt, err = await _flush_dispatch_outbox_async(
+        res = await _flush_dispatch_outbox_async(
             session_factory,
             bus=active_bus,
             plan_run_id=rid,
         )
-        total_published += pub_cnt
-        total_pending += rem_cnt
-        if err:
-            errors[rid] = err
+        total_published += res.published
+        total_pending += res.remaining
+        total_cancelled += res.cancelled
+        if res.error and res.state == "dispatch_pending":
+            errors[rid] = res.error
     return {
         "runs_scanned": len(target_ids),
         "commands_published": total_published,
         "commands_pending": total_pending,
+        "commands_cancelled": total_cancelled,
         "errors": errors,
     }
 
@@ -1089,7 +1281,10 @@ async def _reconcile_post_timeout_state_async(
     async with session_factory() as session:
         pr = (
             await session.execute(
-                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if pr is None or pr.admission_attempt_id != attempt_id:
@@ -1113,27 +1308,41 @@ async def _reconcile_post_timeout_state_async(
             await session.commit()
             return {"outcome": "requeued", "queue_reason": "PRECHECK_STALE"}
 
-        if pr.status == PlanRunStatus.RUNNING.value:
-            run_ctx = dict(pr.run_context or {})
-            outbox = list(run_ctx.get("v2_dispatch_outbox") or [])
+        run_ctx = dict(pr.run_context or {})
+        outbox = list(run_ctx.get("v2_dispatch_outbox") or [])
+        if pr.status != PlanRunStatus.RUNNING.value or run_abort_pending(run_ctx):
             if outbox:
+                run_ctx.pop("v2_dispatch_outbox", None)
                 dispatch_state = dict(run_ctx.get("dispatch_state") or {})
-                dispatch_state["status"] = "dispatch_pending"
-                dispatch_state["last_error"] = "admission_wall_budget_exceeded_after_commit"
+                dispatch_state["status"] = "cancelled"
+                dispatch_state["last_error"] = f"cancelled_after_timeout:status={pr.status}"
                 run_ctx["dispatch_state"] = dispatch_state
                 pr.run_context = run_ctx
                 flag_modified(pr, "run_context")
                 await session.commit()
                 return {
-                    "outcome": "dispatch_pending",
-                    "reason": "admission_wall_budget_exceeded_after_commit",
-                    "commands_pending": len(outbox),
+                    "outcome": "cancelled",
+                    "commands_pending": 0,
+                    "commands_cancelled": len(outbox),
                 }
             await session.rollback()
-            return {"outcome": "admitted", "commands_pending": 0}
+            return {"outcome": "skipped_not_owner"}
 
+        if outbox:
+            dispatch_state = dict(run_ctx.get("dispatch_state") or {})
+            dispatch_state["status"] = "dispatch_pending"
+            dispatch_state["last_error"] = "admission_wall_budget_exceeded_after_commit"
+            run_ctx["dispatch_state"] = dispatch_state
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+            return {
+                "outcome": "dispatch_pending",
+                "reason": "admission_wall_budget_exceeded_after_commit",
+                "commands_pending": len(outbox),
+            }
         await session.rollback()
-        return {"outcome": "skipped_not_owner"}
+        return {"outcome": "admitted", "commands_pending": 0}
 
 
 async def admit_plan_run_v2(
@@ -1153,37 +1362,55 @@ async def admit_plan_run_v2(
     )
 
     async def _attempt_body() -> dict[str, Any]:
-        # Step 0：同 attempt 幂等续传——若上次 Phase B 已提交 RUNNING 但 NATS 发布未完成，
-        # 直接冲刷持久化 outbox，避免误报 skipped_not_owner 留下孤立 PENDING 作业（R4）。
+        # Step 0：同 attempt 幂等续传——若上次 Phase B 已离开 PRECHECK（RUNNING 或已中止终态）
+        # 且仍持有 outbox，在独立短事务下复验生命周期后再补发或剪除（R4 / R4-R2）。
+        should_resume_outbox = False
+        already_settled = False
         async with session_factory() as session:
             pr_existing = await session.get(PlanRun, plan_run_id)
             if (
                 pr_existing is not None
-                and pr_existing.status == PlanRunStatus.RUNNING.value
                 and pr_existing.admission_attempt_id == attempt_id
+                and pr_existing.status != PlanRunStatus.PRECHECK.value
             ):
                 pending_outbox = list((pr_existing.run_context or {}).get("v2_dispatch_outbox") or [])
                 if pending_outbox:
-                    published, remaining, err = await _flush_dispatch_outbox_async(
-                        session_factory,
-                        bus=active_bus,
-                        plan_run_id=plan_run_id,
-                    )
-                    if remaining == 0:
-                        return {
-                            "outcome": "admitted",
-                            "recovered_dispatch": True,
-                            "commands_published": published,
-                            "commands_pending": 0,
-                        }
-                    return {
-                        "outcome": "dispatch_pending",
-                        "recovered_dispatch": True,
-                        "commands_published": published,
-                        "commands_pending": remaining,
-                        "error": err,
-                    }
-                return {"outcome": "skipped_not_owner"}
+                    should_resume_outbox = True
+                else:
+                    already_settled = True
+
+        if already_settled:
+            return {"outcome": "skipped_not_owner"}
+        if should_resume_outbox:
+            flush_res = await _flush_dispatch_outbox_async(
+                session_factory,
+                bus=active_bus,
+                plan_run_id=plan_run_id,
+            )
+            if flush_res.state == "cancelled":
+                return {
+                    "outcome": "cancelled",
+                    "recovered_dispatch": True,
+                    "commands_published": flush_res.published,
+                    "commands_pending": 0,
+                    "commands_cancelled": flush_res.cancelled,
+                }
+            if flush_res.remaining == 0:
+                return {
+                    "outcome": "admitted",
+                    "recovered_dispatch": True,
+                    "commands_published": flush_res.published,
+                    "commands_pending": 0,
+                    "commands_cancelled": flush_res.cancelled,
+                }
+            return {
+                "outcome": "dispatch_pending",
+                "recovered_dispatch": True,
+                "commands_published": flush_res.published,
+                "commands_pending": flush_res.remaining,
+                "commands_cancelled": flush_res.cancelled,
+                "error": flush_res.error,
+            }
 
         # Phase A：零锁读取 + NATS KV 并发核验（零同步 RPC）
         eval_out = await evaluate_plan_run_readiness_v2(
@@ -1244,24 +1471,34 @@ async def admit_plan_run_v2(
             )
             return {"outcome": "requeued", "queue_reason": q_reason, "blockers": blockers}
         if outcome == "admitted":
-            published, remaining, err = await _flush_dispatch_outbox_async(
+            flush_res = await _flush_dispatch_outbox_async(
                 session_factory,
                 bus=active_bus,
                 plan_run_id=plan_run_id,
             )
-            if remaining == 0:
+            if flush_res.state == "cancelled":
+                return {
+                    "outcome": "cancelled",
+                    "jobs_created": len(dispatches),
+                    "commands_published": flush_res.published,
+                    "commands_pending": 0,
+                    "commands_cancelled": flush_res.cancelled,
+                }
+            if flush_res.remaining == 0:
                 return {
                     "outcome": "admitted",
                     "jobs_created": len(dispatches),
-                    "commands_published": published,
+                    "commands_published": flush_res.published,
                     "commands_pending": 0,
+                    "commands_cancelled": flush_res.cancelled,
                 }
             return {
                 "outcome": "dispatch_pending",
                 "jobs_created": len(dispatches),
-                "commands_published": published,
-                "commands_pending": remaining,
-                "error": err,
+                "commands_published": flush_res.published,
+                "commands_pending": flush_res.remaining,
+                "commands_cancelled": flush_res.cancelled,
+                "error": flush_res.error,
             }
         return {"outcome": outcome}
 
