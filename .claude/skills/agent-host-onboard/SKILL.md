@@ -11,13 +11,16 @@ type: event  # 低频事件场景（#2785 分型：HOLLOW 观察窗 60 天）
 > **下一次新机接入时**以当天实况复核后移除标记。
 >
 > **与 `control-plane-deploy` 的分工**：本 skill 覆盖「从裸机到 fleet 对齐」；热更新 /
-> 控制面升级 / scan / 回滚见 `control-plane-deploy`。
+> 控制面升级 / scan / 回滚见 `control-plane-deploy`；反向的退役拆除（主机退役 / 改作他用前
+> 移除 Agent 安装，含只改 IP 复用场景）见 `docs/operations/installation.md`「退役拆除」节。
 >
 > 权威细节：
 > - `docs/linux-agent-ansible-runbook.md`（Ansible 入口）
 > - `docs/production-minimum-deployment-checklist.md` §4（`.env` 模板）
 > - `docs/design/2026-storage-roles-and-aliases.md`（存储角色）
 > - `docs/operations/agent-version-and-hot-update.md`（热更新 env 同步规则）
+> - `docs/operations/installation.md`「退役拆除」（拆除序列与复用约束，2026-12-11 随
+>   12-10 冒充事故复盘补充；护栏 #4456）
 
 ## 0. 前置确认（只读）
 

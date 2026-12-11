@@ -232,7 +232,59 @@ local_aee_root=/var/stp-aee
 - **Host ID 始终由本站 API 分配**，清单不写 Host ID；Host 名固定 `<site.id>-<agent_key>`；
 - Agent 机器上的安装动作由控制面下发的既有安装链完成，脚本不直接改 Agent 配置。
 
-## 5. `verify` 与 `handover`
+### 退役拆除：把 Agent 安装从主机移除
+
+适用条件：Agent 主机退出 fleet——退役、报废、改作他用（预演机 / 测试台 / 返厂），或整机
+替换后旧机离场。改作他用时本节同样必须执行；只改 IP 不构成拆除——安装与 `.env` 里的
+`HOST_ID` 一旦保留，主机重启后 systemd 会以原 host 身份重新心跳劫持控制面。
+
+> 警告：2026-12-10 现网实例——被替换的旧 172.21.15.43 只改 IP 为 172.21.8.31 留作预演机，
+> 12-09 该机重启自动拉起 Agent，以 `172-21-15-43` 身份每 ~20s 心跳，劫持控制面 host 行的
+> `boot_id` / `last_agent_instance_id`；真机 coordinator 被判 stale 后 fence 并永久关闭
+> `OperationScheduler`（进程内无复位），当晚 16 台设备的刷机 Job 全部在 init 残留检查
+> ~1s 内 `init_return_check:not_executed`，进行中 Job 被 `recovery_cleanup_boot_mismatch`
+> 误杀，控制面 30 余小时无告警。护栏见 #4456。
+
+控制面侧前置（按顺序执行以下步骤）：
+
+1. 如果 host 不再由新机承接（退役 / 报废 / 改作他用）：执行退役
+   `POST /api/v1/hosts/{host_id}/retire`（admin；前置见 ADR-0038：无活跃 Job、无在途
+   PlanRun 引用）。
+   预期：`GET /api/v1/hosts` 中该 host 行 `retired_at` 非空。
+2. 如果 host_id 由新机同 IP 承接（整机替换）：新机不得退役；执行者核对 host 行的
+   `boot_id` 与 `agent_instance_id` 等于新机值（查法：新机 `cat /proc/sys/kernel/random/boot_id`
+   对 `GET /api/v1/hosts` 同名字段），且旧机必须继续走下面的拆除步骤。
+
+主机侧拆除（需要该机 root；以下路径为本站安装链的实际落点）：
+
+3. `sudo systemctl disable --now stability-test-agent`
+   预期：`systemctl is-active` 输出 `inactive`，`is-enabled` 输出 `disabled`。
+4. `sudo rm -f /etc/systemd/system/stability-test-agent.service && sudo systemctl daemon-reload`
+   预期：`systemctl list-unit-files | grep -i agent` 无输出。
+5. `sudo rm -f /etc/cron.d/stability-test-agent /etc/sudoers.d/stability-test-agent /usr/local/sbin/stp-agent-priv`
+   预期：三个路径 `ls` 均报 No such file。
+6. 如果需要事后取证：执行者先把所需日志 / run 记录复制到仓库外的本地存储位置（单机的
+   `logs/` 可达数十 GB，按需保留，不必整目录）。
+
+> 警告：第 7 步删除的 `.env` 含站点共享 `AGENT_SECRET`——该机改作他用后保留它等于把生产
+> 凭据留在非生产角色机上；复制出的日志与凭据均不得进入 Git。
+
+7. `sudo rm -rf /opt/stability-test-agent`
+   预期：目录不存在，`df -h /` 空闲回收对应量级。
+8. 卸载生产共享并移除 fstab 行（挂载点名因站点而异，生产站为 `/mnt/stp-aee` NFS 与
+   `/mnt/stp-log` CIFS；执行者逐行对照该机实际内容删除，不得整行通配批量删）：
+   `sudo umount -l <挂载点>`；编辑 `/etc/fstab` 删除对应行。
+   预期：`mount | grep stp` 与 `sudo grep stp /etc/fstab` 均无输出。
+
+拆除后验证：
+
+9. 在控制面机执行 `sudo awk '/<该机IP>/' /var/log/nginx/access.log | tail -1`。
+   预期：最后请求时间停止前进，观察窗内不再增长（心跳间隔约 21s，取 ≥2 个间隔核对）。
+10. 从 Agent inventory 移除该机的行（站点侧 `$STP_INVENTORY`，默认 `~/hosts.ini`；
+    生产 fleet 另有 `tools/ansible` 清单与 `configure_agents.yml` 使用的清单）。
+    预期：清单中已无该机 IP——批量热更新 / 配置下发不得再触达非 Agent 角色机。
+
+
 
 ```bash
 sudo ./deploy/install.sh verify                       # 登录/CSRF、Host/设备、noop 受控链
