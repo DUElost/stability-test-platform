@@ -9,7 +9,7 @@ Refs: #4447
 按批次 B20（载体 #4447）与领域/前端 IA 重构总纲 v1.2 §5.4 实施 `W3-U4`：
 
 1. **后端新增只读依赖包清单端点 `GET /api/v1/scripts/tool-packages`（零迁移，严格只读）**：
-   - 在 `backend/services/script_catalog.py` 新增 `list_tool_packages()`，仅读取 `tool_manifest.json` 中 `kind == "tool"` 族（刷机、日志扫描等外置宿主工具链），按版本号降序整理 `versions`，计算未退役 `latest_version` 与 `active_version_count`，不写入 `script` 业务表；
+   - 在 `backend/services/script_catalog.py` 新增 `list_tool_packages()`，仅读取 `tool_manifest.json` 中 `kind == "tool"` 族（刷机、日志扫描等外置宿主工具链），按版本号语义降序（同版本号按 manifest 登记逆序）整理 `versions`，计算未退役 `latest_version`（全退役族恒为 `None`，不回退退役版本）与 `active_version_count`，不写入 `script` 业务表；
    - 在 `backend/api/routes/scripts.py` 注册 `GET /api/v1/scripts/tool-packages`（鉴权 `get_current_active_user`，置于 `/{script_id}` 之前），在 `frontend/src/utils/api/types.ts`、`index.ts`、`tools.ts` 同步定义并登记 `tests/test_api_response_shape_contract.py` 双向对拍（`ToolPackageVersionOut` / `ToolPackageFamilyOut`）；
    - 同步补齐 `Dockerfile.backend` 的 `COPY tool_manifest.json ./` 与 `tools/dev/ui_review_env.py` 归档路径，修复容器化后端缺少 `/app/tool_manifest.json` 导致只读清单返回空列表的问题。
 2. **`ScriptManagementPage` 升级为「脚本库」（ADR-0051 只读包源语义）**：
@@ -29,11 +29,11 @@ Refs: #4447
 
 ## Verification
 
-- 后端与契约测试：`scripts/run_pytest.py backend/tests/api/test_scripts.py tests/test_api_response_shape_contract.py tests/test_frontend*.py` **75 passed**。
-- 前端静态检查与单测：`npm --prefix frontend run type-check`、`eslint --max-warnings 0`、`knip --include files --dependencies`（0 问题）、定向 Vitest **2 files / 18 passed**、全量 Vitest **170 files / 1603 passed**。
+- 后端与契约测试：`scripts/run_pytest.py backend/tests/api/test_scripts.py tests/test_api_response_shape_contract.py tests/test_frontend*.py` **75 passed**（含全退役族 `latest_version=None`、乱序多版本语义降序与前端防护断言）。
+- 前端静态检查与单测：`npm --prefix frontend run type-check`、`eslint --max-warnings 0`、`knip --include files --dependencies`（0 问题）、定向 Vitest **2 files / 19 passed**、全量 Vitest（首轮基线）**170 files / 1603 passed**。
 - 仓级门禁：`scripts/run_gates.py check:quick` **17/17 gates PASS**。
 - 隔离实机预览（`stp-ui-review`）：首轮实机探针捕获容器镜像缺少 `/app/tool_manifest.json` 与 `display_name === name` 重复副标题，修复并重建预览后复跑 Playwright 双视口（`1440×900` & `1280×800`）双主题（亮/暗）定向探针 **21/21 PASS**（含 7 族 `kind=tool` 依赖包实时加载、`Sheet`/`Dialog` Esc 关闭、`docOverflow === 0`、0 `pageerror`、0 `console.error`、0 HTTP 5xx），`ux_invariant_crawler.mjs` **14 routes / 0 errors**，并人工审阅全部实机截图；预览容器已通过 `ui_review_env.py down` 清理。
-- 远端 required CI：待 PR 推送后观察 6 项 required checks。
+- 远端 required CI：待返修提交推送后观察 6 项 required checks。
 
 ## Revisit
 

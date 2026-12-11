@@ -1107,7 +1107,7 @@ export default function ScriptManagementPage() {
                           </div>
                         </TableCell>
                         <TableCell className="px-3 py-2.5">
-                          {pkg.latest_version ? (
+                          {pkg.active_version_count > 0 && pkg.latest_version ? (
                             <span className={cn('rounded px-1.5 py-0.5 font-mono text-xs', STATUS_CHIP.success)}>
                               {pkg.latest_version}
                             </span>

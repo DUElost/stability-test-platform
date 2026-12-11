@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
@@ -209,10 +210,17 @@ def load_package_index(manifest_path: str | Path | None) -> Dict[Tuple[str, str]
     return index
 
 
+def _tool_version_sort_key(version: str) -> tuple[tuple[int, ...], str]:
+    """版本号语义降序比较键：按数字段逐位比较（如 1.10.0 > 1.2.0、2026.12.01 > 2026.10.01）。"""
+    parts = tuple(int(tok) for tok in re.findall(r"\d+", version))
+    return (parts, version)
+
+
 def list_tool_packages(manifest_path: str | Path | None = None) -> List[Dict[str, object]]:
     """只读列出 ``tool_manifest.json`` 中 ``kind == "tool"`` 的外置依赖包族（ADR-0051）。
 
-    零数据库写入、零包源写入；``versions`` 按 manifest 登记逆序（最新在前）返回。
+    零数据库写入、零包源写入；``versions`` 按版本号语义降序排列（同版本号按 manifest 登记逆序）；
+    ``latest_version`` 仅取最高未退役版本，全退役族恒为 ``None``。
     """
     doc = load_manifest(
         manifest_path if manifest_path is not None else _DEFAULT_MANIFEST_PATH
@@ -225,28 +233,31 @@ def list_tool_packages(manifest_path: str | Path | None = None) -> List[Dict[str
         if not isinstance(tool, dict) or tool.get("kind") != "tool":
             continue
         raw_versions = tool.get("versions") or []
-        parsed_versions: List[Dict[str, object]] = []
-        for entry in reversed(raw_versions):
+        indexed_versions: List[tuple[tuple[tuple[int, ...], str], int, Dict[str, object]]] = []
+        for idx, entry in enumerate(raw_versions):
             if not isinstance(entry, dict) or not entry.get("version"):
                 continue
-            parsed_versions.append(
-                {
-                    "version": str(entry["version"]),
-                    "artifact": str(entry["artifact"]) if entry.get("artifact") else None,
-                    "package_sha256": (
-                        str(entry["package_sha256"]) if entry.get("package_sha256") else None
-                    ),
-                    "script": str(entry["script"]) if entry.get("script") else None,
-                    "python": str(entry["python"]) if entry.get("python") else None,
-                    "retired": bool(entry.get("retired", False)),
-                }
+            ver_str = str(entry["version"])
+            indexed_versions.append(
+                (
+                    _tool_version_sort_key(ver_str),
+                    idx,
+                    {
+                        "version": ver_str,
+                        "artifact": str(entry["artifact"]) if entry.get("artifact") else None,
+                        "package_sha256": (
+                            str(entry["package_sha256"]) if entry.get("package_sha256") else None
+                        ),
+                        "script": str(entry["script"]) if entry.get("script") else None,
+                        "python": str(entry["python"]) if entry.get("python") else None,
+                        "retired": bool(entry.get("retired", False)),
+                    },
+                )
             )
+        indexed_versions.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        parsed_versions = [item[2] for item in indexed_versions]
         active_versions = [v for v in parsed_versions if not v["retired"]]
-        latest_version = (
-            str(active_versions[0]["version"])
-            if active_versions
-            else (str(parsed_versions[0]["version"]) if parsed_versions else None)
-        )
+        latest_version = str(active_versions[0]["version"]) if active_versions else None
         families.append(
             {
                 "name": str(name),

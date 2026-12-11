@@ -240,6 +240,50 @@ describe('ScriptManagementPage 深链与族折叠（#3350 / W3-U4）', () => {
     expect(within(dialog).getByText('已退役')).toBeInTheDocument();
   });
 
+  it('全退役依赖包族展示「全部已退役」且不会以活跃态误标已退役版本（PR #4450 R1）', async () => {
+    vi.mocked(api.scripts.listToolPackages).mockResolvedValueOnce([
+      {
+        name: 'Retired-Tool',
+        kind: 'tool',
+        latest_version: null,
+        active_version_count: 0,
+        versions: [
+          {
+            version: '1.1.0',
+            artifact: 'Retired-Tool-1.1.0.tar.gz',
+            package_sha256: 'd'.repeat(64),
+            script: 'old.py',
+            python: null,
+            retired: true,
+          },
+        ],
+      },
+      {
+        // 防卫性测试：即便后端旧缓存仍带 latest_version，active_version_count=0 也不得按活跃版渲染
+        name: 'Stale-Retired-Tool',
+        kind: 'tool',
+        latest_version: '0.9.0',
+        active_version_count: 0,
+        versions: [
+          {
+            version: '0.9.0',
+            artifact: 'Stale-Retired-Tool-0.9.0.tar.gz',
+            package_sha256: 'c'.repeat(64),
+            script: 'legacy.py',
+            python: null,
+            retired: true,
+          },
+        ],
+      },
+    ]);
+    renderAt('/script-management?tab=packages');
+
+    expect(await screen.findByText('Retired-Tool')).toBeInTheDocument();
+    expect(screen.getByText('Stale-Retired-Tool')).toBeInTheDocument();
+    expect(screen.getAllByText('全部已退役')).toHaveLength(2);
+    expect(screen.queryByText('0.9.0')).not.toBeInTheDocument();
+  });
+
   it('依赖包接口失败时显示错误态而非空表', async () => {
     vi.mocked(api.scripts.listToolPackages).mockRejectedValueOnce(new Error('manifest unreadable'));
     renderAt('/script-management?tab=packages');

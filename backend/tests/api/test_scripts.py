@@ -862,18 +862,30 @@ def test_list_tool_packages_requires_auth_and_reads_kind_tool_only(
     assert "check_device" not in repo_names
     assert all(item["kind"] == "tool" for item in repo_items)
 
-    # 自定义 manifest 覆盖：验证 retired 版本排除出 latest_version 与 active_version_count
+    # 自定义 manifest 覆盖：验证语义版本降序、retired 排除出 latest_version、
+    # 以及全退役族 latest_version=None & active_version_count=0（PR #4450 R1）
     manifest_file = tmp_path / "tool_manifest.json"
     manifest_file.write_text(
         '{"schema_version": 1, "tools": {'
         '"check_device": {"kind": "script", "versions": [{"version": "1.0.0", "retired": false}]},'
         '"Sample-Tool": {"kind": "tool", "versions": ['
-        '  {"version": "1.0.0", "artifact": "packages/Sample-Tool/1.0.0.tar.gz", "package_sha256": "'
+        '  {"version": "1.10.0", "artifact": "packages/Sample-Tool/1.10.0.tar.gz", "package_sha256": "'
         + "a" * 64
+        + '", "script": "run.py", "python": null, "retired": false},'
+        '  {"version": "1.2.0", "artifact": "packages/Sample-Tool/1.2.0.tar.gz", "package_sha256": "'
+        + "c" * 64
         + '", "script": "run.py", "python": null, "retired": false},'
         '  {"version": "2.0.0", "artifact": "packages/Sample-Tool/2.0.0.tar.gz", "package_sha256": "'
         + "b" * 64
         + '", "script": "run.py", "python": "venv/bin/python", "retired": true}'
+        ']},'
+        '"Retired-Tool": {"kind": "tool", "versions": ['
+        '  {"version": "1.0.0", "artifact": "packages/Retired-Tool/1.0.0.tar.gz", "package_sha256": "'
+        + "d" * 64
+        + '", "script": "old.py", "python": null, "retired": true},'
+        '  {"version": "1.1.0", "artifact": "packages/Retired-Tool/1.1.0.tar.gz", "package_sha256": "'
+        + "e" * 64
+        + '", "script": "old.py", "python": null, "retired": true}'
         "]}"
         "}}",
         encoding="utf-8",
@@ -882,13 +894,20 @@ def test_list_tool_packages_requires_auth_and_reads_kind_tool_only(
     custom_resp = client.get("/api/v1/scripts/tool-packages", headers=auth_headers)
     assert custom_resp.status_code == 200
     items = custom_resp.json()["data"]
-    assert len(items) == 1
-    assert items[0]["name"] == "Sample-Tool"
-    assert items[0]["latest_version"] == "1.0.0"
-    assert items[0]["active_version_count"] == 1
-    assert [v["version"] for v in items[0]["versions"]] == ["2.0.0", "1.0.0"]
-    assert items[0]["versions"][0]["retired"] is True
-    assert items[0]["versions"][1]["retired"] is False
+    by_name = {item["name"]: item for item in items}
+    assert set(by_name) == {"Sample-Tool", "Retired-Tool"}
+
+    sample = by_name["Sample-Tool"]
+    assert sample["latest_version"] == "1.10.0"
+    assert sample["active_version_count"] == 2
+    assert [v["version"] for v in sample["versions"]] == ["2.0.0", "1.10.0", "1.2.0"]
+    assert sample["versions"][0]["retired"] is True
+    assert sample["versions"][1]["retired"] is False
+
+    retired_only = by_name["Retired-Tool"]
+    assert retired_only["active_version_count"] == 0
+    assert retired_only["latest_version"] is None
+    assert [v["version"] for v in retired_only["versions"]] == ["1.1.0", "1.0.0"]
 
     # 缺失/坏 manifest 文件时 fail-safe 返回空列表而非 500
     monkeypatch.setenv("STP_TOOL_MANIFEST", str(tmp_path / "missing.json"))

@@ -145,7 +145,7 @@ export default function SchedulesPage() {
       if (statusFilter === 'enabled' && !s.enabled) return false;
       if (statusFilter === 'disabled' && s.enabled) return false;
       if (!q) return true;
-      const planLabel = planNameById.get(s.plan_id) ?? `Plan #${s.plan_id}`;
+      const planLabel = planNameById.get(s.plan_id) ?? `测试方案 #${s.plan_id}`;
       return (
         s.name.toLowerCase().includes(q) ||
         s.cron_expr.toLowerCase().includes(q) ||
@@ -566,7 +566,7 @@ export default function SchedulesPage() {
             <TableBody>
               {filteredSchedules.map((s) => {
                 const rowBusy = busyScheduleId === s.id;
-                const planLabel = planNameById.get(s.plan_id) ?? `Plan #${s.plan_id}`;
+                const planLabel = planNameById.get(s.plan_id) ?? `测试方案 #${s.plan_id}`;
                 return (
                   <TableRow key={s.id} className="border-b hover:bg-muted/30">
                     <TableCell className={cn('px-4 py-3 font-medium', TEXT.heading)}>
