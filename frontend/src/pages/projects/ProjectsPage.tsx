@@ -304,7 +304,7 @@ export default function ProjectsPage() {
             <div className="px-4">
               <p className={STAT.label}>人工项目</p>
               <p className={cn(STAT.value, 'mt-2 text-2xl')}>
-                {isError ? '—' : totals.projects}
+                {isLoading || isError ? '—' : totals.projects}
               </p>
             </div>
             <div className="px-4">
@@ -313,10 +313,10 @@ export default function ProjectsPage() {
                 className={cn(
                   STAT.value,
                   'mt-2 text-2xl',
-                  !isError && totals.running > 0 ? 'text-success' : undefined,
+                  !isLoading && !isError && totals.running > 0 ? 'text-success' : undefined,
                 )}
               >
-                {isError ? '—' : totals.running}
+                {isLoading || isError ? '—' : totals.running}
               </p>
             </div>
           </div>

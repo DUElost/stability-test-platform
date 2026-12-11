@@ -29,6 +29,7 @@ const CARD_PREVIEW_LIMIT = 20;
 
 export interface ProjectPlansAndRunsTabProps {
   projectKey: string;
+  canLaunch?: boolean;
   rawPlanCount: number;
   plans: Plan[];
   plansTotal: number;
@@ -47,6 +48,7 @@ export interface ProjectPlansAndRunsTabProps {
 
 export function ProjectPlansAndRunsTab({
   projectKey,
+  canLaunch = true,
   rawPlanCount,
   plans,
   plansTotal,
@@ -130,11 +132,8 @@ export function ProjectPlansAndRunsTab({
                     const run = row.run;
                     const targetId = row.kind === 'orphan_child' ? row.effectiveRootId : run.id;
                     const childCount = row.kind === 'root' ? row.children.length : 0;
-                    const deviceTotal =
-                      row.kind === 'root'
-                        ? (run.device_count ?? 0) +
-                          row.children.reduce((s, c) => s + (c.run.device_count ?? 0), 0)
-                        : (run.device_count ?? 0);
+                    // 对齐 PlanRunListPage：仅展示根任务设备数，不对 sequence/catchup 子节点累加避免重复计数
+                    const rootDeviceCount = run.device_count ?? 0;
 
                     return (
                       <ClickableRow
@@ -157,14 +156,32 @@ export function ProjectPlansAndRunsTab({
                           </span>
                         </TableCell>
                         <TableCell className="px-3 py-2">
-                          <StatusBadge
-                            kind="plan-run"
-                            status={run.ui_status || run.status}
-                            size="sm"
-                          />
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <StatusBadge
+                              kind="plan-run"
+                              status={run.ui_status || run.status}
+                              size="sm"
+                            />
+                            {row.kind === 'root' && row.hasActiveChild ? (
+                              <span
+                                className={cn('rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap', STATUS_CHIP.primary)}
+                                data-testid={`run-child-active-${run.id}`}
+                              >
+                                子任务运行中
+                              </span>
+                            ) : null}
+                            {row.kind === 'root' && row.hasFailedChild ? (
+                              <span
+                                className={cn('rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap', STATUS_CHIP.destructive)}
+                                data-testid={`run-child-failed-${run.id}`}
+                              >
+                                含失败子任务
+                              </span>
+                            ) : null}
+                          </div>
                         </TableCell>
                         <TableCell className={cn('px-3 py-2 text-xs whitespace-nowrap', TEXT.subtitle)}>
-                          {deviceTotal} 台设备
+                          {rootDeviceCount} 台设备
                           {childCount > 0 ? ` · +${childCount} 子任务` : ''}
                         </TableCell>
                         <TableCell className={cn('px-3 py-2 text-xs whitespace-nowrap', TEXT.caption)}>
@@ -208,7 +225,8 @@ export function ProjectPlansAndRunsTab({
               筛选本项目方案
             </Link>
             <Link
-              to="/orchestration/plans?project=__generic__"
+              to="/orchestration/plans"
+              data-testid="generic-plans-library-link"
               className="text-muted-foreground hover:text-foreground hover:underline underline-offset-2"
             >
               查看通用方案库 →
@@ -268,15 +286,17 @@ export function ProjectPlansAndRunsTab({
                     >
                       编辑
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 px-2 text-xs"
-                      onClick={() => onLaunchPlan(plan.id)}
-                    >
-                      <Play className="mr-1 h-3 w-3" />
-                      发起
-                    </Button>
+                    {canLaunch ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => onLaunchPlan(plan.id)}
+                      >
+                        <Play className="mr-1 h-3 w-3" />
+                        发起
+                      </Button>
+                    ) : null}
                   </div>
                 </li>
               ))}

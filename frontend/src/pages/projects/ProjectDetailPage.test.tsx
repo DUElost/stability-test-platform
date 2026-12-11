@@ -623,4 +623,132 @@ describe('ProjectDetailPage (B20 W3-U2 4-tab + Build × 专项矩阵)', () => {
       expect(mocks.removeRule).toHaveBeenCalledWith('proj-a', 'MLD-LX3-Movi', 'PRODUCT');
     });
   });
+
+  it('PR #4449 R1: generic plans link avoids ?project=__generic__ 404 and root tree does not double-count child devices', async () => {
+    mocks.listPlanRunsPage.mockResolvedValue({
+      items: [
+        {
+          id: 500,
+          plan_id: 10,
+          plan_name: 'Monkey 顺序链',
+          status: 'SUCCESS',
+          device_count: 20,
+          started_at: '2026-12-10T01:00:00Z',
+          parent_plan_run_id: null,
+          root_plan_run_id: 500,
+          chain_role: 'root',
+        },
+        {
+          id: 501,
+          plan_id: 11,
+          plan_name: 'Sleep 顺序子任务',
+          status: 'FAILED',
+          device_count: 20,
+          started_at: '2026-12-10T02:00:00Z',
+          parent_plan_run_id: 500,
+          root_plan_run_id: 500,
+          chain_role: 'sequence',
+        },
+      ],
+      total: 2,
+      skip: 0,
+      limit: 50,
+    });
+    mocks.listPlans.mockResolvedValue({
+      items: [{ id: 10, name: 'Monkey 专属', steps: [], specialty_key: 'monkey' }],
+      total: 1,
+    });
+
+    renderPage('/projects/proj-a?tab=plans');
+
+    const genericLink = await screen.findByTestId('generic-plans-library-link');
+    expect(genericLink).toHaveAttribute('href', '/orchestration/plans');
+    expect(genericLink.getAttribute('href')).not.toContain('__generic__');
+
+    // 根任务与子节点均 20 台设备：不得累加为 40 台设备，同时提示含失败子任务
+    expect(await screen.findByText(/20 台设备 · \+1 子任务/)).toBeInTheDocument();
+    expect(screen.queryByText(/40 台设备/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('run-child-failed-500')).toHaveTextContent('含失败子任务');
+  });
+
+  it('PR #4449 R1: devices tab exposes launch CTA for ACTIVE project and hides it when ARCHIVED', async () => {
+    mocks.listDevices.mockResolvedValue({
+      items: [{ id: 1, serial: 'SN-DEV-1', status: 'ONLINE', model: 'M1', product: 'P1', platform: 'MTK' }],
+      total: 1,
+    });
+
+    const { unmount } = renderPage('/projects/proj-a?tab=devices');
+    const launchBtn = await screen.findByTestId('devices-tab-launch-btn');
+    fireEvent.click(launchBtn);
+    expect(mocks.navigate).toHaveBeenCalledWith('/execution/plan-execute?project=proj-a');
+    unmount();
+
+    mocks.getProject.mockResolvedValue(makeDetail({ status: 'ARCHIVED' }));
+    renderPage('/projects/proj-a?tab=devices');
+    await screen.findByText('SN-DEV-1');
+    expect(screen.queryByTestId('devices-tab-launch-btn')).not.toBeInTheDocument();
+  });
+
+  it('PR #4449 R1: matrix renders read-only placeholder for synthetic unassigned column and gates ARCHIVED launches', async () => {
+    const matrixWithUnassigned: ProjectCoverageMatrix = {
+      project_key: 'proj-a',
+      display_name: 'Project A',
+      specialties: [
+        { key: 'monkey', display_name: 'Monkey', sort_order: 1 },
+        { key: 'unassigned', display_name: '未分类', sort_order: 999 },
+      ],
+      rows: [
+        {
+          build_key: 'single:V200',
+          bucket_kind: 'single',
+          display_label: 'V200',
+          build_versions: ['V200'],
+          latest_started_at: '2026-12-10T01:00:00Z',
+          run_tree_count: 1,
+          cells: [
+            {
+              specialty_key: 'monkey',
+              latest_root_run_id: 901,
+              latest_plan_id: 1,
+              latest_plan_name: 'Monkey 通用',
+              status: 'SUCCESS',
+              latest_started_at: '2026-12-10T01:00:00Z',
+              latest_ended_at: '2026-12-10T02:00:00Z',
+              is_generic_plan: true,
+              run_tree_count: 1,
+              latest_tree_node_count: 1,
+              latest_tree_device_count: 4,
+              build_versions: ['V200'],
+            },
+          ],
+        },
+        {
+          build_key: 'single:V199',
+          bucket_kind: 'single',
+          display_label: 'V199',
+          build_versions: ['V199'],
+          latest_started_at: '2026-12-09T01:00:00Z',
+          run_tree_count: 1,
+          cells: [],
+        },
+      ],
+      total_build_rows: 2,
+      total_root_trees: 2,
+      truncated: false,
+    };
+    mocks.getMatrix.mockResolvedValue(matrixWithUnassigned);
+
+    const { unmount } = renderPage('/projects/proj-a?tab=matrix');
+    // 常规专项空位格可发起，合成 unassigned 列空位格渲染只读占位而不发起 ?specialty=unassigned
+    expect(await screen.findByTestId('matrix-empty-single:V199-monkey')).toBeInTheDocument();
+    expect(screen.queryByTestId('matrix-empty-single:V200-unassigned')).not.toBeInTheDocument();
+    expect(screen.getByTestId('matrix-empty-readonly-single:V200-unassigned')).toHaveTextContent('—');
+    unmount();
+
+    // 归档项目：所有矩阵空位格均不可发起
+    mocks.getProject.mockResolvedValue(makeDetail({ status: 'ARCHIVED' }));
+    renderPage('/projects/proj-a?tab=matrix');
+    expect(await screen.findByTestId('matrix-empty-readonly-single:V199-monkey')).toHaveTextContent('—');
+    expect(screen.queryByTestId('matrix-empty-single:V199-monkey')).not.toBeInTheDocument();
+  });
 });

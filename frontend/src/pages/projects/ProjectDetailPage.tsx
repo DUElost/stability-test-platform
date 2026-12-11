@@ -541,6 +541,7 @@ export default function ProjectDetailPage() {
       {tab === 'matrix' ? (
         <ProjectCoverageMatrixTab
           projectKey={projectKey}
+          canLaunch={project.status === 'ACTIVE'}
           matrix={matrixQ.data}
           matrixLoading={matrixQ.isLoading}
           matrixError={matrixQ.isError}
@@ -553,7 +554,9 @@ export default function ProjectDetailPage() {
           onOpenPlanRun={(runId) => navigate(`/execution/plan-runs/${runId}`)}
           onLaunchCell={(specialtyKey) =>
             navigate(
-              `/execution/plan-execute?project=${encodeURIComponent(projectKey)}&specialty=${encodeURIComponent(specialtyKey)}`,
+              specialtyKey && specialtyKey !== 'unassigned'
+                ? `/execution/plan-execute?project=${encodeURIComponent(projectKey)}&specialty=${encodeURIComponent(specialtyKey)}`
+                : `/execution/plan-execute?project=${encodeURIComponent(projectKey)}`,
             )
           }
           onLaunchProject={() =>
@@ -565,6 +568,7 @@ export default function ProjectDetailPage() {
       {tab === 'plans' ? (
         <ProjectPlansAndRunsTab
           projectKey={projectKey}
+          canLaunch={project.status === 'ACTIVE'}
           rawPlanCount={project.plan_count}
           plans={plans}
           plansTotal={plansTotal}
@@ -601,7 +605,21 @@ export default function ProjectDetailPage() {
                 </span>
               ) : null}
             </CardTitle>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              {project.status === 'ACTIVE' ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  data-testid="devices-tab-launch-btn"
+                  onClick={() =>
+                    navigate(`/execution/plan-execute?project=${encodeURIComponent(projectKey)}`)
+                  }
+                >
+                  <Play className="mr-1 h-3 w-3" />
+                  发起测试
+                </Button>
+              ) : null}
               <Link
                 to={`/devices?project=${encodeURIComponent(projectKey)}`}
                 className="inline-flex items-center text-xs font-medium text-primary hover:underline underline-offset-2"

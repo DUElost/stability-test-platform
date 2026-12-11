@@ -25,6 +25,7 @@ import { formatLocalDateTime } from '@/utils/format';
 
 export interface ProjectCoverageMatrixTabProps {
   projectKey: string;
+  canLaunch?: boolean;
   matrix: ProjectCoverageMatrix | undefined;
   matrixLoading: boolean;
   matrixError: boolean;
@@ -71,6 +72,7 @@ function cellBorderTone(status: string): string {
 
 export function ProjectCoverageMatrixTab({
   projectKey,
+  canLaunch = true,
   matrix,
   matrixLoading,
   matrixError,
@@ -149,10 +151,12 @@ export function ProjectCoverageMatrixTab({
             <InlineEmpty bordered>
               <div className="flex flex-col items-center gap-2 sm:flex-row sm:justify-center">
                 <span>该项目暂无按 Build 聚合的专项任务覆盖记录</span>
-                <Button size="sm" variant="outline" onClick={onLaunchProject}>
-                  <Play className="mr-1.5 h-3.5 w-3.5" />
-                  为 {projectKey} 发起测试
-                </Button>
+                {canLaunch ? (
+                  <Button size="sm" variant="outline" onClick={onLaunchProject}>
+                    <Play className="mr-1.5 h-3.5 w-3.5" />
+                    为 {projectKey} 发起测试
+                  </Button>
+                ) : null}
               </div>
             </InlineEmpty>
           ) : (
@@ -223,6 +227,24 @@ export function ProjectCoverageMatrixTab({
                         {sortedSpecialties.map((spec) => {
                           const cell = cellBySpec.get(spec.key);
                           if (!cell) {
+                            const isSyntheticUnassigned = spec.key === 'unassigned';
+                            if (isSyntheticUnassigned || !canLaunch) {
+                              return (
+                                <TableCell key={spec.key} className="p-1.5 align-middle">
+                                  <div
+                                    data-testid={`matrix-empty-readonly-${row.build_key}-${spec.key}`}
+                                    title={
+                                      isSyntheticUnassigned
+                                        ? '「未分类」仅承接无专项历史任务，请从具体专项列发起测试'
+                                        : '项目已归档，不可发起新测试'
+                                    }
+                                    className="flex min-h-[60px] w-full items-center justify-center rounded-md border border-dashed border-border/50 bg-muted/15 px-2 py-1.5 text-xs text-muted-foreground/70"
+                                  >
+                                    —
+                                  </div>
+                                </TableCell>
+                              );
+                            }
                             return (
                               <TableCell key={spec.key} className="p-1.5 align-middle">
                                 <button
@@ -330,7 +352,7 @@ export function ProjectCoverageMatrixTab({
                     className="text-lg font-bold leading-none text-foreground"
                     data-testid="success-rate-kpi"
                   >
-                    {riskTrend?.total_runs === 0
+                    {!riskTrend?.total_runs
                       ? '—'
                       : `${((riskTrend?.success_rate ?? 0) * 100).toFixed(0)}%`}
                   </p>
