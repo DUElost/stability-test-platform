@@ -7,19 +7,21 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from backend.api.routes.auth import get_current_active_user, User
 from backend.core.database import get_db
+from backend.services.errors import BadRequest, NotFound
 from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.models.project import Specialty, TestProject
 from backend.models.enums import PASSING_PLAN_RUN_STATUSES
 from backend.core.metrics import risk_jobs_by_level
+from backend.services.issue_fact_query import list_issue_ledger
 from backend.services.log_observation import (
     aggregate_risk_levels_by_job,
     aggregate_risk_summary,
@@ -125,6 +127,38 @@ class RiskTrendOut(BaseModel):
     success_runs: int = 0
     success_rate: float = 0.0
     s_runs: List[dict] = []
+
+
+class IssueLedgerItemOut(BaseModel):
+    """问题签名聚合台账单行（B20 W3-U3，严格只读聚合 issue_signature / issue_occurrence）。"""
+
+    signature_id: int
+    platform: str
+    event_type: str
+    normalized_key: str
+    signature_raw: str
+    risk_level: str = "UNKNOWN"
+    occurrence_count: int = 0
+    device_count: int = 0
+    project_keys: List[str] = Field(default_factory=list)
+    specialty_keys: List[str] = Field(default_factory=list)
+    build_versions: List[str] = Field(default_factory=list)
+    issue_keys: List[str] = Field(default_factory=list)
+    first_seen_plan_run_id: Optional[int] = None
+    first_seen_root_plan_run_id: Optional[int] = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+class IssueLedgerPageOut(BaseModel):
+    """问题台账分页响应（含作用域内风险分桶计数与总发生数）。"""
+
+    items: List[IssueLedgerItemOut] = Field(default_factory=list)
+    total: int = 0
+    skip: int = 0
+    limit: int = 50
+    total_occurrences: int = 0
+    risk_counts: RiskDistribution = Field(default_factory=RiskDistribution)
 
 
 # ---------- Helpers ----------
@@ -472,3 +506,40 @@ def get_risk_trend(
         success_rate=round(success_runs / total_runs, 2) if total_runs else 0.0,
         s_runs=s_runs,
     )
+
+
+@router.get("/issues", response_model=IssueLedgerPageOut)
+def get_results_issues(
+    project_key: Optional[str] = Query(None, description="按归属项目过滤（未知项目返回 404）"),
+    specialty_key: Optional[str] = Query(None, description="按稳定性专项键过滤"),
+    build_version: Optional[str] = Query(None, description="按构建版本精确过滤"),
+    platform: Optional[str] = Query(None, description="按平台过滤（如 mtk / unisoc）"),
+    risk_level: Optional[str] = Query(None, description="按签名最高风险过滤（S / A / B / UNKNOWN）"),
+    root_plan_run_id: Optional[int] = Query(
+        None, ge=1, description="按根专项任务过滤（自动包含整棵主/子任务树）",
+    ),
+    q: Optional[str] = Query(None, description="关键词搜索（签名、事件类型、Build、串号、Jira key）"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_active_user),
+) -> IssueLedgerPageOut:
+    """B20 W3-U3：终态问题台账只读聚合查询（零写副作用，不回填历史发生行）。"""
+    try:
+        payload = list_issue_ledger(
+            db,
+            project_key=project_key,
+            specialty_key=specialty_key,
+            build_version=build_version,
+            platform=platform,
+            risk_level=risk_level,
+            root_plan_run_id=root_plan_run_id,
+            q=q,
+            skip=skip,
+            limit=limit,
+        )
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BadRequest as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return IssueLedgerPageOut.model_validate(payload)
