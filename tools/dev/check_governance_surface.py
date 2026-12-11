@@ -1421,6 +1421,8 @@ GATE_TO_CI_ANCHOR = {
     "transitions": ("ci.yml", "过渡登记簿检查(ADR-0051)"),
     # ADR-0075 D5：V2 跨语言 Protobuf 契约漂移守卫（contracts/proto/agent_v2.proto ↔ backend/core/proto_v2）。
     "proto-drift": ("ci.yml", "V2 Protobuf 契约漂移检查(ADR-0075)"),
+    # ADR-0078 D1：OpenAPI 3.1 契约与 openapi-typescript 自动生成零漂移守卫。
+    "openapi-drift": ("ci.yml", "V2 OpenAPI 3.1 契约漂移检查(ADR-0078)"),
     # ADR-0033 D0 新族门禁（#745）已随 ADR-0051 D8 退役：归类 = 族级 kind 登记，族树 ⇄ kind=script
     # 由 tool-manifest 门禁内的 check_script_packages 判定（kind=tool 挂树即红）。
     # ADR-0033 D2 Tool Contract 脚手架（#745）：fixture 靶子 + --self-test。
