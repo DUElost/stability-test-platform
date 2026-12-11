@@ -18,9 +18,10 @@ systemd 自启，以在册生产 host 身份每 ~20s 心跳，劫持控制面 ho
 `stp-agent-priv` / 安装目录 / stp 挂载与 fstab），将其写入
 `docs/operations/installation.md` §4 新增小节「退役拆除」，并在 `agent-host-onboard`
 skill 头部加反向链接。规则句强调：主机改作他用前必须完成拆除，只改 IP 不构成拆除。
-控制面「身份冲突护栏」另立
-[#4456](https://github.com/DUElost/stability-test-platform/issues/4456)，属后端改动，
-不与本 PR 混装。
+控制面曾就「身份冲突护栏」立
+[#4456](https://github.com/DUElost/stability-test-platform/issues/4456)；Owner 裁定
+Agent 变动罕见、代码端护栏价值不足，本事件以文档端解决，该 issue 按不实施关闭，事件
+记录本身作为平台侧发现此类问题的先例。
 
 ## Alternatives
 
@@ -46,8 +47,9 @@ skill 头部加反向链接。规则句强调：主机改作他用前必须完�
 
 - 若退役 / 转岗频次明显上升（如批量换机），把拆除序列脚本化为 `deploy/agent/teardown.sh`
   并让本节改为引用脚本；
-- #4456 落地后，「拆除后验证」第 9 步的手工 nginx 核对可由身份冲突告警替代，届时更新该
-  步骤；
+- 身份冲突护栏按 Owner 裁定不实施（#4456 关闭）；若再次出现冒充 / 身份翻转事故，可依
+  #4456 正文的方案与验收判据重开，届时同步把「拆除后验证」第 9 步的手工 nginx 核对改为
+  看告警；
 - 交叉链接：`docs/notes/architecture/2026-09-13-host-retirement-api-1801.md`、
   `docs/notes/architecture/2026-09-13-host-retired-heartbeat-1806.md`（控制面侧语义，
   仍有效，不改写）。

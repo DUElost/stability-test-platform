@@ -244,7 +244,8 @@ local_aee_root=/var/stp-aee
 > `last_agent_instance_id`；真机 coordinator 被判 stale 后 fence 并永久关闭
 > `OperationScheduler`（进程内无复位），当晚 16 台设备的刷机 Job 全部在 init 残留检查
 > ~1s 内 `init_return_check:not_executed`，进行中 Job 被 `recovery_cleanup_boot_mismatch`
-> 误杀，控制面 30 余小时无告警。护栏见 #4456。
+> 误杀，控制面 30 余小时无告警。控制面对 host 行身份字段冲突不做检测（Owner 裁定以本事件
+> 为先例，不立代码护栏），执行者必须按本节完成拆除与验证，不得依赖平台发现冒充。
 
 控制面侧前置（按顺序执行以下步骤）：
 

@@ -20,7 +20,7 @@ type: event  # 低频事件场景（#2785 分型：HOLLOW 观察窗 60 天）
 > - `docs/design/2026-storage-roles-and-aliases.md`（存储角色）
 > - `docs/operations/agent-version-and-hot-update.md`（热更新 env 同步规则）
 > - `docs/operations/installation.md`「退役拆除」（拆除序列与复用约束，2026-12-11 随
->   12-10 冒充事故复盘补充；护栏 #4456）
+>   12-10 冒充事故复盘补充）
 
 ## 0. 前置确认（只读）
 
