@@ -328,10 +328,25 @@ async def evaluate_hosts_from_kv(
                     missing_packages=pkgs,
                 )
                 for _, hid, pkgs in sync_tasks
-            )
+            ),
+            return_exceptions=True,
         )
-        for (idx, _, _), ok_pub in zip(sync_tasks, published, strict=True):
-            host_results[idx].sync_command_published = bool(ok_pub)
+        blocker_by_host = {
+            b.get("host_id"): b for b in blockers if b.get("reason") == "packages_sync_pending"
+        }
+        for (idx, hid, _), pub_res in zip(sync_tasks, published, strict=True):
+            if isinstance(pub_res, BaseException):
+                logger.warning(
+                    "v2_admission_sync_packages_publish_failed plan_run=%d host=%s err=%s",
+                    plan_run_id,
+                    hid,
+                    pub_res,
+                )
+                host_results[idx].sync_command_published = False
+                if hid in blocker_by_host:
+                    blocker_by_host[hid]["sync_publish_error"] = str(pub_res)
+            else:
+                host_results[idx].sync_command_published = bool(pub_res)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 3)
     if blockers:
@@ -502,13 +517,204 @@ async def _fail_plan_run_async(
         return True
 
 
+_V2_STAGE_ENUM_BY_NAME: dict[str, int] = {
+    "flash": agent_v2_pb2.WORKFLOW_STAGE_FLASH,
+    "pre_test": agent_v2_pb2.WORKFLOW_STAGE_PRE_TEST,
+    "test_launch": agent_v2_pb2.WORKFLOW_STAGE_TEST_LAUNCH,
+    "loop_4a_monitor": agent_v2_pb2.WORKFLOW_STAGE_LOOP_4A_MONITOR,
+    "loop_4b_log_funnel": agent_v2_pb2.WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL,
+    "loop_4c_custom": agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM,
+    "post_5a_disarm": agent_v2_pb2.WORKFLOW_STAGE_POST_5A_DISARM,
+    "post_5b_collect": agent_v2_pb2.WORKFLOW_STAGE_POST_5B_COLLECT,
+    "post_5c_cleanup": agent_v2_pb2.WORKFLOW_STAGE_POST_5C_CLEANUP,
+}
+
+
+def _parse_action_spec(action: str) -> tuple[int, str]:
+    raw = str(action or "").strip()
+    if raw.startswith("builtin:"):
+        return agent_v2_pb2.ACTION_KIND_BUILTIN, raw[8:].strip()
+    if raw.startswith("script:"):
+        return agent_v2_pb2.ACTION_KIND_SCRIPT, raw[7:].strip()
+    return agent_v2_pb2.ACTION_KIND_SCRIPT, raw
+
+
+def _resolve_workflow_stage(
+    lifecycle_stage: str,
+    action_name: str,
+    snapshot_step: Optional[dict[str, Any]] = None,
+) -> int:
+    if snapshot_step:
+        explicit = str(
+            snapshot_step.get("v2_stage") or snapshot_step.get("workflow_stage") or ""
+        ).strip().lower()
+        if explicit in _V2_STAGE_ENUM_BY_NAME:
+            return _V2_STAGE_ENUM_BY_NAME[explicit]
+    if lifecycle_stage == "init":
+        if action_name.startswith("flash_"):
+            return agent_v2_pb2.WORKFLOW_STAGE_FLASH
+        return agent_v2_pb2.WORKFLOW_STAGE_PRE_TEST
+    if lifecycle_stage == "patrol":
+        return agent_v2_pb2.WORKFLOW_STAGE_LOOP_4A_MONITOR
+    if lifecycle_stage == "teardown":
+        return agent_v2_pb2.WORKFLOW_STAGE_POST_5A_DISARM
+    return agent_v2_pb2.WORKFLOW_STAGE_UNSPECIFIED
+
+
+def _build_wire_step_specs(
+    pipeline_def: dict[str, Any],
+    plan_snapshot: dict[str, Any],
+    script_sha_index: dict[tuple[str, str], str],
+) -> list[dict[str, Any]]:
+    """从已合并参数的 ``pipeline_def`` 与 ``plan_snapshot`` 构造可序列化线载荷步骤清单（R5）。"""
+    snapshot_steps_by_key: dict[str, dict[str, Any]] = {}
+    for raw_step in plan_snapshot.get("steps") or []:
+        if isinstance(raw_step, dict) and raw_step.get("step_key"):
+            snapshot_steps_by_key[str(raw_step["step_key"])] = raw_step
+
+    wire_steps: list[dict[str, Any]] = []
+
+    def _append_step(step_def: dict[str, Any], lifecycle_stage: str, default_interval: int) -> None:
+        action_kind, action_name = _parse_action_spec(str(step_def.get("action") or ""))
+        action_version = str(step_def.get("version") or "")
+        step_id = str(step_def.get("step_id") or f"{lifecycle_stage}-{len(wire_steps) + 1}")
+        snap_step = snapshot_steps_by_key.get(step_id)
+        stage_enum = _resolve_workflow_stage(lifecycle_stage, action_name, snap_step)
+        params_obj = step_def.get("params") if isinstance(step_def.get("params"), dict) else {}
+        params_json = json.dumps(params_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        timeout_val = max(0, int(step_def.get("timeout_seconds") or 0))
+        interval_val = max(0, int(step_def.get("interval_seconds") or default_interval or 0))
+        non_fatal = bool(
+            step_def.get("non_fatal")
+            if "non_fatal" in step_def
+            else (snap_step.get("non_fatal") if snap_step else False)
+        )
+        req_pkgs: list[dict[str, str]] = []
+        if action_kind == agent_v2_pb2.ACTION_KIND_SCRIPT and action_name and action_version:
+            req_pkgs.append(
+                {
+                    "name": action_name,
+                    "version": action_version,
+                    "kind": "script",
+                    "sha256": script_sha_index.get((action_name, action_version), ""),
+                }
+            )
+        wire_steps.append(
+            {
+                "step_id": step_id,
+                "stage": int(stage_enum),
+                "action_kind": int(action_kind),
+                "action_name": action_name,
+                "action_version": action_version,
+                "params_json": params_json,
+                "timeout_seconds": timeout_val,
+                "interval_seconds": interval_val,
+                "non_fatal": non_fatal,
+                "required_packages": req_pkgs,
+            }
+        )
+
+    for step_def in pipeline_def.get("init") or []:
+        if isinstance(step_def, dict):
+            _append_step(step_def, "init", 0)
+
+    patrol_cfg = pipeline_def.get("patrol")
+    if isinstance(patrol_cfg, dict):
+        patrol_interval = max(0, int(patrol_cfg.get("interval_seconds") or 0))
+        for step_def in patrol_cfg.get("steps") or []:
+            if isinstance(step_def, dict):
+                _append_step(step_def, "patrol", patrol_interval)
+
+    for step_def in pipeline_def.get("teardown") or []:
+        if isinstance(step_def, dict):
+            _append_step(step_def, "teardown", 0)
+
+    return wire_steps
+
+
+def _extract_dispatch_metadata(
+    plan_snapshot: dict[str, Any],
+    pipeline_def: dict[str, Any],
+) -> tuple[str, int]:
+    """提取 ``specialty_key`` 与 ``effective_duration_seconds``（R5）。"""
+    plan_data = plan_snapshot.get("plan") if isinstance(plan_snapshot, dict) else {}
+    if not isinstance(plan_data, dict):
+        plan_data = {}
+    specialty_key = str(plan_data.get("specialty_key") or "").strip()
+    raw_duration = (
+        plan_data.get("effective_duration_seconds")
+        or plan_data.get("timeout_seconds")
+        or pipeline_def.get("timeout_seconds")
+        or 0
+    )
+    try:
+        effective_duration = max(0, int(raw_duration))
+    except (TypeError, ValueError):
+        effective_duration = 0
+    return specialty_key, effective_duration
+
+
+def _build_stage_dispatch_envelope(
+    item: dict[str, Any],
+    *,
+    now_ms: int,
+) -> tuple[str, str, bytes]:
+    """将单条 outbox 记录编码为 Protobuf ``Envelope(StageDispatchCommand)``（含完整步骤与参数）。"""
+    step_protos = [
+        agent_v2_pb2.StageStepSpec(
+            step_id=str(s["step_id"]),
+            stage=int(s["stage"]),
+            action_kind=int(s["action_kind"]),
+            action_name=str(s["action_name"]),
+            action_version=str(s["action_version"]),
+            params_json=str(s.get("params_json") or "{}"),
+            timeout_seconds=int(s.get("timeout_seconds") or 0),
+            interval_seconds=int(s.get("interval_seconds") or 0),
+            non_fatal=bool(s.get("non_fatal", False)),
+            required_packages=[
+                agent_v2_pb2.PackageDigest(
+                    name=str(p["name"]),
+                    version=str(p["version"]),
+                    kind=str(p.get("kind") or "script"),
+                    sha256=str(p.get("sha256") or ""),
+                )
+                for p in (s.get("required_packages") or [])
+            ],
+        )
+        for s in (item.get("steps") or [])
+    ]
+    command_id = str(item["command_id"])
+    cmd = agent_v2_pb2.StageDispatchCommand(
+        command_id=command_id,
+        plan_run_id=int(item["plan_run_id"]),
+        root_plan_run_id=int(item["root_plan_run_id"]),
+        job_id=int(item["job_id"]),
+        host_id=str(item["host_id"]),
+        device_serial=str(item["device_serial"]),
+        execution_epoch=int(item["execution_epoch"]),
+        lease_fencing_token=int(item["lease_fencing_token"]),
+        specialty_key=str(item.get("specialty_key") or ""),
+        effective_duration_seconds=int(item.get("effective_duration_seconds") or 0),
+        steps=step_protos,
+        dispatched_at_unix_ms=now_ms,
+    )
+    env = agent_v2_pb2.Envelope(
+        schema_version=2,
+        trace_id=f"admit:{item['plan_run_id']}:{item['job_id']}",
+        emitted_at_unix_ms=now_ms,
+        stage_dispatch=cmd,
+    )
+    subject = f"stp.commands.host.{encode_kv_segment(str(item['host_id']))}.dispatch"
+    return subject, command_id, env.SerializeToString()
+
+
 async def _commit_admission_tx_async(
     session_factory: Callable[[], Any],
     *,
     plan_run_id: int,
     attempt_id: str,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
-    """Phase B 纯异步短事务（ADR-0074 D4.3）：稳定锁序复核设备、签发租约并物化作业。
+    """Phase B 纯异步短事务（ADR-0074 D4.3）：稳定锁序复核设备、签发租约并物化作业与 outbox。
 
     返回 ``(outcome, detail_or_summary, dispatch_payloads)``，其中 ``outcome`` 为
     ``"admitted" | "skipped_not_owner" | "retryable" | "fatal"``。
@@ -645,8 +851,21 @@ async def _commit_admission_tx_async(
             await session.rollback()
             return "retryable", {"queue_reason": "DEVICE_BUSY", "blockers": retryable_issues}, []
 
-        # 5) 原子物化 JobInstance + DeviceLease（单调代次 + execution_epoch=1）
+        # 5) 构造执行载荷与 outbox（R5：禁止发布空步骤命令）
         pipeline_def = build_lifecycle_from_snapshot(pr.plan_snapshot)
+        expected_scripts, _ = await _load_expected_scripts_async(session, pr)
+        script_sha_index = {
+            (item["name"], item["version"]): item["sha256"] for item in expected_scripts
+        }
+        wire_steps = _build_wire_step_specs(pipeline_def, pr.plan_snapshot or {}, script_sha_index)
+        if not wire_steps:
+            await session.rollback()
+            return "fatal", {"reason": "no_executable_steps"}, []
+        specialty_key, effective_duration = _extract_dispatch_metadata(
+            pr.plan_snapshot or {}, pipeline_def
+        )
+
+        # 6) 原子物化 JobInstance + DeviceLease + 同事务持久化 v2_dispatch_outbox（R4）
         dispatches: list[dict[str, Any]] = []
         per_host_counts: dict[str, int] = {h.host_id: 0 for h in host_rows}
 
@@ -685,6 +904,7 @@ async def _commit_admission_tx_async(
                 per_host_counts[dev.host_id] = per_host_counts.get(dev.host_id, 0) + 1
                 dispatches.append(
                     {
+                        "command_id": f"dispatch-{job.id}-e1",
                         "plan_run_id": pr.id,
                         "root_plan_run_id": pr.root_plan_run_id or pr.id,
                         "job_id": job.id,
@@ -692,6 +912,9 @@ async def _commit_admission_tx_async(
                         "device_serial": dev.serial,
                         "execution_epoch": 1,
                         "lease_fencing_token": dev.lease_generation,
+                        "specialty_key": specialty_key,
+                        "effective_duration_seconds": effective_duration,
+                        "steps": wire_steps,
                     }
                 )
 
@@ -708,10 +931,11 @@ async def _commit_admission_tx_async(
             pr.precheck_started_at = None
             run_ctx = dict(pr.run_context or {})
             dispatch_state = dict(run_ctx.get("dispatch_state") or {})
-            dispatch_state["status"] = "completed"
-            dispatch_state["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+            # 同事务写入待发布 outbox，直至 NATS 发布确认后才转 completed（R4）
+            dispatch_state["status"] = "publishing"
             dispatch_state["last_error"] = None
             run_ctx["dispatch_state"] = dispatch_state
+            run_ctx["v2_dispatch_outbox"] = dispatches
             pr.run_context = run_ctx
             flag_modified(pr, "run_context")
             await session.commit()
@@ -732,39 +956,184 @@ async def _commit_admission_tx_async(
     return "admitted", {"jobs_created": len(dispatches)}, dispatches
 
 
-async def _publish_dispatch_commands(bus: NatsBus, dispatches: list[dict[str, Any]]) -> int:
-    """将已提交的作业派发指令封装为 Protobuf ``StageDispatchCommand`` 发往 NATS ``STP_COMMANDS``。"""
+async def _flush_dispatch_outbox_async(
+    session_factory: Callable[[], Any],
+    *,
+    bus: NatsBus,
+    plan_run_id: int,
+) -> tuple[int, int, Optional[str]]:
+    """幂等冲刷 ``PlanRun.run_context['v2_dispatch_outbox']`` 至 NATS ``STP_COMMANDS``（R4）。
+
+    返回 ``(published_now, remaining_pending, last_error)``。
+    """
+    async with session_factory() as session:
+        pr = await session.get(PlanRun, plan_run_id)
+        if pr is None:
+            return 0, 0, None
+        pending = list((pr.run_context or {}).get("v2_dispatch_outbox") or [])
+
+    if not pending:
+        return 0, 0, None
+
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    tasks = []
-    for item in dispatches:
-        cmd = agent_v2_pb2.StageDispatchCommand(
-            command_id=f"dispatch-{item['job_id']}-e{item['execution_epoch']}",
-            plan_run_id=item["plan_run_id"],
-            root_plan_run_id=item["root_plan_run_id"],
-            job_id=item["job_id"],
-            host_id=item["host_id"],
-            device_serial=item["device_serial"],
-            execution_epoch=item["execution_epoch"],
-            lease_fencing_token=item["lease_fencing_token"],
-            dispatched_at_unix_ms=now_ms,
-        )
-        env = agent_v2_pb2.Envelope(
-            schema_version=2,
-            trace_id=f"admit:{item['plan_run_id']}:{item['job_id']}",
-            emitted_at_unix_ms=now_ms,
-            stage_dispatch=cmd,
-        )
-        subject = f"stp.commands.host.{encode_kv_segment(item['host_id'])}.dispatch"
-        tasks.append(
-            bus.publish_jetstream(
-                subject,
-                env.SerializeToString(),
-                msg_id=cmd.command_id,
+    encoded = [_build_stage_dispatch_envelope(item, now_ms=now_ms) for item in pending]
+    results = await asyncio.gather(
+        *(
+            bus.publish_jetstream(subject, payload, msg_id=cmd_id)
+            for subject, cmd_id, payload in encoded
+        ),
+        return_exceptions=True,
+    )
+
+    succeeded_ids: set[str] = set()
+    first_error: Optional[str] = None
+    for (_, cmd_id, _), res in zip(encoded, results, strict=True):
+        if isinstance(res, BaseException):
+            if first_error is None:
+                first_error = str(res)
+            logger.warning(
+                "v2_dispatch_command_publish_failed plan_run=%d command_id=%s err=%s",
+                plan_run_id,
+                cmd_id,
+                res,
             )
+        else:
+            succeeded_ids.add(cmd_id)
+
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        pr = (
+            await session.execute(
+                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if pr is None:
+            return len(succeeded_ids), 0, first_error
+
+        run_ctx = dict(pr.run_context or {})
+        current_outbox = list(run_ctx.get("v2_dispatch_outbox") or [])
+        remaining = [
+            item for item in current_outbox if str(item.get("command_id")) not in succeeded_ids
+        ]
+        dispatch_state = dict(run_ctx.get("dispatch_state") or {})
+        if not remaining:
+            run_ctx.pop("v2_dispatch_outbox", None)
+            dispatch_state["status"] = "completed"
+            dispatch_state["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+            dispatch_state["last_error"] = None
+        else:
+            run_ctx["v2_dispatch_outbox"] = remaining
+            dispatch_state["status"] = "dispatch_pending"
+            dispatch_state["last_error"] = first_error
+        run_ctx["dispatch_state"] = dispatch_state
+        pr.run_context = run_ctx
+        flag_modified(pr, "run_context")
+        await session.commit()
+        return len(succeeded_ids), len(remaining), first_error
+
+
+async def flush_pending_dispatches_v2(
+    *,
+    bus: Optional[NatsBus] = None,
+    session_factory: Callable[[], Any] = AsyncSessionLocal,
+    plan_run_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """扫描或定点补发 ``RUNNING`` 状态下尚未完成 NATS 发布确认的 ``v2_dispatch_outbox``（R4）。"""
+    active_bus = _require_nats_bus(bus)
+    target_ids: list[int] = []
+    if plan_run_id is not None:
+        target_ids = [plan_run_id]
+    else:
+        async with session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(PlanRun.id, PlanRun.run_context)
+                    .where(PlanRun.status == PlanRunStatus.RUNNING.value)
+                    .order_by(PlanRun.id)
+                )
+            ).all()
+            for row_id, run_ctx in rows:
+                if isinstance(run_ctx, dict) and run_ctx.get("v2_dispatch_outbox"):
+                    target_ids.append(int(row_id))
+
+    total_published = 0
+    total_pending = 0
+    errors: dict[int, str] = {}
+    for rid in sorted(target_ids):
+        pub_cnt, rem_cnt, err = await _flush_dispatch_outbox_async(
+            session_factory,
+            bus=active_bus,
+            plan_run_id=rid,
         )
-    if tasks:
-        await asyncio.gather(*tasks)
-    return len(tasks)
+        total_published += pub_cnt
+        total_pending += rem_cnt
+        if err:
+            errors[rid] = err
+    return {
+        "runs_scanned": len(target_ids),
+        "commands_published": total_published,
+        "commands_pending": total_pending,
+        "errors": errors,
+    }
+
+
+async def _reconcile_post_timeout_state_async(
+    session_factory: Callable[[], Any],
+    *,
+    plan_run_id: int,
+    attempt_id: str,
+    budget: float,
+) -> dict[str, Any]:
+    """墙钟超时后以 PG 最终事实为准收敛状态，绝不把已提交 RUNNING 误报为 requeued。"""
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        pr = (
+            await session.execute(
+                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if pr is None or pr.admission_attempt_id != attempt_id:
+            await session.rollback()
+            return {"outcome": "skipped_not_owner"}
+
+        if pr.status == PlanRunStatus.PRECHECK.value:
+            PlanRunStateMachine.transition(
+                pr, PlanRunStatus.QUEUED, reason="v2_requeue:PRECHECK_STALE"
+            )
+            pr.queue_reason = "PRECHECK_STALE"
+            pr.next_admission_at = now + timedelta(seconds=DEFAULT_ADMISSION_RETRY_BACKOFF_SECONDS)
+            pr.admission_attempt_id = None
+            pr.precheck_started_at = None
+            run_ctx = dict(pr.run_context or {})
+            run_ctx["queue_blockers"] = [
+                {"reason": "admission_wall_budget_exceeded", "budget_seconds": budget}
+            ]
+            pr.run_context = run_ctx
+            flag_modified(pr, "run_context")
+            await session.commit()
+            return {"outcome": "requeued", "queue_reason": "PRECHECK_STALE"}
+
+        if pr.status == PlanRunStatus.RUNNING.value:
+            run_ctx = dict(pr.run_context or {})
+            outbox = list(run_ctx.get("v2_dispatch_outbox") or [])
+            if outbox:
+                dispatch_state = dict(run_ctx.get("dispatch_state") or {})
+                dispatch_state["status"] = "dispatch_pending"
+                dispatch_state["last_error"] = "admission_wall_budget_exceeded_after_commit"
+                run_ctx["dispatch_state"] = dispatch_state
+                pr.run_context = run_ctx
+                flag_modified(pr, "run_context")
+                await session.commit()
+                return {
+                    "outcome": "dispatch_pending",
+                    "reason": "admission_wall_budget_exceeded_after_commit",
+                    "commands_pending": len(outbox),
+                }
+            await session.rollback()
+            return {"outcome": "admitted", "commands_pending": 0}
+
+        await session.rollback()
+        return {"outcome": "skipped_not_owner"}
 
 
 async def admit_plan_run_v2(
@@ -784,6 +1153,38 @@ async def admit_plan_run_v2(
     )
 
     async def _attempt_body() -> dict[str, Any]:
+        # Step 0：同 attempt 幂等续传——若上次 Phase B 已提交 RUNNING 但 NATS 发布未完成，
+        # 直接冲刷持久化 outbox，避免误报 skipped_not_owner 留下孤立 PENDING 作业（R4）。
+        async with session_factory() as session:
+            pr_existing = await session.get(PlanRun, plan_run_id)
+            if (
+                pr_existing is not None
+                and pr_existing.status == PlanRunStatus.RUNNING.value
+                and pr_existing.admission_attempt_id == attempt_id
+            ):
+                pending_outbox = list((pr_existing.run_context or {}).get("v2_dispatch_outbox") or [])
+                if pending_outbox:
+                    published, remaining, err = await _flush_dispatch_outbox_async(
+                        session_factory,
+                        bus=active_bus,
+                        plan_run_id=plan_run_id,
+                    )
+                    if remaining == 0:
+                        return {
+                            "outcome": "admitted",
+                            "recovered_dispatch": True,
+                            "commands_published": published,
+                            "commands_pending": 0,
+                        }
+                    return {
+                        "outcome": "dispatch_pending",
+                        "recovered_dispatch": True,
+                        "commands_published": published,
+                        "commands_pending": remaining,
+                        "error": err,
+                    }
+                return {"outcome": "skipped_not_owner"}
+
         # Phase A：零锁读取 + NATS KV 并发核验（零同步 RPC）
         eval_out = await evaluate_plan_run_readiness_v2(
             plan_run_id,
@@ -815,7 +1216,7 @@ async def admit_plan_run_v2(
                 "blockers": eval_out.blockers,
             }
 
-        # Phase B：单短异步事务落单
+        # Phase B：单短异步事务落单 + 持久化 v2_dispatch_outbox
         outcome, detail, dispatches = await _commit_admission_tx_async(
             session_factory,
             plan_run_id=plan_run_id,
@@ -843,8 +1244,25 @@ async def admit_plan_run_v2(
             )
             return {"outcome": "requeued", "queue_reason": q_reason, "blockers": blockers}
         if outcome == "admitted":
-            dispatched = await _publish_dispatch_commands(active_bus, dispatches)
-            return {"outcome": "admitted", "jobs_created": len(dispatches), "commands_published": dispatched}
+            published, remaining, err = await _flush_dispatch_outbox_async(
+                session_factory,
+                bus=active_bus,
+                plan_run_id=plan_run_id,
+            )
+            if remaining == 0:
+                return {
+                    "outcome": "admitted",
+                    "jobs_created": len(dispatches),
+                    "commands_published": published,
+                    "commands_pending": 0,
+                }
+            return {
+                "outcome": "dispatch_pending",
+                "jobs_created": len(dispatches),
+                "commands_published": published,
+                "commands_pending": remaining,
+                "error": err,
+            }
         return {"outcome": outcome}
 
     try:
@@ -855,11 +1273,13 @@ async def admit_plan_run_v2(
             plan_run_id,
             budget,
         )
-        await _requeue_plan_run_async(
-            session_factory,
-            plan_run_id=plan_run_id,
-            attempt_id=attempt_id,
-            queue_reason="PRECHECK_STALE",
-            blockers=[{"reason": "admission_wall_budget_exceeded", "budget_seconds": budget}],
+        cleanup_budget = min(5.0, max(1.0, budget))
+        return await asyncio.wait_for(
+            _reconcile_post_timeout_state_async(
+                session_factory,
+                plan_run_id=plan_run_id,
+                attempt_id=attempt_id,
+                budget=budget,
+            ),
+            timeout=cleanup_budget,
         )
-        return {"outcome": "requeued", "queue_reason": "PRECHECK_STALE"}

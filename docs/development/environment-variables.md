@@ -419,7 +419,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_BACKEND_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:65` |
 | `STP_BACKEND_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:66` |
 | `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF` | `-` | ✅ | 运行时 | `backend/services/dedup/scan_result_gt_merge.py:208` |
-| `STP_BACKEND_URL` | `http://127.0.0.1:8000` | — | 运行时 | `backend/scripts/batch_hot_update.py:294` |
+| `STP_BACKEND_URL` | `http://127.0.0.1:8000` | — | 运行时 | `backend/scripts/batch_hot_update.py:1053` |
 | `STP_BARRIER_MAX_WAIT_SECONDS` | `1800` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:284` |
 | `STP_BARRIER_PROGRESS_STALE_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:248` |
 | `STP_BARRIER_TIMEOUT_SECONDS` | `600` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:1758` |
@@ -533,7 +533,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_STORAGE_NODE_JOB` | `` | ✅ | 运行时 | `backend/services/file_server_monitor.py:533` |
 | `STP_TERMINAL_BULKHEAD_CONCURRENCY` | `-` | ✅ | 运行时 | `backend/core/terminal_bulkhead.py:75` |
 | `STP_TERMINAL_BULKHEAD_WAIT_MS` | `-` | ✅ | 运行时 | `backend/core/terminal_bulkhead.py:76` |
-| `STP_TEST_NATS_URL` | `` | — | 测试 | `backend/tests/test_admission_v2.py:340` |
+| `STP_TEST_NATS_URL` | `` | — | 测试 | `backend/tests/test_admission_v2.py:344` |
 | `STP_TEST_S3_ACCESS_KEY` | `stp_v2_dev_admin` | — | 测试 | `backend/tests/test_artifacts_v2_api.py:314` |
 | `STP_TEST_S3_ENDPOINT` | `` | — | 测试 | `backend/tests/test_artifacts_v2_api.py:303` |
 | `STP_TEST_S3_SECRET_KEY` | `stp_v2_dev_secret_key` | — | 测试 | `backend/tests/test_artifacts_v2_api.py:318` |
@@ -582,7 +582,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_V2_OBJECT_STORE_SECRET_KEY` | `` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:37` |
 | `STP_V2_OBJECT_STORE_SECURE` | `False` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:38` |
 | `STP_V2_TELEMETRY_KV_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:69` |
-| `STP_V2_TELEMETRY_PG_FALLBACK_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:70` |
+| `STP_V2_TELEMETRY_PG_FALLBACK_INTERVAL_SECONDS` | `240` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:70` |
 | `STP_VERIFY_BACKEND` | `` | — | 运行时 | `backend/scripts/smoke_jira_api.py:11` |
 | `STP_WATCHER_AEE_RECONCILE_BURST_INTERVAL_SECONDS` | `60` | ✅ | 运行时 | `backend/agent/bootstrap_subsystems.py:175` |
 | `STP_WATCHER_AEE_RECONCILE_BURST_ROUNDS` | `5` | ✅ | 运行时 | `backend/agent/bootstrap_subsystems.py:176` |

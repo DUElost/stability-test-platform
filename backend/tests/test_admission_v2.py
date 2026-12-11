@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import time
 import uuid
@@ -32,6 +33,7 @@ from backend.services.admission_v2 import (
     admit_plan_run_v2,
     evaluate_hosts_from_kv,
     evaluate_plan_run_readiness_v2,
+    flush_pending_dispatches_v2,
 )
 from backend.services.telemetry_kv import (
     encode_kv_segment,
@@ -40,9 +42,17 @@ from backend.services.telemetry_kv import (
 
 
 class _FakeNatsBus:
-    def __init__(self, *, kv_delay_seconds: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        kv_delay_seconds: float = 0.0,
+        js_delay_seconds: float = 0.0,
+        fail_js_publish: bool = False,
+    ) -> None:
         self.is_connected = True
         self.kv_delay_seconds = kv_delay_seconds
+        self.js_delay_seconds = js_delay_seconds
+        self.fail_js_publish = fail_js_publish
         self.kv: dict[str, dict[str, bytes]] = {KV_HOST_CAPABILITIES: {}}
         self.core_events: list[tuple[str, bytes]] = []
         self.js_events: list[tuple[str, bytes, str | None]] = []
@@ -62,6 +72,10 @@ class _FakeNatsBus:
     async def publish_jetstream(
         self, subject: str, payload: bytes, *, msg_id: str | None = None, **kwargs
     ) -> object:
+        if self.js_delay_seconds > 0:
+            await asyncio.sleep(self.js_delay_seconds)
+        if self.fail_js_publish:
+            raise RuntimeError("simulated NATS JetStream publish failure")
         self.js_events.append((subject, payload, msg_id))
         return object()
 
@@ -164,14 +178,19 @@ async def _seed_precheck_run(
             run_type="MANUAL",
             plan_snapshot={
                 "plan_name": plan.name,
-                "plan": {"patrol_interval_seconds": 60},
+                "plan": {
+                    "specialty_key": "monkey",
+                    "timeout_seconds": 3600,
+                    "patrol_interval_seconds": 60,
+                },
                 "steps": [
                     {
                         "step_key": "s1",
                         "stage": "patrol",
                         "script_name": "monkey_start",
                         "script_version": "2.0.0",
-                        "params": {},
+                        "default_params": {"throttle_ms": 300},
+                        "params": {"seed": 42},
                         "timeout_seconds": 300,
                     }
                 ],
@@ -235,15 +254,148 @@ async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(
         assert lease.status == LeaseStatus.ACTIVE.value
         assert lease.lease_generation == 1
 
-    # 校验发往 NATS STP_COMMANDS 的 Protobuf StageDispatchCommand 携带 execution_epoch=1 与 fencing token
+    # 校验发往 NATS STP_COMMANDS 的 Protobuf StageDispatchCommand 携带完整步骤、专项、有效时长与代次（R5）
     dispatch_msgs = [m for m in bus.js_events if ".dispatch" in m[0]]
     assert len(dispatch_msgs) == 1
     env = agent_v2_pb2.Envelope()
     env.ParseFromString(dispatch_msgs[0][1])
     assert env.WhichOneof("payload") == "stage_dispatch"
-    assert env.stage_dispatch.plan_run_id == run_id
-    assert env.stage_dispatch.execution_epoch == 1
-    assert env.stage_dispatch.lease_fencing_token == 1
+    cmd = env.stage_dispatch
+    assert cmd.plan_run_id == run_id
+    assert cmd.execution_epoch == 1
+    assert cmd.lease_fencing_token == 1
+    assert cmd.specialty_key == "monkey"
+    assert cmd.effective_duration_seconds == 3600
+    assert len(cmd.steps) == 1
+    step0 = cmd.steps[0]
+    assert step0.step_id == "s1"
+    assert step0.stage == agent_v2_pb2.WORKFLOW_STAGE_LOOP_4A_MONITOR
+    assert step0.action_kind == agent_v2_pb2.ACTION_KIND_SCRIPT
+    assert step0.action_name == "monkey_start"
+    assert step0.action_version == "2.0.0"
+    assert json.loads(step0.params_json) == {"seed": 42, "throttle_ms": 300}
+    assert step0.timeout_seconds == 300
+    assert step0.interval_seconds == 60
+    assert len(step0.required_packages) == 1
+    assert step0.required_packages[0].sha256 == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_r4_dispatch_publish_failure_records_outbox_and_recovers_on_retry(async_db_factory):
+    """R4 反例：Phase B 提交后 NATS 发布失败如实返回 dispatch_pending，同 attempt 重试与后台补发均可收敛。"""
+    bus = _FakeNatsBus(fail_js_publish=True)
+    run_id, attempt_id, dev_id = await _seed_precheck_run(async_db_factory, host_id="host-r4-outbox")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-r4-outbox",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+
+    # 1) 首次准入：Phase B 提交 RUNNING/Job/Lease + outbox，NATS 发布失败 -> 如实返回 dispatch_pending
+    res1 = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res1["outcome"] == "dispatch_pending"
+    assert res1["commands_published"] == 0
+    assert res1["commands_pending"] == 1
+    assert bus.js_events == []
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr is not None
+        assert pr.status == PlanRunStatus.RUNNING.value
+        assert pr.run_context["dispatch_state"]["status"] == "dispatch_pending"
+        assert len(pr.run_context["v2_dispatch_outbox"]) == 1
+        lease = (await session.execute(select(DeviceLease).where(DeviceLease.device_id == dev_id))).scalar_one()
+        assert lease.status == LeaseStatus.ACTIVE.value
+
+    # 2) 不同 attempt_id 仍受 ownership CAS 保护被拒
+    wrong_res = await admit_plan_run_v2(
+        run_id, "wrong-attempt", bus=bus, session_factory=async_db_factory
+    )
+    assert wrong_res["outcome"] == "skipped_not_owner"
+
+    # 3) 恢复 NATS 后，以同一 attempt 重试 -> 补发完整 StageDispatchCommand 并清空 outbox
+    bus.fail_js_publish = False
+    res2 = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res2["outcome"] == "admitted"
+    assert res2["recovered_dispatch"] is True
+    assert res2["commands_published"] == 1
+    assert res2["commands_pending"] == 0
+    assert len(bus.js_events) == 1
+
+    env = agent_v2_pb2.Envelope()
+    env.ParseFromString(bus.js_events[0][1])
+    assert len(env.stage_dispatch.steps) == 1
+    assert env.stage_dispatch.steps[0].action_name == "monkey_start"
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr is not None
+        assert "v2_dispatch_outbox" not in pr.run_context
+        assert pr.run_context["dispatch_state"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_sync_packages_publish_failure_still_requeues_plan_run_cleanly(async_db_factory):
+    """补充风险：缺包 sync_packages 发布失败时不得卡死 PRECHECK，仍确定性回队 QUEUED 保留 enqueued_at。"""
+    bus = _FakeNatsBus(fail_js_publish=True)
+    run_id, attempt_id, _ = await _seed_precheck_run(async_db_factory, host_id="host-sync-fail")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(host_id="host-sync-fail", agent_version="2.0.0", installed_packages=[]),
+        bus=bus,
+    )
+    async with async_db_factory() as session:
+        enqueued_before = (await session.get(PlanRun, run_id)).enqueued_at
+
+    res = await admit_plan_run_v2(run_id, attempt_id, bus=bus, session_factory=async_db_factory)
+    assert res["outcome"] == "requeued"
+    assert res["queue_reason"] == "HOST_NOT_READY"
+    assert res["blockers"][0]["sync_publish_error"]
+
+    async with async_db_factory() as session:
+        pr = await session.get(PlanRun, run_id)
+        assert pr is not None
+        assert pr.status == PlanRunStatus.QUEUED.value
+        assert pr.enqueued_at == enqueued_before
+        assert pr.admission_attempt_id is None
+
+
+@pytest.mark.asyncio
+async def test_wall_budget_timeout_after_commit_reports_dispatch_pending_not_requeued(async_db_factory):
+    """补充风险：Phase B 提交后在发布阶段触及墙钟超时，如实报告 dispatch_pending 并可经后台冲刷收敛。"""
+    bus = _FakeNatsBus(js_delay_seconds=0.35)
+    run_id, attempt_id, _ = await _seed_precheck_run(async_db_factory, host_id="host-post-timeout")
+    await publish_host_capabilities(
+        HostCapabilitiesIn(
+            host_id="host-post-timeout",
+            agent_version="2.0.0",
+            installed_packages=[
+                PackageDigestIn(name="monkey_start", version="2.0.0", kind="script", sha256="a" * 64)
+            ],
+        ),
+        bus=bus,
+    )
+
+    res = await admit_plan_run_v2(
+        run_id,
+        attempt_id,
+        bus=bus,
+        session_factory=async_db_factory,
+        wall_budget_seconds=0.15,
+    )
+    assert res["outcome"] == "dispatch_pending"
+    assert res["commands_pending"] == 1
+
+    # 取消延迟后，独立后台 sweep 可完成补发并清空 outbox
+    bus.js_delay_seconds = 0.0
+    sweep = await flush_pending_dispatches_v2(bus=bus, session_factory=async_db_factory)
+    assert sweep["commands_published"] == 1
+    assert sweep["commands_pending"] == 0
+    assert len(bus.js_events) == 1
 
 
 @pytest.mark.asyncio

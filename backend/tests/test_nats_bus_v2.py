@@ -68,6 +68,8 @@ def test_build_default_topology_matches_adr0074_spec():
     assert stream_map[STREAM_JOBS].retention == RetentionPolicy.WORK_QUEUE
     assert stream_map[STREAM_EVENTS].max_bytes == 128 * 1024 * 1024
     assert kv_map[KV_DEVICE_PRESENCE].ttl == 60.0
+    assert kv_map[KV_DEVICE_PRESENCE].limit_marker_ttl is not None
+    assert kv_map[KV_DEVICE_PRESENCE].limit_marker_ttl >= 240.0
 
 
 @pytest.mark.asyncio
@@ -99,8 +101,12 @@ async def test_nats_bus_live_jetstream_roundtrip():
     bus = NatsBus(settings)
     await bus.connect(ensure_topology=True)
     try:
-        # 幂等重跑 ensure_topology 必须零报错
+        # 幂等重跑 ensure_topology 必须零报错，且 KV_device_presence 启用 ADR-43 delete marker
         await bus.ensure_topology()
+        si = await bus.jetstream.stream_info(f"KV_{KV_DEVICE_PRESENCE}")
+        assert si.config.allow_msg_ttl is True
+        assert si.config.subject_delete_marker_ttl is not None
+        assert si.config.subject_delete_marker_ttl > 0
 
         msg_id = f"test-{uuid.uuid4().hex}"
         ack1 = await bus.publish_jetstream("stp.events.test.ping", b"hello-v2", msg_id=msg_id)

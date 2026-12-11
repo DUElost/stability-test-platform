@@ -68,7 +68,7 @@ class TelemetryAdmissionV2Settings(DomainSettings):
 
     stp_v2_telemetry_kv_enabled: bool = False
     stp_v2_telemetry_pg_fallback_interval_seconds: int = Field(
-        default=300,
+        default=240,
         ge=30,
         le=3600,
     )

@@ -7,18 +7,19 @@ Class: feature
 
 落实 [`ADR-0074`](../../adr/ADR-0074-v2-control-plane-async-nats-jetstream.md) D3 与 D4，消除现网两大高并发瓶颈（高频心跳写爆 PG 与 PRECHECK 同步 `verify_scripts` RPC 持锁停摆），全部能力默认经开关关闭（`STP_V2_TELEMETRY_KV_ENABLED=0`、`STP_V2_ADMISSION_ENABLED=0`），零影响现网 V1：
 
-1. **ADR-0042 分域配置**：在 `backend/core/settings/v2_infra.py` 新增 `TelemetryAdmissionV2Settings`（5 项旋钮），同步 `backend/.env.example` 与 `docs/development/environment-variables.md`。
-2. **心跳 NATS KV 卸载与边沿触发异步落库（`backend/services/telemetry_kv.py`）**：
-   - 使用 `contracts/proto/agent_v2.proto` 标准 Protobuf 契约（`HostTelemetrySnapshot`、`DeviceTelemetryDelta`、`HostCapabilitiesSnapshot`）写入 NATS KV `device_presence`（TTL 45s）与 `host_capabilities`，对含冒号/点号的 Wi-Fi ADB 序列号实施无损单段键编码（`encode_kv_segment`/`decode_kv_segment`）；
-   - 稳态巡检（电量、温度、磁盘、CPU、内存、稳态在线）仅写 NATS KV，零 PG 连接、零 SQL；仅结构性状态边变更（首见、在线翻转、实例重启、设备跨机迁移、机型/版本变化、设备消失或低频兜底同步周期到期）经 `AsyncSessionLocal` 执行短异步事务落库，并完整继承 `#3856` 活跃租约护栏、`#73` SoC 平台防覆盖与 `ADR-0038`/`ADR-0057` 退役只读语义；
-   - 进程内边沿缓存冷启动/滚动重启时自动回查 NATS KV 恢复结构态，杜绝发版瞬间写库风暴；
-   - 新增 `DevicePresenceWatcher` 监听 `device_presence` `dev.*` TTL 过期 `DEL`/`PURGE` 事件驱动异步离线标记（取代全表扫库 watchdog）。
-3. **零同步 RPC 纯异步准入引擎（`backend/services/admission_v2.py`）**：
+1. **ADR-0042 分域配置**：在 `backend/core/settings/v2_infra.py` 新增 `TelemetryAdmissionV2Settings`（5 项旋钮，其中兜底同步默认 `240s`，相对 `HOST_HEARTBEAT_TIMEOUT_SECONDS=300s` 保留 60s 安全余量），同步 `backend/.env.example` 与 `docs/development/environment-variables.md`。
+2. **NATS KV 过期删除标记（ADR-43）与心跳卸载（`backend/core/nats_bus.py`、`backend/services/telemetry_kv.py`、`backend/tasks/session_watchdog.py`）**：
+   - `build_default_topology` 与 `ensure_topology` 为 `device_presence` 显式启用 `limit_marker_ttl`（底层 `subject_delete_marker_ttl` + `allow_msg_ttl`），并对已存在 bucket 执行幂等原地升级，确保 TTL 到期真实发射 `Nats-Marker-Reason: MaxAge`（`PURGE`）事件；
+   - 使用 `contracts/proto/agent_v2.proto` 标准 Protobuf 契约写入 NATS KV `device_presence` 与 `host_capabilities`，对含冒号/点号的 Wi-Fi ADB 序列号实施无损单段键编码；
+   - 严格区分「瞬时观测 KV（`host.<id>`）」与「PG 已提交确认检查点（`host_capabilities/pgsync.<id>`）」：仅在 PG 短事务提交成功后更新缓存与检查点，被 `#3856` 活跃租约护栏阻断的设备不进入已确认缓存，确保首拍失败重试、租约释放后迁移与 `pg_periodic_sync` 周期对账均可收敛修复设备事实；
+   - `DevicePresenceWatcher` 使用 `nats-py==2.17.0` 原生 `kv.watch("dev.*")` 签名，启动/重连时完成初始快照差集对账（仅限 V2 纳管主机），并在 `mark_device_offline_on_kv_expiry` 加锁内外二次核验 KV 最新 revision，防止迟到 `DEL`/`PURGE` 覆写新 `PUT`；
+   - `session_watchdog` 过渡兼容 V2 KV 新鲜度：若主机在 V2 NATS KV 存在新鲜在线态，刷新 `last_heartbeat` 并跳过误判离线。
+3. **零同步 RPC 纯异步准入与持久化派发 Outbox（`backend/services/admission_v2.py`）**：
    - 彻底废止 PRECHECK 阶段的同步 `verify_scripts` RPC 与同步 SFTP 推脚本；
-   - 并发读取 NATS KV `host_capabilities` 核验主机新鲜度、能力集与脚本/工具包摘要：退役主机确定性返回 `HOST_RETIRED`；失联/陈旧主机 0 阻塞即时回队 `HOST_NOT_READY`；缺包主机向 `STP_COMMANDS` 发布去重异步 `sync_packages` 指令后写回 `QUEUED`（保留 `enqueued_at`，遵守 ADR-0026 不变量 ④）；
-   - 单次准入施加有界墙钟预算（默认 15s），超时确定性回队 `PRECHECK_STALE`；
-   - Phase B 单短异步事务严格遵守 `PlanRun → PlanRunHost → Host → Device` 稳定升序行锁，原子物化 `JobInstance` 与递增 `lease_generation` 的 `DeviceLease`，并向 `STP_COMMANDS` 发布携带 `execution_epoch=1` 与 `lease_fencing_token` 的 Protobuf `StageDispatchCommand`。
-4. **V2 路由与生命周期接线**：新增 `backend/api/schemas/telemetry_v2.py`、`backend/api/routes/telemetry_v2.py`（`/api/v2/telemetry/{heartbeat,capabilities,hosts/{host_id}/presence}` 与 `/api/v2/admission/evaluate/{plan_run_id}`）并在 `backend/main.py` 按开关装配。
+   - 并发读取 NATS KV `host_capabilities` 核验主机新鲜度、能力集与包摘要：缺包主机异步发布 `sync_packages`（发布异常捕获并记入 blocker，绝不阻断回队 `QUEUED`）；
+   - Phase B 单短异步事务按 `PlanRun → PlanRunHost → Host → Device` 稳定锁序原子物化 `JobInstance`、`DeviceLease` 并在同事务持久化 `run_context["v2_dispatch_outbox"]`（携带完整的 `StageStepSpec`、参数 JSON、专项 `specialty_key`、`effective_duration_seconds` 与包摘要）；
+   - NATS 发布失败或提交后触发墙钟超时均如实返回 `dispatch_pending`，支持同 `attempt_id` 幂等重入或 `flush_pending_dispatches_v2` 后台补发，直至发布确认后清空 outbox 并转 `completed`。
+4. **V2 路由与生命周期接线**：新增 `backend/api/schemas/telemetry_v2.py`、`backend/api/routes/telemetry_v2.py` 并在 `backend/main.py` 按开关装配。
 
 ## Alternatives
 

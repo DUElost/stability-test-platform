@@ -14,11 +14,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
 import re
 from typing import Any, Callable, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.schemas.telemetry_v2 import (
@@ -43,7 +44,10 @@ from backend.core.nats_bus import (
     is_nats_ready,
 )
 from backend.core.proto_v2 import agent_v2_pb2
-from backend.core.settings.v2_infra import get_telemetry_admission_v2_settings
+from backend.core.settings.v2_infra import (
+    get_nats_settings,
+    get_telemetry_admission_v2_settings,
+)
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import LeaseStatus, LeaseType
 from backend.models.host import Device, Host
@@ -113,6 +117,11 @@ def device_presence_key(serial: str) -> str:
 
 def host_capabilities_key(host_id: str) -> str:
     return f"host.{encode_kv_segment(host_id)}"
+
+
+def host_pg_sync_key(host_id: str) -> str:
+    """PG 已提交确认的结构性检查点键（存放于无 TTL 的 ``host_capabilities`` 桶，仅在 PG commit 后写入）。"""
+    return f"pgsync.{encode_kv_segment(host_id)}"
 
 
 def is_telemetry_kv_enabled() -> bool:
@@ -245,6 +254,23 @@ class TelemetryEdgeCache:
     def put(self, state: HostStructuralState) -> None:
         self._hosts[state.host_id] = state
 
+    def host_ids(self) -> set[str]:
+        return set(self._hosts.keys())
+
+    def remove_device(self, host_id: str, serial: str) -> None:
+        st = self._hosts.get(host_id)
+        if st is None or serial not in st.devices:
+            return
+        updated = dict(st.devices)
+        updated.pop(serial, None)
+        self._hosts[host_id] = HostStructuralState(
+            host_id=st.host_id,
+            status=st.status,
+            agent_instance_id=st.agent_instance_id,
+            devices=updated,
+            last_pg_sync_unix_ms=st.last_pg_sync_unix_ms,
+        )
+
     def mark_device_offline(self, serial: str) -> None:
         for host_id, st in list(self._hosts.items()):
             dev = st.devices.get(serial)
@@ -302,29 +328,64 @@ def _structural_from_request(req: V2HeartbeatRequest) -> dict[str, DeviceStructu
     return devices
 
 
-def _structural_from_kv_proto(
-    proto: agent_v2_pb2.HostTelemetrySnapshot,
-) -> HostStructuralState:
-    devices: dict[str, DeviceStructuralState] = {}
-    for d in proto.devices:
-        adb_connected = d.adb_state == "device"
-        devices[d.serial] = DeviceStructuralState(
-            host_id=d.host_id or proto.host_id,
-            adb_state=d.adb_state,
-            adb_connected=adb_connected,
-            model=d.model,
-            product=d.product,
-            platform=_proto_to_platform_str(d.platform),
-            build_version=d.build_version,
-            usb_path=d.usb_path,
+def _serialize_structural_state(state: HostStructuralState) -> bytes:
+    """序列化 PG 已提交确认的结构性检查点（供冷启动/重启恢复，不与未落库瞬时 KV 混淆）。"""
+    payload = {
+        "v": 1,
+        "host_id": state.host_id,
+        "status": state.status,
+        "agent_instance_id": state.agent_instance_id,
+        "last_pg_sync_unix_ms": state.last_pg_sync_unix_ms,
+        "devices": {
+            serial: {
+                "host_id": dev.host_id,
+                "adb_state": dev.adb_state,
+                "adb_connected": dev.adb_connected,
+                "model": dev.model,
+                "product": dev.product,
+                "platform": dev.platform,
+                "build_version": dev.build_version,
+                "usb_path": dev.usb_path,
+            }
+            for serial, dev in state.devices.items()
+        },
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _deserialize_structural_state(raw: bytes) -> Optional[HostStructuralState]:
+    """反序列化 PG 已提交确认的结构性检查点；格式损坏时返回 ``None`` 触发安全重建。"""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("v") != 1:
+            return None
+        devices_raw = data.get("devices") or {}
+        if not isinstance(devices_raw, dict):
+            return None
+        devices: dict[str, DeviceStructuralState] = {}
+        for serial, item in devices_raw.items():
+            if not isinstance(item, dict):
+                continue
+            devices[str(serial)] = DeviceStructuralState(
+                host_id=str(item.get("host_id") or data.get("host_id") or ""),
+                adb_state=str(item.get("adb_state") or ""),
+                adb_connected=bool(item.get("adb_connected", False)),
+                model=str(item.get("model") or ""),
+                product=str(item.get("product") or ""),
+                platform=str(item.get("platform") or ""),
+                build_version=str(item.get("build_version") or ""),
+                usb_path=str(item.get("usb_path") or ""),
+            )
+        return HostStructuralState(
+            host_id=str(data["host_id"]),
+            status=str(data.get("status") or "ONLINE"),
+            agent_instance_id=str(data.get("agent_instance_id") or ""),
+            devices=devices,
+            last_pg_sync_unix_ms=int(data.get("last_pg_sync_unix_ms") or 0),
         )
-    return HostStructuralState(
-        host_id=proto.host_id,
-        status="ONLINE",
-        agent_instance_id=proto.agent_instance_id,
-        devices=devices,
-        last_pg_sync_unix_ms=proto.observed_at_unix_ms,
-    )
+    except Exception:  # noqa: BLE001 — 检查点损坏时退回全量落库重建
+        logger.debug("v2_pg_sync_checkpoint_parse_failed", exc_info=True)
+        return None
 
 
 def detect_telemetry_edges(
@@ -334,7 +395,7 @@ def detect_telemetry_edges(
     now_ms: int,
     pg_fallback_interval_seconds: int,
 ) -> tuple[list[str], set[str], set[str]]:
-    """对比上一拍结构性状态，返回 ``(edge_reasons, changed_serials, missing_serials)``。"""
+    """对比上一拍 PG 已确认结构性状态，返回 ``(edge_reasons, changed_serials, missing_serials)``。"""
     current_devices = _structural_from_request(req)
     if prev is None:
         return ["host_first_seen"], set(current_devices.keys()), set()
@@ -381,6 +442,9 @@ def detect_telemetry_edges(
         elapsed_ms = now_ms - prev.last_pg_sync_unix_ms
         if elapsed_ms >= pg_fallback_interval_seconds * 1000:
             edges.append("pg_periodic_sync")
+            # 周期兜底必须核对全部上报设备与 PG 事实的一致性（修复 R3/R6 漂移）；
+            # 若 PG 行已一致，_persist_edges_to_pg 跳过冗余 UPDATE，维持极低写 QPS。
+            changed_serials.update(current_devices.keys())
 
     return edges, changed_serials, missing_serials
 
@@ -392,9 +456,17 @@ async def _persist_edges_to_pg(
     now: datetime,
     changed_serials: set[str],
     missing_serials: set[str],
-) -> None:
-    """短异步事务：仅将结构性边沿变化落盘至 PostgreSQL（遵循 #3856 / ADR-0038 / #73）。"""
+    periodic_reconcile: bool = False,
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """短异步事务：仅将结构性边沿变化落盘至 PostgreSQL（遵循 #3856 / ADR-0038 / #73）。
+
+    返回 ``(blocked_serials, migrated_from_hosts)``：
+    - ``blocked_serials``：因跨主机 ACTIVE JOB/SCRIPT 租约护栏被阻断而未落库的序列号，
+      调用方不得将其写入已确认结构缓存；
+    - ``migrated_from_hosts``：成功完成跨机迁移的 ``(old_host_id, serial)`` 列表。
+    """
     host = await session.get(Host, req.host_id)
+    was_host_offline_in_pg = False
     if host is None:
         host_ip = req.host_ip or f"unknown-{req.host_id}"
         host = Host(
@@ -411,6 +483,7 @@ async def _persist_edges_to_pg(
         session.add(host)
         await session.flush()
     else:
+        was_host_offline_in_pg = host.status == "OFFLINE" and req.status != "OFFLINE"
         host.status = req.status
         host.last_heartbeat = now
         if req.agent_instance_id:
@@ -421,99 +494,142 @@ async def _persist_edges_to_pg(
             host.agent_capabilities_instance_id = req.agent_instance_id or None
 
     dev_map_in = {d.serial: d for d in req.devices}
-    target_serials = sorted(changed_serials | missing_serials)
-    if not target_serials:
-        await session.commit()
-        return
+    effective_changed = set(changed_serials)
+    if was_host_offline_in_pg or periodic_reconcile:
+        effective_changed.update(dev_map_in.keys())
 
-    existing_rows = (
-        await session.execute(select(Device).where(Device.serial.in_(target_serials)))
-    ).scalars().all()
-    existing_by_serial = {d.serial: d for d in existing_rows}
+    blocked_serials: set[str] = set()
+    migrated_from_hosts: list[tuple[str, str]] = []
 
-    existing_ids = [d.id for d in existing_rows if d.id is not None]
-    active_lease_by_device: dict[int, DeviceLease] = {}
-    if existing_ids:
-        lease_rows = (
+    target_serials = sorted(effective_changed | missing_serials)
+    if target_serials:
+        existing_rows = (
+            await session.execute(select(Device).where(Device.serial.in_(target_serials)))
+        ).scalars().all()
+        existing_by_serial = {d.serial: d for d in existing_rows}
+
+        existing_ids = [d.id for d in existing_rows if d.id is not None]
+        active_lease_by_device: dict[int, DeviceLease] = {}
+        if existing_ids:
+            lease_rows = (
+                await session.execute(
+                    select(DeviceLease).where(
+                        DeviceLease.device_id.in_(existing_ids),
+                        DeviceLease.status == LeaseStatus.ACTIVE.value,
+                    )
+                )
+            ).scalars().all()
+            active_lease_by_device = {lease.device_id: lease for lease in lease_rows}
+
+        for serial in sorted(effective_changed):
+            dev_in = dev_map_in.get(serial)
+            if dev_in is None:
+                continue
+            device = existing_by_serial.get(serial)
+            if device is None:
+                reported_platform = (dev_in.platform or "").strip().upper()
+                device = Device(
+                    serial=serial,
+                    host_id=req.host_id,
+                    model=dev_in.model or None,
+                    product=dev_in.product or None,
+                    platform=reported_platform if reported_platform not in ("", "UNKNOWN") else None,
+                    build_display_id=dev_in.build_version or None,
+                    adb_state=dev_in.adb_state,
+                    adb_connected=bool(dev_in.adb_connected),
+                    status=_derive_device_business_status(
+                        adb_state=dev_in.adb_state,
+                        adb_connected=bool(dev_in.adb_connected),
+                        has_active_lease=False,
+                    ),
+                    last_seen=now,
+                )
+                session.add(device)
+                continue
+
+            # 保留 #3856 跨主机 ACTIVE 租约护栏：JOB/SCRIPT 阻断改绑，欠账 MAINTENANCE 同事务迁移
+            active_lease = active_lease_by_device.get(device.id)
+            if active_lease is not None and active_lease.host_id != req.host_id:
+                is_maint = active_lease.lease_type == LeaseType.MAINTENANCE.value
+                if is_maint and is_debt_lease(active_lease) and not is_placeholder_serial(serial):
+                    active_lease.host_id = req.host_id
+                elif not is_maint or is_placeholder_serial(serial):
+                    logger.warning(
+                        "v2_device_host_reassignment_blocked serial=%s reported_host=%s lease_host=%s",
+                        serial,
+                        req.host_id,
+                        active_lease.host_id,
+                    )
+                    blocked_serials.add(serial)
+                    continue
+
+            expected_status = _derive_device_business_status(
+                adb_state=dev_in.adb_state,
+                adb_connected=bool(dev_in.adb_connected),
+                has_active_lease=active_lease is not None,
+            )
+            reported_platform = (dev_in.platform or "").strip().upper()
+            target_platform = (
+                reported_platform
+                if reported_platform and (reported_platform != "UNKNOWN" or not device.platform)
+                else device.platform
+            )
+            target_model = dev_in.model or device.model
+            target_product = dev_in.product or device.product
+            target_build = dev_in.build_version or device.build_display_id
+
+            # 周期兜底若行事实已完全一致，跳过写列避免冗余 UPDATE device 写放大
+            row_diverged = (
+                device.host_id != req.host_id
+                or device.model != target_model
+                or device.product != target_product
+                or device.platform != target_platform
+                or device.build_display_id != target_build
+                or device.adb_state != dev_in.adb_state
+                or bool(device.adb_connected) != bool(dev_in.adb_connected)
+                or device.status != expected_status
+            )
+            if periodic_reconcile and not row_diverged and not was_host_offline_in_pg:
+                continue
+
+            if device.host_id and device.host_id != req.host_id:
+                migrated_from_hosts.append((str(device.host_id), serial))
+
+            device.host_id = req.host_id
+            device.model = target_model
+            device.product = target_product
+            device.platform = target_platform
+            device.build_display_id = target_build
+            device.adb_state = dev_in.adb_state
+            device.adb_connected = bool(dev_in.adb_connected)
+            device.last_seen = now
+            device.status = expected_status
+
+        for serial in sorted(missing_serials):
+            device = existing_by_serial.get(serial)
+            if device is None or device.host_id != req.host_id:
+                continue
+            device.status = "OFFLINE"
+            device.adb_connected = False
+            device.adb_state = "offline"
+
+    if periodic_reconcile or was_host_offline_in_pg:
+        stale_host_devices = (
             await session.execute(
-                select(DeviceLease).where(
-                    DeviceLease.device_id.in_(existing_ids),
-                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                select(Device).where(
+                    Device.host_id == req.host_id,
+                    or_(Device.status != "OFFLINE", Device.adb_connected.is_(True)),
                 )
             )
         ).scalars().all()
-        active_lease_by_device = {lease.device_id: lease for lease in lease_rows}
-
-    for serial in sorted(changed_serials):
-        dev_in = dev_map_in.get(serial)
-        if dev_in is None:
-            continue
-        device = existing_by_serial.get(serial)
-        if device is None:
-            reported_platform = (dev_in.platform or "").strip().upper()
-            device = Device(
-                serial=serial,
-                host_id=req.host_id,
-                model=dev_in.model or None,
-                product=dev_in.product or None,
-                platform=reported_platform if reported_platform not in ("", "UNKNOWN") else None,
-                build_display_id=dev_in.build_version or None,
-                adb_state=dev_in.adb_state,
-                adb_connected=bool(dev_in.adb_connected),
-                status=_derive_device_business_status(
-                    adb_state=dev_in.adb_state,
-                    adb_connected=bool(dev_in.adb_connected),
-                    has_active_lease=False,
-                ),
-                last_seen=now,
-            )
-            session.add(device)
-            continue
-
-        # 保留 #3856 跨主机 ACTIVE 租约护栏：JOB/SCRIPT 阻断改绑，欠账 MAINTENANCE 同事务迁移
-        active_lease = active_lease_by_device.get(device.id)
-        if active_lease is not None and active_lease.host_id != req.host_id:
-            is_maint = active_lease.lease_type == LeaseType.MAINTENANCE.value
-            if is_maint and is_debt_lease(active_lease) and not is_placeholder_serial(serial):
-                active_lease.host_id = req.host_id
-            elif not is_maint or is_placeholder_serial(serial):
-                logger.warning(
-                    "v2_device_host_reassignment_blocked serial=%s reported_host=%s lease_host=%s",
-                    serial,
-                    req.host_id,
-                    active_lease.host_id,
-                )
-                continue
-
-        device.host_id = req.host_id
-        if dev_in.model:
-            device.model = dev_in.model
-        if dev_in.product:
-            device.product = dev_in.product
-        # #73：不让 UNKNOWN 抹掉已判定的 SoC 平台
-        reported_platform = (dev_in.platform or "").strip().upper()
-        if reported_platform and (reported_platform != "UNKNOWN" or not device.platform):
-            device.platform = reported_platform
-        if dev_in.build_version:
-            device.build_display_id = dev_in.build_version
-        device.adb_state = dev_in.adb_state
-        device.adb_connected = bool(dev_in.adb_connected)
-        device.last_seen = now
-        device.status = _derive_device_business_status(
-            adb_state=dev_in.adb_state,
-            adb_connected=bool(dev_in.adb_connected),
-            has_active_lease=active_lease is not None,
-        )
-
-    for serial in sorted(missing_serials):
-        device = existing_by_serial.get(serial)
-        if device is None or device.host_id != req.host_id:
-            continue
-        device.status = "OFFLINE"
-        device.adb_connected = False
-        device.adb_state = "offline"
+        for dev in stale_host_devices:
+            if dev.serial not in dev_map_in:
+                dev.status = "OFFLINE"
+                dev.adb_connected = False
+                dev.adb_state = "offline"
 
     await session.commit()
+    return blocked_serials, migrated_from_hosts
 
 
 def _derive_device_business_status(
@@ -617,6 +733,88 @@ async def read_host_capabilities(
     )
 
 
+async def _load_pg_confirmed_state(
+    bus: NatsBus,
+    host_id: str,
+) -> Optional[HostStructuralState]:
+    """从 NATS KV ``host_capabilities/pgsync.<host>`` 加载 PG 已确认提交的结构态检查点。"""
+    raw = await bus.kv_get(KV_HOST_CAPABILITIES, host_pg_sync_key(host_id))
+    if not raw:
+        return None
+    return _deserialize_structural_state(raw)
+
+
+async def _save_pg_confirmed_state(
+    bus: NatsBus,
+    state: HostStructuralState,
+) -> None:
+    """将 PG 已确认提交的结构态检查点写入 NATS KV（仅在 PG commit 成功后调用）。"""
+    await bus.kv_put(
+        KV_HOST_CAPABILITIES,
+        host_pg_sync_key(state.host_id),
+        _serialize_structural_state(state),
+    )
+
+
+async def _kv_device_is_live(
+    bus: Optional[NatsBus],
+    *,
+    bucket: str,
+    serial: str,
+    expired_revision: Optional[int] = None,
+) -> bool:
+    """检查设备在 NATS KV 中是否已有更新的存活写入（防止迟到 DEL/PURGE 覆写新 PUT）。"""
+    if bus is None or not bus.is_connected:
+        return False
+    key = device_presence_key(serial)
+    kv_get_entry = getattr(bus, "kv_get_entry", None)
+    if callable(kv_get_entry):
+        pair = await kv_get_entry(bucket, key)
+        if pair is None:
+            return False
+        _, current_rev = pair
+        if expired_revision is not None and current_rev <= expired_revision:
+            return False
+        return True
+    raw = await bus.kv_get(bucket, key)
+    return raw is not None
+
+
+async def get_fresh_v2_host_observed_at(
+    host_id: str,
+    *,
+    bus: Optional[NatsBus] = None,
+    now: Optional[datetime] = None,
+    bucket: str = KV_DEVICE_PRESENCE,
+) -> Optional[datetime]:
+    """查询主机在 V2 NATS KV 中是否存在新鲜在线快照（供 V1 ``session_watchdog`` 过渡兼容）。"""
+    active_bus = bus
+    if active_bus is None:
+        if not is_telemetry_kv_enabled() or not is_nats_ready():
+            return None
+        active_bus = get_nats_bus()
+    elif not active_bus.is_connected:
+        return None
+
+    raw = await active_bus.kv_get(bucket, host_presence_key(host_id))
+    if not raw:
+        return None
+    proto = agent_v2_pb2.HostTelemetrySnapshot()
+    proto.ParseFromString(raw)
+    if proto.observed_at_unix_ms <= 0:
+        return None
+
+    observed_at = datetime.fromtimestamp(proto.observed_at_unix_ms / 1000.0, tz=timezone.utc)
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    presence_ttl = float(get_nats_settings().stp_v2_nats_kv_presence_ttl_seconds)
+    age_seconds = (ref_now - observed_at).total_seconds()
+    if age_seconds > presence_ttl:
+        return None
+    return observed_at
+
+
 async def ingest_host_telemetry_v2(
     req: V2HeartbeatRequest,
     *,
@@ -624,6 +822,7 @@ async def ingest_host_telemetry_v2(
     session_factory: Callable[[], Any] = AsyncSessionLocal,
     cache: Optional[TelemetryEdgeCache] = None,
     now: Optional[datetime] = None,
+    presence_bucket: str = KV_DEVICE_PRESENCE,
 ) -> V2HeartbeatOut:
     """V2 心跳主入口：全量瞬时遥测写 NATS KV，仅结构性边沿触发异步 PG 短事务。"""
     active_bus = _require_nats_bus(bus)
@@ -631,23 +830,20 @@ async def ingest_host_telemetry_v2(
     ts = now or datetime.now(timezone.utc)
     now_ms = int(ts.timestamp() * 1000)
 
-    # 1) 取上一拍结构态：进程缓存未命中时回查 NATS KV，防止控制面滚动重启引发全网写库风暴
+    # 1) 取上一拍「PG 已确认提交」结构态：进程缓存未命中时仅回查 pgsync 检查点，
+    #    绝不将未确认落库的瞬时 host.<id> 当成 PG 事实（修复 R3）。
     prev = edge_cache.get(req.host_id)
-    h_key = host_presence_key(req.host_id)
     if prev is None:
-        raw_prev = await active_bus.kv_get(KV_DEVICE_PRESENCE, h_key)
-        if raw_prev:
-            prev_proto = agent_v2_pb2.HostTelemetrySnapshot()
-            prev_proto.ParseFromString(raw_prev)
-            prev = _structural_from_kv_proto(prev_proto)
+        prev = await _load_pg_confirmed_state(active_bus, req.host_id)
 
-    # 2) 并发写入 NATS KV（host + 全部 devices；TTL 由 bucket 统一驱动离线检测）
+    # 2) 并发写入 NATS KV（host + 全部 devices；TTL + delete marker 驱动离线检测）
+    h_key = host_presence_key(req.host_id)
     host_proto = _build_host_proto(req, now_ms)
     kv_writes = [
-        active_bus.kv_put(KV_DEVICE_PRESENCE, h_key, host_proto.SerializeToString()),
+        active_bus.kv_put(presence_bucket, h_key, host_proto.SerializeToString()),
         *(
             active_bus.kv_put(
-                KV_DEVICE_PRESENCE,
+                presence_bucket,
                 device_presence_key(dev.serial),
                 dev.SerializeToString(),
             )
@@ -678,33 +874,49 @@ async def ingest_host_telemetry_v2(
     )
 
     pg_write_performed = False
-    last_pg_sync_ms = prev.last_pg_sync_unix_ms if prev is not None else now_ms
     if edges:
+        periodic_reconcile = edges == ["pg_periodic_sync"]
         async with session_factory() as session:
-            await _persist_edges_to_pg(
+            blocked_serials, migrated_from = await _persist_edges_to_pg(
                 session,
                 req,
                 now=ts,
                 changed_serials=changed_serials,
                 missing_serials=missing_serials,
+                periodic_reconcile=periodic_reconcile,
             )
         pg_write_performed = True
-        last_pg_sync_ms = now_ms
+
+        # 仅将真正落库成功的设备结构态记入缓存与 pgsync 检查点；
+        # 租约护栏阻断的设备不进入确认态，保证租约释放后下一拍立即对账收敛（修复 R3）。
+        confirmed_devices = _structural_from_request(req)
+        for serial in blocked_serials:
+            if prev is not None and serial in prev.devices:
+                confirmed_devices[serial] = prev.devices[serial]
+            else:
+                confirmed_devices.pop(serial, None)
+
+        confirmed_state = HostStructuralState(
+            host_id=req.host_id,
+            status=req.status,
+            agent_instance_id=req.agent_instance_id,
+            devices=confirmed_devices,
+            last_pg_sync_unix_ms=now_ms,
+        )
+        edge_cache.put(confirmed_state)
+        await _save_pg_confirmed_state(active_bus, confirmed_state)
+
+        for old_host_id, serial in migrated_from:
+            edge_cache.remove_device(old_host_id, serial)
+
         # 向 NATS 核心总线发布轻量状态边事件供 WS EventHub 扇出
         await active_bus.publish_core(
             f"stp.events.presence.host.{encode_kv_segment(req.host_id)}",
             host_proto.SerializeToString(),
         )
-
-    edge_cache.put(
-        HostStructuralState(
-            host_id=req.host_id,
-            status=req.status,
-            agent_instance_id=req.agent_instance_id,
-            devices=_structural_from_request(req),
-            last_pg_sync_unix_ms=last_pg_sync_ms,
-        )
-    )
+    elif prev is not None:
+        # 冷缓存从 pgsync 检查点命中且本拍无边沿：回温进程缓存，保留真实 last_pg_sync_unix_ms
+        edge_cache.put(prev)
 
     online_healthy = sum(
         1 for d in req.devices if d.adb_connected and d.adb_state not in ("offline", "unknown", "")
@@ -725,10 +937,11 @@ async def read_host_presence(
     host_id: str,
     *,
     bus: Optional[NatsBus] = None,
+    presence_bucket: str = KV_DEVICE_PRESENCE,
 ) -> HostPresenceOut:
     """直接从 NATS KV 读取主机与设备实时在线快照（零 PG 查询）。"""
     active_bus = _require_nats_bus(bus)
-    raw = await active_bus.kv_get(KV_DEVICE_PRESENCE, host_presence_key(host_id))
+    raw = await active_bus.kv_get(presence_bucket, host_presence_key(host_id))
     caps = await read_host_capabilities(host_id, bus=active_bus)
     if not raw:
         return HostPresenceOut(host_id=host_id, present=False, capabilities=caps)
@@ -773,32 +986,118 @@ async def mark_device_offline_on_kv_expiry(
     session_factory: Callable[[], Any] = AsyncSessionLocal,
     bus: Optional[NatsBus] = None,
     cache: Optional[TelemetryEdgeCache] = None,
+    bucket: str = KV_DEVICE_PRESENCE,
+    expired_revision: Optional[int] = None,
 ) -> bool:
-    """响应 NATS KV ``device_presence`` TTL 过期事件，异步标记设备 OFFLINE（ADR-0074 D3.3）。"""
+    """响应 NATS KV ``device_presence`` TTL 过期事件，异步标记设备 OFFLINE（ADR-0074 D3.3）。
+
+    内置迟到 DEL/PURGE 与新 PUT 交错竞态守卫：标记前及持有 PG ``FOR UPDATE`` 行锁后
+    均复验 KV 是否已出现更新的存活写入，避免将刚恢复上报的设备误写成 OFFLINE。
+    """
     edge_cache = cache if cache is not None else _edge_cache
-    edge_cache.mark_device_offline(serial)
+
+    if await _kv_device_is_live(bus, bucket=bucket, serial=serial, expired_revision=expired_revision):
+        logger.debug(
+            "v2_kv_expiry_ignored_fresh_put serial=%s expired_rev=%s",
+            serial,
+            expired_revision,
+        )
+        return False
 
     flipped = False
+    affected_host_id: Optional[str] = None
     async with session_factory() as session:
         device = (
-            await session.execute(select(Device).where(Device.serial == serial))
+            await session.execute(
+                select(Device).where(Device.serial == serial).with_for_update()
+            )
         ).scalar_one_or_none()
         if device is not None and not (
             device.status == "OFFLINE"
             and device.adb_connected is False
             and device.adb_state == "offline"
         ):
+            # 行锁内二次复验 KV，闭合锁前到加锁间的微小竞态窗口
+            if await _kv_device_is_live(
+                bus,
+                bucket=bucket,
+                serial=serial,
+                expired_revision=expired_revision,
+            ):
+                await session.rollback()
+                return False
+            affected_host_id = str(device.host_id) if device.host_id else None
             device.status = "OFFLINE"
             device.adb_connected = False
             device.adb_state = "offline"
             await session.commit()
             flipped = True
 
-    if flipped and bus is not None and bus.is_connected:
-        await bus.publish_core(
-            f"stp.events.presence.device_offline.{encode_kv_segment(serial)}",
-            serial.encode("utf-8"),
-        )
+    if flipped:
+        edge_cache.mark_device_offline(serial)
+        if bus is not None and bus.is_connected:
+            if affected_host_id:
+                cached_host = edge_cache.get(affected_host_id)
+                if cached_host is None:
+                    cached_host = await _load_pg_confirmed_state(bus, affected_host_id)
+                    if cached_host is not None:
+                        edge_cache.put(cached_host)
+                        edge_cache.mark_device_offline(serial)
+                        cached_host = edge_cache.get(affected_host_id)
+                if cached_host is not None:
+                    await _save_pg_confirmed_state(bus, cached_host)
+            await bus.publish_core(
+                f"stp.events.presence.device_offline.{encode_kv_segment(serial)}",
+                serial.encode("utf-8"),
+            )
+    return flipped
+
+
+async def reconcile_offline_devices_against_kv_snapshot(
+    live_serials: set[str],
+    *,
+    bus: NatsBus,
+    bucket: str = KV_DEVICE_PRESENCE,
+    session_factory: Callable[[], Any] = AsyncSessionLocal,
+    cache: Optional[TelemetryEdgeCache] = None,
+) -> int:
+    """Watcher 启动/重连对账：收敛 watcher 不可用窗口内已过期的 V2 纳管设备离线态。
+
+    仅对已由 V2 纳管（存在 ``pgsync.*`` / ``host.*`` 能力登记或缓存记录）的主机做差集对账，
+    不误伤过渡期内仍走 V1 心跳的主机设备。
+    """
+    edge_cache = cache if cache is not None else _edge_cache
+    v2_host_ids = set(edge_cache.host_ids())
+    for key in await bus.kv_keys(KV_HOST_CAPABILITIES):
+        if key.startswith("pgsync."):
+            v2_host_ids.add(decode_kv_segment(key[7:]))
+        elif key.startswith("host."):
+            v2_host_ids.add(decode_kv_segment(key[5:]))
+    if not v2_host_ids:
+        return 0
+
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(Device.serial).where(
+                    Device.host_id.in_(sorted(v2_host_ids)),
+                    or_(Device.status != "OFFLINE", Device.adb_connected.is_(True)),
+                )
+            )
+        ).scalars().all()
+
+    flipped = 0
+    for serial in sorted(rows):
+        if serial in live_serials:
+            continue
+        if await mark_device_offline_on_kv_expiry(
+            str(serial),
+            session_factory=session_factory,
+            bus=bus,
+            cache=edge_cache,
+            bucket=bucket,
+        ):
+            flipped += 1
     return flipped
 
 
@@ -811,12 +1110,17 @@ class DevicePresenceWatcher:
         bus: Optional[NatsBus] = None,
         session_factory: Callable[[], Any] = AsyncSessionLocal,
         cache: Optional[TelemetryEdgeCache] = None,
+        bucket: str = KV_DEVICE_PRESENCE,
+        reconcile_on_start: bool = True,
     ) -> None:
         self._bus = bus
         self._session_factory = session_factory
         self._cache = cache if cache is not None else _edge_cache
+        self._bucket = bucket
+        self._reconcile_on_start = reconcile_on_start
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
+        self._ready_event = asyncio.Event()
 
     @property
     def is_running(self) -> bool:
@@ -826,7 +1130,12 @@ class DevicePresenceWatcher:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._ready_event.clear()
         self._task = asyncio.create_task(self._watch_loop(), name="v2-device-presence-watcher")
+
+    async def wait_ready(self, *, timeout: float = 5.0) -> None:
+        """等待 ``kv.watch("dev.*")`` 订阅就绪并完成初始快照对账。"""
+        await asyncio.wait_for(self._ready_event.wait(), timeout=timeout)
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -843,22 +1152,43 @@ class DevicePresenceWatcher:
         while not self._stop_event.is_set():
             try:
                 bus = self._bus or get_nats_bus()
-                kv = await bus.get_kv(KV_DEVICE_PRESENCE)
-                watcher = await kv.watch("dev.*", updates_only=True)
+                kv = await bus.get_kv(self._bucket)
+                # nats-py==2.17.0 KeyValue.watch 使用 DeliverPolicy.LAST_PER_SUBJECT，
+                # 先重放当前最新条目（含未过期的 DEL/PURGE 标记），随后发射 None 表示初始快照结束。
+                watcher = await kv.watch("dev.*")
+                initial_sync_done = False
+                live_serials_at_snapshot: set[str] = set()
                 try:
                     async for entry in watcher:
                         if self._stop_event.is_set():
                             break
                         if entry is None:
+                            if not initial_sync_done:
+                                initial_sync_done = True
+                                if self._reconcile_on_start:
+                                    await reconcile_offline_devices_against_kv_snapshot(
+                                        live_serials_at_snapshot,
+                                        bus=bus,
+                                        bucket=self._bucket,
+                                        session_factory=self._session_factory,
+                                        cache=self._cache,
+                                    )
+                                self._ready_event.set()
                             continue
-                        if entry.operation in ("DEL", "PURGE") and entry.key.startswith("dev."):
-                            serial = decode_kv_segment(entry.key[4:])
+                        if not entry.key.startswith("dev."):
+                            continue
+                        serial = decode_kv_segment(entry.key[4:])
+                        if entry.operation in ("DEL", "PURGE"):
                             await mark_device_offline_on_kv_expiry(
                                 serial,
                                 session_factory=self._session_factory,
                                 bus=bus,
                                 cache=self._cache,
+                                bucket=self._bucket,
+                                expired_revision=int(entry.revision),
                             )
+                        elif not initial_sync_done:
+                            live_serials_at_snapshot.add(serial)
                 finally:
                     await watcher.stop()
             except asyncio.CancelledError:
