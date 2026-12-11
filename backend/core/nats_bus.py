@@ -113,12 +113,14 @@ def build_default_topology(settings: NatsSettings) -> NatsTopologySpec:
         ),
     )
 
+    presence_marker_ttl = max(presence_ttl * 4.0, 300.0)
     kv_buckets = (
         KeyValueConfig(
             bucket=KV_DEVICE_PRESENCE,
             description="V2 device & host live presence telemetry (TTL-driven offline detection)",
             history=1,
             ttl=presence_ttl,
+            limit_marker_ttl=presence_marker_ttl,
             storage=StorageType.FILE,
             max_bytes=max(16 * 1024 * 1024, max_bytes // 4),
         ),
@@ -261,9 +263,48 @@ class NatsBus:
         for kv_cfg in topo.kv_buckets:
             try:
                 kv = await js.key_value(kv_cfg.bucket)
+                await self._reconcile_existing_kv_stream(js, kv_cfg)
             except BucketNotFoundError:
                 kv = await js.create_key_value(config=kv_cfg)
             self._kv_cache[kv_cfg.bucket] = kv
+
+    async def _reconcile_existing_kv_stream(
+        self,
+        js: JetStreamContext,
+        kv_cfg: KeyValueConfig,
+    ) -> None:
+        """幂等对齐已存在 KV Bucket 的底层 Stream 配置（含 NATS ADR-43 过期 delete marker）。"""
+        stream_name = f"KV_{kv_cfg.bucket}"
+        si = await js.stream_info(stream_name)
+        cfg = si.config
+        changed = False
+
+        if kv_cfg.ttl is not None and cfg.max_age != kv_cfg.ttl:
+            cfg.max_age = kv_cfg.ttl
+            changed = True
+            if kv_cfg.ttl > 0 and (cfg.duplicate_window is None or cfg.duplicate_window > kv_cfg.ttl):
+                cfg.duplicate_window = kv_cfg.ttl
+
+        if kv_cfg.max_bytes is not None and cfg.max_bytes != kv_cfg.max_bytes:
+            cfg.max_bytes = kv_cfg.max_bytes
+            changed = True
+
+        if kv_cfg.limit_marker_ttl is not None and kv_cfg.limit_marker_ttl > 0:
+            if cfg.subject_delete_marker_ttl != kv_cfg.limit_marker_ttl:
+                cfg.subject_delete_marker_ttl = kv_cfg.limit_marker_ttl
+                changed = True
+            if not cfg.allow_msg_ttl:
+                cfg.allow_msg_ttl = True
+                changed = True
+
+        if changed:
+            await js.update_stream(config=cfg)
+            logger.info(
+                "nats_kv_stream_reconciled bucket=%s max_age=%s marker_ttl=%s",
+                kv_cfg.bucket,
+                cfg.max_age,
+                cfg.subject_delete_marker_ttl,
+            )
 
     async def get_kv(self, bucket: str) -> KeyValue:
         kv = self._kv_cache.get(bucket)
@@ -300,13 +341,18 @@ class NatsBus:
         kv = await self.get_kv(bucket)
         return await kv.put(key, value)
 
-    async def kv_get(self, bucket: str, key: str) -> Optional[bytes]:
+    async def kv_get_entry(self, bucket: str, key: str) -> Optional[tuple[bytes, int]]:
+        """读取 KV 键的当前有效值与版本号；键不存在或已删除/过期返回 ``None``。"""
         kv = await self.get_kv(bucket)
         try:
             entry = await kv.get(key)
         except (KeyNotFoundError, KeyDeletedError):
             return None
-        return entry.value
+        return entry.value, int(entry.revision)
+
+    async def kv_get(self, bucket: str, key: str) -> Optional[bytes]:
+        pair = await self.kv_get_entry(bucket, key)
+        return pair[0] if pair is not None else None
 
     async def kv_delete(self, bucket: str, key: str) -> None:
         kv = await self.get_kv(bucket)
