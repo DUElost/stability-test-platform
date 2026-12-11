@@ -324,6 +324,12 @@ jobs:
           python tools/dev/gen_proto_v2.py --self-test
           python tools/dev/gen_proto_v2.py --check
 
+      # ADR-0074 D2：控制面同步 DB 调用面静态棘轮（纯标准库，严禁新增 SessionLocal / get_db 回流）。
+      - name: V2 同步 DB 调用面棘轮检查(ADR-0074)
+        run: |
+          python tools/dev/check_sync_db_ratchet.py --self-test
+          python tools/dev/check_sync_db_ratchet.py
+
       # ADR-0033 D2：Tool Contract **fixture 自检**（#3094 如实命名——绿灯只证
       # 验证器红绿可测 + fixture 合规，不代表任何真实新族已过准入；真实
       # entrypoint 验证留触发器：首个 kind=tool 族按 D2 契约登记进

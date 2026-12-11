@@ -67,6 +67,8 @@ _SQLSTATE_UNDEFINED_OBJECT = "42704"
 _BUDGET_ENV_KEYS = (
     "STP_DB_POOL_SIZE",
     "STP_DB_MAX_OVERFLOW",
+    "STP_DB_SYNC_POOL_SIZE",
+    "STP_DB_SYNC_MAX_OVERFLOW",
     "STP_DB_POOL_TIMEOUT",
     "STP_DB_POOL_INSTANCES",
     "STP_DB_CONNECTION_RESERVE",
@@ -118,15 +120,23 @@ def evaluate(
     """预算判定（纯函数）：返回 (是否成立, 人类可读的一行结论)。"""
     budget = int(capacity["app_total"]) * max(1, int(instances))
     headroom = int(available) - budget
+    if "async_max" in capacity and "sync_max" in capacity:
+        pool_detail = (
+            f"async {capacity['async_max']} + sync {capacity['sync_max']}，"
+            f"{capacity['engines']} 引擎"
+        )
+    else:
+        pool_detail = f"每引擎 {capacity['per_engine']} × {capacity['engines']}"
     line = (
-        f"app_total={capacity['app_total']}（每引擎 {capacity['per_engine']} × "
-        f"{capacity['engines']}） instances={instances} budget={budget} "
+        f"app_total={capacity['app_total']}（{pool_detail}） "
+        f"instances={instances} budget={budget} "
         f"available={available} reserve={reserve} headroom={headroom}"
     )
     if budget + int(reserve) > int(available):
         return False, (
-            f"{line} → FAIL：预算 + 预留超过可用槽 {available}（ADR-0047 D1）。"
-            f"修法：调小 STP_DB_POOL_SIZE / STP_DB_MAX_OVERFLOW，或调大 PG "
+            f"{line} → FAIL：预算 + 预留超过可用槽 {available}（ADR-0047 D1 / ADR-0074 D2）。"
+            f"修法：调小 STP_DB_POOL_SIZE / STP_DB_MAX_OVERFLOW / "
+            f"STP_DB_SYNC_POOL_SIZE / STP_DB_SYNC_MAX_OVERFLOW，或调大 PG "
             f"max_connections（须同 PR 重算），或用 STP_DB_CONNECTION_RESERVE 显式申报"
             f"运维预留；不允许带病启动。"
         )
