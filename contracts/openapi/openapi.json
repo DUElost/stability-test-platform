@@ -4277,6 +4277,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -4284,6 +4285,7 @@
             "anyOf": [
               {
                 "contentMediaType": "application/octet-stream",
+                "format": "binary",
                 "type": "string"
               },
               {
@@ -4439,6 +4441,7 @@
             "anyOf": [
               {
                 "contentMediaType": "application/octet-stream",
+                "format": "binary",
                 "type": "string"
               },
               {
@@ -4496,6 +4499,7 @@
             "anyOf": [
               {
                 "contentMediaType": "application/octet-stream",
+                "format": "binary",
                 "type": "string"
               },
               {
@@ -4508,6 +4512,7 @@
             "anyOf": [
               {
                 "contentMediaType": "application/octet-stream",
+                "format": "binary",
                 "type": "string"
               },
               {
@@ -9654,19 +9659,40 @@
             "title": "Builds"
           },
           "plan_run_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "maxItems": 20,
-            "minItems": 1,
-            "title": "Plan Run Ids",
-            "type": "array"
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "显式 PlanRun ID 列表（与 root_plan_run_id 二选一）",
+            "title": "Plan Run Ids"
           },
           "platform": {
             "default": "mtk",
             "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
             "title": "Platform",
             "type": "string"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）",
+            "title": "Root Plan Run Id"
           },
           "snapshot_cutoff": {
             "anyOf": [
@@ -9695,9 +9721,6 @@
             "title": "Target Folder Hint"
           }
         },
-        "required": [
-          "plan_run_ids"
-        ],
         "title": "HandoffBundleCreateIn",
         "type": "object"
       },
@@ -10219,19 +10242,40 @@
         "additionalProperties": false,
         "properties": {
           "plan_run_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "maxItems": 20,
-            "minItems": 1,
-            "title": "Plan Run Ids",
-            "type": "array"
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "显式 PlanRun ID 列表（与 root_plan_run_id 二选一）",
+            "title": "Plan Run Ids"
           },
           "platform": {
             "default": "mtk",
             "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
             "title": "Platform",
             "type": "string"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）",
+            "title": "Root Plan Run Id"
           },
           "snapshot_cutoff": {
             "anyOf": [
@@ -10247,9 +10291,6 @@
             "title": "Snapshot Cutoff"
           }
         },
-        "required": [
-          "plan_run_ids"
-        ],
         "title": "HandoffPreflightIn",
         "type": "object"
       },
@@ -12523,6 +12564,154 @@
           "unmapped_models"
         ],
         "title": "InventorySummaryOut",
+        "type": "object"
+      },
+      "IssueLedgerItemOut": {
+        "description": "问题签名聚合台账单行（B20 W3-U3，严格只读聚合 issue_signature / issue_occurrence）。",
+        "properties": {
+          "build_versions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Build Versions",
+            "type": "array"
+          },
+          "device_count": {
+            "default": 0,
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "first_seen_at": {
+            "format": "date-time",
+            "title": "First Seen At",
+            "type": "string"
+          },
+          "first_seen_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Seen Plan Run Id"
+          },
+          "first_seen_root_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Seen Root Plan Run Id"
+          },
+          "issue_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Issue Keys",
+            "type": "array"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "title": "Last Seen At",
+            "type": "string"
+          },
+          "normalized_key": {
+            "title": "Normalized Key",
+            "type": "string"
+          },
+          "occurrence_count": {
+            "default": 0,
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "project_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Project Keys",
+            "type": "array"
+          },
+          "risk_level": {
+            "default": "UNKNOWN",
+            "title": "Risk Level",
+            "type": "string"
+          },
+          "signature_id": {
+            "title": "Signature Id",
+            "type": "integer"
+          },
+          "signature_raw": {
+            "title": "Signature Raw",
+            "type": "string"
+          },
+          "specialty_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Specialty Keys",
+            "type": "array"
+          }
+        },
+        "required": [
+          "signature_id",
+          "platform",
+          "event_type",
+          "normalized_key",
+          "signature_raw",
+          "first_seen_at",
+          "last_seen_at"
+        ],
+        "title": "IssueLedgerItemOut",
+        "type": "object"
+      },
+      "IssueLedgerPageOut": {
+        "description": "问题台账分页响应（含作用域内风险分桶计数与总发生数）。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/IssueLedgerItemOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "risk_counts": {
+            "$ref": "#/components/schemas/RiskDistribution"
+          },
+          "skip": {
+            "default": 0,
+            "title": "Skip",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_occurrences": {
+            "default": 0,
+            "title": "Total Occurrences",
+            "type": "integer"
+          }
+        },
+        "title": "IssueLedgerPageOut",
         "type": "object"
       },
       "IssueOut": {
@@ -37580,6 +37769,195 @@
         "summary": "Update Pool",
         "tags": [
           "resource-pools"
+        ]
+      }
+    },
+    "/api/v1/results/issues": {
+      "get": {
+        "description": "B20 W3-U3：终态问题台账只读聚合查询（零写副作用，不回填历史发生行）。",
+        "operationId": "get_results_issues_api_v1_results_issues_get",
+        "parameters": [
+          {
+            "description": "按归属项目过滤（未知项目返回 404）",
+            "in": "query",
+            "name": "project_key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按归属项目过滤（未知项目返回 404）",
+              "title": "Project Key"
+            }
+          },
+          {
+            "description": "按稳定性专项键过滤",
+            "in": "query",
+            "name": "specialty_key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按稳定性专项键过滤",
+              "title": "Specialty Key"
+            }
+          },
+          {
+            "description": "按构建版本精确过滤",
+            "in": "query",
+            "name": "build_version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按构建版本精确过滤",
+              "title": "Build Version"
+            }
+          },
+          {
+            "description": "按平台过滤（如 mtk / unisoc）",
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按平台过滤（如 mtk / unisoc）",
+              "title": "Platform"
+            }
+          },
+          {
+            "description": "按签名最高风险过滤（S / A / B / UNKNOWN）",
+            "in": "query",
+            "name": "risk_level",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按签名最高风险过滤（S / A / B / UNKNOWN）",
+              "title": "Risk Level"
+            }
+          },
+          {
+            "description": "按根专项任务过滤（自动包含整棵主/子任务树）",
+            "in": "query",
+            "name": "root_plan_run_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "按根专项任务过滤（自动包含整棵主/子任务树）",
+              "title": "Root Plan Run Id"
+            }
+          },
+          {
+            "description": "关键词搜索（签名、事件类型、Build、串号、Jira key）",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "关键词搜索（签名、事件类型、Build、串号、Jira key）",
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Skip",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLedgerPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Results Issues",
+        "tags": [
+          "results"
         ]
       }
     },

@@ -4236,6 +4236,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/results/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Results Issues
+         * @description B20 W3-U3：终态问题台账只读聚合查询（零写副作用，不回填历史发生行）。
+         */
+        get: operations["get_results_issues_api_v1_results_issues_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/results/risk-trend": {
         parameters: {
             query?: never;
@@ -6807,7 +6827,10 @@ export interface components {
         };
         /** Body_import_suite_api_v1_test_suites__suite_id__import_post */
         Body_import_suite_api_v1_test_suites__suite_id__import_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /** Global */
             global?: string | null;
@@ -8972,14 +8995,22 @@ export interface components {
              * @description 可选：仅针对指定 build 列表生成，空则覆盖全部 build
              */
             builds?: string[] | null;
-            /** Plan Run Ids */
-            plan_run_ids: number[];
+            /**
+             * Plan Run Ids
+             * @description 显式 PlanRun ID 列表（与 root_plan_run_id 二选一）
+             */
+            plan_run_ids?: number[] | null;
             /**
              * Platform
              * @description 一期仅支持字面 'mtk'；非字面 'mtk' 返回 400
              * @default mtk
              */
             platform: string;
+            /**
+             * Root Plan Run Id
+             * @description B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）
+             */
+            root_plan_run_id?: number | null;
             /**
              * Snapshot Cutoff
              * @description 冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）
@@ -9182,14 +9213,22 @@ export interface components {
         };
         /** HandoffPreflightIn */
         HandoffPreflightIn: {
-            /** Plan Run Ids */
-            plan_run_ids: number[];
+            /**
+             * Plan Run Ids
+             * @description 显式 PlanRun ID 列表（与 root_plan_run_id 二选一）
+             */
+            plan_run_ids?: number[] | null;
             /**
              * Platform
              * @description 一期仅支持字面 'mtk'；非字面 'mtk' 返回 400
              * @default mtk
              */
             platform: string;
+            /**
+             * Root Plan Run Id
+             * @description B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）
+             */
+            root_plan_run_id?: number | null;
             /**
              * Snapshot Cutoff
              * @description 冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）
@@ -10216,6 +10255,88 @@ export interface components {
             unmapped_models: unknown;
             /** User Mapped Devices */
             user_mapped_devices: unknown;
+        };
+        /**
+         * IssueLedgerItemOut
+         * @description 问题签名聚合台账单行（B20 W3-U3，严格只读聚合 issue_signature / issue_occurrence）。
+         */
+        IssueLedgerItemOut: {
+            /** Build Versions */
+            build_versions?: string[];
+            /**
+             * Device Count
+             * @default 0
+             */
+            device_count: number;
+            /** Event Type */
+            event_type: string;
+            /**
+             * First Seen At
+             * Format: date-time
+             */
+            first_seen_at: string;
+            /** First Seen Plan Run Id */
+            first_seen_plan_run_id?: number | null;
+            /** First Seen Root Plan Run Id */
+            first_seen_root_plan_run_id?: number | null;
+            /** Issue Keys */
+            issue_keys?: string[];
+            /**
+             * Last Seen At
+             * Format: date-time
+             */
+            last_seen_at: string;
+            /** Normalized Key */
+            normalized_key: string;
+            /**
+             * Occurrence Count
+             * @default 0
+             */
+            occurrence_count: number;
+            /** Platform */
+            platform: string;
+            /** Project Keys */
+            project_keys?: string[];
+            /**
+             * Risk Level
+             * @default UNKNOWN
+             */
+            risk_level: string;
+            /** Signature Id */
+            signature_id: number;
+            /** Signature Raw */
+            signature_raw: string;
+            /** Specialty Keys */
+            specialty_keys?: string[];
+        };
+        /**
+         * IssueLedgerPageOut
+         * @description 问题台账分页响应（含作用域内风险分桶计数与总发生数）。
+         */
+        IssueLedgerPageOut: {
+            /** Items */
+            items?: components["schemas"]["IssueLedgerItemOut"][];
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
+            risk_counts?: components["schemas"]["RiskDistribution"];
+            /**
+             * Skip
+             * @default 0
+             */
+            skip: number;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+            /**
+             * Total Occurrences
+             * @default 0
+             */
+            total_occurrences: number;
         };
         /** IssueOut */
         IssueOut: {
@@ -22107,6 +22228,52 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_results_issues_api_v1_results_issues_get: {
+        parameters: {
+            query?: {
+                /** @description 按构建版本精确过滤 */
+                build_version?: string | null;
+                limit?: number;
+                /** @description 按平台过滤（如 mtk / unisoc） */
+                platform?: string | null;
+                /** @description 按归属项目过滤（未知项目返回 404） */
+                project_key?: string | null;
+                /** @description 关键词搜索（签名、事件类型、Build、串号、Jira key） */
+                q?: string | null;
+                /** @description 按签名最高风险过滤（S / A / B / UNKNOWN） */
+                risk_level?: string | null;
+                /** @description 按根专项任务过滤（自动包含整棵主/子任务树） */
+                root_plan_run_id?: number | null;
+                skip?: number;
+                /** @description 按稳定性专项键过滤 */
+                specialty_key?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueLedgerPageOut"];
                 };
             };
             /** @description Validation Error */

@@ -68,9 +68,31 @@ def _safe_has_module(module_name: str) -> bool:
         return False
 
 
+def _normalize_openapi_node(node: Any) -> Any:
+    """规范化 FastAPI 小版本间等价的 OpenAPI 3.1 二进制上传表达。
+
+    FastAPI 0.141.x 对 ``UploadFile`` 输出 ``{"type": "string", "contentMediaType": "application/octet-stream"}``，
+    而 0.165+（CI lock）补回了 Swagger UI 兼容的 ``"format": "binary"``。统一补齐双字段
+    保证本地与 CI 不同 FastAPI 补丁版本导出结果字节级完全一致。
+    """
+    if isinstance(node, list):
+        return [_normalize_openapi_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _normalize_openapi_node(v) for k, v in node.items()}
+    if out.get("type") == "string" and (
+        out.get("contentMediaType") == "application/octet-stream"
+        or out.get("format") == "binary"
+    ):
+        out["contentMediaType"] = "application/octet-stream"
+        out["format"] = "binary"
+    return out
+
+
 def canonicalize_openapi_bytes(schema: dict[str, Any]) -> bytes:
     """确定性 JSON 序列化（UTF-8、缩进 2、sort_keys=True、尾换行）。"""
-    return (json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    normalized = _normalize_openapi_node(schema)
+    return (json.dumps(normalized, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def export_live_openapi_bytes(repo_root: Path = REPO_ROOT) -> bytes:
@@ -470,6 +492,16 @@ def run_self_test() -> int:
 
     # 6. 裸环境安全探测（不存在的父包不得抛 ModuleNotFoundError）
     assert _safe_has_module("nonexistent_pkg_xyz.sub.module") is False
+
+    # 7. FastAPI 小版本 UploadFile 二进制字段规范化等价性
+    old_upload = {"type": "string", "contentMediaType": "application/octet-stream", "title": "File"}
+    new_upload = {
+        "type": "string",
+        "format": "binary",
+        "contentMediaType": "application/octet-stream",
+        "title": "File",
+    }
+    assert canonicalize_openapi_bytes(old_upload) == canonicalize_openapi_bytes(new_upload)
 
     print(
         "[OK] export_openapi self-test 通过"
