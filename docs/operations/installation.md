@@ -238,9 +238,10 @@ local_aee_root=/var/stp-aee
 替换后旧机离场。改作他用时本节同样必须执行；只改 IP 不构成拆除——安装与 `.env` 里的
 `HOST_ID` 一旦保留，主机重启后 systemd 会以原 host 身份重新心跳劫持控制面。
 
-> 警告：2026-12-10 现网实例——被替换的旧 172.21.15.43 只改 IP 为 172.21.8.31 留作预演机，
-> 12-09 该机重启自动拉起 Agent，以 `172-21-15-43` 身份每 ~20s 心跳，劫持控制面 host 行的
-> `boot_id` / `last_agent_instance_id`；真机 coordinator 被判 stale 后 fence 并永久关闭
+> 警告：2026-12-10 现网实例——被替换的旧生产主机（`172.21.x.x`）只改 IP 留作 V2
+> 预演机（仍为 `172.21.x.x`），12-09 该机重启自动拉起 Agent，以原 host id
+> （`172-21-x-x`）身份每 ~20s 心跳，劫持控制面 host 行的 `boot_id` /
+> `last_agent_instance_id`；真机 coordinator 被判 stale 后 fence 并永久关闭
 > `OperationScheduler`（进程内无复位），当晚 16 台设备的刷机 Job 全部在 init 残留检查
 > ~1s 内 `init_return_check:not_executed`，进行中 Job 被 `recovery_cleanup_boot_mismatch`
 > 误杀，控制面 30 余小时无告警。护栏见 #4456。

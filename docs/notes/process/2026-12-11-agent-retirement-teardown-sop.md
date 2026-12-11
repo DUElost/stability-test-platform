@@ -5,18 +5,20 @@ Class: process
 
 ## Decision
 
-触发事实：2026-12-10，被替换的旧 172.21.15.43 整机改 IP 为 172.21.8.31 留作 V2 预演机，
-Agent 安装与 `.env HOST_ID` 原样保留；12-09 该机重启后 systemd 自启，以在册生产 host 身份
-每 ~20s 心跳，劫持控制面 host 行的 `boot_id` / `last_agent_instance_id`。真机 coordinator
-被回 `agent_instance_stale` 后 fence 并永久关闭 `OperationScheduler`（进程内无复位），当晚
-16 台设备的 BSL 刷机 Job 全在 init 残留检查 ~1s 内 `init_return_check:not_executed`，进行中
-Job 被 `recovery_cleanup_boot_mismatch` 误杀，且 job 215394 被判 FAILED 时刷机子进程仍在
+触发事实：2026-12-10，被替换的旧生产主机（`172.21.x.x`）整机改 IP 留作 V2 预演机
+（仍为 `172.21.x.x`），Agent 安装与 `.env HOST_ID` 原样保留；12-09 该机重启后
+systemd 自启，以在册生产 host 身份每 ~20s 心跳，劫持控制面 host 行的 `boot_id` /
+`last_agent_instance_id`。真机 coordinator 被回 `agent_instance_stale` 后 fence 并永久
+关闭 `OperationScheduler`（进程内无复位），当晚 16 台设备的 BSL 刷机 Job 全在 init
+残留检查 ~1s 内 `init_return_check:not_executed`，进行中 Job 被
+`recovery_cleanup_boot_mismatch` 误杀，且 job 215394 被判 FAILED 时刷机子进程仍在
 物理执行。控制面在幽灵在线 30+ 小时内零告警。
 
-处置与沉淀：本次拆除序列已在 8.31 实跑验证（unit / cron.d / sudoers.d / `stp-agent-priv`
-/ 安装目录 / stp 挂载与 fstab），将其写入 `docs/operations/installation.md` §4 新增小节
-「退役拆除」，并在 `agent-host-onboard` skill 头部加反向链接。规则句强调：主机改作他用
-前必须完成拆除，只改 IP 不构成拆除。控制面「身份冲突护栏」另立
+处置与沉淀：本次拆除序列已在 V2 预演机实跑验证（unit / cron.d / sudoers.d /
+`stp-agent-priv` / 安装目录 / stp 挂载与 fstab），将其写入
+`docs/operations/installation.md` §4 新增小节「退役拆除」，并在 `agent-host-onboard`
+skill 头部加反向链接。规则句强调：主机改作他用前必须完成拆除，只改 IP 不构成拆除。
+控制面「身份冲突护栏」另立
 [#4456](https://github.com/DUElost/stability-test-platform/issues/4456)，属后端改动，
 不与本 PR 混装。
 
@@ -31,10 +33,12 @@ Job 被 `recovery_cleanup_boot_mismatch` 误杀，且 job 215394 被判 FAILED �
 
 ## Verification
 
-- 拆除命令与预期结果逐条来自 2026-12-11 在 172.21.8.31 的实际执行（`list-unit-files` /
-  `ls /opt` / `mount` / fstab / nginx 最后请求时间均为清空后复核输出）；
-- 控制面侧复核：`172-21-15-43` host 行回落真机 boot_id/instance，幽灵最后请求 09:07:22 后
-  无新增；run 2196 重刷 15 台 SUCCESS，run 2198 正常推进，无归还欠账；
+- 拆除命令与预期结果逐条来自 2026-12-11 在 V2 预演机（`172.21.x.x`）的实际执行
+  （`list-unit-files` / `ls /opt` / `mount` / fstab / nginx 最后请求时间均为清空后复核
+  输出）；
+- 控制面侧复核：被替换旧生产主机的 `172-21-x-x` host 行回落真机 boot_id/instance，
+  幽灵最后请求 09:07:22 后无新增；run 2196 重刷 15 台 SUCCESS，run 2198 正常推进，
+  无归还欠账；
 - 新写句子按 `docs/development/writing-conventions.md` §2–§5 自查（术语用「退役 / 拆除」，
   避免「下线」歧义；规则句带执行者与强度词；状态步骤带「预期：」；检查步骤给查法）。
 
