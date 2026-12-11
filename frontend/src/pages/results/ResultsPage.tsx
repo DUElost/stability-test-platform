@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { RiskDistributionChart } from '@/components/charts/RiskDistributionChart';
 import { TestTypePassFailChart } from '@/components/charts/TestTypePassFailChart';
+import { ResultsTrendsSection } from '@/components/results/ResultsTrendsSection';
 import { DashboardStatCard } from '@/components/dashboard/DashboardStatCard';
 import { api, toApiError, type ResultsSummary } from '@/utils/api';
 import {
@@ -210,6 +211,8 @@ export default function ResultsPage({ embedded = false }: ResultsPageProps = {})
           )}
         </CardContent>
       </Card>
+
+      <ResultsTrendsSection projectKey={projectKey} />
     </>
   );
 

@@ -63,6 +63,14 @@ _ADJUDICATED_SAFE: dict[tuple[str, str], str] = {
         "事务内全序（plan_run → PRH host 升序）与 abort/heartbeat 对侧一致。"
         "若 helper 改为一次锁多 Run 或跨轮持锁，本登记失效必须重裁。（#3244 裁定，2026-09-26）"
     ),
+    ("backend/services/telemetry_kv.py", "watcher"): (
+        "事件流消费循环不是批量取锁集合：迭代对象是 NATS KV `KeyWatcher` 持续到达的单条"
+        "过期事件流；每条事件调用 `mark_device_offline_on_kv_expiry` 独立开启短异步事务，"
+        "仅按 `Device.serial` 锁 1 行并当场 commit/rollback，跨事件不持锁、不形成多锁环。"
+        "启动快照批量对账（`reconcile_offline_devices_against_kv_snapshot`）已在函数内"
+        "按 `sorted(rows)` 全序消费。若后续改为跨事件复用事务或单次锁多行，本登记失效必须重裁。"
+        "（PR #4451 V2-S1-U3 裁定，2026-12-11）"
+    ),
 }
 
 
