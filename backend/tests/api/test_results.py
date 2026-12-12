@@ -836,3 +836,237 @@ class TestRiskVocabularyParity:
         assert report_data["risk_summary"]["risk_level"] == rows[s_job.id]["risk_level"], (
             "报告 DTO 与列表必须同词表：徽标与同屏计数不能各说一套（#2494）"
         )
+
+
+class TestResultsIssuesLedger:
+    """B20 W3-U3：`GET /api/v1/results/issues` 只读问题台账与不变量测试。"""
+
+    def test_issues_requires_auth_and_validates_inputs(self, client, auth_headers):
+        r_unauth = client.get("/api/v1/results/issues")
+        assert r_unauth.status_code == 401
+
+        r_bad_proj = client.get(
+            "/api/v1/results/issues",
+            params={"project_key": "no-such-project-w3u3"},
+            headers=auth_headers,
+        )
+        assert r_bad_proj.status_code == 404
+
+        r_bad_risk = client.get(
+            "/api/v1/results/issues",
+            params={"risk_level": "HIGH"},
+            headers=auth_headers,
+        )
+        assert r_bad_risk.status_code == 400
+
+        r_bad_root = client.get(
+            "/api/v1/results/issues",
+            params={"root_plan_run_id": 99999999},
+            headers=auth_headers,
+        )
+        assert r_bad_root.status_code == 404
+
+    def test_issues_aggregates_filters_expands_root_tree_and_keeps_facts_immutable(
+        self, client, auth_headers, db_session,
+    ):
+        from backend.models.issue_fact import IssueOccurrence, IssueSignature
+        from backend.models.project import TestProject
+
+        t0 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+        suffix = t0.strftime("%H%M%S")
+        proj_a = TestProject(
+            project_key=f"w3u3-pa-{suffix}",
+            display_name="W3-U3 Project A",
+            status="ACTIVE",
+        )
+        proj_b = TestProject(
+            project_key=f"w3u3-pb-{suffix}",
+            display_name="W3-U3 Project B",
+            status="ACTIVE",
+        )
+        db_session.add_all([proj_a, proj_b])
+        db_session.flush()
+
+        plan = Plan(name=f"W3U3-Plan-{suffix}", description="")
+        db_session.add(plan)
+        db_session.flush()
+
+        root_run = PlanRun(
+            plan_id=plan.id,
+            status="SUCCESS",
+            plan_snapshot={"name": plan.name},
+            run_type="MANUAL",
+            triggered_by="pytest",
+            project_id=proj_a.id,
+        )
+        db_session.add(root_run)
+        db_session.flush()
+
+        child_run = PlanRun(
+            plan_id=plan.id,
+            status="SUCCESS",
+            plan_snapshot={"name": plan.name},
+            run_type="MANUAL",
+            triggered_by="pytest",
+            project_id=proj_a.id,
+            parent_plan_run_id=root_run.id,
+            root_plan_run_id=root_run.id,
+            chain_index=1,
+            chain_role="catchup",
+        )
+        db_session.add(child_run)
+        db_session.flush()
+
+        sig_s = IssueSignature(
+            signature_raw="KE: null pointer dereference in gpu_driver",
+            normalized_key=f"w3u3-ke-gpu-{suffix}",
+            platform="mtk",
+            event_type="KE",
+            issue_keys=["TINNO-9001"],
+            first_seen_at=t0,
+            last_seen_at=t0 + timedelta(hours=2),
+        )
+        sig_legacy = IssueSignature(
+            signature_raw="Legacy ANR without classified risk",
+            normalized_key=f"w3u3-legacy-anr-{suffix}",
+            platform="unisoc",
+            event_type="ANR",
+            issue_keys=[],
+            first_seen_at=t0 - timedelta(days=5),
+            last_seen_at=t0 - timedelta(days=5),
+        )
+        db_session.add_all([sig_s, sig_legacy])
+        db_session.flush()
+
+        occ_root = IssueOccurrence(
+            signature_id=sig_s.id,
+            occurrence_key=f"w3u3-occ-1-{suffix}",
+            serial="SN-W3-01",
+            build_version="V100",
+            project_key=proj_a.project_key,
+            specialty_key="monkey",
+            risk_level="A",
+            observed_at=t0,
+            first_seen_source="local",
+            first_seen_plan_run_id=root_run.id,
+        )
+        occ_child = IssueOccurrence(
+            signature_id=sig_s.id,
+            occurrence_key=f"w3u3-occ-2-{suffix}",
+            serial="SN-W3-02",
+            build_version="V100",
+            project_key=proj_a.project_key,
+            specialty_key="monkey",
+            risk_level="S",
+            observed_at=t0 + timedelta(hours=1),
+            first_seen_source="local",
+            first_seen_plan_run_id=child_run.id,
+        )
+        occ_other_proj = IssueOccurrence(
+            signature_id=sig_s.id,
+            occurrence_key=f"w3u3-occ-3-{suffix}",
+            serial="SN-W3-03",
+            build_version="V200",
+            project_key=proj_b.project_key,
+            specialty_key="gpu",
+            risk_level="B",
+            observed_at=t0 + timedelta(hours=2),
+            first_seen_source="local",
+            first_seen_plan_run_id=None,
+        )
+        # 历史无归属/无风险且指向已清理 run_id 的事实行：查询必须原样保留 NULL 并兜底 run_id
+        purged_run_id = 88888888
+        occ_legacy = IssueOccurrence(
+            signature_id=sig_legacy.id,
+            occurrence_key=f"w3u3-occ-legacy-{suffix}",
+            serial="SN-W3-99",
+            build_version=None,
+            project_key=None,
+            specialty_key=None,
+            risk_level=None,
+            observed_at=t0 - timedelta(days=5),
+            first_seen_source="local",
+            first_seen_plan_run_id=purged_run_id,
+        )
+        db_session.add_all([occ_root, occ_child, occ_other_proj, occ_legacy])
+        db_session.flush()
+
+        # 1) 按 project_key 过滤：严格只聚合 Project A 的 2 次发生、2 台设备、最高风险 S
+        r_pa = client.get(
+            "/api/v1/results/issues",
+            params={"project_key": proj_a.project_key},
+            headers=auth_headers,
+        )
+        assert r_pa.status_code == 200
+        pa_data = r_pa.json()
+        assert pa_data["total"] == 1
+        assert pa_data["total_occurrences"] == 2
+        assert pa_data["risk_counts"] == {"s": 1, "a": 0, "b": 0, "unknown": 0}
+        item = pa_data["items"][0]
+        assert item["signature_id"] == sig_s.id
+        assert item["risk_level"] == "S"
+        assert item["occurrence_count"] == 2
+        assert item["device_count"] == 2
+        assert item["project_keys"] == [proj_a.project_key]
+        assert item["specialty_keys"] == ["monkey"]
+        assert item["build_versions"] == ["V100"]
+        assert item["issue_keys"] == ["TINNO-9001"]
+        assert item["first_seen_plan_run_id"] == root_run.id
+        assert item["first_seen_root_plan_run_id"] == root_run.id
+
+        # 2) 按 root_plan_run_id（即便传入子节点 child_run.id）展开整树（root + child），
+        #    不混入 proj_b 的发生；同时测试 risk_level=S 与不匹配的 risk_level=A 分桶划分
+        r_tree = client.get(
+            "/api/v1/results/issues",
+            params={"root_plan_run_id": child_run.id},
+            headers=auth_headers,
+        )
+        assert r_tree.status_code == 200
+        tree_data = r_tree.json()
+        assert tree_data["total"] == 1
+        assert tree_data["items"][0]["occurrence_count"] == 2
+        assert tree_data["items"][0]["first_seen_root_plan_run_id"] == root_run.id
+
+        r_tree_a = client.get(
+            "/api/v1/results/issues",
+            params={"root_plan_run_id": root_run.id, "risk_level": "A"},
+            headers=auth_headers,
+        )
+        assert r_tree_a.status_code == 200
+        assert r_tree_a.json()["total"] == 0
+        # 风险分桶仍保留完整作用域划分（s=1）
+        assert r_tree_a.json()["risk_counts"]["s"] == 1
+
+        # 3) 按 risk_level=UNKNOWN + platform=unisoc 命中历史 NULL 风险行，且已清理 run_id 兜底回显
+        r_legacy = client.get(
+            "/api/v1/results/issues",
+            params={"risk_level": "UNKNOWN", "platform": "UNISOC", "q": f"w3u3-legacy-anr-{suffix}"},
+            headers=auth_headers,
+        )
+        assert r_legacy.status_code == 200
+        legacy_data = r_legacy.json()
+        assert legacy_data["total"] == 1
+        leg_item = legacy_data["items"][0]
+        assert leg_item["risk_level"] == "UNKNOWN"
+        assert leg_item["first_seen_plan_run_id"] == purged_run_id
+        assert leg_item["first_seen_root_plan_run_id"] == purged_run_id
+
+        # 4) 按 Jira key 搜索命中 sig_s
+        r_q = client.get(
+            "/api/v1/results/issues",
+            params={"q": "TINNO-9001", "specialty_key": "gpu"},
+            headers=auth_headers,
+        )
+        assert r_q.status_code == 200
+        q_data = r_q.json()
+        assert q_data["total"] == 1
+        assert q_data["items"][0]["risk_level"] == "B"
+        assert q_data["items"][0]["occurrence_count"] == 1
+
+        # 5) ADR-0056 D1 / ADR-0062 I1 不变量：历史事实行未被任何查询改写
+        db_session.expire(occ_legacy)
+        refreshed = db_session.get(IssueOccurrence, occ_legacy.id)
+        assert refreshed is not None
+        assert refreshed.risk_level is None
+        assert refreshed.project_key is None
+        assert refreshed.build_version is None

@@ -28,6 +28,7 @@ from sqlalchemy import and_, exists, or_, select, update
 from backend.core.database import AsyncSessionLocal
 from backend.core.job_timeout_config import HOST_HEARTBEAT_TIMEOUT_SECONDS  # noqa: F401
 from backend.core.metrics import host_heartbeat_missed
+from backend.core.nats_bus import NatsBus
 from backend.models.enums import HostStatus, JobStatus
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance
@@ -36,6 +37,7 @@ from backend.services.inventory_status import (
     host_heartbeat_expired_condition,
 )
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
+from backend.services.telemetry_kv import get_fresh_v2_host_observed_at
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ async def _reconcile_host_heartbeat_timeouts(
     db,
     *,
     now: Optional[datetime] = None,
+    v2_bus: Optional[NatsBus] = None,
 ) -> tuple[int, int, int]:
     """Mark expired/NULL-heartbeat hosts OFFLINE, transition RUNNING jobs → UNKNOWN,
     and idempotently reconcile non-OFFLINE devices on offline hosts.
@@ -97,6 +100,27 @@ async def _reconcile_host_heartbeat_timeouts(
 
         verify_now = now or datetime.now(timezone.utc)
         if effective_host_status(locked_host, now=verify_now) != HostStatus.OFFLINE.value:
+            continue
+
+        # V1/V2 过渡兼容（ADR-0074 D3）：若 V2 NATS KV 存在新鲜主机在线态，
+        # 刷新 PG last_heartbeat 并跳过离线判死，避免稳态降写与旧 watchdog 冲突。
+        fresh_v2_at: Optional[datetime] = None
+        try:
+            fresh_v2_at = await get_fresh_v2_host_observed_at(
+                str(locked_host.id),
+                bus=v2_bus,
+                now=verify_now,
+            )
+        except Exception:  # noqa: BLE001 — V2 观测不可用时不阻断 V1 watchdog
+            logger.debug(
+                "watchdog_v2_kv_freshness_probe_failed host=%s",
+                locked_host.id,
+                exc_info=True,
+            )
+        if fresh_v2_at is not None:
+            locked_host.last_heartbeat = fresh_v2_at
+            if locked_host.status == HostStatus.OFFLINE.value:
+                locked_host.status = HostStatus.ONLINE.value
             continue
 
         host_newly_offline = locked_host.status != HostStatus.OFFLINE.value
@@ -188,9 +212,10 @@ async def session_watchdog_once(*, now: Optional[datetime] = None) -> None:
         )
 
         has_changes = hosts_offline or jobs_unknown or devices_offline
-        if has_changes:
+        if has_changes or bool(db.dirty):
             await db.commit()
-            logger.info(
-                "watchdog_pass: hosts_offline=%d jobs_unknown=%d devices_offline=%d",
-                hosts_offline, jobs_unknown, devices_offline,
-            )
+            if has_changes:
+                logger.info(
+                    "watchdog_pass: hosts_offline=%d jobs_unknown=%d devices_offline=%d",
+                    hosts_offline, jobs_unknown, devices_offline,
+                )

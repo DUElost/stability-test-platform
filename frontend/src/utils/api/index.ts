@@ -35,6 +35,7 @@ export type {
   JiraRunRecord,
   PipelineTemplate, AgentLogOut, User,
   RunsByStatus, TestTypeStat, RiskDistribution, RecentRun, ResultsSummary,
+  IssueLedgerItem, IssueLedgerPage, IssueLedgerQueryParams,
   ActivityPoint, ActivityResponse,
   CompletionTrendPoint, CompletionTrendResponse, FileServerOverview, FileServerMetricPoint, FileServerNodeHistory,
   NotificationChannel, AlertRule, NotificationLog, NotificationLogsResponse, UnreadCountResponse,

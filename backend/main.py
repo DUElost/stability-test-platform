@@ -81,6 +81,27 @@ from backend.api.routes.jira_handoff import router as jira_handoff_router
 from backend.api.routes.mtbf import router as mtbf_router
 # P1a: MTBF 套件/用例管理面（ADR-0030 D1/D6，外部 agent REST 入口）
 from backend.api.routes.suites import router as test_suites_router
+# ADR-0076 D1: V2 零挂载对象存储预签名传输 API（默认关闭，8.31 预演/生产 15.4 启用）
+from backend.api.routes.artifacts_v2 import router as artifacts_v2_router
+from backend.api.routes.telemetry_v2 import router as telemetry_v2_router
+from backend.services.admission_v2 import is_admission_v2_enabled
+from backend.services.telemetry_kv import (
+    is_telemetry_kv_enabled,
+    start_presence_watcher,
+    stop_presence_watcher,
+)
+from backend.core.nats_bus import (
+    close_nats_bus,
+    connect_nats_bus,
+    is_nats_enabled,
+    is_nats_ready,
+)
+from backend.core.object_store import (
+    close_object_store,
+    init_object_store,
+    is_object_store_enabled,
+    is_object_store_ready,
+)
 from backend.core.agent_secret import (
     AgentSecretNotConfiguredError,
     is_agent_secret_configured,
@@ -275,6 +296,14 @@ async def lifespan(app: FastAPI):
                 if is_saq_ready():
                     mark_queue_pump_ready(True)
 
+                # ADR-0074 D1/D3 / ADR-0076 D1: V2 NATS JetStream、TTL 离线监听与单节点 S3 对象存储（均默认关闭）
+                if is_nats_enabled():
+                    await connect_nats_bus()
+                    if is_telemetry_kv_enabled():
+                        await start_presence_watcher()
+                if is_object_store_enabled():
+                    await init_object_store()
+
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
             try:
@@ -359,6 +388,18 @@ async def _lifespan_cleanup(scheduler) -> None:
             logger.info("apscheduler_stopped")
         except Exception:
             logger.exception("apscheduler_stop_failed")
+    try:
+        await stop_presence_watcher()
+    except Exception:
+        logger.exception("v2_presence_watcher_stop_failed")
+    try:
+        await close_nats_bus()
+    except Exception:
+        logger.exception("nats_bus_close_failed")
+    try:
+        close_object_store()
+    except Exception:
+        logger.exception("object_store_close_failed")
     global redis_client
     if redis_client:
         try:
@@ -539,6 +580,8 @@ _fastapi_app.include_router(dedup_scan_router)
 _fastapi_app.include_router(jira_handoff_router)
 _fastapi_app.include_router(mtbf_router)
 _fastapi_app.include_router(test_suites_router)
+_fastapi_app.include_router(artifacts_v2_router)
+_fastapi_app.include_router(telemetry_v2_router)
 
 
 @_fastapi_app.get("/")
@@ -666,6 +709,18 @@ async def health_check():
                     status_code=503,
                     content={"data": None, "error": {"code": "SAQ_NOT_READY", "message": "saq worker/producer not ready"}},
                 )
+            if is_nats_enabled() and not is_nats_ready():
+                logger.warning("health_v2_nats_not_ready")
+                return JSONResponse(
+                    status_code=503,
+                    content={"data": None, "error": {"code": "NATS_NOT_READY", "message": "v2 NATS JetStream not connected"}},
+                )
+            if is_object_store_enabled() and not is_object_store_ready():
+                logger.warning("health_v2_object_store_not_ready")
+                return JSONResponse(
+                    status_code=503,
+                    content={"data": None, "error": {"code": "OBJECT_STORE_NOT_READY", "message": "v2 object store not initialised"}},
+                )
 
         from backend.core.admission_queue import (
             admission_queue_enabled,
@@ -687,6 +742,12 @@ async def health_check():
             "admission_queue_flag": admission_queue_flag_enabled(),
             "admission_queue_pump_ready": is_queue_pump_ready(),
             "admission_queue_enabled": admission_queue_enabled(),
+            "v2_nats_enabled": is_nats_enabled(),
+            "v2_nats_ready": is_nats_ready(),
+            "v2_object_store_enabled": is_object_store_enabled(),
+            "v2_object_store_ready": is_object_store_ready(),
+            "v2_telemetry_kv_enabled": is_telemetry_kv_enabled(),
+            "v2_admission_enabled": is_admission_v2_enabled(),
         }
         # #1930：仅真实探测成功时报告 revisions——skip 路径两值为 None，
         # `None == None` 会误判 at-head 并把 null 写进健康面。

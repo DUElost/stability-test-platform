@@ -1,5 +1,18 @@
 import apiClient from './client';
-import type { ResultsSummary, ActivityResponse, CompletionTrendResponse, DashboardSummary, FileServerOverview, HostFailureRateResponse, PlanFailedDevicesResponse, PlanRunFailedDeviceTrendResponse, PlanRunPassRateTrendResponse, RiskTrend } from './types';
+import type {
+  ResultsSummary,
+  IssueLedgerPage,
+  IssueLedgerQueryParams,
+  ActivityResponse,
+  CompletionTrendResponse,
+  DashboardSummary,
+  FileServerOverview,
+  HostFailureRateResponse,
+  PlanFailedDevicesResponse,
+  PlanRunFailedDeviceTrendResponse,
+  PlanRunPassRateTrendResponse,
+  RiskTrend,
+} from './types';
 
 export const results = {
   summary: (limit?: number, projectKey?: string) =>
@@ -17,6 +30,20 @@ export const results = {
         ...(projectKey ? { project_key: projectKey } : {}),
       },
     }).then(r => r.data),
+  /** B20 W3-U3：终态问题台账只读聚合查询（issue_signature / issue_occurrence）。 */
+  issues: (params: IssueLedgerQueryParams = {}) => {
+    const clean: Record<string, string | number> = {};
+    if (params.project_key?.trim()) clean.project_key = params.project_key.trim();
+    if (params.specialty_key?.trim()) clean.specialty_key = params.specialty_key.trim();
+    if (params.build_version?.trim()) clean.build_version = params.build_version.trim();
+    if (params.platform?.trim()) clean.platform = params.platform.trim();
+    if (params.risk_level?.trim()) clean.risk_level = params.risk_level.trim();
+    if (params.root_plan_run_id != null) clean.root_plan_run_id = params.root_plan_run_id;
+    if (params.q?.trim()) clean.q = params.q.trim();
+    if (params.skip != null) clean.skip = params.skip;
+    if (params.limit != null) clean.limit = params.limit;
+    return apiClient.get<IssueLedgerPage>('/results/issues', { params: clean }).then(r => r.data);
+  },
 };
 
 export const stats = {
