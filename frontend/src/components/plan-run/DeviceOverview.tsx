@@ -396,9 +396,9 @@ function DeviceTable({
           {windowRows.map((d) => {
             const failureClass =
               d.current_failure_streak >= 3
-                ? 'text-destructive font-semibold'
+                ? 'text-destructive-text font-semibold'
                 : d.current_failure_streak >= 1
-                ? 'text-warning'
+                ? 'text-warning-text'
                 : 'text-muted-foreground/70';
             const execStatus = d.job_exec_status ?? d.ui_status;
             const kindText = finishingKindLabel(d.finishing_kind);
@@ -502,7 +502,7 @@ function DeviceTable({
                 </TableCell>
                 <TableCell className={cn('px-2 py-2 text-right text-xs', TEXT.body)}>
                   {d.log_signal_count > 0 ? (
-                    <span className="text-warning">⚠ {d.log_signal_count}</span>
+                    <span className="font-mono tabular-nums text-warning-text">⚠ {d.log_signal_count}</span>
                   ) : (
                     '—'
                   )}
@@ -734,9 +734,9 @@ export default function DeviceOverview({
         {/* Body */}
         {activeError ? (
           <div className="flex flex-col items-center justify-center py-10 text-center">
-            <AlertCircle className="mb-2 h-6 w-6 text-destructive/60" />
-            <span className="text-xs font-semibold text-destructive">加载失败</span>
-            <span className="mt-1 text-[11px] text-destructive/70">请检查网络连接或稍后重试</span>
+            <AlertCircle className="mb-2 h-6 w-6 text-destructive-text" />
+            <span className="text-xs font-semibold text-destructive-text">加载失败</span>
+            <span className="mt-1 text-[11px] text-destructive-text">请检查网络连接或稍后重试</span>
           </div>
         ) : activeLoading && activeCount === 0 ? (
           <div className="space-y-2 p-3">
@@ -754,7 +754,7 @@ export default function DeviceOverview({
             {offlineFailedCount > 0 && (
               <div
                 data-testid="minimap-offline-failed-banner"
-                className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive-text"
               >
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <AlertCircle className="h-3.5 w-3.5 shrink-0" />
@@ -767,7 +767,7 @@ export default function DeviceOverview({
                     type="button"
                     data-testid="minimap-filter-offline-failed-btn"
                     onClick={() => onLinkFilterChange('abnormal')}
-                    className="rounded border border-destructive/30 bg-background px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10"
+                    className="rounded border border-destructive/30 bg-background px-2 py-0.5 text-[11px] font-medium text-destructive-text transition-colors hover:bg-destructive/10"
                   >
                     仅看离线异常
                   </button>

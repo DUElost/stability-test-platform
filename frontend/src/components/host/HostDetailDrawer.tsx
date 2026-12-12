@@ -115,9 +115,9 @@ const AGENT_SYNC_LABELS: Record<AgentCodeSyncStatus, string> = {
 function agentSyncBadgeClass(status: AgentCodeSyncStatus | undefined): string {
   switch (status) {
     case 'matched':
-      return 'bg-success/10 text-success';
+      return 'bg-success/10 text-success-text';
     case 'pending':
-      return 'bg-info/10 text-info';
+      return 'bg-info/10 text-info-text';
     case 'drift':
       return 'bg-destructive/10 text-destructive-text';
     default:
@@ -146,12 +146,12 @@ const SCRIPT_PRESENCE_ORDER: Record<ScriptPresenceState, number> = {
 function scriptPresenceStateClass(state: ScriptPresenceState): string {
   switch (state) {
     case 'present':
-      return 'bg-success/10 text-success';
+      return 'bg-success/10 text-success-text';
     case 'missing':
     case 'mismatch':
       return 'bg-destructive/10 text-destructive-text';
     case 'maintenance':
-      return 'bg-warning/10 text-warning';
+      return 'bg-warning/10 text-warning-text';
     default:
       return 'bg-muted/50 text-muted-foreground';
   }
@@ -173,7 +173,7 @@ function formatUsagePercent(value: number | null | undefined, digits = 1): strin
 const CAPABILITY_STAGE_LABEL: Record<string, { label: string; tone: string }> = {
   ready: { label: '已就绪', tone: STATUS_CHIP.success },
   disabled_by_policy: { label: '按策略禁用', tone: STATUS_CHIP.muted },
-  pending_verify: { label: '待心跳核验', tone: 'bg-info/10 text-info' },
+  pending_verify: { label: '待心跳核验', tone: 'bg-info/10 text-info-text border border-info/20' },
   in_progress: { label: '收敛中', tone: STATUS_CHIP.warning },
   pending_converge: { label: '待收敛', tone: STATUS_CHIP.warning },
   missing: { label: '未补齐', tone: STATUS_CHIP.warning },
@@ -712,7 +712,7 @@ export function HostDetailDrawer({
                       className="inline-flex h-5 w-5 items-center justify-center rounded border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       {copiedIp === host.ip ? (
-                        <Check className="h-3 w-3 text-success" />
+                        <Check className="h-3 w-3 text-success-text" />
                       ) : (
                         <Copy className="h-3 w-3" />
                       )}
@@ -745,7 +745,7 @@ export function HostDetailDrawer({
                       'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
                       host.health_status === 'UNSCHEDULABLE'
                         ? 'bg-destructive/10 text-destructive-text'
-                        : 'bg-warning/15 text-warning',
+                        : 'bg-warning/15 text-warning-text',
                     )}
                   >
                     {host.health_status === 'UNSCHEDULABLE' ? '禁调' : '降级'}
@@ -963,7 +963,7 @@ export function HostDetailDrawer({
                   <div className="flex items-center justify-between gap-2">
                     <span className={cn('shrink-0 whitespace-nowrap', TEXT.subtitle)}>Watch</span>
                     <div className="flex items-center gap-2">
-                      <span className={host.watcher_admin_active !== false ? 'text-success' : 'text-destructive-text'}>
+                      <span className={host.watcher_admin_active !== false ? 'text-success-text' : 'text-destructive-text'}>
                         {host.watcher_admin_active !== false ? '已激活' : '未激活'}
                       </span>
                       {onWatcherAdminStateChange ? (
@@ -1013,11 +1013,11 @@ export function HostDetailDrawer({
                       <span className={cn('shrink-0 whitespace-nowrap', TEXT.subtitle)}>温度</span>
                       <span
                         className={cn(
-                          'font-mono',
+                          'font-mono tabular-nums',
                           host.resources.temperature > 80
                             ? 'text-destructive-text'
                             : host.resources.temperature > 60
-                              ? 'text-warning'
+                              ? 'text-warning-text'
                               : 'text-foreground',
                         )}
                       >
@@ -1074,7 +1074,7 @@ export function HostDetailDrawer({
                           className={cn(
                             'rounded-full px-1.5 py-0.5 text-[11px] font-medium',
                             m.mounted
-                              ? 'bg-success/10 text-success'
+                              ? 'bg-success/10 text-success-text'
                               : 'bg-destructive/10 text-destructive-text',
                           )}
                         >
@@ -1181,7 +1181,7 @@ export function HostDetailDrawer({
                     className={cn(
                       'rounded-full px-1.5 py-0.5 text-[11px] font-medium',
                       host.usb_kernel_log === 'ok'
-                        ? 'bg-success/10 text-success'
+                        ? 'bg-success/10 text-success-text'
                         : host.usb_kernel_log === 'unavailable'
                           ? 'bg-destructive/10 text-destructive-text'
                           : 'bg-muted text-muted-foreground',
@@ -1262,7 +1262,7 @@ export function HostDetailDrawer({
                       <span
                         className={
                           (host.adb_state_counts.offline ?? 0) > 0
-                            ? 'font-medium text-warning'
+                            ? 'font-medium text-warning-text'
                             : undefined
                         }
                       >
@@ -1271,7 +1271,7 @@ export function HostDetailDrawer({
                       <span
                         className={
                           (host.adb_state_counts.unauthorized ?? 0) > 0
-                            ? 'font-medium text-warning'
+                            ? 'font-medium text-warning-text'
                             : undefined
                         }
                       >
@@ -1293,7 +1293,7 @@ export function HostDetailDrawer({
                           className={cn(
                             'font-mono',
                             host.usb_hub_topology.unbound_hubs > 0
-                              ? 'font-semibold text-warning'
+                              ? 'font-semibold text-warning-text'
                               : 'text-foreground',
                           )}
                         >
@@ -1327,7 +1327,7 @@ export function HostDetailDrawer({
                         { label: '卡死(default)', count: c.stuck_default_ports, danger: false },
                       ].filter((item) => item.count > 0);
                       if (items.length === 0) {
-                        return <div className="text-success">主控与端口状态正常</div>;
+                        return <div className="text-success-text">主控与端口状态正常</div>;
                       }
                       return (
                         <div className="flex flex-wrap gap-1.5">
@@ -1338,7 +1338,7 @@ export function HostDetailDrawer({
                                 'rounded px-1.5 py-0.5 font-mono text-[11px]',
                                 item.danger
                                   ? 'bg-destructive/10 text-destructive-text'
-                                  : 'bg-warning/10 text-warning',
+                                  : 'bg-warning/10 text-warning-text',
                               )}
                             >
                               {item.label}: {item.count}
@@ -1360,14 +1360,14 @@ export function HostDetailDrawer({
                         ([, v]) => typeof v === 'number' && v > 0,
                       );
                       if (nonZero.length === 0) {
-                        return <div className="text-success">0 条错误</div>;
+                        return <div className="text-success-text">0 条错误</div>;
                       }
                       return (
                         <div className="flex flex-wrap gap-1.5">
                           {nonZero.map(([k, v]) => (
                             <span
                               key={k}
-                              className="rounded bg-warning/10 px-1.5 py-0.5 font-mono text-[11px] text-warning"
+                              className="rounded bg-warning/10 px-1.5 py-0.5 font-mono text-[11px] text-warning-text"
                             >
                               {usbKernelErrorLabels[k] || k}: {v}
                             </span>
@@ -1425,17 +1425,17 @@ export function HostDetailDrawer({
                               VBUS 供电（uhubctl）
                             </span>
                             {(host.health_probe.powered_off_ports?.length ?? 0) > 0 ? (
-                              <span className="font-medium text-info">
+                              <span className="font-medium text-info-text">
                                 {host.health_probe.powered_off_ports!.length} 口断电（0000 off）
                               </span>
                             ) : host.health_probe.uhubctl_status === 'ok' ? (
-                              <span className="text-success">全部已供电</span>
+                              <span className="text-success-text">全部已供电</span>
                             ) : host.health_probe.uhubctl_status === 'unavailable' ? (
                               <span className="text-muted-foreground">未安装（可在下方主机能力前置中勾选 flash 收敛）</span>
                             ) : host.health_probe.uhubctl_status === 'skipped_unbound_hub' ? (
                               <span className="text-muted-foreground">已跳过（存在半枚举 Hub）</span>
                             ) : host.health_probe.uhubctl_status === 'timeout' ? (
-                              <span className="text-warning">巡检超时</span>
+                              <span className="text-warning-text">巡检超时</span>
                             ) : (
                               <span className="text-muted-foreground">未采集</span>
                             )}
@@ -1448,7 +1448,7 @@ export function HostDetailDrawer({
                                   return (
                                     <span
                                       key={port}
-                                      className="rounded bg-info/10 px-1.5 py-0.5 font-mono text-[11px] text-info"
+                                      className="rounded bg-info/10 px-1.5 py-0.5 font-mono text-[11px] text-info-text"
                                     >
                                       {serial ? `${port} (${serial})` : port}
                                     </span>
@@ -1574,7 +1574,7 @@ export function HostDetailDrawer({
               {capError ? (
                 <div
                   data-testid="host-cap-error"
-                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive-text"
                 >
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span className="break-words">{capError}</span>
@@ -1584,7 +1584,7 @@ export function HostDetailDrawer({
               {capActionMessage ? (
                 <div
                   data-testid="host-cap-message"
-                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-info bg-info/10 px-3 py-2 text-xs text-info"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-info bg-info/10 px-3 py-2 text-xs text-info-text"
                 >
                   <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span className="break-words">{capActionMessage}</span>
@@ -1730,7 +1730,7 @@ export function HostDetailDrawer({
                         {cap.missing_items.length > 0 ? (
                           <div
                             data-testid={`host-cap-missing-${cap.capability_id}`}
-                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-warning"
+                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-warning-text"
                           >
                             <span>缺项：</span>
                             {cap.missing_items.map((item) => (
@@ -1874,7 +1874,7 @@ export function HostDetailDrawer({
                             data-testid={`host-cap-rollback-confirm-box-${cap.capability_id}`}
                             className="mt-2.5 space-y-2 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs"
                           >
-                            <div className="font-medium text-warning">
+                            <div className="font-medium text-warning-text">
                               受控配置回退说明：仅回退远端配置，不改写 DB 策略 target_state；若需停止下次收敛请同步调整策略。
                             </div>
                             <Input

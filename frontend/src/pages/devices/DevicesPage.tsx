@@ -957,13 +957,13 @@ export default function DevicesPage() {
   const pageDeviceMap = new Map(formattedDevices.map((d) => [d.id, d]));
 
   const usbNetStatusBadge: Record<BulkUsbNetStatus, { label: string; className: string }> = {
-    enabled: { label: '已开启', className: 'bg-success/15 text-success' },
-    already_enabled: { label: '已开启(复用)', className: 'bg-info/15 text-info' },
-    disabled: { label: '已关闭', className: 'bg-success/15 text-success' },
-    in_use: { label: '使用中', className: 'bg-warning/20 text-warning' },
-    pending_cleanup: { label: '待清理', className: 'bg-warning/20 text-warning' },
+    enabled: { label: '已开启', className: 'bg-success/15 text-success-text' },
+    already_enabled: { label: '已开启(复用)', className: 'bg-info/15 text-info-text' },
+    disabled: { label: '已关闭', className: 'bg-success/15 text-success-text' },
+    in_use: { label: '使用中', className: 'bg-warning/20 text-warning-text' },
+    pending_cleanup: { label: '待清理', className: 'bg-warning/20 text-warning-text' },
     skipped: { label: '已跳过', className: 'bg-muted text-muted-foreground' },
-    failed: { label: '失败', className: 'bg-destructive/15 text-destructive' },
+    failed: { label: '失败', className: 'bg-destructive/15 text-destructive-text' },
   };
 
   return (
