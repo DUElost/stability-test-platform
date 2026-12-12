@@ -7,21 +7,21 @@ describe('ConnectivityBadge', () => {
     render(<ConnectivityBadge status="online" />);
     const badge = screen.getByText(/online/i);
     expect(badge).toBeInTheDocument();
-    expect(badge.parentElement).toHaveClass('text-success');
+    expect(badge.parentElement).toHaveClass('text-success-text');
   });
 
   it('renders offline status correctly', () => {
     render(<ConnectivityBadge status="offline" />);
     const badge = screen.getByText(/offline/i);
     expect(badge).toBeInTheDocument();
-    expect(badge.parentElement).toHaveClass('text-destructive');
+    expect(badge.parentElement).toHaveClass('text-destructive-text');
   });
 
   it('renders warning status correctly', () => {
     render(<ConnectivityBadge status="warning" />);
     const badge = screen.getByText(/warning/i);
     expect(badge).toBeInTheDocument();
-    expect(badge.parentElement).toHaveClass('text-warning');
+    expect(badge.parentElement).toHaveClass('text-warning-text');
   });
 
   it('displays latency when provided', () => {

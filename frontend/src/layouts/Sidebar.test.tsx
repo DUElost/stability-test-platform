@@ -120,3 +120,18 @@ describe('Sidebar 保留列表路由最近筛选条件', () => {
     );
   });
 });
+
+describe('Sidebar 桌面收起态导航图标居中回归', () => {
+  it('collapsed=true 且非移动端时导航链接透传居中样式，不再左偏错位', () => {
+    mocks.role = 'admin';
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Sidebar onNavigate={vi.fn()} collapsed isMobile={false} />
+      </MemoryRouter>,
+    );
+    const dashboardLink = screen.getByRole('link', { name: '运行概览' });
+    const classes = dashboardLink.className.split(/\s+/);
+    expect(classes).toContain('justify-center');
+    expect(classes).toContain('gap-0');
+  });
+});

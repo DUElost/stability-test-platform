@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import nats
@@ -336,6 +336,16 @@ class NatsBus:
     async def publish_core(self, subject: str, payload: bytes) -> None:
         """低延迟核心 NATS 发布（用于前端 EventHub 瞬时增量扇出）。"""
         await self.client.publish(subject, payload)
+
+    async def subscribe_core(
+        self,
+        subject: str,
+        *,
+        cb: Callable[[Any], Awaitable[None]],
+        queue: str = "",
+    ) -> Any:
+        """低延迟核心 NATS 订阅（EventHub 多实例广播扇出使用 ``queue=""``）。"""
+        return await self.client.subscribe(subject, queue=queue, cb=cb)
 
     async def kv_put(self, bucket: str, key: str, value: bytes) -> int:
         kv = await self.get_kv(bucket)

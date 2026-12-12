@@ -543,9 +543,9 @@ function formatAgentVersionLabel(host: HostTableData): string {
 function agentSyncBadgeClass(status: AgentCodeSyncStatus | undefined): string {
   switch (status) {
     case 'matched':
-      return 'bg-success/10 text-success';
+      return 'bg-success/10 text-success-text';
     case 'pending':
-      return 'bg-info/10 text-info';
+      return 'bg-info/10 text-info-text';
     case 'drift':
       return 'bg-destructive/10 text-destructive-text';
     default:
@@ -1065,9 +1065,9 @@ export function ExpandableHostTable({
             : 'border-transparent text-muted-foreground hover:bg-success/5 hover:text-foreground',
         )}
       >
-        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success-text" />
         <span>在线</span>
-        <span className="font-mono font-semibold tabular-nums text-success">{stats.online}</span>
+        <span className="font-mono font-semibold tabular-nums text-success-text">{stats.online}</span>
       </button>
 
       <button
@@ -1085,14 +1085,14 @@ export function ExpandableHostTable({
         <AlertTriangle
           className={cn(
             'h-3.5 w-3.5 shrink-0',
-            stats.degraded > 0 ? 'text-warning' : 'text-muted-foreground',
+            stats.degraded > 0 ? 'text-warning-text' : 'text-muted-foreground',
           )}
         />
         <span>告警</span>
         <span
           className={cn(
             'font-mono font-semibold tabular-nums',
-            stats.degraded > 0 ? 'text-warning' : 'text-muted-foreground',
+            stats.degraded > 0 ? 'text-warning-text' : 'text-muted-foreground',
           )}
         >
           {stats.degraded}
@@ -1149,7 +1149,7 @@ export function ExpandableHostTable({
         className={cn(
           'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors',
           syncFilter === 'upgrade_pending'
-            ? 'border-warning/40 bg-warning/10 font-medium text-warning'
+            ? 'border-warning/40 bg-warning/10 font-medium text-warning-text'
             : 'border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground',
         )}
       >
@@ -1157,7 +1157,7 @@ export function ExpandableHostTable({
         <span
           className={cn(
             'font-mono font-semibold tabular-nums',
-            stats.agentDrift > 0 ? 'text-warning' : 'text-muted-foreground',
+            stats.agentDrift > 0 ? 'text-warning-text' : 'text-muted-foreground',
           )}
         >
           {stats.agentDrift}
@@ -1172,7 +1172,7 @@ export function ExpandableHostTable({
         className={cn(
           'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors',
           isUnhealthyActive
-            ? 'border-warning/40 bg-warning/10 font-medium text-warning'
+            ? 'border-warning/40 bg-warning/10 font-medium text-warning-text'
             : 'border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground',
         )}
       >
@@ -1180,7 +1180,7 @@ export function ExpandableHostTable({
         <span
           className={cn(
             'font-mono font-semibold tabular-nums',
-            stats.unhealthyCount > 0 ? 'text-warning' : 'text-muted-foreground',
+            stats.unhealthyCount > 0 ? 'text-warning-text' : 'text-muted-foreground',
           )}
         >
           {stats.unhealthyCount}
@@ -1464,7 +1464,7 @@ export function ExpandableHostTable({
                               className={cn(
                                 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[11px] font-medium cursor-help',
                                 host.status === 'ONLINE'
-                                  ? 'bg-warning/10 text-warning'
+                                  ? 'bg-warning/10 text-warning-text'
                                   : 'bg-muted text-muted-foreground',
                               )}
                               title={`已退役${host.retired_by ? `（${host.retired_by}）` : ''}${
@@ -1492,7 +1492,7 @@ export function ExpandableHostTable({
                                 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[11px] font-medium cursor-help',
                                 host.health_status === 'UNSCHEDULABLE'
                                   ? 'bg-destructive/10 text-destructive-text'
-                                  : 'bg-warning/10 text-warning',
+                                  : 'bg-warning/10 text-warning-text',
                               )}
                               title={host.health_reasons?.map((r) => REASON_LABELS[r] || r).join(', ') || ''}
                             >
@@ -1513,9 +1513,9 @@ export function ExpandableHostTable({
                                     chip.tone === 'danger'
                                       ? 'bg-destructive/10 text-destructive-text'
                                       : chip.tone === 'warning'
-                                        ? 'bg-warning/10 text-warning'
+                                        ? 'bg-warning/10 text-warning-text'
                                         : chip.tone === 'info'
-                                          ? 'bg-info/10 text-info'
+                                          ? 'bg-info/10 text-info-text'
                                           : 'bg-muted text-muted-foreground',
                                   )}
                                 >
@@ -1537,7 +1537,7 @@ export function ExpandableHostTable({
                         <div
                           className={cn(
                             'flex items-center gap-1 whitespace-nowrap text-[11px]',
-                            host.watcher_admin_active !== false ? 'text-success' : 'text-destructive-text',
+                            host.watcher_admin_active !== false ? 'text-success-text' : 'text-destructive-text',
                           )}
                         >
                           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />
@@ -1582,7 +1582,7 @@ export function ExpandableHostTable({
                             !usbKnown
                               ? 'bg-muted/50 text-muted-foreground'
                               : usbMismatch
-                                ? 'bg-warning/10 text-warning'
+                                ? 'bg-warning/10 text-warning-text'
                                 : 'bg-muted/50 text-muted-foreground',
                           )}
                           title={
@@ -1599,7 +1599,7 @@ export function ExpandableHostTable({
                           className={cn(
                             'inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-medium',
                             (host.active_tasks || 0) > 0
-                              ? 'bg-info/10 text-info'
+                              ? 'bg-info/10 text-info-text'
                               : 'bg-muted/50 text-muted-foreground',
                           )}
                         >
@@ -1736,7 +1736,7 @@ export function ExpandableHostTable({
                                 let badgeCls = 'bg-muted/50 text-muted-foreground';
                                 if (summary.ready && summary.target_state !== 'disabled') {
                                   stateText = '就绪';
-                                  badgeCls = 'bg-success/10 text-success';
+                                  badgeCls = 'bg-success/10 text-success-text';
                                 } else if (
                                   summary.target_state === 'disabled' &&
                                   summary.convergence_stage === 'disabled_by_policy'
@@ -1748,10 +1748,10 @@ export function ExpandableHostTable({
                                   badgeCls = 'bg-destructive/10 text-destructive-text';
                                 } else if (summary.convergence_stage === 'pending_verify') {
                                   stateText = '待核验';
-                                  badgeCls = 'bg-info/10 text-info';
+                                  badgeCls = 'bg-info/10 text-info-text';
                                 } else if (summary.convergence_stage === 'in_progress') {
                                   stateText = '收敛中';
-                                  badgeCls = 'bg-warning/10 text-warning';
+                                  badgeCls = 'bg-warning/10 text-warning-text';
                                 } else if (
                                   summary.convergence_stage === 'blocked' ||
                                   summary.convergence_stage === 'failed' ||
@@ -1761,7 +1761,7 @@ export function ExpandableHostTable({
                                   badgeCls = 'bg-destructive/10 text-destructive-text';
                                 } else if (summary.target_state === 'enabled') {
                                   stateText = '缺项';
-                                  badgeCls = 'bg-warning/10 text-warning';
+                                  badgeCls = 'bg-warning/10 text-warning-text';
                                 }
                                 return (
                                   <span
@@ -1827,7 +1827,7 @@ export function ExpandableHostTable({
                                 ? 'Agent 曾安装成功，当前离线 — 可重新安装'
                                 : '尚未检测到 Agent 安装记录'
                             }
-                            className="inline-flex items-center gap-1 rounded-md bg-warning/10 px-1.5 py-1 text-[11px] font-medium text-warning transition-colors hover:bg-warning/20 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded-md bg-warning/10 px-1.5 py-1 text-[11px] font-medium text-warning-text transition-colors hover:bg-warning/20 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
                           >
                             {isInstalling?.(host.id)
                               ? '安装中...'

@@ -168,13 +168,13 @@ export function DispatchCockpit({
         {preview?.confirmation_fingerprint ? (
           <div
             data-testid="dispatch-fingerprint-ready"
-            className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success"
+            className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success-text"
           >
             <CheckCircle2 className="h-4 w-4" />
             预览已生成并冻结 {preview.device_ids.length || preview.device_count || devices.length} 台设备，已绑定本次预览的确认指纹。请再次确认发起
           </div>
         ) : preview ? (
-          <div className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success">
+          <div className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success-text">
             <CheckCircle2 className="h-4 w-4" />
             预览已生成并冻结 {preview.device_ids.length || preview.device_count || devices.length} 台设备；请再次确认发起
           </div>
@@ -230,7 +230,7 @@ export function DispatchCockpit({
           </div>
           <div className="rounded-lg border bg-card p-4">
             <p className={STAT.label}>将排队</p>
-            <p className={cn(STAT.value, 'mt-2', queuedCount > 0 && 'text-warning')}>
+            <p className={cn(STAT.value, 'mt-2', queuedCount > 0 && 'text-warning-text')}>
               {unknownCapacityCount ? '—' : queuedCount}
             </p>
             <p className={cn('mt-1 text-xs', TEXT.subtitle)}>
@@ -280,7 +280,7 @@ export function DispatchCockpit({
                         </TableCell>
                         <TableCell className="px-3 py-2">{row.selected}</TableCell>
                         <TableCell className="px-3 py-2">{row.effectiveSlots ?? '暂无'}</TableCell>
-                        <TableCell className={cn('px-3 py-2 font-medium', (row.queued ?? 0) > 0 ? 'text-warning' : 'text-success')}>
+                        <TableCell className={cn('px-3 py-2 font-medium', (row.queued ?? 0) > 0 ? 'text-warning-text' : 'text-success-text')}>
                           {row.effectiveSlots == null
                             ? <span className={TEXT.subtitle}>槽位数据缺失，不估算</span>
                             : row.queued
@@ -342,7 +342,7 @@ export function DispatchCockpit({
                   </div>
                   <div className={cn('mt-1 text-xs', TEXT.subtitle)}>{executableStepCount} 个启用步骤</div>
                   {planContractWarningsCount > 0 ? (
-                    <p className="mt-1 text-[11px] text-warning" data-testid="dispatch-plan-contract-warnings">
+                    <p className="mt-1 text-[11px] text-warning-text" data-testid="dispatch-plan-contract-warnings">
                       存在 {planContractWarningsCount} 项标准前置软提示（不阻断发起，可点上方「编辑 Plan」补齐）。
                     </p>
                   ) : null}
@@ -350,13 +350,13 @@ export function DispatchCockpit({
                 <div className="space-y-2 border-t pt-3 text-xs">
                   <div className="flex justify-between gap-3">
                     <span>设备与节点在线状态</span>
-                    <span className={blockedCount === 0 && devices.length > 0 ? 'text-success' : 'text-destructive'}>
+                    <span className={blockedCount === 0 && devices.length > 0 ? 'text-success-text' : 'text-destructive-text'}>
                       {blockedCount === 0 && devices.length > 0 ? `${readyCount} 台通过` : `${blockedCount} 台阻塞`}
                     </span>
                   </div>
                   <div className="flex justify-between gap-3">
                     <span>版本与型号一致性</span>
-                    <span className={warnings.length ? 'text-warning' : 'text-success'}>
+                    <span className={warnings.length ? 'text-warning-text' : 'text-success-text'}>
                       {warnings.length ? '存在提醒' : '通过'}
                     </span>
                   </div>
@@ -452,7 +452,7 @@ export function DispatchCockpit({
                         <span className={cn('rounded px-1.5 py-0.5 text-[11px]', 'bg-primary/10 text-primary')}>
                           {formatNetworkPoolTypeLabel(pool.resource_type)}
                         </span>
-                        <span className={cn('rounded px-1.5 py-0.5 text-[11px]', egress === 'vpn' ? 'bg-warning/15 text-warning' : 'bg-muted text-muted-foreground')}>
+                        <span className={cn('rounded px-1.5 py-0.5 text-[11px]', egress === 'vpn' ? 'bg-warning/15 text-warning-text' : 'bg-muted text-muted-foreground')}>
                           {formatNetworkEgressLabel(egress)}
                         </span>
                         {detailText ? (

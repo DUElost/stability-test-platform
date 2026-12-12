@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { BarChart3 } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 
 interface TestTypeStat {
   type: string;
@@ -88,7 +89,7 @@ export function TestTypePassFailChart({ data, isLoading }: TestTypePassFailChart
                 content={({ active, payload, label }) => {
                   if (active && payload && payload.length) {
                     return (
-                      <div className="bg-popover border border-border rounded-lg p-2 shadow-md">
+                      <div className={CHART_SECTION.tooltip}>
                         <div className="text-sm font-medium mb-1">{label}</div>
                         {payload.map((entry) => (
                           <div key={entry.name} className="flex items-center gap-2 text-xs">

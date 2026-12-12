@@ -39,7 +39,7 @@ export const ClickableRow = forwardRef<HTMLTableRowElement, ClickableRowProps>(
       <TableRow
         ref={ref}
         className={cn(
-          'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2',
+          'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
           className,
         )}
         onClick={onClick}
