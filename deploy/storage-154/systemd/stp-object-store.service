@@ -1,0 +1,40 @@
+[Unit]
+Description=Stability Test Platform V2 Single-Node S3 Object Store (SeaweedFS weed mini, ADR-0076 v1.1)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stp-s3
+Group=stp-s3
+Environment=GOMEMLIMIT=1GiB
+EnvironmentFile=/etc/stp-object-store/s3.env
+# 强制：STP_S3_DATA_DIR 必须指向独立隔离目录（如 /var/lib/stp-object-store 或 /home/stp-object-store），
+# 绝对不得指向 15.4 现网 Samba 共享根目录 /home/jxtinno！
+# 内存纪律（SeaweedFS PR #11384）：刻意不设 -s3.readerCacheSizeMB（保持默认 0 无界，严禁预设 256
+# 以免复现 4.47 高并发 S3 GET 读放大回归），统一由 GOMEMLIMIT=1GiB 控制 Go 堆总量。
+ExecStart=/usr/local/bin/weed mini \
+  -dir=${STP_S3_DATA_DIR} \
+  -ip=127.0.0.1 \
+  -ip.bind=0.0.0.0 \
+  -master.volumeSizeLimitMB=1024 \
+  -master.garbageThreshold=0.1 \
+  -volume.max=0 \
+  -s3.port=9000 \
+  -s3.config=/etc/stp-object-store/s3.json \
+  -s3.port.iceberg=0 \
+  -s3.port.lance=0 \
+  -admin.allowInsecureBind=false
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+MemoryMax=2G
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stp-object-store
+
+[Install]
+WantedBy=multi-user.target

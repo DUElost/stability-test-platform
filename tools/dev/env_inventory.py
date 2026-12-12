@@ -202,6 +202,10 @@ _INTERNAL_ONLY: dict[str, str] = {
     "UNCONFIRMED_CLAIM_TIMEOUT_SECONDS": "未确认认领快速回收阈值（#3931：reconciler Check 2b 内部防孤儿超时，默认 120s，不属常规运维模板项）",
     "STP_FLASH_LANE_CONCURRENCY": "同主机刷机流水线通道并发上限 K（ADR-0069 / #4276 首期默认 1，满足 D6 前置验证前不开放界面调参）",
     "FLASH_LANE_HANDOFF_GRACE_SECONDS": "同主机刷机队列交接期 #3976 pending_timeout 推迟宽限（ADR-0069 D4.3 / #4276 默认 180s，内部调度参数）",
+    "STP_TEST_NATS_URL": "仅 V2 NATS JetStream 实机容器集成测试使用的隔离地址开关，非部署配置",
+    "STP_TEST_S3_ACCESS_KEY": "仅 V2 S3 对象存储实机容器集成测试使用的开关凭据，非部署配置",
+    "STP_TEST_S3_ENDPOINT": "仅 V2 S3 对象存储实机容器集成测试使用的隔离端点开关，非部署配置",
+    "STP_TEST_S3_SECRET_KEY": "仅 V2 S3 对象存储实机容器集成测试使用的开关凭据，非部署配置",
 }
 
 
