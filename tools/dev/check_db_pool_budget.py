@@ -5,9 +5,9 @@
 
     ./venv/bin/python tools/dev/check_db_pool_budget.py
 
-不变量（ADR-0047 v1.1 裁决，2026-09-23）::
+不变量（ADR-0047 v1.1 裁决，2026-09-23；ADR-0074 D2 非对称拆分，2026-12-11）::
 
-    n_instances × n_engines × (pool_size + max_overflow)
+    n_instances × (async_max + sync_max)
         ≤ max_connections − superuser_reserved_connections − reserved_connections
           − 非应用连接预算/运维恢复预留
 

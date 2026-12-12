@@ -143,15 +143,17 @@ LEGACY_SYNC_DB_FILES: frozenset[str] = frozenset(
 )
 
 
-def is_excluded(rel: str, name: str) -> bool:
+def is_excluded(rel: str, name: str = "") -> bool:
+    """按路径边界排除非运行态/定义根，绝不以 ``test_`` 文件名前缀跳过生产代码（如 ``test_plans_v2.py``）。"""
+    _ = name
     if rel in EXCLUDED_EXACT:
         return True
-    if "/tests/" in f"/{rel}" or name.startswith("test_"):
+    if "/tests/" in f"/{rel}":
         return True
     return rel.startswith(EXCLUDED_PREFIXES)
 
 
-def _dotted_chain(node: ast.AST) -> str | None:
+def _attr_parts(node: ast.AST) -> list[str] | None:
     parts: list[str] = []
     cur: ast.AST = node
     while isinstance(cur, ast.Attribute):
@@ -159,71 +161,105 @@ def _dotted_chain(node: ast.AST) -> str | None:
         cur = cur.value
     if isinstance(cur, ast.Name):
         parts.append(cur.id)
-        return ".".join(reversed(parts))
+        parts.reverse()
+        return parts
     return None
+
+
+def _resolve_import_from(rel: str, module: str | None, level: int) -> str:
+    """按文件相对路径解析绝对/相对 ``from ... import ...`` 的规范模块名。"""
+    if level <= 0:
+        return module or ""
+    normalized = rel.replace("\\", "/")
+    if normalized.endswith(".py"):
+        normalized = normalized[:-3]
+    parts = [p for p in normalized.split("/") if p]
+    if not parts:
+        return ""
+    pkg_parts = parts[:-1]
+    drop = level - 1
+    if drop > len(pkg_parts):
+        return ""
+    base = pkg_parts[: len(pkg_parts) - drop]
+    extra = [p for p in (module or "").split(".") if p]
+    return ".".join(base + extra)
+
+
+_SYNC_DB_QUALIFIED_TARGETS: frozenset[tuple[str, ...]] = frozenset(
+    {("backend", "core", "database", sym) for sym in _SYNC_DB_IMPORTS}
+    | {("backend", "core", sym) for sym in _SYNC_DB_IMPORTS}
+)
+_SA_CREATE_ENGINE_TARGETS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("sqlalchemy", "create_engine"),
+        ("sqlalchemy", "engine", "create_engine"),
+    }
+)
 
 
 def sync_db_hits(source: str, rel: str = "<snippet>") -> list[tuple[int, str]]:
     """纯 AST 扫描单文件中的同步 DB 入口引用，返回 ``[(lineno, kind), ...]``。"""
     tree = ast.parse(source, filename=rel)
     hits: list[tuple[int, str]] = []
-    db_mod_aliases: set[str] = set()
-    create_engine_aliases: set[str] = set()
-    sa_mod_aliases: set[str] = set()
+    alias_to_target: dict[str, tuple[str, ...]] = {}
+    wildcard_db = False
+    wildcard_sa = False
     check_create_engine = not rel.startswith(OFFLINE_CLI_PREFIX)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            is_db_mod = mod in ("backend.core.database", "backend.core") or (
-                node.level > 0 and mod in ("database", "") and rel.startswith("backend/core/")
-            )
+            resolved_mod = _resolve_import_from(rel, node.module, node.level)
+            mod_parts = tuple(p for p in resolved_mod.split(".") if p)
+            is_db_mod = resolved_mod in ("backend.core.database", "backend.core")
+            is_sa_mod = resolved_mod in ("sqlalchemy", "sqlalchemy.engine")
             for alias in node.names:
+                if alias.name == "*":
+                    if is_db_mod:
+                        wildcard_db = True
+                    if check_create_engine and is_sa_mod:
+                        wildcard_sa = True
+                    continue
+                local_name = alias.asname or alias.name
+                if mod_parts:
+                    alias_to_target[local_name] = mod_parts + (alias.name,)
                 if is_db_mod and alias.name in _SYNC_DB_IMPORTS:
                     hits.append((node.lineno, f"import:{alias.name}"))
                 elif alias.name in _SYNC_DB_NAMES:
                     hits.append((node.lineno, f"import:{alias.name}"))
-                elif is_db_mod and alias.name == "database":
-                    db_mod_aliases.add(alias.asname or "database")
-                elif check_create_engine and mod == "sqlalchemy" and alias.name == "create_engine":
-                    create_engine_aliases.add(alias.asname or "create_engine")
+                elif check_create_engine and is_sa_mod and alias.name == "create_engine":
                     hits.append((node.lineno, "import:create_engine"))
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "backend.core.database":
-                    if alias.asname:
-                        db_mod_aliases.add(alias.asname)
-                elif check_create_engine and alias.name == "sqlalchemy":
-                    sa_mod_aliases.add(alias.asname or "sqlalchemy")
+                parts = tuple(p for p in alias.name.split(".") if p)
+                if not parts:
+                    continue
+                if alias.asname:
+                    alias_to_target[alias.asname] = parts
+                else:
+                    alias_to_target[parts[0]] = (parts[0],)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
-            dotted = _dotted_chain(node)
             if node.attr in _SYNC_DB_NAMES:
                 hits.append((node.lineno, f"attr:{node.attr}"))
-            elif dotted in (
-                "backend.core.database.engine",
-                "backend.core.database.get_sync_engine_kwargs",
-            ):
-                hits.append((node.lineno, f"db_attr:{node.attr}"))
-            elif (
-                node.attr in _SYNC_DB_IMPORTS
-                and isinstance(node.value, ast.Name)
-                and node.value.id in db_mod_aliases
-            ):
-                hits.append((node.lineno, f"db_attr:{node.attr}"))
-            elif (
-                check_create_engine
-                and node.attr == "create_engine"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in sa_mod_aliases
-            ):
-                hits.append((node.lineno, "call:sqlalchemy.create_engine"))
+            parts = _attr_parts(node)
+            if parts:
+                head = parts[0]
+                prefix = alias_to_target.get(head)
+                resolved_chain = (prefix + tuple(parts[1:])) if prefix else tuple(parts)
+                if resolved_chain in _SYNC_DB_QUALIFIED_TARGETS:
+                    hits.append((node.lineno, f"db_attr:{node.attr}"))
+                elif check_create_engine and resolved_chain in _SA_CREATE_ENGINE_TARGETS:
+                    hits.append((node.lineno, "call:sqlalchemy.create_engine"))
         elif isinstance(node, ast.Name):
             if node.id in _SYNC_DB_NAMES:
                 hits.append((node.lineno, f"name:{node.id}"))
-            elif check_create_engine and node.id in create_engine_aliases:
-                hits.append((node.lineno, "name:create_engine"))
+            elif wildcard_db and node.id in _SYNC_DB_IMPORTS:
+                hits.append((node.lineno, f"wildcard:{node.id}"))
+            elif check_create_engine:
+                target = alias_to_target.get(node.id)
+                if target in _SA_CREATE_ENGINE_TARGETS or (wildcard_sa and node.id == "create_engine"):
+                    hits.append((node.lineno, "name:create_engine"))
 
     return sorted(set(hits))
 
@@ -311,6 +347,37 @@ eng = create_engine("postgresql+psycopg://u:p@h/db")
 """
     assert sync_db_hits(bad_private_engine, "backend/services/sneaky.py"), "漏检私建 create_engine"
     assert sync_db_hits(bad_private_engine, "backend/scripts/cli_tool.py") == [], "误报离线 CLI"
+
+    # 5b) R1：test_*.py 生产业务模块（如 test_plans_v2.py）不得被静默豁免；仅 tests/ 目录排除
+    assert is_excluded("backend/api/routes/test_plans_v2.py", "test_plans_v2.py") is False
+    assert is_excluded("backend/tests/test_plans_v2.py", "test_plans_v2.py") is True
+
+    # 5c) R2：SQLAlchemy 子模块、跨目录相对导入、backend.core 重导出与星号导入全拦截
+    r2_cases = [
+        ("backend/services/p1.py", "from sqlalchemy.engine import create_engine\ncreate_engine('x')\n"),
+        ("backend/services/p2.py", "import sqlalchemy.engine\nsqlalchemy.engine.create_engine('x')\n"),
+        ("backend/services/p3.py", "from sqlalchemy import engine as sa_eng\nsa_eng.create_engine('x')\n"),
+        ("backend/services/p4.py", "from ..core.database import engine\nx = engine\n"),
+        ("backend/services/p5.py", "from ..core import engine\nx = engine\n"),
+        ("backend/services/p6.py", "from ..core import database\nx = database.engine\n"),
+        ("backend/api/routes/p7.py", "from ...core.database import engine\nx = engine\n"),
+        ("backend/services/p8.py", "import backend.core\nx = backend.core.engine\n"),
+        ("backend/services/p9.py", "import backend.core as c\nx = c.engine\n"),
+        ("backend/services/p10.py", "from backend import core\nx = core.database.engine\n"),
+        ("backend/services/p11.py", "from backend.core.database import *\nx = engine\n"),
+    ]
+    for path, snippet in r2_cases:
+        assert sync_db_hits(snippet, path), f"R2 漏检: {path} -> {snippet!r}"
+
+    # 合法类型标注 / 异步用法不得误报
+    assert sync_db_hits(
+        "from sqlalchemy import engine as sa_eng\ndef f(x: sa_eng.Engine): return x\n",
+        "backend/services/clean_typing.py",
+    ) == []
+    assert sync_db_hits(
+        "import backend.core.database as db\nx = db.AsyncSessionLocal\n",
+        "backend/services/clean_async_mod.py",
+    ) == []
 
     # 6) 棘轮双向：新增文件红、陈旧基线红、精确匹配绿
     new_reg, stale = evaluate_ratchet(

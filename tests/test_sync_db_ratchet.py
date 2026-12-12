@@ -67,6 +67,46 @@ def test_sync_db_ratchet_blocks_new_sync_route_and_flags_stale_baseline(tmp_path
     assert stale == ["backend/api/routes/already_migrated.py"]
 
 
+def test_sync_db_ratchet_does_not_skip_test_prefixed_production_routes_and_catches_r2_idioms(tmp_path):
+    """R1/R2 回归：test_*.py 生产文件与 sqlalchemy.engine / 相对导入 / backend.core 重导出必须拦截。"""
+    mod = _load(TOOL, "check_sync_db_ratchet_r1_r2")
+    backend = tmp_path / "backend"
+    (backend / "api" / "routes").mkdir(parents=True)
+    (backend / "services").mkdir(parents=True)
+    (backend / "tests").mkdir(parents=True)
+
+    # 合法测试目录必须排除
+    (backend / "tests" / "test_ignore_me.py").write_text(
+        "from backend.core.database import SessionLocal\n", encoding="utf-8"
+    )
+    # R1：生产路由以 test_ 命名（如 test_plans_v2.py）不得跳过
+    (backend / "api" / "routes" / "test_plans_v2.py").write_text(
+        "from backend.core.database import get_db\nx = get_db\n", encoding="utf-8"
+    )
+    # R2：三类非常规写法
+    (backend / "services" / "probe_sa_sub.py").write_text(
+        "from sqlalchemy.engine import create_engine\ne = create_engine('postgresql+psycopg://u:p@h/db')\n",
+        encoding="utf-8",
+    )
+    (backend / "services" / "probe_rel_engine.py").write_text(
+        "from ..core.database import engine\nc = engine\n",
+        encoding="utf-8",
+    )
+    (backend / "services" / "probe_core_reexport.py").write_text(
+        "import backend.core as c\nx = c.engine\n",
+        encoding="utf-8",
+    )
+
+    scanned, found = mod.scan_repo(tmp_path)
+    assert scanned == 4
+    assert sorted(found.keys()) == [
+        "backend/api/routes/test_plans_v2.py",
+        "backend/services/probe_core_reexport.py",
+        "backend/services/probe_rel_engine.py",
+        "backend/services/probe_sa_sub.py",
+    ]
+
+
 def test_sync_db_ratchet_wired_into_run_gates_and_ci():
     """门禁接线对齐：run_gates check:quick / check:pr / check:full 与 ci.yml lint 同步启用。"""
     gates_mod = _load(RUN_GATES, "run_gates_sync_db_check")
