@@ -234,3 +234,135 @@ def test_jira_handoff_api_all_unbound_returns_422_with_row_details(tmp_path: Pat
     assert detail["code"] == "handoff_no_input"
     assert len(detail["unbound_rows"]) == 1
     assert detail["unbound_rows"][0]["reason"] == "temp_path_placeholder"
+
+
+def test_jira_handoff_api_root_plan_run_id_validation_and_tree_expansion(
+    tmp_path: Path, monkeypatch,
+):
+    """B20 W3-U3：可选 root_plan_run_id 互斥校验、平台硬拦截、上限守卫与全树拓扑展开。"""
+    from backend.services.errors import NotFound
+
+    storage = tmp_path / "center"
+    t0 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc)
+    db = _setup_base_db(run_id=301, hosts=("host-a",), started_at=t0)
+
+    # 追加同一根树下的子节点 302（带各自报表与 DLE）
+    db.runs[302] = SimpleNamespace(
+        id=302,
+        plan_id=1,
+        status="SUCCESS",
+        started_at=t0 + timedelta(hours=2),
+        ended_at=t0 + timedelta(hours=4),
+        project_id=10,
+        build_version="MLD-NX2-16-261117V108",
+        run_context={"device_builds": {"1001": "MLD-NX2-16-261117V108"}},
+    )
+    db.jobs.append(SimpleNamespace(plan_run_id=302, device_id=1001, host_id="host-a"))
+    db.pr_hosts.append(SimpleNamespace(plan_run_id=302, host_id="host-a"))
+
+    dle1 = uuid4()
+    db.dles.append(
+        SimpleNamespace(
+            id=dle1, serial="SN001", platform="mtk", plan_run_id=301, host_id="host-a",
+            occurrence_key="occ-tree-1", detected_at=t0 + timedelta(minutes=10),
+            local_path="/hdd/SN001/aee_exp/e1", remote_path=None,
+        )
+    )
+    org_301 = storage / "dedup" / "301" / "mtk" / "host-a_Result_org.xls"
+    p1 = "/s/SN001/aee_exp/e1/d.DEC/__exp_main.txt"
+    _write_org_xls(org_301, [{"Path": p1, "DeviceId": "SN001", "CausedBy": "TreeCrash"}])
+    _write_mapping_json(
+        org_301,
+        [{"sheet": "aeeexp", "row": 2, "path": p1, "mapped": True, "dle_id": str(dle1), "occurrence_key": "occ-tree-1"}],
+    )
+    db.artifacts.append(
+        SimpleNamespace(
+            id=1, plan_run_id=301, host_id="host-a", storage_uri=str(org_301),
+            artifact_type="scan_result_xls", created_at=t0 + timedelta(hours=1),
+        )
+    )
+
+    tool = _create_stub_dedup_org_tool(tmp_path)
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_PYTHON", tool["python"])
+    monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", tool["script"])
+
+    def _fake_topo(_db, run_id: int):
+        if run_id == 9999:
+            raise NotFound("PlanRun 9999 not found")
+        if run_id == 8888:
+            return {"root_plan_run_id": 8888, "plan_run_ids": list(range(1, 22)), "nodes": []}
+        return {"root_plan_run_id": 301, "plan_run_ids": [301, 302], "nodes": []}
+
+    monkeypatch.setattr("backend.api.routes.jira_handoff.topological_plan_run_ids", _fake_topo)
+
+    client = TestClient(_build_app(db, authed=True))
+
+    # 1) 两者都缺或同时提供 → 422
+    assert client.post("/api/v1/jira/handoff/preflight", json={"platform": "mtk"}).status_code == 422
+    assert (
+        client.post(
+            "/api/v1/jira/handoff/preflight",
+            json={"plan_run_ids": [301], "root_plan_run_id": 301, "platform": "mtk"},
+        ).status_code
+        == 422
+    )
+
+    # 2) root_plan_run_id + 非字面 'mtk'（如 'unisoc'）仍被 400 硬拦截，无绕过
+    r_unisoc = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"root_plan_run_id": 301, "platform": "unisoc"},
+    )
+    assert r_unisoc.status_code == 400
+    assert r_unisoc.json()["detail"]["code"] == "handoff_unsupported_platform"
+
+    # 3) 不存在的 root_plan_run_id → 404；展开超过 20 节点 → 400 handoff_too_many_runs
+    r_404 = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"root_plan_run_id": 9999, "platform": "mtk"},
+    )
+    assert r_404.status_code == 404
+    assert r_404.json()["detail"]["code"] == "handoff_root_plan_run_not_found"
+
+    r_too_many = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"root_plan_run_id": 8888, "platform": "mtk"},
+    )
+    assert r_too_many.status_code == 400
+    assert r_too_many.json()["detail"]["code"] == "handoff_too_many_runs"
+
+    # 4) 子节点 302 缺报表时，root_plan_run_id=301 展开 [301, 302] 并被覆盖率硬门禁拦截
+    r_pre_gap = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"root_plan_run_id": 301, "platform": "mtk"},
+    )
+    assert r_pre_gap.status_code == 200
+    gap_data = r_pre_gap.json()["data"]
+    assert [r["plan_run_id"] for r in gap_data["runs"]] == [301, 302]
+    assert gap_data["gates"]["coverage_complete"] is False
+
+    r_bundle_409 = client.post(
+        "/api/v1/jira/handoff/bundles",
+        json={"root_plan_run_id": 301, "platform": "mtk"},
+    )
+    assert r_bundle_409.status_code == 409
+    assert r_bundle_409.json()["detail"]["code"] == "handoff_coverage_incomplete"
+
+    # 5) 补齐子节点 302 报表后 → 200 生成 PENDING_EXPORT 交付包，manifest 记录全部 [301, 302]
+    org_302 = storage / "dedup" / "302" / "mtk" / "host-a_Result_org.xls"
+    _write_org_xls(org_302, [])
+    db.artifacts.append(
+        SimpleNamespace(
+            id=2, plan_run_id=302, host_id="host-a", storage_uri=str(org_302),
+            artifact_type="scan_result_xls", created_at=t0 + timedelta(hours=5),
+        )
+    )
+
+    r_bundle_ok = client.post(
+        "/api/v1/jira/handoff/bundles",
+        json={"root_plan_run_id": 301, "platform": "mtk"},
+    )
+    assert r_bundle_ok.status_code == 200
+    bundle = r_bundle_ok.json()["data"]
+    assert bundle["status"] == "PENDING_EXPORT"
+    assert bundle["plan_run_ids"] == [301, 302]

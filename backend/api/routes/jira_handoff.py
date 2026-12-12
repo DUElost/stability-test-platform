@@ -26,6 +26,7 @@ from backend.api.schemas.jira_handoff import (
     HandoffPreflightOut,
 )
 from backend.core.database import get_db
+from backend.services.errors import NotFound
 from backend.models.user import User
 from backend.services.jira_handoff_builder import (
     JiraHandoffError,
@@ -34,13 +35,17 @@ from backend.services.jira_handoff_builder import (
     list_handoff_bundles,
     resolve_handoff_download_file,
     run_handoff_preflight,
+    validate_platform,
 )
 from backend.services.jira_handoff_export import (
     export_handoff_bundle,
     project_bundle_status,
 )
+from backend.services.plan_run_tree import topological_plan_run_ids
 
 router = APIRouter(prefix="/api/v1/jira/handoff", tags=["jira-handoff"])
+
+_MAX_HANDOFF_PLAN_RUN_IDS = 20
 
 
 def _raise_http(exc: JiraHandoffError) -> None:
@@ -52,6 +57,39 @@ def _raise_http(exc: JiraHandoffError) -> None:
     raise HTTPException(status_code=exc.status_code, detail=detail) from exc
 
 
+def _resolve_handoff_plan_run_ids(db: Session, body: HandoffPreflightIn) -> list[int]:
+    """解析 A 段目标 PlanRun 列表；先强校验 platform，再按需展开根任务树并守住 20 节点上限。"""
+    validate_platform(body.platform)
+    if body.plan_run_ids is not None:
+        return list(body.plan_run_ids)
+    assert body.root_plan_run_id is not None
+    try:
+        resolved = topological_plan_run_ids(db, body.root_plan_run_id)
+    except NotFound as exc:
+        raise JiraHandoffError(
+            status_code=404,
+            code="handoff_root_plan_run_not_found",
+            detail=str(exc),
+        ) from exc
+    plan_run_ids = [int(rid) for rid in (resolved.get("plan_run_ids") or [])]
+    if not plan_run_ids:
+        raise JiraHandoffError(
+            status_code=404,
+            code="handoff_root_plan_run_not_found",
+            detail=f"PlanRun {body.root_plan_run_id} resolved to empty tree",
+        )
+    if len(plan_run_ids) > _MAX_HANDOFF_PLAN_RUN_IDS:
+        raise JiraHandoffError(
+            status_code=400,
+            code="handoff_too_many_runs",
+            detail=(
+                f"root_plan_run_id={body.root_plan_run_id} expanded to {len(plan_run_ids)} runs "
+                f"(max {_MAX_HANDOFF_PLAN_RUN_IDS}); please select a subset via plan_run_ids"
+            ),
+        )
+    return plan_run_ids
+
+
 @router.post("/preflight", response_model=ApiResponse[HandoffPreflightOut])
 def preflight_handoff(
     body: HandoffPreflightIn,
@@ -60,9 +98,10 @@ def preflight_handoff(
 ):
     """A 段只读双门禁预检：核验主机覆盖率、发生身份绑定率与 build 分布。"""
     try:
+        plan_run_ids = _resolve_handoff_plan_run_ids(db, body)
         result = run_handoff_preflight(
             db,
-            plan_run_ids=body.plan_run_ids,
+            plan_run_ids=plan_run_ids,
             platform=body.platform,
             snapshot_cutoff=body.snapshot_cutoff,
         )
@@ -80,9 +119,10 @@ def generate_handoff_bundle(
 ):
     """执行 A 段只读提单表单生成，产出冻结 ``manifest.json``、15 列预览表与 5 页复核工作簿。"""
     try:
+        plan_run_ids = _resolve_handoff_plan_run_ids(db, body)
         manifest = create_handoff_bundle(
             db,
-            plan_run_ids=body.plan_run_ids,
+            plan_run_ids=plan_run_ids,
             platform=body.platform,
             snapshot_cutoff=body.snapshot_cutoff,
             builds=body.builds,
