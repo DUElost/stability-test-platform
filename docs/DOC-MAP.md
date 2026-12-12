@@ -1,6 +1,6 @@
 # 文档地图（Documentation Map）
 
-> **最后更新**：2026-12-10
+> **最后更新**：2026-12-12
 > **文档中心**：[`README.md`](./README.md)
 > **待删/归档清单**：[`DOC-RETIREMENT.md`](./DOC-RETIREMENT.md)
 
@@ -48,7 +48,7 @@ operations/README.md → production-minimum-deployment-checklist.md
 | **仓库首页** | [`../README.md`](../README.md) | 是什么、怎么跑起来、文档指针 |
 | **共享启动契约** | [`../AGENTS.md`](../AGENTS.md) | 总原则、跨模块硬不变量、安全红线与按需入口 |
 | **Claude 入口** | [`../CLAUDE.md`](../CLAUDE.md) | symlink → `AGENTS.md`（#857；薄壳，无独立内容） |
-| **需求 PRD** | [`prd/`](./prd/) | 做什么、成功标准、非目标 |
+| **需求 PRD** | [平台级 PRD](./prd/00-platform-overview.md) · [子域需求](./prd/) | 稳定性测试业务重构目标、用户旅程、成功标准、非目标 |
 | **架构 ADR** | [`adr/README.md`](./adr/README.md) | 全部 ADR 现态索引、里程碑看板与编号规范（为什么这样定） |
 | **技术设计** | [`design/`](./design/) | 模块、接口、数据流、执行协议与专项设计正本 |
 | **验收** | [`acceptance/`](./acceptance/) | 可测通过标准与测试映射 |
