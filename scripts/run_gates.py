@@ -152,6 +152,13 @@ GATES = {
         ROOT,
         None,
     ),
+    # ADR-0074 D2：控制面同步 DB 调用面静态棘轮（严禁新路由/服务引入 SessionLocal / get_db / sync engine）。
+    "sync-db-ratchet": (
+        f"{PY} tools/dev/check_sync_db_ratchet.py --self-test && "
+        f"{PY} tools/dev/check_sync_db_ratchet.py",
+        ROOT,
+        None,
+    ),
     # ADR-0078 D1：FastAPI OpenAPI 3.1 唯一契约与 openapi-typescript 自动生成零漂移守卫。
     "openapi-drift": (
         f"{PY} tools/dev/export_openapi.py --self-test && "
@@ -370,7 +377,8 @@ PROFILES = {
         "schema-at-head", "env-inventory",
         "ruff", "eslint", "tsc", "knip", "compileall", "layering", "orphan-models",
         "gov-surface", "ai-work", "god-files", "inner-imports",
-        "tool-contract-fixture", "tool-manifest", "transitions", "proto-drift", "openapi-drift",
+        "tool-contract-fixture", "tool-manifest", "transitions", "proto-drift",
+        "sync-db-ratchet", "openapi-drift",
     ],
     "check:pr": [
         "schema-at-head", "env-inventory",
@@ -379,7 +387,8 @@ PROFILES = {
         "tool-manifest",
         "alembic-immutability", "invariant-diff",
         "gov-surface", "ip-leak", "prom-alerts", "agent-tests-collect", "agent-tests",
-        "pr-migrate", "god-files", "inner-imports", "transitions", "proto-drift", "openapi-drift",
+        "pr-migrate", "god-files", "inner-imports", "transitions", "proto-drift",
+        "sync-db-ratchet", "openapi-drift",
     ],
     # 治理面专项：结构门禁 + skill 用量探针 + Harness 摄取矩阵（手跑，分钟级）
     "check:gov": ["gov-surface", "gov-skills", "harness-ingest"],
