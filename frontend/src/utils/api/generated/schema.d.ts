@@ -3408,6 +3408,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/plan-runs/{run_id}/jobs/{job_id}/specialty-artifacts/{kind}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Plan Run Specialty Artifact
+         * @description ADR-0079 / #4467：受控下载单机 Aging DDR 报告（CSV / JSON），校验归属与白名单根目录。
+         */
+        get: operations["download_plan_run_specialty_artifact_api_v1_plan_runs__run_id__jobs__job_id__specialty_artifacts__kind__download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/plan-runs/{run_id}/jobs/{job_id}/timeline": {
         parameters: {
             query?: never;
@@ -3540,6 +3560,26 @@ export interface paths {
          * @description B14 U1 影子读接口：返回跑次内段级投影与全量聚合摘要。
          */
         get: operations["get_plan_run_segment_evidence_shadow_api_v1_plan_runs__run_id__segment_evidence_shadow_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/plan-runs/{run_id}/specialty-results/aging-ddr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Plan Run Aging Ddr Results
+         * @description ADR-0079 / #4467：返回 PlanRun 级 Aging DDR 聚合摘要与单机明细。
+         */
+        get: operations["get_plan_run_aging_ddr_results_api_v1_plan_runs__run_id__specialty_results_aging_ddr_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5899,6 +5939,125 @@ export interface components {
              */
             open_debt_count: number;
         };
+        /**
+         * AgingDdrDeviceResultOut
+         * @description 单台设备在一次 PlanRun 中的 Aging DDR 结构化结果摘要。
+         */
+        AgingDdrDeviceResultOut: {
+            /** Csv Artifact Id */
+            csv_artifact_id?: number | null;
+            /** Csv Bytes */
+            csv_bytes?: number | null;
+            /** Csv Filename */
+            csv_filename?: string | null;
+            /** Current Module Pass */
+            current_module_pass?: number | null;
+            /** Current Reboot Count */
+            current_reboot_count?: number | null;
+            /** Ddr Test Flag */
+            ddr_test_flag?: string | null;
+            /** Detail Artifact Id */
+            detail_artifact_id?: number | null;
+            /** Device Id */
+            device_id: number;
+            /** Device Serial */
+            device_serial?: string | null;
+            /** Final Status */
+            final_status?: string | null;
+            /**
+             * Has Csv
+             * @default false
+             */
+            has_csv: boolean;
+            /**
+             * Has Detail Json
+             * @default false
+             */
+            has_detail_json: boolean;
+            /** Host Id */
+            host_id?: string | null;
+            /** Job Id */
+            job_id: number;
+            /** Job Status */
+            job_status: string;
+            /** Last Error */
+            last_error?: string | null;
+            /** Module Pass Count */
+            module_pass_count?: number | null;
+            /** Pipeline Status */
+            pipeline_status?: string | null;
+            /** Report Result */
+            report_result?: string | null;
+            /**
+             * Source
+             * @default none
+             * @enum {string}
+             */
+            source: "step_trace" | "none";
+            /** Stage Status */
+            stage_status?: string | null;
+        };
+        /**
+         * AgingDdrRunSummaryOut
+         * @description PlanRun 级 Aging DDR 汇总投影（喂给前端轮次/进度型原语与设备表扩展列）。
+         */
+        AgingDdrRunSummaryOut: {
+            /**
+             * Csv Available Count
+             * @default 0
+             */
+            csv_available_count: number;
+            /** Devices */
+            devices?: components["schemas"]["AgingDdrDeviceResultOut"][];
+            /**
+             * Fail Count
+             * @default 0
+             */
+            fail_count: number;
+            /**
+             * Full Rounds Completed Count
+             * @default 0
+             */
+            full_rounds_completed_count: number;
+            /**
+             * Incomplete Count
+             * @default 0
+             */
+            incomplete_count: number;
+            /**
+             * Json Available Count
+             * @default 0
+             */
+            json_available_count: number;
+            /**
+             * No Result Count
+             * @default 0
+             */
+            no_result_count: number;
+            /**
+             * Pass Count
+             * @default 0
+             */
+            pass_count: number;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /** Round Distribution */
+            round_distribution?: {
+                [key: string]: number;
+            };
+            /**
+             * Specialty Key
+             * @default aging-ddr
+             */
+            specialty_key: string;
+            /** Target Rounds */
+            target_rounds?: number | null;
+            /**
+             * Total Devices
+             * @default 0
+             */
+            total_devices: number;
+        };
         /** AiActionOut */
         AiActionOut: {
             /** Console Run Id */
@@ -6115,6 +6274,11 @@ export interface components {
         /** ApiResponse[AgentReturnDischargeOut] */
         ApiResponse_AgentReturnDischargeOut_: {
             data?: components["schemas"]["AgentReturnDischargeOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[AgingDdrRunSummaryOut] */
+        ApiResponse_AgingDdrRunSummaryOut_: {
+            data?: components["schemas"]["AgingDdrRunSummaryOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[AiActionOut] */
@@ -11486,6 +11650,8 @@ export interface components {
             } | null;
             /** Run Type */
             run_type: string;
+            /** Specialty Key */
+            specialty_key?: string | null;
             /** Started At */
             started_at: string;
             /** Status */
@@ -11814,7 +11980,7 @@ export interface components {
         };
         /**
          * PlanRunJobTraceItemOut
-         * @description 单 Job 阶段时间线条目（有上限子查询，不返回整段 output 日志）。
+         * @description 单 Job 阶段时间线条目（有上限子查询，带截断版 output 预览）。
          */
         PlanRunJobTraceItemOut: {
             /** Created At */
@@ -11825,10 +11991,17 @@ export interface components {
             event_type: string;
             /** Exit Code */
             exit_code?: number | null;
+            /**
+             * Has Output
+             * @default false
+             */
+            has_output: boolean;
             /** Id */
             id: number;
             /** Original Ts */
             original_ts: string;
+            /** Output Preview */
+            output_preview?: string | null;
             /** Script Name */
             script_name?: string | null;
             /** Script Version */
@@ -20779,6 +20952,39 @@ export interface operations {
             };
         };
     };
+    download_plan_run_specialty_artifact_api_v1_plan_runs__run_id__jobs__job_id__specialty_artifacts__kind__download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+                kind: "csv" | "json";
+                run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_plan_run_job_timeline_api_v1_plan_runs__run_id__jobs__job_id__timeline_get: {
         parameters: {
             query?: {
@@ -21005,6 +21211,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_plan_run_aging_ddr_results_api_v1_plan_runs__run_id__specialty_results_aging_ddr_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgingDdrRunSummaryOut_"];
                 };
             };
             /** @description Validation Error */
