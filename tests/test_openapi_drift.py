@@ -95,3 +95,20 @@ def test_summarize_openapi_diff_pinpoints_changed_schema_and_path():
     assert "/api/v2/b" in joined
     assert "Sample" in joined
     assert sys.version_info >= (3, 10)
+
+
+def test_npm_gen_api_matches_export_openapi_bytes():
+    """R2 回归：frontend/package.json 的 npm run gen:api 产出必须与 export_openapi.py 字节级一致。"""
+    frontend_dir = REPO_ROOT / "frontend"
+    if export_openapi.find_openapi_typescript_bin(frontend_dir) is None:
+        pytest.skip("openapi-typescript not installed in frontend/node_modules")
+
+    openapi_path = REPO_ROOT / "contracts" / "openapi" / "openapi.json"
+    ts_path = REPO_ROOT / "frontend" / "src" / "utils" / "api" / "generated" / "schema.d.ts"
+    expected_bytes = export_openapi.generate_ts_schema_bytes(openapi_path, frontend_dir=frontend_dir)
+    assert ts_path.read_bytes() == expected_bytes
+
+    pkg_json = json.loads((frontend_dir / "package.json").read_text(encoding="utf-8"))
+    gen_cmd = pkg_json.get("scripts", {}).get("gen:api", "")
+    assert "openapi-typescript" in gen_cmd
+    assert "--alphabetize" in gen_cmd

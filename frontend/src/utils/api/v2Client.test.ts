@@ -136,5 +136,19 @@ describe('v2Api (OpenAPI 3.1 generated client, ADR-0078 D1)', () => {
         params: { publish_sync_commands: true },
       }),
     );
+
+    // N1：未传 opts 时保留调用方 config.params，不得以 undefined 覆盖
+    spy.mockResolvedValueOnce({
+      data: { data: evalPayload, error: null },
+    } as never);
+    await v2Api.admission.evaluate(77, undefined, { params: { trace_id: 'abc' } });
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseURL: '',
+        method: 'POST',
+        url: '/api/v2/admission/evaluate/77',
+        params: { trace_id: 'abc' },
+      }),
+    );
   });
 });

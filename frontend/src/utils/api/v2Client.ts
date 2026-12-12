@@ -103,8 +103,8 @@ export const v2Api = {
         url: `/api/v2/admission/evaluate/${planRunId}`,
         params:
           opts?.publishSyncCommands !== undefined
-            ? { publish_sync_commands: opts.publishSyncCommands }
-            : undefined,
+            ? { ...(config?.params ?? {}), publish_sync_commands: opts.publishSyncCommands }
+            : config?.params,
       }),
   },
 } as const;

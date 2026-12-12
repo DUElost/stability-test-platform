@@ -2268,6 +2268,36 @@
         "title": "ApiResponse[List[TestSuiteOut]]",
         "type": "object"
       },
+      "ApiResponse_List_ToolPackageFamilyOut__": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ToolPackageFamilyOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[List[ToolPackageFamilyOut]]",
+        "type": "object"
+      },
       "ApiResponse_List_str__": {
         "properties": {
           "data": {
@@ -22356,6 +22386,111 @@
         "title": "TokenRefresh",
         "type": "object"
       },
+      "ToolPackageFamilyOut": {
+        "description": "ADR-0051 只读外置依赖包族摘要（B20 W3-U4）。",
+        "properties": {
+          "active_version_count": {
+            "default": 0,
+            "title": "Active Version Count",
+            "type": "integer"
+          },
+          "kind": {
+            "default": "tool",
+            "title": "Kind",
+            "type": "string"
+          },
+          "latest_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Version"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/ToolPackageVersionOut"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ToolPackageFamilyOut",
+        "type": "object"
+      },
+      "ToolPackageVersionOut": {
+        "description": "ADR-0051 只读外置依赖包单版本条目（来源：``tool_manifest.json`` ``kind=tool``）。",
+        "properties": {
+          "artifact": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Artifact"
+          },
+          "package_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Package Sha256"
+          },
+          "python": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Python"
+          },
+          "retired": {
+            "default": false,
+            "title": "Retired",
+            "type": "boolean"
+          },
+          "script": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Script"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "title": "ToolPackageVersionOut",
+        "type": "object"
+      },
       "TransferPermitAcquireIn": {
         "properties": {
           "host_id": {
@@ -39320,6 +39455,33 @@
           }
         ],
         "summary": "Scan Scripts",
+        "tags": [
+          "scripts"
+        ]
+      }
+    },
+    "/api/v1/scripts/tool-packages": {
+      "get": {
+        "description": "只读透出 ``tool_manifest.json`` 中的 ``kind=tool`` 依赖包清单（ADR-0051 / B20 W3-U4）。",
+        "operationId": "list_script_tool_packages_api_v1_scripts_tool_packages_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_List_ToolPackageFamilyOut__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "List Script Tool Packages",
         "tags": [
           "scripts"
         ]
