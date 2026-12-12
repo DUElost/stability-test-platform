@@ -225,7 +225,7 @@ export function SearchableSelect({
           : undefined
       }
       className={cn(
-        'z-50 w-64 rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg ring-1 ring-border/50',
+        'surface-popover z-50 w-64 border border-border bg-popover p-1.5 text-popover-foreground ring-1 ring-border/50',
         !menuCoords && 'absolute left-0 mt-1.5 min-w-full',
       )}
     >

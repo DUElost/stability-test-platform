@@ -9,22 +9,23 @@ import { cn } from '@/lib/utils';
 
 /** 页面画布、卡片、浮层等表面 */
 export const SURFACE = {
-  page: 'bg-muted/40',
+  page: 'bg-canvas',
   elevated: 'bg-card',
-  overlay: 'bg-foreground/40',
+  overlay: 'bg-foreground/35 backdrop-blur-[2px]',
   subtle: 'bg-muted',
-  header: 'bg-card/80 backdrop-blur-sm',
+  header: 'bg-card/90 backdrop-blur-md',
 } as const;
 
 /**
- * 侧栏独立色阶（OpenRouter zinc：light #fafafa / dark #09090b）。
- * Phase 2 起 AppShell/Sidebar 走这组，勿再混用 SURFACE.elevated。
+ * 侧栏独立色阶（统一走 HSL 语义令牌，随 4 套视觉主题自适应切换）。
+ * AppShell / Sidebar 走这组，勿再混用 SURFACE.elevated。
  */
 export const SIDEBAR = {
   root: 'bg-sidebar text-sidebar-foreground',
   border: 'border-sidebar-border',
   accent: 'bg-sidebar-accent text-sidebar-accent-foreground',
   subtle: 'bg-sidebar-accent/60',
+  active: 'bg-sidebar-active text-sidebar-active-foreground',
 } as const;
 
 /** 边框 */
@@ -57,22 +58,22 @@ export const INTERACTIVE = {
   iconDanger: 'text-destructive hover:bg-destructive/10',
 } as const;
 
-/** 侧栏导航（hover / active 走 sidebar-accent，与内容区 accent 紫晕分离） */
+/** 侧栏导航（hover / active 走独立 sidebar-active 语义色 + 左侧指示条） */
 export function navLinkClass(active: boolean, collapsed?: boolean): string {
   return cn(
-    'w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors duration-150 group',
+    'relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] transition-colors duration-150 group',
     active
-      ? 'bg-sidebar-accent text-sidebar-accent-foreground font-medium'
-      : 'text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
-    collapsed && 'justify-center px-2',
+      ? 'bg-sidebar-active text-sidebar-active-foreground font-semibold before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:rounded-r-full before:bg-sidebar-active-indicator'
+      : 'text-sidebar-foreground/75 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
+    collapsed && 'justify-center px-2 gap-0',
   );
 }
 
 export function navIconClass(active: boolean): string {
   return cn(
-    'w-4 h-4 flex-shrink-0 transition-colors',
+    'w-4 h-4 shrink-0 transition-colors',
     active
-      ? 'text-sidebar-accent-foreground'
+      ? 'text-sidebar-active-foreground'
       : 'text-sidebar-foreground/55 group-hover:text-sidebar-accent-foreground',
   );
 }
@@ -134,35 +135,35 @@ export const LAYOUT = {
 export type PageWidth = keyof typeof LAYOUT.pageWidth;
 
 /**
- * 阴影 — OpenRouter 靠边框分层，几乎无投影。
- * sm = 1px 顶沿线（等价「薄抬升」）；md/lg 留给真正浮层（dropdown/modal）。
+ * 阴影 — 由 CSS 主题变量统一控制卡片微层次与浮层投影（亮色柔和深度 / 暗色顶部微高光）。
  */
 export const ELEVATION = {
   sm: 'shadow-[0_1px_0_0_hsl(var(--border))]',
   md: 'shadow-md',
   lg: 'shadow-lg',
-  dropdown: 'shadow-lg border border-border',
-  /** 卡片默认：无投影，只靠 border */
-  flat: 'shadow-none',
+  dropdown: 'shadow-[var(--shadow-popover)] border border-border',
+  /** 卡片默认：读取当前视觉主题的微层次投影 */
+  flat: 'shadow-[var(--shadow-card)]',
 } as const;
 
 /**
- * 仪表盘 / KPI 统计卡 — OpenRouter 稀疏数字卡：
- * 小号大写标签 + mono 大数字 + 可选小图标槽（不再用 48px 色块井）。
+ * 仪表盘 / KPI 统计卡 — 稀疏数字优先（小号大写标签 + mono 大数字 + 可选小图标槽）。
  */
 export const STAT = {
-  label: 'text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground',
+  label: 'text-[11px] font-medium uppercase tracking-[0.06em] text-muted-foreground',
   value:
-    'text-3xl font-semibold tracking-[-0.02em] text-foreground font-mono tabular-nums leading-none',
+    'text-2xl sm:text-[26px] font-semibold tracking-[-0.02em] text-foreground font-mono tabular-nums leading-none',
   suffix: 'text-xs text-muted-foreground font-sans font-normal',
-  iconWell: 'w-8 h-8 rounded-md flex items-center justify-center [&_svg]:w-4 [&_svg]:h-4',
+  iconWell: 'w-8 h-8 rounded-lg flex items-center justify-center [&_svg]:w-4 [&_svg]:h-4',
   iconWellMuted: 'bg-muted text-muted-foreground',
   iconWellPrimary: 'bg-primary/10 text-primary',
-  iconWellSuccess: 'bg-success/10 text-success',
-  iconWellDestructive: 'bg-destructive/10 text-destructive',
+  iconWellSuccess: 'bg-success/12 text-success-text',
+  iconWellWarning: 'bg-warning/12 text-warning-text',
+  iconWellInfo: 'bg-info/12 text-info-text',
+  iconWellDestructive: 'bg-destructive/12 text-destructive-text',
 } as const;
 
-/** KPI 网格数值强调色（PlanRun 详情等） */
+/** KPI 网格数值强调色（PlanRun 详情等，统一 WCAG AA 文字令牌） */
 export const KPI_TONE = {
   default: {
     value: 'text-foreground font-bold',
@@ -173,44 +174,46 @@ export const KPI_TONE = {
     label: 'text-primary/80',
   },
   success: {
-    value: 'text-success font-bold',
-    label: 'text-success/80',
+    value: 'text-success-text font-bold',
+    label: 'text-success-text/80',
   },
   warning: {
-    value: 'text-warning font-bold',
-    label: 'text-warning/80',
+    value: 'text-warning-text font-bold',
+    label: 'text-warning-text/80',
   },
   destructive: {
-    value: 'text-destructive font-bold',
-    label: 'text-destructive/80',
+    value: 'text-destructive-text font-bold',
+    label: 'text-destructive-text/80',
   },
   info: {
-    value: 'text-info font-bold',
-    label: 'text-info/80',
+    value: 'text-info-text font-bold',
+    label: 'text-info-text/80',
   },
 } as const;
 
 export type KpiTone = keyof typeof KPI_TONE;
 
-/** 图表区块标题 */
+/** 图表区块标题与悬浮 Tooltip 容器 */
 export const CHART_SECTION = {
   title: 'text-lg font-semibold text-foreground',
   subtitle: 'text-sm font-medium text-foreground',
   icon: 'text-muted-foreground',
+  tooltip:
+    'surface-popover border border-border bg-popover text-popover-foreground p-2.5 text-xs tabular-nums',
 } as const;
 
 /** 横幅提示（Watcher 阈值、派发门禁 stale 等） */
 export const ALERT_BANNER = {
   destructive: 'border-b border-destructive/25 bg-destructive/10 text-destructive-text',
-  warning: 'border-b border-warning/25 bg-warning/10 text-warning',
+  warning: 'border-b border-warning/30 bg-warning/10 text-warning-text',
 } as const;
 
 /** 独立提示盒（全边边框）：ALERT_BANNER 是卡片顶部 border-b 横幅，独立盒子用全边 */
 export const ALERT_BOX = {
   destructive: 'border border-destructive/25 bg-destructive/10 text-destructive-text',
-  warning: 'border border-warning/25 bg-warning/10 text-warning',
-  info: 'border border-info/25 bg-info/10 text-info',
-  success: 'border border-success/25 bg-success/10 text-success',
+  warning: 'border border-warning/30 bg-warning/10 text-warning-text',
+  info: 'border border-info/25 bg-info/10 text-info-text',
+  success: 'border border-success/25 bg-success/10 text-success-text',
 } as const;
 
 /** Watcher 异常类别左边框着色 */
@@ -225,11 +228,11 @@ export const WATCHER_CATEGORY = {
 
 /** 小型状态 Chip */
 export const STATUS_CHIP = {
-  destructive: 'bg-destructive/10 text-destructive',
-  warning: 'bg-warning/10 text-warning',
-  success: 'bg-success/10 text-success',
-  primary: 'bg-primary/10 text-primary',
-  muted: 'bg-muted text-muted-foreground',
+  destructive: 'bg-destructive/10 text-destructive-text border border-destructive/20',
+  warning: 'bg-warning/12 text-warning-text border border-warning/25',
+  success: 'bg-success/10 text-success-text border border-success/20',
+  primary: 'bg-primary/10 text-primary border border-primary/20',
+  muted: 'bg-muted text-muted-foreground border border-border/60',
 } as const;
 
 /** 分段选择器（时间窗口等） */
@@ -245,8 +248,8 @@ export const SEGMENTED = {
 
 /** 趋势箭头着色 */
 export const TREND = {
-  up: 'text-destructive',
-  down: 'text-success',
+  up: 'text-destructive-text',
+  down: 'text-success-text',
   flat: 'text-muted-foreground',
 } as const;
 
@@ -258,22 +261,22 @@ export const DEDUP_STATUS_CHIP: Record<string, string> = {
 
 /** Toast 通知变体 */
 export const TOAST = {
-  success: 'bg-success/10 border-success/25 text-success',
-  error: 'bg-destructive/10 border-destructive/25 text-destructive',
-  info: 'bg-info/10 border-info/25 text-info',
+  success: 'bg-success/10 border-success/25 text-success-text',
+  error: 'bg-destructive/10 border-destructive/25 text-destructive-text',
+  info: 'bg-info/10 border-info/25 text-info-text',
   dismiss: 'text-muted-foreground hover:text-foreground',
 } as const;
 
 /** AEE 风险等级 S/A/B 文字色（与 StatusBadge kind="risk" 对齐：B 为低风险 success） */
 export const RISK_RATING_TEXT = {
   S: 'text-destructive-text',
-  A: 'text-warning',
-  B: 'text-success',
+  A: 'text-warning-text',
+  B: 'text-success-text',
 } as const;
 
 export const SCRIPT_MATCH_ROW = {
-  ok: 'bg-success/10 text-success',
-  fail: 'bg-destructive/10 text-destructive',
+  ok: 'bg-success/10 text-success-text',
+  fail: 'bg-destructive/10 text-destructive-text',
 } as const;
 
 export function dedupActionBtnClass(variant: 'primary' | 'success'): string {
@@ -284,14 +287,14 @@ export function dedupActionBtnClass(variant: 'primary' | 'success'): string {
       )
     : cn(
         'rounded border border-success/25 bg-success/10 px-1.5 py-0.5',
-        'text-[11px] font-semibold text-success hover:bg-success/15 disabled:opacity-50',
+        'text-[11px] font-semibold text-success-text hover:bg-success/15 disabled:opacity-50',
       );
 }
 
 /** 卡片容器（PlanRun 详情区块） */
 export const PANEL = {
-  root: cn('overflow-hidden rounded-lg border bg-card', ELEVATION.flat),
-  footer: cn('border-t bg-muted/50 px-4 py-2'),
+  root: cn('overflow-hidden surface-card border bg-card', ELEVATION.flat),
+  footer: cn('border-t bg-muted/40 px-4 py-2'),
   sectionLabel: 'text-[11px] text-muted-foreground',
 } as const;
 
@@ -377,8 +380,8 @@ export const EVENT_SEVERITY_DOT = {
 /** 时间线事件阶段 Chip */
 export const EVENT_STAGE_CHIP = {
   trigger: 'border-primary/20 bg-primary/10 text-primary',
-  init: 'border-info/20 bg-info/10 text-info',
-  patrol: 'border-warning/20 bg-warning/10 text-warning',
+  init: 'border-info/25 bg-info/10 text-info-text',
+  patrol: 'border-warning/25 bg-warning/10 text-warning-text',
   teardown: 'border-border bg-muted text-muted-foreground',
   system: 'border-border bg-muted/80 text-muted-foreground',
 } as const;
@@ -390,12 +393,12 @@ export const SEGMENTED_DARK = {
   item: 'rounded-full border bg-card px-2.5 py-1 text-[11px] font-semibold text-muted-foreground hover:border-border hover:text-foreground',
 } as const;
 
-/** 仪表盘 KPI 摘要卡（与 STAT 同密度：rounded-lg + flat） */
+/** 仪表盘 KPI 摘要卡（与 STAT 同密度：surface-card） */
 export const DASHBOARD_SUMMARY_CARD = {
-  root: cn('rounded-lg border bg-card px-4 py-3', ELEVATION.flat),
+  root: cn('surface-card border bg-card px-4 py-3', ELEVATION.flat),
   label: STAT.label,
-  panel: cn('rounded-lg border bg-card p-4', ELEVATION.flat),
-  sectionMuted: 'rounded-lg border bg-muted/50 p-4',
+  panel: cn('surface-card border bg-card p-4', ELEVATION.flat),
+  sectionMuted: 'rounded-lg border bg-muted/40 p-4',
 } as const;
 
 /** 包名榜行状态 */
@@ -504,8 +507,8 @@ export const PIPELINE_EDITOR = {
 
 export const PIPELINE_PHASE_HEAD = {
   init: 'bg-muted text-foreground',
-  patrol: 'bg-success/10 text-success',
-  teardown: 'bg-warning/10 text-warning',
+  patrol: 'bg-success/10 text-success-text',
+  teardown: 'bg-warning/12 text-warning-text',
 } as const;
 
 /** 执行步骤树（Run 详情深色侧栏） */
@@ -530,9 +533,9 @@ export const PIPELINE_TIMELINE_TONE = {
 /** 资源使用率着色（CPU/RAM/磁盘/电量等） */
 export const RESOURCE_USAGE = {
   text: {
-    critical: 'text-destructive',
-    warning: 'text-warning',
-    ok: 'text-success',
+    critical: 'text-destructive-text',
+    warning: 'text-warning-text',
+    ok: 'text-success-text',
     muted: 'text-muted-foreground',
   },
   bg: {

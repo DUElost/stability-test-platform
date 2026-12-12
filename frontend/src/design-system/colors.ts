@@ -7,14 +7,14 @@
 
 /**
  * 状态文字颜色
- * 用于状态文字、图标等前景色
+ * 用于状态文字、图标等前景色（统一采用 WCAG AA 达标语义文字令牌）
  */
 export const STATUS_TEXT_COLORS = {
   primary: 'text-primary',
-  success: 'text-success',
-  warning: 'text-warning',
-  error: 'text-destructive',
-  info: 'text-info',
+  success: 'text-success-text',
+  warning: 'text-warning-text',
+  error: 'text-destructive-text',
+  info: 'text-info-text',
   muted: 'text-muted-foreground',
   default: 'text-foreground',
 } as const;
@@ -57,26 +57,28 @@ export const ENTITY_STATUS_COLORS = {
 } as const;
 
 /**
- * 图表色板
- * 用于 Recharts 等数据可视化库
+ * 图表色板（Recharts 等数据可视化库消费）
+ *
+ * 使用 `hsl(var(--*))` 语义变量：SVG `stroke`/`fill`/`stopColor` 与 HTML Tooltip 色点
+ * 均原生解析 CSS 变量，切换 4 套视觉主题或浅/深模式时图表配色自动同步，无需重绘或分支。
  */
 export const CHART_COLORS = {
-  primary: 'hsl(217, 91%, 60%)',           // --primary
-  success: 'hsl(142, 71%, 45%)',           // --success
-  warning: 'hsl(38, 92%, 50%)',            // --warning
-  error: 'hsl(0, 84.2%, 60.2%)',           // --destructive
-  info: 'hsl(199, 89%, 48%)',              // --info
-  muted: 'hsl(215.4, 16.3%, 46.9%)',       // --muted-foreground
+  primary: 'hsl(var(--primary))',
+  success: 'hsl(var(--success))',
+  warning: 'hsl(var(--warning))',
+  error: 'hsl(var(--destructive))',
+  info: 'hsl(var(--info))',
+  muted: 'hsl(var(--muted-foreground))',
 
-  // 渐变色板（用于多系列图表）；第 6 色保留 —— 原由 DeviceMetricsChart 直取 palette[5]，
+  // 多系列色板（前 5 位跟随当前主题语义色）；第 6 色保留 —— 原由 DeviceMetricsChart 直取 palette[5]，
   // 该幽灵图表已随 #734 删除，色位暂不回收以免既有图表配色漂移
   palette: [
-    'hsl(217, 91%, 60%)',   // 蓝
-    'hsl(142, 71%, 45%)',   // 绿
-    'hsl(38, 92%, 50%)',    // 橙
-    'hsl(0, 84.2%, 60.2%)', // 红
-    'hsl(199, 89%, 48%)',   // 青
-    'hsl(271, 81%, 56%)',   // 紫
+    'hsl(var(--primary))',
+    'hsl(var(--success))',
+    'hsl(var(--warning))',
+    'hsl(var(--destructive))',
+    'hsl(var(--info))',
+    'hsl(271, 81%, 56%)',
   ],
 } as const;
 
@@ -113,25 +115,25 @@ export const PLAN_RUN_HERO_SURFACE = {
 } as const;
 
 export const FINISHING_BADGE_COLORS =
-  'bg-sky-100 text-sky-900 hover:bg-sky-100 dark:bg-sky-950 dark:text-sky-200 dark:hover:bg-sky-950';
+  'border-info/35 bg-info/15 text-info-text hover:bg-info/20';
 
 export const PLAN_RUN_HERO_BADGE = {
   QUEUED: 'border-border bg-card text-muted-foreground',
-  PRECHECK: 'border-info/40 bg-card text-info',
+  PRECHECK: 'border-info/40 bg-card text-info-text',
   RUNNING: 'border-primary/40 bg-card text-primary',
-  SUCCESS: 'border-success/40 bg-card text-success',
-  PARTIAL_SUCCESS: 'border-warning/40 bg-card text-warning',
-  FAILED: 'border-destructive/40 bg-card text-destructive',
+  SUCCESS: 'border-success/40 bg-card text-success-text',
+  PARTIAL_SUCCESS: 'border-warning/40 bg-card text-warning-text',
+  FAILED: 'border-destructive/40 bg-card text-destructive-text',
 } as const;
 
 /** PlanRun Topbar 状态胶囊（含 ring） */
 export const PLAN_RUN_STATUS_PILL: Record<PlanRunHeroStatus, string> = {
-  QUEUED: 'bg-muted/40 text-muted-foreground ring-border',
-  PRECHECK: 'bg-info/10 text-info ring-info/30',
-  RUNNING: 'bg-warning/10 text-warning ring-warning/30',
-  SUCCESS: 'bg-success/10 text-success ring-success/30',
-  PARTIAL_SUCCESS: 'bg-warning/10 text-warning ring-warning/30',
-  FAILED: 'bg-destructive/10 text-destructive ring-destructive/30',
+  QUEUED: 'bg-muted/60 text-muted-foreground ring-border',
+  PRECHECK: 'bg-info/12 text-info-text ring-info/30',
+  RUNNING: 'bg-warning/12 text-warning-text ring-warning/30',
+  SUCCESS: 'bg-success/12 text-success-text ring-success/30',
+  PARTIAL_SUCCESS: 'bg-warning/12 text-warning-text ring-warning/30',
+  FAILED: 'bg-destructive/12 text-destructive-text ring-destructive/30',
 } as const;
 
 export type PlanRunHeroStatus = keyof typeof PLAN_RUN_HERO_SURFACE;

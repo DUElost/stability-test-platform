@@ -8,7 +8,7 @@ import { clearAppQueryCache } from '@/components/QueryProvider';
 import { api, toApiError } from '@/utils/api';
 import { readNamedValues } from '@/utils/forms';
 import { resolvePostLoginTarget } from '@/utils/authRedirect';
-import { ALERT_BOX, SURFACE, TEXT } from '@/design-system/tokens';
+import { ALERT_BOX, TEXT } from '@/design-system/tokens';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import { BrandLogo } from '@/components/brand/BrandLogo';
 
@@ -42,11 +42,11 @@ export default function LoginPage() {
   };
 
   return (
-    <div className={`min-h-screen flex items-center justify-center p-4 ${SURFACE.page}`}>
+    <div className="auth-grid-bg relative min-h-screen flex items-center justify-center p-4">
       <div className="absolute right-4 top-4">
         <ThemeToggle showLabel />
       </div>
-      <Card className="w-full max-w-md">
+      <Card className="w-full max-w-md surface-popover">
         <CardHeader className="space-y-3">
           <div className="flex justify-center">
             <BrandLogo size={64} decorative={false} className="rounded-2xl shadow-sm" />

@@ -4,6 +4,7 @@
 @plugin "tailwindcss-animate";
 
 @theme inline {
+  --color-canvas: hsl(var(--canvas));
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -15,14 +16,17 @@
   --color-secondary-foreground: hsl(var(--secondary-foreground));
   --color-destructive: hsl(var(--destructive));
   --color-destructive-foreground: hsl(var(--destructive-foreground));
-  /* #2027：小字号错误文字/图标的 AA 变体（--destructive 白底仅 3.76:1） */
+  /* #2027：小字号语义文字/图标的 WCAG AA 变体（浅色降亮度、深色提亮度） */
   --color-destructive-text: hsl(var(--destructive-text));
   --color-warning: hsl(var(--warning));
   --color-warning-foreground: hsl(var(--warning-foreground));
+  --color-warning-text: hsl(var(--warning-text));
   --color-success: hsl(var(--success));
   --color-success-foreground: hsl(var(--success-foreground));
+  --color-success-text: hsl(var(--success-text));
   --color-info: hsl(var(--info));
   --color-info-foreground: hsl(var(--info-foreground));
+  --color-info-text: hsl(var(--info-text));
   --color-muted: hsl(var(--muted));
   --color-muted-foreground: hsl(var(--muted-foreground));
   --color-accent: hsl(var(--accent));
@@ -31,15 +35,19 @@
   --color-popover-foreground: hsl(var(--popover-foreground));
   --color-card: hsl(var(--card));
   --color-card-foreground: hsl(var(--card-foreground));
-  /* sidebar 存 hex（对齐 OR），不走 hsl(var(...)) */
-  --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-ring: var(--sidebar-ring);
+  /* 侧栏语义色阶（统一走 HSL 变量，消除 Zinc 与 Slate 色温冲突，并支持 4 套视觉主题） */
+  --color-sidebar: hsl(var(--sidebar));
+  --color-sidebar-foreground: hsl(var(--sidebar-foreground));
+  --color-sidebar-primary: hsl(var(--sidebar-primary));
+  --color-sidebar-primary-foreground: hsl(var(--sidebar-primary-foreground));
+  --color-sidebar-accent: hsl(var(--sidebar-accent));
+  --color-sidebar-accent-foreground: hsl(var(--sidebar-accent-foreground));
+  --color-sidebar-active: hsl(var(--sidebar-active));
+  --color-sidebar-active-foreground: hsl(var(--sidebar-active-foreground));
+  --color-sidebar-active-indicator: hsl(var(--sidebar-active-indicator));
+  --color-sidebar-border: hsl(var(--sidebar-border));
+  --color-sidebar-ring: hsl(var(--sidebar-ring));
+  --radius-xl: var(--radius-card);
   --radius-lg: var(--radius);
   --radius-md: calc(var(--radius) - 2px);
   --radius-sm: calc(var(--radius) - 4px);
@@ -48,92 +56,427 @@
 }
 
 @layer base {
-  /*
-   * 色板：恢复 Phase 1 前 STP 蓝系（用户确认原色彩无问题）。
-   * 布局保留：--radius 0.5rem、sidebar 独立色阶（分层）、Jakarta/Geist（@theme）。
-   */
+  /* =========================================================================
+   * 默认主题：方案 A · 线性精密（Precision Linear，data-ui-theme="precision"）
+   * 工程蓝主色 + 微冷 Slate 四层表面（画布 → 侧栏 → 纯白卡片 → 浮层）+ AA 语义文字
+   * ========================================================================= */
   :root {
+    --canvas: 220 27% 96%;
     --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
+    --foreground: 222 47% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
+    --card-foreground: 222 47% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    /* 60%→53.3%（blue-500→真 blue-600 #2563eb，用户裁决 2026-09-14）：白字 3.6→5.2:1、蓝字白底同升，达 WCAG AA */
+    --popover-foreground: 222 47% 11%;
+    /* 工程蓝 #2563eb：白底 5.17:1 / 白字 5.17:1，双边满足 WCAG AA */
     --primary: 221.2 83.2% 53.3%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    /* 46.9%→42%：白底对比 4.76→5.6:1、bg-muted 上 4.37→5.1:1，次要文字达 WCAG AA（仅降亮度，不改色相） */
-    --muted-foreground: 215.4 16.3% 42%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 214 32% 95%;
+    --secondary-foreground: 222 47% 14%;
+    --muted: 215 28% 94.5%;
+    --muted-foreground: 215 19% 40%;
+    --accent: 215 32% 93.5%;
+    --accent-foreground: 222 47% 11%;
     --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-    /* #2027：错误语义**文字**用（--destructive 白底 3.76:1、再叠 /70 只有 2.62:1，
-       作正文均不达 AA）。只降亮度不改色相（与 --muted-foreground 同法）：
-       白底 6.42:1、bg-muted 上 5.86:1。填充类用途（按钮底/10% 底色）仍用 --destructive。 */
-    --destructive-text: 0 74% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --destructive-text: 0 74% 41%;
     --warning: 38 92% 50%;
-    --warning-foreground: 210 40% 98%;
-    --success: 142 71% 45%;
-    --success-foreground: 210 40% 98%;
+    --warning-foreground: 222 47% 11%;
+    --warning-text: 30 92% 33%;
+    --success: 158 64% 40%;
+    --success-foreground: 0 0% 100%;
+    --success-text: 161 94% 25%;
     --info: 199 89% 48%;
-    --info-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
+    --info-foreground: 0 0% 100%;
+    --info-text: 201 94% 32%;
+    --border: 216 26% 88.5%;
+    --input: 216 24% 86%;
     --ring: 221.2 83.2% 53.3%;
+
+    /* 侧栏统一微冷 Slate 色系 + 清晰主色激活态与左侧指示条 */
+    --sidebar: 218 33% 98%;
+    --sidebar-foreground: 222 47% 11%;
+    --sidebar-primary: 221.2 83.2% 53.3%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 215 28% 93.5%;
+    --sidebar-accent-foreground: 222 47% 11%;
+    --sidebar-active: 221 83% 94.5%;
+    --sidebar-active-foreground: 224 76% 44%;
+    --sidebar-active-indicator: 221.2 83.2% 53.3%;
+    --sidebar-border: 216 26% 89.5%;
+    --sidebar-ring: 213 94% 68%;
+
+    /* 几何、阴影与徽标风格令牌 */
     --radius: 0.5rem;
-    /* 侧栏独立色阶仍服务布局分层（Phase 2），primary 跟蓝主色 */
-    --sidebar: #fafafa;
-    --sidebar-foreground: #09090b;
-    --sidebar-primary: #2563eb;
-    --sidebar-primary-foreground: #fafafa;
-    --sidebar-accent: #f4f4f5;
-    --sidebar-accent-foreground: #18181b;
-    --sidebar-border: #e4e4e7;
-    --sidebar-ring: #93c5fd;
+    --radius-card: 0.625rem;
+    --radius-badge: 9999px;
+    --shadow-card: 0 1px 2px hsl(222 47% 11% / 0.045), 0 0 0 1px hsl(222 47% 11% / 0.015);
+    --shadow-popover: 0 12px 28px -6px hsl(222 47% 11% / 0.14), 0 2px 6px hsl(222 47% 11% / 0.05);
+    --shadow-primary-btn: 0 1px 2px hsl(221 83% 40% / 0.22), inset 0 1px 0 hsl(0 0% 100% / 0.16);
+    --kpi-accent-height: 0px;
+    --badge-bg-alpha: 0.1;
+    --badge-border-alpha: 0.26;
   }
 
   .dark {
-    /* 画布略深、卡片略抬升，实验室弱光下层次更清晰 */
-    --background: 222 28% 8%;
+    --canvas: 222 36% 7%;
+    --background: 222 33% 8.5%;
     --foreground: 210 40% 96%;
-    --card: 222 24% 11%;
+    --card: 222 30% 11.5%;
     --card-foreground: 210 40% 96%;
-    --popover: 222 24% 11%;
+    --popover: 222 28% 14.5%;
     --popover-foreground: 210 40% 96%;
     --primary: 217 91% 62%;
     --primary-foreground: 222 47% 11%;
-    --secondary: 217 20% 16%;
+    --secondary: 220 24% 17%;
     --secondary-foreground: 210 40% 96%;
-    --muted: 217 18% 15%;
-    --muted-foreground: 215 16% 68%;
-    --accent: 217 20% 16%;
-    --accent-foreground: 210 40% 96%;
-    /* 文字可读性优先（/10 背景用法仍成立） */
-    --destructive: 0 72% 58%;
-    --destructive-foreground: 210 40% 98%;
-    /* #2027：深底上要提亮度（6.24:1，AA）——不能沿用亮色那个深红 */
-    --destructive-text: 0 84% 70%;
+    --muted: 220 24% 16%;
+    --muted-foreground: 215 20% 69%;
+    --accent: 220 24% 18%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 74% 58%;
+    --destructive-foreground: 0 0% 100%;
+    --destructive-text: 0 88% 74%;
     --warning: 38 92% 55%;
     --warning-foreground: 222 47% 11%;
-    --success: 142 65% 48%;
+    --warning-text: 43 96% 68%;
+    --success: 158 64% 46%;
     --success-foreground: 222 47% 11%;
-    --info: 199 85% 55%;
+    --success-text: 156 72% 67%;
+    --info: 199 88% 55%;
     --info-foreground: 222 47% 11%;
-    --border: 217 16% 20%;
-    --input: 217 16% 20%;
-    --ring: 217 91% 55%;
-    --sidebar: #09090b;
-    --sidebar-foreground: #fafafa;
-    --sidebar-primary: #3b82f6;
-    --sidebar-primary-foreground: #fafafa;
-    --sidebar-accent: #27272a;
-    --sidebar-accent-foreground: #fafafa;
-    --sidebar-border: #3d3d42;
-    --sidebar-ring: #93c5fd;
+    --info-text: 199 95% 74%;
+    --border: 219 25% 21%;
+    --input: 219 24% 23%;
+    --ring: 217 91% 60%;
+
+    --sidebar: 223 38% 5.8%;
+    --sidebar-foreground: 210 40% 96%;
+    --sidebar-primary: 217 91% 62%;
+    --sidebar-primary-foreground: 222 47% 11%;
+    --sidebar-accent: 220 24% 14%;
+    --sidebar-accent-foreground: 210 40% 98%;
+    --sidebar-active: 217 60% 18%;
+    --sidebar-active-foreground: 213 94% 78%;
+    --sidebar-active-indicator: 217 91% 62%;
+    --sidebar-border: 220 27% 17%;
+    --sidebar-ring: 213 94% 68%;
+
+    --shadow-card: inset 0 1px 0 hsl(0 0% 100% / 0.04);
+    --shadow-popover: 0 20px 40px hsl(0 0% 0% / 0.55), inset 0 1px 0 hsl(0 0% 100% / 0.06);
+    --shadow-primary-btn: 0 1px 2px hsl(0 0% 0% / 0.35), inset 0 1px 0 hsl(0 0% 100% / 0.16);
+    --badge-bg-alpha: 0.14;
+    --badge-border-alpha: 0.32;
+  }
+
+  /* =========================================================================
+   * 方案 B · 工业蓝图（Telemetry Cockpit，data-ui-theme="cockpit"）
+   * 浅色下深墨蓝锚定侧栏 + 科技钴青蓝 + 锐利小圆角 + KPI 顶色带
+   * ========================================================================= */
+  :root[data-ui-theme="cockpit"] {
+    --canvas: 214 28% 94%;
+    --background: 0 0% 100%;
+    --foreground: 216 48% 10%;
+    --card: 0 0% 100%;
+    --card-foreground: 216 48% 10%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 216 48% 10%;
+    --primary: 201 96% 36%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 214 28% 92%;
+    --secondary-foreground: 216 45% 14%;
+    --muted: 214 26% 93%;
+    --muted-foreground: 215 22% 38%;
+    --accent: 214 28% 91.5%;
+    --accent-foreground: 216 48% 10%;
+    --destructive: 0 78% 55%;
+    --destructive-text: 0 74% 39%;
+    --warning: 36 92% 48%;
+    --warning-text: 28 92% 31%;
+    --success: 160 84% 34%;
+    --success-text: 162 94% 22%;
+    --info: 201 96% 36%;
+    --info-text: 201 94% 29%;
+    --border: 214 24% 83.5%;
+    --input: 214 22% 81%;
+    --ring: 201 96% 36%;
+
+    /* 深墨蓝锚定侧栏（浅色下仍保持仪器控制台强框架感） */
+    --sidebar: 222 47% 11%;
+    --sidebar-foreground: 210 40% 96%;
+    --sidebar-primary: 199 89% 56%;
+    --sidebar-primary-foreground: 222 47% 11%;
+    --sidebar-accent: 217 33% 18%;
+    --sidebar-accent-foreground: 210 40% 98%;
+    --sidebar-active: 201 64% 19%;
+    --sidebar-active-foreground: 199 95% 74%;
+    --sidebar-active-indicator: 199 89% 56%;
+    --sidebar-border: 217 33% 19%;
+    --sidebar-ring: 199 89% 56%;
+
+    --radius: 0.3125rem;
+    --radius-card: 0.375rem;
+    --radius-badge: 0.25rem;
+    --shadow-card: 0 1px 0 hsl(216 48% 10% / 0.06);
+    --shadow-popover: 0 10px 24px hsl(216 48% 10% / 0.16);
+    --shadow-primary-btn: none;
+    --kpi-accent-height: 2px;
+    --badge-bg-alpha: 0.1;
+    --badge-border-alpha: 0.3;
+  }
+
+  .dark[data-ui-theme="cockpit"] {
+    --canvas: 216 48% 5.5%;
+    --background: 216 45% 7%;
+    --foreground: 212 52% 95%;
+    --card: 216 42% 9.5%;
+    --card-foreground: 212 52% 95%;
+    --popover: 216 38% 12.5%;
+    --popover-foreground: 212 52% 95%;
+    --primary: 199 92% 58%;
+    --primary-foreground: 216 60% 8%;
+    --secondary: 215 36% 15%;
+    --secondary-foreground: 212 52% 95%;
+    --muted: 215 34% 14.5%;
+    --muted-foreground: 214 26% 68%;
+    --accent: 215 36% 17%;
+    --accent-foreground: 212 52% 96%;
+    --destructive: 350 86% 60%;
+    --destructive-text: 352 94% 78%;
+    --warning: 38 92% 55%;
+    --warning-text: 43 96% 68%;
+    --success: 160 72% 45%;
+    --success-text: 158 76% 65%;
+    --info: 199 92% 58%;
+    --info-text: 199 96% 74%;
+    --border: 215 36% 20%;
+    --input: 215 34% 22%;
+    --ring: 199 92% 58%;
+
+    --sidebar: 218 52% 4%;
+    --sidebar-foreground: 212 52% 95%;
+    --sidebar-primary: 199 92% 58%;
+    --sidebar-primary-foreground: 216 60% 8%;
+    --sidebar-accent: 216 38% 12%;
+    --sidebar-accent-foreground: 212 52% 96%;
+    --sidebar-active: 200 68% 16%;
+    --sidebar-active-foreground: 199 96% 74%;
+    --sidebar-active-indicator: 199 92% 58%;
+    --sidebar-border: 216 40% 15%;
+    --sidebar-ring: 199 92% 58%;
+
+    --shadow-card: none;
+    --shadow-popover: 0 18px 36px hsl(0 0% 0% / 0.65);
+    --shadow-primary-btn: none;
+    --kpi-accent-height: 2px;
+    --badge-bg-alpha: 0.15;
+    --badge-border-alpha: 0.36;
+  }
+
+  /* =========================================================================
+   * 方案 C · 静谧靛蓝（Calm Studio，data-ui-theme="studio"）
+   * 沉稳靛蓝主色 + 舒展大圆角 + 温润双层投影
+   * ========================================================================= */
+  :root[data-ui-theme="studio"] {
+    --canvas: 240 20% 97%;
+    --background: 0 0% 100%;
+    --foreground: 240 24% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 24% 12%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 24% 12%;
+    --primary: 243 75% 56%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 20% 95%;
+    --secondary-foreground: 240 22% 16%;
+    --muted: 240 18% 94.5%;
+    --muted-foreground: 238 14% 41%;
+    --accent: 240 22% 94%;
+    --accent-foreground: 240 24% 12%;
+    --destructive: 348 80% 56%;
+    --destructive-text: 347 77% 41%;
+    --warning: 38 92% 50%;
+    --warning-text: 30 92% 33%;
+    --success: 158 64% 39%;
+    --success-text: 161 94% 24%;
+    --info: 238 75% 58%;
+    --info-text: 244 68% 45%;
+    --border: 240 16% 90%;
+    --input: 240 15% 87%;
+    --ring: 243 75% 56%;
+
+    --sidebar: 0 0% 100%;
+    --sidebar-foreground: 240 24% 12%;
+    --sidebar-primary: 243 75% 56%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 240 22% 95.5%;
+    --sidebar-accent-foreground: 240 24% 12%;
+    --sidebar-active: 236 100% 95.5%;
+    --sidebar-active-foreground: 244 68% 45%;
+    --sidebar-active-indicator: 243 75% 56%;
+    --sidebar-border: 240 18% 92%;
+    --sidebar-ring: 235 89% 74%;
+
+    --radius: 0.5625rem;
+    --radius-card: 0.875rem;
+    --radius-badge: 9999px;
+    --shadow-card: 0 2px 6px hsl(240 24% 12% / 0.045), 0 1px 2px hsl(240 24% 12% / 0.03);
+    --shadow-popover: 0 16px 36px -8px hsl(240 24% 12% / 0.14);
+    --shadow-primary-btn: 0 2px 4px hsl(243 75% 42% / 0.24), inset 0 1px 0 hsl(0 0% 100% / 0.18);
+    --kpi-accent-height: 0px;
+    --badge-bg-alpha: 0.1;
+    --badge-border-alpha: 0.24;
+  }
+
+  .dark[data-ui-theme="studio"] {
+    --canvas: 234 20% 8%;
+    --background: 234 19% 9.5%;
+    --foreground: 234 26% 96%;
+    --card: 234 18% 11.8%;
+    --card-foreground: 234 26% 96%;
+    --popover: 234 18% 14.8%;
+    --popover-foreground: 234 26% 96%;
+    --primary: 235 89% 74%;
+    --primary-foreground: 236 42% 11%;
+    --secondary: 234 18% 17%;
+    --secondary-foreground: 234 26% 96%;
+    --muted: 234 17% 16%;
+    --muted-foreground: 234 18% 70%;
+    --accent: 234 18% 18.5%;
+    --accent-foreground: 234 26% 97%;
+    --destructive: 350 86% 64%;
+    --destructive-text: 351 95% 78%;
+    --warning: 42 96% 56%;
+    --warning-text: 45 96% 72%;
+    --success: 158 64% 48%;
+    --success-text: 156 72% 68%;
+    --info: 235 89% 74%;
+    --info-text: 229 94% 82%;
+    --border: 234 18% 21.5%;
+    --input: 234 17% 23.5%;
+    --ring: 235 89% 74%;
+
+    --sidebar: 234 20% 9.5%;
+    --sidebar-foreground: 234 26% 96%;
+    --sidebar-primary: 235 89% 74%;
+    --sidebar-primary-foreground: 236 42% 11%;
+    --sidebar-accent: 234 18% 15.5%;
+    --sidebar-accent-foreground: 234 26% 97%;
+    --sidebar-active: 236 44% 21%;
+    --sidebar-active-foreground: 229 94% 83%;
+    --sidebar-active-indicator: 235 89% 74%;
+    --sidebar-border: 234 18% 18.5%;
+    --sidebar-ring: 235 89% 74%;
+
+    --shadow-card: 0 2px 10px hsl(0 0% 0% / 0.22), inset 0 1px 0 hsl(0 0% 100% / 0.04);
+    --shadow-popover: 0 22px 44px hsl(0 0% 0% / 0.55);
+    --shadow-primary-btn: 0 1px 3px hsl(0 0% 0% / 0.35);
+    --kpi-accent-height: 0px;
+    --badge-bg-alpha: 0.13;
+    --badge-border-alpha: 0.28;
+  }
+
+  /* =========================================================================
+   * 方案 D · 实验室极客（Obsidian Lab，data-ui-theme="obsidian"）
+   * 护眼石墨黑 + 实验室信号青绿 + 线框高信噪比徽标
+   * ========================================================================= */
+  :root[data-ui-theme="obsidian"] {
+    --canvas: 210 20% 94.5%;
+    --background: 0 0% 100%;
+    --foreground: 221 39% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 221 39% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 221 39% 11%;
+    --primary: 175 80% 27%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 210 18% 92.5%;
+    --secondary-foreground: 221 39% 14%;
+    --muted: 210 18% 93%;
+    --muted-foreground: 215 16% 38%;
+    --accent: 210 18% 91.5%;
+    --accent-foreground: 221 39% 11%;
+    --destructive: 0 78% 55%;
+    --destructive-text: 0 74% 39%;
+    --warning: 36 92% 48%;
+    --warning-text: 28 92% 31%;
+    --success: 160 80% 34%;
+    --success-text: 161 94% 23%;
+    --info: 175 80% 27%;
+    --info-text: 175 84% 24%;
+    --border: 212 16% 84%;
+    --input: 212 15% 81%;
+    --ring: 175 80% 27%;
+
+    --sidebar: 210 22% 97%;
+    --sidebar-foreground: 221 39% 11%;
+    --sidebar-primary: 175 80% 27%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 210 18% 92%;
+    --sidebar-accent-foreground: 221 39% 11%;
+    --sidebar-active: 174 60% 92%;
+    --sidebar-active-foreground: 175 84% 22%;
+    --sidebar-active-indicator: 175 80% 27%;
+    --sidebar-border: 212 16% 84.5%;
+    --sidebar-ring: 173 72% 45%;
+
+    --radius: 0.375rem;
+    --radius-card: 0.5rem;
+    --radius-badge: 0.375rem;
+    --shadow-card: 0 1px 2px hsl(221 39% 11% / 0.05);
+    --shadow-popover: 0 12px 28px hsl(221 39% 11% / 0.14);
+    --shadow-primary-btn: none;
+    --kpi-accent-height: 0px;
+    --badge-bg-alpha: 0.04;
+    --badge-border-alpha: 0.42;
+  }
+
+  .dark[data-ui-theme="obsidian"] {
+    --canvas: 220 24% 5%;
+    --background: 220 23% 6.5%;
+    --foreground: 218 28% 95%;
+    --card: 220 22% 8.8%;
+    --card-foreground: 218 28% 95%;
+    --popover: 220 20% 11.5%;
+    --popover-foreground: 218 28% 95%;
+    --primary: 173 78% 48%;
+    --primary-foreground: 175 80% 8%;
+    --secondary: 220 18% 14.5%;
+    --secondary-foreground: 218 28% 95%;
+    --muted: 220 18% 13.5%;
+    --muted-foreground: 218 15% 68%;
+    --accent: 220 18% 16%;
+    --accent-foreground: 218 28% 96%;
+    --destructive: 0 76% 58%;
+    --destructive-text: 0 92% 76%;
+    --warning: 38 92% 55%;
+    --warning-text: 43 96% 68%;
+    --success: 158 70% 46%;
+    --success-text: 158 76% 66%;
+    --info: 173 78% 48%;
+    --info-text: 171 84% 68%;
+    --border: 220 18% 19%;
+    --input: 220 17% 21%;
+    --ring: 173 78% 48%;
+
+    --sidebar: 220 24% 6.5%;
+    --sidebar-foreground: 218 28% 95%;
+    --sidebar-primary: 173 78% 48%;
+    --sidebar-primary-foreground: 175 80% 8%;
+    --sidebar-accent: 220 18% 13%;
+    --sidebar-accent-foreground: 218 28% 96%;
+    --sidebar-active: 175 52% 14%;
+    --sidebar-active-foreground: 171 84% 70%;
+    --sidebar-active-indicator: 173 78% 48%;
+    --sidebar-border: 220 18% 16.5%;
+    --sidebar-ring: 173 78% 48%;
+
+    --shadow-card: inset 0 1px 0 hsl(0 0% 100% / 0.05);
+    --shadow-popover: 0 22px 44px hsl(0 0% 0% / 0.7), inset 0 1px 0 hsl(0 0% 100% / 0.07);
+    --shadow-primary-btn: none;
+    --kpi-accent-height: 0px;
+    --badge-bg-alpha: 0.08;
+    --badge-border-alpha: 0.42;
   }
 }
 
@@ -156,15 +499,15 @@
 }
 
 @layer utilities {
-  /* 页面过渡动画 */
+  /* 页面过渡动画（克制 180ms 微位移，避免高频切页拖沓） */
   .page-enter {
-    animation: page-enter 0.3s ease-out;
+    animation: page-enter 0.18s ease-out;
   }
 
   @keyframes page-enter {
     from {
       opacity: 0;
-      transform: translateY(10px);
+      transform: translateY(4px);
     }
     to {
       opacity: 1;
@@ -172,14 +515,35 @@
     }
   }
 
-  /* 卡片悬停：靠边框强调，不做浮起（OpenRouter 扁平分层） */
+  /* 主题化表面与圆角辅助类（由 data-ui-theme 驱动，零 JS 条件分支） */
+  .surface-card {
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+  }
+
+  .surface-popover {
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-popover);
+  }
+
+  /* 认证页背景工程细网格 + 顶部柔和主色光晕（纯语义变量，亮/暗自适应） */
+  .auth-grid-bg {
+    background-color: hsl(var(--canvas));
+    background-image:
+      radial-gradient(ellipse 68% 46% at 50% 0%, hsl(var(--primary) / 0.09), transparent 72%),
+      linear-gradient(to right, hsl(var(--border) / 0.45) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(var(--border) / 0.45) 1px, transparent 1px);
+    background-size: 100% 100%, 32px 32px, 32px 32px;
+    background-position: top center, center center, center center;
+  }
+
+  /* 卡片悬停：边框微强调，不浮起 */
   .card-hover {
     @apply transition-colors duration-150 ease-out;
   }
 
   .card-hover:hover {
-    @apply border-border;
-    box-shadow: 0 0 0 1px hsl(var(--border));
+    border-color: hsl(var(--primary) / 0.3);
   }
 
   /* 按钮点击效果 */
@@ -239,14 +603,14 @@
     background-color: hsl(var(--muted-foreground) / 0.65);
   }
 
-  /* 侧边栏滚动条:无操作时隐藏,hover 时以低透明度显示 */
+  /* 侧边栏滚动条：无操作时隐藏，hover 时以低透明度显示 */
   .sidebar-scroll {
     scrollbar-width: thin;
     scrollbar-color: transparent transparent;
     transition: scrollbar-color 0.25s ease;
   }
   .sidebar-scroll:hover {
-    scrollbar-color: hsl(var(--muted-foreground) / 0.2) transparent;
+    scrollbar-color: hsl(var(--sidebar-foreground) / 0.22) transparent;
   }
   .sidebar-scroll::-webkit-scrollbar {
     width: 6px;
@@ -260,6 +624,6 @@
     transition: background-color 0.25s ease;
   }
   .sidebar-scroll:hover::-webkit-scrollbar-thumb {
-    background-color: hsl(var(--muted-foreground) / 0.2);
+    background-color: hsl(var(--sidebar-foreground) / 0.22);
   }
 }
