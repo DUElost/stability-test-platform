@@ -28,7 +28,11 @@ from backend.models.plan import PlanStep
 from backend.models.plan_run import PlanRun
 from backend.models.script import Script
 from backend.services.plan_parameter_projection import project_script
-from backend.services.script_catalog import default_packages_root, sync_scripts_from_manifest
+from backend.services.script_catalog import (
+    default_packages_root,
+    list_tool_packages,
+    sync_scripts_from_manifest,
+)
 from backend.services.script_catalog_version import invalidate_script_catalog_version_cache
 from backend.services.script_tags import get_script_tags
 
@@ -137,6 +141,27 @@ class ScriptTagsOut(BaseModel):
     role: str
     specialties: List[str] = Field(default_factory=list)
     platforms: List[str] = Field(default_factory=list)
+
+
+class ToolPackageVersionOut(BaseModel):
+    """ADR-0051 只读外置依赖包单版本条目（来源：``tool_manifest.json`` ``kind=tool``）。"""
+
+    version: str
+    artifact: Optional[str] = None
+    package_sha256: Optional[str] = None
+    script: Optional[str] = None
+    python: Optional[str] = None
+    retired: bool = False
+
+
+class ToolPackageFamilyOut(BaseModel):
+    """ADR-0051 只读外置依赖包族摘要（B20 W3-U4）。"""
+
+    name: str
+    kind: str = "tool"
+    latest_version: Optional[str] = None
+    active_version_count: int = 0
+    versions: List[ToolPackageVersionOut] = Field(default_factory=list)
 
 
 class ScriptOut(BaseModel):
@@ -342,6 +367,15 @@ def list_script_categories(
         .all()
     )
     return ok([row[0] for row in rows if row[0]])
+
+
+@router.get("/tool-packages", response_model=ApiResponse[List[ToolPackageFamilyOut]])
+def list_script_tool_packages(
+    _current_user: User = Depends(get_current_active_user),
+):
+    """只读透出 ``tool_manifest.json`` 中的 ``kind=tool`` 依赖包清单（ADR-0051 / B20 W3-U4）。"""
+    rows = list_tool_packages(_manifest_path())
+    return ok([ToolPackageFamilyOut.model_validate(item) for item in rows])
 
 
 @router.post("/scan", response_model=ApiResponse[ScriptScanOut])

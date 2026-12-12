@@ -842,3 +842,75 @@ def test_script_usage_versions_drilldown(client, auth_headers, db_session):
 
     # 版本间按总 run_count 降序
     assert data["versions"][0]["script_version"] == "1.0.0"
+
+
+def test_list_tool_packages_requires_auth_and_reads_kind_tool_only(
+    client, auth_headers, tmp_path, monkeypatch
+):
+    """B20 W3-U4: GET /api/v1/scripts/tool-packages 需登录，仅只读暴露 kind=tool 条目。"""
+    unauth = client.get("/api/v1/scripts/tool-packages")
+    assert unauth.status_code == 401
+
+    # 默认读取仓库根 tool_manifest.json：只返回 kind=tool，不包含 kind=script
+    monkeypatch.delenv("STP_TOOL_MANIFEST", raising=False)
+    repo_resp = client.get("/api/v1/scripts/tool-packages", headers=auth_headers)
+    assert repo_resp.status_code == 200, repo_resp.text
+    repo_items = repo_resp.json()["data"]
+    repo_names = {item["name"] for item in repo_items}
+    assert "Scan-Result-GT" in repo_names
+    assert "spd_dump" in repo_names
+    assert "check_device" not in repo_names
+    assert all(item["kind"] == "tool" for item in repo_items)
+
+    # 自定义 manifest 覆盖：验证语义版本降序、retired 排除出 latest_version、
+    # 以及全退役族 latest_version=None & active_version_count=0（PR #4450 R1）
+    manifest_file = tmp_path / "tool_manifest.json"
+    manifest_file.write_text(
+        '{"schema_version": 1, "tools": {'
+        '"check_device": {"kind": "script", "versions": [{"version": "1.0.0", "retired": false}]},'
+        '"Sample-Tool": {"kind": "tool", "versions": ['
+        '  {"version": "1.10.0", "artifact": "packages/Sample-Tool/1.10.0.tar.gz", "package_sha256": "'
+        + "a" * 64
+        + '", "script": "run.py", "python": null, "retired": false},'
+        '  {"version": "1.2.0", "artifact": "packages/Sample-Tool/1.2.0.tar.gz", "package_sha256": "'
+        + "c" * 64
+        + '", "script": "run.py", "python": null, "retired": false},'
+        '  {"version": "2.0.0", "artifact": "packages/Sample-Tool/2.0.0.tar.gz", "package_sha256": "'
+        + "b" * 64
+        + '", "script": "run.py", "python": "venv/bin/python", "retired": true}'
+        ']},'
+        '"Retired-Tool": {"kind": "tool", "versions": ['
+        '  {"version": "1.0.0", "artifact": "packages/Retired-Tool/1.0.0.tar.gz", "package_sha256": "'
+        + "d" * 64
+        + '", "script": "old.py", "python": null, "retired": true},'
+        '  {"version": "1.1.0", "artifact": "packages/Retired-Tool/1.1.0.tar.gz", "package_sha256": "'
+        + "e" * 64
+        + '", "script": "old.py", "python": null, "retired": true}'
+        "]}"
+        "}}",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STP_TOOL_MANIFEST", str(manifest_file))
+    custom_resp = client.get("/api/v1/scripts/tool-packages", headers=auth_headers)
+    assert custom_resp.status_code == 200
+    items = custom_resp.json()["data"]
+    by_name = {item["name"]: item for item in items}
+    assert set(by_name) == {"Sample-Tool", "Retired-Tool"}
+
+    sample = by_name["Sample-Tool"]
+    assert sample["latest_version"] == "1.10.0"
+    assert sample["active_version_count"] == 2
+    assert [v["version"] for v in sample["versions"]] == ["2.0.0", "1.10.0", "1.2.0"]
+    assert sample["versions"][0]["retired"] is True
+    assert sample["versions"][1]["retired"] is False
+
+    retired_only = by_name["Retired-Tool"]
+    assert retired_only["active_version_count"] == 0
+    assert retired_only["latest_version"] is None
+    assert [v["version"] for v in retired_only["versions"]] == ["1.1.0", "1.0.0"]
+
+    # 缺失/坏 manifest 文件时 fail-safe 返回空列表而非 500
+    monkeypatch.setenv("STP_TOOL_MANIFEST", str(tmp_path / "missing.json"))
+    missing_resp = client.get("/api/v1/scripts/tool-packages", headers=auth_headers)
+    assert missing_resp.status_code == 200
+    assert missing_resp.json()["data"] == []

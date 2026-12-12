@@ -125,7 +125,7 @@ def write_status(root: Path, *, ready: bool, inventory=None) -> None:
 
 def extract_source(root: Path, sha: str) -> None:
     paths = (
-        "backend", "frontend", "deploy/nginx/frontend-docker.conf",
+        "backend", "frontend", "tool_manifest.json", "deploy/nginx/frontend-docker.conf",
         "tests/fixtures/plan_parameter_merge.json", "tools/dev/fake_agent.py",
         "docker-compose.yml", "Dockerfile.backend", "Dockerfile.frontend", ".dockerignore",
     )

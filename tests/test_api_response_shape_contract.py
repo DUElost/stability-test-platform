@@ -952,6 +952,18 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "ScriptUsage",
     ),
+    (
+        "backend/api/routes/scripts.py",
+        "ToolPackageVersionOut",
+        "frontend/src/utils/api/types.ts",
+        "ToolPackageVersion",
+    ),
+    (
+        "backend/api/routes/scripts.py",
+        "ToolPackageFamilyOut",
+        "frontend/src/utils/api/types.ts",
+        "ToolPackageFamily",
+    ),
     # #2187 opt-in plans.py：触发端点从「误标 PlanRun 的幽灵声明」收紧为真实形状。
     # 对拍当场钉出：plans.run() 旧返回类型多出 9 键（capabilities/jobs/device_count…），
     # 触发端点从不返回——唯一调用点只读 .id 才未出事（types.ts::PlanRunTriggerResult）。
