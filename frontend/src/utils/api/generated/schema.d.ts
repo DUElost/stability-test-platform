@@ -5381,6 +5381,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/events/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * V2 Events Sse Stream
+         * @description V2 代理兼容备选 SSE 增量事件流（与 ``/ws/v2/dashboard`` 共用 EventHub 与鉴权）。
+         */
+        get: operations["v2_events_sse_stream_api_v2_events_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/telemetry/capabilities": {
         parameters: {
             query?: never;
@@ -24446,6 +24466,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_PresignUploadOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    v2_events_sse_stream_api_v2_events_stream_get: {
+        parameters: {
+            query?: {
+                /** @description 逗号分隔的订阅房间列表（如 global,fleet:devices,plan_run:42） */
+                rooms?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

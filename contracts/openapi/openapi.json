@@ -41669,6 +41669,50 @@
         ]
       }
     },
+    "/api/v2/events/stream": {
+      "get": {
+        "description": "V2 代理兼容备选 SSE 增量事件流（与 ``/ws/v2/dashboard`` 共用 EventHub 与鉴权）。",
+        "operationId": "v2_events_sse_stream_api_v2_events_stream_get",
+        "parameters": [
+          {
+            "description": "逗号分隔的订阅房间列表（如 global,fleet:devices,plan_run:42）",
+            "in": "query",
+            "name": "rooms",
+            "required": false,
+            "schema": {
+              "default": "global",
+              "description": "逗号分隔的订阅房间列表（如 global,fleet:devices,plan_run:42）",
+              "title": "Rooms",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "V2 Events Sse Stream",
+        "tags": [
+          "realtime-v2"
+        ]
+      }
+    },
     "/api/v2/telemetry/capabilities": {
       "post": {
         "operationId": "v2_telemetry_capabilities_api_v2_telemetry_capabilities_post",
