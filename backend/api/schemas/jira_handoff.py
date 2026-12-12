@@ -5,18 +5,38 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class HandoffPreflightIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    plan_run_ids: list[int] = Field(..., min_length=1, max_length=20)
+    plan_run_ids: Optional[list[int]] = Field(
+        default=None,
+        min_length=1,
+        max_length=20,
+        description="显式 PlanRun ID 列表（与 root_plan_run_id 二选一）",
+    )
+    root_plan_run_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）",
+    )
     platform: str = Field(default="mtk", description="一期仅支持字面 'mtk'；非字面 'mtk' 返回 400")
     snapshot_cutoff: Optional[datetime] = Field(
         default=None,
         description="冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）",
     )
+
+    @model_validator(mode="after")
+    def _validate_run_scope_xor(self) -> "HandoffPreflightIn":
+        has_ids = self.plan_run_ids is not None
+        has_root = self.root_plan_run_id is not None
+        if not has_ids and not has_root:
+            raise ValueError("either plan_run_ids or root_plan_run_id is required")
+        if has_ids and has_root:
+            raise ValueError("plan_run_ids and root_plan_run_id are mutually exclusive")
+        return self
 
 
 class HandoffBundleCreateIn(HandoffPreflightIn):

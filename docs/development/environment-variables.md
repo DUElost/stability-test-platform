@@ -12,7 +12,7 @@
 | 变量 | 说明 |
 |------|------|
 | `DATABASE_URL` | PostgreSQL（async 驱动用 `postgresql+asyncpg://`；同步去掉 `+asyncpg`） |
-| `STP_DB_POOL_SIZE` / `STP_DB_MAX_OVERFLOW` / `STP_DB_POOL_RECYCLE` / `STP_DB_POOL_TIMEOUT` | 连接池容量（默认 `20` / `20` / `1800` / `2`）；**同步与异步引擎同源驱动**，改一处两侧同步（#1516）。ADR-0047 v1.1：两侧合计 `2×(size+overflow)=80` 必须落在 PG 可用槽内，超出由启动门禁拒绝;`pool_timeout` 触顶即快失败（503 + `Retry-After`，不再等 SQLAlchemy 默认 30s） |
+| `STP_DB_POOL_SIZE` / `STP_DB_MAX_OVERFLOW` / `STP_DB_SYNC_POOL_SIZE` / `STP_DB_SYNC_MAX_OVERFLOW` / `STP_DB_POOL_RECYCLE` / `STP_DB_POOL_TIMEOUT` | 连接池非对称容量（ADR-0074 D2 第一阶段）：异步主池默认 `20+10=30`、过渡同步池默认 `5+5=10`、`pool_recycle=1800`、`pool_timeout=2`。单实例合计 `30+10=40`（较旧对称池 80 减半）且受启动门禁 `check_db_pool_budget.py` 硬校验；`pool_timeout` 触顶即快失败（503 + `Retry-After`） |
 | `STP_DB_POOL_INSTANCES` / `STP_DB_CONNECTION_RESERVE` | 连接预算门禁口径（默认 `1` / `8`）：控制面实例数乘子、以及「非应用连接 + 运维恢复」预留；由 `tools/dev/check_db_pool_budget.py` 消费（启动期硬门禁，ADR-0047 D1/D6） |
 | `REDIS_URL` | SAQ broker；开启 `STP_SOCKETIO_REDIS_ADAPTER` 时兼作 SocketIO pub/sub（**不**存业务数据） |
 | `STP_SOCKETIO_REDIS_ADAPTER` | `1`=挂载 `AsyncRedisManager`（多实例 room fan-out）；默认 `0`（ADR-0027 P3-2）。**启用前读 ADR-0027 清单第 6 条**：RunConsole 依赖功能的跨实例边界按 `STP_CONSOLE_REGISTRY` 状态区分（未启用时仍为单实例语义，#1114；启用后 `run_key` 互斥与 owner 登记跨实例生效，`read_log` 仍为 owner 本地限制，ADR-0027 v1.4） |

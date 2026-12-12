@@ -16,6 +16,10 @@ vi.mock('@/utils/api', () => ({
       downloadArtifact: vi.fn(),
       artifactDownloadUrl: vi.fn(),
     },
+    planRuns: {
+      listPage: vi.fn().mockResolvedValue({ items: [], total: 0 }),
+      getTreePlanRunIds: vi.fn(),
+    },
   },
 }));
 
@@ -183,6 +187,7 @@ describe('HandoffWorkbench', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     queryClient.clear();
+    (api.planRuns.listPage as ReturnType<typeof vi.fn>).mockResolvedValue({ items: [], total: 0 });
   });
 
   it('B11-U2: 预填 initialPlanRunIds', () => {
@@ -267,5 +272,77 @@ describe('HandoffWorkbench', () => {
         build: 'V78',
       }),
     );
+  });
+
+  it('W3-U3: initialRootPlanRunId 自动展开全树并以 root_plan_run_id 预检，修改子集后使旧预检失效并切回 plan_run_ids', async () => {
+    (api.planRuns.getTreePlanRunIds as ReturnType<typeof vi.fn>).mockResolvedValue({
+      root_plan_run_id: 1594,
+      plan_run_ids: [1594, 1595],
+      items: [
+        {
+          plan_run_id: 1594,
+          parent_plan_run_id: null,
+          chain_role: 'root',
+          physical_root_plan_run_id: 1594,
+        },
+        {
+          plan_run_id: 1595,
+          parent_plan_run_id: 1594,
+          chain_role: 'catchup',
+          physical_root_plan_run_id: 1594,
+        },
+      ],
+    });
+    (api.jiraHandoff.preflight as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makePreflight({
+        gates: {
+          coverage_complete: true,
+          identity_degraded: false,
+          blocking_issues: [],
+          warnings: [],
+        },
+        unbound_rows: [],
+      }),
+    );
+
+    render(<HandoffWorkbench initialRootPlanRunId={1594} />, { wrapper });
+
+    expect(await screen.findByTestId('handoff-expanded-tree-nodes')).toHaveTextContent('整树模式 root_plan_run_id');
+    expect(screen.getByTestId('handoff-plan-run-ids')).toHaveValue('1594, 1595');
+
+    // 未修改子集时：以 root_plan_run_id 提交预检（严格互斥，不带 plan_run_ids）
+    fireEvent.click(screen.getByTestId('handoff-preflight-btn'));
+    await screen.findByTestId('handoff-coverage-gate');
+    expect(api.jiraHandoff.preflight).toHaveBeenCalledWith({
+      root_plan_run_id: 1594,
+      platform: 'mtk',
+      snapshot_cutoff: null,
+    });
+    expect(screen.getByTestId('handoff-generate-btn')).toBeEnabled();
+
+    // 手动微调为子集后：旧预检结果立即失效（阻止拿旧预检生成），再预检改发 plan_run_ids
+    fireEvent.change(screen.getByTestId('handoff-plan-run-ids'), { target: { value: '1594' } });
+    expect(screen.getByTestId('handoff-generate-btn')).toBeDisabled();
+    expect(screen.getByTestId('handoff-expanded-tree-nodes')).toHaveTextContent('已手动微调为子集');
+
+    fireEvent.click(screen.getByTestId('handoff-preflight-btn'));
+    await waitFor(() =>
+      expect(api.jiraHandoff.preflight).toHaveBeenLastCalledWith({
+        plan_run_ids: [1594],
+        platform: 'mtk',
+        snapshot_cutoff: null,
+      }),
+    );
+  });
+
+  it('W3-U3: 切换至展锐（UNISOC）显式展示 #4299 平台指引且绝不调用 MTK 预检/导出端点', () => {
+    render(<HandoffWorkbench initialPlanRunIds={[1594]} />, { wrapper });
+    fireEvent.click(screen.getByTestId('handoff-platform-unisoc'));
+
+    expect(screen.getByTestId('handoff-unisoc-guidance')).toHaveTextContent('#4299');
+    expect(screen.getByTestId('handoff-unisoc-guidance')).toHaveTextContent('unisoc-stability-result-collect');
+    expect(screen.queryByTestId('handoff-preflight-btn')).not.toBeInTheDocument();
+    expect(api.jiraHandoff.preflight).not.toHaveBeenCalled();
+    expect(api.jiraHandoff.createBundle).not.toHaveBeenCalled();
   });
 });

@@ -1002,7 +1002,10 @@ export type HandoffArtifactKind = 'manifest' | 'preview_xls' | 'review_workbook'
 
 /** `POST /jira/handoff/preflight` 请求体。 */
 export interface HandoffPreflightIn {
-  plan_run_ids: number[];
+  /** 显式 PlanRun ID 列表（与 `root_plan_run_id` 二选一，不得同时提供）。 */
+  plan_run_ids?: number[];
+  /** B20 W3-U3：按根专项任务自动展开全树拓扑序 `plan_run_ids`（与 `plan_run_ids` 二选一）。 */
+  root_plan_run_id?: number;
   /** 一期仅字面 `mtk`；非字面由后端 400。 */
   platform?: string;
   /** ISO-8601；缺省由后端取当前 UTC。 */
@@ -1286,6 +1289,49 @@ export interface RiskTrend {
   success_rate: number;
   /** S 级事件 run 明细（可点进） */
   s_runs: { run_id: number; started_at: string | null; status: string }[];
+}
+
+/** B20 W3-U3：终态问题签名聚合台账单行（严格只读，来自 issue_signature / issue_occurrence）。 */
+export interface IssueLedgerItem {
+  signature_id: number;
+  platform: string;
+  event_type: string;
+  normalized_key: string;
+  signature_raw: string;
+  risk_level: string;
+  occurrence_count: number;
+  device_count: number;
+  project_keys: string[];
+  specialty_keys: string[];
+  build_versions: string[];
+  issue_keys: string[];
+  first_seen_plan_run_id?: number | null;
+  first_seen_root_plan_run_id?: number | null;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+/** B20 W3-U3：`GET /api/v1/results/issues` 分页响应。 */
+export interface IssueLedgerPage {
+  items: IssueLedgerItem[];
+  total: number;
+  skip: number;
+  limit: number;
+  total_occurrences: number;
+  risk_counts: RiskDistribution;
+}
+
+/** `GET /api/v1/results/issues` 查询参数。 */
+export interface IssueLedgerQueryParams {
+  project_key?: string;
+  specialty_key?: string;
+  build_version?: string;
+  platform?: string;
+  risk_level?: string;
+  root_plan_run_id?: number;
+  q?: string;
+  skip?: number;
+  limit?: number;
 }
 
 export interface ActivityPoint {
@@ -1936,6 +1982,25 @@ export interface ScriptTags {
   role: 'common_init' | 'specialty_init' | 'patrol' | 'teardown' | 'ops' | string;
   specialties: string[];
   platforms: string[];
+}
+
+/** ADR-0051 只读外置依赖包单版本条目（来源：tool_manifest.json kind=tool）。 */
+export interface ToolPackageVersion {
+  version: string;
+  artifact?: string | null;
+  package_sha256?: string | null;
+  script?: string | null;
+  python?: string | null;
+  retired: boolean;
+}
+
+/** ADR-0051 只读外置依赖包族摘要（B20 W3-U4）。 */
+export interface ToolPackageFamily {
+  name: string;
+  kind: string;
+  latest_version?: string | null;
+  active_version_count: number;
+  versions: ToolPackageVersion[];
 }
 
 export interface ScriptEntry {

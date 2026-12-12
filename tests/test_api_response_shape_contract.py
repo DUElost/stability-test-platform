@@ -736,6 +736,18 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "frontend/src/utils/api/types.ts",
         "RiskTrend",
     ),
+    (
+        "backend/api/routes/results.py",
+        "IssueLedgerItemOut",
+        "frontend/src/utils/api/types.ts",
+        "IssueLedgerItem",
+    ),
+    (
+        "backend/api/routes/results.py",
+        "IssueLedgerPageOut",
+        "frontend/src/utils/api/types.ts",
+        "IssueLedgerPage",
+    ),
     # 第 6 批：hosts.py——32↔32 MATCH（Union 判据批 4 已修，这里直接受益）。
     (
         "backend/api/schemas/host.py",
@@ -939,6 +951,18 @@ _MODEL_PAIRS: tuple[tuple[str, str, str, str], ...] = (
         "ScriptUsageOut",
         "frontend/src/utils/api/types.ts",
         "ScriptUsage",
+    ),
+    (
+        "backend/api/routes/scripts.py",
+        "ToolPackageVersionOut",
+        "frontend/src/utils/api/types.ts",
+        "ToolPackageVersion",
+    ),
+    (
+        "backend/api/routes/scripts.py",
+        "ToolPackageFamilyOut",
+        "frontend/src/utils/api/types.ts",
+        "ToolPackageFamily",
     ),
     # #2187 opt-in plans.py：触发端点从「误标 PlanRun 的幽灵声明」收紧为真实形状。
     # 对拍当场钉出：plans.run() 旧返回类型多出 9 键（capabilities/jobs/device_count…），

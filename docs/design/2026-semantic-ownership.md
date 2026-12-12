@@ -141,7 +141,7 @@
 | 项目 / 套件 / AI | 0029, 0030, 0031, 0067, 0072 | 已填（ADR-0067 v1.1 项目级日志预设与五层参数合并序、ADR-0072 v1.0 专项分类注册表与软契约 = §5.2 `project-taxonomy` 增补锚） |
 | 配置 / 词表 / 站点 | 0042, 0045, 0041 | 已填 |
 | 多 Harness 执行 | 0034, 0058；细则 `execution-contract` | 已填 |
-| Schema / 审计 / 前端扩展 | 0008, 0015, 0013, 0078 | 0008/0015/0078 已填实锚（`frontend-feature-expansion` 由 TBD 升格至 ADR-0078） |
+| Schema / 审计 / 前端扩展 | 0008, 0015, 0013, 0078, 0079 | 0008/0015/0078/0079 已填实锚（`frontend-feature-expansion` 由 TBD 升格至 ADR-0078；前端专项结果视图插槽增补 `frontend-specialty-views` 至 ADR-0079） |
 | 网络供给 / 资源池 | 0066, 0071 | 已填（ADR-0066 + ADR-0071 统一主机能力前置与 DB 即时准入锚定 §5.2 `network-supply`） |
 
 > **不是**全量名词 Inventory：只登记「会影响架构决策或已出现双标风险」的概念/关系。其余 Accepted ADR 以矩阵 **TBD** 占位，增补纪律见 §7。
@@ -194,6 +194,7 @@
 | `audit-log` | concept | 审计日志数据模型 | `docs/adr/ADR-0015-audit-log-system.md :: ### 数据模型` | 与 Y2 词表冲突时复核 |
 | `site-delivery` | concept | 独立站点交付与隔离边界 | `docs/adr/ADR-0041-independent-site-delivery-and-management.md :: ### D1. 以独立站点作为运行与故障隔离边界` | 多站倒逼工具入仓 |
 | `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流及六阶段工作台 | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架或绕过 ADR-0024 鉴权 |
+| `frontend-specialty-views` | concept | 前端专项结果展示架构（统一平台底座 + 按 `specialty_key` 装配的 3 个标准插槽 + 4 类数据形态原语复用；契约驱动、不以标签替代安全门禁） | `docs/adr/ADR-0079-frontend-specialty-view-slots.md :: ## 2. 决策` | 为单专项复制整套 `PlanRun` 页面壳子、在前端正则解析自由日志替代结构化 Schema，或四类原语无法覆盖新专项度量 |
 
 ---
 
