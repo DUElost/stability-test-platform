@@ -12,6 +12,9 @@ COPY backend/requirements.lock .
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY backend/ backend/
+# ADR-0051：tool_manifest.json 为脚本目录扫描与只读依赖包清单的事实源，
+# script_catalog._DEFAULT_MANIFEST_PATH 指向 /app/tool_manifest.json。
+COPY tool_manifest.json ./
 RUN useradd --system --create-home --home-dir /home/appuser appuser \
     && chown -R appuser:appuser /app
 

@@ -26,6 +26,21 @@ export { suites } from './suites';
 export { settings } from './settings';
 export { aiAssistant } from './aiAssistant';
 export { jiraHandoff } from './jiraHandoff';
+export {
+  v2Api,
+  type V2OpenApiPaths,
+  type V2SchemaComponents,
+  type V2ObjectRole,
+  type V2PresignUploadRequest,
+  type V2PresignUploadOut,
+  type V2CompleteUploadRequest,
+  type V2CompleteUploadOut,
+  type V2PresignDownloadQuery,
+  type V2PresignDownloadOut,
+  type V2InfraHealthOut,
+  type V2HostPresenceOut,
+  type V2AdmissionEvaluateOut,
+} from './v2Client';
 
 export type {
   Host, Device, Task, RunStep, TaskRun,
@@ -44,7 +59,7 @@ export type {
   Project, ProjectSummary, ProjectDetail, RecentProjectRun,
   InventoryModel, InventorySummary, ProjectModelCoverage,
   ProjectCreateInput, ProjectMapPreview, ProjectMapConflict,
-  ScriptEntry,
+  ScriptEntry, ToolPackageVersion, ToolPackageFamily,
   PipelineStep, PipelinePhase, PipelinePatrol, PipelineDef,
   JobStatus, StepTrace, JobArtifactEntry,
   ResourcePool, ResourcePoolLoad, ResourcePoolCreatePayload,
@@ -98,6 +113,7 @@ import { suites } from './suites';
 import { settings } from './settings';
 import { aiAssistant } from './aiAssistant';
 import { jiraHandoff } from './jiraHandoff';
+import { v2Api } from './v2Client';
 
 export const api = {
   auth,
@@ -130,4 +146,5 @@ export const api = {
   settings,
   aiAssistant,
   jiraHandoff,
+  v2: v2Api,
 };

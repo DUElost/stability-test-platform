@@ -690,15 +690,15 @@ async def test_r523_backflow_meets_all_acceptance_lines(agent_secret, fast_grace
         violations = _probe_violations(probe)
         assert not violations, "；".join(violations)
 
-        # ── 验收线 4：池不越预算（每引擎上限 = pool_size + max_overflow） ────
+        # ── 验收线 4：池不越预算（非对称分引擎上限：async_max / sync_max） ────
         assert sampler.peaks["async"] > 0, (
             f"async 池峰 0（{sampler.samples} 次采样）：/complete 走 async 池，读 0 说明采样没接到当前池"
         )
-        assert sampler.peaks["async"] <= cap["per_engine"], (
-            f"async 池峰 {sampler.peaks['async']} > 上限 {cap['per_engine']}"
+        assert sampler.peaks["async"] <= cap["async_max"], (
+            f"async 池峰 {sampler.peaks['async']} > 上限 {cap['async_max']}"
         )
-        assert sampler.peaks["sync"] <= cap["per_engine"], (
-            f"sync 池峰 {sampler.peaks['sync']} > 上限 {cap['per_engine']}"
+        assert sampler.peaks["sync"] <= cap["sync_max"], (
+            f"sync 池峰 {sampler.peaks['sync']} > 上限 {cap['sync_max']}"
         )
 
         # ── 后处理扇出：每个终态恰好一次（真后处理需 Redis + worker，属部署窗） ─
