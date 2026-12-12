@@ -507,19 +507,32 @@ async def test_sse_v2_security_and_incremental_stream(db_session, monkeypatch):
                 assert '"protocol":"stp.sse.v2"' in hello_data
                 assert ROOM_FLEET_DEVICES in hello_data
 
-                # 推送一条 DEVICE_UPDATE 增量事件并即时到达
+                # 推送一条 DEVICE_UPDATE 增量事件并即时到达（R4a：走默认 SSE message 事件，省略 event: 行）
                 await publish_ui_event(
                     ROOM_FLEET_DEVICES,
                     "DEVICE_UPDATE",
                     {"serial": "SN-TEST-01", "battery_level": 88, "temperature": 31.5},
                 )
                 ev_id = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
-                ev_name = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
                 ev_data = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
+                _ev_blank = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
                 assert ev_id.startswith("id: ")
-                assert ev_name == "event: DEVICE_UPDATE"
+                assert ev_data.startswith("data: ")
+                assert '"type":"DEVICE_UPDATE"' in ev_data
                 assert '"serial":"SN-TEST-01"' in ev_data
                 assert '"battery_level":88' in ev_data
+
+                # R4a：非 SOCKET_MESSAGE_TYPES 业务事件（如 console_log / STAGE_PROGRESS）同样走默认 message
+                await publish_ui_event(
+                    ROOM_GLOBAL,
+                    "STAGE_PROGRESS",
+                    {"stage": "LOOP", "percent": 65},
+                )
+                ev2_id = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
+                ev2_data = await asyncio.wait_for(lines_iter.__anext__(), timeout=2.0)
+                assert ev2_id.startswith("id: ")
+                assert '"type":"STAGE_PROGRESS"' in ev2_data
+                assert '"percent":65' in ev2_data
 
         # TCP 流关闭后 EventHub 即刻释放订阅句柄
         for _ in range(30):
@@ -535,6 +548,59 @@ async def test_sse_v2_security_and_incremental_stream(db_session, monkeypatch):
             server_task.cancel()
         sock.close()
         await test_async_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ws_hello_disconnect_and_sse_uniterated_do_not_leak_subscribers(monkeypatch):
+    """R1 & N2 回归：WS 发送 HELLO 断开与 SSE 响应未迭代中止均零订阅泄漏，且 SSE 房间去重先于上限。"""
+    monkeypatch.setenv("STP_V2_WS_ENABLED", "1")
+    monkeypatch.setenv("STP_V2_WS_MAX_ROOMS_PER_CONN", "2")
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
+    reset_v2_infra_settings_cache()
+
+    class _FakeUser:
+        id = 7
+
+    async def _fake_auth(_token):
+        return _FakeUser()
+
+    monkeypatch.setattr(ws_v2_mod, "authenticate_realtime_token", _fake_auth)
+
+    # R1a：WS accept 后在发送 HELLO 时立即断开 → 不得泄漏 EventHub 订阅者与房间
+    class _DisconnectingOnHelloWS:
+        headers = {"origin": "http://localhost:5173", "authorization": "Bearer ok"}
+        cookies: dict[str, str] = {}
+        query_params = {"rooms": "plan_run:42"}
+
+        async def accept(self) -> None:
+            return None
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            return None
+
+        async def send_json(self, _data: dict) -> None:
+            raise WebSocketDisconnect(code=1006)
+
+    await ws_v2_mod.v2_dashboard_websocket(_DisconnectingOnHelloWS())  # type: ignore[arg-type]
+    assert get_event_hub().subscriber_count == 0
+    assert get_event_hub().active_room_count == 0
+
+    # R1b + N2：SSE 重复房间先去重再判上限（3 个含重复 → 2 个唯一 <= 2 放行），
+    # 且返回的 StreamingResponse 未迭代直接丢弃时 EventHub 零订阅者/零房间泄漏
+    class _DummyRequest:
+        headers = {"origin": "http://localhost:5173", "authorization": "Bearer ok"}
+        cookies: dict[str, str] = {}
+
+        async def is_disconnected(self) -> bool:
+            return False
+
+    resp = await ws_v2_mod.v2_events_sse_stream(
+        _DummyRequest(),  # type: ignore[arg-type]
+        rooms="global,global,fleet:devices",
+    )
+    assert resp.media_type == "text/event-stream"
+    assert get_event_hub().subscriber_count == 0
+    assert get_event_hub().active_room_count == 0
 
 
 # ── 3. 可选真实 NATS（8.31 预演场）双实例跨连接扇出实测 ───────────────────────

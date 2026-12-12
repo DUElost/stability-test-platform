@@ -319,41 +319,44 @@ async def v2_dashboard_websocket(websocket: WebSocket) -> None:
         queue_size=settings.stp_v2_ws_send_queue_size,
         max_rooms=settings.stp_v2_ws_max_rooms_per_conn,
     )
-
-    requested_rooms = _parse_rooms_param(websocket.query_params.get("rooms"))
-    subscribed_rooms: list[str] = []
-    invalid_rooms: list[str] = []
-    for room in requested_rooms:
-        try:
-            subscribed_rooms.append(hub.subscribe(subscriber, room))
-        except (InvalidRoomError, RoomLimitExceededError):
-            invalid_rooms.append(room)
-
-    send_lock = asyncio.Lock()
-    await _send_json_locked(
-        websocket,
-        send_lock,
-        {
-            "type": "HELLO",
-            "protocol": "stp.ws.v2",
-            "user_id": int(user.id),
-            "rooms": subscribed_rooms,
-            "rejected_rooms": invalid_rooms,
-            "heartbeat_seconds": int(settings.stp_v2_ws_heartbeat_seconds),
-            "timestamp": _now_iso(),
-        },
-    )
-
-    reader = asyncio.create_task(_ws_reader_loop(websocket, send_lock, hub, subscriber))
-    writer = asyncio.create_task(
-        _ws_writer_loop(
-            websocket,
-            send_lock,
-            subscriber,
-            int(settings.stp_v2_ws_heartbeat_seconds),
-        )
-    )
     try:
+        requested_rooms = _parse_rooms_param(websocket.query_params.get("rooms"))
+        subscribed_rooms: list[str] = []
+        invalid_rooms: list[str] = []
+        for room in requested_rooms:
+            try:
+                subscribed_rooms.append(hub.subscribe(subscriber, room))
+            except (InvalidRoomError, RoomLimitExceededError):
+                invalid_rooms.append(room)
+
+        send_lock = asyncio.Lock()
+        try:
+            await _send_json_locked(
+                websocket,
+                send_lock,
+                {
+                    "type": "HELLO",
+                    "protocol": "stp.ws.v2",
+                    "user_id": int(user.id),
+                    "rooms": subscribed_rooms,
+                    "rejected_rooms": invalid_rooms,
+                    "heartbeat_seconds": int(settings.stp_v2_ws_heartbeat_seconds),
+                    "timestamp": _now_iso(),
+                },
+            )
+        except (WebSocketDisconnect, RuntimeError):
+            logger.debug("ws_v2_disconnected_during_hello")
+            return
+
+        reader = asyncio.create_task(_ws_reader_loop(websocket, send_lock, hub, subscriber))
+        writer = asyncio.create_task(
+            _ws_writer_loop(
+                websocket,
+                send_lock,
+                subscriber,
+                int(settings.stp_v2_ws_heartbeat_seconds),
+            )
+        )
         done, pending = await asyncio.wait(
             {reader, writer},
             return_when=asyncio.FIRST_COMPLETED,
@@ -407,14 +410,14 @@ async def v2_events_sse_stream(
         )
 
     settings = get_realtime_v2_settings()
-    parsed_rooms = _parse_rooms_param(rooms)
-    if len(parsed_rooms) > int(settings.stp_v2_ws_max_rooms_per_conn):
+    unique_rooms = list(dict.fromkeys(_parse_rooms_param(rooms)))
+    if len(unique_rooms) > int(settings.stp_v2_ws_max_rooms_per_conn):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Room count exceeds limit ({settings.stp_v2_ws_max_rooms_per_conn})",
         )
     validated_rooms: list[str] = []
-    for room in dict.fromkeys(parsed_rooms):
+    for room in unique_rooms:
         try:
             validated_rooms.append(validate_room_name(room))
         except InvalidRoomError as exc:
@@ -424,17 +427,18 @@ async def v2_events_sse_stream(
             ) from exc
 
     hub = get_event_hub()
-    subscriber = hub.register_subscriber(
-        queue_size=settings.stp_v2_ws_send_queue_size,
-        max_rooms=settings.stp_v2_ws_max_rooms_per_conn,
-    )
-    for room in validated_rooms:
-        hub.subscribe(subscriber, room)
-
     heartbeat_seconds = int(settings.stp_v2_ws_heartbeat_seconds)
+    queue_size = settings.stp_v2_ws_send_queue_size
+    max_rooms = settings.stp_v2_ws_max_rooms_per_conn
 
     async def _stream() -> AsyncIterator[str]:
+        subscriber = hub.register_subscriber(
+            queue_size=queue_size,
+            max_rooms=max_rooms,
+        )
         try:
+            for room in validated_rooms:
+                hub.subscribe(subscriber, room)
             hello = {
                 "type": "HELLO",
                 "protocol": "stp.sse.v2",
@@ -465,7 +469,9 @@ async def v2_events_sse_stream(
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
-                yield f"id: {event.seq}\nevent: {event.type}\ndata: {payload_str}\n\n"
+                # 业务事件走默认 SSE message 事件（省略 event: 行），由 data JSON 内的 type
+                # 字段统一分发，避免浏览器 EventSource 漏收任何新增或非白名单事件类型（R4a）。
+                yield f"id: {event.seq}\ndata: {payload_str}\n\n"
         finally:
             hub.unregister_subscriber(subscriber)
 

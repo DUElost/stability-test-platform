@@ -134,6 +134,8 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
 
     expect(FakeWebSocket.instances).toHaveLength(1);
     const ws = FakeWebSocket.instances[0];
+    // R3：首连 URL 必须显式携带目标房间，避免服务端隐式订阅 global 破坏房间隔离
+    expect(ws.url).toContain('/ws/v2/dashboard?rooms=fleet%3Adevices');
 
     act(() => {
       ws.simulateOpen();
@@ -182,6 +184,41 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     });
     expect(qc.getQueryData(planRunKeys.list())).toMatchObject({
       items: [{ id: 42, status: 'RUNNING', progress: 35 }],
+    });
+
+    // R2：JOB_STATUS 必须命中真实 PlanRunDevicesPayload 与 PlanRunDevicesMinimapPayload 的 .devices 结构
+    qc.setQueryData(planRunKeys.devicesPage(42, { page: 1 }), {
+      devices: [
+        { job_id: 101, serial: 'SN-A', status: 'RUNNING' },
+        { job_id: 102, serial: 'SN-B', status: 'RUNNING' },
+      ],
+      total: 2,
+    });
+    qc.setQueryData(planRunKeys.devicesMinimap(42), {
+      devices: [
+        { job_id: 101, status: 'RUNNING' },
+        { job_id: 102, status: 'RUNNING' },
+      ],
+    });
+    expect(
+      applyRealtimeDeltaPatch(qc, {
+        type: SOCKET_MESSAGE_TYPES.JOB_STATUS,
+        room: 'plan_run:42',
+        payload: { job_id: 101, status: 'COMPLETED' },
+        timestamp: '2026-12-11T10:00:03Z',
+      }),
+    ).toBe(true);
+    expect(qc.getQueryData(planRunKeys.devicesPage(42, { page: 1 }))).toMatchObject({
+      devices: [
+        { job_id: 101, serial: 'SN-A', status: 'COMPLETED' },
+        { job_id: 102, serial: 'SN-B', status: 'RUNNING' },
+      ],
+    });
+    expect(qc.getQueryData(planRunKeys.devicesMinimap(42))).toMatchObject({
+      devices: [
+        { job_id: 101, status: 'COMPLETED' },
+        { job_id: 102, status: 'RUNNING' },
+      ],
     });
   });
 
@@ -273,5 +310,88 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
       disconnectRealtimeV2();
     });
     expect(ws3.readyState).toBe(FakeWebSocket.CLOSED);
+  });
+
+  it('delivers arbitrary event types on SSE transport and closes EventSource on disconnectRealtimeV2 (R4)', () => {
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+      url: string;
+      withCredentials: boolean;
+      closed = false;
+      onopen: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+
+      constructor(url: string, init?: { withCredentials?: boolean }) {
+        this.url = url;
+        this.withCredentials = Boolean(init?.withCredentials);
+        FakeEventSource.instances.push(this);
+      }
+
+      close() {
+        this.closed = true;
+      }
+
+      simulateOpen() {
+        this.onopen?.(new Event('open'));
+      }
+
+      simulateMessage(payload: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+      }
+    }
+
+    const OriginalES = globalThis.EventSource;
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
+    try {
+      const qc = new QueryClient();
+      const wrapper = createWrapper(qc);
+      const onMessage = vi.fn();
+
+      const { result } = renderHook(
+        () => useRealtimeV2('console:run-abc', { transport: 'sse', onMessage }),
+        { wrapper },
+      );
+
+      expect(FakeEventSource.instances).toHaveLength(1);
+      const es = FakeEventSource.instances[0];
+      expect(es.url).toContain('/api/v2/events/stream?rooms=console%3Arun-abc');
+      expect(es.withCredentials).toBe(true);
+
+      act(() => {
+        es.simulateOpen();
+      });
+      expect(result.current.isConnected).toBe(true);
+
+      // R4a：非 SOCKET_MESSAGE_TYPES 的任意业务事件（console_log / STAGE_PROGRESS）均不丢弃
+      act(() => {
+        es.simulateMessage({
+          type: 'CONSOLE_LOG',
+          room: 'console:run-abc',
+          payload: { line: 'hello world' },
+          timestamp: '2026-12-12T10:00:00Z',
+          seq: 1,
+        });
+        es.simulateMessage({
+          type: 'STAGE_PROGRESS',
+          room: 'console:run-abc',
+          payload: { stage: 'LOOP', percent: 50 },
+          timestamp: '2026-12-12T10:00:01Z',
+          seq: 2,
+        });
+      });
+      expect(onMessage).toHaveBeenCalledTimes(2);
+      expect(onMessage.mock.calls[0][0].type).toBe('CONSOLE_LOG');
+      expect(onMessage.mock.calls[1][0].type).toBe('STAGE_PROGRESS');
+
+      // R4b：登出/401 全局清理 disconnectRealtimeV2() 必须立即关闭活跃 SSE 流
+      act(() => {
+        disconnectRealtimeV2();
+      });
+      expect(es.closed).toBe(true);
+      expect(result.current.connectionStatus).toBe('disconnected');
+    } finally {
+      vi.stubGlobal('EventSource', OriginalES);
+    }
   });
 });

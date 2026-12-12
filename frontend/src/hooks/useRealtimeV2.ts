@@ -128,6 +128,18 @@ function patchCollectionItem(
     return changed ? { ...existing, items: nextItems } : existing;
   }
 
+  if (isPlainRecord(existing) && Array.isArray(existing.devices)) {
+    let changed = false;
+    const nextDevices = existing.devices.map((item) => {
+      if (isPlainRecord(item) && matcher(item)) {
+        changed = true;
+        return { ...item, ...patch };
+      }
+      return item;
+    });
+    return changed ? { ...existing, devices: nextDevices } : existing;
+  }
+
   return existing;
 }
 
@@ -265,6 +277,7 @@ let _onlineListenerAttached = false;
 const _statusListeners = new Set<(status: ConnectionStatus, attempt: number) => void>();
 const _roomListeners = new Map<string, Set<(msg: RealtimeV2Message<unknown>) => void>>();
 const _activeRooms = new Map<string, number>();
+const _activeSseClosers = new Set<() => void>();
 
 function _notifyStatus(status: ConnectionStatus): void {
   _status = status;
@@ -522,7 +535,7 @@ function _removeRoomListener(room: string, fn: (msg: RealtimeV2Message<unknown>)
   }
 }
 
-/** 登出 / 401 终态强制断开并清空全部定时器与会话恢复计数。 */
+/** 登出 / 401 终态强制断开并清空全部定时器、SSE 流与会话恢复计数。 */
 export function disconnectRealtimeV2(): void {
   _manualClose = true;
   _cancelIdleDisconnect();
@@ -541,6 +554,10 @@ export function disconnectRealtimeV2(): void {
       // ignore close errors on already-closed sockets
     }
   }
+  for (const closeSse of Array.from(_activeSseClosers)) {
+    closeSse();
+  }
+  _activeSseClosers.clear();
   _notifyStatus('disconnected');
 }
 
@@ -584,9 +601,38 @@ export function useRealtimeV2<T = Record<string, unknown>>(
     callbacksRef.current = { onConnect, onDisconnect, onMessage };
   }, [onConnect, onDisconnect, onMessage]);
 
-  // WebSocket 传输生命周期
+  // 1) WebSocket 房间登记与事件消费：必须早于下方建连 Effect，确保首次建连 URL
+  //    携带 ?rooms=<room>，避免服务端隐式订阅 global 破坏房间隔离（R3 / #2369）。
   useEffect(() => {
     if (!enabled || transport !== 'ws') return;
+    const room = parseV2Subscription(descriptor);
+    if (!room) return;
+
+    _subscribeRoom(room);
+
+    const handler = (rawMsg: RealtimeV2Message<unknown>) => {
+      if (autoPatchCache) {
+        applyRealtimeDeltaPatch(queryClient, rawMsg);
+      }
+      const typed = rawMsg as RealtimeV2Message<T>;
+      if (trackLastMessage) {
+        setLastMessage(typed);
+      }
+      callbacksRef.current.onMessage?.(typed);
+    };
+    _addRoomListener(room, handler);
+
+    return () => {
+      _removeRoomListener(room, handler);
+      _unsubscribeRoom(room);
+    };
+  }, [enabled, transport, descriptor, trackLastMessage, autoPatchCache, queryClient]);
+
+  // 2) WebSocket 传输生命周期
+  useEffect(() => {
+    if (!enabled || transport !== 'ws') return;
+    const room = parseV2Subscription(descriptor);
+    if (!room) return;
 
     _hookRefcount += 1;
     _cancelIdleDisconnect();
@@ -613,35 +659,10 @@ export function useRealtimeV2<T = Record<string, unknown>>(
         _scheduleIdleDisconnect();
       }
     };
-  }, [enabled, transport]);
+  }, [enabled, transport, descriptor]);
 
-  // WebSocket 房间订阅与事件消费
-  useEffect(() => {
-    if (!enabled || transport !== 'ws') return;
-    const room = parseV2Subscription(descriptor);
-    if (!room) return;
-
-    _subscribeRoom(room);
-
-    const handler = (rawMsg: RealtimeV2Message<unknown>) => {
-      if (autoPatchCache) {
-        applyRealtimeDeltaPatch(queryClient, rawMsg);
-      }
-      const typed = rawMsg as RealtimeV2Message<T>;
-      if (trackLastMessage) {
-        setLastMessage(typed);
-      }
-      callbacksRef.current.onMessage?.(typed);
-    };
-    _addRoomListener(room, handler);
-
-    return () => {
-      _removeRoomListener(room, handler);
-      _unsubscribeRoom(room);
-    };
-  }, [enabled, transport, descriptor, trackLastMessage, autoPatchCache, queryClient]);
-
-  // 代理兼容备选 SSE 传输（EventSource）
+  // 3) 代理兼容备选 SSE 传输（EventSource）：走默认 message 事件全量接收任意 type，
+  //    并登记到 _activeSseClosers 以接受 disconnectRealtimeV2() / disconnect() 强制关闭（R4）。
   useEffect(() => {
     if (!enabled || transport !== 'sse') return;
     const room = parseV2Subscription(descriptor);
@@ -650,9 +671,20 @@ export function useRealtimeV2<T = Record<string, unknown>>(
     // eslint-disable-next-line react-hooks/set-state-in-effect -- 标记 SSE 连接中
     setConnectionStatus('connecting');
     const es = new EventSource(v2EventsStreamUrl([room]), { withCredentials: true });
+    let closed = false;
+
+    const closeSse = () => {
+      if (closed) return;
+      closed = true;
+      _activeSseClosers.delete(closeSse);
+      es.close();
+      setConnectionStatus('disconnected');
+      callbacksRef.current.onDisconnect?.();
+    };
+    _activeSseClosers.add(closeSse);
 
     const onEventPayload = (ev: MessageEvent) => {
-      if (typeof ev.data !== 'string') return;
+      if (closed || typeof ev.data !== 'string') return;
       let parsed: unknown;
       try {
         parsed = JSON.parse(ev.data);
@@ -660,6 +692,7 @@ export function useRealtimeV2<T = Record<string, unknown>>(
         return;
       }
       if (!isPlainRecord(parsed) || typeof parsed.type !== 'string') return;
+      if (parsed.type === 'HELLO') return;
       const msg: RealtimeV2Message<unknown> = {
         type: parsed.type,
         room: typeof parsed.room === 'string' ? parsed.room : room,
@@ -678,27 +711,17 @@ export function useRealtimeV2<T = Record<string, unknown>>(
     };
 
     es.onopen = () => {
+      if (closed) return;
       setConnectionStatus('connected');
       callbacksRef.current.onConnect?.();
     };
     es.onerror = () => {
+      if (closed) return;
       setConnectionStatus('error');
     };
     es.onmessage = onEventPayload;
 
-    const knownEvents = Object.values(SOCKET_MESSAGE_TYPES);
-    for (const eventName of knownEvents) {
-      es.addEventListener(eventName, onEventPayload as EventListener);
-    }
-
-    return () => {
-      for (const eventName of knownEvents) {
-        es.removeEventListener(eventName, onEventPayload as EventListener);
-      }
-      es.close();
-      setConnectionStatus('disconnected');
-      callbacksRef.current.onDisconnect?.();
-    };
+    return closeSse;
   }, [enabled, transport, descriptor, trackLastMessage, autoPatchCache, queryClient]);
 
   return {
@@ -709,6 +732,7 @@ export function useRealtimeV2<T = Record<string, unknown>>(
     reconnectAttempt,
     connect: () => {
       if (transport === 'ws') {
+        _ensureOnlineListener();
         _openWebSocket();
       }
     },
