@@ -59,7 +59,7 @@ export type {
   Project, ProjectSummary, ProjectDetail, RecentProjectRun,
   InventoryModel, InventorySummary, ProjectModelCoverage,
   ProjectCreateInput, ProjectMapPreview, ProjectMapConflict,
-  ScriptEntry,
+  ScriptEntry, ToolPackageVersion, ToolPackageFamily,
   PipelineStep, PipelinePhase, PipelinePatrol, PipelineDef,
   JobStatus, StepTrace, JobArtifactEntry,
   ResourcePool, ResourcePoolLoad, ResourcePoolCreatePayload,

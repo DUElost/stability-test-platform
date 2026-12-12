@@ -1984,6 +1984,25 @@ export interface ScriptTags {
   platforms: string[];
 }
 
+/** ADR-0051 只读外置依赖包单版本条目（来源：tool_manifest.json kind=tool）。 */
+export interface ToolPackageVersion {
+  version: string;
+  artifact?: string | null;
+  package_sha256?: string | null;
+  script?: string | null;
+  python?: string | null;
+  retired: boolean;
+}
+
+/** ADR-0051 只读外置依赖包族摘要（B20 W3-U4）。 */
+export interface ToolPackageFamily {
+  name: string;
+  kind: string;
+  latest_version?: string | null;
+  active_version_count: number;
+  versions: ToolPackageVersion[];
+}
+
 export interface ScriptEntry {
   id: number;
   name: string;
