@@ -1329,7 +1329,7 @@ export function HostDetailDrawer({
               {capError ? (
                 <div
                   data-testid="host-cap-error"
-                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive-text"
                 >
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span className="break-words">{capError}</span>
