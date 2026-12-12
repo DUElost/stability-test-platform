@@ -266,45 +266,64 @@ def _pool_env_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-#: 共享 `_pool_capacity_kwargs()` 的引擎数（sync + async，同源容量）。ADR-0047 D1 的
-#: 不变量按这个数乘：每加一个引擎就多一份池，预算校验与门禁都必须跟着走。
+#: 处于过渡期的双引擎数（async 主池 + sync 过渡池，ADR-0074 D2 第一阶段）。
+#: 第二阶段清零存量同步 DB 调用面并退役运行期 sync 引擎后，本常量降至 1。
 DB_POOL_ENGINES = 2
 
 
-def _pool_capacity_kwargs() -> Dict[str, object]:
-    """同步/异步引擎共用的池容量参数（同源 env 驱动，默认 20 / 20 / 1800 / 2s）.
-
-    ADR-0047 v1.1（2026-09-23 裁决）：
-    - 默认容量从 30/60 收到 **20/20**——两侧合计 80，落在 PG 可用槽
-      （`max_connections − superuser_reserved − reserved`）以内；
-    - `pool_timeout` 显式设 **2s**（此前是 SQLAlchemy 默认 30s）：排队到 2s 就快失败，
-      调用方拿到 503 + `Retry-After`（`DB_OVERLOADED`）而不是等 30s 的「假卡顿」。
-    预算是否成立不靠默认值保证：启动期由 `tools/dev/check_db_pool_budget.py` 硬校验。
-    """
+def _async_pool_capacity_kwargs() -> Dict[str, object]:
+    """异步主池（``asyncpg``）容量参数（默认 20 + 10 = 30 / 1800s / 2s，ADR-0074 D2）。"""
     return {
         "pool_size": _pool_env_int("STP_DB_POOL_SIZE", 20),
-        "max_overflow": _pool_env_int("STP_DB_MAX_OVERFLOW", 20),
+        "max_overflow": _pool_env_int("STP_DB_MAX_OVERFLOW", 10),
+        "pool_recycle": _pool_env_int("STP_DB_POOL_RECYCLE", 1800),
+        "pool_timeout": _pool_env_int("STP_DB_POOL_TIMEOUT", 2),
+    }
+
+
+def _sync_pool_capacity_kwargs() -> Dict[str, object]:
+    """过渡同步池（``psycopg``）容量参数（默认 5 + 5 = 10 / 1800s / 2s，ADR-0074 D2）。
+
+    过渡期同步池与异步主池独立定容，立即将单实例总连接预算从 80 降至 40；
+    若生产现网尚未完成存量同步调用迁移，可通过 ``STP_DB_SYNC_POOL_SIZE`` /
+    ``STP_DB_SYNC_MAX_OVERFLOW`` 按实测峰值显式放宽（仍受 ``check_db_pool_budget.py`` 硬约束）。
+    """
+    return {
+        "pool_size": _pool_env_int("STP_DB_SYNC_POOL_SIZE", 5),
+        "max_overflow": _pool_env_int("STP_DB_SYNC_MAX_OVERFLOW", 5),
         "pool_recycle": _pool_env_int("STP_DB_POOL_RECYCLE", 1800),
         "pool_timeout": _pool_env_int("STP_DB_POOL_TIMEOUT", 2),
     }
 
 
 def pool_capacity() -> Dict[str, int]:
-    """池容量的**单一读数口**（ADR-0047 D1）：每引擎上限与应用侧总上限。
+    """池容量的**单一读数口**（ADR-0047 D1 / ADR-0074 D2）：分引擎上限与应用侧总上限。
 
-    门禁（`tools/dev/check_db_pool_budget.py`）与测试都从这里取数，避免「校验器自己
-    另算一份」——两份算术就是下一次口径漂移的种子。env 非法值仍按 `_pool_env_int`
-    回退默认（回退后若仍超出预算，门禁负责拒绝启动）。
+    门禁（``tools/dev/check_db_pool_budget.py``）与测试都从这里取数，避免「校验器自己
+    另算一份」——两份算术就是下一次口径漂移的种子。非对称拆分后默认：
+    ``async = 20 + 10 = 30``，``sync = 5 + 5 = 10``，``app_total = 40``。
     """
-    kwargs = _pool_capacity_kwargs()
-    per_engine = int(kwargs["pool_size"]) + int(kwargs["max_overflow"])
+    async_kwargs = _async_pool_capacity_kwargs()
+    sync_kwargs = _sync_pool_capacity_kwargs()
+    async_pool_size = int(async_kwargs["pool_size"])
+    async_max_overflow = int(async_kwargs["max_overflow"])
+    async_max = async_pool_size + async_max_overflow
+    sync_pool_size = int(sync_kwargs["pool_size"])
+    sync_max_overflow = int(sync_kwargs["max_overflow"])
+    sync_max = sync_pool_size + sync_max_overflow
     return {
-        "pool_size": int(kwargs["pool_size"]),
-        "max_overflow": int(kwargs["max_overflow"]),
-        "pool_timeout": int(kwargs["pool_timeout"]),
-        "per_engine": per_engine,
+        "pool_size": async_pool_size,
+        "max_overflow": async_max_overflow,
+        "pool_timeout": int(async_kwargs["pool_timeout"]),
+        "async_pool_size": async_pool_size,
+        "async_max_overflow": async_max_overflow,
+        "async_max": async_max,
+        "sync_pool_size": sync_pool_size,
+        "sync_max_overflow": sync_max_overflow,
+        "sync_max": sync_max,
+        "per_engine": async_max,
         "engines": DB_POOL_ENGINES,
-        "app_total": per_engine * DB_POOL_ENGINES,
+        "app_total": async_max + sync_max,
     }
 
 
@@ -326,26 +345,18 @@ def get_async_engine_kwargs(database_url: str) -> Dict[str, object]:
         return {}
     return {
         "pool_pre_ping": True,
-        **_pool_capacity_kwargs(),
+        **_async_pool_capacity_kwargs(),
         # asyncpg 的 application_name 走 server_settings（不是顶层参数）
         "connect_args": {"server_settings": {"application_name": db_application_name()}},
     }
 
 
 def get_sync_engine_kwargs(database_url: str) -> Dict[str, object]:
-    """同步引擎 kwargs（#1516）。
-
-    同步池原先只设 ``pool_pre_ping``，容量回退 SQLAlchemy ``QueuePool`` 默认
-    ``5 + 10 = 15``；而共享该池的是 12 个 APScheduler 周期任务、SAQ 默认并发 10
-    与 84 处 ``SessionLocal()`` 调用点。触顶后经
-    ``leader_election`` 的 fail-closed 设计会连锁跳过全部 singleton 调度
-    （Recycler / Reconciler / Watchdog），作业卡在 RUNNING/UNKNOWN 无自愈出口。
-    异步池独立，带宽裕救不了同步侧，故两侧同源 env 驱动、默认同值。
-    """
+    """过渡同步引擎 kwargs（ADR-0074 D2 第一阶段：独立小池默认 5 + 5 = 10）。"""
     kwargs: Dict[str, object] = {"future": True}
     if not is_sqlite_url(database_url):
         kwargs["pool_pre_ping"] = True
-        kwargs.update(_pool_capacity_kwargs())
+        kwargs.update(_sync_pool_capacity_kwargs())
         # psycopg / psycopg2 都直接吃 libpq 的 application_name（#2632）
         kwargs["connect_args"] = {"application_name": db_application_name()}
     return kwargs
