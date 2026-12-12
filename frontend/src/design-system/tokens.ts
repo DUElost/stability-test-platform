@@ -193,11 +193,13 @@ export const KPI_TONE = {
 
 export type KpiTone = keyof typeof KPI_TONE;
 
-/** 图表区块标题 */
+/** 图表区块标题与悬浮 Tooltip 容器 */
 export const CHART_SECTION = {
   title: 'text-lg font-semibold text-foreground',
   subtitle: 'text-sm font-medium text-foreground',
   icon: 'text-muted-foreground',
+  tooltip:
+    'surface-popover border border-border bg-popover text-popover-foreground p-2.5 text-xs tabular-nums',
 } as const;
 
 /** 横幅提示（Watcher 阈值、派发门禁 stale 等） */

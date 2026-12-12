@@ -5,6 +5,7 @@ import { buildRiskSeries, type RiskSeriesPoint } from './riskBuckets';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShieldAlert } from 'lucide-react';
+import { CHART_SECTION } from '@/design-system/tokens';
 import type { RiskDistribution } from '@/utils/api/types';
 
 interface RiskDistributionChartProps {
@@ -92,7 +93,7 @@ export function RiskDistributionChart({ data, isLoading }: RiskDistributionChart
                     const d = payload[0].payload as RiskSeriesPoint;
                     const pct = ((d.value / total) * 100).toFixed(1);
                     return (
-                      <div className="bg-popover border border-border rounded-lg p-2 shadow-md">
+                      <div className={CHART_SECTION.tooltip}>
                         <div className="flex items-center gap-2 mb-1">
                           <div
                             className="w-2 h-2 rounded-full"

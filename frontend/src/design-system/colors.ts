@@ -57,26 +57,28 @@ export const ENTITY_STATUS_COLORS = {
 } as const;
 
 /**
- * 图表色板
- * 用于 Recharts 等数据可视化库
+ * 图表色板（Recharts 等数据可视化库消费）
+ *
+ * 使用 `hsl(var(--*))` 语义变量：SVG `stroke`/`fill`/`stopColor` 与 HTML Tooltip 色点
+ * 均原生解析 CSS 变量，切换 4 套视觉主题或浅/深模式时图表配色自动同步，无需重绘或分支。
  */
 export const CHART_COLORS = {
-  primary: 'hsl(217, 91%, 60%)',           // --primary
-  success: 'hsl(142, 71%, 45%)',           // --success
-  warning: 'hsl(38, 92%, 50%)',            // --warning
-  error: 'hsl(0, 84.2%, 60.2%)',           // --destructive
-  info: 'hsl(199, 89%, 48%)',              // --info
-  muted: 'hsl(215.4, 16.3%, 46.9%)',       // --muted-foreground
+  primary: 'hsl(var(--primary))',
+  success: 'hsl(var(--success))',
+  warning: 'hsl(var(--warning))',
+  error: 'hsl(var(--destructive))',
+  info: 'hsl(var(--info))',
+  muted: 'hsl(var(--muted-foreground))',
 
-  // 渐变色板（用于多系列图表）；第 6 色保留 —— 原由 DeviceMetricsChart 直取 palette[5]，
+  // 多系列色板（前 5 位跟随当前主题语义色）；第 6 色保留 —— 原由 DeviceMetricsChart 直取 palette[5]，
   // 该幽灵图表已随 #734 删除，色位暂不回收以免既有图表配色漂移
   palette: [
-    'hsl(217, 91%, 60%)',   // 蓝
-    'hsl(142, 71%, 45%)',   // 绿
-    'hsl(38, 92%, 50%)',    // 橙
-    'hsl(0, 84.2%, 60.2%)', // 红
-    'hsl(199, 89%, 48%)',   // 青
-    'hsl(271, 81%, 56%)',   // 紫
+    'hsl(var(--primary))',
+    'hsl(var(--success))',
+    'hsl(var(--warning))',
+    'hsl(var(--destructive))',
+    'hsl(var(--info))',
+    'hsl(271, 81%, 56%)',
   ],
 } as const;
 

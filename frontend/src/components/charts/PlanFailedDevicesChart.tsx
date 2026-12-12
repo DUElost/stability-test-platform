@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShieldAlert } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 import type { PlanFailedDevicesItem } from '@/utils/api/types';
 import { buildFailedDeviceRows } from './failedDeviceRows';
 
@@ -66,7 +67,7 @@ export function PlanFailedDevicesChart({ data, isLoading }: PlanFailedDevicesCha
                     if (active && payload && payload.length) {
                       const item = payload[0]?.payload as PlanFailedDevicesItem & { label: string };
                       return (
-                        <div className="bg-popover border border-border rounded-lg p-2 shadow-md text-xs">
+                        <div className={CHART_SECTION.tooltip}>
                           <div className="text-muted-foreground mb-1">{item.plan_name}</div>
                           <div className="flex items-center gap-2">
                             <span className="text-muted-foreground">失败设备数:</span>

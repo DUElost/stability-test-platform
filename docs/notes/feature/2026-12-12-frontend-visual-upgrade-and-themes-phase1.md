@@ -12,8 +12,9 @@ Class: feature
    - `frontend/src/index.css`：定义 4 套主题 × 浅/深 = 8 组语义色板与几何/阴影变量（`--canvas`、`--radius-card`/`--radius-xl`、`--radius-badge`、`--shadow-card`、`--shadow-popover`、`--kpi-accent-height`、`--badge-bg-alpha`/`--badge-border-alpha`、统一 HSL 侧栏色阶与 `--sidebar-active-*`）；并补齐 `--success-text`、`--warning-text`、`--info-text` 三个 WCAG AA 语义文字令牌（与既有的 `#2027` `--destructive-text` 对齐）。
    - `frontend/src/components/ui/ThemeToggle.tsx`：升级为 Radix `DropdownMenu` 外观面板（上半区浅/深/跟随系统单选，下半区 4 套主题色样选择）；复用既有挂载点，零修改 `AppShell.tsx`（与在飞 PR `#4462` 零冲突）且不触碰冻结页 `SettingsPage.tsx`。
 2. **全站状态徽标降噪与语义色彩统一**：
-   - `frontend/src/components/ui/badge.tsx`：将实心高饱和状态块升级为「浅语义微底 + 1px 语义描边 + AA 语义文字」；`frontend/src/design-system/colors.ts` 消除 `FINISHING_BADGE_COLORS` 中的 `sky-100/sky-950` 调色板硬编码，`STATUS_TEXT_COLORS`、`ALERT_BOX`、`STATUS_CHIP`、`KPI_TONE` 等统一消费 AA 语义文字令牌。
+   - `frontend/src/components/ui/badge.tsx`：将实心高饱和状态块升级为「浅语义微底 + 1px 语义描边 + AA 语义文字」；`frontend/src/design-system/colors.ts` 消除 `FINISHING_BADGE_COLORS` 中的 `sky-100/sky-950` 调色板硬编码，`CHART_COLORS` 升级为 `hsl(var(--*))` 语义变量使全站 Recharts 图表随 4 主题与浅/深模式自动同步，10 个图表 Tooltip 统一消费 `CHART_SECTION.tooltip`；`STATUS_TEXT_COLORS`、`ALERT_BOX`、`STATUS_CHIP`、`KPI_TONE` 等统一消费 AA 语义文字令牌。
    - `frontend/src/design-system/contrast.test.ts`：扩展为 4 主题 × 浅/深 = 8 组色板矩阵共 156 条 WCAG AA（≥ 4.5:1）机械断言，防止后续改色退化。
+   - `tools/dev/ui_review_probe.mjs`：向后兼容新增 `--themes` / `--modes` 参数（支持 `--themes all --modes light,dark` 一键 4 主题 × 双模式矩阵截屏与零溢出/高度对齐巡检，并验证 `ThemeToggle` 实机切换）。
 3. **公共原语统一与 5 处现存视觉/交互缺陷顺带修复**：
    - `frontend/src/layouts/Sidebar.tsx`：修复桌面折叠态 `navLinkClass(isActive)` 漏传 `collapsed` 导致的图标左偏错位，补齐清晰的左侧激活指示条与主色微底；
    - `frontend/src/components/dashboard/DashboardStatCard.tsx` 与 `frontend/src/pages/Dashboard.tsx`：修复在跑任务 KPI 卡「蓝底槽 + 橙图标」撞色、不可点击卡片误显 hover 态及可点击卡片缺少 `focus-visible` 焦点环的问题，并支持 `cockpit` 主题顶部细色带；
