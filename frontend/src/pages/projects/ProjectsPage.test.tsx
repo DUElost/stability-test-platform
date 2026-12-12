@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { ConfirmProvider } from '@/hooks/useConfirm';
 import ProjectsPage from './ProjectsPage';
 
@@ -60,6 +60,11 @@ vi.mock('@/utils/api', () => ({
   }),
 }));
 
+function LocationSearchProbe() {
+  const location = useLocation();
+  return <span data-testid="location-search">{location.search}</span>;
+}
+
 function makeProject(overrides: Record<string, unknown> = {}) {
   return {
     project_key: 'HONOR-CAMERA',
@@ -99,22 +104,23 @@ const emptySummary = {
   unassigned_devices: 0,
 };
 
-function renderPage() {
+function renderPage(initialEntry = '/projects') {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
       <ConfirmProvider>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <ProjectsPage />
+          <LocationSearchProbe />
         </MemoryRouter>
       </ConfirmProvider>
     </QueryClientProvider>,
   );
 }
 
-describe('ProjectsPage', () => {
+describe('ProjectsPage (B20 W3-U2 2-tab 项目管理)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.authRole = 'admin';
@@ -138,7 +144,8 @@ describe('ProjectsPage', () => {
     ]);
   });
 
-  it('renders project cards with facet badges and counts', async () => {
+  it('renders project cards with facet badges, 2 tabs, and quick launch button', async () => {
+    const user = userEvent.setup();
     renderPage();
 
     expect(await screen.findByText('荣耀相机')).toBeInTheDocument();
@@ -149,11 +156,37 @@ describe('ProjectsPage', () => {
     expect(within(cardA as HTMLElement).getByText('3')).toBeInTheDocument();
     expect(within(cardA as HTMLElement).getByText('台设备')).toBeInTheDocument();
     expect(screen.getByText('ODM 平板')).toBeInTheDocument();
-    expect(screen.queryByText('HONOR-MLD')).not.toBeInTheDocument();
-    expect(screen.queryByText('Legacy')).not.toBeInTheDocument();
-    expect(await screen.findByText('2')).toBeInTheDocument();
     expect(screen.getByTestId('kpi-strip')).toBeInTheDocument();
     expect(screen.getByTestId('project-avatar-HONOR-CAMERA')).toHaveTextContent('荣');
+    // Default tab is projects; models panel is hidden until switched
+    expect(screen.getByTestId('projects-list-panel')).toBeInTheDocument();
+    expect(screen.queryByTestId('projects-models-panel')).not.toBeInTheDocument();
+
+    // Quick launch navigates directly to plan-execute without triggering card detail nav
+    await user.click(screen.getByTestId('project-quick-launch-HONOR-CAMERA'));
+    expect(mocks.navigate).toHaveBeenCalledWith(
+      '/execution/plan-execute?project=HONOR-CAMERA',
+    );
+  });
+
+  it('switches between 项目列表 and 机型归属管理 tabs and persists ?tab=models in URL', async () => {
+    const user = userEvent.setup();
+    mocks.inventorySummary.mockResolvedValue({
+      ...emptySummary,
+      unassigned_devices: 5,
+    });
+    renderPage();
+
+    await screen.findByText('荣耀相机');
+    await user.click(screen.getByTestId('projects-tab-models'));
+
+    expect(await screen.findByTestId('projects-models-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('location-search')).toHaveTextContent('?tab=models');
+    expect(screen.queryByTestId('projects-list-panel')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('projects-tab-list'));
+    expect(await screen.findByTestId('projects-list-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('location-search')).toHaveTextContent('');
   });
 
   it('filters cards by facet selection', async () => {
@@ -176,9 +209,8 @@ describe('ProjectsPage', () => {
     await screen.findByText('荣耀相机');
     await user.click(screen.getByText('荣耀相机').closest('[data-testid="project-card"]')!);
 
-    // P2-11：抽屉删除——卡片直接跳详情页
     expect(mocks.navigate).toHaveBeenCalledWith('/projects/HONOR-CAMERA', {
-      state: { from: '/' },
+      state: { from: '/projects' },
     });
     expect(screen.queryByTestId('project-detail-sheet')).not.toBeInTheDocument();
   });
@@ -188,7 +220,6 @@ describe('ProjectsPage', () => {
     renderPage();
 
     expect(await screen.findByText('暂无项目')).toBeInTheDocument();
-    expect(screen.getByTestId('inventory-models')).toBeInTheDocument();
     expect(screen.getByTestId('create-project-open')).toBeInTheDocument();
   });
 
@@ -203,7 +234,7 @@ describe('ProjectsPage', () => {
     expect(await screen.findByText('没有匹配的项目')).toBeInTheDocument();
   });
 
-  it('shows fleet mapping as unmapped until a user project is attached', async () => {
+  it('shows fleet mapping as unmapped on 机型归属管理 tab until a user project is attached', async () => {
     mocks.inventoryModels.mockResolvedValue([
       makeInventoryRow({ model: 'MLD_LX2', device_count: 260 }),
       makeInventoryRow({
@@ -214,11 +245,11 @@ describe('ProjectsPage', () => {
       }),
     ]);
 
-    renderPage();
+    renderPage('/projects?tab=models');
 
     expect(await screen.findByText('MLD_LX2')).toBeInTheDocument();
     expect(screen.getByTestId('mapping-pending')).toHaveTextContent('未映射');
-    expect(screen.getAllByText('HONOR-CAMERA').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('HONOR-CAMERA')).toBeInTheDocument();
     expect(screen.queryByText('待手动填写')).not.toBeInTheDocument();
     expect(screen.queryByText('系统回填标签（非正式编组）')).not.toBeInTheDocument();
   });
@@ -235,7 +266,7 @@ describe('ProjectsPage', () => {
       }),
     ]);
 
-    renderPage();
+    renderPage('/projects?tab=models');
     expect(await screen.findByText('MLD_LX2')).toBeInTheDocument();
 
     await user.click(screen.getByTestId('inventory-unmapped-only'));
@@ -252,7 +283,6 @@ describe('ProjectsPage', () => {
     await user.click(await screen.findByTestId('create-project-open'));
     await user.type(screen.getByTestId('create-project-key'), 'HONOR-CAMERA');
     await user.type(screen.getByTestId('create-project-name'), '荣耀相机');
-    // ADR-0029 D12：customer 字典下拉建议（datalist 里出现字典项）
     const customerInput = screen.getByTestId('create-project-customer');
     expect(customerInput).toHaveAttribute('list', 'create-project-customer-options');
     await waitFor(() => {
@@ -273,7 +303,7 @@ describe('ProjectsPage', () => {
     });
   });
 
-  it('previews and applies model mapping', async () => {
+  it('previews and applies model mapping on models tab', async () => {
     const user = userEvent.setup();
     mocks.inventoryModels.mockResolvedValue([makeInventoryRow()]);
     mocks.mapPreview.mockResolvedValue({
@@ -293,13 +323,12 @@ describe('ProjectsPage', () => {
       unknown_models: [],
     });
 
-    renderPage();
+    renderPage('/projects?tab=models');
     expect(await screen.findByText('MLD_LX2')).toBeInTheDocument();
     await user.click(screen.getByTestId('inventory-model-check'));
     await user.click(screen.getByTestId('map-models-open'));
     await user.click(screen.getByTestId('map-preview-btn'));
     expect(await screen.findByTestId('map-preview')).toHaveTextContent('将归入 2 台');
-    // #376：SEED/LEGACY 直迁不进冲突列表的醒目提示（will_assign>0 即显示）
     expect(screen.getByTestId('map-preview')).toHaveTextContent('不视为冲突');
     await user.click(screen.getByTestId('map-apply-btn'));
     await waitFor(() => {
@@ -319,7 +348,7 @@ describe('ProjectsPage', () => {
       unknown_models: ['GHOST_MODEL'],
     });
 
-    renderPage();
+    renderPage('/projects?tab=models');
     expect(await screen.findByText('MLD_LX2')).toBeInTheDocument();
     await user.click(screen.getByTestId('inventory-model-check'));
     await user.click(screen.getByTestId('map-models-open'));
@@ -336,16 +365,18 @@ describe('ProjectsPage', () => {
       models: ['MLD_LX2'],
       will_assign: 1,
       already_in_target: 0,
-      conflicts: [{
-        device_id: 9,
-        serial: 's-conflict',
-        model: 'MLD_LX2',
-        from_project_key: 'ODM-TABLET',
-      }],
+      conflicts: [
+        {
+          device_id: 9,
+          serial: 's-conflict',
+          model: 'MLD_LX2',
+          from_project_key: 'ODM-TABLET',
+        },
+      ],
       unknown_models: [],
     });
 
-    renderPage();
+    renderPage('/projects?tab=models');
     expect(await screen.findByText('MLD_LX2')).toBeInTheDocument();
     await user.click(screen.getByTestId('inventory-model-check'));
     await user.click(screen.getByTestId('map-models-open'));
@@ -357,13 +388,13 @@ describe('ProjectsPage', () => {
 
   it('hides admin actions for non-admin users', async () => {
     mocks.authRole = 'user';
-    renderPage();
-    expect(await screen.findByText('荣耀相机')).toBeInTheDocument();
+    renderPage('/projects?tab=models');
+    expect(await screen.findByTestId('inventory-section')).toBeInTheDocument();
     expect(screen.queryByTestId('create-project-open')).not.toBeInTheDocument();
     expect(screen.queryByTestId('map-models-open')).not.toBeInTheDocument();
   });
 
-  it('renders seed queue and promotes on confirm', async () => {
+  it('renders seed queue on models tab and promotes on confirm', async () => {
     const user = userEvent.setup();
     mocks.listSeed.mockResolvedValue([
       {
@@ -393,13 +424,11 @@ describe('ProjectsPage', () => {
       device_count: 20,
       running_run_count: 0,
     });
-    renderPage();
+    renderPage('/projects?tab=models');
     expect(await screen.findByTestId('seed-queue')).toBeInTheDocument();
     expect(screen.getByText('荣耀 ELA')).toBeInTheDocument();
     expect(screen.getByText('20 台设备')).toBeInTheDocument();
-    // LEGACY 是兜底标签，不提供转正按钮
     expect(screen.queryByTestId('seed-promote-LEGACY')).not.toBeInTheDocument();
-    // #644 P2-7：SEED 卡片提供「放弃」（显式退场）
     expect(screen.getByTestId('seed-abandon-HONOR-ELA')).toBeInTheDocument();
     expect(screen.getByTestId('seed-abandon-LEGACY')).toBeInTheDocument();
 
@@ -423,7 +452,7 @@ describe('ProjectsPage', () => {
       },
     ]);
 
-    renderPage();
+    renderPage('/projects?tab=models');
     await screen.findByTestId('seed-queue');
     await user.click(screen.getByTestId('seed-promote-HONOR-ELA'));
     await user.click(await screen.findByRole('button', { name: '取消' }));
@@ -453,7 +482,7 @@ describe('ProjectsPage', () => {
       running_run_count: 0,
     });
 
-    renderPage();
+    renderPage('/projects?tab=models');
     await screen.findByTestId('seed-queue');
     await user.click(screen.getByTestId('seed-abandon-HONOR-ELA'));
     await user.click(await screen.findByRole('button', { name: '确认放弃' }));
@@ -461,7 +490,6 @@ describe('ProjectsPage', () => {
     await waitFor(() => expect(mocks.archiveSeed).toHaveBeenCalledWith('HONOR-ELA'));
     await waitFor(() => expect(mocks.toast.success).toHaveBeenCalled());
   });
-});
 
   it('maps product rules through the dialog (ADR-0029 v2.7)', async () => {
     const user = userEvent.setup();
@@ -477,7 +505,7 @@ describe('ProjectsPage', () => {
     mocks.mapPreview.mockResolvedValue(previewResult);
     mocks.mapApply.mockResolvedValue(previewResult);
 
-    renderPage();
+    renderPage('/projects?tab=models');
     await user.click(await screen.findByTestId('map-models-open'));
     await user.click(screen.getByTestId('map-match-type-product'));
     await user.type(screen.getByTestId('map-product-input'), 'MLD-LX3-Movi');
@@ -485,13 +513,20 @@ describe('ProjectsPage', () => {
     expect(await screen.findByTestId('map-preview')).toBeInTheDocument();
     await waitFor(() => {
       expect(mocks.mapPreview).toHaveBeenCalledWith(
-        'HONOR-CAMERA', ['MLD-LX3-Movi'], false, 'PRODUCT',
+        'HONOR-CAMERA',
+        ['MLD-LX3-Movi'],
+        false,
+        'PRODUCT',
       );
     });
     await user.click(screen.getByTestId('map-apply-btn'));
     await waitFor(() => {
       expect(mocks.mapApply).toHaveBeenCalledWith(
-        'HONOR-CAMERA', ['MLD-LX3-Movi'], false, 'PRODUCT',
+        'HONOR-CAMERA',
+        ['MLD-LX3-Movi'],
+        false,
+        'PRODUCT',
       );
     });
   });
+});
