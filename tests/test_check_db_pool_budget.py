@@ -271,3 +271,46 @@ def test_env_file_pool_keys_change_the_verdict(tmp_path, monkeypatch, _clean_bud
     ok, line = mod.evaluate(capacity=capacity, instances=1, reserve=8, available=97)
     assert ok is False and "FAIL" in line
     assert mod.config_source(injected) == "env-file"
+
+
+def test_evaluate_accepts_asymmetric_v2_defaults():
+    """ADR-0074 D2 第一阶段：async 30 + sync 10 = 40，单实例余量 57，双实例 80+8≤97 可成立。"""
+    mod = _load_module()
+    cap = {
+        "async_max": 30,
+        "sync_max": 10,
+        "per_engine": 30,
+        "engines": 2,
+        "app_total": 40,
+    }
+    ok1, line1 = mod.evaluate(capacity=cap, instances=1, reserve=8, available=97)
+    assert ok1 is True
+    assert "async 30 + sync 10" in line1
+    assert "headroom=57" in line1
+
+    ok2, line2 = mod.evaluate(capacity=cap, instances=2, reserve=8, available=97)
+    assert ok2 is True
+    assert "budget=80" in line2
+
+
+def test_env_file_sync_pool_keys_change_the_verdict(tmp_path, monkeypatch, _clean_budget_env):
+    """非对称同步池键同样由 `--env-file` 注入并参与 fail-closed 判定。"""
+    mod = _load_module()
+    env_file = tmp_path / "env.backend"
+    env_file.write_text(
+        "DATABASE_URL=postgresql://u:p@127.0.0.1:5432/stp\n"
+        "STP_DB_SYNC_POOL_SIZE=40\n"
+        "STP_DB_SYNC_MAX_OVERFLOW=30\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@127.0.0.1:5432/stp")
+
+    injected = mod.apply_env_file_config(str(env_file))
+    assert set(injected) == {"STP_DB_SYNC_POOL_SIZE", "STP_DB_SYNC_MAX_OVERFLOW"}
+    capacity = mod._pool_capacity()
+    assert capacity["async_max"] == 30
+    assert capacity["sync_max"] == 70
+    assert capacity["app_total"] == 100
+
+    ok, line = mod.evaluate(capacity=capacity, instances=1, reserve=8, available=97)
+    assert ok is False and "STP_DB_SYNC_POOL_SIZE" in line
