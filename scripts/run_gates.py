@@ -159,6 +159,13 @@ GATES = {
         ROOT,
         None,
     ),
+    # ADR-0078 D1：FastAPI OpenAPI 3.1 唯一契约与 openapi-typescript 自动生成零漂移守卫。
+    "openapi-drift": (
+        f"{PY} tools/dev/export_openapi.py --self-test && "
+        f"{PY} tools/dev/export_openapi.py --check --require-live --require-ts",
+        ROOT,
+        None,
+    ),
     # ADR-0033 Phase B（#3075）：tool_manifest 唯一事实源的 schema lint +
     # append-only（退役仅 retired 单向翻转；artifact 布局=C4；契约字段禁混装=C5）。
     # ADR-0051 Phase 2a：平台脚本版本目录 ⇄ 包登记的等价检查并入本门禁（重建 sha ==
@@ -371,7 +378,7 @@ PROFILES = {
         "ruff", "eslint", "tsc", "knip", "compileall", "layering", "orphan-models",
         "gov-surface", "ai-work", "god-files", "inner-imports",
         "tool-contract-fixture", "tool-manifest", "transitions", "proto-drift",
-        "sync-db-ratchet",
+        "sync-db-ratchet", "openapi-drift",
     ],
     "check:pr": [
         "schema-at-head", "env-inventory",
@@ -381,7 +388,7 @@ PROFILES = {
         "alembic-immutability", "invariant-diff",
         "gov-surface", "ip-leak", "prom-alerts", "agent-tests-collect", "agent-tests",
         "pr-migrate", "god-files", "inner-imports", "transitions", "proto-drift",
-        "sync-db-ratchet",
+        "sync-db-ratchet", "openapi-drift",
     ],
     # 治理面专项：结构门禁 + skill 用量探针 + Harness 摄取矩阵（手跑，分钟级）
     "check:gov": ["gov-surface", "gov-skills", "harness-ingest"],
