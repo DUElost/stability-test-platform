@@ -127,8 +127,8 @@ interface StagePart {
 
 /** 逐段着色（仅 `tone` 存在时套用；否则继承行状态色）。 */
 const PART_TONE: Record<'ok' | 'warn' | 'muted', string> = {
-  ok: 'text-success',
-  warn: 'text-warning',
+  ok: 'text-success-text',
+  warn: 'text-warning-text',
   muted: 'text-muted-foreground/70',
 };
 
@@ -286,7 +286,7 @@ function PartitionRow({ partition }: { partition: DedupPartition }) {
       <span className={cn('w-12 shrink-0 font-mono uppercase', TEXT.subtitle)}>
         {partition.platform}
       </span>
-      <span className={delivery ? 'text-warning' : 'text-muted-foreground/70'}>
+      <span className={delivery ? 'text-warning-text' : 'text-muted-foreground/70'}>
         {delivery ? '先去重' : '现行'}
       </span>
       {delivery ? (
@@ -299,10 +299,10 @@ function PartitionRow({ partition }: { partition: DedupPartition }) {
           <span>{'设备 ' + delivery.machines}</span>
           <span title="已校验 / 已选代表">{'代表 ' + delivery.representatives.published + '/' + delivery.representatives.selected}</span>
           {delivery.representatives.pending > 0 && (
-            <span className="text-warning">{'重试中 ' + delivery.representatives.pending}</span>
+            <span className="text-warning-text">{'重试中 ' + delivery.representatives.pending}</span>
           )}
           {delivery.gaps.length > 0 && (
-            <span className="text-destructive" data-testid={`partition-${partition.platform}-gaps`}>
+            <span className="text-destructive-text" data-testid={`partition-${partition.platform}-gaps`}>
               {'缺口 ' + delivery.gaps.length}
             </span>
           )}
@@ -495,7 +495,7 @@ export default function DedupReportCard({
                   <span
                     className={cn(
                       'flex flex-wrap gap-x-2',
-                      s.state === 'fail' ? 'text-destructive' : 'text-muted-foreground/70',
+                      s.state === 'fail' ? 'text-destructive-text' : 'text-muted-foreground/70',
                     )}
                   >
                     {s.parts.map((p) => (
@@ -519,7 +519,7 @@ export default function DedupReportCard({
                 className="space-y-0.5 rounded border border-destructive/30 px-2 py-1"
                 data-testid="extract-missing-items"
               >
-                <div className="text-[11px] text-destructive">提取缺失 {missingCount} 项</div>
+                <div className="text-[11px] text-destructive-text">提取缺失 {missingCount} 项</div>
                 {missingItems.length === 0 ? (
                   <div className="text-[11px] text-muted-foreground/70">
                     该次运行未记录清单（旧数据）

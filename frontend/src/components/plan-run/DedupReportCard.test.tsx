@@ -96,7 +96,7 @@ describe('DedupReportCard', () => {
     expect(scan.textContent).toContain('host 完成度 0/3');
     expect(scan.textContent).toContain('未回执 1 台');
     expect(scan.textContent).toContain('扫描未产生任何报表');
-    expect(scan.querySelector('.text-destructive')).not.toBeNull();
+    expect(scan.querySelector('.text-destructive-text')).not.toBeNull();
   });
 
   it('#2271: 期望 2 平台只交付 1 时扫描阶段为 warn（host 级口径会假绿）', async () => {
@@ -215,7 +215,7 @@ describe('DedupReportCard', () => {
     const extract = screen.getByTestId('pipeline-extract');
     expect(extract.textContent).toContain('已拷贝 4/5');
     expect(extract.textContent).toContain('缺失 1');
-    expect(extract.querySelector('.text-destructive')).not.toBeNull();
+    expect(extract.querySelector('.text-destructive-text')).not.toBeNull();
   });
 
   it('I-7: 未等齐时露出 incomplete_reason（此前只说「未等齐」）', async () => {

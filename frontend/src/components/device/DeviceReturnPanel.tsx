@@ -38,17 +38,17 @@ interface Props {
 }
 
 const BADGE: Record<string, string> = {
-  debt: 'bg-destructive/15 text-destructive',
-  unverified: 'bg-warning/20 text-warning',
-  returned: 'bg-success/15 text-success',
+  debt: 'bg-destructive/15 text-destructive-text',
+  unverified: 'bg-warning/20 text-warning-text',
+  returned: 'bg-success/15 text-success-text',
   uninitialized: 'bg-muted text-muted-foreground',
 };
 
 const CAPABILITY_BADGE: Record<string, string> = {
-  auto_discharge: 'bg-success/15 text-success',
-  disarm_only_unverified: 'bg-warning/20 text-warning',
+  auto_discharge: 'bg-success/15 text-success-text',
+  disarm_only_unverified: 'bg-warning/20 text-warning-text',
   remediation_flash: 'bg-primary/15 text-primary',
-  manual_override_only: 'bg-destructive/15 text-destructive',
+  manual_override_only: 'bg-destructive/15 text-destructive-text',
 };
 
 function familyRank(family: string): number {
@@ -164,7 +164,7 @@ export function DeviceReturnPanel({ deviceId, returnState, isAdmin }: Props) {
         {debtsQuery.isLoading ? (
           <p className={cn('text-xs', TEXT.subtitle)}>加载中…</p>
         ) : debtsQuery.isError ? (
-          <p className="text-xs text-destructive">条目加载失败</p>
+          <p className="text-xs text-destructive-text">条目加载失败</p>
         ) : debts.length === 0 ? (
           <p className={cn('text-xs', TEXT.subtitle)} data-testid={'device-return-debts-empty-' + deviceId}>
             无未关闭条目
@@ -181,7 +181,7 @@ export function DeviceReturnPanel({ deviceId, returnState, isAdmin }: Props) {
                   data-testid={'device-return-debt-' + row.id}
                 >
                   <span className="font-medium text-foreground">{familyLabel(row.family)}</span>
-                  <span className="text-destructive">{disarmResultLabel(row.cause)}</span>
+                  <span className="text-destructive-text">{disarmResultLabel(row.cause)}</span>
                   {capabilityText ? (
                     <span
                       data-testid={'device-return-debt-capability-' + row.id}

@@ -184,7 +184,7 @@ export default function DispatchGateCard({
             spin={isPhaseSpinning}
           />
           {readySuffix && (
-            <span className="text-xs font-semibold text-success">· {readySuffix}</span>
+            <span className="text-xs font-semibold text-success-text">· {readySuffix}</span>
           )}
         </div>
         <span className={cn('text-xs', TEXT.subtitle)}>
@@ -192,7 +192,7 @@ export default function DispatchGateCard({
             ? '派发状态'
             : `派发门禁 · ${totalHosts} 主机 · ${counts.ok + counts.synced}/${totalHosts} 通过`}
           {counts.failed > 0 && (
-            <span className="ml-2 font-semibold text-destructive">
+            <span className="ml-2 font-semibold text-destructive-text">
               失败 {counts.failed}
             </span>
           )}
@@ -216,7 +216,7 @@ export default function DispatchGateCard({
           </button>
         )}
         {gate.errors && gate.errors.length > 0 && (
-          <span className="ml-auto inline-flex items-center gap-1 text-xs text-destructive">
+          <span className="ml-auto inline-flex items-center gap-1 text-xs text-destructive-text">
             <AlertTriangle className="h-3.5 w-3.5" />
             {gate.errors[gate.errors.length - 1]}
           </span>
@@ -267,7 +267,7 @@ export default function DispatchGateCard({
               派发摘要
             </span>
             {isCompactReady && (
-              <span className="text-xs text-success">门禁通过，活跃 run 保留摘要态展示</span>
+              <span className="text-xs text-success-text">门禁通过，活跃 run 保留摘要态展示</span>
             )}
           </div>
           <div className={cn('mt-2 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2 xl:grid-cols-5', TEXT.subtitle)}>
@@ -300,7 +300,7 @@ export default function DispatchGateCard({
               <div
                 className={cn(
                   'break-all font-mono',
-                  dispatchState?.last_error ? 'text-destructive' : TEXT.body,
+                  dispatchState?.last_error ? 'text-destructive-text' : TEXT.body,
                 )}
               >
                 {dispatchState?.last_error ?? '—'}
@@ -318,9 +318,9 @@ export default function DispatchGateCard({
               data-testid="dispatch-gate-collapsed"
               className={cn('px-4 py-3 text-xs', TEXT.subtitle)}
             >
-              <span className="font-semibold text-success">✓ {totalHosts} 台主机</span>
+              <span className="font-semibold text-success-text">✓ {totalHosts} 台主机</span>
               <span className="ml-2">· {totalScriptCount} 个脚本</span>
-              {allMatched && <span className="ml-2 text-success">全部匹配</span>}
+              {allMatched && <span className="ml-2 text-success-text">全部匹配</span>}
             </div>
           ) : hostEntries.length === 0 ? (
             <div className={cn('px-4 py-8 text-center text-xs', TEXT.subtitle)}>
@@ -360,7 +360,7 @@ export default function DispatchGateCard({
                       </span>
                     )}
                     {state.error && (
-                      <span className="ml-auto text-xs text-destructive">
+                      <span className="ml-auto text-xs text-destructive-text">
                         {state.error}
                       </span>
                     )}
