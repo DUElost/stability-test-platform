@@ -1365,6 +1365,24 @@ def host_hot_update(
         if not lease_entered and not handoff_to_runconsole:
             end_host_upgrade(db, host_id, holder)
 
+    if handoff_to_runconsole and cap_console_run_id and cap_plan is not None:
+        record_audit(
+            db,
+            action="host_capability_converge_request",
+            resource_type="host",
+            resource_id=host_id,
+            details={
+                "host_id": host_id,
+                "action": "converge",
+                "entry": "hot_update",
+                "capabilities": cap_plan.converge_targets,
+                "console_run_id": cap_console_run_id,
+            },
+            user_id=current_user.id if current_user else None,
+            username=current_user.username if current_user else None,
+        )
+        db.commit()
+
     code_converged = (code_status == "matched") or (
         code_status == "updated" and bool(result.get("converged"))
     )
@@ -2065,6 +2083,43 @@ def host_capabilities_status(
     request_row, outcome_row = _latest_console_audits(
         db, host_id, "host_capability_converge_request", "host_capability_converge"
     )
+    request_details = dict(request_row.details or {}) if request_row is not None else {}
+    started_run_id = request_details.get("console_run_id")
+    outcome_details = dict(outcome_row.details or {}) if outcome_row is not None else {}
+    outcome_run_id = outcome_details.get("console_run_id")
+
+    outcome_matches_latest = False
+    if outcome_row is not None:
+        if request_row is None:
+            # 历史 hot-update 触发或未记 request 审计时，只要有终态审计仍应回放，
+            # 避免清位后回 idle 导致前端轮询空转 900s。
+            outcome_matches_latest = True
+        elif started_run_id and outcome_run_id and outcome_run_id == started_run_id:
+            # 同 console_run_id 精确命中：覆盖极快失败在 route 写 request 审计前先落 outcome 的竞态。
+            outcome_matches_latest = True
+        elif started_run_id and outcome_run_id and outcome_run_id != started_run_id:
+            outcome_matches_latest = (
+                outcome_row.timestamp,
+                outcome_row.id or 0,
+            ) > (request_row.timestamp, request_row.id or 0)
+        else:
+            outcome_matches_latest = outcome_row.timestamp >= request_row.timestamp
+
+    if outcome_row is not None and outcome_matches_latest:
+        console_status = _outcome_console_status(outcome_details)
+        run_id = outcome_run_id or started_run_id
+        return {
+            "host_id": host_id,
+            "status": _install_status_summary(console_status, True, True),
+            "console_run_id": run_id,
+            "console_status": console_status,
+            "console_found": False,
+            "exit_code": outcome_details.get("rc"),
+            "room": None,
+            "log_path": outcome_details.get("log_path")
+            or (str(RunConsole.instance().log_file_path(run_id)) if run_id else None),
+        }
+
     if request_row is None:
         return {
             "host_id": host_id,
@@ -2076,23 +2131,7 @@ def host_capabilities_status(
             "room": None,
             "log_path": None,
         }
-    request_details = dict(request_row.details or {})
-    started_run_id = request_details.get("console_run_id")
-    if outcome_row is not None and outcome_row.timestamp >= request_row.timestamp:
-        details = dict(outcome_row.details or {})
-        console_status = _outcome_console_status(details)
-        run_id = details.get("console_run_id") or started_run_id
-        return {
-            "host_id": host_id,
-            "status": _install_status_summary(console_status, True, True),
-            "console_run_id": run_id,
-            "console_status": console_status,
-            "console_found": False,
-            "exit_code": details.get("rc"),
-            "room": None,
-            "log_path": details.get("log_path")
-            or (str(RunConsole.instance().log_file_path(run_id)) if run_id else None),
-        }
+
     return {
         "host_id": host_id,
         "status": _install_status_summary(None, False, True),

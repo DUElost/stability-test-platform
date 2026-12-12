@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import stat
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -20,6 +25,7 @@ from backend.services.agent_env_sync import (
 from backend.services.host_capabilities import (
     CAPABILITY_REGISTRY,
     CapabilityServiceError,
+    _build_ansible_inventory_file,
     resolve_control_plane_verify_pubkey,
     validate_wrapper_rollback_safety,
     verify_usbnet_host_idle_readonly,
@@ -194,3 +200,61 @@ def test_converge_playbook_guards_shared_packages_and_wrapper_rollback():
     assert "STP_USBNET_RESIDUAL_OR_UNVERIFIED" in rendered_tasks
     assert "STP_MISSING_MANAGEMENT_CREDS: become_nopasswd_required" in rendered_tasks
     assert "/usr/local/sbin/stp-agent-priv restart" in rendered_tasks
+    # B17 L2 regression (#4392): Ansible 2.19 parses pure-digit INI passwords as
+    # _AnsibleTaggedInt, so | string is required before | length.
+    first_when = tasks[0].get("when") or []
+    assert any("ansible_become_password | default('') | string | length" in str(w) for w in first_when)
+    assert any("ansible_user | default('') | string" in str(w) for w in first_when)
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "123456",
+        "000123",
+        "p@ss word#1'2\"3",
+    ],
+)
+def test_build_ansible_inventory_file_preserves_numeric_and_special_passwords(
+    tmp_path: Path, password: str
+):
+    creds = SimpleNamespace(user="android", password=password, key_path=None)
+    inv_path = _build_ansible_inventory_file(
+        ansible_dir=tmp_path,
+        ip="192.0.2.74",
+        port=22,
+        creds=creds,
+    )
+    try:
+        assert inv_path.endswith(".json")
+        mode = stat.S_IMODE(os.stat(inv_path).st_mode)
+        assert mode == 0o600
+        doc = json.loads(Path(inv_path).read_text(encoding="utf-8"))
+        host_vars = doc["linux_hosts"]["hosts"]["192.0.2.74"]
+        assert host_vars["ansible_host"] == "192.0.2.74"
+        assert host_vars["ansible_port"] == 22
+        assert host_vars["ansible_user"] == "android"
+        assert host_vars["ansible_password"] == password
+        assert host_vars["ansible_become_password"] == password
+        assert isinstance(host_vars["ansible_become_password"], str)
+
+        if shutil.which("ansible-inventory"):
+            ansible_dir = REPO_ROOT / "tools/ansible"
+            gv_link = tmp_path / "group_vars"
+            if not gv_link.exists():
+                gv_link.symlink_to(ansible_dir / "group_vars")
+            env = dict(os.environ, ANSIBLE_CONFIG=str(ansible_dir / "ansible.cfg"))
+            parsed = json.loads(
+                subprocess.check_output(
+                    ["ansible-inventory", "-i", inv_path, "--host", "192.0.2.74"],
+                    text=True,
+                    env=env,
+                    cwd=str(ansible_dir),
+                )
+            )
+            assert parsed["ansible_password"] == password
+            assert parsed["ansible_become_password"] == password
+            assert isinstance(parsed["ansible_become_password"], str)
+            assert "agent_usbnet_packages" in parsed
+    finally:
+        os.unlink(inv_path)

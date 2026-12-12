@@ -20,8 +20,8 @@
         fi
       changed_when: false
       when:
-        - (ansible_user | default('')) != 'root'
-        - (ansible_become_password | default('') | length) == 0
+        - (ansible_user | default('') | string) != 'root'
+        - (ansible_become_password | default('') | string | length) == 0
 
     # ── 1. flash 能力前置（与 ensure_flash_prereqs.yml / group_vars 同源）─────
     - name: Check dialout group exists (#2133)

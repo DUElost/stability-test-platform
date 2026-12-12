@@ -667,6 +667,142 @@ def test_hot_update_code_drift_plus_capability_converge_hands_off_same_gate(
         assert r_host.status_code == 200
         assert "usb_net" in r_host.json()["capabilities"]
         assert r_host.json()["capabilities"]["usb_net"]["convergence_stage"] == "pending_verify"
+
+        # GET /hosts/{id}/capabilities/status replays terminal outcome after hot-update handoff
+        r_st = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=admin_headers,
+        )
+        assert r_st.status_code == 200, r_st.text
+        st_body = r_st.json()
+        assert st_body["status"] == "succeeded"
+        assert st_body["console_status"] == "SUCCESS"
+        assert st_body["console_run_id"] == run_id
+        assert st_body["exit_code"] == 0
+    finally:
+        RunConsole._reset_for_tests()
+
+
+def test_hot_update_capability_failure_replays_terminal_status_and_edge_cases(
+    client, auth_headers, admin_headers, sample_host, db_session, monkeypatch, tmp_path, ed25519_keypair
+):
+    """Regression: hot-update capability RunConsole failure must replay terminal status, never hang on idle."""
+    from backend.models.audit import AuditLog
+
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    _make_matched_digest(monkeypatch, sample_host, db_session)
+
+    client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={"target_state": "enabled", "allowed_usb_ports": ["1-1.2"], "usbnet_max_devices": 4},
+        headers=admin_headers,
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.check_management_credentials",
+        lambda _h: (True, [], 200, "ok"),
+    )
+    monkeypatch.setattr(
+        hc_svc,
+        "prepare_capability_converge",
+        lambda host_id, **_kw: {
+            "ok": True,
+            "host_id": host_id,
+            "ip": sample_host.ip,
+            "cmd": [sys.executable, "-c", "import sys; sys.exit(2)"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: None,
+            "cmd_line": "python -c 'sys.exit(2)'",
+        },
+    )
+
+    try:
+        resp = client.post(f"/api/v1/hosts/{sample_host.id}/hot-update", headers=admin_headers)
+        assert resp.status_code == 200, resp.text
+        run_id = resp.json()["capability_console_run_id"]
+        assert run_id is not None
+
+        rc._runs[run_id]._thread.join(timeout=5.0)
+        db_session.expire_all()
+
+        # 1) hot-update recorded host_capability_converge_request AND /capabilities/status replays FAILED
+        req_row = (
+            db_session.query(AuditLog)
+            .filter(
+                AuditLog.action == "host_capability_converge_request",
+                AuditLog.resource_id == sample_host.id,
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        assert req_row is not None
+        assert (req_row.details or {}).get("console_run_id") == run_id
+        assert (req_row.details or {}).get("entry") == "hot_update"
+
+        r_st = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_st.status_code == 200, r_st.text
+        body = r_st.json()
+        assert body["status"] == "failed"
+        assert body["console_status"] == "FAILED"
+        assert body["console_run_id"] == run_id
+        assert body["exit_code"] == 2
+
+        # 2) Fast-fail race: outcome timestamp slightly earlier than request timestamp for same run_id
+        out_row = (
+            db_session.query(AuditLog)
+            .filter(
+                AuditLog.action == "host_capability_converge",
+                AuditLog.resource_id == sample_host.id,
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        assert out_row is not None
+        out_row.timestamp = req_row.timestamp - timedelta(milliseconds=50)
+        db_session.commit()
+
+        r_race = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_race.status_code == 200
+        assert r_race.json()["status"] == "failed"
+        assert r_race.json()["console_run_id"] == run_id
+
+        # 3) Historical outcome without request row still replays failed (never idle)
+        db_session.delete(req_row)
+        db_session.commit()
+        r_orphan = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_orphan.status_code == 200
+        assert r_orphan.json()["status"] == "failed"
+        assert r_orphan.json()["console_run_id"] == run_id
+
+        # 4) Newer request for a different run without outcome -> status == lost
+        lost_req = AuditLog(
+            action="host_capability_converge_request",
+            resource_type="host",
+            resource_id=sample_host.id,
+            details={"host_id": sample_host.id, "console_run_id": "con-lost-run"},
+            timestamp=out_row.timestamp + timedelta(seconds=5),
+        )
+        db_session.add(lost_req)
+        db_session.commit()
+        r_lost = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_lost.status_code == 200
+        assert r_lost.json()["status"] == "lost"
+        assert r_lost.json()["console_run_id"] == "con-lost-run"
     finally:
         RunConsole._reset_for_tests()
 
