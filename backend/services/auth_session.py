@@ -10,10 +10,24 @@ REST（``get_current_user``）、metrics Bearer、Socket.IO dashboard 握手三�
 """
 from __future__ import annotations
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from backend.core.security import decode_token
 from backend.models.user import User
+
+
+def _user_matches_payload(user: User | None, payload: dict) -> User | None:
+    if not user or user.is_active != "Y":
+        return None
+    try:
+        ver = int(payload.get("ver"))
+    except (TypeError, ValueError):
+        return None
+    if ver != int(user.token_version):
+        return None
+    return user
 
 
 def resolve_payload_user(db: Session, payload: dict) -> User | None:
@@ -26,15 +40,7 @@ def resolve_payload_user(db: Session, payload: dict) -> User | None:
     except (TypeError, ValueError):
         return None
     user = db.query(User).filter(User.id == user_id).first()
-    if not user or user.is_active != "Y":
-        return None
-    try:
-        ver = int(payload.get("ver"))
-    except (TypeError, ValueError):
-        return None
-    if ver != int(user.token_version):
-        return None
-    return user
+    return _user_matches_payload(user, payload)
 
 
 def authenticate_token(db: Session, token: str, *, expected_type: str) -> User | None:
@@ -43,3 +49,30 @@ def authenticate_token(db: Session, token: str, *, expected_type: str) -> User |
     if not payload:
         return None
     return resolve_payload_user(db, payload)
+
+
+async def resolve_payload_user_async(
+    session: AsyncSession,
+    payload: dict,
+) -> User | None:
+    """异步单点校验面（ADR-0078 D2.2 / #903）：与 sync 版同强度，不阻塞事件循环。"""
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return None
+    result = await session.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    return _user_matches_payload(user, payload)
+
+
+async def authenticate_token_async(
+    session: AsyncSession,
+    token: str,
+    *,
+    expected_type: str,
+) -> User | None:
+    """完整异步校验面：decode + ``resolve_payload_user_async``。"""
+    payload = decode_token(token, expected_type=expected_type)
+    if not payload:
+        return None
+    return await resolve_payload_user_async(session, payload)

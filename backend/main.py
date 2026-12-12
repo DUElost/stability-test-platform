@@ -84,6 +84,12 @@ from backend.api.routes.suites import router as test_suites_router
 # ADR-0076 D1: V2 零挂载对象存储预签名传输 API（默认关闭，8.31 预演/生产 15.4 启用）
 from backend.api.routes.artifacts_v2 import router as artifacts_v2_router
 from backend.api.routes.telemetry_v2 import router as telemetry_v2_router
+from backend.api.routes.ws_v2 import router as ws_v2_router
+from backend.realtime.event_hub import (
+    is_ws_v2_enabled,
+    start_event_hub,
+    stop_event_hub,
+)
 from backend.services.admission_v2 import is_admission_v2_enabled
 from backend.services.telemetry_kv import (
     is_telemetry_kv_enabled,
@@ -296,11 +302,13 @@ async def lifespan(app: FastAPI):
                 if is_saq_ready():
                     mark_queue_pump_ready(True)
 
-                # ADR-0074 D1/D3 / ADR-0076 D1: V2 NATS JetStream、TTL 离线监听与单节点 S3 对象存储（均默认关闭）
+                # ADR-0074 D1/D3 / ADR-0076 D1 / ADR-0078 D2: V2 NATS JetStream、TTL 离线监听、原生 WS EventHub 与 S3 对象存储（均默认关闭）
                 if is_nats_enabled():
                     await connect_nats_bus()
                     if is_telemetry_kv_enabled():
                         await start_presence_watcher()
+                if is_ws_v2_enabled():
+                    await start_event_hub()
                 if is_object_store_enabled():
                     await init_object_store()
 
@@ -388,6 +396,10 @@ async def _lifespan_cleanup(scheduler) -> None:
             logger.info("apscheduler_stopped")
         except Exception:
             logger.exception("apscheduler_stop_failed")
+    try:
+        await stop_event_hub()
+    except Exception:
+        logger.exception("v2_event_hub_stop_failed")
     try:
         await stop_presence_watcher()
     except Exception:
@@ -582,6 +594,7 @@ _fastapi_app.include_router(mtbf_router)
 _fastapi_app.include_router(test_suites_router)
 _fastapi_app.include_router(artifacts_v2_router)
 _fastapi_app.include_router(telemetry_v2_router)
+_fastapi_app.include_router(ws_v2_router)
 
 
 @_fastapi_app.get("/")
@@ -748,6 +761,7 @@ async def health_check():
             "v2_object_store_ready": is_object_store_ready(),
             "v2_telemetry_kv_enabled": is_telemetry_kv_enabled(),
             "v2_admission_enabled": is_admission_v2_enabled(),
+            "v2_ws_enabled": is_ws_v2_enabled(),
         }
         # #1930：仅真实探测成功时报告 revisions——skip 路径两值为 None，
         # `None == None` 会误判 at-head 并把 null 写进健康面。
