@@ -93,7 +93,7 @@ export function ExecuteCommandBar({
                     className={cn(
                       'rounded-lg px-2.5 py-1 text-left text-xs transition-colors',
                       active && SEGMENTED.itemActiveStrong,
-                      done && !active && 'bg-success/15 font-medium text-success',
+                      done && !active && 'bg-success/15 font-medium text-success-text',
                       !active && !done && 'bg-muted text-muted-foreground hover:bg-accent',
                     )}
                   >
@@ -122,7 +122,7 @@ export function ExecuteCommandBar({
             ) : null}
             {summary.showDeviceMeta ? (
               <>
-                <span className="rounded-md bg-success/15 px-2 py-0.5 text-xs font-medium text-success">
+                <span className="rounded-md bg-success/15 px-2 py-0.5 text-xs font-medium text-success-text">
                   已选 {summary.selectedCount} 台 / {summary.hostCount} 节点
                 </span>
                 <span
@@ -131,8 +131,8 @@ export function ExecuteCommandBar({
                     summary.selectedCount === 0
                       ? 'bg-muted text-muted-foreground'
                       : summary.versionConsistent
-                        ? 'bg-success/15 text-success'
-                        : 'bg-warning/15 text-warning',
+                        ? 'bg-success/15 text-success-text'
+                        : 'bg-warning/15 text-warning-text',
                   )}
                 >
                   {/* #2385：0 台时「版本一致」恒真——空集不是「已验证一致」，与同条
@@ -145,10 +145,10 @@ export function ExecuteCommandBar({
                   className={cn(
                     'rounded-md px-2 py-0.5 text-xs font-medium',
                     summary.blockedCount === 0 && summary.selectedCount > 0
-                      ? 'bg-success/15 text-success'
+                      ? 'bg-success/15 text-success-text'
                       : summary.selectedCount === 0
                         ? 'bg-muted text-muted-foreground'
-                        : 'bg-destructive/15 text-destructive',
+                        : 'bg-destructive/15 text-destructive-text',
                   )}
                 >
                   预检{' '}
@@ -159,7 +159,7 @@ export function ExecuteCommandBar({
                       : `${summary.blockedCount} 阻塞`}
                 </span>
                 {(summary.capacityOverflowCount ?? 0) > 0 ? (
-                  <span className="rounded-md bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning">
+                  <span className="rounded-md bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning-text">
                     {summary.capacityOverflowCount} 个节点超选
                   </span>
                 ) : null}

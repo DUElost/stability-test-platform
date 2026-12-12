@@ -57,15 +57,15 @@ import type { ReturnStateEntry } from './deviceReturn';
 export type DeviceStatus = 'idle' | 'testing' | 'return_debt' | 'maintenance' | 'offline' | 'error';
 
 function temperatureTextClass(temperature: number): string {
-  if (temperature > 45) return 'text-destructive';
-  if (temperature > 40) return 'text-warning';
+  if (temperature > 45) return 'text-destructive-text';
+  if (temperature > 40) return 'text-warning-text';
   return 'text-foreground';
 }
 
 function latencyTextClass(latency: number): string {
-  if (latency > 300) return 'text-destructive';
-  if (latency > 120) return 'text-warning';
-  return 'text-success';
+  if (latency > 300) return 'text-destructive-text';
+  if (latency > 120) return 'text-warning-text';
+  return 'text-success-text';
 }
 
 /** /data 分区用量摘要（字节口径，#2757 心跳上报）；未上报或 total<=0 → null，不猜。 */
@@ -128,10 +128,10 @@ export interface DeviceTableData {
 }
 
 const USB_PRESENCE_LABEL: Record<DeviceUsbPresence['state'], { text: string; className: string; hint: string }> = {
-  powered_off: { text: 'USB 关机', className: 'bg-info/15 text-info', hint: '槽位口为关机态（0e8d:2046），可走 USB 切电刷机' },
-  adb_mode: { text: 'USB 开机', className: 'bg-success/15 text-success', hint: '槽位口为开机 ADB 态（0e8d:201c）' },
-  other: { text: 'USB 其他', className: 'bg-warning/20 text-warning', hint: '槽位口有枚举，但不是已知的关机或开机态' },
-  absent: { text: 'USB 空口', className: 'bg-destructive/15 text-destructive', hint: '槽位口下没有 USB 设备：检查连线或 Hub 供电' },
+  powered_off: { text: 'USB 关机', className: 'bg-info/15 text-info-text', hint: '槽位口为关机态（0e8d:2046），可走 USB 切电刷机' },
+  adb_mode: { text: 'USB 开机', className: 'bg-success/15 text-success-text', hint: '槽位口为开机 ADB 态（0e8d:201c）' },
+  other: { text: 'USB 其他', className: 'bg-warning/20 text-warning-text', hint: '槽位口有枚举，但不是已知的关机或开机态' },
+  absent: { text: 'USB 空口', className: 'bg-destructive/15 text-destructive-text', hint: '槽位口下没有 USB 设备：检查连线或 Hub 供电' },
 };
 
 function usbPresenceTitle(presence: DeviceUsbPresence): string {
@@ -889,7 +889,7 @@ export function ExpandableDeviceTable({
               className={cn(
                 'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors',
                 statusFilter === 'attention'
-                  ? 'border-warning/40 bg-warning/10 font-medium text-warning'
+                  ? 'border-warning/40 bg-warning/10 font-medium text-warning-text'
                   : 'border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground',
               )}
             >
@@ -1375,7 +1375,7 @@ export function ExpandableDeviceTable({
                         {!device.retired_at && device.is_stale && (
                           <span
                             data-testid={`device-stale-badge-${device.id}`}
-                            className="shrink-0 whitespace-nowrap rounded-full bg-warning/20 px-1.5 py-0.5 text-[11px] text-warning"
+                            className="shrink-0 whitespace-nowrap rounded-full bg-warning/20 px-1.5 py-0.5 text-[11px] text-warning-text"
                             title="陈旧：OFFLINE 且超过 7 天未上报，已从默认列表/容量中隐藏"
                           >
                             陈旧
@@ -1384,7 +1384,7 @@ export function ExpandableDeviceTable({
                         {!device.retired_at && device.retire_suggested && (
                           <span
                             data-testid={`device-retire-suggested-${device.id}`}
-                            className="shrink-0 whitespace-nowrap rounded-full bg-destructive/15 px-1.5 py-0.5 text-[11px] text-destructive"
+                            className="shrink-0 whitespace-nowrap rounded-full bg-destructive/15 px-1.5 py-0.5 text-[11px] text-destructive-text"
                             title="超过 30 天未上报：建议人工确认后退役（只提示，不动作）"
                           >
                             建议退役
@@ -1450,13 +1450,13 @@ export function ExpandableDeviceTable({
                           <div
                             data-testid={`device-usbnet-indicator-${device.id}`}
                             className={cn(
-                              'flex items-center gap-1 font-mono text-xs',
+                              'flex items-center gap-1 font-mono text-xs tabular-nums',
                               device.active_network_status === 'RELEASING' ||
                                 device.active_network_status === 'RELEASE_FAILED'
-                                ? 'text-warning'
+                                ? 'text-warning-text'
                                 : device.network_latency != null
                                   ? latencyTextClass(device.network_latency)
-                                  : 'text-info',
+                                  : 'text-info-text',
                             )}
                             title={
                               device.active_network_status === 'RELEASING' ||
@@ -1480,10 +1480,10 @@ export function ExpandableDeviceTable({
                         ) : device.network_latency != null || device.active_network_type === 'wifi' ? (
                           <div
                             className={cn(
-                              'flex items-center gap-1 font-mono text-xs',
+                              'flex items-center gap-1 font-mono text-xs tabular-nums',
                               device.network_latency != null
                                 ? latencyTextClass(device.network_latency)
-                                : 'text-info',
+                                : 'text-info-text',
                             )}
                             title={device.active_network_type === 'wifi' ? 'Wi-Fi 供网已连接' : '最近一次上报网络延迟'}
                           >
