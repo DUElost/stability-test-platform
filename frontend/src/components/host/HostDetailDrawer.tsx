@@ -220,6 +220,32 @@ function capabilityStageDisplay(cap: HostCapabilityStatus): { label: string; ton
   );
 }
 
+interface OnlineUsbPortCandidate {
+  devpath: string;
+  serial: string;
+  model?: string | null;
+}
+
+function formatCapabilityDisplayName(cap: HostCapabilityStatus): string {
+  const suffix = ` (${cap.capability_id})`;
+  if (cap.display_name.endsWith(suffix)) {
+    return cap.display_name.slice(0, -suffix.length);
+  }
+  return cap.display_name;
+}
+
+function parseUsbPortTokens(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of raw.split(/[\s,]+/)) {
+    const trimmed = token.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 /**
  * 主机右侧标准详情抽屉（#4117 U3-1 / D2 / #465）。
  *
@@ -280,6 +306,8 @@ export function HostDetailDrawer({
   const [rollbackLoading, setRollbackLoading] = useState(false);
   const [capActionMessage, setCapActionMessage] = useState<string | null>(null);
   const [activeCapConsoleId, setActiveCapConsoleId] = useState<string | null>(null);
+  const [usbPortCandidates, setUsbPortCandidates] = useState<OnlineUsbPortCandidate[]>([]);
+  const [usbPortCandidatesLoading, setUsbPortCandidatesLoading] = useState(false);
   const capPollTimerRef = useRef<number | null>(null);
   const hostIdKey = host ? String(host.id) : null;
   const activeHostIdRef = useRef<string | null>(hostIdKey);
@@ -290,6 +318,7 @@ export function HostDetailDrawer({
   const dryRunSeqRef = useRef(0);
   const convergeSeqRef = useRef(0);
   const rollbackSeqRef = useRef(0);
+  const usbPortsSeqRef = useRef(0);
 
   const isCapSessionCurrent = useCallback(
     (targetHostId: string | number, expectedEpoch: number) =>
@@ -316,6 +345,8 @@ export function HostDetailDrawer({
     setRollbackLoading(false);
     setCapActionMessage(null);
     setActiveCapConsoleId(null);
+    setUsbPortCandidates([]);
+    setUsbPortCandidatesLoading(false);
   }
 
   const loadCapabilities = useCallback(
@@ -358,6 +389,7 @@ export function HostDetailDrawer({
     dryRunSeqRef.current += 1;
     convergeSeqRef.current += 1;
     rollbackSeqRef.current += 1;
+    usbPortsSeqRef.current += 1;
     if (capPollTimerRef.current != null) {
       window.clearTimeout(capPollTimerRef.current);
       capPollTimerRef.current = null;
@@ -465,6 +497,50 @@ export function HostDetailDrawer({
     [isCapSessionCurrent, loadCapabilities, onCapabilitiesUpdated],
   );
 
+  const loadOnlineUsbPorts = useCallback(
+    async (targetHostId: string | number, expectedEpoch: number) => {
+      if (typeof api?.devices?.listPage !== 'function') return;
+      const reqSeq = ++usbPortsSeqRef.current;
+      setUsbPortCandidatesLoading(true);
+      try {
+        const res = await api.devices.listPage({
+          host_id: String(targetHostId),
+          status: 'ONLINE',
+          limit: 50,
+          projection: 'full',
+        });
+        if (!isCapSessionCurrent(targetHostId, expectedEpoch) || usbPortsSeqRef.current !== reqSeq) {
+          return;
+        }
+        const byPath = new Map<string, OnlineUsbPortCandidate>();
+        for (const item of res?.items ?? []) {
+          const extra = (item as { extra?: Record<string, unknown> }).extra;
+          const rawPath = extra?.usb_devpath;
+          if (typeof rawPath !== 'string') continue;
+          const devpath = rawPath.trim();
+          if (!devpath || byPath.has(devpath)) continue;
+          byPath.set(devpath, {
+            devpath,
+            serial: item.serial,
+            model: item.model,
+          });
+        }
+        setUsbPortCandidates(
+          Array.from(byPath.values()).sort((a, b) =>
+            a.devpath.localeCompare(b.devpath, undefined, { numeric: true }),
+          ),
+        );
+      } catch {
+        // 可选辅助提示，读取失败时保持手动输入可用，不阻塞策略编辑
+      } finally {
+        if (isCapSessionCurrent(targetHostId, expectedEpoch) && usbPortsSeqRef.current === reqSeq) {
+          setUsbPortCandidatesLoading(false);
+        }
+      }
+    },
+    [isCapSessionCurrent],
+  );
+
   const openPolicyEditor = (cap: HostCapabilityStatus) => {
     setEditingCapId(cap.capability_id);
     setEditTargetState(cap.target_state);
@@ -472,6 +548,17 @@ export function HostDetailDrawer({
     setEditMaxDevices(cap.usbnet_max_devices != null ? String(cap.usbnet_max_devices) : '4');
     setEditEgresses(cap.allowed_egresses?.length ? cap.allowed_egresses : ['direct']);
     setPolicyError(null);
+    if (cap.capability_id === 'usb_net' && host) {
+      void loadOnlineUsbPorts(host.id, capSessionEpochRef.current);
+    }
+  };
+
+  const toggleUsbPortToken = (devpath: string) => {
+    const tokens = parseUsbPortTokens(editUsbPorts);
+    const next = tokens.includes(devpath)
+      ? tokens.filter((item) => item !== devpath)
+      : [...tokens, devpath];
+    setEditUsbPorts(next.join(', '));
   };
 
   const handleSavePolicy = async (capId: string) => {
@@ -480,10 +567,7 @@ export function HostDetailDrawer({
     const savedTargetState = editTargetState;
     const payload: HostCapabilityPolicyPutPayload = { target_state: savedTargetState };
     if (capId === 'usb_net') {
-      const parsedPorts = editUsbPorts
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const parsedPorts = parseUsbPortTokens(editUsbPorts);
       const parsedMax = Number.parseInt(editMaxDevices, 10);
       if (savedTargetState === 'enabled') {
         if (parsedPorts.length === 0) {
@@ -516,6 +600,9 @@ export function HostDetailDrawer({
         return;
       }
       setEditingCapId(null);
+      dryRunSeqRef.current += 1;
+      setDryRunLoading(false);
+      setDryRunResult(null);
       setCapActionMessage(`已保存 ${capId} 策略（${TARGET_STATE_LABELS[savedTargetState]}）`);
       await loadCapabilities(targetHostId, epoch);
       if (!isCapSessionCurrent(targetHostId, epoch) || policySaveSeqRef.current !== saveSeq) {
@@ -1168,7 +1255,500 @@ export function HostDetailDrawer({
               )}
             </section>
 
-            {/* 4. USB / Hub 与对账诊断 */}
+            {/* 4. 主机能力前置矩阵、逐主机策略与受控回退（ADR-0071 / B17-U3） */}
+            <section
+              data-testid={`host-capabilities-${host.id}`}
+              className="rounded-lg border border-border bg-card p-3.5"
+            >
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-muted-foreground" />
+                  <h3 className="text-sm font-medium text-foreground">主机能力前置</h3>
+                  {capLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['usb_net', 'flash'] as const).map((capId) => {
+                    const active = capSelected.includes(capId);
+                    return (
+                      <button
+                        key={capId}
+                        type="button"
+                        data-testid={`host-cap-select-${capId}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          dryRunSeqRef.current += 1;
+                          setDryRunLoading(false);
+                          setDryRunResult(null);
+                          setCapSelected((prev) =>
+                            prev.includes(capId)
+                              ? prev.filter((c) => c !== capId)
+                              : [...prev, capId],
+                          );
+                        }}
+                        className={cn(
+                          'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                          active
+                            ? 'border-primary/40 bg-primary/10 font-medium text-primary'
+                            : 'border-border text-muted-foreground hover:bg-muted',
+                        )}
+                      >
+                        {capId}
+                      </button>
+                    );
+                  })}
+                  {isAdmin && !host.retired_at ? (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="host-cap-dry-run"
+                        disabled={capSelected.length === 0 || dryRunLoading || convergeLoading}
+                        onClick={() => void handleDryRun()}
+                        className="h-7 px-2 text-xs"
+                      >
+                        {dryRunLoading ? '预检中…' : '预检 (dry_run)'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="host-cap-converge"
+                        disabled={capSelected.length === 0 || convergeLoading || dryRunLoading}
+                        onClick={() => void handleConvergeCapabilities()}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {convergeLoading ? '启动中…' : '收敛选中能力'}
+                      </Button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              {capError ? (
+                <div
+                  data-testid="host-cap-error"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{capError}</span>
+                </div>
+              ) : null}
+
+              {capActionMessage ? (
+                <div
+                  data-testid="host-cap-message"
+                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-info bg-info/10 px-3 py-2 text-xs text-info"
+                >
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{capActionMessage}</span>
+                </div>
+              ) : null}
+
+              {dryRunResult ? (
+                <div
+                  data-testid="host-cap-dry-run-result"
+                  className="mb-2.5 space-y-1 rounded-md border border-border bg-muted/30 p-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between font-medium">
+                    <span>dry_run 预检结果：{dryRunResult.capability_status}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {dryRunResult.needs_converge ? '需执行收敛' : '无需写入动作'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.values(dryRunResult.capability_outcomes ?? {}).map((item) => (
+                      <span
+                        key={item.capability_id}
+                        className={cn(
+                          'rounded px-1.5 py-0.5 font-mono text-[11px]',
+                          item.status === 'converged' || item.status === 'disabled_by_policy'
+                            ? STATUS_CHIP.success
+                            : item.status === 'blocked' || item.status === 'failed'
+                              ? STATUS_CHIP.destructive
+                              : STATUS_CHIP.warning,
+                        )}
+                      >
+                        {item.capability_id}: {item.error_code || item.status}
+                        {item.missing_items?.length
+                          ? ` [${item.missing_items.join(', ')}]`
+                          : ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {capabilityRows.length > 0 ? (
+                <div className="space-y-2.5">
+                  {capabilityRows.map((cap) => {
+                    const stageInfo = capabilityStageDisplay(cap);
+                    const isEditing = editingCapId === cap.capability_id;
+                    const isRollbackOpen = rollbackCapId === cap.capability_id;
+                    const reported = cap.reported || reportedCapSet.has(cap.capability_id);
+                    const selectedPortSet = new Set(parseUsbPortTokens(editUsbPorts));
+                    return (
+                      <div
+                        key={cap.capability_id}
+                        data-testid={`host-cap-card-${cap.capability_id}`}
+                        className="rounded-md border border-border bg-muted/20 p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-semibold text-foreground">
+                            {cap.capability_id}
+                          </span>
+                          <span className="text-muted-foreground">
+                            {formatCapabilityDisplayName(cap)}
+                          </span>
+                          <span className={cn('rounded-full px-1.5 py-0.5 text-[11px] font-medium', stageInfo.tone)}>
+                            {stageInfo.label}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full px-1.5 py-0.5 text-[11px]',
+                              reported ? STATUS_CHIP.success : STATUS_CHIP.muted,
+                            )}
+                          >
+                            {reported ? '心跳已上报' : '心跳未上报'}
+                          </span>
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                            策略: {TARGET_STATE_LABELS[cap.target_state] ?? cap.target_state}
+                            {cap.policy_version > 0 ? ` v${cap.policy_version}` : ''}
+                          </span>
+                          {isAdmin && !host.retired_at ? (
+                            <div className="ml-auto flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                data-testid={`host-cap-edit-${cap.capability_id}`}
+                                onClick={() =>
+                                  isEditing ? setEditingCapId(null) : openPolicyEditor(cap)
+                                }
+                                className="h-6 gap-1 px-2 text-[11px]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                {isEditing ? '收起策略' : '编辑策略'}
+                              </Button>
+                              {cap.rollback_available ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  data-testid={`host-cap-rollback-${cap.capability_id}`}
+                                  onClick={() =>
+                                    setRollbackCapId(isRollbackOpen ? null : cap.capability_id)
+                                  }
+                                  className="h-6 gap-1 px-2 text-[11px]"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  受控回退
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                          {cap.target_version ? (
+                            <span>
+                              目标版本：<code className="font-mono text-foreground">{cap.target_version}</code>
+                            </span>
+                          ) : null}
+                          {cap.capability_id === 'usb_net' && cap.allowed_usb_ports?.length ? (
+                            <span>
+                              白名单端口：
+                              <code className="font-mono text-foreground">
+                                {cap.allowed_usb_ports.join(', ')}
+                              </code>
+                            </span>
+                          ) : null}
+                          {cap.capability_id === 'usb_net' && cap.usbnet_max_devices != null ? (
+                            <span>
+                              上限：<code className="font-mono text-foreground">{cap.usbnet_max_devices}</code>
+                            </span>
+                          ) : null}
+                          {cap.confirmed_at ? (
+                            <span
+                              title={
+                                cap.confirmed_instance_id
+                                  ? `Agent 实例 ID: ${cap.confirmed_instance_id}`
+                                  : undefined
+                              }
+                            >
+                              确认于 {formatHeartbeatLabel(cap.confirmed_at)}
+                              {cap.confirmed_instance_id ? (
+                                <code className="ml-1 font-mono text-[10px] text-foreground/80">
+                                  ({cap.confirmed_instance_id.slice(0, 8)})
+                                </code>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {cap.capability_id === 'usb_net' &&
+                        cap.target_state === 'enabled' &&
+                        !cap.verify_pubkey_configured ? (
+                          <div className="mt-1.5 rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive-text">
+                            控制面供网验签公钥未配置（verify_pubkey_configured=false），收敛前需先在服务端配置 STP_USBNET_GRANT_SIGNING_KEY。
+                          </div>
+                        ) : null}
+
+                        {cap.missing_items.length > 0 ? (
+                          <div
+                            data-testid={`host-cap-missing-${cap.capability_id}`}
+                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-warning"
+                          >
+                            <span>缺项：</span>
+                            {cap.missing_items.map((item) => (
+                              <span
+                                key={item}
+                                className="rounded bg-warning/10 px-1.5 py-0.5 font-mono"
+                              >
+                                {item}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {cap.last_error ? (
+                          <div className="mt-1 break-words text-[11px] text-destructive-text">
+                            最近错误：{cap.last_error}
+                          </div>
+                        ) : null}
+
+                        {isEditing ? (
+                          <div
+                            data-testid={`host-cap-editor-${cap.capability_id}`}
+                            className="mt-2.5 space-y-2 rounded border border-border bg-card p-2.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-medium text-muted-foreground">
+                                目标状态：
+                              </span>
+                              {(['enabled', 'disabled', 'unconfigured'] as const).map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  data-testid={`host-cap-target-${cap.capability_id}-${st}`}
+                                  onClick={() => setEditTargetState(st)}
+                                  className={cn(
+                                    'rounded border px-2 py-0.5 text-[11px] transition-colors',
+                                    editTargetState === st
+                                      ? 'border-primary bg-primary/10 font-medium text-primary'
+                                      : 'border-border text-muted-foreground hover:bg-muted',
+                                  )}
+                                >
+                                  {TARGET_STATE_LABELS[st]}
+                                </button>
+                              ))}
+                            </div>
+
+                            {cap.capability_id === 'usb_net' ? (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <label className="space-y-1 text-[11px]">
+                                  <span className="text-muted-foreground">
+                                    允许 USB 端口（逗号分隔，如 1-1.2, 1-1.3）
+                                  </span>
+                                  <Input
+                                    data-testid="host-cap-usbnet-ports-input"
+                                    value={editUsbPorts}
+                                    onChange={(e) => setEditUsbPorts(e.target.value)}
+                                    placeholder="1-1.2, 1-1.3"
+                                    className="h-7 font-mono text-xs"
+                                  />
+                                </label>
+                                <label className="space-y-1 text-[11px]">
+                                  <span className="text-muted-foreground">
+                                    最大供网设备数（1–32）
+                                  </span>
+                                  <Input
+                                    type="number"
+                                    min={1}
+                                    max={32}
+                                    data-testid="host-cap-usbnet-max-devices-input"
+                                    value={editMaxDevices}
+                                    onChange={(e) => setEditMaxDevices(e.target.value)}
+                                    className="h-7 font-mono text-xs"
+                                  />
+                                </label>
+                                {usbPortCandidatesLoading ? (
+                                  <div className="text-[11px] text-muted-foreground sm:col-span-2">
+                                    正在读取本机在线设备 USB 端口…
+                                  </div>
+                                ) : usbPortCandidates.length > 0 ? (
+                                  <div
+                                    data-testid="host-cap-usbnet-port-suggestions"
+                                    className="flex flex-wrap items-center gap-1.5 sm:col-span-2"
+                                  >
+                                    <span className="text-[11px] text-muted-foreground">
+                                      本机在线端口（点击选填）：
+                                    </span>
+                                    {usbPortCandidates.map((cand) => {
+                                      const picked = selectedPortSet.has(cand.devpath);
+                                      return (
+                                        <button
+                                          key={cand.devpath}
+                                          type="button"
+                                          data-testid={`host-cap-usbnet-port-chip-${cand.devpath}`}
+                                          aria-pressed={picked}
+                                          title={`${cand.serial}${cand.model ? ` (${cand.model})` : ''}`}
+                                          onClick={() => toggleUsbPortToken(cand.devpath)}
+                                          className={cn(
+                                            'rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors',
+                                            picked
+                                              ? 'border-primary/40 bg-primary/10 font-medium text-primary'
+                                              : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground',
+                                          )}
+                                        >
+                                          {cand.devpath}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : null}
+                                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
+                                  <span className="text-[11px] text-muted-foreground">出口白名单：</span>
+                                  {(['direct', 'vpn'] as const).map((egress) => {
+                                    const active = editEgresses.includes(egress);
+                                    return (
+                                      <button
+                                        key={egress}
+                                        type="button"
+                                        data-testid={`host-cap-egress-${egress}`}
+                                        onClick={() =>
+                                          setEditEgresses((prev) =>
+                                            prev.includes(egress)
+                                              ? prev.filter((item) => item !== egress)
+                                              : [...prev, egress],
+                                          )
+                                        }
+                                        className={cn(
+                                          'rounded border px-2 py-0.5 font-mono text-[11px]',
+                                          active
+                                            ? 'border-primary/40 bg-primary/10 text-primary'
+                                            : 'border-border text-muted-foreground',
+                                        )}
+                                      >
+                                        {egress}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {policyError ? (
+                              <div
+                                data-testid="host-cap-policy-error"
+                                className="text-[11px] text-destructive-text"
+                              >
+                                {policyError}
+                              </div>
+                            ) : null}
+
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setEditingCapId(null)}
+                                className="h-7 px-2 text-xs"
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                data-testid={`host-cap-save-${cap.capability_id}`}
+                                disabled={policySaving}
+                                onClick={() => void handleSavePolicy(cap.capability_id)}
+                                className="h-7 px-2.5 text-xs"
+                              >
+                                {policySaving ? '保存中…' : '保存策略'}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {isRollbackOpen ? (
+                          <div
+                            data-testid={`host-cap-rollback-confirm-box-${cap.capability_id}`}
+                            className="mt-2.5 space-y-2 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs"
+                          >
+                            <div className="font-medium text-warning">
+                              受控配置回退说明：仅回退远端配置，不改写 DB 策略 target_state；若需停止下次收敛请同步调整策略。
+                            </div>
+                            <Input
+                              data-testid={`host-cap-rollback-reason-${cap.capability_id}`}
+                              value={rollbackReason}
+                              onChange={(e) => setRollbackReason(e.target.value)}
+                              placeholder="回退原因（可选）"
+                              className="h-7 bg-card text-xs"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setRollbackCapId(null)}
+                                className="h-7 px-2 text-xs"
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="destructive"
+                                data-testid={`host-cap-rollback-submit-${cap.capability_id}`}
+                                disabled={rollbackLoading}
+                                onClick={() => void handleConfirmRollback(cap.capability_id)}
+                                className="h-7 px-2.5 text-xs"
+                              >
+                                {rollbackLoading ? '回退中…' : '确认受控回退'}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">暂无能力前置数据</p>
+              )}
+
+              {activeCapConsoleId ? (
+                <div
+                  data-testid="host-cap-run-console"
+                  className="mt-3 rounded-md border border-border p-2"
+                >
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span className="font-mono">RunConsole: {activeCapConsoleId}</span>
+                  </div>
+                  <LiveConsole
+                    key={`${host.id}:${activeCapConsoleId}`}
+                    consoleRunId={activeCapConsoleId}
+                    height="220px"
+                    onStatusChange={(st) => {
+                      const targetHostId = host.id;
+                      const epoch = capSessionEpochRef.current;
+                      if (!isCapSessionCurrent(targetHostId, epoch)) return;
+                      if (st === 'SUCCESS' || st === 'FAILED' || st === 'CANCELED') {
+                        void loadCapabilities(targetHostId, epoch).then(() => {
+                          if (isCapSessionCurrent(targetHostId, epoch)) {
+                            onCapabilitiesUpdated?.(targetHostId);
+                          }
+                        });
+                      }
+                    }}
+                  />
+                </div>
+              ) : null}
+            </section>
+
+            {/* 5. USB / Hub 与对账诊断 */}
             <section
               data-testid={`host-usb-diagnostics-${host.id}`}
               className="rounded-lg border border-border bg-card p-3.5"
@@ -1431,7 +2011,7 @@ export function HostDetailDrawer({
                             ) : host.health_probe.uhubctl_status === 'ok' ? (
                               <span className="text-success">全部已供电</span>
                             ) : host.health_probe.uhubctl_status === 'unavailable' ? (
-                              <span className="text-muted-foreground">未安装（可在下方主机能力前置中勾选 flash 收敛）</span>
+                              <span className="text-muted-foreground">未安装（可在上方主机能力前置中勾选 flash 收敛）</span>
                             ) : host.health_probe.uhubctl_status === 'skipped_unbound_hub' ? (
                               <span className="text-muted-foreground">已跳过（存在半枚举 Hub）</span>
                             ) : host.health_probe.uhubctl_status === 'timeout' ? (
@@ -1501,448 +2081,6 @@ export function HostDetailDrawer({
                   ) : null}
                 </div>
               </div>
-            </section>
-
-            {/* 5. 主机能力前置矩阵、逐主机策略与受控回退（ADR-0071 / B17-U3） */}
-            <section
-              data-testid={`host-capabilities-${host.id}`}
-              className="rounded-lg border border-border bg-card p-3.5"
-            >
-              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-muted-foreground" />
-                  <h3 className="text-sm font-medium text-foreground">主机能力前置</h3>
-                  {capLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
-                  ) : null}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(['usb_net', 'flash'] as const).map((capId) => {
-                    const active = capSelected.includes(capId);
-                    return (
-                      <button
-                        key={capId}
-                        type="button"
-                        data-testid={`host-cap-select-${capId}`}
-                        aria-pressed={active}
-                        onClick={() =>
-                          setCapSelected((prev) =>
-                            prev.includes(capId)
-                              ? prev.filter((c) => c !== capId)
-                              : [...prev, capId],
-                          )
-                        }
-                        className={cn(
-                          'rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
-                          active
-                            ? 'border-primary/40 bg-primary/10 font-medium text-primary'
-                            : 'border-border text-muted-foreground hover:bg-muted',
-                        )}
-                      >
-                        {capId}
-                      </button>
-                    );
-                  })}
-                  {isAdmin && !host.retired_at ? (
-                    <>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid="host-cap-dry-run"
-                        disabled={capSelected.length === 0 || dryRunLoading || convergeLoading}
-                        onClick={() => void handleDryRun()}
-                        className="h-7 px-2 text-xs"
-                      >
-                        {dryRunLoading ? '预检中…' : '预检 (dry_run)'}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        data-testid="host-cap-converge"
-                        disabled={capSelected.length === 0 || convergeLoading || dryRunLoading}
-                        onClick={() => void handleConvergeCapabilities()}
-                        className="h-7 px-2.5 text-xs"
-                      >
-                        {convergeLoading ? '启动中…' : '收敛选中能力'}
-                      </Button>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-
-              {capError ? (
-                <div
-                  data-testid="host-cap-error"
-                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-destructive bg-destructive/10 px-3 py-2 text-xs text-destructive"
-                >
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span className="break-words">{capError}</span>
-                </div>
-              ) : null}
-
-              {capActionMessage ? (
-                <div
-                  data-testid="host-cap-message"
-                  className="mb-2 flex items-start gap-2 rounded border-l-4 border-info bg-info/10 px-3 py-2 text-xs text-info"
-                >
-                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span className="break-words">{capActionMessage}</span>
-                </div>
-              ) : null}
-
-              {dryRunResult ? (
-                <div
-                  data-testid="host-cap-dry-run-result"
-                  className="mb-2.5 space-y-1 rounded-md border border-border bg-muted/30 p-2.5 text-xs"
-                >
-                  <div className="flex items-center justify-between font-medium">
-                    <span>dry_run 预检结果：{dryRunResult.capability_status}</span>
-                    <span className="text-[11px] text-muted-foreground">
-                      {dryRunResult.needs_converge ? '需执行收敛' : '无需写入动作'}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {Object.values(dryRunResult.capability_outcomes ?? {}).map((item) => (
-                      <span
-                        key={item.capability_id}
-                        className={cn(
-                          'rounded px-1.5 py-0.5 font-mono text-[11px]',
-                          item.status === 'converged' || item.status === 'disabled_by_policy'
-                            ? STATUS_CHIP.success
-                            : item.status === 'blocked' || item.status === 'failed'
-                              ? STATUS_CHIP.destructive
-                              : STATUS_CHIP.warning,
-                        )}
-                      >
-                        {item.capability_id}: {item.error_code || item.status}
-                        {item.missing_items?.length
-                          ? ` [${item.missing_items.join(', ')}]`
-                          : ''}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {capabilityRows.length > 0 ? (
-                <div className="space-y-2.5">
-                  {capabilityRows.map((cap) => {
-                    const stageInfo = capabilityStageDisplay(cap);
-                    const isEditing = editingCapId === cap.capability_id;
-                    const isRollbackOpen = rollbackCapId === cap.capability_id;
-                    const reported = cap.reported || reportedCapSet.has(cap.capability_id);
-                    return (
-                      <div
-                        key={cap.capability_id}
-                        data-testid={`host-cap-card-${cap.capability_id}`}
-                        className="rounded-md border border-border bg-muted/20 p-2.5 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono font-semibold text-foreground">
-                            {cap.capability_id}
-                          </span>
-                          <span className="text-muted-foreground">{cap.display_name}</span>
-                          <span className={cn('rounded-full px-1.5 py-0.5 text-[11px] font-medium', stageInfo.tone)}>
-                            {stageInfo.label}
-                          </span>
-                          <span
-                            className={cn(
-                              'rounded-full px-1.5 py-0.5 text-[11px]',
-                              reported ? STATUS_CHIP.success : STATUS_CHIP.muted,
-                            )}
-                          >
-                            {reported ? '心跳已上报' : '心跳未上报'}
-                          </span>
-                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                            策略: {TARGET_STATE_LABELS[cap.target_state] ?? cap.target_state}
-                            {cap.policy_version > 0 ? ` v${cap.policy_version}` : ''}
-                          </span>
-                          {isAdmin && !host.retired_at ? (
-                            <div className="ml-auto flex items-center gap-1.5">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                data-testid={`host-cap-edit-${cap.capability_id}`}
-                                onClick={() =>
-                                  isEditing ? setEditingCapId(null) : openPolicyEditor(cap)
-                                }
-                                className="h-6 gap-1 px-2 text-[11px]"
-                              >
-                                <Pencil className="h-3 w-3" />
-                                {isEditing ? '收起策略' : '编辑策略'}
-                              </Button>
-                              {cap.rollback_available ? (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  data-testid={`host-cap-rollback-${cap.capability_id}`}
-                                  onClick={() =>
-                                    setRollbackCapId(isRollbackOpen ? null : cap.capability_id)
-                                  }
-                                  className="h-6 gap-1 px-2 text-[11px]"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                  受控回退
-                                </Button>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-
-                        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
-                          {cap.target_version ? (
-                            <span>
-                              目标版本：<code className="font-mono text-foreground">{cap.target_version}</code>
-                            </span>
-                          ) : null}
-                          {cap.capability_id === 'usb_net' && cap.allowed_usb_ports?.length ? (
-                            <span>
-                              白名单端口：
-                              <code className="font-mono text-foreground">
-                                {cap.allowed_usb_ports.join(', ')}
-                              </code>
-                            </span>
-                          ) : null}
-                          {cap.capability_id === 'usb_net' && cap.usbnet_max_devices != null ? (
-                            <span>
-                              上限：<code className="font-mono text-foreground">{cap.usbnet_max_devices}</code>
-                            </span>
-                          ) : null}
-                          {cap.confirmed_at ? (
-                            <span>
-                              确认于 {formatHeartbeatLabel(cap.confirmed_at)}
-                              {cap.confirmed_instance_id ? ` (${cap.confirmed_instance_id})` : ''}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        {cap.capability_id === 'usb_net' &&
-                        cap.target_state === 'enabled' &&
-                        !cap.verify_pubkey_configured ? (
-                          <div className="mt-1.5 rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive-text">
-                            控制面供网验签公钥未配置（verify_pubkey_configured=false），收敛前需先在服务端配置 STP_USBNET_GRANT_SIGNING_KEY。
-                          </div>
-                        ) : null}
-
-                        {cap.missing_items.length > 0 ? (
-                          <div
-                            data-testid={`host-cap-missing-${cap.capability_id}`}
-                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-warning"
-                          >
-                            <span>缺项：</span>
-                            {cap.missing_items.map((item) => (
-                              <span
-                                key={item}
-                                className="rounded bg-warning/10 px-1.5 py-0.5 font-mono"
-                              >
-                                {item}
-                              </span>
-                            ))}
-                          </div>
-                        ) : null}
-
-                        {cap.last_error ? (
-                          <div className="mt-1 break-words text-[11px] text-destructive-text">
-                            最近错误：{cap.last_error}
-                          </div>
-                        ) : null}
-
-                        {isEditing ? (
-                          <div
-                            data-testid={`host-cap-editor-${cap.capability_id}`}
-                            className="mt-2.5 space-y-2 rounded border border-border bg-card p-2.5"
-                          >
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] font-medium text-muted-foreground">
-                                目标状态：
-                              </span>
-                              {(['enabled', 'disabled', 'unconfigured'] as const).map((st) => (
-                                <button
-                                  key={st}
-                                  type="button"
-                                  data-testid={`host-cap-target-${cap.capability_id}-${st}`}
-                                  onClick={() => setEditTargetState(st)}
-                                  className={cn(
-                                    'rounded border px-2 py-0.5 text-[11px] transition-colors',
-                                    editTargetState === st
-                                      ? 'border-primary bg-primary/10 font-medium text-primary'
-                                      : 'border-border text-muted-foreground hover:bg-muted',
-                                  )}
-                                >
-                                  {TARGET_STATE_LABELS[st]}
-                                </button>
-                              ))}
-                            </div>
-
-                            {cap.capability_id === 'usb_net' ? (
-                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                <label className="space-y-1 text-[11px]">
-                                  <span className="text-muted-foreground">
-                                    允许 USB 端口（逗号分隔，如 1-1.2, 1-1.3）
-                                  </span>
-                                  <Input
-                                    data-testid="host-cap-usbnet-ports-input"
-                                    value={editUsbPorts}
-                                    onChange={(e) => setEditUsbPorts(e.target.value)}
-                                    placeholder="1-1.2, 1-1.3"
-                                    className="h-7 font-mono text-xs"
-                                  />
-                                </label>
-                                <label className="space-y-1 text-[11px]">
-                                  <span className="text-muted-foreground">
-                                    最大供网设备数（1–32）
-                                  </span>
-                                  <Input
-                                    type="number"
-                                    min={1}
-                                    max={32}
-                                    data-testid="host-cap-usbnet-max-devices-input"
-                                    value={editMaxDevices}
-                                    onChange={(e) => setEditMaxDevices(e.target.value)}
-                                    className="h-7 font-mono text-xs"
-                                  />
-                                </label>
-                                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
-                                  <span className="text-[11px] text-muted-foreground">出口白名单：</span>
-                                  {(['direct', 'vpn'] as const).map((egress) => {
-                                    const active = editEgresses.includes(egress);
-                                    return (
-                                      <button
-                                        key={egress}
-                                        type="button"
-                                        data-testid={`host-cap-egress-${egress}`}
-                                        onClick={() =>
-                                          setEditEgresses((prev) =>
-                                            prev.includes(egress)
-                                              ? prev.filter((item) => item !== egress)
-                                              : [...prev, egress],
-                                          )
-                                        }
-                                        className={cn(
-                                          'rounded border px-2 py-0.5 font-mono text-[11px]',
-                                          active
-                                            ? 'border-primary/40 bg-primary/10 text-primary'
-                                            : 'border-border text-muted-foreground',
-                                        )}
-                                      >
-                                        {egress}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            ) : null}
-
-                            {policyError ? (
-                              <div
-                                data-testid="host-cap-policy-error"
-                                className="text-[11px] text-destructive-text"
-                              >
-                                {policyError}
-                              </div>
-                            ) : null}
-
-                            <div className="flex justify-end gap-2">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => setEditingCapId(null)}
-                                className="h-7 px-2 text-xs"
-                              >
-                                取消
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                data-testid={`host-cap-save-${cap.capability_id}`}
-                                disabled={policySaving}
-                                onClick={() => void handleSavePolicy(cap.capability_id)}
-                                className="h-7 px-2.5 text-xs"
-                              >
-                                {policySaving ? '保存中…' : '保存策略'}
-                              </Button>
-                            </div>
-                          </div>
-                        ) : null}
-
-                        {isRollbackOpen ? (
-                          <div
-                            data-testid={`host-cap-rollback-confirm-box-${cap.capability_id}`}
-                            className="mt-2.5 space-y-2 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs"
-                          >
-                            <div className="font-medium text-warning">
-                              受控配置回退说明：仅回退远端配置，不改写 DB 策略 target_state；若需停止下次收敛请同步调整策略。
-                            </div>
-                            <Input
-                              data-testid={`host-cap-rollback-reason-${cap.capability_id}`}
-                              value={rollbackReason}
-                              onChange={(e) => setRollbackReason(e.target.value)}
-                              placeholder="回退原因（可选）"
-                              className="h-7 bg-card text-xs"
-                            />
-                            <div className="flex justify-end gap-2">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => setRollbackCapId(null)}
-                                className="h-7 px-2 text-xs"
-                              >
-                                取消
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="destructive"
-                                data-testid={`host-cap-rollback-submit-${cap.capability_id}`}
-                                disabled={rollbackLoading}
-                                onClick={() => void handleConfirmRollback(cap.capability_id)}
-                                className="h-7 px-2.5 text-xs"
-                              >
-                                {rollbackLoading ? '回退中…' : '确认受控回退'}
-                              </Button>
-                            </div>
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="text-xs text-muted-foreground">暂无能力前置数据</p>
-              )}
-
-              {activeCapConsoleId ? (
-                <div
-                  data-testid="host-cap-run-console"
-                  className="mt-3 rounded-md border border-border p-2"
-                >
-                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                    <span className="font-mono">RunConsole: {activeCapConsoleId}</span>
-                  </div>
-                  <LiveConsole
-                    key={`${host.id}:${activeCapConsoleId}`}
-                    consoleRunId={activeCapConsoleId}
-                    height="220px"
-                    onStatusChange={(st) => {
-                      const targetHostId = host.id;
-                      const epoch = capSessionEpochRef.current;
-                      if (!isCapSessionCurrent(targetHostId, epoch)) return;
-                      if (st === 'SUCCESS' || st === 'FAILED' || st === 'CANCELED') {
-                        void loadCapabilities(targetHostId, epoch).then(() => {
-                          if (isCapSessionCurrent(targetHostId, epoch)) {
-                            onCapabilitiesUpdated?.(targetHostId);
-                          }
-                        });
-                      }
-                    }}
-                  />
-                </div>
-              ) : null}
             </section>
 
             {/* 6. 脚本在位（抽屉打开时按需懒加载 + 链往 /script-management） */}
