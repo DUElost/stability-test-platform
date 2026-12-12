@@ -60,6 +60,10 @@ import {
   isDeviceLinkReachable,
 } from '@/components/plan-run/deviceLinkStatus';
 import { disarmResultLabel, familyLabel } from '@/components/device/deviceReturn';
+import {
+  getSpecialtyViewConfig,
+  StepOutputPreviewToggle,
+} from './specialty-views';
 
 interface Props {
   device: DeviceMatrixItem | PlanRunJobDetail | null;
@@ -82,6 +86,8 @@ interface Props {
   navScopeLabel?: string;
   onPrevDevice?: () => void;
   onNextDevice?: () => void;
+  /** ADR-0079 插槽 3：规范化专项键，用于按注册表装配单机专项详情与产物区。 */
+  specialtyKey?: string | null;
 }
 
 const BUSY_REASON_LABELS: Record<string, string> = {
@@ -134,7 +140,9 @@ function DeviceDetailDrawerInner({
   navScopeLabel,
   onPrevDevice,
   onNextDevice,
+  specialtyKey,
 }: Props) {
+  const SpecialtyDrawerSlot = getSpecialtyViewConfig(specialtyKey).DrawerSlot;
   const [confirmOpen, setConfirmOpen] = useState<null | 'retry' | 'exit'>(null);
   const [copiedSerial, setCopiedSerial] = useState(false);
 
@@ -443,6 +451,15 @@ function DeviceDetailDrawerInner({
           />
 
           <DisarmResultsBlock results={device.disarm_results} />
+
+          {/* ADR-0079 插槽 3：单机专项结构化结果摘要与专属产物下载 */}
+          {SpecialtyDrawerSlot && device.job_id ? (
+            <SpecialtyDrawerSlot
+              runId={runId}
+              jobId={device.job_id}
+              deviceSerial={device.device_serial}
+            />
+          ) : null}
 
           {device.log_signal_count > 0 && (
             <div className={cn('mt-4 rounded-lg border-l-4 border-warning px-3 py-2 text-xs', ALERT_BOX.warning)}>
@@ -764,6 +781,8 @@ const ARTIFACT_LABELS: Record<string, string> = {
   aee_crash: 'AEE',
   vendor_aee_crash: 'Vendor AEE',
   bugreport: 'Bugreport',
+  aging_ddr_csv: 'Aging DDR CSV',
+  aging_ddr_detail_json: 'Aging DDR JSON',
 };
 
 function JobTimelineBlock({
@@ -835,6 +854,12 @@ function JobTimelineBlock({
                       <p className="mt-0.5 break-words text-[11px] text-destructive-text">
                         {item.error_message}
                       </p>
+                    ) : null}
+                    {item.has_output && item.output_preview ? (
+                      <StepOutputPreviewToggle
+                        traceId={item.id}
+                        outputPreview={item.output_preview}
+                      />
                     ) : null}
                   </li>
                 ))}

@@ -374,6 +374,298 @@
         "title": "AgentReturnDischargeOut",
         "type": "object"
       },
+      "AgingDdrDeviceResultOut": {
+        "description": "单台设备在一次 PlanRun 中的 Aging DDR 结构化结果摘要。",
+        "properties": {
+          "csv_artifact_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Artifact Id"
+          },
+          "csv_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Bytes"
+          },
+          "csv_filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Filename"
+          },
+          "current_module_pass": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Module Pass"
+          },
+          "current_reboot_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Reboot Count"
+          },
+          "ddr_test_flag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ddr Test Flag"
+          },
+          "detail_artifact_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail Artifact Id"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "device_serial": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Serial"
+          },
+          "final_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Status"
+          },
+          "has_csv": {
+            "default": false,
+            "title": "Has Csv",
+            "type": "boolean"
+          },
+          "has_detail_json": {
+            "default": false,
+            "title": "Has Detail Json",
+            "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "job_status": {
+            "title": "Job Status",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "module_pass_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Module Pass Count"
+          },
+          "pipeline_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pipeline Status"
+          },
+          "report_result": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Result"
+          },
+          "source": {
+            "default": "none",
+            "enum": [
+              "step_trace",
+              "none"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "stage_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Status"
+          }
+        },
+        "required": [
+          "job_id",
+          "device_id",
+          "job_status"
+        ],
+        "title": "AgingDdrDeviceResultOut",
+        "type": "object"
+      },
+      "AgingDdrRunSummaryOut": {
+        "description": "PlanRun 级 Aging DDR 汇总投影（喂给前端轮次/进度型原语与设备表扩展列）。",
+        "properties": {
+          "csv_available_count": {
+            "default": 0,
+            "title": "Csv Available Count",
+            "type": "integer"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/AgingDdrDeviceResultOut"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "fail_count": {
+            "default": 0,
+            "title": "Fail Count",
+            "type": "integer"
+          },
+          "full_rounds_completed_count": {
+            "default": 0,
+            "title": "Full Rounds Completed Count",
+            "type": "integer"
+          },
+          "incomplete_count": {
+            "default": 0,
+            "title": "Incomplete Count",
+            "type": "integer"
+          },
+          "json_available_count": {
+            "default": 0,
+            "title": "Json Available Count",
+            "type": "integer"
+          },
+          "no_result_count": {
+            "default": 0,
+            "title": "No Result Count",
+            "type": "integer"
+          },
+          "pass_count": {
+            "default": 0,
+            "title": "Pass Count",
+            "type": "integer"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "round_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Round Distribution",
+            "type": "object"
+          },
+          "specialty_key": {
+            "default": "aging-ddr",
+            "title": "Specialty Key",
+            "type": "string"
+          },
+          "target_rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Rounds"
+          },
+          "total_devices": {
+            "default": 0,
+            "title": "Total Devices",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plan_run_id"
+        ],
+        "title": "AgingDdrRunSummaryOut",
+        "type": "object"
+      },
       "AiActionOut": {
         "properties": {
           "console_run_id": {
@@ -932,6 +1224,32 @@
           }
         },
         "title": "ApiResponse[AgentReturnDischargeOut]",
+        "type": "object"
+      },
+      "ApiResponse_AgingDdrRunSummaryOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgingDdrRunSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[AgingDdrRunSummaryOut]",
         "type": "object"
       },
       "ApiResponse_AiActionOut_": {
@@ -15620,6 +15938,17 @@
             "title": "Run Type",
             "type": "string"
           },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
           "started_at": {
             "title": "Started At",
             "type": "string"
@@ -16454,7 +16783,7 @@
         "type": "object"
       },
       "PlanRunJobTraceItemOut": {
-        "description": "单 Job 阶段时间线条目（有上限子查询，不返回整段 output 日志）。",
+        "description": "单 Job 阶段时间线条目（有上限子查询，带截断版 output 预览）。",
         "properties": {
           "created_at": {
             "title": "Created At",
@@ -16486,6 +16815,11 @@
             ],
             "title": "Exit Code"
           },
+          "has_output": {
+            "default": false,
+            "title": "Has Output",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "integer"
@@ -16493,6 +16827,17 @@
           "original_ts": {
             "title": "Original Ts",
             "type": "string"
+          },
+          "output_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Preview"
           },
           "script_name": {
             "anyOf": [
@@ -35242,6 +35587,74 @@
         ]
       }
     },
+    "/api/v1/plan-runs/{run_id}/jobs/{job_id}/specialty-artifacts/{kind}/download": {
+      "get": {
+        "description": "ADR-0079 / #4467：受控下载单机 Aging DDR 报告（CSV / JSON），校验归属与白名单根目录。",
+        "operationId": "download_plan_run_specialty_artifact_api_v1_plan_runs__run_id__jobs__job_id__specialty_artifacts__kind__download_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "csv",
+                "json"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Download Plan Run Specialty Artifact",
+        "tags": [
+          "plan-runs"
+        ]
+      }
+    },
     "/api/v1/plan-runs/{run_id}/jobs/{job_id}/timeline": {
       "get": {
         "description": "#83 / #4117 B2-3：按 Job 延迟加载有上限阶段时间线（不含完整 output 日志）。",
@@ -35749,6 +36162,54 @@
           }
         ],
         "summary": "Get Plan Run Segment Evidence Shadow",
+        "tags": [
+          "plan-runs"
+        ]
+      }
+    },
+    "/api/v1/plan-runs/{run_id}/specialty-results/aging-ddr": {
+      "get": {
+        "description": "ADR-0079 / #4467：返回 PlanRun 级 Aging DDR 聚合摘要与单机明细。",
+        "operationId": "get_plan_run_aging_ddr_results_api_v1_plan_runs__run_id__specialty_results_aging_ddr_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_AgingDdrRunSummaryOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Plan Run Aging Ddr Results",
         "tags": [
           "plan-runs"
         ]

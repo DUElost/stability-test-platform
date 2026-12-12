@@ -111,6 +111,8 @@ class PlanRunDetailOut(BaseModel):
     plan_name: Optional[str] = None
     # ADR-0029：归属项目（plan_run 快照，F2 口径）。Plan 改归属不影响历史 Run。
     project_key: Optional[str] = None
+    # ADR-0072 D2.2 / ADR-0079 D1：冻结快照优先的规范化专项键，驱动前端专项视图插槽。
+    specialty_key: Optional[str] = None
     capabilities: Optional[dict] = None
     jobs: list[JobInstanceOut] = []
     # 列表/详情「设备」列：distinct JobInstance.device_id（#747）
@@ -453,7 +455,7 @@ class PlanRunJobDetailOut(DeviceMatrixItem):
 
 
 class PlanRunJobTraceItemOut(BaseModel):
-    """单 Job 阶段时间线条目（有上限子查询，不返回整段 output 日志）。"""
+    """单 Job 阶段时间线条目（有上限子查询，带截断版 output 预览）。"""
 
     id: int
     stage: str
@@ -462,6 +464,9 @@ class PlanRunJobTraceItemOut(BaseModel):
     status: str
     exit_code: Optional[int] = None
     error_message: Optional[str] = None
+    # #4467 / ADR-0079：按需展开查看的有界步骤输出预览（≤2048 字符，不含大段全量日志）。
+    has_output: bool = False
+    output_preview: Optional[str] = None
     script_name: Optional[str] = None
     script_version: Optional[str] = None
     original_ts: str

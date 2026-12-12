@@ -40,6 +40,7 @@ from backend.services.plan_run_read_common import (
 )
 
 _MAX_TRACE_ERROR_CHARS = 512
+_MAX_TRACE_OUTPUT_PREVIEW_CHARS = 2048
 
 
 def parse_terminal_update_bools(
@@ -232,6 +233,7 @@ def build_plan_run_job_timeline(
             StepTrace.status,
             StepTrace.exit_code,
             StepTrace.error_message,
+            StepTrace.output,
             StepTrace.original_ts,
             StepTrace.created_at,
         )
@@ -246,6 +248,15 @@ def build_plan_run_job_timeline(
         err = row.error_message
         if err and len(err) > _MAX_TRACE_ERROR_CHARS:
             err = err[:_MAX_TRACE_ERROR_CHARS] + "…"
+        raw_out = row.output.strip() if isinstance(row.output, str) else ""
+        has_output = bool(raw_out)
+        output_preview: Optional[str] = None
+        if raw_out:
+            output_preview = (
+                raw_out[:_MAX_TRACE_OUTPUT_PREVIEW_CHARS] + "…"
+                if len(raw_out) > _MAX_TRACE_OUTPUT_PREVIEW_CHARS
+                else raw_out
+            )
         script_name, script_version = resolve_step_script(
             script_index, stage=row.stage, step_key=row.step_id,
         )
@@ -258,6 +269,8 @@ def build_plan_run_job_timeline(
                 status=str(row.status),
                 exit_code=row.exit_code,
                 error_message=err,
+                has_output=has_output,
+                output_preview=output_preview,
                 script_name=script_name,
                 script_version=script_version,
                 original_ts=iso(row.original_ts) or "",

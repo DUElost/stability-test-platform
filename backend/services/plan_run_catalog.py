@@ -43,6 +43,7 @@ from backend.services.plan_run_read_common import (
     iso as _iso,
     resolve_plan_name,
 )
+from backend.services.specialty_result_projection import resolve_plan_run_specialty_key
 
 PLAN_RUN_UI_STATUS_FINISHING = "finishing"
 
@@ -154,6 +155,7 @@ def _plan_run_out(
     device_count: int | None = None,
     parameter_projection: Any | None = None,
     *,
+    specialty_key: str | None = None,
     ui_status: str | None = None,
     finishing_kind_counts: dict | None = None,
     finishing_deadline_at: str | None = None,
@@ -175,6 +177,7 @@ def _plan_run_out(
         next_plan_triggered=bool(pr.next_plan_triggered),
         plan_name=plan_name,
         project_key=pr.project.project_key if pr.project else None,
+        specialty_key=specialty_key,
         capabilities=_plan_run_capabilities(pr),
         jobs=jobs or [],
         # Distinct devices, not JobInstance row count (#747). List and detail
@@ -517,6 +520,7 @@ def build_plan_run_detail(
         plan_name=resolve_plan_name(db, pr),
         device_count=device_count,
         parameter_projection=projection,
+        specialty_key=resolve_plan_run_specialty_key(db, pr),
         ui_status=finishing_agg.get("ui_status"),
         finishing_kind_counts=finishing_agg.get("finishing_kind_counts"),
         finishing_deadline_at=finishing_agg.get("finishing_deadline_at"),
