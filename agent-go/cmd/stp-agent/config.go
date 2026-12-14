@@ -1,0 +1,194 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/DUElost/stability-test-platform/agent-go/internal/adb"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/telemetry"
+)
+
+// Version is overridden at link time via -ldflags "-X main.Version=...".
+var Version = "2.0.0-dev"
+
+// Config holds runtime configuration for the stp-agent V2 Go daemon.
+type Config struct {
+	HostID               string
+	AgentInstanceID      string
+	AgentVersion         string
+	PrivVersion          string
+	NATSURL              string
+	NATSAuth             natsclient.AuthConfig
+	NATSStreamMaxBytes   int64
+	DurableConsumer      string
+	ADBAddr              string
+	ADBBin               string
+	StateDir             string
+	ScriptsRoot          string
+	PythonBin            string
+	DiskPath             string
+	FlashKLaneLimit      int
+	VBUSSlotCount        uint32
+	HeartbeatInterval    time.Duration
+	CapabilitiesInterval time.Duration
+	HealthTimeout        time.Duration
+	ShutdownGrace        time.Duration
+	RequireADBHealth     bool
+	ShowVersion          bool
+	HealthCheck          bool
+}
+
+// ParseConfig loads Config from envLookup + CLI args without mutating global flags.
+func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer) (Config, error) {
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	getEnv := func(key, fallback string) string {
+		if v := strings.TrimSpace(envLookup(key)); v != "" {
+			return v
+		}
+		return fallback
+	}
+	getInt := func(key string, fallback int) int {
+		if v := strings.TrimSpace(envLookup(key)); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				return n
+			}
+		}
+		return fallback
+	}
+	getInt64 := func(key string, fallback int64) int64 {
+		if v := strings.TrimSpace(envLookup(key)); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return n
+			}
+		}
+		return fallback
+	}
+
+	defaultHost, _ := os.Hostname()
+	defaultStateDir := filepath.Join(os.TempDir(), "stp-agent-state")
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		defaultStateDir = filepath.Join(home, ".local", "state", "stp-agent")
+	}
+
+	cfg := Config{
+		HostID:          getEnv("STP_HOST_ID", defaultHost),
+		AgentInstanceID: getEnv("STP_AGENT_INSTANCE_ID", ""),
+		AgentVersion:    getEnv("STP_AGENT_VERSION", Version),
+		PrivVersion:     getEnv("STP_PRIV_VERSION", ""),
+		NATSURL:         getEnv("STP_NATS_URL", ""),
+		NATSAuth: natsclient.AuthConfig{
+			CredsFile:    getEnv("STP_NATS_CREDS_FILE", ""),
+			NKeySeedFile: getEnv("STP_NATS_NKEY_SEED_FILE", ""),
+			Username:     getEnv("STP_NATS_USER", ""),
+			Password:     getEnv("STP_NATS_PASSWORD", ""),
+			Token:        getEnv("STP_NATS_TOKEN", ""),
+			TLSCAFile:    getEnv("STP_NATS_TLS_CA_FILE", ""),
+			TLSCertFile:  getEnv("STP_NATS_TLS_CERT_FILE", ""),
+			TLSKeyFile:   getEnv("STP_NATS_TLS_KEY_FILE", ""),
+		},
+		NATSStreamMaxBytes:   getInt64("STP_NATS_STREAM_MAX_BYTES", natsclient.DefaultStreamMaxBytes),
+		DurableConsumer:      getEnv("STP_NATS_DURABLE_CONSUMER", ""),
+		ADBAddr:              getEnv("STP_ADB_ADDR", adb.DefaultServerAddr),
+		ADBBin:               getEnv("STP_ADB_BIN", "adb"),
+		StateDir:             getEnv("STP_STATE_DIR", defaultStateDir),
+		ScriptsRoot:          getEnv("STP_SCRIPTS_ROOT", ""),
+		PythonBin:            getEnv("STP_PYTHON_BIN", "python3"),
+		DiskPath:             getEnv("STP_DISK_PATH", "/"),
+		FlashKLaneLimit:      getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
+		VBUSSlotCount:        uint32(maxInt(0, getInt("STP_VBUS_SLOT_COUNT", 0))),
+		HeartbeatInterval:    time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
+		CapabilitiesInterval: time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
+		HealthTimeout:        time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
+		ShutdownGrace:        time.Duration(maxInt(1, getInt("STP_SHUTDOWN_GRACE_SECONDS", 15))) * time.Second,
+	}
+
+	fs := flag.NewFlagSet("stp-agent", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	fs.BoolVar(&cfg.ShowVersion, "version", false, "print stp-agent version and exit")
+	fs.BoolVar(&cfg.HealthCheck, "health-check", false, "verify NATS (+ optional ADB) connectivity and exit")
+	fs.BoolVar(&cfg.RequireADBHealth, "require-adb", false, "fail --health-check if local ADB server is unreachable")
+	fs.StringVar(&cfg.HostID, "host-id", cfg.HostID, "host identifier (env: STP_HOST_ID)")
+	fs.StringVar(&cfg.NATSURL, "nats-url", cfg.NATSURL, "NATS JetStream URL (env: STP_NATS_URL)")
+	fs.StringVar(&cfg.ADBAddr, "adb-addr", cfg.ADBAddr, "local ADB server TCP addr (env: STP_ADB_ADDR)")
+	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "persistent local state/outbox directory (env: STP_STATE_DIR)")
+	fs.StringVar(&cfg.ScriptsRoot, "scripts-root", cfg.ScriptsRoot, "external script packages root (env: STP_SCRIPTS_ROOT)")
+	fs.IntVar(&cfg.FlashKLaneLimit, "flash-k-lane-limit", cfg.FlashKLaneLimit, "Stage 1 flash K-Lane concurrency limit")
+
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.ScriptsRoot == "" && cfg.StateDir != "" {
+		cfg.ScriptsRoot = filepath.Join(cfg.StateDir, "scripts")
+	}
+	if cfg.AgentInstanceID == "" {
+		cfg.AgentInstanceID = generateInstanceID(cfg.HostID)
+	}
+	if cfg.FlashKLaneLimit <= 0 {
+		cfg.FlashKLaneLimit = engine.DefaultFlashKLaneLimit
+	}
+	return cfg, nil
+}
+
+// Validate checks mandatory fields before starting the daemon or health check.
+func (c Config) Validate() error {
+	if c.ShowVersion {
+		return nil
+	}
+	if strings.TrimSpace(c.HostID) == "" {
+		return errors.New("stp-agent: STP_HOST_ID / --host-id must not be empty")
+	}
+	if strings.TrimSpace(c.NATSURL) == "" {
+		return errors.New("stp-agent: STP_NATS_URL / --nats-url must not be empty")
+	}
+	if !c.HealthCheck && strings.TrimSpace(c.StateDir) == "" {
+		return errors.New("stp-agent: STP_STATE_DIR / --state-dir must not be empty")
+	}
+	return nil
+}
+
+// RedactedSummary returns a safe diagnostic summary with zero credentials.
+func (c Config) RedactedSummary() string {
+	return fmt.Sprintf(
+		"host_id=%s instance=%s version=%s nats=%s adb=%s state_dir=%s k_lane=%d",
+		c.HostID,
+		c.AgentInstanceID,
+		c.AgentVersion,
+		natsclient.RedactURL(c.NATSURL),
+		c.ADBAddr,
+		c.StateDir,
+		c.FlashKLaneLimit,
+	)
+}
+
+func generateInstanceID(hostID string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	prefix := strings.TrimSpace(hostID)
+	if prefix == "" {
+		prefix = "agent"
+	}
+	return fmt.Sprintf("%s-%d-%s", prefix, os.Getpid(), hex.EncodeToString(b[:]))
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
