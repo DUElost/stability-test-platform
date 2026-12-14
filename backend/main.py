@@ -74,6 +74,7 @@ from backend.api.routes.plan_runs import router as plan_runs_router
 from backend.api.routes.plan_run_tree import router as plan_run_tree_router
 from backend.api.routes.plan_run_devices_v2 import router as plan_run_devices_v2_router
 from backend.api.routes.segment_evidence import router as segment_evidence_router
+from backend.api.routes.specialty_results import router as specialty_results_router
 from backend.api.routes.dedup import router as dedup_router
 from backend.api.routes.dedup import scan_router as dedup_scan_router
 from backend.api.routes.jira_handoff import router as jira_handoff_router
@@ -587,6 +588,7 @@ _fastapi_app.include_router(plan_runs_router)
 _fastapi_app.include_router(plan_run_tree_router)
 _fastapi_app.include_router(plan_run_devices_v2_router)
 _fastapi_app.include_router(segment_evidence_router)
+_fastapi_app.include_router(specialty_results_router)
 _fastapi_app.include_router(dedup_router)
 _fastapi_app.include_router(dedup_scan_router)
 _fastapi_app.include_router(jira_handoff_router)

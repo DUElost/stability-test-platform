@@ -26,6 +26,11 @@ import BusinessFlowStepper from '@/components/plan-run/BusinessFlowStepper';
 import DeviceOverview from '@/components/plan-run/DeviceOverview';
 import { filterMinimapDevices } from '@/components/plan-run/deviceUiStatus';
 import DeviceDetailDrawer from '@/components/plan-run/DeviceDetailDrawer';
+import {
+  getSpecialtyViewConfig,
+  resolvePlanRunSpecialtyKey,
+  useSpecialtyTableSlot,
+} from '@/components/plan-run/specialty-views';
 import PlanSnapshotDrawer from '@/components/plan-run/PlanSnapshotDrawer';
 import DispatchGateCard from '@/components/plan-run/DispatchGateCard';
 import ArchiveStatusCard from '@/components/plan-run/ArchiveStatusCard';
@@ -328,6 +333,23 @@ export default function PlanRunDetailPage() {
     setLeftPanelOpen(false);
     setFocusMode('summary');
   };
+
+  // ADR-0079 D1：按冻结快照优先的 specialty_key 从统一注册表装配 3 个标准插槽
+  const specialtyKey = useMemo(
+    () => resolvePlanRunSpecialtyKey(runQ.data),
+    [runQ.data],
+  );
+  const specialtyView = useMemo(
+    () => getSpecialtyViewConfig(specialtyKey),
+    [specialtyKey],
+  );
+  const specialtyTableSlot = useSpecialtyTableSlot(id, specialtyKey);
+  const SpecialtySummarySlot = specialtyView.SummarySlot;
+  const hideEmptyCrashView =
+    specialtyView.hideEmptyCrashAndScanCards &&
+    !watcherQ.isLoading &&
+    !watcherQ.isError &&
+    (watcherQ.data?.total ?? 0) === 0;
 
   const handleSelectTreeNode = (planRunId: number) => {
     setLeftPanelOpen(false);
@@ -639,6 +661,11 @@ export default function PlanRunDetailPage() {
                   </div>
                 )}
 
+                {/* ADR-0079 插槽 1：专项 KPI 与有效性摘要区 */}
+                {SpecialtySummarySlot && (
+                  <SpecialtySummarySlot runId={id} isTerminal={isTerminal} />
+                )}
+
                 {/* Minimap 与设备态势常驻置顶（Owner 硬保留约束） */}
                 <DeviceOverview
                   minimapData={minimapQ.data}
@@ -665,6 +692,8 @@ export default function PlanRunDetailPage() {
                   onPageSizeChange={setDevicePageSize}
                   onSelectJobId={setSelectedJobId}
                   selectedJobId={selectedJobId}
+                  specialtyColumns={specialtyTableSlot.columns}
+                  specialtyContext={specialtyTableSlot.context}
                 />
 
                 <StateTabs
@@ -701,35 +730,46 @@ export default function PlanRunDetailPage() {
                     id="plan-run-panel-monitoring"
                     className="space-y-3"
                   >
-                    <AnomalyDashboard
-                      runId={id}
-                      data={watcherQ.data}
-                      isLoading={watcherQ.isLoading}
-                      isError={watcherQ.isError}
-                      timeScope={watcherTimeScope}
-                      onTimeScopeChange={setWatcherTimeScope}
-                      onSelectDeviceSerial={(serial) => {
-                        // B3-3（契约 §5.1 规则 5）：Watcher 串号反查复用 Minimap 全集轻量索引，不依赖单页表格
-                        const matched = minimapQ.data?.devices.find(
-                          (d) => d.device_serial === serial,
-                        );
-                        if (matched) {
-                          setSelectedJobId(matched.job_id);
-                        } else {
-                          navigate(
-                            `/execution/plan-runs/${id}/logs?q=${encodeURIComponent(serial)}`,
+                    {hideEmptyCrashView ? (
+                      <div
+                        data-testid="specialty-empty-crash-hint"
+                        className={cn(PANEL.root, 'p-4 text-xs', TEXT.subtitle)}
+                      >
+                        当前 {specialtyView.displayName} 专项未检测到崩溃或异常日志事件；专项轮次与判定结果请查看上方专项汇总卡片。
+                      </div>
+                    ) : (
+                      <AnomalyDashboard
+                        runId={id}
+                        data={watcherQ.data}
+                        isLoading={watcherQ.isLoading}
+                        isError={watcherQ.isError}
+                        timeScope={watcherTimeScope}
+                        onTimeScopeChange={setWatcherTimeScope}
+                        onSelectDeviceSerial={(serial) => {
+                          // B3-3（契约 §5.1 规则 5）：Watcher 串号反查复用 Minimap 全集轻量索引，不依赖单页表格
+                          const matched = minimapQ.data?.devices.find(
+                            (d) => d.device_serial === serial,
                           );
-                        }
-                      }}
-                    />
+                          if (matched) {
+                            setSelectedJobId(matched.job_id);
+                          } else {
+                            navigate(
+                              `/execution/plan-runs/${id}/logs?q=${encodeURIComponent(serial)}`,
+                            );
+                          }
+                        }}
+                      />
+                    )}
 
-                    <ArchiveStatusCard
-                      opsMetrics={watcherQ.data?.archive?.ops_metrics}
-                      linkStats={watcherQ.data?.archive?.link_stats}
-                      isLoading={watcherQ.isLoading}
-                      isError={watcherQ.isError}
-                      onRetry={() => void watcherQ.refetch()}
-                    />
+                    {!specialtyView.hideEmptyCrashAndScanCards && (
+                      <ArchiveStatusCard
+                        opsMetrics={watcherQ.data?.archive?.ops_metrics}
+                        linkStats={watcherQ.data?.archive?.link_stats}
+                        isLoading={watcherQ.isLoading}
+                        isError={watcherQ.isError}
+                        onRetry={() => void watcherQ.refetch()}
+                      />
+                    )}
                   </div>
                 )}
 
@@ -743,12 +783,23 @@ export default function PlanRunDetailPage() {
                     {isTerminal && <LogEventsCard runId={id} isTerminal />}
                     {isTerminal && <TestCaseResultsCard runId={id} isTerminal />}
 
-                    <DedupReportCard
-                      runId={id}
-                      uploadSummary={runQ.data?.run_context?.upload_summary}
-                      extractSummary={runQ.data?.run_context?.extract}
-                      mergePlatforms={runQ.data?.run_context?.merge_platforms}
-                    />
+                    {specialtyView.hideEmptyCrashAndScanCards ? (
+                      specialtyView.nonScanDeliveryHint && (
+                        <div
+                          data-testid="specialty-non-scan-delivery-hint"
+                          className={cn(PANEL.root, 'p-4 text-xs', TEXT.subtitle)}
+                        >
+                          {specialtyView.nonScanDeliveryHint}
+                        </div>
+                      )
+                    ) : (
+                      <DedupReportCard
+                        runId={id}
+                        uploadSummary={runQ.data?.run_context?.upload_summary}
+                        extractSummary={runQ.data?.run_context?.extract}
+                        mergePlatforms={runQ.data?.run_context?.merge_platforms}
+                      />
+                    )}
 
                     <JiraRunHistory planRunId={id} />
                   </div>
@@ -867,6 +918,7 @@ export default function PlanRunDetailPage() {
         navScopeLabel={deviceViewMode === 'table' ? '本页' : undefined}
         onPrevDevice={handlePrevDevice}
         onNextDevice={handleNextDevice}
+        specialtyKey={specialtyKey}
       />
 
       {/* #3350 + #3653 U4 + B3-3：快照设备选择器复用 Minimap 全集轻量索引，不随表格翻页截断 */}
