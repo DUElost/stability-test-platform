@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#3b82f6" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>稳定性测试平台</title>
-    <!-- 防 FOUC：在 React hydrate 前按 localStorage / 系统偏好挂 .dark -->
+    <!-- 防 FOUC：在 React hydrate 前按 localStorage / 系统偏好挂 .dark 与 data-ui-theme -->
     <script>
       (function () {
         try {
@@ -21,6 +21,9 @@
               window.matchMedia('(prefers-color-scheme: dark)').matches);
           if (dark) document.documentElement.classList.add('dark');
           document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+          var p = localStorage.getItem('stp.themePreset');
+          var valid = p === 'precision' || p === 'cockpit' || p === 'studio' || p === 'obsidian';
+          document.documentElement.dataset.uiTheme = valid ? p : 'precision';
         } catch (e) {}
       })();
     </script>

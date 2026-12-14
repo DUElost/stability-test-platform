@@ -60,6 +60,10 @@ import {
   isDeviceLinkReachable,
 } from '@/components/plan-run/deviceLinkStatus';
 import { disarmResultLabel, familyLabel } from '@/components/device/deviceReturn';
+import {
+  getSpecialtyViewConfig,
+  StepOutputPreviewToggle,
+} from './specialty-views';
 
 interface Props {
   device: DeviceMatrixItem | PlanRunJobDetail | null;
@@ -82,6 +86,8 @@ interface Props {
   navScopeLabel?: string;
   onPrevDevice?: () => void;
   onNextDevice?: () => void;
+  /** ADR-0079 插槽 3：规范化专项键，用于按注册表装配单机专项详情与产物区。 */
+  specialtyKey?: string | null;
 }
 
 const BUSY_REASON_LABELS: Record<string, string> = {
@@ -134,7 +140,9 @@ function DeviceDetailDrawerInner({
   navScopeLabel,
   onPrevDevice,
   onNextDevice,
+  specialtyKey,
 }: Props) {
+  const SpecialtyDrawerSlot = getSpecialtyViewConfig(specialtyKey).DrawerSlot;
   const [confirmOpen, setConfirmOpen] = useState<null | 'retry' | 'exit'>(null);
   const [copiedSerial, setCopiedSerial] = useState(false);
 
@@ -241,7 +249,7 @@ function DeviceDetailDrawerInner({
                       className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       {copiedSerial ? (
-                        <Check className="h-3.5 w-3.5 text-success" />
+                        <Check className="h-3.5 w-3.5 text-success-text" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
@@ -334,7 +342,7 @@ function DeviceDetailDrawerInner({
             {(device as PlanRunJobDetail).completed_during_abort_drain === true && (
               <span
                 className={cn(
-                  'rounded border border-info/40 bg-info/10 px-1.5 py-0.5 text-[10px] font-semibold text-info',
+                  'rounded border border-info/40 bg-info/10 px-1.5 py-0.5 text-[10px] font-semibold text-info-text',
                 )}
                 data-testid="device-drawer-completed-during-abort-drain"
                 title="主状态仍以 Job 状态为准；此徽章表示中止排空中完成原子交付"
@@ -345,7 +353,7 @@ function DeviceDetailDrawerInner({
             {(device as PlanRunJobDetail).atomic_group_completed === true && (
               <span
                 className={cn(
-                  'rounded border border-success/40 bg-success/10 px-1.5 py-0.5 text-[10px] font-semibold text-success',
+                  'rounded border border-success/40 bg-success/10 px-1.5 py-0.5 text-[10px] font-semibold text-success-text',
                 )}
                 data-testid="device-drawer-atomic-group-completed"
                 title="主状态仍以 Job 状态为准；此徽章表示冻结 atomic_group 已实证成功"
@@ -398,7 +406,7 @@ function DeviceDetailDrawerInner({
                     false,
                     device.ui_status === 'failed'
                       ? 'text-destructive-text font-semibold'
-                      : 'text-warning font-semibold',
+                      : 'text-warning-text font-semibold',
                     true,
                   ] as KvRow]
                 : []),
@@ -424,7 +432,7 @@ function DeviceDetailDrawerInner({
                     'BUSY 来源',
                     busyReasonLabel(device.busy_reason),
                     false,
-                    'text-warning font-semibold',
+                    'text-warning-text font-semibold',
                   ] as KvRow]
                 : []),
               ...(device.busy_lease_job_id != null
@@ -443,6 +451,15 @@ function DeviceDetailDrawerInner({
           />
 
           <DisarmResultsBlock results={device.disarm_results} />
+
+          {/* ADR-0079 插槽 3：单机专项结构化结果摘要与专属产物下载 */}
+          {SpecialtyDrawerSlot && device.job_id ? (
+            <SpecialtyDrawerSlot
+              runId={runId}
+              jobId={device.job_id}
+              deviceSerial={device.device_serial}
+            />
+          ) : null}
 
           {device.log_signal_count > 0 && (
             <div className={cn('mt-4 rounded-lg border-l-4 border-warning px-3 py-2 text-xs', ALERT_BOX.warning)}>
@@ -589,8 +606,8 @@ function DeviceDetailDrawerInner({
                   data-testid="device-drawer-error"
                   className="flex flex-col items-center justify-center gap-2 py-12 text-center text-xs"
                 >
-                  <AlertCircle className="h-6 w-6 text-destructive/70" />
-                  <div className="font-semibold text-destructive">加载单机详情失败</div>
+                  <AlertCircle className="h-6 w-6 text-destructive-text" />
+                  <div className="font-semibold text-destructive-text">加载单机详情失败</div>
                   <p className={TEXT.subtitle}>Job 可能不存在或不属于当前 PlanRun。</p>
                   {onRetryLoad && (
                     <Button variant="outline" size="sm" onClick={onRetryLoad}>
@@ -764,6 +781,8 @@ const ARTIFACT_LABELS: Record<string, string> = {
   aee_crash: 'AEE',
   vendor_aee_crash: 'Vendor AEE',
   bugreport: 'Bugreport',
+  aging_ddr_csv: 'Aging DDR CSV',
+  aging_ddr_detail_json: 'Aging DDR JSON',
 };
 
 function JobTimelineBlock({
@@ -836,6 +855,12 @@ function JobTimelineBlock({
                         {item.error_message}
                       </p>
                     ) : null}
+                    {item.has_output && item.output_preview ? (
+                      <StepOutputPreviewToggle
+                        traceId={item.id}
+                        outputPreview={item.output_preview}
+                      />
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -874,7 +899,7 @@ function JobWatcherSignalsBlock({
         className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold hover:bg-muted/40"
       >
         <span className="inline-flex items-center gap-1.5">
-          <ShieldAlert className="h-3.5 w-3.5 text-warning" />
+          <ShieldAlert className="h-3.5 w-3.5 text-warning-text" />
           Watcher 异常明细
           <span className={cn('font-mono font-normal', TEXT.subtitle)}>({signalCount})</span>
         </span>
@@ -903,7 +928,7 @@ function JobWatcherSignalsBlock({
                 {signalsQ.data.items.map((sig) => (
                   <li key={sig.id} className="rounded border border-border/60 px-2 py-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] font-medium text-warning">
+                      <span className="font-mono text-[11px] font-medium text-warning-text">
                         {sig.category}
                         <span className={cn('ml-1.5 font-normal', TEXT.subtitle)}>({sig.source})</span>
                       </span>
@@ -953,7 +978,7 @@ function CrashArtifactsBlock({ runId, jobId }: { runId: number; jobId: number })
   return (
     <div className="mt-4" data-testid="crash-artifacts-block">
       <div className={cn('mb-1 flex items-center gap-1 text-xs font-semibold', TEXT.body)}>
-        <FileWarning className="h-3.5 w-3.5 text-warning" />
+        <FileWarning className="h-3.5 w-3.5 text-warning-text" />
         Crash 产物（{crashArtifacts.length}）
       </div>
       <div className="space-y-1">

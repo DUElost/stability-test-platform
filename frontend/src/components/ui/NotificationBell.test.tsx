@@ -76,4 +76,17 @@ describe('NotificationBell (#1195)', () => {
 
     expect(await screen.findByText('暂无通知')).toBeTruthy();
   });
+
+  it('closes dropdown when pressing Escape', async () => {
+    (api.notifications.listLogs as ReturnType<typeof vi.fn>).mockResolvedValue({
+      items: [],
+    });
+
+    render(<NotificationBell />, { wrapper });
+    await openBell();
+    expect(await screen.findByText('暂无通知')).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByText('暂无通知')).toBeNull();
+  });
 });

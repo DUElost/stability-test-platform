@@ -1,5 +1,6 @@
 import { AlertTriangle } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 import type { HostFailureRateItem } from '@/utils/api/types';
 import { VerticalRateBarChart, type RateBarRow } from './VerticalRateBarChart';
 
@@ -27,7 +28,7 @@ function getBarColor(rate: number): string {
 
 function renderTooltip(item: RateBarRow<HostFailureRateItem>) {
   return (
-    <div className="bg-popover border border-border rounded-lg p-2 shadow-md text-xs">
+    <div className={CHART_SECTION.tooltip}>
       <div className="text-muted-foreground mb-1">{item.hostname || item.host_id}</div>
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground">失败率:</span>

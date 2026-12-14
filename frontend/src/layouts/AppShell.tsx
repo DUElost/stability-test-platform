@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { clearAppQueryCache } from '@/components/QueryProvider';
 import { useSocketIO, disconnectDashSocket } from '@/hooks/useSocketIO';
+import { disconnectRealtimeV2 } from '@/hooks/useRealtimeV2';
 import { useCrossClientSync } from '@/hooks/useCrossClientSync';
 import { useAuthSession } from '@/hooks/useAuthSession';
 import { useHeaderSlot } from '@/contexts/HeaderSlotContext';
@@ -98,6 +99,7 @@ export default function AppShell() {
     }
     clearAppQueryCache();
     disconnectDashSocket();
+    disconnectRealtimeV2();
     navigate('/login');
   };
 

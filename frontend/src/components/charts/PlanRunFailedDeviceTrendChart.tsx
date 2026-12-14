@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TrendingUp } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 import type { PlanRunFailedDevicePoint } from '@/utils/api/types';
 
 export type PlanRunFailedDeviceTrendPoint = PlanRunFailedDevicePoint;
@@ -87,7 +88,7 @@ export function PlanRunFailedDeviceTrendChart({
                   if (active && payload && payload.length) {
                     const item = payload[0]?.payload as PlanRunFailedDeviceTrendPoint & { label: string; failed: number };
                     return (
-                      <div className="bg-popover border border-border rounded-lg p-2 shadow-md text-xs">
+                      <div className={CHART_SECTION.tooltip}>
                         <div className="text-muted-foreground mb-1">{item.date}</div>
                         <div className="flex items-center gap-2">
                           <span

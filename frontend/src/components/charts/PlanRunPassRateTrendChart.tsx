@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TrendingUp } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 import type { PlanRunPassRatePoint } from '@/utils/api/types';
 
 /** ADR-0048 v1.1（#2982）：通过率作为纯展示指标回归，与「失败设备数趋势」双口径并存。 */
@@ -90,7 +91,7 @@ export function PlanRunPassRateTrendChart({
                   if (active && payload && payload.length) {
                     const item = payload[0]?.payload as PlanRunPassRateTrendPoint & { label: string; ratePct: number | null };
                     return (
-                      <div className="bg-popover border border-border rounded-lg p-2 shadow-md text-xs">
+                      <div className={CHART_SECTION.tooltip}>
                         <div className="text-muted-foreground mb-1">{item.date}</div>
                         <div className="flex items-center gap-2">
                           <span

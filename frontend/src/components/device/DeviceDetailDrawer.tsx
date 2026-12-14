@@ -60,17 +60,17 @@ const USB_PRESENCE_META: Record<
 > = {
   powered_off: {
     text: 'USB 关机',
-    className: 'bg-info/15 text-info',
+    className: 'bg-info/15 text-info-text',
     hint: '槽位口为关机态（0e8d:2046），可走 USB 切电刷机',
   },
   adb_mode: {
     text: 'USB 开机',
-    className: 'bg-success/15 text-success',
+    className: 'bg-success/15 text-success-text',
     hint: '槽位口为开机 ADB 态（0e8d:201c）',
   },
   other: {
     text: 'USB 其他',
-    className: 'bg-warning/20 text-warning',
+    className: 'bg-warning/20 text-warning-text',
     hint: '槽位口有枚举，但不是已知的关机或开机态',
   },
   absent: {
@@ -82,14 +82,14 @@ const USB_PRESENCE_META: Record<
 
 function temperatureTextClass(temperature: number): string {
   if (temperature > 45) return 'text-destructive-text';
-  if (temperature > 40) return 'text-warning';
+  if (temperature > 40) return 'text-warning-text';
   return 'text-foreground';
 }
 
 function latencyTextClass(latency: number): string {
   if (latency > 300) return 'text-destructive-text';
-  if (latency > 120) return 'text-warning';
-  return 'text-success';
+  if (latency > 120) return 'text-warning-text';
+  return 'text-success-text';
 }
 
 function computeDisk(device: DeviceTableData) {
@@ -218,7 +218,7 @@ export function DeviceDetailDrawer({
                   className="inline-flex h-6 w-6 items-center justify-center rounded border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                 >
                   {copiedSerial === device.serial ? (
-                    <Check className="h-3.5 w-3.5 text-success" />
+                    <Check className="h-3.5 w-3.5 text-success-text" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
@@ -230,7 +230,7 @@ export function DeviceDetailDrawer({
                   </span>
                 ) : null}
                 {!device.retired_at && device.is_stale ? (
-                  <span className="rounded-full bg-warning/20 px-2 py-0.5 text-[11px] text-warning">
+                  <span className="rounded-full bg-warning/20 px-2 py-0.5 text-[11px] text-warning-text">
                     陈旧
                   </span>
                 ) : null}
@@ -402,7 +402,7 @@ export function DeviceDetailDrawer({
                     VID:PID {device.usb_presence.vid_pid ?? '无'}
                   </span>
                   {!device.usb_presence.host_online ? (
-                    <span className="text-[11px] text-warning">主机离线（数据可能已过期）</span>
+                    <span className="text-[11px] text-warning-text">主机离线（数据可能已过期）</span>
                   ) : null}
                 </div>
               ) : null}
@@ -518,12 +518,12 @@ export function DeviceDetailDrawer({
                         'h-4 w-4',
                         device.active_network_status === 'RELEASING' ||
                           device.active_network_status === 'RELEASE_FAILED'
-                          ? 'text-warning'
-                          : 'text-success',
+                          ? 'text-warning-text'
+                          : 'text-success-text',
                       )}
                     />
                   ) : device.network_latency != null ? (
-                    <Wifi className="h-4 w-4 text-success" />
+                    <Wifi className="h-4 w-4 text-success-text" />
                   ) : (
                     <WifiOff className="h-4 w-4 text-muted-foreground" />
                   )}

@@ -249,7 +249,7 @@ describe('ExpandableHostTable', () => {
 
       const usb = screen.getByText('USB 6');
       expect(usb).toBeInTheDocument();
-      expect(usb).not.toHaveClass('text-warning');
+      expect(usb).not.toHaveClass('text-warning-text');
       expect(usb.getAttribute('title')).toContain('lsusb');
     });
 
@@ -257,7 +257,7 @@ describe('ExpandableHostTable', () => {
       render(<ExpandableHostTable hosts={[{ ...host, device_count: 6, usb_device_count: 8 }]} />);
 
       const usb = screen.getByText('USB 8');
-      expect(usb).toHaveClass('text-warning');
+      expect(usb).toHaveClass('text-warning-text');
       expect(usb.getAttribute('title')).toContain('USB 枚举 8 台 > ADB 在线 6 台');
       // 「在线」仍保持 adb 口径，不被 USB 值污染
       expect(screen.getByText('在线 6')).toBeInTheDocument();

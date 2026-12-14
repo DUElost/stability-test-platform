@@ -16,6 +16,7 @@ export default tseslint.config(
       'dist-prod/**',
       'node_modules/**',
       'coverage/**',
+      'src/utils/api/generated/**',
       '*.config.js',
       '*.config.ts',
     ],

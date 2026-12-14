@@ -33,11 +33,11 @@ interface FilterWorkbenchProps {
 }
 
 const QUICK_VIEW_ACTIVE_TONE: Record<NonNullable<QuickViewOption['tone']>, string> = {
-  default: 'bg-background text-foreground shadow-xs border-border/80',
+  default: 'bg-card text-foreground shadow-xs border-border/80',
   primary: 'bg-primary/10 text-primary border-primary/30 shadow-xs',
-  success: 'bg-success/10 text-success border-success/30 shadow-xs',
-  warning: 'bg-warning/15 text-warning border-warning/30 shadow-xs',
-  danger: 'bg-destructive/10 text-destructive border-destructive/30 shadow-xs',
+  success: 'bg-success/10 text-success-text border-success/30 shadow-xs',
+  warning: 'bg-warning/12 text-warning-text border-warning/30 shadow-xs',
+  danger: 'bg-destructive/10 text-destructive-text border-destructive/30 shadow-xs',
 };
 
 /**
@@ -62,9 +62,9 @@ export function FilterWorkbench({
   );
 
   return (
-    <div className="rounded-xl border border-border/90 bg-card shadow-xs">
+    <div className="surface-card border border-border bg-card">
       {hasTopRow && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/60 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/70 px-3.5 py-2.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             {quickViews && quickViews.length > 0 ? (
               <div
@@ -314,7 +314,7 @@ export function MoreFiltersPopover({
       {open && (
         <div
           className={cn(
-            'absolute z-40 mt-1.5 w-80 rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-lg ring-1 ring-border/50',
+            'surface-popover absolute z-40 mt-1.5 w-80 border border-border bg-popover p-4 text-popover-foreground ring-1 ring-border/50',
             align === 'right' ? 'right-0' : 'left-0',
           )}
         >

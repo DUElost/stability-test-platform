@@ -2769,6 +2769,8 @@ export interface PlanRun {
   plan_name?: string | null;
   /** ADR-0029：归属项目 key（plan_run 快照，F2 口径） */
   project_key?: string | null;
+  /** ADR-0072 D2.2 / ADR-0079 D1：规范化专项键（冻结快照优先），驱动前端专项视图插槽 */
+  specialty_key?: string | null;
   /** 列表页：JobInstance 数 ≈ 参与设备量 */
   device_count?: number;
   /** `PlanRunDetailOut.jobs`：detail 端点带 Job 明细（trace 空装），list items 恒为 []
@@ -3467,6 +3469,9 @@ export interface PlanRunJobTraceItem {
   status: string;
   exit_code?: number | null;
   error_message?: string | null;
+  /** #4467 / ADR-0079：该步骤是否有可按需展开的截断版 output 预览。 */
+  has_output?: boolean;
+  output_preview?: string | null;
   script_name?: string | null;
   script_version?: string | null;
   original_ts: string;

@@ -79,7 +79,7 @@ describe('PlanRunKpiGrid', () => {
   it('applies red tone to failed when > 0', () => {
     render(<PlanRunKpiGrid devices={makeDevices({ total: 5, failed: 2, running: 0, completed: 3, unknown: 0, backoff: 0 })} />);
     const cell = screen.getByTestId('kpi-failed');
-    expect(cell.querySelector('.text-destructive')).toBeTruthy();
+    expect(cell.querySelector('.text-destructive-text')).toBeTruthy();
   });
 
   // ── 连接维度 ────────────────────────────────────────────────────────
@@ -104,7 +104,7 @@ describe('PlanRunKpiGrid', () => {
     expect(screen.getByTestId('kpi-disconnected-backoff').textContent).toContain('0');
     // 但连接维度必须暴露出那 2 台
     expect(screen.getByTestId('kpi-link-abnormal').textContent).toContain('2');
-    expect(screen.getByTestId('kpi-link-abnormal').querySelector('.text-warning')).toBeTruthy();
+    expect(screen.getByTestId('kpi-link-abnormal').querySelector('.text-warning-text')).toBeTruthy();
   });
 
   it('全部在线时连接异常为 0', () => {

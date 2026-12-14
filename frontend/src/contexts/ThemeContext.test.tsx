@@ -7,13 +7,19 @@ import {
   applyResolvedTheme,
   THEME_STORAGE_KEY,
 } from './ThemeContext';
+import {
+  applyThemePreset,
+  DEFAULT_THEME_PRESET,
+  THEME_PRESET_STORAGE_KEY,
+} from './themePresets';
 
 function Probe() {
-  const { theme, resolvedTheme, cycleTheme, setTheme } = useTheme();
+  const { theme, resolvedTheme, cycleTheme, setTheme, themePreset, setThemePreset } = useTheme();
   return (
     <div>
       <span data-testid="theme">{theme}</span>
       <span data-testid="resolved">{resolvedTheme}</span>
+      <span data-testid="preset">{themePreset}</span>
       <button type="button" onClick={cycleTheme}>
         cycle
       </button>
@@ -25,6 +31,12 @@ function Probe() {
       </button>
       <button type="button" onClick={() => setTheme('system')}>
         set-system
+      </button>
+      <button type="button" onClick={() => setThemePreset('cockpit')}>
+        set-cockpit
+      </button>
+      <button type="button" onClick={() => setThemePreset('obsidian')}>
+        set-obsidian
       </button>
     </div>
   );
@@ -44,11 +56,13 @@ describe('ThemeProvider', () => {
     localStorage.clear();
     document.documentElement.classList.remove('dark');
     document.documentElement.style.colorScheme = '';
+    delete document.documentElement.dataset.uiTheme;
   });
 
   afterEach(() => {
     localStorage.clear();
     document.documentElement.classList.remove('dark');
+    delete document.documentElement.dataset.uiTheme;
   });
 
   it('defaults to system and applies class from matchMedia', () => {
@@ -123,5 +137,46 @@ describe('ThemeProvider', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     applyResolvedTheme('light');
     expect(document.documentElement.classList.contains('dark')).toBe(false);
+  });
+
+  it('defaults themePreset to precision, persists changes, and ignores invalid stored values', () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        onchange: null,
+      })),
+    );
+
+    localStorage.setItem(THEME_PRESET_STORAGE_KEY, 'unknown-theme');
+    render(
+      <ThemeProvider>
+        <Probe />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByTestId('preset')).toHaveTextContent(DEFAULT_THEME_PRESET);
+    expect(document.documentElement.dataset.uiTheme).toBe('precision');
+
+    act(() => {
+      screen.getByText('set-cockpit').click();
+    });
+    expect(screen.getByTestId('preset')).toHaveTextContent('cockpit');
+    expect(localStorage.getItem(THEME_PRESET_STORAGE_KEY)).toBe('cockpit');
+    expect(document.documentElement.dataset.uiTheme).toBe('cockpit');
+
+    act(() => {
+      screen.getByText('set-obsidian').click();
+    });
+    expect(document.documentElement.dataset.uiTheme).toBe('obsidian');
+
+    applyThemePreset('studio');
+    expect(document.documentElement.dataset.uiTheme).toBe('studio');
   });
 });

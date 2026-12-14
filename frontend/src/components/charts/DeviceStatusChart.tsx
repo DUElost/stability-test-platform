@@ -4,6 +4,7 @@ import { StableResponsiveContainer } from './StableResponsiveContainer';
 import { Skeleton } from '@/components/ui/skeleton';
 import { PieChart as PieChartIcon } from 'lucide-react';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 
 interface DeviceStatusData {
   name: string;
@@ -106,7 +107,7 @@ export function DeviceStatusChart({ data, isLoading }: DeviceStatusChartProps) {
                   const data = payload[0].payload as DeviceStatusData;
                   const percentage = ((data.value / total) * 100).toFixed(1);
                   return (
-                    <div className="bg-popover border border-border rounded-lg p-2 shadow-md">
+                    <div className={CHART_SECTION.tooltip}>
                       <div className="flex items-center gap-2 mb-1">
                         <div
                           className="w-2 h-2 rounded-full"

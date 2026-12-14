@@ -85,6 +85,16 @@ class TelemetryAdmissionV2Settings(DomainSettings):
     )
 
 
+class RealtimeV2Settings(DomainSettings):
+    """V2 FastAPI 原生 WebSocket / SSE 增量推流与 NATS EventHub 配置（ADR-0078 D2）。"""
+
+    stp_v2_ws_enabled: bool = False
+    stp_v2_ws_heartbeat_seconds: int = Field(default=25, ge=5, le=300)
+    stp_v2_ws_max_rooms_per_conn: int = Field(default=32, ge=1, le=256)
+    stp_v2_ws_send_queue_size: int = Field(default=256, ge=16, le=4096)
+    stp_v2_ws_subject_prefix: str = "stp.ui"
+
+
 @lru_cache(maxsize=1)
 def get_nats_settings() -> NatsSettings:
     return NatsSettings()
@@ -100,7 +110,13 @@ def get_telemetry_admission_v2_settings() -> TelemetryAdmissionV2Settings:
     return TelemetryAdmissionV2Settings()
 
 
+@lru_cache(maxsize=1)
+def get_realtime_v2_settings() -> RealtimeV2Settings:
+    return RealtimeV2Settings()
+
+
 def reset_v2_infra_settings_cache() -> None:
     get_nats_settings.cache_clear()
     get_object_store_settings.cache_clear()
     get_telemetry_admission_v2_settings.cache_clear()
+    get_realtime_v2_settings.cache_clear()

@@ -45,7 +45,8 @@ def test_get_async_engine_kwargs_for_postgres_keeps_pool_settings():
     assert get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp") == {
         "pool_pre_ping": True,
         "pool_size": 20,
-        "max_overflow": 20,
+        # ADR-0074 D2 第一阶段：异步主池默认 20+10=30。
+        "max_overflow": 10,
         "pool_recycle": 1800,
         # ADR-0047 v1.1 D2：显式 2s，不再回退 SQLAlchemy 默认 30s。
         "pool_timeout": 2,
@@ -60,15 +61,15 @@ def test_get_async_engine_kwargs_for_sqlite_omits_queue_pool_settings():
     assert get_async_engine_kwargs("sqlite+aiosqlite:///:memory:") == {}
 
 
-# ── #1516：同步池容量（此前回退 QueuePool 默认 5+10=15） ──────────────────────
+# ── ADR-0074 D2 第一阶段：非对称连接池拆分（async 20+10=30，sync 5+5=10） ──────
 
 
 def test_get_sync_engine_kwargs_for_postgres_sets_pool_capacity():
     assert get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp") == {
         "future": True,
         "pool_pre_ping": True,
-        "pool_size": 20,
-        "max_overflow": 20,
+        "pool_size": 5,
+        "max_overflow": 5,
         "pool_recycle": 1800,
         "pool_timeout": 2,
         # #2632：psycopg / psycopg2 直接吃顶层 application_name。
@@ -80,45 +81,56 @@ def test_get_sync_engine_kwargs_for_sqlite_omits_queue_pool_settings():
     assert get_sync_engine_kwargs("sqlite:///:memory:") == {"future": True}
 
 
-def test_sync_and_async_pool_capacity_share_the_same_env(monkeypatch):
-    """两侧同源：改动 env 必须同时改变同步与异步引擎的容量参数。"""
-    monkeypatch.setenv("STP_DB_POOL_SIZE", "44")
-    monkeypatch.setenv("STP_DB_MAX_OVERFLOW", "88")
+def test_asymmetric_pool_env_drives_async_and_sync_independently(monkeypatch):
+    """ADR-0074 D2：异步与同步池独立定容，共享 pool_recycle 与 pool_timeout。"""
+    monkeypatch.setenv("STP_DB_POOL_SIZE", "24")
+    monkeypatch.setenv("STP_DB_MAX_OVERFLOW", "12")
+    monkeypatch.setenv("STP_DB_SYNC_POOL_SIZE", "8")
+    monkeypatch.setenv("STP_DB_SYNC_MAX_OVERFLOW", "4")
     monkeypatch.setenv("STP_DB_POOL_RECYCLE", "600")
     monkeypatch.setenv("STP_DB_POOL_TIMEOUT", "7")
-    expected = {
-        "pool_size": 44,
-        "max_overflow": 88,
-        "pool_recycle": 600,
-        "pool_timeout": 7,
-    }
 
-    for kwargs in (
-        get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp"),
-        get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp"),
-    ):
-        for key, value in expected.items():
-            assert kwargs[key] == value, f"{key} 未随 env 同步"
+    async_kwargs = get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp")
+    sync_kwargs = get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp")
+
+    assert async_kwargs["pool_size"] == 24
+    assert async_kwargs["max_overflow"] == 12
+    assert async_kwargs["pool_recycle"] == 600
+    assert async_kwargs["pool_timeout"] == 7
+
+    assert sync_kwargs["pool_size"] == 8
+    assert sync_kwargs["max_overflow"] == 4
+    assert sync_kwargs["pool_recycle"] == 600
+    assert sync_kwargs["pool_timeout"] == 7
 
 
 def test_pool_env_invalid_or_non_positive_falls_back_to_default(monkeypatch):
-    """容量误配（非数字 / 空串 / 0 / 负数）回退默认，不得退化成零容量池。"""
+    """容量误配（非数字 / 空串 / 0 / 负数）回退各自默认，不得退化成零容量池。"""
     for raw in ("abc", "", "0", "-5"):
         monkeypatch.setenv("STP_DB_POOL_SIZE", raw)
-        kwargs = get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp")
-        assert kwargs["pool_size"] == 20, f"raw={raw!r} 未回退默认"
+        monkeypatch.setenv("STP_DB_MAX_OVERFLOW", raw)
+        monkeypatch.setenv("STP_DB_SYNC_POOL_SIZE", raw)
+        monkeypatch.setenv("STP_DB_SYNC_MAX_OVERFLOW", raw)
+        async_kwargs = get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp")
+        sync_kwargs = get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp")
+        assert async_kwargs["pool_size"] == 20, f"async pool_size raw={raw!r} 未回退默认"
+        assert async_kwargs["max_overflow"] == 10, f"async max_overflow raw={raw!r} 未回退默认"
+        assert sync_kwargs["pool_size"] == 5, f"sync pool_size raw={raw!r} 未回退默认"
+        assert sync_kwargs["max_overflow"] == 5, f"sync max_overflow raw={raw!r} 未回退默认"
 
 
-# ── ADR-0047 v1.1 D1：池容量的单一读数口与预算口径 ────────────────────────────
+# ── ADR-0047 v1.1 D1 / ADR-0074 D2：非对称池容量的单一读数口与预算口径 ─────────
 
 
 def test_pool_capacity_single_source_of_truth(monkeypatch):
-    """`pool_capacity()` 是门禁与引擎共用的一份算术（默认 20+20 × 2 引擎）。"""
+    """`pool_capacity()` 是门禁与引擎共用的一份算术（默认 async 20+10=30 + sync 5+5=10 = 40）。"""
     from backend.core.database import DB_POOL_ENGINES, pool_capacity
 
     for name in (
         "STP_DB_POOL_SIZE",
         "STP_DB_MAX_OVERFLOW",
+        "STP_DB_SYNC_POOL_SIZE",
+        "STP_DB_SYNC_MAX_OVERFLOW",
         "STP_DB_POOL_RECYCLE",
         "STP_DB_POOL_TIMEOUT",
     ):
@@ -127,30 +139,40 @@ def test_pool_capacity_single_source_of_truth(monkeypatch):
     cap = pool_capacity()
     assert cap == {
         "pool_size": 20,
-        "max_overflow": 20,
+        "max_overflow": 10,
         "pool_timeout": 2,
-        "per_engine": 40,
+        "async_pool_size": 20,
+        "async_max_overflow": 10,
+        "async_max": 30,
+        "sync_pool_size": 5,
+        "sync_max_overflow": 5,
+        "sync_max": 10,
+        "per_engine": 30,
         "engines": DB_POOL_ENGINES,
-        "app_total": 80,
+        "app_total": 40,
     }
     # 两侧引擎 kwargs 必须与读数口一致——否则门禁校验的就不是真正生效的池。
-    for kwargs in (
-        get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp"),
-        get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp"),
-    ):
-        assert kwargs["pool_size"] + kwargs["max_overflow"] == cap["per_engine"]
+    async_kwargs = get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp")
+    sync_kwargs = get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp")
+    assert async_kwargs["pool_size"] + async_kwargs["max_overflow"] == cap["async_max"]
+    assert sync_kwargs["pool_size"] + sync_kwargs["max_overflow"] == cap["sync_max"]
+    assert cap["async_max"] + cap["sync_max"] == cap["app_total"]
 
 
 def test_pool_capacity_follows_env(monkeypatch):
-    """env 改一处 ⇒ 读数口的每引擎/总量都跟着变（门禁才能拦住误配）。"""
+    """env 改一处 ⇒ 读数口的分引擎上限与 app_total 同步变化（门禁才能拦住误配）。"""
     from backend.core.database import pool_capacity
 
     monkeypatch.setenv("STP_DB_POOL_SIZE", "30")
     monkeypatch.setenv("STP_DB_MAX_OVERFLOW", "60")
+    monkeypatch.setenv("STP_DB_SYNC_POOL_SIZE", "10")
+    monkeypatch.setenv("STP_DB_SYNC_MAX_OVERFLOW", "5")
 
     cap = pool_capacity()
+    assert cap["async_max"] == 90
+    assert cap["sync_max"] == 15
     assert cap["per_engine"] == 90
-    assert cap["app_total"] == 180
+    assert cap["app_total"] == 105
 
 
 def test_attach_pool_metrics_skips_sqlite_and_is_idempotent_safe():

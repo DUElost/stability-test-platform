@@ -4,6 +4,7 @@ import { StableResponsiveContainer } from './StableResponsiveContainer';
 import { Skeleton } from '@/components/ui/skeleton';
 import { InlineEmpty } from '@/components/ui/empty-state';
 import { CHART_COLORS } from '@/design-system/colors';
+import { CHART_SECTION } from '@/design-system/tokens';
 
 export interface ActivityDataPoint {
   hour: string;
@@ -84,7 +85,7 @@ export function ActivityChart({ data, isLoading }: ActivityChartProps) {
               content={({ active, payload, label }) => {
                 if (active && payload && payload.length) {
                   return (
-                    <div className="bg-popover border border-border rounded-lg p-2 shadow-md text-xs">
+                    <div className={CHART_SECTION.tooltip}>
                       <div className="text-muted-foreground mb-1">{label}</div>
                       {payload.map((entry, index) => (
                         <div key={String(entry.dataKey ?? index)} className="flex items-center gap-2">

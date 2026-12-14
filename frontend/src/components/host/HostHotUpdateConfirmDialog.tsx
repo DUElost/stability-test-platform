@@ -244,7 +244,7 @@ export default function HostHotUpdateConfirmDialog({
               <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> 拉取活跃 Job 与供网会话…
             </div>
           ) : detailQ.isError ? (
-            <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}>
+            <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive-text')}>
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {detailQ.error ? toApiError(detailQ.error).message : '拉取主机失败'}
             </div>
@@ -254,7 +254,7 @@ export default function HostHotUpdateConfirmDialog({
                 <>
                   <div
                     data-testid="host-manual-sessions-banner"
-                    className={cn('flex items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}
+                    className={cn('flex items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive-text')}
                   >
                     <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>
@@ -284,7 +284,7 @@ export default function HostHotUpdateConfirmDialog({
               {!hasActive && !hasManualSessions ? (
                 <div
                   data-testid="host-no-active-jobs"
-                  className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-success bg-success/10 text-success')}
+                  className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-success bg-success/10 text-success-text')}
                 >
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                   该主机当前无活跃 Job 与手动供网会话，可直接执行热更新
@@ -295,7 +295,7 @@ export default function HostHotUpdateConfirmDialog({
                 <>
                   <div
                     data-testid="host-abort-draining-banner"
-                    className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}
+                    className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning-text')}
                   >
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                     <span>
@@ -327,7 +327,7 @@ export default function HostHotUpdateConfirmDialog({
                 </>
               ) : hasActive ? (
                 <>
-                  <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning')}>
+                  <div className={cn('flex items-center gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-warning bg-warning/10 text-warning-text')}>
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     <span>
                       该主机仍有{' '}
@@ -355,7 +355,7 @@ export default function HostHotUpdateConfirmDialog({
                   {!hasManualSessions ? (
                     <label
                       data-testid="host-hot-update-abort-toggle-label"
-                      className={cn('flex cursor-pointer items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive')}
+                      className={cn('flex cursor-pointer items-start gap-2 rounded border-l-4 px-3 py-2 text-xs', 'border-destructive bg-destructive/10 text-destructive-text')}
                     >
                       <input
                         type="checkbox"
