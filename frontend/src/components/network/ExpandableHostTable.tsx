@@ -1211,20 +1211,7 @@ export function ExpandableHostTable({
     </div>
   );
 
-  const workbenchHeaderRight = (
-    <div className="flex flex-wrap items-center gap-2">
-      {stats.agentTrackable > 0 ? (
-        <span
-          data-testid="host-agent-alignment-summary"
-          className="text-xs text-muted-foreground whitespace-nowrap"
-        >
-          Agent 已对齐 {stats.agentAligned}/{stats.agentTrackable}
-          {stats.agentDrift > 0 ? ` · ${stats.agentDrift} 台待热更新` : ''}
-        </span>
-      ) : null}
-      {extraHeaderRight}
-    </div>
-  );
+  const workbenchHeaderRight = extraHeaderRight ?? null;
 
   return (
     <TooltipProvider>
@@ -1303,6 +1290,15 @@ export function ExpandableHostTable({
                 </label>
               ) : null}
             </MoreFiltersPopover>
+            {stats.agentTrackable > 0 ? (
+              <span
+                data-testid="host-agent-alignment-summary"
+                className="text-xs text-muted-foreground whitespace-nowrap lg:ml-auto"
+              >
+                Agent 已对齐 {stats.agentAligned}/{stats.agentTrackable}
+                {stats.agentDrift > 0 ? ` · ${stats.agentDrift} 台待热更新` : ''}
+              </span>
+            ) : null}
           </div>
           </FilterWorkbench>
         </div>
@@ -1384,7 +1380,7 @@ export function ExpandableHostTable({
                     <SortIcon active={sortKey === 'disk'} direction={sortDirection} />
                   </button>
                 </TableHead>
-                <TableHead className="w-[114px] px-2 py-2 font-medium whitespace-nowrap">Agent</TableHead>
+                <TableHead className="w-[172px] min-w-[164px] px-2 py-2 font-medium whitespace-nowrap">Agent</TableHead>
                 <TableHead className="hidden min-w-[92px] px-2.5 py-2 text-right font-medium 2xl:table-cell">
                   <button
                     type="button"
@@ -1701,34 +1697,36 @@ export function ExpandableHostTable({
                       )}
                     </TableCell>
 
-                    <TableCell className="w-[114px] px-2 py-1.5">
+                    <TableCell className="w-[172px] min-w-[164px] px-2 py-1.5">
                       {host.agent_installed ? (
-                        <div className="flex w-[104px] flex-col gap-0.5">
-                          <span
-                            className="truncate font-mono text-[11px] text-foreground"
-                            title={formatAgentVersionLabel(host)}
-                          >
-                            {formatAgentVersionLabel(host)}
-                          </span>
-                          <span
-                            className={cn(
-                              'inline-flex w-fit items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-                              agentSyncBadgeClass(host.agent_code_sync_status),
-                            )}
-                            title={
-                              host.agent_artifact_digest
-                                ? `当前摘要 ${host.agent_artifact_digest.replace(/^sha256:/, '').slice(0, 12)}${host.expected_code_revision ? ` · 期望 HEAD @${host.expected_code_revision}` : ''}`
-                                : host.expected_code_revision
-                                  ? `未上报摘要 · 期望 HEAD @${host.expected_code_revision}`
-                                  : undefined
-                            }
-                          >
-                            {AGENT_SYNC_LABELS[host.agent_code_sync_status ?? 'unknown']}
-                          </span>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1.5 whitespace-nowrap">
+                            <span
+                              className="truncate font-mono text-[11px] text-foreground"
+                              title={formatAgentVersionLabel(host)}
+                            >
+                              {formatAgentVersionLabel(host)}
+                            </span>
+                            <span
+                              className={cn(
+                                'inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                                agentSyncBadgeClass(host.agent_code_sync_status),
+                              )}
+                              title={
+                                host.agent_artifact_digest
+                                  ? `当前摘要 ${host.agent_artifact_digest.replace(/^sha256:/, '').slice(0, 12)}${host.expected_code_revision ? ` · 期望 HEAD @${host.expected_code_revision}` : ''}`
+                                  : host.expected_code_revision
+                                    ? `未上报摘要 · 期望 HEAD @${host.expected_code_revision}`
+                                    : undefined
+                              }
+                            >
+                              {AGENT_SYNC_LABELS[host.agent_code_sync_status ?? 'unknown']}
+                            </span>
+                          </div>
                           {host.capabilities && Object.keys(host.capabilities).length > 0 ? (
                             <div
                               data-testid={`host-capability-badges-${host.id}`}
-                              className="mt-0.5 flex flex-wrap gap-1"
+                              className="flex flex-nowrap items-center gap-1 whitespace-nowrap"
                             >
                               {(['usb_net', 'flash'] as const).map((capId) => {
                                 const summary = host.capabilities?.[capId];
@@ -1771,7 +1769,7 @@ export function ExpandableHostTable({
                                     data-testid={`host-cap-badge-${host.id}-${capId}`}
                                     title={`${capId}: 策略=${summary.target_state} / 阶段=${summary.convergence_stage} / 心跳=${summary.reported ? '已上报' : '未上报'}${summary.missing_count > 0 ? ` / 缺项=${summary.missing_count}` : ''}`}
                                     className={cn(
-                                      'inline-flex items-center rounded px-1 py-0.5 text-[10px] font-medium leading-none',
+                                      'inline-flex shrink-0 items-center rounded px-1 py-0.5 text-[10px] font-medium leading-none',
                                       badgeCls,
                                     )}
                                   >
