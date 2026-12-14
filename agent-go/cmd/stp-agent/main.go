@@ -229,7 +229,10 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 
 	executor := opts.Executor
 	if executor == nil {
-		defExec := engine.NewDefaultStepExecutor(adbClient, execrunner.NewRunner(), cfg.ScriptsRoot)
+		runner := &execrunner.Runner{
+			BaseEnv: engine.SanitizedSubprocessEnv(os.Environ()),
+		}
+		defExec := engine.NewDefaultStepExecutor(adbClient, runner, cfg.ScriptsRoot)
 		defExec.ADBAddr = cfg.ADBAddr
 		defExec.PythonBin = cfg.PythonBin
 		executor = defExec
@@ -372,6 +375,9 @@ func buildCommandHandler(
 				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 			case errors.Is(err, engine.ErrDuplicateJob):
 				logf("ignoring duplicate dispatch job=%d epoch=%d", p.StageDispatch.GetJobId(), p.StageDispatch.GetExecutionEpoch())
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+			case errors.Is(err, engine.ErrStaleFencing):
+				logf("discarding stale-epoch dispatch job=%d epoch=%d: %v", p.StageDispatch.GetJobId(), p.StageDispatch.GetExecutionEpoch(), err)
 				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 			case errors.Is(err, engine.ErrDeviceBusy):
 				logf("device busy for dispatch job=%d serial=%s: %v", p.StageDispatch.GetJobId(), p.StageDispatch.GetDeviceSerial(), err)

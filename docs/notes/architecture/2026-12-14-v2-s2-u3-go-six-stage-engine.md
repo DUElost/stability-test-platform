@@ -47,5 +47,7 @@ Related ADRs: [ADR-0073](../../adr/ADR-0073-v2-six-stage-workflow-and-execution-
 
 ## Revisit
 
-- `V2-S2-U4` 将为 `cmd/stp-agent/` 接入 `sync_packages` 预签名拉包与 `AgentReleaseNotice` Pull 原子自更新/30s 健康回滚（复用本单元 `--health-check`）；
+- `V2-S2-U4` 将为 `cmd/stp-agent/` 接入 `sync_packages` 预签名拉包与 `AgentReleaseNotice` Pull 原子自更新/30s 健康回滚（复用本单元 `--health-check`），并统一 `ScanInstalledPackages` 包摘要口径与控制面 `admission_v2.py` 期望的 ADR-0051 `Script.package_sha256`；
+- 启用每主机最小权限 NKey/mTLS 凭据上线前（`V2-S2-U4` / 预演转灰度前），将 Agent 启动与 `--health-check` 的 `EnsureTopology` 收敛为只读校验 Stream/KV 可访问性，拓扑创建权唯一归属控制面；
+- 在 ADR-0075 D6 阶段 1 真机矩阵冒烟前，为 4A `RequireBootCompleted4A` 补充按专项/步骤参数的预期离线容忍策略（对齐 `power-cycle` / `aging-ddr` 重启窗口，避免 45 秒误杀预期离线专项）；
 - Slice 3 将以真实 MTK AEE / UNISOC YLog 采集器替换 `engine.NoopCollector`，并在控制面落地 `JobCompletionReport` 消费者、单事务租约/欠账处置与 `JobCompletionAck` 回发闭环。

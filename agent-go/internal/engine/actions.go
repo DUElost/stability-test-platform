@@ -85,10 +85,13 @@ type DefaultStepExecutor struct {
 	CustomBuiltins map[string]BuiltinHandler
 }
 
-// NewDefaultStepExecutor constructs a DefaultStepExecutor with sane defaults.
+// NewDefaultStepExecutor constructs a DefaultStepExecutor with sane defaults
+// and a credential-sanitized subprocess environment.
 func NewDefaultStepExecutor(adbClient ADBShellClient, runner *execrunner.Runner, scriptsRoot string) *DefaultStepExecutor {
 	if runner == nil {
-		runner = execrunner.NewRunner()
+		runner = &execrunner.Runner{
+			BaseEnv: SanitizedSubprocessEnv(os.Environ()),
+		}
 	}
 	return &DefaultStepExecutor{
 		ADB:            adbClient,
@@ -97,6 +100,70 @@ func NewDefaultStepExecutor(adbClient ADBShellClient, runner *execrunner.Runner,
 		PythonBin:      "python3",
 		CustomBuiltins: make(map[string]BuiltinHandler),
 	}
+}
+
+// IsSensitiveEnvKey reports whether an environment variable name holds daemon
+// authentication credentials or secret material that must never be exposed to
+// external script:* or Stage 4C custom script subprocesses (ADR-0075 D2/D5).
+func IsSensitiveEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	if strings.HasPrefix(upper, "STP_NATS_") || strings.HasPrefix(upper, "NATS_") {
+		return true
+	}
+	switch upper {
+	case "STP_AGENT_SECRET",
+		"AGENT_SECRET",
+		"DATABASE_URL",
+		"MINIO_ACCESS_KEY",
+		"MINIO_SECRET_KEY",
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"STP_OBJECT_STORE_ACCESS_KEY",
+		"STP_OBJECT_STORE_SECRET_KEY",
+		"STP_S3_ACCESS_KEY",
+		"STP_S3_SECRET_KEY":
+		return true
+	}
+	if strings.HasPrefix(upper, "STP_") {
+		for _, tok := range []string{"_SECRET", "_PASSWORD", "_TOKEN", "_CREDS", "_PRIVATE_KEY", "_NKEY_SEED", "_TLS_KEY"} {
+			if strings.Contains(upper, tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SanitizedSubprocessEnv returns a copy of baseEnv with all daemon NATS and
+// secret credential variables stripped.
+func SanitizedSubprocessEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv))
+	for _, entry := range baseEnv {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || IsSensitiveEnvKey(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func buildSanitizedChildEnvMap(baseEnv []string, overrides map[string]string) map[string]string {
+	sanitized := SanitizedSubprocessEnv(baseEnv)
+	merged := make(map[string]string, len(sanitized)+len(overrides))
+	for _, entry := range sanitized {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			merged[k] = v
+		}
+	}
+	for k, v := range overrides {
+		merged[k] = v
+	}
+	return merged
 }
 
 // RegisterBuiltin registers or overrides a native builtin:<name> handler.
@@ -183,15 +250,35 @@ func (e *DefaultStepExecutor) builtinSyncDeviceTime(ctx context.Context, sctx St
 	}
 	out := strings.TrimSpace(string(sh.Stdout))
 	devEpoch, parseErr := strconv.ParseInt(out, 10, 64)
-	drift := int64(0)
-	if parseErr == nil {
-		drift = devEpoch - now.Unix()
+	if parseErr != nil {
+		return StepResult{
+			ExitCode: 1,
+			Stdout:   out,
+			Stderr:   strings.TrimSpace(string(sh.Stderr)),
+			Message:  fmt.Sprintf("unable to parse device UTC epoch %q", out),
+		}, nil
 	}
+	drift := devEpoch - now.Unix()
+	absDrift := drift
+	if absDrift < 0 {
+		absDrift = -absDrift
+	}
+	maxDrift := int64(intParam(sctx.Params, "max_drift_seconds", 300))
 	metrics, _ := json.Marshal(map[string]any{
-		"host_epoch":   now.Unix(),
-		"device_epoch": devEpoch,
-		"drift_sec":    drift,
+		"host_epoch":        now.Unix(),
+		"device_epoch":      devEpoch,
+		"drift_sec":         drift,
+		"max_drift_seconds": maxDrift,
 	})
+	if sh.ExitCode == 0 && maxDrift > 0 && absDrift > maxDrift {
+		return StepResult{
+			ExitCode:    1,
+			Stdout:      out,
+			Stderr:      strings.TrimSpace(string(sh.Stderr)),
+			Message:     fmt.Sprintf("device clock drift %ds exceeds max_drift_seconds=%d", drift, maxDrift),
+			MetricsJSON: string(metrics),
+		}, nil
+	}
 	return StepResult{
 		ExitCode:    sh.ExitCode,
 		Stdout:      out,
@@ -473,17 +560,22 @@ func (e *DefaultStepExecutor) executeScript(ctx context.Context, sctx StepContex
 		env["STP_ADB_ADDR"] = e.ADBAddr
 	}
 
+	// Enforce credential isolation: strip daemon NATS/control-plane/object-store
+	// secrets from BaseEnv so external script:* and 4C custom scripts cannot read them.
+	childEnv := buildSanitizedChildEnvMap(e.Runner.BaseEnv, env)
+
 	params := sctx.Params
 	if params == nil {
 		params = map[string]any{}
 	}
 
 	runRes, runErr := e.Runner.Run(ctx, execrunner.Spec{
-		Command: cmdPath,
-		Args:    args,
-		WorkDir: workDir,
-		Env:     env,
-		Params:  params,
+		Command:  cmdPath,
+		Args:     args,
+		WorkDir:  workDir,
+		Env:      childEnv,
+		Params:   params,
+		CleanEnv: true,
 	})
 	outStr := string(runRes.Stdout)
 	errStr := string(runRes.Stderr)
@@ -514,6 +606,8 @@ func (e *DefaultStepExecutor) resolveScriptInvocation(name, version string) (str
 
 	candidates := make([]string, 0, 8)
 	if version != "" {
+		// Fail-closed version pinning (ADR-0051 / ADR-0061): when action_version is
+		// explicitly specified, NEVER silently fall back to unversioned directories.
 		vDir := filepath.Join(rootAbs, name, version)
 		candidates = append(candidates,
 			filepath.Join(vDir, name+".py"),
@@ -522,17 +616,18 @@ func (e *DefaultStepExecutor) resolveScriptInvocation(name, version string) (str
 			filepath.Join(vDir, "run.sh"),
 			filepath.Join(vDir, name),
 		)
+	} else {
+		baseDir := filepath.Join(rootAbs, name)
+		candidates = append(candidates,
+			filepath.Join(baseDir, name+".py"),
+			filepath.Join(baseDir, "run.py"),
+			filepath.Join(baseDir, "main.py"),
+			filepath.Join(baseDir, "run.sh"),
+			filepath.Join(baseDir, name),
+			filepath.Join(rootAbs, name+".py"),
+			filepath.Join(rootAbs, name+".sh"),
+		)
 	}
-	baseDir := filepath.Join(rootAbs, name)
-	candidates = append(candidates,
-		filepath.Join(baseDir, name+".py"),
-		filepath.Join(baseDir, "run.py"),
-		filepath.Join(baseDir, "main.py"),
-		filepath.Join(baseDir, "run.sh"),
-		filepath.Join(baseDir, name),
-		filepath.Join(rootAbs, name+".py"),
-		filepath.Join(rootAbs, name+".sh"),
-	)
 
 	pythonBin := strings.TrimSpace(e.PythonBin)
 	if pythonBin == "" {

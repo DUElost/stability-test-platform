@@ -355,3 +355,80 @@ func TestDaemonHealthCheckAndFullLifecycleWithCrashRecoveryReplay(t *testing.T) 
 		t.Fatalf("daemon did not shut down within 5s")
 	}
 }
+
+func TestCommandHandlerAcksStaleEpochDispatchInsteadOfNak(t *testing.T) {
+	obStore, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	natsURL := startEmbeddedNATSForDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nc, err := natsclient.Connect(ctx, natsclient.Config{URL: natsURL, HostID: "host-r3-cmd"})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer nc.Close()
+	if err := nc.EnsureTopology(ctx, natsclient.TopologyConfig{StreamMaxBytes: 64 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+	obDisp, err := outbox.NewDispatcher(obStore, nc, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	engMgr, err := engine.NewManager(
+		engine.ManagerConfig{HostID: "host-r3-cmd"},
+		blockExecutor{started: started, gate: gate},
+		nc,
+		obDisp,
+		nil,
+		obStore,
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	handler := buildCommandHandler(engMgr, obStore, func(string, ...any) {})
+	activeCmd := &agentv2.StageDispatchCommand{
+		CommandId: "r3-e2", PlanRunId: 1, RootPlanRunId: 1, JobId: 7777, HostId: "host-r3-cmd", DeviceSerial: "D-R3",
+		ExecutionEpoch: 2, LeaseFencingToken: 10,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "wait", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}
+	out1 := handler(ctx, natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_StageDispatch{StageDispatch: activeCmd}},
+	})
+	if out1.Disposition != natsclient.CommandAck {
+		t.Fatalf("initial dispatch disposition = %v, want CommandAck", out1.Disposition)
+	}
+	<-started
+
+	// Stale epoch=1 dispatch while job 7777 is active at epoch=2 MUST be ACKed (discarded), NEVER NAKed.
+	staleCmd := proto.Clone(activeCmd).(*agentv2.StageDispatchCommand)
+	staleCmd.CommandId = "r3-e1"
+	staleCmd.ExecutionEpoch = 1
+	outStale := handler(ctx, natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_StageDispatch{StageDispatch: staleCmd}},
+	})
+	if outStale.Disposition != natsclient.CommandAck {
+		t.Fatalf("R3 regression: stale epoch dispatch got disposition %v, want CommandAck (never CommandNak)", outStale.Disposition)
+	}
+
+	close(gate)
+	engMgr.Wait()
+}
+
+type blockExecutor struct {
+	started chan struct{}
+	gate    chan struct{}
+}
+
+func (b blockExecutor) Execute(_ context.Context, _ engine.StepContext) (engine.StepResult, error) {
+	close(b.started)
+	<-b.gate
+	return engine.StepResult{ExitCode: 0}, nil
+}

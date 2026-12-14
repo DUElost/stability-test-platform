@@ -816,7 +816,7 @@ func TestDefaultStepExecutorBuiltinsAndExternalScriptContract(t *testing.T) {
 		handler: func(_ string, cmd string) (adb.ShellResult, error) {
 			switch {
 			case strings.Contains(cmd, "date -u"):
-				return adb.ShellResult{ExitCode: 0, Stdout: []byte("1765000000\n")}, nil
+				return adb.ShellResult{ExitCode: 0, Stdout: []byte(fmt.Sprintf("%d\n", time.Now().UTC().Unix()))}, nil
 			case cmd == "df -k /data":
 				// Wrapped 2-line df output without device-side awk!
 				return adb.ShellResult{ExitCode: 0, Stdout: []byte("Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-5\n 60000000 10000000 5242880 18% /data\n")}, nil
@@ -851,13 +851,39 @@ func TestDefaultStepExecutorBuiltinsAndExternalScriptContract(t *testing.T) {
 	exec := NewDefaultStepExecutor(fakeADB, execrunner.NewRunner(), scriptsDir)
 	baseInfo := JobInfo{JobID: 1, PlanRunID: 1, RootPlanRunID: 1, HostID: "h1", DeviceSerial: "D1", ExecutionEpoch: 1, LeaseFencingToken: 1}
 
-	// 1. sync_device_time
+	// 1. sync_device_time (healthy epoch + N1 drift & parse-error rejection)
 	res, err := exec.Execute(context.Background(), StepContext{
 		JobInfo: baseInfo,
 		Step:    &agentv2.StageStepSpec{ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "sync_device_time"},
 	})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("sync_device_time failed: res=%+v err=%v", res, err)
+	}
+	staleClockADB := &fakeADBShell{
+		handler: func(_ string, _ string) (adb.ShellResult, error) {
+			return adb.ShellResult{ExitCode: 0, Stdout: []byte("0\n")}, nil // stuck in 1970
+		},
+	}
+	staleClockExec := NewDefaultStepExecutor(staleClockADB, execrunner.NewRunner(), scriptsDir)
+	res, err = staleClockExec.Execute(context.Background(), StepContext{
+		JobInfo: baseInfo,
+		Step:    &agentv2.StageStepSpec{ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "sync_device_time"},
+	})
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("sync_device_time must reject 1970 clock drift, got res=%+v err=%v", res, err)
+	}
+	badClockADB := &fakeADBShell{
+		handler: func(_ string, _ string) (adb.ShellResult, error) {
+			return adb.ShellResult{ExitCode: 0, Stdout: []byte("not-an-epoch\n")}, nil
+		},
+	}
+	badClockExec := NewDefaultStepExecutor(badClockADB, execrunner.NewRunner(), scriptsDir)
+	res, err = badClockExec.Execute(context.Background(), StepContext{
+		JobInfo: baseInfo,
+		Step:    &agentv2.StageStepSpec{ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "sync_device_time"},
+	})
+	if err != nil || res.ExitCode == 0 {
+		t.Fatalf("sync_device_time must fail on unparseable epoch, got res=%+v err=%v", res, err)
 	}
 
 	// 2. check_data_free (5242880 KB = 5120 MiB)
@@ -1210,5 +1236,374 @@ func TestDispatchExclusivityDuplicateDedupeAndMissingDisarmNotExecuted(t *testin
 	}
 	if err := mgr.Dispatch(cmd1); !errors.Is(err, ErrDuplicateJob) {
 		t.Fatalf("expected ErrDuplicateJob when report already pending in outbox, got %v", err)
+	}
+}
+
+func TestManagerShutdownExecutesBounded5ADisarmAndSkips5B(t *testing.T) {
+	t.Run("shutdown_runs_5A_and_skips_5B", func(t *testing.T) {
+		var ran5A, ran5B atomic.Bool
+		inLoop := make(chan struct{})
+		exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+			switch sctx.Step.GetStepId() {
+			case "s4a":
+				select {
+				case <-inLoop:
+				default:
+					close(inLoop)
+				}
+				<-ctx.Done()
+				return StepResult{ExitCode: -1, KilledByCancel: true}, ctx.Err()
+			case "s5a":
+				ran5A.Store(true)
+				if ctx.Err() != nil {
+					t.Errorf("disarmCtx was prematurely cancelled during Shutdown: %v", ctx.Err())
+				}
+				return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "shutdown_disarm_clear"}, nil
+			case "s5b":
+				ran5B.Store(true)
+				return StepResult{ExitCode: 0}, nil
+			default:
+				return StepResult{ExitCode: 0}, nil
+			}
+		}}
+		sink := &memSink{}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{HostID: "h-shut"}, exec, sink, ob, nil, nil)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+			CommandId: "shut-1", PlanRunId: 1, RootPlanRunId: 1, JobId: 9501, HostId: "h-shut", DeviceSerial: "S-SHUT-1",
+			ExecutionEpoch: 1, LeaseFencingToken: 71, SpecialtyKey: "monkey", EffectiveDurationSeconds: 30,
+			Steps: []*agentv2.StageStepSpec{
+				{StepId: "s2", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_setup"},
+				{StepId: "s4a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "probe_process"},
+				{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+				{StepId: "s5b", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "scan_logs"},
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		<-inLoop
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := mgr.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown returned error: %v", err)
+		}
+
+		rep := ob.waitReport(t, 2*time.Second)
+		if !ran5A.Load() {
+			t.Fatalf("R2 regression: Shutdown must execute 5A Device Disarm")
+		}
+		if ran5B.Load() {
+			t.Fatalf("Shutdown must skip 5B Result Collect")
+		}
+		if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED || rep.GetTerminationReason() != "agent_shutdown" {
+			t.Fatalf("unexpected shutdown terminal status/reason: %v / %q", rep.GetTerminalStatus(), rep.GetTerminationReason())
+		}
+		if len(rep.GetDisarmResults()) != 1 || rep.GetDisarmResults()[0].GetResult() != agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+			t.Fatalf("expected monkey=CONFIRMED after shutdown 5A disarm, got %v", rep.GetDisarmResults())
+		}
+	})
+
+	t.Run("shutdown_deadline_cancels_hung_5A_and_records_incomplete", func(t *testing.T) {
+		var ran5A atomic.Bool
+		inLoop := make(chan struct{})
+		exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+			switch sctx.Step.GetStepId() {
+			case "s4a":
+				select {
+				case <-inLoop:
+				default:
+					close(inLoop)
+				}
+				<-ctx.Done()
+				return StepResult{ExitCode: -1, KilledByCancel: true}, ctx.Err()
+			case "s5a":
+				ran5A.Store(true)
+				<-ctx.Done()
+				return StepResult{ExitCode: -1, KilledByCancel: true}, ctx.Err()
+			default:
+				return StepResult{ExitCode: 0}, nil
+			}
+		}}
+		sink := &memSink{}
+		ob := newMemOutbox()
+		mgr, _ := NewManager(ManagerConfig{HostID: "h-shut2"}, exec, sink, ob, nil, nil)
+		_ = mgr.Dispatch(&agentv2.StageDispatchCommand{
+			CommandId: "shut-2", PlanRunId: 1, RootPlanRunId: 1, JobId: 9502, HostId: "h-shut2", DeviceSerial: "S-SHUT-2",
+			ExecutionEpoch: 1, LeaseFencingToken: 72, SpecialtyKey: "monkey", EffectiveDurationSeconds: 30,
+			Steps: []*agentv2.StageStepSpec{
+				{StepId: "s2", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_setup"},
+				{StepId: "s4a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "probe_process"},
+				{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+			},
+		})
+		<-inLoop
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		err := mgr.Shutdown(shutCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on hung 5A, got %v", err)
+		}
+		rep := ob.waitReport(t, 2*time.Second)
+		if !ran5A.Load() {
+			t.Fatalf("expected 5A to start before shutdown deadline")
+		}
+		if len(rep.GetDisarmResults()) != 1 || rep.GetDisarmResults()[0].GetResult() != agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE {
+			t.Fatalf("expected INCOMPLETE after hung 5A cancelled at shutdown deadline, got %v", rep.GetDisarmResults())
+		}
+	})
+}
+
+func TestZeroValueFencingRejectedAndStaleEpochDispatchRejected(t *testing.T) {
+	inLoop := make(chan struct{})
+	exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+		if sctx.Step.GetStepId() == "s4a" {
+			select {
+			case <-inLoop:
+			default:
+				close(inLoop)
+			}
+			<-ctx.Done()
+			return StepResult{ExitCode: -1, KilledByCancel: true}, ctx.Err()
+		}
+		return StepResult{ExitCode: 0, ReadbackConfirmed: true}, nil
+	}}
+	sink := &memSink{}
+	ob := newMemOutbox()
+	mgr, _ := NewManager(ManagerConfig{HostID: "h-fence"}, exec, sink, ob, nil, nil)
+
+	cmdEpoch2 := &agentv2.StageDispatchCommand{
+		CommandId: "f-2", PlanRunId: 1, RootPlanRunId: 1, JobId: 9601, HostId: "h-fence", DeviceSerial: "S-FENCE",
+		ExecutionEpoch: 2, LeaseFencingToken: 88, EffectiveDurationSeconds: 30,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "s4a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "probe_process"},
+		},
+	}
+	if err := mgr.Dispatch(cmdEpoch2); err != nil {
+		t.Fatalf("Dispatch(epoch=2): %v", err)
+	}
+	<-inLoop
+
+	// R3.1: Zero-value epoch/lease AbortCommand MUST be rejected (cannot bypass fencing).
+	if err := mgr.HandleAbort(&agentv2.AbortCommand{
+		JobId: 9601, DeviceSerial: "S-FENCE", ExecutionEpoch: 0, LeaseFencingToken: 0, Force: true, SkipDisarm: true,
+	}); !errors.Is(err, ErrStaleFencing) {
+		t.Fatalf("expected ErrStaleFencing for zero epoch+lease abort, got %v", err)
+	}
+	if err := mgr.HandleAbort(&agentv2.AbortCommand{
+		JobId: 9601, DeviceSerial: "S-FENCE", ExecutionEpoch: 2, LeaseFencingToken: 0, Force: true, SkipDisarm: true,
+	}); !errors.Is(err, ErrStaleFencing) {
+		t.Fatalf("expected ErrStaleFencing for zero lease abort, got %v", err)
+	}
+
+	// R3.1: Zero-value lease JobResumeResponse MUST be rejected and NOT advance epoch.
+	if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+		RequestId: "spoof-req", JobId: 9601, Granted: true, GrantedExecutionEpoch: 5, LeaseFencingToken: 0,
+	}); !errors.Is(err, ErrStaleFencing) {
+		t.Fatalf("expected ErrStaleFencing for zero lease resume response, got %v", err)
+	}
+
+	// R3.2: Stale epoch=1 dispatch while job is active at epoch=2 MUST return ErrStaleFencing (not ErrDeviceBusy).
+	cmdEpoch1 := proto.Clone(cmdEpoch2).(*agentv2.StageDispatchCommand)
+	cmdEpoch1.CommandId = "f-1"
+	cmdEpoch1.ExecutionEpoch = 1
+	if err := mgr.Dispatch(cmdEpoch1); !errors.Is(err, ErrStaleFencing) {
+		t.Fatalf("expected ErrStaleFencing for stale epoch=1 dispatch while active at epoch=2, got %v", err)
+	}
+
+	// Valid abort with exact fencing stops job cleanly at epoch=2 (confirming spoofed resume did not bump to 5).
+	if err := mgr.HandleAbort(&agentv2.AbortCommand{
+		JobId: 9601, DeviceSerial: "S-FENCE", ExecutionEpoch: 2, LeaseFencingToken: 88, Force: true,
+	}); err != nil {
+		t.Fatalf("valid HandleAbort: %v", err)
+	}
+	rep := ob.waitReport(t, 2*time.Second)
+	mgr.Wait()
+	if rep.GetExecutionEpoch() != 2 {
+		t.Fatalf("expected final epoch 2 (unaffected by spoofed resume), got %d", rep.GetExecutionEpoch())
+	}
+
+	// R3.2: Even after job finishes & leaves activeJobs, delayed stale epoch=1 dispatch MUST still return ErrStaleFencing.
+	if err := mgr.Dispatch(cmdEpoch1); !errors.Is(err, ErrStaleFencing) {
+		t.Fatalf("expected ErrStaleFencing for delayed stale epoch=1 after completion, got %v", err)
+	}
+}
+
+func TestBuiltinStopProcessReadbackErrorAndPinnedVersionAndEnvSanitization(t *testing.T) {
+	// R4: stop_process readback transport error MUST classify as READBACK_FAILED (not FAILED).
+	var psCalls atomic.Int32
+	flakyReadbackADB := &fakeADBShell{
+		handler: func(_ string, cmd string) (adb.ShellResult, error) {
+			if strings.HasPrefix(cmd, "ps -A") {
+				n := psCalls.Add(1)
+				if n == 1 {
+					return adb.ShellResult{ExitCode: 0, Stdout: []byte("PID ARGS\n4321 sh /sdcard/Stress.sh\n")}, nil
+				}
+				return adb.ShellResult{}, errors.New("adb transport closed during readback")
+			}
+			return adb.ShellResult{ExitCode: 0}, nil
+		},
+	}
+	rbExec := NewDefaultStepExecutor(flakyReadbackADB, nil, t.TempDir())
+	res, err := rbExec.Execute(context.Background(), StepContext{
+		JobInfo: JobInfo{JobID: 1, DeviceSerial: "D-R4"},
+		Step:    &agentv2.StageStepSpec{ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "stop_process"},
+		Params:  map[string]any{"process_name": "Stress.sh"},
+	})
+	if err == nil || !res.ReadbackFailed {
+		t.Fatalf("expected error + ReadbackFailed=true, got res=%+v err=%v", res, err)
+	}
+	if status, _ := ClassifyDisarmOutcome(res, err); status != agentv2.DisarmResultStatus_DISARM_RESULT_READBACK_FAILED {
+		t.Fatalf("R4 regression: ClassifyDisarmOutcome = %v, want DISARM_RESULT_READBACK_FAILED", status)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// R5: Pinned action_version MUST fail closed and NEVER silently fall back to unversioned dir.
+	scriptsDir := t.TempDir()
+	unversionedDir := filepath.Join(scriptsDir, "powercycle_disarm")
+	if err := os.MkdirAll(unversionedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(unversionedDir, "run.sh"), []byte("#!/bin/sh\necho WRONG_UNVERSIONED\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	pinExec := NewDefaultStepExecutor(nil, nil, scriptsDir)
+	if _, err := pinExec.Execute(context.Background(), StepContext{
+		JobInfo: JobInfo{JobID: 1, DeviceSerial: "D-R5"},
+		Step: &agentv2.StageStepSpec{
+			ActionKind:    agentv2.ActionKind_ACTION_KIND_SCRIPT,
+			ActionName:    "powercycle_disarm",
+			ActionVersion: "1.0.12",
+		},
+	}); err == nil {
+		t.Fatalf("R5 regression: missing pinned version 1.0.12 silently fell back to unversioned script")
+	}
+
+	// R6: External scripts & 4C custom loops MUST NOT receive STP_NATS_* or daemon secrets in env.
+	envDir := filepath.Join(scriptsDir, "dump_env", "1.0.0")
+	if err := os.MkdirAll(envDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(envDir, "run.sh"), []byte("#!/bin/sh\nenv\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rawRunner := &execrunner.Runner{
+		BaseEnv: []string{
+			"PATH=/usr/bin:/bin",
+			"STP_NATS_PASSWORD=super-secret-nats-pass",
+			"STP_NATS_TOKEN=super-secret-nats-token",
+			"STP_NATS_URL=nats://user:super-secret-url@198.51.100.10:4222",
+			"STP_NATS_CREDS_FILE=/etc/stp/host.creds",
+			"STP_AGENT_SECRET=legacy-shared-secret",
+			"DATABASE_URL=postgres://u:p@198.51.100.11/db",
+		},
+	}
+	secExec := NewDefaultStepExecutor(nil, rawRunner, scriptsDir)
+	envRes, envErr := secExec.Execute(context.Background(), StepContext{
+		JobInfo: JobInfo{JobID: 99, PlanRunID: 1, RootPlanRunID: 1, HostID: "h1", DeviceSerial: "D-R6", ExecutionEpoch: 1, LeaseFencingToken: 777},
+		Stage:   agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM,
+		Step: &agentv2.StageStepSpec{
+			StepId:        "custom-4c-env",
+			ActionKind:    agentv2.ActionKind_ACTION_KIND_SCRIPT,
+			ActionName:    "dump_env",
+			ActionVersion: "1.0.0",
+		},
+	})
+	if envErr != nil || envRes.ExitCode != 0 {
+		t.Fatalf("env dump script failed: res=%+v err=%v", envRes, envErr)
+	}
+	for _, forbidden := range []string{
+		"STP_NATS_PASSWORD", "super-secret-nats-pass",
+		"STP_NATS_TOKEN", "super-secret-nats-token",
+		"STP_NATS_URL", "super-secret-url",
+		"STP_NATS_CREDS_FILE", "STP_AGENT_SECRET", "legacy-shared-secret", "DATABASE_URL",
+	} {
+		if strings.Contains(envRes.Stdout, forbidden) {
+			t.Fatalf("R6 regression: child script env leaked %q:\n%s", forbidden, envRes.Stdout)
+		}
+	}
+	if !strings.Contains(envRes.Stdout, "STP_JOB_ID=99") || !strings.Contains(envRes.Stdout, "STP_LEASE_FENCING_TOKEN=777") {
+		t.Fatalf("expected standard STP job vars in child env, got:\n%s", envRes.Stdout)
+	}
+}
+
+type failingFreezeCollector struct{}
+
+func (failingFreezeCollector) FreezeBaseline(_ context.Context, _ JobInfo) (int64, error) {
+	return 0, errors.New("permission denied on /data/aee_exp")
+}
+func (failingFreezeCollector) Run(ctx context.Context, _ JobInfo, _ func(*agentv2.CollectorHealthReport), _ func(*agentv2.LogOccurrenceSummary)) error {
+	<-ctx.Done()
+	return nil
+}
+func (failingFreezeCollector) FlushFinal(_ context.Context, _ JobInfo) (CollectorWatermark, error) {
+	return CollectorWatermark{Complete: false}, nil
+}
+
+func TestLaunchReceiptVerifiedTruthfulnessAndFreezeBaselineDegradesTeardown(t *testing.T) {
+	sink := &memSink{}
+	ob := newMemOutbox()
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		switch sctx.Step.GetStepId() {
+		case "launch-unverified":
+			// ExitCode 0 without LaunchVerified=true MUST report LaunchReceipt.Verified=false (N2).
+			return StepResult{ExitCode: 0, LaunchVerified: false}, nil
+		case "launch-step1":
+			return StepResult{ExitCode: 0, ActivePID: 1234, SegmentID: "seg-a", LaunchVerified: true}, nil
+		case "launch-step2":
+			// Second step without PID must NOT wipe out step 1's ActivePID/Verified (N2).
+			return StepResult{ExitCode: 0}, nil
+		default:
+			return StepResult{ExitCode: 0}, nil
+		}
+	}}
+	mgr, _ := NewManager(ManagerConfig{HostID: "h-n2n5"}, exec, sink, ob, func(_ JobInfo) LogCollector {
+		return failingFreezeCollector{}
+	}, nil)
+
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "n2n5-1", PlanRunId: 1, RootPlanRunId: 1, JobId: 9701, HostId: "h-n2n5", DeviceSerial: "D-N2-1",
+		ExecutionEpoch: 1, LeaseFencingToken: 11,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch-unverified", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch(1): %v", err)
+	}
+	rep1 := ob.waitReport(t, 2*time.Second)
+	mgr.Wait()
+
+	// N2: Verified must be false when LaunchVerified is false.
+	if len(sink.launches) != 1 || sink.launches[0].GetVerified() {
+		t.Fatalf("N2 regression: expected LaunchReceipt.Verified=false, got %+v", sink.launches)
+	}
+	// N5: FreezeBaseline failure must mark teardown_status=collect_degraded and log_stream_complete=false.
+	if rep1.GetTeardownStatus() != "collect_degraded" || rep1.GetLogStreamComplete() {
+		t.Fatalf("N5 regression: expected teardown_status=collect_degraded & log_stream_complete=false, got %q / %v", rep1.GetTeardownStatus(), rep1.GetLogStreamComplete())
+	}
+
+	// N2 multi-step merge: step 2 must not clobber step 1 ActivePID / SegmentID / Verified.
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "n2n5-2", PlanRunId: 1, RootPlanRunId: 1, JobId: 9702, HostId: "h-n2n5", DeviceSerial: "D-N2-2",
+		ExecutionEpoch: 1, LeaseFencingToken: 12,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch-step1", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+			{StepId: "launch-step2", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch(2): %v", err)
+	}
+	_ = ob.waitReport(t, 2*time.Second)
+	mgr.Wait()
+	if len(sink.launches) != 2 || sink.launches[1].GetActivePid() != 1234 || sink.launches[1].GetSegmentId() != "seg-a" || !sink.launches[1].GetVerified() {
+		t.Fatalf("N2 multi-step merge regression: got %+v", sink.launches[1])
 	}
 }

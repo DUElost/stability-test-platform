@@ -217,6 +217,12 @@ func ClassifyDisarmOutcome(res StepResult, err error) (agentv2.DisarmResultStatu
 			}
 			return agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE, evidence
 		}
+		if res.ReadbackFailed {
+			if evidence == "" {
+				evidence = "readback_error:" + err.Error()
+			}
+			return agentv2.DisarmResultStatus_DISARM_RESULT_READBACK_FAILED, evidence
+		}
 		if evidence == "" {
 			evidence = "exec_error:" + err.Error()
 		}

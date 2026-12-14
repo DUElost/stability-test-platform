@@ -2,8 +2,11 @@ package outbox
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
@@ -36,10 +39,12 @@ type DispatcherConfig struct {
 // Dispatcher continuously replays persisted JobCompletionReport records to
 // JetStream `STP_EVENTS` until each entry is settled by ApplyAck.
 type Dispatcher struct {
-	store  *Store
-	pub    EnvelopePublisher
-	cfg    DispatcherConfig
-	notify chan struct{}
+	store     *Store
+	pub       EnvelopePublisher
+	cfg       DispatcherConfig
+	notify    chan struct{}
+	bootNonce string
+	attempts  atomic.Uint64
 }
 
 // NewDispatcher creates a Dispatcher bound to store and pub.
@@ -59,11 +64,14 @@ func NewDispatcher(store *Store, pub EnvelopePublisher, cfg DispatcherConfig) (*
 	if cfg.MaxRetry < cfg.InitialRetry {
 		cfg.MaxRetry = cfg.InitialRetry
 	}
+	var nonceBytes [4]byte
+	_, _ = rand.Read(nonceBytes[:])
 	return &Dispatcher{
-		store:  store,
-		pub:    pub,
-		cfg:    cfg,
-		notify: make(chan struct{}, 1),
+		store:     store,
+		pub:       pub,
+		cfg:       cfg,
+		notify:    make(chan struct{}, 1),
+		bootNonce: hex.EncodeToString(nonceBytes[:]),
 	}, nil
 }
 
@@ -104,10 +112,12 @@ func (d *Dispatcher) FlushOnce(ctx context.Context) (int, error) {
 				JobCompletionReport: rep,
 			},
 		}
-		// Include attempt timestamp bucket or omit duplicate suppression across long retries?
-		// Keep stable msgID per completion_id: JetStream dedup window (2m) prevents bursts
-		// while allowing fresh redelivery if the control plane missed a message after restart.
-		msgID := "complete:" + rep.GetCompletionId()
+		// Use a per-boot + per-attempt Nats-Msg-Id so retries after TERMINAL_ACK_RETRYABLE_ERROR,
+		// dropped ACKs, or rapid crash-restart replays are actually delivered to STP_EVENTS
+		// consumers instead of being silently swallowed by JetStream's 2-minute duplicate window.
+		// Exact business idempotency & conflict detection live in (completion_id, terminal_payload_digest).
+		attempt := d.attempts.Add(1)
+		msgID := fmt.Sprintf("complete:%s:%s:%d", rep.GetCompletionId(), d.bootNonce, attempt)
 		if _, err := d.pub.PublishEventEnvelope(ctx, subject, msgID, env); err != nil {
 			if firstErr == nil {
 				firstErr = err

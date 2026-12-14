@@ -153,6 +153,9 @@ func (s *Store) Enqueue(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletio
 		cloned.TerminalPayloadDigest = digest
 	} else if strings.ToLower(strings.TrimSpace(cloned.TerminalPayloadDigest)) != digest {
 		return nil, fmt.Errorf("%w: provided digest %q != computed %q", ErrInvalidReport, cloned.TerminalPayloadDigest, digest)
+	} else {
+		// Normalize caller-provided uppercase hex to canonical lowercase digest.
+		cloned.TerminalPayloadDigest = digest
 	}
 
 	s.mu.Lock()
@@ -208,13 +211,13 @@ func (s *Store) Len() int {
 	return len(s.entries)
 }
 
-// HasJobEpoch reports whether an unacknowledged completion report for
-// (jobID, executionEpoch) is already persisted in the outbox.
+// HasJobEpoch reports whether an unacknowledged completion report for jobID
+// with execution_epoch >= executionEpoch is already persisted in the outbox.
 func (s *Store) HasJobEpoch(jobID int64, executionEpoch uint64) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, rep := range s.entries {
-		if rep.GetJobId() == jobID && rep.GetExecutionEpoch() == executionEpoch {
+		if rep.GetJobId() == jobID && rep.GetExecutionEpoch() >= executionEpoch {
 			return true
 		}
 	}
