@@ -18,6 +18,8 @@ description: Monkey 长稳专项的 AEE 事件日志跨 PlanRun 去重汇总、�
 适用条件：一个或多个 **MTK** Monkey 长稳 PlanRun 需要合成一份 Jira 输入；事件日志可能在中心存储、也可能仍留在 Agent host；共享交付根可写。
 
 > 警告：本流程会向 Jira 交付共享根写入目录与表单，写错目录会污染下游 Jira 输入且难以从目录反查来源。执行者必须先向 Owner 确认下节「前置检查」的全部四项；执行者不得自行推断目标目录名与日期、不得未备份覆盖既有表单或事件目录、不得沿用其他会话的授权。
+>
+> 主路选择：执行者必须优先评估控制面 B11 平台化交付链路（`/api/v1/jira/handoff/preflight`、`bundles`、`export`，或前端 `/issue-tracker?tab=handoff`）。只有在覆盖率门禁未满足或跨批次离线补差场景下，执行者才可以转入下节的离线补扫兜底流程。
 
 ## 0. 术语与路径（本 SOP 内的限定语）
 
@@ -121,12 +123,29 @@ UNC 写作 `\\172.21.x.x\jxtinno\sonic_tinno\<folder>\`（脱敏形态，实际�
 3. 按 build 分组统计并回报 Owner。
    预期：每 build 的设备数、唯一事件数、中心已有数、需 host 拉取数、估算大小一屏可读。
 
-### 阶段 B：暂存事件目录
+### 阶段 A2：优先复用中心存储已有 `*_org.xls`（含 `_rounds/`）
 
-4. 对每个「中心存储已有」的事件，复制 `BUILD_INFO`、`ZZ_INTERNAL` 与 `*.dbg` 到 `$STAGING/<serial>/aee_exp/<entry>/`。
+> 警告：只读扁平目录 `dedup/<run>/mtk/` 会漏掉 `dedup/<run>/_rounds/<round_id>/mtk/` 已完成的扫描报表，并把已扫事件误判为缺失而拉回控制面重解。执行者不得跳过本阶段直接全量拉取 `.dbg` 到控制面。
+
+3a. 联合扫描目标 PlanRun 在中心存储日志根 `/mnt/stp-log/dedup/<run>/mtk/` 与 `/mnt/stp-log/dedup/<run>/_rounds/*/mtk/` 下的全部 `*_org.xls`，跳过 0 字节文件与损坏工作簿，按 `(serial, entry)` 与最新 mtime 聚合既有解析行。
+    查法：
+    ```bash
+    find /mnt/stp-log/dedup/<run>/mtk /mnt/stp-log/dedup/<run>/_rounds -name '*_org.xls' -size +0c 2>/dev/null | sort
+    ```
+    预期：得到中心存储已覆盖的 `(serial, entry)` 集合与真实缺失差集；执行者必须同时记录被跳过的 0 字节 `*_org.xls` 路径。
+
+3b. 如果真实缺失差集为空，停止阶段 B 与阶段 C，直接携中心存储已有解析行进入阶段 D。
+
+3c. 如果真实缺失差集超过 500 条，停止本机控制面拉取，改为通过控制面触发缺失 Agent host 本地补扫（`POST /api/v1/plan-runs/<run_id>/dedup/scan`）；只有远端补扫不可用且经 Owner 确认后，执行者才可以进入阶段 B 与阶段 C。
+
+### 阶段 B：暂存差集事件目录
+
+> 警告：以下阶段 B 与阶段 C 仅对阶段 A2 确认的真实缺失差集执行。执行者不得把已在中心存储 `*_org.xls` 中存在的事件重复拉回控制面解压。
+
+4. 对每个「中心存储已有」的差集事件，复制 `BUILD_INFO`、`ZZ_INTERNAL` 与 `*.dbg` 到 `$STAGING/<serial>/aee_exp/<entry>/`。
    预期：每个事件目录至少有一个 `.dbg`；`-m 0` 扫描只需这三样即可产出 `_org.xls` 与 `.DEC/__exp_main.txt`（2026-11-12 最小文件集实测）。
 
-5. 对每个「需从 Agent host 拉取」的事件，按 host 与根目录分组，用 tar 流拉取。命令模板：
+5. 对每个「需从 Agent host 拉取」的差集事件，按 host 与根目录分组，用 tar 流拉取。命令模板：
        ```bash
        ssh -o BatchMode=yes -o StrictHostKeyChecking=no android@<host-ip> \
          "cd '<root>' && tar --ignore-failed-read -cf - \
@@ -145,15 +164,22 @@ UNC 写作 `\\172.21.x.x\jxtinno\sonic_tinno\<folder>\`（脱敏形态，实际�
        ```
        预期：全部 `OK`；`MISSING` 的事件记入缺失清单，不静默丢弃。
 
-### 阶段 C：扫描
+### 阶段 C：差集扫描
 
-7. 运行本机扫描（`-m 0` 即 AEE & TNE 模式）：
+> 警告：MTK `.dbg` 解压为 `.DEC` 体积膨胀约 7.3 倍，且本机根分区 `/` 与 Swap 及生产 PostgreSQL 共用同一块系统 NVMe。执行者不得在同一目录并发启动多个 `start_log_scan.py` 实例，也不得在 `/` 剩余空间不足「差集 `.dbg` 总大小 × 8 + 20 GB」时原地全量解压；否则会打满 `/` 并触发生产 PostgreSQL 异常恢复。
+
+7a. 检查目标磁盘余量并确认无同目录在途扫描进程（查法：`df -h "$STAGING" /mnt/stp-aee` 与 `ps -ef | grep start_log_scan.py | grep -v grep`）。
+    预期：目标盘剩余空间大于「差集 `.dbg` 总大小 × 8 + 20 GB」（流式清理模式大于 20 GB），且无同一目录的在途 `start_log_scan.py` 进程。
+
+7b. 以单实例方式运行 `-m 0` 扫描（使用 V2.1.2+ 时必须加 `--clean-dec` 并将 `--work-dir` 指向独立物理盘 `/mnt/stp-aee` 下的临时目录，配合 `nice -n 15` 降权）：
        ```bash
-       cd /home/debian13/Start-Log-Scan
-       ./venv/bin/python start_log_scan.py -m 0 -d "$STAGING" -p SH -end \
+       cd /home/debian13/start-log-scan-releases/<version>
+       nice -n 15 ./venv/bin/python start_log_scan.py -m 0 -d "$STAGING" -p SH -end \
+         --clean-dec --work-dir /mnt/stp-aee/tmp/scan_work -w 2 \
          > "$WORK/scan.log" 2>&1
        ```
-       预期：`$STAGING/Result_None_None_MonkeyAEE_SH_<ts>_org.xls` 存在且行数等于唯一事件数；每个事件目录出现 `*.DEC/__exp_main.txt`。
+       如果本机尚未部署 V2.1.2+，执行者必须把 `$STAGING` 迁至独立盘 `/mnt/stp-aee` 并按每批不超过 300 个 `.dbg` 分批扫描、每批产出 `_org.xls` 后立即清理该批 `.DEC`。
+       预期：`$STAGING/Result_None_None_MonkeyAEE_SH_<ts>_org.xls` 存在且行数等于差集事件数；`/` 剩余空间始终高于 20 GB。
 
 > 警告：下一步的 `-dedup_org` 只有 V2.1.0 安装产出 `*_members.json`。执行者不得用 `/home/debian13/Start-Log-Scan`（V2.0.9）跑 `-dedup_org` 后期待成员映射。
 
@@ -261,6 +287,8 @@ UNC 写作 `\\172.21.x.x\jxtinno\sonic_tinno\<folder>\`（脱敏形态，实际�
 - **执行者不得把内网主机 IP 全地址写进文档、PR 正文、issue 评论或脚本注释**；用 `.NN` 短后缀或 `172.21.x.x` 脱敏形态。
 - **执行者不得把 PG 连接串、口令或 token 写入脚本、命令行、文档与 PR diff**；查库按 `prod-db-readonly-diagnose` skill 走只读角色与站点配置。
 - **执行者不得把「复制完成」「命令退出码 0」当作验证通过**。必须逐目录核对文件数与字节数、回读表单行数与 md5、核对 `Path` 存在；未跑的检查标为 pending。
+- **执行者不得跳过中心存储 `_rounds/` 复用而把全量 `.dbg` 拉回控制面重扫**。2026-12-14 P535AA 组合链实测：只读旧扁平目录 `dedup/2177/mtk/` 误判缺失 8,344 条，实际 `_rounds/2066/mtk/` 与 `2078/mtk/` 已 100% 覆盖；盲目拉回控制面 `/` 原地解压打满根分区并触发生产 PostgreSQL 异常恢复。
+- **执行者不得在同一目录并发运行多个 `start_log_scan.py` 实例**，也不得把 0 字节 `*_org.xls` 当作有效扫描分片；遇到 0 字节文件必须回退读取同主机更早有效轮次或登记缺失。
 
 ## 附录：关键数据形状
 
