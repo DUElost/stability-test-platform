@@ -11,11 +11,15 @@ import asyncio
 import os
 import threading
 import time
+from collections.abc import Collection
 from datetime import datetime, timezone
 
+from backend.core.database import SessionLocal
 from backend.core.dedup_platform import DEDUP_PLATFORMS
 from backend.core.dedup_platform import DEDUP_PLATFORM_MTK
 from backend.core.task_queue import get_queue
+from backend.models.plan_run import PlanRun
+from backend.services import dedup_scan as _dedup_scan_service
 from backend.services import shadow_scan_rounds
 from backend.services import partition_mode_admission
 from backend.services import issue_fact_store as facts
@@ -393,12 +397,26 @@ async def plan_admission_task(ctx: dict, *, plan_run_id: int, attempt_id: str) -
     await _impl(ctx, plan_run_id=plan_run_id, attempt_id=attempt_id)
 
 
+def _is_plan_run_terminal_window_ready(plan_run_id: int) -> bool:
+    """检查 PlanRun 是否已达终态且存在 ended_at（#3935 扩窗合并前置条件）。"""
+    db = SessionLocal()
+    try:
+        return _dedup_scan_service._manual_window_allowed(db.get(PlanRun, plan_run_id))
+    finally:
+        db.close()
+
+
 def _query_hosts_for_scan(
-    plan_run_id: int, is_final: bool = False, allow_retired: bool = False,
+    plan_run_id: int,
+    is_final: bool = False,
+    allow_retired: bool = False,
+    target_host_ids: Collection[str] | None = None,
 ) -> tuple[list[tuple[str, dict]], list[str], list[str], dict[str, set[str]]]:
     """同步查询 scan_task 所需的 host + scan_now payload，由 asyncio.to_thread 调用。
 
-    下发对象是本 PlanRun 涉及的全部 host；每台收到同一份跨主机设备名单。
+    默认下发对象是本 PlanRun 涉及的全部 host；若传入 ``target_host_ids``（定向补扫），
+    则仅保留该主机子集，其余 host 不下发 ``scan_now``，也不计入本轮完备性等待。
+    每台目标主机仍收到同一份跨主机设备名单。
     ADR-0038 D5：退役主机仅在显式 admin 触发（``allow_retired=True``，由手动路由
     透传）时进入目标；否则计入 ``skipped_retired`` 如实返回，不静默丢弃。
 
@@ -418,6 +436,9 @@ def _query_hosts_for_scan(
     db = SessionLocal()
     try:
         host_rows = iter_plan_run_scan_hosts(db, plan_run_id)
+        if target_host_ids:
+            wanted = {str(h).strip() for h in target_host_ids if str(h).strip()}
+            host_rows = [row for row in host_rows if row[0] in wanted]
         targets, skipped_offline_rows, skipped_retired_rows = classify_recycle_targets(
             host_rows, allow_retired=allow_retired,
         )
@@ -443,6 +464,7 @@ async def scan_task(
     ctx: dict, *, plan_run_id: int, is_final: bool = False,
     allow_retired: bool = False,
     fact_round_id: int | None = None,
+    target_host_ids: list[str] | None = None,
 ) -> None:
     """ADR-0025 Sprint 4: 归档-2 向各 ONLINE agent 下发 scan_now → 轮询 NFS → 注册 DB → enqueue upload_task → enqueue merge_task。
 
@@ -531,10 +553,23 @@ async def scan_task(
     round_started_at = datetime.now(timezone.utc)
     scan_round_id = round_started_at.isoformat()
 
+    normalized_targets = sorted(
+        {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
+    )
+
     try:
-        triggered_rows, skipped, skipped_retired, expected = await asyncio.to_thread(
-            _query_hosts_for_scan, plan_run_id, is_final, allow_retired,
-        )
+        if normalized_targets:
+            triggered_rows, skipped, skipped_retired, expected = await asyncio.to_thread(
+                _query_hosts_for_scan,
+                plan_run_id,
+                is_final,
+                allow_retired,
+                normalized_targets,
+            )
+        else:
+            triggered_rows, skipped, skipped_retired, expected = await asyncio.to_thread(
+                _query_hosts_for_scan, plan_run_id, is_final, allow_retired,
+            )
         triggered = [host_id for host_id, _payload in triggered_rows]
         not_acked: list[str] = []
         for host_id, payload in triggered_rows:
@@ -663,19 +698,44 @@ async def scan_task(
                 "saq_scan_partial_artifacts plan_run=%d hosts=%d/%d waited=%ds units=%d/%d",
                 plan_run_id, hosts_done, n_hosts, elapsed, units_done, n_units,
             )
-        await asyncio_to_thread(
-            record_scan_archive_state,
-            plan_run_id,
-            hosts_triggered=n_hosts,
-            artifacts_registered=registered,
-            hosts_with_artifacts=hosts_done,
-            hosts_not_acked=len(not_acked),
-            # #2271：unit 计数一并落库（前端阶段判定以它为准），并带上「期望 host 数」
-            # ——hosts_triggered 是它的超集，拿 triggered 当分母会永远追不上。
-            units_satisfied=units_done,
-            units_expected=n_units,
-            hosts_expected=(completeness.hosts_expected if completeness else 0),
-        )
+        if normalized_targets:
+            # 定向补扫不得覆盖全池 run_context.archive 或翻转 result_summary.scan_failed；
+            # 单列 targeted_scan 段留痕，不破坏全池完备性展示。
+            try:
+                await asyncio_to_thread(
+                    _write_run_context_sync,
+                    plan_run_id,
+                    "targeted_scan",
+                    {
+                        "scan_round_id": scan_round_id,
+                        "target_host_ids": normalized_targets,
+                        "hosts_triggered": n_hosts,
+                        "scan_artifacts_registered": registered,
+                        "hosts_with_artifacts": hosts_done,
+                        "hosts_not_acked": len(not_acked),
+                        "units_satisfied": units_done,
+                        "units_expected": n_units,
+                        "hosts_expected": (completeness.hosts_expected if completeness else 0),
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "saq_scan_targeted_context_write_failed plan_run=%d", plan_run_id,
+                )
+        else:
+            await asyncio_to_thread(
+                record_scan_archive_state,
+                plan_run_id,
+                hosts_triggered=n_hosts,
+                artifacts_registered=registered,
+                hosts_with_artifacts=hosts_done,
+                hosts_not_acked=len(not_acked),
+                # #2271：unit 计数一并落库（前端阶段判定以它为准），并带上「期望 host 数」
+                # ——hosts_triggered 是它的超集，拿 triggered 当分母会永远追不上。
+                units_satisfied=units_done,
+                units_expected=n_units,
+                hosts_expected=(completeness.hosts_expected if completeness else 0),
+            )
 
     from backend.core.task_queue import get_queue
     from saq import Job as SaqJob
@@ -696,26 +756,40 @@ async def scan_task(
             plan_run_id=plan_run_id,
             what="upload_task",
         )
-        merge_kwargs = {
+        should_enqueue_merge = True
+        merge_kwargs: dict[str, object] = {
             "plan_run_id": plan_run_id,
             "scan_round_id": scan_round_id,
             "round_started_at": round_started_at.isoformat(),
         }
-        logger.info("saq_scan_enqueue_upload_and_merge plan_run=%d", plan_run_id)
-        await _enqueue_or_raise(
-            queue,
-            SaqJob(
-                function="merge_task",
-                kwargs=merge_kwargs,
-                key=_saq_round_key("merge", plan_run_id, scan_round_id),
-                timeout=_MERGE_TASK_SAQ_TIMEOUT,
-                retries=2,
-                retry_delay=10.0,
-                retry_backoff=True,
-            ),
-            plan_run_id=plan_run_id,
-            what="merge_task",
-        )
+        if normalized_targets:
+            # 定向补扫只产出部分 host 的本轮报表：仅当 PlanRun 已达终态且有 ended_at 时
+            # 启用 include_late_hosts=True 合并本轮新报表 + 其余主机终态窗内最新报表；
+            # 运行中（无终态扩窗条件）禁止拿单机子集覆写全池增量 merge 报表。
+            if await asyncio_to_thread(_is_plan_run_terminal_window_ready, plan_run_id):
+                merge_kwargs["include_late_hosts"] = True
+            else:
+                should_enqueue_merge = False
+                logger.warning(
+                    "saq_scan_targeted_skip_merge_non_terminal plan_run=%d targets=%s",
+                    plan_run_id, ",".join(normalized_targets),
+                )
+        if should_enqueue_merge:
+            logger.info("saq_scan_enqueue_upload_and_merge plan_run=%d", plan_run_id)
+            await _enqueue_or_raise(
+                queue,
+                SaqJob(
+                    function="merge_task",
+                    kwargs=merge_kwargs,
+                    key=_saq_round_key("merge", plan_run_id, scan_round_id),
+                    timeout=_MERGE_TASK_SAQ_TIMEOUT,
+                    retries=2,
+                    retry_delay=10.0,
+                    retry_backoff=True,
+                ),
+                plan_run_id=plan_run_id,
+                what="merge_task",
+            )
     except Exception as e:
         logger.error("saq_scan_enqueue_followup_failed plan_run=%d: %s", plan_run_id, e)
         raise
@@ -973,11 +1047,14 @@ async def merge_task(
     plan_run_id: int,
     scan_round_id: str | None = None,
     round_started_at: str | None = None,
+    include_late_hosts: bool = False,
 ) -> None:
     """ADR-0025 Sprint 4: 归档-2 集中合并（-merge_files 各 agent _org.xls）。
 
     #4296 U3 / ADR-0070 D5.2：``run_merge_for_partitions_sync`` → ``run_merge_sync``
     自动读取快照 ``auto_merge_on_fail``（非人工中止 FAILED 等价 ``allow_failed``）。
+    定向补扫在终态 run 上透传 ``include_late_hosts=True``，合并补扫主机新报表与
+    其余主机终态窗内最新报表。
     """
     from backend.services.dedup_scan import run_merge_for_partitions_sync
 
@@ -996,6 +1073,7 @@ async def merge_task(
         # #1123：merge 是长跑同步段（工具子进程 + 汇总写盘）—— SAQ 超时取消
         # coroutine 后线程会继续跑完，重试必须等它结束而不是叠上去。
         # allow_failed 默认 False；auto_merge_on_fail 由 run_merge_sync 内解析。
+        extra_merge_kwargs = {"include_late_hosts": True} if include_late_hosts else {}
         result = await _run_sync_exclusive(
             f"merge:{plan_run_id}",
             run_merge_for_partitions_sync,
@@ -1004,6 +1082,7 @@ async def merge_task(
             round_started_at=round_dt,
             what="merge",
             plan_run_id=plan_run_id,
+            **extra_merge_kwargs,
         )
     except Exception:
         logger.exception("saq_merge_failed plan_run=%d", plan_run_id)

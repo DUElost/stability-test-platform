@@ -467,6 +467,55 @@ def _truncate_aee_extract_output(raw: Optional[bytes], *, limit: int = 500) -> s
     return (raw or b"").decode("utf-8", "ignore")[:limit]
 
 
+def _resolve_dec_extract_work_base() -> Path:
+    """解析过渡期 .DEC 补解临时工作目录并做符号链接与剩余空间前检。
+
+    配置了 ``STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR`` 时将其作为临时目录父根（用于与
+    系统根盘/数据库盘隔离），并拒绝自身与祖先路径中的符号链接；未配置时回落系统临时目录。
+    补解前校验剩余空间不低于 ``STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB``，避免
+    将根盘或工作盘写满导致数据库故障。
+    """
+    settings = _settings()
+    raw = settings.stp_jira_handoff_dec_extract_work_dir
+    if raw:
+        base = Path(raw)
+        _assert_no_symlink_in_ancestors(base, label="dec extract work dir")
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_dec_extract_work_dir_unavailable",
+                detail=f"failed to prepare dec extract work dir {base}: {exc}",
+            ) from exc
+        _assert_no_symlink_in_ancestors(base, label="dec extract work dir")
+    else:
+        base = Path(tempfile.gettempdir())
+
+    min_free_mb = int(settings.stp_jira_handoff_dec_extract_min_free_mb)
+    if min_free_mb > 0:
+        try:
+            free_bytes = shutil.disk_usage(base).free
+        except OSError as exc:
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_dec_extract_work_dir_unavailable",
+                detail=f"failed to inspect free disk space for {base}: {exc}",
+            ) from exc
+        required_bytes = min_free_mb * 1024 * 1024
+        if free_bytes < required_bytes:
+            free_mb = free_bytes / (1024 * 1024)
+            raise JiraHandoffError(
+                status_code=507,
+                code="handoff_dec_extract_disk_low",
+                detail=(
+                    f"insufficient free disk space in dec extract work dir {base}: "
+                    f"{free_mb:.1f} MiB free < {min_free_mb} MiB required"
+                ),
+            )
+    return base
+
+
 def _run_aee_extract_isolated(
     dbg_file: Path,
     *,
@@ -490,6 +539,11 @@ def _run_aee_extract_isolated(
     work_dbg = work_dir / dbg_file.name
     shutil.copyfile(dbg_file, work_dbg)
     cmd = [str(tool), str(work_dbg)]
+    nice_level = int(_settings().stp_jira_handoff_dec_extract_nice)
+    if nice_level > 0:
+        nice_bin = shutil.which("nice")
+        if nice_bin:
+            cmd = [nice_bin, "-n", str(nice_level), *cmd]
     ionice = shutil.which("ionice")
     if ionice:
         cmd = [ionice, "-c", "3", *cmd]
@@ -558,8 +612,9 @@ def ensure_dec_for_entry(
         existing = _find_dec_exp_main(entry_dir)
         if existing is not None:
             return existing
+        work_base = _resolve_dec_extract_work_base()
         _track_extract_enter()
-        work = Path(tempfile.mkdtemp(prefix="stp-handoff-dec-"))
+        work = Path(tempfile.mkdtemp(prefix="stp-handoff-dec-", dir=str(work_base)))
         try:
             exp_main = _run_aee_extract_isolated(dbg, tool=tool, work_dir=work)
             dec_src = exp_main.parent
