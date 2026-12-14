@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 from testcontainers.postgres import PostgresContainer
 
 from backend.models.device_lease import DeviceLease
-from backend.models.host import Device
 
 ROOT = Path(__file__).resolve().parents[3]
 PARENT = "u8b6d3752a01"
@@ -51,13 +50,16 @@ def test_empty_upgrade_and_legacy_expiry_roundtrip():
 
         engine = create_engine(url, connect_args={"options": "-c timezone=Pacific/Kiritimati"})
         try:
-            # 旧 revision 的夹具按当时的 schema 插入，不带当前 Host ORM 新增的列。
-            legacy_host = Table("host", MetaData(), autoload_with=engine)
+            # 旧 revision 的夹具按当时的 schema 插入，不带当前 Host / Device ORM 新增的列。
+            legacy_meta = MetaData()
+            legacy_host = Table("host", legacy_meta, autoload_with=engine)
+            legacy_device = Table("device", legacy_meta, autoload_with=engine)
             host_id = "u9-migration"
             with Session(engine) as db:
+                now_utc = datetime.now(timezone.utc)
                 db.execute(legacy_host.insert().values(
                     id=host_id, hostname=host_id, status="ONLINE", cpu_quota=2,
-                    watcher_admin_active=True, created_at=datetime.now(timezone.utc),
+                    watcher_admin_active=True, created_at=now_utc,
                     boot_id="", last_agent_instance_id="",
                 ))
                 cases = [
@@ -67,13 +69,22 @@ def test_empty_upgrade_and_legacy_expiry_roundtrip():
                 ] + [("ACTIVE", "JOB"), ("ACTIVE", "MAINTENANCE")]
                 leases = []
                 for index, (status, lease_type) in enumerate(cases):
-                    device = Device(serial=f"U9-MIGRATION-{index}", host_id=host_id, status="ONLINE")
-                    db.add(device)
-                    db.flush()
+                    device_id = db.execute(
+                        legacy_device.insert()
+                        .values(
+                            serial=f"U9-MIGRATION-{index}",
+                            host_id=host_id,
+                            status="ONLINE",
+                            tags=[],
+                            created_at=now_utc,
+                            lease_generation=0,
+                        )
+                        .returning(legacy_device.c.id)
+                    ).scalar_one()
                     lease = DeviceLease(
-                        device_id=device.id, host_id=host_id,
+                        device_id=device_id, host_id=host_id,
                         lease_type=lease_type, status=status,
-                        fencing_token=f"{device.id}:1", lease_generation=1,
+                        fencing_token=f"{device_id}:1", lease_generation=1,
                         agent_instance_id="platform", reason="归还欠账", holder="platform",
                         expires_at=EXPECTED_EXPIRY if index == 5 else NORMAL_EXPIRY,
                     )

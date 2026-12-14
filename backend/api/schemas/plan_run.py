@@ -386,6 +386,11 @@ class DeviceMatrixItem(BaseModel):
     finishing_kind: Optional[str] = None
     finishing_trigger: Optional[str] = None
     finishing_deadline_at: Optional[str] = None
+    # #4468 / ADR-0079 D4：平台底座环境遥测（运行期最低电量与 USB 供电档位；Minimap 严禁携带）
+    min_battery_level: Optional[int] = None
+    min_battery_at: Optional[str] = None
+    usb_current_max_ma: Optional[int] = None
+    usb_power_type: Optional[str] = None
 
 
 class PlanRunDevicesOut(BaseModel):
@@ -661,6 +666,12 @@ class PlanRunLogEventOut(BaseModel):
     # B8 G7：先去重分区的代表证据已校验发布——即使 DLE 仍是 PRUNED / 没有
     # remote_path，也可以从证据区下载（D9 第 6–7 条）。
     delivery_evidence: bool = False
+    # #4469：UNIVIEW 事件关键摘要（如 pwroff_reason / reboot_reason / 中文语义提示）
+    event_summary: Optional[str] = None
+    pwroff_reason: Optional[str] = None
+    reboot_reason: Optional[str] = None
+    kick_datetime: Optional[str] = None
+    hint_category: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 

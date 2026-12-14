@@ -875,6 +875,8 @@ def collect_device_info(
             "model": "static",
             "battery_level": None,
             "temperature": None,
+            "usb_current_max_ma": None,
+            "usb_power_type": None,
             "network_latency": None,
             "build_display_id": None,
             "platform": PLATFORM_UNKNOWN,
@@ -887,6 +889,8 @@ def collect_device_info(
         "model": None,
         "battery_level": None,
         "temperature": None,
+        "usb_current_max_ma": None,
+        "usb_power_type": None,
         "network_latency": None,
         "build_display_id": None,
         "platform": PLATFORM_UNKNOWN,
@@ -933,17 +937,32 @@ def collect_device_info(
         return info
 
     slow_started = time.monotonic()
-    # 采集电池信息
+    # 采集电池与 USB 供电能力信息（#4468：单次 shell 合并读取 sysfs，零额外 ADB 往返）
     try:
         result = subprocess.run(
-            [adb_path, "-s", serial, "shell", "dumpsys", "battery"],
+            [
+                adb_path,
+                "-s",
+                serial,
+                "shell",
+                (
+                    "dumpsys battery; "
+                    "printf '__STP_USB_CURRENT_MAX__='; "
+                    "cat /sys/class/power_supply/usb/current_max 2>/dev/null || true; "
+                    "printf '\\n__STP_USB_TYPE__='; "
+                    "cat /sys/class/power_supply/usb/type 2>/dev/null || true; "
+                    "printf '\\n'"
+                ),
+            ],
             capture_output=True,
             text=True,
-            timeout=10
+            timeout=10,
         )
         battery_text = result.stdout
         info["battery_level"] = _parse_battery_level(battery_text)
         info["temperature"] = _parse_battery_temp(battery_text)
+        info["usb_current_max_ma"] = _parse_usb_current_max_ma(battery_text)
+        info["usb_power_type"] = _parse_usb_power_type(battery_text)
     except Exception as e:
         logger.warning(f"battery_parse_failed: {serial}, error={e}")
 
@@ -993,6 +1012,45 @@ def _parse_battery_temp(text: str) -> int:
             except (ValueError, IndexError):
                 pass
     return 0
+
+
+def _parse_usb_current_max_ma(text: str) -> Optional[int]:
+    """从合并输出中解析 ``/sys/class/power_supply/usb/current_max`` 并统一折算为 mA。
+
+    Linux power_supply ABI 单位为 µA（如 ``500000`` → ``500`` mA，``1500000`` → ``1500`` mA）；
+    若少数驱动直接输出 mA（``1 <= raw <= 20000``），则保留原值。缺失、非正数或越界返回 ``None``。
+    """
+    marker = "__STP_USB_CURRENT_MAX__="
+    for line in text.splitlines():
+        if not line.startswith(marker):
+            continue
+        raw = line[len(marker):].strip()
+        if not raw:
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            return None
+        if value <= 0:
+            return None
+        ma = value // 1000 if value > 20000 else value
+        if ma <= 0 or ma > 20000:
+            return None
+        return ma
+    return None
+
+
+def _parse_usb_power_type(text: str) -> Optional[str]:
+    """从合并输出中解析 ``/sys/class/power_supply/usb/type``（如 ``USB``、``USB_CDP``）。"""
+    marker = "__STP_USB_TYPE__="
+    for line in text.splitlines():
+        if not line.startswith(marker):
+            continue
+        raw = line[len(marker):].strip()
+        if not raw:
+            return None
+        return raw[:32]
+    return None
 
 
 def _parse_ping_time(text: str) -> Optional[float]:

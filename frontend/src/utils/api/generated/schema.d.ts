@@ -8147,6 +8147,10 @@ export interface components {
             tags_truncated?: unknown;
             /** Temperature */
             temperature?: unknown;
+            /** Usb Current Max Ma */
+            usb_current_max_ma?: unknown;
+            /** Usb Power Type */
+            usb_power_type?: unknown;
             /** Usb Presence */
             usb_presence?: unknown;
             /** Wifi Rssi */
@@ -8332,6 +8336,10 @@ export interface components {
             log_signal_count: number;
             /** Manual Action */
             manual_action?: string | null;
+            /** Min Battery At */
+            min_battery_at?: string | null;
+            /** Min Battery Level */
+            min_battery_level?: number | null;
             /** Next Retry At */
             next_retry_at?: string | null;
             /**
@@ -8361,6 +8369,10 @@ export interface components {
             status_reason?: string | null;
             /** Ui Status */
             ui_status: string;
+            /** Usb Current Max Ma */
+            usb_current_max_ma?: number | null;
+            /** Usb Power Type */
+            usb_power_type?: string | null;
         };
         /** DeviceOut */
         DeviceOut: {
@@ -8436,6 +8448,10 @@ export interface components {
             tags?: unknown;
             /** Temperature */
             temperature?: unknown;
+            /** Usb Current Max Ma */
+            usb_current_max_ma?: unknown;
+            /** Usb Power Type */
+            usb_power_type?: unknown;
             /** Usb Presence */
             usb_presence?: unknown;
             /** Wifi Rssi */
@@ -11891,6 +11907,10 @@ export interface components {
             log_signal_count: number;
             /** Manual Action */
             manual_action?: string | null;
+            /** Min Battery At */
+            min_battery_at?: string | null;
+            /** Min Battery Level */
+            min_battery_level?: number | null;
             /** Next Retry At */
             next_retry_at?: string | null;
             /**
@@ -11927,6 +11947,10 @@ export interface components {
             step_trace_count: number;
             /** Ui Status */
             ui_status: string;
+            /** Usb Current Max Ma */
+            usb_current_max_ma?: number | null;
+            /** Usb Power Type */
+            usb_power_type?: string | null;
             /** Watcher Capability */
             watcher_capability?: string | null;
         };
@@ -12100,18 +12124,28 @@ export interface components {
             device_timestamp?: string | null;
             /** Event Subtype */
             event_subtype?: string | null;
+            /** Event Summary */
+            event_summary?: string | null;
             /** Event Type */
             event_type: string;
+            /** Hint Category */
+            hint_category?: string | null;
             /** Host Id */
             host_id: string;
             /** Id */
             id: string;
             /** Job Id */
             job_id?: number | null;
+            /** Kick Datetime */
+            kick_datetime?: string | null;
             /** Local Path */
             local_path: string;
             /** Platform */
             platform: string;
+            /** Pwroff Reason */
+            pwroff_reason?: string | null;
+            /** Reboot Reason */
+            reboot_reason?: string | null;
             /** Remote Path */
             remote_path?: string | null;
             /** Serial */

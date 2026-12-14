@@ -32,6 +32,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { StatusBadge } from '@/components/ui/status-badge';
+import { UsbPowerBadge } from './UsbPowerBadge';
 import { cn } from '@/lib/utils';
 import { resourceUsageBgClass, resourceUsageTextClass, TEXT } from '@/design-system/tokens';
 import { deviceProductText } from '@/utils/deviceProduct';
@@ -452,6 +453,16 @@ export function DeviceDetailDrawer({
                     className="h-2"
                     indicatorClassName={resourceUsageBgClass(100 - (device.battery_level ?? 0))}
                   />
+                  {(device.usb_current_max_ma != null || device.usb_power_type) && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                      <span className={TEXT.subtitle}>USB 供电</span>
+                      <UsbPowerBadge
+                        currentMaxMa={device.usb_current_max_ma}
+                        powerType={device.usb_power_type}
+                        testId="device-detail-usb-power"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
 

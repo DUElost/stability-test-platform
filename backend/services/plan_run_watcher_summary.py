@@ -43,6 +43,7 @@ from backend.agent.contracts.uniview_info import (
     fold_unievent_info,
     infer_uniview_package_fallback,
     normalize_uniview_subtype,
+    summarize_unievent_info_text,
 )
 from backend.agent.contracts.aee_metadata import (
     infer_aee_subtype_from_paths,
@@ -508,6 +509,7 @@ def _load_deduped_aee_events(
     deduped: dict[str, dict[str, Any]] = {}
     linked_dle_ids: set[Any] = set()
     signal_basenames: set[str] = set()
+    uniview_summary_cache: dict[str, dict[str, Any]] = {}
     for row in rows:
         extra = row.extra if isinstance(row.extra, dict) else {}
         if row.device_log_event_id is not None:
@@ -546,6 +548,14 @@ def _load_deduped_aee_events(
             if fallback_pkg:
                 package_name = fallback_pkg
         entry_origin = _normalize_entry_origin(extra.get("entry_origin"))
+        uv_summary = _resolve_uniview_event_summary(
+            group,
+            extra,
+            nfs_path=nfs_path,
+            artifact_uri=effective_artifact_uri,
+            dle_remote_path=dle_remote_path,
+            cache=uniview_summary_cache,
+        )
         key = _aee_event_dedup_key(
             row.id, row.category, row.path_on_device, extra,
             device_serial=row.device_serial or "",
@@ -558,6 +568,11 @@ def _load_deduped_aee_events(
             "device_serial": row.device_serial,
             "detected_at": row.detected_at,
             "entry_origin": entry_origin,
+            "event_summary": uv_summary.get("event_summary"),
+            "pwroff_reason": uv_summary.get("pwroff_reason"),
+            "reboot_reason": uv_summary.get("reboot_reason") or reboot_reason,
+            "kick_datetime": uv_summary.get("kick_datetime"),
+            "hint_category": uv_summary.get("hint_category"),
         }
         existing = deduped.get(key)
         if existing is None or _prefer_deduped_event(candidate, existing):
@@ -627,6 +642,12 @@ def _load_deduped_aee_events(
             )
             if fallback_pkg:
                 package_name = fallback_pkg
+        uv_summary = _resolve_uniview_event_summary(
+            group,
+            extra,
+            artifact_uri=dle.remote_path,
+            cache=uniview_summary_cache,
+        )
         candidate = {
             "key": (
                 f"occ:{dle.occurrence_key}" if dle.occurrence_key else f"dle:{dle.id}"
@@ -639,6 +660,11 @@ def _load_deduped_aee_events(
             # 无 signal 就没有 entry_origin：标 None 让分区页退回单视图，
             # 不凭时间猜 baseline / runtime（宁可少分一类，也不误分类）。
             "entry_origin": None,
+            "event_summary": uv_summary.get("event_summary"),
+            "pwroff_reason": uv_summary.get("pwroff_reason"),
+            "reboot_reason": uv_summary.get("reboot_reason") or reboot_reason,
+            "kick_datetime": uv_summary.get("kick_datetime"),
+            "hint_category": uv_summary.get("hint_category"),
         }
         deduped.setdefault(candidate["key"], candidate)
     return list(deduped.values())
@@ -867,6 +893,56 @@ def _inspect_uniview_reboot_event(
         reason = str(folded.get("reboot_reason") or "").strip()
         return False, reason or None
     return False, None
+
+
+def _resolve_uniview_event_summary(
+    group: str,
+    extra: dict[str, Any],
+    *,
+    nfs_path: str = "",
+    artifact_uri: Optional[str] = None,
+    dle_remote_path: Optional[str] = None,
+    cache: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """#4469：解析 UNIVIEW 事件精简摘要（优先 extra，缺失时只读归档目录 unievent_info）。"""
+    out: dict[str, Any] = {}
+    for key in ("event_summary", "pwroff_reason", "reboot_reason", "kick_datetime", "hint_category"):
+        val = extra.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    if group != "UNIVIEW" or out.get("event_summary"):
+        return out
+
+    entry_dir = _resolve_dashboard_local_aee_dir(
+        nfs_path=nfs_path, artifact_uri=artifact_uri,
+    )
+    if (entry_dir is None or not entry_dir.is_dir()) and dle_remote_path and dle_remote_path != artifact_uri:
+        entry_dir = _resolve_dashboard_local_aee_dir(artifact_uri=dle_remote_path)
+    if entry_dir is None or not entry_dir.is_dir():
+        return out
+
+    cache_key = str(entry_dir)
+    if cache is not None and cache_key in cache:
+        parsed = cache[cache_key]
+    else:
+        parsed = {}
+        for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
+            info_path = entry_dir / name
+            if not info_path.is_file():
+                continue
+            try:
+                text_content = info_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                break
+            parsed = summarize_unievent_info_text(text_content)
+            break
+        if cache is not None:
+            cache[cache_key] = parsed
+
+    for key, val in parsed.items():
+        if key not in out and val:
+            out[key] = val
+    return out
 
 
 def _resolve_dashboard_local_aee_dir(
@@ -1109,14 +1185,19 @@ def build_plan_run_crash_details(
         pkg = event.get("package_name") or "unknown"
         if package_name and pkg != package_name:
             continue
-        result.append({
+        entry: dict[str, Any] = {
             "package_name": pkg,
             "subtype": event.get("subtype"),
             "group": event.get("group"),
             "device_serial": event.get("device_serial"),
             "detected_at": _iso(event.get("detected_at")),
             "entry_origin": event.get("entry_origin"),
-        })
+        }
+        for key in ("event_summary", "pwroff_reason", "reboot_reason", "kick_datetime", "hint_category"):
+            val = event.get(key)
+            if val:
+                entry[key] = val
+        result.append(entry)
 
     result.sort(key=lambda e: e.get("detected_at") or "", reverse=True)
     return (result)

@@ -504,6 +504,9 @@ export interface Device {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -696,6 +699,9 @@ export interface DeviceListItem {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -3401,6 +3407,11 @@ export interface DeviceMatrixItem {
   finishing_trigger?: 'natural_end' | 'manual_abort' | 'manual_exit' | string | null;
   /** 单 Job 护盾截止（ISO）；纯采集 teardown 恒为 null。 */
   finishing_deadline_at?: string | null;
+  /** #4468 / ADR-0079 D4：Job 运行期最低电量及设备 USB 供电档位 */
+  min_battery_level?: number | null;
+  min_battery_at?: string | null;
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
 }
 
 export interface PlanRunDevicesPayload {
@@ -3584,6 +3595,12 @@ export interface CrashDetailEntry {
   device_serial: string;
   detected_at: string | null;
   entry_origin?: string | null;
+  /** #4469：UNIVIEW 事件精简可读摘要与原因字段 */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface AeeDashboardSection {
@@ -3679,6 +3696,12 @@ export interface PlanRunLogEvent {
   signal_seq_no?: number | null;
   /** B8 G7：该事件已有已校验代表证据——即使 PRUNED/无 remote_path 也可从证据区下载。 */
   delivery_evidence?: boolean;
+  /** #4469：UNIVIEW 事件精简可读摘要（来自 unievent_info） */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface PlanRunLogEventsPayload {
