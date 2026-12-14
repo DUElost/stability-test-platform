@@ -195,3 +195,115 @@ def infer_uniview_package_fallback(
     if subtype == "Jank":
         return (event_name or raw_subtype or "").strip() or "Jank"
     return None
+
+
+_ENV_POWER_KEYWORDS = (
+    "uvlo",
+    "smpl",
+    "sudden momentary power loss",
+    "low_battery",
+    "low battery",
+)
+_THERMAL_OCP_KEYWORDS = ("thermal", "ocp")
+_KERNEL_PANIC_KEYWORDS = (
+    "watchdog",
+    "panic",
+    "kernel_crash",
+    "sysdump",
+    "minidump",
+    "ramdump",
+    "hardlockup",
+    "softlockup",
+    "hung",
+    "tz_crash",
+    "modem_crash",
+    "wcn_crash",
+)
+
+
+def _clean_text(val: Any, max_len: int = 160) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    return text[:max_len]
+
+
+def extract_uniview_event_summary(folded: dict[str, Any]) -> dict[str, Any]:
+    """从折叠后的 ``unievent_info`` 字典提取面向前端展示的精简摘要（#4469）。
+
+    返回字典仅含非空可读字段：``event_summary``、``pwroff_reason``、``reboot_reason``、
+    ``kick_datetime``、``hint_category``（``environment_power`` / ``kernel_panic``）。
+    """
+    if not isinstance(folded, dict) or not folded:
+        return {}
+
+    pwroff_reason = _clean_text(folded.get("pwroff_reason"), 120)
+    reboot_reason = _clean_text(folded.get("reboot_reason"), 120)
+    event_name = _clean_text(folded.get("event_name"), 80)
+    kick_datetime = _clean_text(folded.get("kick_datetime"), 64)
+    proc = _clean_text(
+        folded.get("package_name") or folded.get("proc") or folded.get("package"),
+        120,
+    )
+    tag = _clean_text(folded.get("tag"), 80)
+
+    # 汇总不重复的断电/重启原因短语（保留顺序，优先 pwroff_reason 与主 reboot_reason）
+    reason_parts: list[str] = []
+    seen_low: set[str] = set()
+    raw_reasons: list[Any] = [pwroff_reason, reboot_reason]
+    if isinstance(folded.get("reboot_reasons"), list):
+        raw_reasons.extend(folded["reboot_reasons"])
+    for item in raw_reasons:
+        cleaned = _clean_text(item, 120)
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen_low or low in _GENERIC_REBOOT_REASONS:
+            continue
+        seen_low.add(low)
+        reason_parts.append(cleaned)
+
+    joined_reasons = " / ".join(reason_parts)
+    joined_low = joined_reasons.lower()
+    hint_category: str | None = None
+    summary_text: str | None = None
+
+    if joined_reasons:
+        if any(kw in joined_low for kw in _ENV_POWER_KEYWORDS):
+            hint_category = "environment_power"
+            summary_text = f"低电欠压断电（{joined_reasons}）— 多为 USB 供电不足或电量耗尽，建议优先排查供电"
+        elif any(kw in joined_low for kw in _THERMAL_OCP_KEYWORDS):
+            hint_category = "environment_power"
+            summary_text = f"过温/过流保护重启（{joined_reasons}）"
+        elif any(kw in joined_low for kw in _KERNEL_PANIC_KEYWORDS):
+            hint_category = "kernel_panic"
+            summary_text = f"系统异常重启（{joined_reasons}）"
+        else:
+            summary_text = f"重启原因：{joined_reasons}"
+    else:
+        pieces = [p for p in (event_name, proc, tag) if p]
+        if pieces:
+            summary_text = " · ".join(dict.fromkeys(pieces))
+
+    out: dict[str, Any] = {}
+    if summary_text:
+        out["event_summary"] = summary_text[:240]
+    if pwroff_reason:
+        out["pwroff_reason"] = pwroff_reason
+    if reboot_reason:
+        out["reboot_reason"] = reboot_reason
+    if kick_datetime:
+        out["kick_datetime"] = kick_datetime
+    if hint_category:
+        out["hint_category"] = hint_category
+    return out
+
+
+def summarize_unievent_info_text(text: str) -> dict[str, Any]:
+    """从原始 ``unievent_info`` 文本直接折叠并提取精简展示摘要（#4469）。"""
+    folded = fold_unievent_info(text)
+    if not folded:
+        return {}
+    return extract_uniview_event_summary(folded)

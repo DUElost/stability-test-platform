@@ -3584,6 +3584,12 @@ export interface CrashDetailEntry {
   device_serial: string;
   detected_at: string | null;
   entry_origin?: string | null;
+  /** #4469：UNIVIEW 事件精简可读摘要与原因字段 */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface AeeDashboardSection {
@@ -3679,6 +3685,12 @@ export interface PlanRunLogEvent {
   signal_seq_no?: number | null;
   /** B8 G7：该事件已有已校验代表证据——即使 PRUNED/无 remote_path 也可从证据区下载。 */
   delivery_evidence?: boolean;
+  /** #4469：UNIVIEW 事件精简可读摘要（来自 unievent_info） */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface PlanRunLogEventsPayload {

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 
 class CollectorError(Exception):
@@ -27,6 +27,8 @@ class EventMetadata:
     device_timestamp: Optional[datetime] = None
     # #785: 设备侧时间戳原文（与 MTK extra.aee_ts 对齐）；UTC 换算见 device_timestamp
     device_timestamp_raw: Optional[str] = None
+    # #4469: 事件精简可读摘要（如 UNIVIEW pwroff_reason / reboot_reason / hint_category）
+    extra_summary: Optional[dict[str, Any]] = None
 
 
 @runtime_checkable

@@ -17175,9 +17175,31 @@
             ],
             "title": "Event Subtype"
           },
+          "event_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Summary"
+          },
           "event_type": {
             "title": "Event Type",
             "type": "string"
+          },
+          "hint_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint Category"
           },
           "host_id": {
             "title": "Host Id",
@@ -17198,6 +17220,17 @@
             ],
             "title": "Job Id"
           },
+          "kick_datetime": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kick Datetime"
+          },
           "local_path": {
             "title": "Local Path",
             "type": "string"
@@ -17205,6 +17238,28 @@
           "platform": {
             "title": "Platform",
             "type": "string"
+          },
+          "pwroff_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pwroff Reason"
+          },
+          "reboot_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reboot Reason"
           },
           "remote_path": {
             "anyOf": [
