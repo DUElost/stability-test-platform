@@ -1211,23 +1211,38 @@ def _build_ansible_inventory_file(
     port: int,
     creds: Any,
 ) -> str:
+    """Build a 0600 JSON inventory so numeric or special-char passwords stay strings.
+
+    Ansible 2.19's INI inventory parser coerces pure-digit values (even single-quoted)
+    to ``_AnsibleTaggedInt``, which breaks ``| length`` filters and can misparse spaces
+    or ``#`` in passwords. JSON inventory preserves exact string types while still
+    loading ``group_vars/linux_hosts.yml``.
+    """
+    host_vars: dict[str, Any] = {
+        "ansible_host": str(ip),
+        "ansible_port": int(port),
+        "ansible_user": str(creds.user),
+    }
+    if creds.password:
+        pw = str(creds.password)
+        host_vars["ansible_password"] = pw
+        host_vars["ansible_become_password"] = pw
+    if creds.key_path:
+        host_vars["ansible_ssh_private_key_file"] = str(creds.key_path)
+
+    inventory_doc = {
+        "linux_hosts": {
+            "hosts": {
+                str(ip): host_vars,
+            }
+        }
+    }
     inv_fd, inv_path = tempfile.mkstemp(
-        prefix=".stp-cap-inv-", suffix=".ini", dir=str(ansible_dir), text=True
+        prefix=".stp-cap-inv-", suffix=".json", dir=str(ansible_dir), text=True
     )
     with os.fdopen(inv_fd, "w", encoding="utf-8") as fh:
-        fh.write("[linux_hosts]\n")
-        parts = [
-            ip,
-            f"ansible_host={ip}",
-            f"ansible_port={port}",
-            f"ansible_user={creds.user}",
-        ]
-        if creds.password:
-            parts.append(f"ansible_password={creds.password}")
-            parts.append(f"ansible_become_password={creds.password}")
-        if creds.key_path:
-            parts.append(f"ansible_ssh_private_key_file={creds.key_path}")
-        fh.write(" ".join(parts) + "\n")
+        json.dump(inventory_doc, fh, ensure_ascii=False)
+        fh.write("\n")
     return inv_path
 
 
