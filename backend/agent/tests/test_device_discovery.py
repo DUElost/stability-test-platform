@@ -245,7 +245,10 @@ def test_cli_repair_uses_ensure_single_adb_server(capsys):
 
 def test_collect_device_info_success(adb_path: str, serial: str, completed_process_factory):
     check_result = completed_process_factory(stdout="test\n", returncode=0)
-    battery_result = completed_process_factory(stdout="level: 87\ntemperature: 356\n", returncode=0)
+    battery_result = completed_process_factory(
+        stdout="level: 87\ntemperature: 356\n__STP_USB_CURRENT_MAX__=1500000\n__STP_USB_TYPE__=USB_CDP\n",
+        returncode=0,
+    )
     build_result = completed_process_factory(stdout="SP-L2-20260518\n", returncode=0)
 
     with patch.object(
@@ -265,17 +268,36 @@ def test_collect_device_info_success(adb_path: str, serial: str, completed_proce
         "model": None,
         "battery_level": 87,
         "temperature": 35,
+        "usb_current_max_ma": 1500,
+        "usb_power_type": "USB_CDP",
         "network_latency": 23.4,
         "build_display_id": "SP-L2-20260518",
         "platform": "MTK",
     }
     assert mock_run.call_count == 3
     assert mock_run.call_args_list[0].args[0] == [adb_path, "-s", serial, "shell", "echo", "test"]
-    assert mock_run.call_args_list[1].args[0] == [adb_path, "-s", serial, "shell", "dumpsys", "battery"]
+    assert mock_run.call_args_list[1].args[0][:4] == [adb_path, "-s", serial, "shell"]
+    assert "dumpsys battery" in mock_run.call_args_list[1].args[0][4]
+    assert "/sys/class/power_supply/usb/current_max" in mock_run.call_args_list[1].args[0][4]
     assert mock_run.call_args_list[2].args[0] == [
         adb_path, "-s", serial, "shell", "getprop", "ro.build.display.id",
     ]
     mock_ping.assert_called_once_with(adb_path, serial, "223.5.5.5", fallback="8.8.8.8")
+
+
+def test_parse_usb_power_helpers_cover_ua_ma_and_graceful_fallback():
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=500000\n") == 500
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=1500000\n") == 1500
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=900\n") == 900
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=0\n") is None
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=-500\n") is None
+    assert device_module._parse_usb_current_max_ma("__STP_USB_CURRENT_MAX__=\n") is None
+    assert device_module._parse_usb_current_max_ma("level: 70\n") is None
+
+    assert device_module._parse_usb_power_type("__STP_USB_TYPE__=USB\n") == "USB"
+    assert device_module._parse_usb_power_type("__STP_USB_TYPE__=  USB_CDP \n") == "USB_CDP"
+    assert device_module._parse_usb_power_type("__STP_USB_TYPE__=\n") is None
+    assert device_module._parse_usb_power_type("no marker\n") is None
 
 
 def test_collect_device_info_returns_early_when_adb_check_failed(adb_path: str, serial: str, completed_process_factory):
@@ -292,6 +314,8 @@ def test_collect_device_info_returns_early_when_adb_check_failed(adb_path: str, 
         "model": None,
         "battery_level": None,
         "temperature": None,
+        "usb_current_max_ma": None,
+        "usb_power_type": None,
         "network_latency": None,
         "build_display_id": None,
         # 早退路径不探测平台 — 保持初始 UNKNOWN
@@ -313,6 +337,8 @@ def test_collect_device_info_short_circuits_on_unauthorized_raw_state(adb_path: 
         "model": None,
         "battery_level": None,
         "temperature": None,
+        "usb_current_max_ma": None,
+        "usb_power_type": None,
         "network_latency": None,
         "build_display_id": None,
         # 短路路径不探测平台 — 保持初始 UNKNOWN

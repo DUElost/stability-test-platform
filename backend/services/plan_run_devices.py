@@ -1519,6 +1519,10 @@ def build_device_matrix_item(
         finishing_kind=finishing.kind if finishing else None,
         finishing_trigger=finishing.trigger if finishing else None,
         finishing_deadline_at=iso(finishing.deadline_at) if finishing else None,
+        min_battery_level=j.min_battery_level,
+        min_battery_at=iso(j.min_battery_at),
+        usb_current_max_ma=dev.usb_current_max_ma if dev else None,
+        usb_power_type=dev.usb_power_type if dev else None,
         capabilities={
             "manual_retry": manual_retry_allowed,
             "manual_exit": j.status == JobStatus.RUNNING.value,

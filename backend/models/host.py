@@ -191,6 +191,9 @@ class Device(Base):
     battery_level       = Column(Integer, nullable=True)
     battery_temp        = Column(Integer, nullable=True)
     temperature         = Column(Integer, nullable=True)
+    # #4468 / ADR-0079 D4：USB 供电限流（mA，如 500 / 1500）与供电类型（USB / USB_CDP 等）
+    usb_current_max_ma  = Column(Integer, nullable=True)
+    usb_power_type      = Column(String(32), nullable=True)
     wifi_rssi           = Column(Integer, nullable=True)
     wifi_ssid           = Column(String(128), nullable=True)
     network_latency     = Column(Float, nullable=True)

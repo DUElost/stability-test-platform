@@ -65,6 +65,9 @@ class JobInstance(Base):
     execution_state             = Column(String(32))  # WAITING_EXECUTION_SLOT / EXECUTING_STEP / PATROL_SLEEP / WAITING_BARRIER
     last_execution_heartbeat_at = Column(DateTime(timezone=True))  # 执行器存活(EXECUTING_STEP 超时判据)
     last_progress_at            = Column(DateTime(timezone=True))  # 业务进度(非 patrol step 的进度证明)
+    # #4468 / ADR-0079 D4：Job 运行期间观测到的最低电量及时间戳（用于事后定性低电 UVLO）
+    min_battery_level           = Column(Integer, nullable=True)
+    min_battery_at              = Column(DateTime(timezone=True), nullable=True)
 
     created_at         = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at         = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
