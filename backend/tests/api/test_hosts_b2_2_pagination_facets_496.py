@@ -990,4 +990,192 @@ class TestHostListMountProjectionAndDynamicSortSnapshotQ4:
         assert "xhci" in detail["self_heal"]
         assert "/mnt/stp-aee" in detail["mount_status"]
 
+    def test_projection_list_b17_u4_full_saturation_with_capabilities_and_retired_under_100kib(
+        self, client, db_session, auth_headers, monkeypatch
+    ):
+        """B17-U4 (#4392 v1.4 §3): 50 台全配双策略+满字段+退役/已处置主机在默认与筛选路径均 < 100 KiB 且零 DML。"""
+        from backend.models.host import HostCapabilityPolicy
+
+        monkeypatch.setattr(hosts_route, "_list_desired_artifact_digest", lambda: DESIRED_DIGEST)
+        now = datetime.now(timezone.utc)
+        prefix = f"0000-b17u4-{uuid4().hex[:6]}"
+        legacy_resources_digest = "sha256:" + "e" * 64
+        created_ids: list[str] = []
+
+        for idx in range(50):
+            hid = f"{prefix}-{idx:02d}"
+            created_ids.append(hid)
+            is_retired = idx >= 45
+            is_emptied = 40 <= idx < 45
+            host = Host(
+                id=hid,
+                hostname=f"SatHost-{prefix}-{idx:02d}",
+                name=f"SatHost-{prefix}-{idx:02d}",
+                ip=f"10.89.{idx // 20 + 1}.{10 + (idx % 20)}",
+                ssh_port=22,
+                ssh_user="android",
+                ssh_auth_type="password",
+                status="ONLINE",
+                watcher_admin_active=True,
+                last_heartbeat=now,
+                boot_id=f"aaaaaaaa-bbbb-cccc-dddd-{idx:012d}",
+                last_agent_instance_id=f"inst-{hid}-aaaaaaaa-bbbb-cccc-dddd-{idx:012d}",
+                agent_artifact_digest=DESIRED_DIGEST,
+                agent_resources_digest=legacy_resources_digest,
+                agent_capabilities=["usb_net", "flash"],
+                retired_at=now - timedelta(days=3) if is_retired else None,
+                retired_by="ops-admin" if is_retired else None,
+                retire_reason="decommissioned rack-B" if is_retired else None,
+                retire_alerted_at=now - timedelta(days=2) if is_retired else None,
+                emptied_at=now - timedelta(hours=5) if is_emptied else None,
+                emptied_by="ops-admin" if is_emptied else None,
+                emptied_reason="temporarily emptied rack" if is_emptied else None,
+                mount_status={
+                    "/mnt/stp-aee": {"ok": True, "available_gb": 500, "total_gb": 1000},
+                    "/mnt/stp-log": {"ok": idx != 0, "available_gb": 200, "total_gb": 500},
+                },
+                extra={
+                    "agent_installed": True,
+                    "agent_installed_at": "2026-09-01T00:00:00+00:00",
+                    "agent_version": "2.0.0",
+                    "agent_code_revision": "7e34a6ed6",
+                    "agent_code_deployed": "7e34a6ed6",
+                    "agent_code_deployed_at": "2026-12-12T12:00:00+00:00",
+                    "cpu_load": float(idx % 90),
+                    "cpu_cores": 16,
+                    "ram_usage": 42.0,
+                    "ram_total_gb": 64.0,
+                    "temperature": 46.5,
+                    "uptime_seconds": 864000,
+                    "disk_usage": {"usage_percent": 25.0, "total_gb": 512.0, "free_gb": 384.0},
+                    "capacity": {
+                        "online_healthy_devices": 16,
+                        "active_devices": 8,
+                        "available_slots": 8,
+                        "active_jobs": 8,
+                        "usb_device_count": 16,
+                        "usb_hub_topology": {
+                            "cascade_hubs": 4,
+                            "unbound_hubs": 1 if idx == 1 else 0,
+                            "unbound_idle_bus_hubs": 0,
+                        },
+                        "usb_controller_health": {
+                            "unbound_xhci_controllers": 0,
+                            "disabled_root_ports": 1 if idx == 2 else 0,
+                            "disabled_hub_ports": 0,
+                            "over_current_ports": 0,
+                            "stuck_default_ports": 0,
+                        },
+                    },
+                    "health": {
+                        "status": "DEGRADED" if idx in (1, 2) else "HEALTHY",
+                        "reasons": ["usb_link_degraded"] if idx == 1 else [],
+                    },
+                    "health_probe": {
+                        "checked_at": "2026-12-14T00:00:00+00:00",
+                        "verdict": "agent_mute" if idx == 3 else "aligned",
+                        "strike_open": idx == 3,
+                        "recent_verdicts": ["aligned"] * 10,
+                        "powered_off_ports": ["1-1.2"] if idx == 4 else [],
+                    },
+                    "self_heal": {
+                        "state": "hardware_suspect" if idx == 5 else "idle",
+                        "fuse_open": idx == 5,
+                        "fuse_reason": "too_many_resets" if idx == 5 else None,
+                    },
+                },
+            )
+            db_session.add(host)
+            for cap_id in ("usb_net", "flash"):
+                db_session.add(
+                    HostCapabilityPolicy(
+                        host_id=hid,
+                        capability_id=cap_id,
+                        target_state="enabled",
+                        convergence_stage="ready",
+                        policy_version=1,
+                        confirmed_at=now,
+                        missing_items=[],
+                    )
+                )
+            db_session.add(
+                Device(
+                    serial=f"{prefix}-SN-{idx:02d}",
+                    host_id=hid,
+                    model="TEST",
+                    platform="mtk",
+                    status="ONLINE",
+                    last_seen=now - timedelta(minutes=idx),
+                )
+            )
+        db_session.commit()
+
+        dml, commits, cleanup = _attach_readonly_probe(db_session)
+        try:
+            r_default = client.get(
+                "/api/v1/hosts",
+                params={"include_retired": "true", "projection": "list", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            assert r_default.status_code == 200
+            default_bytes = len(r_default.content)
+            assert default_bytes < 100 * 1024, (
+                f"50-host default projection=list (include_retired=true) exceeded 100 KiB: {default_bytes} B"
+            )
+            assert len(r_default.json()["items"]) == 50
+
+            r_filtered = client.get(
+                "/api/v1/hosts",
+                params={
+                    "q": prefix,
+                    "include_retired": "true",
+                    "projection": "list",
+                    "sort_by": "priority",
+                    "skip": 0,
+                    "limit": 50,
+                },
+                headers=auth_headers,
+            )
+            assert r_filtered.status_code == 200
+            filtered_bytes = len(r_filtered.content)
+            assert filtered_bytes < 100 * 1024, (
+                f"50-host filtered projection=list (include_retired=true) exceeded 100 KiB: {filtered_bytes} B"
+            )
+            items = r_filtered.json()["items"]
+            assert len(items) == 50
+
+            # usb_anomaly 在 list 与 full 下严格一致
+            r_usb_list = client.get(
+                "/api/v1/hosts",
+                params={"q": prefix, "usb_anomaly": "true", "sort_by": "priority", "projection": "list", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            r_usb_full = client.get(
+                "/api/v1/hosts",
+                params={"q": prefix, "usb_anomaly": "true", "sort_by": "priority", "projection": "full", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            assert [h["id"] for h in r_usb_list.json()["items"]] == [h["id"] for h in r_usb_full.json()["items"]]
+            assert dml == []
+            assert commits == []
+        finally:
+            cleanup()
+
+        by_id = {h["id"]: h for h in items}
+        retired_sample = by_id[created_ids[45]]
+        emptied_sample = by_id[created_ids[40]]
+        assert retired_sample["retired_by"] == "ops-admin"
+        assert retired_sample["retire_reason"] == "decommissioned rack-B"
+        assert "retire_alerted_at" not in retired_sample
+        assert "agent_resources_digest" not in retired_sample
+        assert "boot_id" not in retired_sample
+        assert "agent_instance_id" not in retired_sample
+        assert emptied_sample["emptied_by"] == "ops-admin"
+        assert emptied_sample["emptied_reason"] == "temporarily emptied rack"
+        assert set(emptied_sample["capabilities"].keys()) == {"usb_net", "flash"}
+        assert emptied_sample["capabilities"]["usb_net"]["ready"] is True
+        assert emptied_sample["capabilities"]["flash"]["ready"] is True
+        assert "confirmed_at" not in emptied_sample["capabilities"]["usb_net"]
+
+
 

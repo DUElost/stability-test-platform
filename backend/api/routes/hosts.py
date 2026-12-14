@@ -6,6 +6,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Any, Callable, List, Optional, Union
@@ -108,6 +109,7 @@ from backend.services.host_inventory_query import (
     load_host_ledger_summary,
     normalize_host_filters,
     query_hosts_page,
+    serialize_host_out_for_list,
     validate_host_projection,
     validate_host_sort_params,
 )
@@ -526,11 +528,18 @@ def list_hosts(
             projection=norm_projection,
             snapshot_id=snapshot_id,
         )
+    response_items: List[Any] = (
+        [serialize_host_out_for_list(item) for item in items]
+        if norm_projection == "list"
+        else items
+    )
     # 兼容旧接口：未显式传分页参数时返回数组
     if "skip" not in request.query_params and "limit" not in request.query_params:
+        if norm_projection == "list":
+            return JSONResponse(content=response_items)
         return items
     return HostPaginatedResponse(
-        items=items,
+        items=response_items,
         total=total,
         skip=skip,
         limit=limit,
