@@ -1161,21 +1161,152 @@ class TestHostListMountProjectionAndDynamicSortSnapshotQ4:
         finally:
             cleanup()
 
-        by_id = {h["id"]: h for h in items}
-        retired_sample = by_id[created_ids[45]]
-        emptied_sample = by_id[created_ids[40]]
-        assert retired_sample["retired_by"] == "ops-admin"
-        assert retired_sample["retire_reason"] == "decommissioned rack-B"
-        assert "retire_alerted_at" not in retired_sample
-        assert "agent_resources_digest" not in retired_sample
-        assert "boot_id" not in retired_sample
-        assert "agent_instance_id" not in retired_sample
-        assert emptied_sample["emptied_by"] == "ops-admin"
-        assert emptied_sample["emptied_reason"] == "temporarily emptied rack"
-        assert set(emptied_sample["capabilities"].keys()) == {"usb_net", "flash"}
-        assert emptied_sample["capabilities"]["usb_net"]["ready"] is True
-        assert emptied_sample["capabilities"]["flash"]["ready"] is True
-        assert "confirmed_at" not in emptied_sample["capabilities"]["usb_net"]
+        default_items = r_default.json()["items"]
+        for path_items in (default_items, items):
+            by_id = {h["id"]: h for h in path_items}
+            retired_sample = by_id[created_ids[45]]
+            emptied_sample = by_id[created_ids[40]]
+            assert retired_sample["retired_by"] == "ops-admin"
+            assert retired_sample["retire_reason"] == "decommissioned rack-B"
+            assert "retire_alerted_at" not in retired_sample
+            assert "agent_resources_digest" not in retired_sample
+            assert "boot_id" not in retired_sample
+            assert "agent_instance_id" not in retired_sample
+            assert emptied_sample["emptied_by"] == "ops-admin"
+            assert emptied_sample["emptied_reason"] == "temporarily emptied rack"
+            assert set(emptied_sample["capabilities"].keys()) == {"usb_net", "flash"}
+            assert emptied_sample["capabilities"]["usb_net"]["ready"] is True
+            assert emptied_sample["capabilities"]["flash"]["ready"] is True
+            assert "confirmed_at" not in emptied_sample["capabilities"]["usb_net"]
 
+    def test_projection_list_b17_u4_mixed_capability_states_keep_unconfigured_under_100kib(
+        self, client, db_session, auth_headers, monkeypatch
+    ):
+        """B17-U4 R1 回归：50 台含双配 / 仅配 usb_net+未配置 flash / 双未配置的满字段主机均保留完整能力键且 < 100 KiB。"""
+        from backend.models.host import HostCapabilityPolicy
 
+        monkeypatch.setattr(hosts_route, "_list_desired_artifact_digest", lambda: DESIRED_DIGEST)
+        now = datetime.now(timezone.utc)
+        prefix = f"0000-b17u4m-{uuid4().hex[:6]}"
+        created_ids: list[str] = []
 
+        for idx in range(50):
+            hid = f"{prefix}-{idx:02d}"
+            created_ids.append(hid)
+            # 0..19: 双配 usb_net + flash；20..39: 仅配 usb_net，flash 未配置；40..49: 双未配置
+            if idx < 20:
+                reported_caps = ["usb_net", "flash"]
+            elif idx < 40:
+                reported_caps = ["usb_net"]
+            else:
+                reported_caps = []
+            host = Host(
+                id=hid,
+                hostname=f"MixHost-{prefix}-{idx:02d}",
+                name=f"MixHost-{prefix}-{idx:02d}",
+                ip=f"10.85.{idx // 20 + 1}.{10 + (idx % 20)}",
+                ssh_port=22,
+                ssh_user="android",
+                ssh_auth_type="password",
+                status="ONLINE",
+                watcher_admin_active=True,
+                last_heartbeat=now,
+                boot_id=f"bbbbbbbb-cccc-dddd-eeee-{idx:012d}",
+                last_agent_instance_id=f"inst-{hid}-bbbbbbbb",
+                agent_artifact_digest=DESIRED_DIGEST,
+                agent_resources_digest="sha256:" + "d" * 64,
+                agent_capabilities=reported_caps,
+                mount_status={"/mnt/stp-aee": {"ok": True, "available_gb": 500, "total_gb": 1000}},
+                extra={
+                    "agent_installed": True,
+                    "agent_installed_at": "2026-09-01T00:00:00+00:00",
+                    "agent_version": "2.0.0",
+                    "agent_code_revision": "7e34a6ed6",
+                    "agent_code_deployed": "7e34a6ed6",
+                    "cpu_load": float(idx % 80),
+                    "ram_usage": 40.0,
+                    "disk_usage": {"usage_percent": 30.0, "total_gb": 512.0},
+                    "capacity": {
+                        "online_healthy_devices": 12,
+                        "active_devices": 6,
+                        "available_slots": 6,
+                        "active_jobs": 6,
+                        "usb_device_count": 12,
+                    },
+                    "health": {"status": "HEALTHY", "reasons": []},
+                },
+            )
+            db_session.add(host)
+            if idx < 40:
+                db_session.add(
+                    HostCapabilityPolicy(
+                        host_id=hid,
+                        capability_id="usb_net",
+                        target_state="enabled",
+                        convergence_stage="ready",
+                        policy_version=1,
+                        confirmed_at=now,
+                        missing_items=[],
+                    )
+                )
+            if idx < 20:
+                db_session.add(
+                    HostCapabilityPolicy(
+                        host_id=hid,
+                        capability_id="flash",
+                        target_state="enabled",
+                        convergence_stage="ready",
+                        policy_version=1,
+                        confirmed_at=now,
+                        missing_items=[],
+                    )
+                )
+        db_session.commit()
+
+        dml, commits, cleanup = _attach_readonly_probe(db_session)
+        try:
+            r_default = client.get(
+                "/api/v1/hosts",
+                params={"projection": "list", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            r_filtered = client.get(
+                "/api/v1/hosts",
+                params={"q": prefix, "projection": "list", "sort_by": "priority", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            r_full = client.get(
+                "/api/v1/hosts",
+                params={"q": prefix, "projection": "full", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            assert dml == []
+            assert commits == []
+        finally:
+            cleanup()
+
+        assert r_default.status_code == 200
+        assert r_filtered.status_code == 200
+        assert r_full.status_code == 200
+        assert len(r_default.content) < 100 * 1024, (
+            f"50-host mixed default projection=list exceeded 100 KiB: {len(r_default.content)} B"
+        )
+        assert len(r_filtered.content) < 100 * 1024, (
+            f"50-host mixed filtered projection=list exceeded 100 KiB: {len(r_filtered.content)} B"
+        )
+
+        full_by_id = {h["id"]: h for h in r_full.json()["items"]}
+        for resp in (r_default, r_filtered):
+            items = resp.json()["items"]
+            assert len(items) == 50
+            by_id = {h["id"]: h for h in items}
+            # 双配、仅配 usb_net+未配置 flash、双未配置 三类主机均与 projection=full 保持一致的 capabilities 键集
+            for sample_idx in (0, 20, 40):
+                hid = created_ids[sample_idx]
+                assert set(by_id[hid]["capabilities"].keys()) == {"usb_net", "flash"}
+                assert set(by_id[hid]["capabilities"].keys()) == set(full_by_id[hid]["capabilities"].keys())
+            assert by_id[created_ids[20]]["capabilities"]["usb_net"]["ready"] is True
+            assert by_id[created_ids[20]]["capabilities"]["flash"]["target_state"] == "unconfigured"
+            assert by_id[created_ids[20]]["capabilities"]["flash"]["convergence_stage"] == "unconfigured"
+            assert by_id[created_ids[40]]["capabilities"]["usb_net"]["target_state"] == "unconfigured"
+            assert by_id[created_ids[40]]["capabilities"]["flash"]["target_state"] == "unconfigured"

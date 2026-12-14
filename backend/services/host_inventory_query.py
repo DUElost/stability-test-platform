@@ -383,20 +383,11 @@ def _project_host_self_heal_for_list(raw: Any) -> Optional[Dict[str, Any]]:
 def _project_host_capabilities_for_list(
     capabilities: Dict[str, HostCapabilitySummaryOut],
 ) -> Dict[str, HostCapabilitySummaryOut]:
-    """列表投影保留已配置/已上报/异常能力项，裁剪纯未配置未上报项与非列表消费的 confirmed_at。"""
-    projected: Dict[str, HostCapabilitySummaryOut] = {}
-    for cap_id, summary in capabilities.items():
-        is_pure_unconfigured = (
-            summary.target_state == "unconfigured"
-            and summary.convergence_stage == "unconfigured"
-            and not summary.reported
-            and not summary.ready
-            and summary.missing_count == 0
-        )
-        if is_pure_unconfigured:
-            continue
-        projected[cap_id] = summary.model_copy(update={"confirmed_at": None})
-    return projected
+    """列表投影保留与 full 一致的全部能力键（含 unconfigured 状态徽标），仅剔除非列表消费的 confirmed_at。"""
+    return {
+        cap_id: summary.model_copy(update={"confirmed_at": None})
+        for cap_id, summary in capabilities.items()
+    }
 
 
 def serialize_host_out_for_list(out: HostOut) -> Dict[str, Any]:

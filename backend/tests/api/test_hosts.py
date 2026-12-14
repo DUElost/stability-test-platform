@@ -1529,9 +1529,18 @@ class TestHostListCapabilitiesProjection:
             assert h0["capabilities"]["usb_net"]["missing_count"] == 1
             assert h0["capabilities"]["flash"]["ready"] is True
             assert "confirmed_at" not in h0["capabilities"]["flash"]
-            # 奇数主机仅配置 usb_net 且未上报 flash：纯未配置未上报的 flash 已裁剪，usb_net 保留
+            # 奇数主机仅配置 usb_net 且未上报 flash：projection=list 必须完整保留 unconfigured 能力项，
+            # 确保前端 ExpandableHostTable 仍能无损渲染「刷机:未配置」徽标与 tooltip。
+            assert set(h1["capabilities"].keys()) == {"usb_net", "flash"}
             assert h1["capabilities"]["usb_net"]["ready"] is True
-            assert "flash" not in h1["capabilities"]
+            assert h1["capabilities"]["flash"] == {
+                "capability_id": "flash",
+                "target_state": "unconfigured",
+                "convergence_stage": "unconfigured",
+                "reported": False,
+                "ready": False,
+                "missing_count": 0,
+            }
             assert h1["capacity"]["usb_hub_topology"]["unbound_hubs"] == 1
             assert by_id[host_ids[2]]["capacity"]["usb_controller_health"]["disabled_root_ports"] == 1
             # 正常主机全零硬件体检省略，避免无意义 JSON 体积
@@ -1559,6 +1568,17 @@ class TestHostListCapabilitiesProjection:
             ):
                 assert omitted_key not in h0
 
+        # projection=list 与 projection=full 的 capabilities 键集严格一致
+        r_full_sample = client.get(
+            "/api/v1/hosts",
+            params={"q": host_ids[1], "projection": "full", "skip": 0, "limit": 10},
+            headers=auth_headers,
+        )
+        assert r_full_sample.status_code == 200
+        full_h1 = r_full_sample.json()["items"][0]
+        list_h1 = {h["id"]: h for h in filtered_items}[host_ids[1]]
+        assert set(list_h1["capabilities"].keys()) == set(full_h1["capabilities"].keys())
+
         # 单机详情接口仍保留完整抽屉/废弃兼容字段与 confirmed_at
         r_detail = client.get(f"/api/v1/hosts/{host_ids[0]}", headers=auth_headers)
         assert r_detail.status_code == 200
@@ -1571,3 +1591,123 @@ class TestHostListCapabilitiesProjection:
         assert detail["capabilities"]["flash"]["confirmed_at"] is not None
         assert "/mnt/stp-aee" in detail["mount_status"]
 
+    def test_projection_list_preserves_both_unconfigured_capabilities_under_100kib_and_zero_dml(
+        self, client, auth_headers, db_session, monkeypatch
+    ):
+        """B17-U4 R1 回归：50 台双未配置满字段主机在默认与筛选两条 projection=list 路径均完整保留 usb_net/flash 且 < 100 KiB。"""
+        from sqlalchemy import event
+        from sqlalchemy.orm import Session
+        from backend.api.routes import hosts as hosts_mod
+        from backend.models.host import Host
+
+        desired_digest = "sha256:" + "c" * 64
+        monkeypatch.setattr(hosts_mod, "_list_desired_artifact_digest", lambda: desired_digest)
+
+        now = datetime.now(timezone.utc)
+        prefix = f"0000-u4unc-{uuid4().hex[:6]}"
+        host_ids: list[str] = []
+        for idx in range(50):
+            hid = f"{prefix}-{idx:02d}"
+            host_ids.append(hid)
+            db_session.add(
+                Host(
+                    id=hid,
+                    hostname=f"UncHost-{prefix}-{idx:02d}",
+                    name=f"UncHost-{prefix}-{idx:02d}",
+                    ip=f"10.86.{idx // 20 + 1}.{10 + (idx % 20)}",
+                    ssh_port=22,
+                    ssh_user="android",
+                    ssh_auth_type="password",
+                    status="ONLINE",
+                    watcher_admin_active=True,
+                    last_heartbeat=now,
+                    boot_id=f"99999999-1234-5678-1234-{idx:012d}",
+                    last_agent_instance_id=f"agent-{hid}-99999999",
+                    agent_artifact_digest=desired_digest,
+                    agent_resources_digest="sha256:" + "d" * 64,
+                    agent_capabilities=[],
+                    mount_status={"/mnt/stp-aee": {"ok": True, "available_gb": 500, "total_gb": 1000}},
+                    extra={
+                        "agent_installed": True,
+                        "agent_installed_at": "2026-10-01T08:00:00+00:00",
+                        "agent_version": "2.0.0",
+                        "agent_code_revision": "7e34a6ed6",
+                        "agent_code_deployed": "7e34a6ed6",
+                        "cpu_load": 12.5,
+                        "ram_usage": 38.0,
+                        "disk_usage": {"usage_percent": 22.0, "total_gb": 512.0},
+                        "capacity": {
+                            "online_healthy_devices": 8,
+                            "active_devices": 4,
+                            "available_slots": 4,
+                            "active_jobs": 4,
+                            "usb_device_count": 8,
+                        },
+                        "health": {"status": "HEALTHY", "reasons": []},
+                    },
+                )
+            )
+        db_session.commit()
+
+        dml_stmts: list[str] = []
+        commits: list[int] = []
+        engine = db_session.get_bind()
+
+        def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                dml_stmts.append(statement)
+
+        def _before_commit(session):
+            commits.append(1)
+
+        event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+        event.listen(Session, "before_commit", _before_commit)
+        try:
+            r_default = client.get(
+                "/api/v1/hosts",
+                params={"projection": "list", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            r_filtered = client.get(
+                "/api/v1/hosts",
+                params={"q": prefix, "projection": "list", "sort_by": "priority", "skip": 0, "limit": 50},
+                headers=auth_headers,
+            )
+            r_full = client.get(
+                "/api/v1/hosts",
+                params={"q": host_ids[0], "projection": "full", "skip": 0, "limit": 10},
+                headers=auth_headers,
+            )
+            assert dml_stmts == []
+            assert commits == []
+        finally:
+            event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+            event.remove(Session, "before_commit", _before_commit)
+
+        assert r_default.status_code == 200
+        assert r_filtered.status_code == 200
+        assert r_full.status_code == 200
+        assert len(r_default.content) < 100 * 1024, (
+            f"50-host dual-unconfigured default projection=list exceeded 100 KiB: {len(r_default.content)} B"
+        )
+        assert len(r_filtered.content) < 100 * 1024, (
+            f"50-host dual-unconfigured filtered projection=list exceeded 100 KiB: {len(r_filtered.content)} B"
+        )
+        full_cap_keys = set(r_full.json()["items"][0]["capabilities"].keys())
+        assert full_cap_keys == {"usb_net", "flash"}
+
+        for resp in (r_default, r_filtered):
+            items = resp.json()["items"]
+            assert len(items) == 50
+            by_id = {h["id"]: h for h in items}
+            sample = by_id[host_ids[0]]
+            assert set(sample["capabilities"].keys()) == full_cap_keys
+            for cap_id in ("usb_net", "flash"):
+                assert sample["capabilities"][cap_id] == {
+                    "capability_id": cap_id,
+                    "target_state": "unconfigured",
+                    "convergence_stage": "unconfigured",
+                    "reported": False,
+                    "ready": False,
+                    "missing_count": 0,
+                }
