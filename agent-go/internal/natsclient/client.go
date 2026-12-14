@@ -1,0 +1,650 @@
+package natsclient
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	DefaultConnectTimeout = 5 * time.Second
+	DefaultReconnectWait  = 500 * time.Millisecond
+	DefaultStreamMaxBytes = 2 * 1024 * 1024 * 1024 // 2 GiB
+	DefaultPresenceTTL    = 45 * time.Second
+)
+
+// Config configures a V2 Go Agent NATS JetStream client connection.
+type Config struct {
+	URL            string
+	Name           string
+	HostID         string
+	ConnectTimeout time.Duration
+	ReconnectWait  time.Duration
+	Auth           AuthConfig
+
+	OnDisconnect func(err error)
+	OnReconnect  func(url string)
+	OnClosed     func()
+}
+
+// TopologyConfig mirrors backend/core/nats_bus.py::build_default_topology.
+type TopologyConfig struct {
+	StreamMaxBytes int64
+	PresenceTTL    time.Duration
+}
+
+// SyncPackagesItem matches backend/services/admission_v2.py::_publish_package_sync_command.
+type SyncPackagesItem struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	Kind    string `json:"kind"`
+}
+
+// SyncPackagesCommand is the JSON command published by V2 admission when a host
+// is missing script/tool packages.
+type SyncPackagesCommand struct {
+	Command         string             `json:"command"`
+	PlanRunID       int64              `json:"plan_run_id"`
+	HostID          string             `json:"host_id"`
+	Packages        []SyncPackagesItem `json:"packages"`
+	EmittedAtUnixMs int64              `json:"emitted_at_unix_ms"`
+}
+
+// ReceivedCommand wraps a message delivered from STP_COMMANDS to a host.
+// Exactly one of Envelope or SyncPackages is non-nil for valid messages.
+type ReceivedCommand struct {
+	Subject      string
+	MsgID        string
+	Envelope     *agentv2.Envelope
+	SyncPackages *SyncPackagesCommand
+	Raw          []byte
+}
+
+// CommandDisposition instructs ConsumeHostCommands how to acknowledge a message.
+type CommandDisposition int
+
+const (
+	CommandAck CommandDisposition = iota
+	CommandNak
+	CommandTerm
+)
+
+// CommandOutcome is returned by a CommandHandler.
+type CommandOutcome struct {
+	Disposition CommandDisposition
+	NakDelay    time.Duration
+}
+
+// CommandHandler processes one command delivered from STP_COMMANDS.
+type CommandHandler func(ctx context.Context, cmd ReceivedCommand) CommandOutcome
+
+// Client manages a persistent NATS + JetStream connection and KV handles.
+type Client struct {
+	nc *nats.Conn
+	js jetstream.JetStream
+
+	kvMu    sync.RWMutex
+	kvCache map[string]jetstream.KeyValue
+}
+
+// Connect establishes a NATS + JetStream connection with validated per-host auth.
+func Connect(ctx context.Context, cfg Config) (*Client, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	rawURL := strings.TrimSpace(cfg.URL)
+	if rawURL == "" {
+		return nil, errors.New("natsclient: URL must not be empty")
+	}
+	timeout := cfg.ConnectTimeout
+	if timeout <= 0 {
+		timeout = DefaultConnectTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem <= 0 {
+			return nil, context.DeadlineExceeded
+		} else if rem < timeout {
+			timeout = rem
+		}
+	}
+	reconnectWait := cfg.ReconnectWait
+	if reconnectWait <= 0 {
+		reconnectWait = DefaultReconnectWait
+	}
+
+	name := strings.TrimSpace(cfg.Name)
+	if name == "" {
+		if h := strings.TrimSpace(cfg.HostID); h != "" {
+			name = "stp-agent-" + h
+		} else {
+			name = "stp-agent"
+		}
+	}
+
+	opts := []nats.Option{
+		nats.Name(name),
+		nats.Timeout(timeout),
+		nats.ReconnectWait(reconnectWait),
+		nats.MaxReconnects(-1),
+		nats.RetryOnFailedConnect(false),
+	}
+	if cfg.OnDisconnect != nil {
+		opts = append(opts, nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			cfg.OnDisconnect(err)
+		}))
+	}
+	if cfg.OnReconnect != nil {
+		opts = append(opts, nats.ReconnectHandler(func(nc *nats.Conn) {
+			cfg.OnReconnect(RedactURL(nc.ConnectedUrl()))
+		}))
+	}
+	if cfg.OnClosed != nil {
+		opts = append(opts, nats.ClosedHandler(func(_ *nats.Conn) {
+			cfg.OnClosed()
+		}))
+	}
+
+	authOpts, err := cfg.Auth.BuildOptions()
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, authOpts...)
+
+	nc, err := nats.Connect(rawURL, opts...)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("natsclient: connect %s: %w", RedactURL(rawURL), err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("natsclient: init jetstream: %w", err)
+	}
+	return &Client{
+		nc:      nc,
+		js:      js,
+		kvCache: make(map[string]jetstream.KeyValue, 4),
+	}, nil
+}
+
+// IsConnected reports whether the underlying NATS TCP session is active.
+func (c *Client) IsConnected() bool {
+	return c != nil && c.nc != nil && c.nc.IsConnected()
+}
+
+// Conn exposes the underlying *nats.Conn for advanced health checks.
+func (c *Client) Conn() *nats.Conn {
+	return c.nc
+}
+
+// JetStream exposes the underlying jetstream.JetStream context.
+func (c *Client) JetStream() jetstream.JetStream {
+	return c.js
+}
+
+// Drain flushes outbound buffers and closes the NATS connection cleanly.
+func (c *Client) Drain() error {
+	if c == nil || c.nc == nil {
+		return nil
+	}
+	return c.nc.Drain()
+}
+
+// Close immediately terminates the NATS connection.
+func (c *Client) Close() {
+	if c != nil && c.nc != nil {
+		c.nc.Close()
+	}
+}
+
+// EnsureTopology idempotently creates or updates the 3 V2 streams and 4 KV
+// buckets matching backend/core/nats_bus.py::build_default_topology.
+func (c *Client) EnsureTopology(ctx context.Context, cfg TopologyConfig) error {
+	maxBytes := cfg.StreamMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultStreamMaxBytes
+	}
+	presenceTTL := cfg.PresenceTTL
+	if presenceTTL <= 0 {
+		presenceTTL = DefaultPresenceTTL
+	}
+	presenceMarkerTTL := presenceTTL * 4
+	if presenceMarkerTTL < 5*time.Minute {
+		presenceMarkerTTL = 5 * time.Minute
+	}
+	kvMaxBytes := maxBytes / 4
+	if kvMaxBytes < 16*1024*1024 {
+		kvMaxBytes = 16 * 1024 * 1024
+	}
+
+	streams := []jetstream.StreamConfig{
+		{
+			Name:       StreamEvents,
+			Subjects:   []string{SubjectEventsWildcard},
+			Retention:  jetstream.LimitsPolicy,
+			Storage:    jetstream.FileStorage,
+			MaxBytes:   maxBytes,
+			MaxAge:     7 * 24 * time.Hour,
+			Duplicates: 2 * time.Minute,
+		},
+		{
+			Name:       StreamJobs,
+			Subjects:   []string{SubjectJobsWildcard},
+			Retention:  jetstream.WorkQueuePolicy,
+			Storage:    jetstream.FileStorage,
+			MaxBytes:   maxBytes,
+			MaxAge:     7 * 24 * time.Hour,
+			Duplicates: 2 * time.Minute,
+		},
+		{
+			Name:       StreamCommands,
+			Subjects:   []string{SubjectCommandsWildcard},
+			Retention:  jetstream.LimitsPolicy,
+			Storage:    jetstream.FileStorage,
+			MaxBytes:   maxBytes,
+			MaxAge:     24 * time.Hour,
+			Duplicates: 2 * time.Minute,
+		},
+	}
+	for _, sc := range streams {
+		if _, err := c.js.Stream(ctx, sc.Name); err == nil {
+			continue
+		} else if !errors.Is(err, jetstream.ErrStreamNotFound) {
+			return fmt.Errorf("natsclient: inspect stream %s: %w", sc.Name, err)
+		}
+		if _, err := c.js.CreateStream(ctx, sc); err != nil {
+			if _, lookupErr := c.js.Stream(ctx, sc.Name); lookupErr != nil {
+				return fmt.Errorf("natsclient: ensure stream %s: %w", sc.Name, err)
+			}
+		}
+	}
+
+	buckets := []jetstream.KeyValueConfig{
+		{
+			Bucket:         KVDevicePresence,
+			Description:    "V2 device & host live presence telemetry (TTL-driven offline detection)",
+			History:        1,
+			TTL:            presenceTTL,
+			LimitMarkerTTL: presenceMarkerTTL,
+			Storage:        jetstream.FileStorage,
+			MaxBytes:       kvMaxBytes,
+		},
+		{
+			Bucket:      KVHostCapabilities,
+			Description: "V2 host script/tool digests and hardware capability snapshots",
+			History:     2,
+			Storage:     jetstream.FileStorage,
+			MaxBytes:    kvMaxBytes,
+		},
+		{
+			Bucket:      KVJobProgress,
+			Description: "V2 six-stage live job progress snapshots",
+			History:     2,
+			TTL:         24 * time.Hour,
+			Storage:     jetstream.FileStorage,
+			MaxBytes:    kvMaxBytes,
+		},
+		{
+			Bucket:      KVRateLimits,
+			Description: "V2 distributed concurrency permits and rate-limit state",
+			History:     1,
+			TTL:         5 * time.Minute,
+			Storage:     jetstream.FileStorage,
+			MaxBytes:    16 * 1024 * 1024,
+		},
+	}
+	for _, bc := range buckets {
+		kv, err := c.js.KeyValue(ctx, bc.Bucket)
+		if err != nil {
+			if !errors.Is(err, jetstream.ErrBucketNotFound) {
+				return fmt.Errorf("natsclient: inspect kv bucket %s: %w", bc.Bucket, err)
+			}
+			kv, err = c.js.CreateKeyValue(ctx, bc)
+			if err != nil {
+				// Handle concurrent creator race cleanly.
+				kv, lookupErr := c.js.KeyValue(ctx, bc.Bucket)
+				if lookupErr != nil {
+					return fmt.Errorf("natsclient: ensure kv bucket %s: %w", bc.Bucket, err)
+				}
+				c.kvMu.Lock()
+				c.kvCache[bc.Bucket] = kv
+				c.kvMu.Unlock()
+				continue
+			}
+		}
+		c.kvMu.Lock()
+		c.kvCache[bc.Bucket] = kv
+		c.kvMu.Unlock()
+	}
+	return nil
+}
+
+func (c *Client) kvBucket(ctx context.Context, bucket string) (jetstream.KeyValue, error) {
+	c.kvMu.RLock()
+	kv, ok := c.kvCache[bucket]
+	c.kvMu.RUnlock()
+	if ok {
+		return kv, nil
+	}
+	kv, err := c.js.KeyValue(ctx, bucket)
+	if err != nil {
+		return nil, fmt.Errorf("natsclient: bind kv bucket %s: %w", bucket, err)
+	}
+	c.kvMu.Lock()
+	c.kvCache[bucket] = kv
+	c.kvMu.Unlock()
+	return kv, nil
+}
+
+// PutHostPresence stores raw HostTelemetrySnapshot protobuf bytes at
+// device_presence/host.<enc_host> (exact parity with backend/services/telemetry_kv.py).
+func (c *Client) PutHostPresence(ctx context.Context, snap *agentv2.HostTelemetrySnapshot) (uint64, error) {
+	if snap == nil || strings.TrimSpace(snap.GetHostId()) == "" {
+		return 0, errors.New("natsclient: HostTelemetrySnapshot requires non-empty host_id")
+	}
+	raw, err := proto.Marshal(snap)
+	if err != nil {
+		return 0, fmt.Errorf("natsclient: marshal HostTelemetrySnapshot: %w", err)
+	}
+	kv, err := c.kvBucket(ctx, KVDevicePresence)
+	if err != nil {
+		return 0, err
+	}
+	return kv.Put(ctx, HostPresenceKey(snap.GetHostId()), raw)
+}
+
+// GetHostPresence reads and unmarshals device_presence/host.<enc_host>.
+func (c *Client) GetHostPresence(ctx context.Context, hostID string) (*agentv2.HostTelemetrySnapshot, error) {
+	kv, err := c.kvBucket(ctx, KVDevicePresence)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := kv.Get(ctx, HostPresenceKey(hostID))
+	if err != nil {
+		return nil, err
+	}
+	var out agentv2.HostTelemetrySnapshot
+	if err := proto.Unmarshal(entry.Value(), &out); err != nil {
+		return nil, fmt.Errorf("natsclient: unmarshal HostTelemetrySnapshot: %w", err)
+	}
+	return &out, nil
+}
+
+// PutDevicePresence stores raw DeviceTelemetryDelta protobuf bytes at
+// device_presence/dev.<enc_serial>.
+func (c *Client) PutDevicePresence(ctx context.Context, delta *agentv2.DeviceTelemetryDelta) (uint64, error) {
+	if delta == nil || strings.TrimSpace(delta.GetSerial()) == "" {
+		return 0, errors.New("natsclient: DeviceTelemetryDelta requires non-empty serial")
+	}
+	raw, err := proto.Marshal(delta)
+	if err != nil {
+		return 0, fmt.Errorf("natsclient: marshal DeviceTelemetryDelta: %w", err)
+	}
+	kv, err := c.kvBucket(ctx, KVDevicePresence)
+	if err != nil {
+		return 0, err
+	}
+	return kv.Put(ctx, DevicePresenceKey(delta.GetSerial()), raw)
+}
+
+// GetDevicePresence reads and unmarshals device_presence/dev.<enc_serial>.
+func (c *Client) GetDevicePresence(ctx context.Context, serial string) (*agentv2.DeviceTelemetryDelta, error) {
+	kv, err := c.kvBucket(ctx, KVDevicePresence)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := kv.Get(ctx, DevicePresenceKey(serial))
+	if err != nil {
+		return nil, err
+	}
+	var out agentv2.DeviceTelemetryDelta
+	if err := proto.Unmarshal(entry.Value(), &out); err != nil {
+		return nil, fmt.Errorf("natsclient: unmarshal DeviceTelemetryDelta: %w", err)
+	}
+	return &out, nil
+}
+
+// PutHostCapabilities stores raw HostCapabilitiesSnapshot protobuf bytes at
+// host_capabilities/host.<enc_host>.
+func (c *Client) PutHostCapabilities(ctx context.Context, caps *agentv2.HostCapabilitiesSnapshot) (uint64, error) {
+	if caps == nil || strings.TrimSpace(caps.GetHostId()) == "" {
+		return 0, errors.New("natsclient: HostCapabilitiesSnapshot requires non-empty host_id")
+	}
+	raw, err := proto.Marshal(caps)
+	if err != nil {
+		return 0, fmt.Errorf("natsclient: marshal HostCapabilitiesSnapshot: %w", err)
+	}
+	kv, err := c.kvBucket(ctx, KVHostCapabilities)
+	if err != nil {
+		return 0, err
+	}
+	return kv.Put(ctx, HostCapabilitiesKey(caps.GetHostId()), raw)
+}
+
+// GetHostCapabilities reads and unmarshals host_capabilities/host.<enc_host>.
+func (c *Client) GetHostCapabilities(ctx context.Context, hostID string) (*agentv2.HostCapabilitiesSnapshot, error) {
+	kv, err := c.kvBucket(ctx, KVHostCapabilities)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := kv.Get(ctx, HostCapabilitiesKey(hostID))
+	if err != nil {
+		return nil, err
+	}
+	var out agentv2.HostCapabilitiesSnapshot
+	if err := proto.Unmarshal(entry.Value(), &out); err != nil {
+		return nil, fmt.Errorf("natsclient: unmarshal HostCapabilitiesSnapshot: %w", err)
+	}
+	return &out, nil
+}
+
+// PutJobProgress stores raw StageProgressEvent protobuf bytes at job_progress/job.<job_id>.
+func (c *Client) PutJobProgress(ctx context.Context, ev *agentv2.StageProgressEvent) (uint64, error) {
+	if ev == nil || ev.GetJobId() <= 0 {
+		return 0, errors.New("natsclient: StageProgressEvent requires positive job_id")
+	}
+	raw, err := proto.Marshal(ev)
+	if err != nil {
+		return 0, fmt.Errorf("natsclient: marshal StageProgressEvent: %w", err)
+	}
+	kv, err := c.kvBucket(ctx, KVJobProgress)
+	if err != nil {
+		return 0, err
+	}
+	return kv.Put(ctx, JobProgressKey(ev.GetJobId()), raw)
+}
+
+// PublishEventEnvelope publishes a V2 Protobuf Envelope to JetStream (e.g. STP_EVENTS)
+// with optional Nats-Msg-Id deduplication.
+func (c *Client) PublishEventEnvelope(
+	ctx context.Context,
+	subject string,
+	msgID string,
+	env *agentv2.Envelope,
+) (*jetstream.PubAck, error) {
+	if env == nil {
+		return nil, errors.New("natsclient: nil Envelope")
+	}
+	if strings.TrimSpace(subject) == "" {
+		return nil, errors.New("natsclient: empty subject")
+	}
+	clone := proto.Clone(env).(*agentv2.Envelope)
+	if clone.SchemaVersion == 0 {
+		clone.SchemaVersion = 2
+	}
+	if clone.EmittedAtUnixMs == 0 {
+		clone.EmittedAtUnixMs = time.Now().UnixMilli()
+	}
+	raw, err := proto.Marshal(clone)
+	if err != nil {
+		return nil, fmt.Errorf("natsclient: marshal Envelope: %w", err)
+	}
+	var pubOpts []jetstream.PublishOpt
+	if id := strings.TrimSpace(msgID); id != "" {
+		pubOpts = append(pubOpts, jetstream.WithMsgID(id))
+	}
+	return c.js.Publish(ctx, subject, raw, pubOpts...)
+}
+
+// PublishCore broadcasts a lightweight non-persistent core NATS event
+// (such as presence edge notifications consumed by WS EventHub).
+func (c *Client) PublishCore(subject string, payload []byte) error {
+	if strings.TrimSpace(subject) == "" {
+		return errors.New("natsclient: empty core subject")
+	}
+	return c.nc.Publish(subject, payload)
+}
+
+// ConsumeHostCommands attaches a durable JetStream pull consumer on STP_COMMANDS
+// filtered to hostID (`stp.commands.host.<enc_host>.>`) and dispatches decoded
+// commands sequentially to handler until ctx is cancelled.
+func (c *Client) ConsumeHostCommands(
+	ctx context.Context,
+	hostID string,
+	durableName string,
+	handler CommandHandler,
+) error {
+	if strings.TrimSpace(hostID) == "" {
+		return errors.New("natsclient: hostID is required")
+	}
+	if handler == nil {
+		return errors.New("natsclient: nil CommandHandler")
+	}
+	durable := strings.TrimSpace(durableName)
+	if durable == "" {
+		durable = "stp_agent_" + sanitizeDurableToken(hostID)
+	}
+
+	stream, err := c.js.Stream(ctx, StreamCommands)
+	if err != nil {
+		return fmt.Errorf("natsclient: bind stream %s: %w", StreamCommands, err)
+	}
+	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable:       durable,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       60 * time.Second,
+		MaxDeliver:    10,
+		FilterSubject: HostCommandWildcard(hostID),
+	})
+	if err != nil {
+		return fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
+	}
+
+	iter, err := cons.Messages(jetstream.PullMaxMessages(16))
+	if err != nil {
+		return fmt.Errorf("natsclient: start pull iterator: %w", err)
+	}
+	defer iter.Stop()
+
+	stop := context.AfterFunc(ctx, func() {
+		iter.Stop()
+	})
+	defer stop()
+
+	for {
+		msg, err := iter.Next()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+				return nil
+			}
+			return fmt.Errorf("natsclient: consume command: %w", err)
+		}
+
+		cmd, parseErr := decodeCommandMessage(msg)
+		if parseErr != nil {
+			// Malformed wire message cannot succeed on redelivery: terminate to avoid poison-pill loops.
+			_ = msg.TermWithReason(parseErr.Error())
+			continue
+		}
+
+		outcome := handler(ctx, cmd)
+		switch outcome.Disposition {
+		case CommandAck:
+			_ = msg.Ack()
+		case CommandNak:
+			if outcome.NakDelay > 0 {
+				_ = msg.NakWithDelay(outcome.NakDelay)
+			} else {
+				_ = msg.Nak()
+			}
+		case CommandTerm:
+			_ = msg.Term()
+		default:
+			_ = msg.Ack()
+		}
+	}
+}
+
+func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
+	subject := msg.Subject()
+	raw := msg.Data()
+	var msgID string
+	if hdr := msg.Headers(); hdr != nil {
+		msgID = hdr.Get(jetstream.MsgIDHeader)
+	}
+
+	if strings.HasSuffix(subject, ".sync_packages") {
+		var sp SyncPackagesCommand
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			return ReceivedCommand{}, fmt.Errorf("decode sync_packages JSON: %w", err)
+		}
+		if sp.Command != "" && sp.Command != "sync_packages" {
+			return ReceivedCommand{}, fmt.Errorf("unexpected sync_packages command %q", sp.Command)
+		}
+		return ReceivedCommand{
+			Subject:      subject,
+			MsgID:        msgID,
+			SyncPackages: &sp,
+			Raw:          raw,
+		}, nil
+	}
+
+	var env agentv2.Envelope
+	if err := proto.Unmarshal(raw, &env); err != nil {
+		return ReceivedCommand{}, fmt.Errorf("decode protobuf Envelope: %w", err)
+	}
+	if env.Payload == nil {
+		return ReceivedCommand{}, errors.New("decoded protobuf Envelope has empty payload")
+	}
+	return ReceivedCommand{
+		Subject:  subject,
+		MsgID:    msgID,
+		Envelope: &env,
+		Raw:      raw,
+	}, nil
+}
+
+func sanitizeDurableToken(hostID string) string {
+	var b strings.Builder
+	for i := 0; i < len(hostID) && b.Len() < 32; i++ {
+		c := hostID[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(hostID))
+	suffix := hex.EncodeToString(sum[:4])
+	if b.Len() == 0 {
+		return "host_" + suffix
+	}
+	return b.String() + "_" + suffix
+}

@@ -1,0 +1,425 @@
+package natsclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nkeys"
+	"google.golang.org/protobuf/proto"
+)
+
+func startEmbeddedNATS(t *testing.T) *server.Server {
+	t.Helper()
+	opts := &server.Options{
+		Host:      "127.0.0.1",
+		Port:      -1, // ephemeral loopback port
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+		NoLog:     true,
+		NoSigs:    true,
+	}
+	ns, err := server.NewServer(opts)
+	if err != nil {
+		t.Fatalf("new embedded nats server: %v", err)
+	}
+	go ns.Start()
+	if !ns.ReadyForConnections(5 * time.Second) {
+		ns.Shutdown()
+		t.Fatalf("embedded nats server did not become ready")
+	}
+	t.Cleanup(func() {
+		ns.Shutdown()
+		ns.WaitForShutdown()
+	})
+	return ns
+}
+
+func TestKVSegmentEncodeDecodeParity(t *testing.T) {
+	cases := []struct {
+		raw     string
+		encoded string
+	}{
+		{"host-lab_01", "host-lab_01"},
+		{"198.51.100.5:5555", "198=2E51=2E100=2E5=3A5555"},
+		{"a=b/c", "a=3Db=2Fc"},
+		{"", "_"},
+		{"设备-01", "=E8=AE=BE=E5=A4=87-01"},
+	}
+	for _, tc := range cases {
+		got := EncodeKVSegment(tc.raw)
+		if got != tc.encoded {
+			t.Fatalf("EncodeKVSegment(%q) = %q, want %q", tc.raw, got, tc.encoded)
+		}
+		if tc.raw != "" {
+			back := DecodeKVSegment(got)
+			if back != tc.raw {
+				t.Fatalf("DecodeKVSegment(%q) = %q, want %q", got, back, tc.raw)
+			}
+		}
+	}
+
+	if sanitizeDurableToken("lab.01") == sanitizeDurableToken("lab_01") {
+		t.Fatalf("durable tokens must not collide for lab.01 vs lab_01")
+	}
+}
+
+func TestAuthConfigNKeyFingerprintTLSValidationAndRedactURL(t *testing.T) {
+	if got := RedactURL("nats://user:secret@198.51.100.10:4222?token=abc"); got != "nats://%2A%2A%2A@198.51.100.10:4222?redacted=1" {
+		t.Fatalf("RedactURL unexpected: %q", got)
+	}
+	if got := RedactURL("nats://198.51.100.10:4222"); got != "nats://198.51.100.10:4222" {
+		t.Fatalf("RedactURL clean URL modified: %q", got)
+	}
+
+	// Generate real Ed25519 NKey seed and verify fingerprint + BuildOptions.
+	kp, err := nkeys.CreateUser()
+	if err != nil {
+		t.Fatalf("CreateUser nkey: %v", err)
+	}
+	seed, err := kp.Seed()
+	if err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedPath := filepath.Join(t.TempDir(), "host.nk")
+	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	a1 := AuthConfig{NKeySeedFile: seedPath}
+	fp1, err := a1.AuthKeyFingerprint()
+	if err != nil || len(fp1) != 64 {
+		t.Fatalf("AuthKeyFingerprint(file) = (%q, %v)", fp1, err)
+	}
+	a2 := AuthConfig{NKeySeed: string(seed)}
+	fp2, err := a2.AuthKeyFingerprint()
+	if err != nil || fp2 != fp1 {
+		t.Fatalf("AuthKeyFingerprint(inline) = (%q, %v), want %q", fp2, err, fp1)
+	}
+	if _, err := a1.BuildOptions(); err != nil {
+		t.Fatalf("BuildOptions(nkey): %v", err)
+	}
+
+	// Reject ambiguous dual seed config and half-configured mTLS.
+	if _, err := (AuthConfig{NKeySeedFile: seedPath, NKeySeed: string(seed)}).BuildOptions(); err == nil {
+		t.Fatalf("expected error when both NKeySeedFile and NKeySeed are set")
+	}
+	if _, err := (AuthConfig{TLSCertFile: "/tmp/only-cert.pem"}).BuildOptions(); err == nil {
+		t.Fatalf("expected error when only TLSCertFile is set without TLSKeyFile")
+	}
+}
+
+func TestTopologyKVPresenceCapabilitiesAndDedupPublish(t *testing.T) {
+	ns := startEmbeddedNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{
+		URL:    ns.ClientURL(),
+		HostID: "host-rehearsal-01",
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+
+	if err := client.EnsureTopology(ctx, TopologyConfig{
+		StreamMaxBytes: 64 * 1024 * 1024,
+		PresenceTTL:    30 * time.Second,
+	}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+	// Idempotent second call must succeed.
+	if err := client.EnsureTopology(ctx, TopologyConfig{
+		StreamMaxBytes: 64 * 1024 * 1024,
+		PresenceTTL:    30 * time.Second,
+	}); err != nil {
+		t.Fatalf("EnsureTopology(idempotent): %v", err)
+	}
+
+	// 1. Host & Device presence KV roundtrip (raw protobuf bytes matching Python telemetry_kv.py).
+	dev := &agentv2.DeviceTelemetryDelta{
+		Serial:           "SER_LAB_01",
+		HostId:           "host-rehearsal-01",
+		AdbState:         "device",
+		BootCompleted:    true,
+		Product:          "nx3",
+		Model:            "NX3_PRO",
+		BuildVersion:     "V2.1.0",
+		Platform:         agentv2.DevicePlatform_DEVICE_PLATFORM_MTK,
+		BatteryLevel:     87,
+		TemperatureC:     34.5,
+		DataFreeMb:       12000,
+		UsbPath:          "1-2.3",
+		ObservedAtUnixMs: time.Now().UnixMilli(),
+	}
+	snap := &agentv2.HostTelemetrySnapshot{
+		HostId:           "host-rehearsal-01",
+		AgentInstanceId:  "inst-01",
+		CpuPercent:       12.5,
+		MemoryPercent:    38.0,
+		HddFreeGb:        512,
+		ActiveJobs:       2,
+		Devices:          []*agentv2.DeviceTelemetryDelta{dev},
+		ObservedAtUnixMs: time.Now().UnixMilli(),
+	}
+	if _, err := client.PutHostPresence(ctx, snap); err != nil {
+		t.Fatalf("PutHostPresence: %v", err)
+	}
+	if _, err := client.PutDevicePresence(ctx, dev); err != nil {
+		t.Fatalf("PutDevicePresence: %v", err)
+	}
+
+	gotHost, err := client.GetHostPresence(ctx, "host-rehearsal-01")
+	if err != nil || !proto.Equal(snap, gotHost) {
+		t.Fatalf("GetHostPresence mismatch: got=%v err=%v", gotHost, err)
+	}
+	gotDev, err := client.GetDevicePresence(ctx, "SER_LAB_01")
+	if err != nil || !proto.Equal(dev, gotDev) {
+		t.Fatalf("GetDevicePresence mismatch: got=%v err=%v", gotDev, err)
+	}
+
+	// 2. HostCapabilitiesSnapshot roundtrip.
+	caps := &agentv2.HostCapabilitiesSnapshot{
+		HostId:       "host-rehearsal-01",
+		AgentVersion: "2.0.0-dev",
+		PrivVersion:  "2.0.0-dev",
+		Capabilities: []string{"adb_tcp_v2", "exec_runner", "vbus_flash"},
+		InstalledPackages: []*agentv2.PackageDigest{
+			{Name: "monkey_setup", Version: "1.2.0", Kind: "script", Sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+		FlashKLaneLimit:  2,
+		VbusSlotCount:    4,
+		ReportedAtUnixMs: time.Now().UnixMilli(),
+	}
+	if _, err := client.PutHostCapabilities(ctx, caps); err != nil {
+		t.Fatalf("PutHostCapabilities: %v", err)
+	}
+	gotCaps, err := client.GetHostCapabilities(ctx, "host-rehearsal-01")
+	if err != nil || !proto.Equal(caps, gotCaps) {
+		t.Fatalf("GetHostCapabilities mismatch: got=%v err=%v", gotCaps, err)
+	}
+
+	// 3. STP_EVENTS publish + Nats-Msg-Id deduplication.
+	env := &agentv2.Envelope{
+		TraceId: "trace-dedup",
+		Payload: &agentv2.Envelope_LaunchReceipt{
+			LaunchReceipt: &agentv2.LaunchReceipt{
+				JobId:             5001,
+				DeviceSerial:      "SER_LAB_01",
+				ExecutionEpoch:    1,
+				LeaseFencingToken: 99,
+				SpecialtyKey:      "monkey",
+				ActivePid:         4321,
+				LaunchedAtUnixMs:  time.Now().UnixMilli(),
+				Verified:          true,
+			},
+		},
+	}
+	ack1, err := client.PublishEventEnvelope(ctx, JobEventSubject(5001, "launch"), "msg-dedup-1", env)
+	if err != nil || ack1.Duplicate {
+		t.Fatalf("first publish = (%+v, %v), want non-duplicate", ack1, err)
+	}
+	ack2, err := client.PublishEventEnvelope(ctx, JobEventSubject(5001, "launch"), "msg-dedup-1", env)
+	if err != nil || !ack2.Duplicate {
+		t.Fatalf("second publish = (%+v, %v), want duplicate=true", ack2, err)
+	}
+}
+
+func TestConsumeHostCommandsEnvelopeSyncPackagesAndRetry(t *testing.T) {
+	ns := startEmbeddedNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{URL: ns.ClientURL(), HostID: "host.01"})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+
+	if err := client.EnsureTopology(ctx, TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	// Publish 1 protobuf dispatch command, 1 JSON sync_packages command, and 1 poison-pill payload.
+	dispatchEnv := &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_StageDispatch{
+			StageDispatch: &agentv2.StageDispatchCommand{
+				CommandId:         "cmd-1",
+				JobId:             7001,
+				HostId:            "host.01",
+				DeviceSerial:      "SER77",
+				ExecutionEpoch:    1,
+				LeaseFencingToken: 12,
+			},
+		},
+	}
+	rawDisp, _ := proto.Marshal(dispatchEnv)
+	if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host.01", "dispatch"), rawDisp, jetstream.WithMsgID("cmd-1")); err != nil {
+		t.Fatalf("publish dispatch: %v", err)
+	}
+
+	syncPayload, _ := json.Marshal(SyncPackagesCommand{
+		Command:   "sync_packages",
+		PlanRunID: 999,
+		HostID:    "host.01",
+		Packages:  []SyncPackagesItem{{Name: "flash_firmware", Version: "1.4.2", Kind: "script", SHA256: "bbbb"}},
+	})
+	if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host.01", "sync_packages"), syncPayload, jetstream.WithMsgID("sync-1")); err != nil {
+		t.Fatalf("publish sync_packages: %v", err)
+	}
+
+	// Poison pill must be Term'd cleanly without stalling valid messages.
+	if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host.01", "dispatch"), []byte{0xff, 0xff, 0xff}, jetstream.WithMsgID("bad-1")); err != nil {
+		t.Fatalf("publish poison: %v", err)
+	}
+
+	consumeCtx, stopConsume := context.WithCancel(ctx)
+	var dispatchAttempts atomic.Int32
+	var gotSync atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		done <- client.ConsumeHostCommands(consumeCtx, "host.01", "", func(_ context.Context, cmd ReceivedCommand) CommandOutcome {
+			if cmd.Envelope != nil && cmd.Envelope.GetStageDispatch() != nil {
+				if dispatchAttempts.Add(1) == 1 {
+					// Verify NakWithDelay triggers redelivery.
+					return CommandOutcome{Disposition: CommandNak, NakDelay: 20 * time.Millisecond}
+				}
+				if gotSync.Load() {
+					stopConsume()
+				}
+				return CommandOutcome{Disposition: CommandAck}
+			}
+			if cmd.SyncPackages != nil && cmd.SyncPackages.PlanRunID == 999 {
+				gotSync.Store(true)
+				if dispatchAttempts.Load() >= 2 {
+					stopConsume()
+				}
+				return CommandOutcome{Disposition: CommandAck}
+			}
+			return CommandOutcome{Disposition: CommandAck}
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeHostCommands unexpected err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		stopConsume()
+		t.Fatalf("timed out waiting for ConsumeHostCommands")
+	}
+
+	if dispatchAttempts.Load() < 2 || !gotSync.Load() {
+		t.Fatalf("expected >=2 dispatch attempts (Nak retry) and sync_packages, got attempts=%d sync=%v", dispatchAttempts.Load(), gotSync.Load())
+	}
+}
+
+// TestLiveRehearsalNATS runs an opt-in cross-host integration check against a live
+// NATS JetStream rehearsal instance when STP_V2_LIVE_NATS_URL is set.
+func TestLiveRehearsalNATS(t *testing.T) {
+	liveURL := os.Getenv("STP_V2_LIVE_NATS_URL")
+	if liveURL == "" {
+		t.Skip("set STP_V2_LIVE_NATS_URL to run live NATS JetStream rehearsal test")
+	}
+	hostID := os.Getenv("STP_V2_LIVE_HOST_ID")
+	if hostID == "" {
+		hostID = "rehearsal-go-u2"
+	}
+	keepKeys := os.Getenv("STP_V2_LIVE_KEEP_KEYS") == "1"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{
+		URL:    liveURL,
+		HostID: hostID,
+		Auth:   AuthConfig{Token: os.Getenv("STP_V2_LIVE_NATS_TOKEN")},
+	})
+	if err != nil {
+		t.Fatalf("live Connect: %v", err)
+	}
+	defer client.Close()
+
+	if err := client.EnsureTopology(ctx, TopologyConfig{}); err != nil {
+		t.Fatalf("live EnsureTopology: %v", err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	caps := &agentv2.HostCapabilitiesSnapshot{
+		HostId:       hostID,
+		AgentVersion: "2.0.0-u2-rehearsal",
+		PrivVersion:  "2.0.0-u2",
+		Capabilities: []string{"adb_tcp_v2", "exec_runner", "zstd_objstore"},
+		InstalledPackages: []*agentv2.PackageDigest{
+			{Name: "monkey_setup", Version: "1.0.0", Kind: "script", Sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+		FlashKLaneLimit:  2,
+		VbusSlotCount:    4,
+		ReportedAtUnixMs: nowMs,
+	}
+	if _, err := client.PutHostCapabilities(ctx, caps); err != nil {
+		t.Fatalf("live PutHostCapabilities: %v", err)
+	}
+
+	dev := &agentv2.DeviceTelemetryDelta{
+		Serial:           "SER_REHEARSAL_GO_U2",
+		HostId:           hostID,
+		AdbState:         "device",
+		BootCompleted:    true,
+		Model:            "NX3_PRO",
+		Product:          "nx3",
+		BuildVersion:     "V2_REHEARSAL",
+		Platform:         agentv2.DevicePlatform_DEVICE_PLATFORM_MTK,
+		BatteryLevel:     90,
+		TemperatureC:     31.5,
+		DataFreeMb:       16384,
+		UsbPath:          "1-2.1",
+		ObservedAtUnixMs: nowMs,
+	}
+	snap := &agentv2.HostTelemetrySnapshot{
+		HostId:           hostID,
+		AgentInstanceId:  "inst-go-u2",
+		CpuPercent:       8.5,
+		MemoryPercent:    22.0,
+		HddFreeGb:        400,
+		ActiveJobs:       0,
+		Devices:          []*agentv2.DeviceTelemetryDelta{dev},
+		ObservedAtUnixMs: nowMs,
+	}
+	if _, err := client.PutHostPresence(ctx, snap); err != nil {
+		t.Fatalf("live PutHostPresence: %v", err)
+	}
+	if _, err := client.PutDevicePresence(ctx, dev); err != nil {
+		t.Fatalf("live PutDevicePresence: %v", err)
+	}
+
+	gotCaps, err := client.GetHostCapabilities(ctx, hostID)
+	if err != nil || !proto.Equal(caps, gotCaps) {
+		t.Fatalf("live GetHostCapabilities mismatch: got=%v err=%v", gotCaps, err)
+	}
+	gotHost, err := client.GetHostPresence(ctx, hostID)
+	if err != nil || !proto.Equal(snap, gotHost) {
+		t.Fatalf("live GetHostPresence mismatch: got=%v err=%v", gotHost, err)
+	}
+
+	if !keepKeys {
+		if kv, err := client.kvBucket(ctx, KVHostCapabilities); err == nil {
+			_ = kv.Purge(ctx, HostCapabilitiesKey(hostID))
+		}
+		if kv, err := client.kvBucket(ctx, KVDevicePresence); err == nil {
+			_ = kv.Purge(ctx, HostPresenceKey(hostID))
+			_ = kv.Purge(ctx, DevicePresenceKey(dev.GetSerial()))
+		}
+	}
+}
