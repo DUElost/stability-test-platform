@@ -19,8 +19,17 @@ import (
 )
 
 func TestValidateObjectKeyAndSHA256(t *testing.T) {
-	if got, err := ValidateObjectKey("runs/1001/SER01/db.fatal.01.zst"); err != nil || got != "runs/1001/SER01/db.fatal.01.zst" {
-		t.Fatalf("valid key failed: (%q, %v)", got, err)
+	// R3: Must match backend/core/object_store.py::_SAFE_KEY_SEGMENT_RE (`^[A-Za-z0-9._:@+=-]+$`).
+	for _, good := range []string{
+		"runs/1001/SER01/db.fatal.01.zst",
+		"tools/flash_firmware@1.4.2.zst",
+		"runs/1001/198.51.100.5:5555/db.01.zst",
+		"runs/1001/198=2E51=2E100=2E5=3A5555/db.01.zst",
+		"firmware/V2+build123/img.zst",
+	} {
+		if got, err := ValidateObjectKey(good); err != nil || got != good {
+			t.Fatalf("valid key %q failed: (%q, %v)", good, got, err)
+		}
 	}
 	for _, bad := range []string{
 		"",
@@ -111,8 +120,6 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code":    0,
-				"message": "ok",
 				"data": PresignUploadResponse{
 					UploadURL:  s3Srv.URL + "/bucket/" + req.ObjectKey,
 					Method:     "PUT",
@@ -122,6 +129,7 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 					TTLSeconds: 900,
 					MaxBytes:   64 * 1024 * 1024,
 				},
+				"error": nil,
 			})
 		case "/api/v2/artifacts/complete-upload":
 			var req CompleteUploadRequest
@@ -138,8 +146,6 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code":    0,
-				"message": "ok",
 				"data": CompleteUploadResponse{
 					Verified:       true,
 					Bucket:         "stp-evidence",
@@ -150,12 +156,22 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 					ZstdVerified:   req.ZstdVerified,
 					VerifiedAt:     time.Now().UTC(),
 				},
+				"error": nil,
 			})
 		case "/api/v2/artifacts/presign-download":
 			key := r.URL.Query().Get("object_key")
+			if key == "runs/1001/locked.zst" {
+				// R2: Real backend/api/response.py::err() envelope shape on logical error.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": nil,
+					"error": map[string]string{
+						"code":    "OBJECT_LOCKED",
+						"message": "upload rejected by policy",
+					},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code":    0,
-				"message": "ok",
 				"data": PresignDownloadResponse{
 					DownloadURL: s3Srv.URL + "/bucket/" + key,
 					Method:      "GET",
@@ -164,6 +180,7 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 					ExpiresAt:   time.Now().Add(15 * time.Minute).UTC(),
 					TTLSeconds:  900,
 				},
+				"error": nil,
 			})
 		default:
 			http.NotFound(w, r)
@@ -171,10 +188,12 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 	}))
 	defer cpSrv.Close()
 
+	customTempDir := filepath.Join(t.TempDir(), "hdd-staging")
 	client, err := NewClient(Config{
 		ControlPlaneBaseURL: cpSrv.URL,
 		AgentSecret:         "test-agent-secret",
 		HostID:              "host-obj-01",
+		TempDir:             customTempDir,
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
@@ -268,6 +287,13 @@ func TestUploadFileZstdDownloadAtomicAndZeroSecretLeakage(t *testing.T) {
 	var httpErr *HTTPStatusError
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusFound {
 		t.Fatalf("expected HTTPStatusError(302) on presigned redirect, got %v", err)
+	}
+
+	// R2: Real backend/api/response.py logical error envelope must surface *APIErrorDetail.
+	_, err = client.PresignDownload(ctx, RoleEvidence, "runs/1001/locked.zst", 0)
+	var apiErr *APIErrorDetail
+	if !errors.As(err, &apiErr) || apiErr.Code != "OBJECT_LOCKED" || apiErr.Message != "upload rejected by policy" {
+		t.Fatalf("R2 expected APIErrorDetail(OBJECT_LOCKED), got %v", err)
 	}
 }
 

@@ -42,32 +42,34 @@ type ShellExecutor interface {
 }
 
 // ADBProber gathers boot/identity/battery/storage fields in ONE batched shell,v2
-// roundtrip per device (zero CLI subprocess fork).
+// roundtrip per device (zero CLI subprocess fork, zero device-side awk dependency).
 type ADBProber struct {
 	Shell   ShellExecutor
 	Timeout time.Duration
 }
 
-// batchedProbeScript emits key=value lines in a single lightweight POSIX shell
-// invocation (~5ms over native TCP shell,v2, avoiding expensive dumpsys unless sysfs is missing).
+// batchedProbeScript relies ONLY on standard Android toybox/sh primitives
+// (echo, getprop, cat, dumpsys, df) — never awk/sed — so it works across
+// stripped AOSP/MTK/UNISOC ROMs. All structured parsing happens in Go.
 const batchedProbeScript = `
-echo "boot=$(getprop sys.boot_completed)"
-echo "model=$(getprop ro.product.model)"
-echo "product=$(getprop ro.product.name)"
-echo "build=$(getprop ro.build.display.id)"
-echo "hw=$(getprop ro.hardware)"
-echo "plat=$(getprop ro.board.platform)"
+echo "__STP_PROP__boot=$(getprop sys.boot_completed)"
+echo "__STP_PROP__model=$(getprop ro.product.model)"
+echo "__STP_PROP__product=$(getprop ro.product.name)"
+echo "__STP_PROP__build=$(getprop ro.build.display.id)"
+echo "__STP_PROP__hw=$(getprop ro.hardware)"
+echo "__STP_PROP__plat=$(getprop ro.board.platform)"
 cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
 tmp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
+echo "__STP_PROP__sysfs_bat=$cap"
+echo "__STP_PROP__sysfs_temp=$tmp"
 if [ -z "$cap" ]; then
-  bat=$(dumpsys battery 2>/dev/null)
-  cap=$(printf '%s\n' "$bat" | awk '/level:/{print $2; exit}')
-  tmp=$(printf '%s\n' "$bat" | awk '/temperature:/{print $2; exit}')
+  echo "__STP_DUMPSYS_BEGIN__"
+  dumpsys battery 2>/dev/null
+  echo "__STP_DUMPSYS_END__"
 fi
-echo "bat=$cap"
-echo "temp=$tmp"
-df_kb=$(df -k /data 2>/dev/null | awk 'NR==2{print $4}')
-echo "data_kb=$df_kb"
+echo "__STP_DF_BEGIN__"
+df -k /data 2>/dev/null
+echo "__STP_DF_END__"
 `
 
 // Probe executes a single batched shell,v2 probe against dev.Serial.
@@ -91,45 +93,155 @@ func (p *ADBProber) Probe(ctx context.Context, dev adb.DeviceInfo) (DeviceProbeR
 	return ParseProbeOutput(string(res.Stdout), dev), nil
 }
 
-// ParseProbeOutput parses key=value lines produced by batchedProbeScript.
+// ParseProbeOutput parses the structured section output of batchedProbeScript
+// (including toybox dumpsys battery fallback and multi-line wrapped df -k /data).
 func ParseProbeOutput(raw string, fallback adb.DeviceInfo) DeviceProbeResult {
-	kv := make(map[string]string, 10)
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
+	props := make(map[string]string, 10)
+	var dumpsysLines []string
+	var dfLines []string
+
+	section := ""
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
+		switch line {
+		case "__STP_DUMPSYS_BEGIN__":
+			section = "dumpsys"
+			continue
+		case "__STP_DUMPSYS_END__":
+			section = ""
+			continue
+		case "__STP_DF_BEGIN__":
+			section = "df"
+			continue
+		case "__STP_DF_END__":
+			section = ""
 			continue
 		}
-		kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
+
+		switch section {
+		case "dumpsys":
+			dumpsysLines = append(dumpsysLines, line)
+		case "df":
+			dfLines = append(dfLines, line)
+		default:
+			if strings.HasPrefix(line, "__STP_PROP__") {
+				body := strings.TrimPrefix(line, "__STP_PROP__")
+				if k, v, ok := strings.Cut(body, "="); ok {
+					props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+				}
+			} else if k, v, ok := strings.Cut(line, "="); ok {
+				// Accept simple key=value lines for unit tests/backward compatibility.
+				props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
 	}
 
 	out := DeviceProbeResult{
-		BootCompleted: kv["boot"] == "1",
-		Model:         firstNonEmpty(kv["model"], fallback.Model),
-		Product:       firstNonEmpty(kv["product"], fallback.Product),
-		BuildVersion:  kv["build"],
-		Platform:      DetectPlatform(kv["hw"], kv["plat"], kv["model"], kv["product"]),
+		BootCompleted: props["boot"] == "1",
+		Model:         firstNonEmpty(props["model"], fallback.Model),
+		Product:       firstNonEmpty(props["product"], fallback.Product),
+		BuildVersion:  props["build"],
+		Platform:      DetectPlatform(props["hw"], props["plat"], props["model"], props["product"]),
 		BatteryLevel:  -1,
 	}
 
-	if v, err := strconv.Atoi(kv["bat"]); err == nil && v >= 0 && v <= 100 {
-		out.BatteryLevel = int32(v)
-	}
-	if rawTemp, err := strconv.ParseFloat(kv["temp"], 64); err == nil && rawTemp > -500 && rawTemp < 2000 {
-		// Android sysfs & dumpsys report battery temperature in tenths of °C (e.g. 345 => 34.5°C).
-		if rawTemp > 100 || rawTemp < -100 {
-			out.TemperatureC = float32(rawTemp / 10.0)
-		} else {
-			out.TemperatureC = float32(rawTemp)
+	batRaw := firstNonEmpty(props["sysfs_bat"], props["bat"])
+	tempRaw := firstNonEmpty(props["sysfs_temp"], props["temp"])
+	if batRaw == "" || tempRaw == "" {
+		dsBat, dsTemp := parseDumpsysBattery(dumpsysLines)
+		if batRaw == "" {
+			batRaw = dsBat
+		}
+		if tempRaw == "" {
+			tempRaw = dsTemp
 		}
 	}
-	if kb, err := strconv.ParseUint(kv["data_kb"], 10, 64); err == nil {
+
+	if v, err := strconv.Atoi(batRaw); err == nil && v >= 0 && v <= 100 {
+		out.BatteryLevel = int32(v)
+	}
+	if tempC, ok := parseAndroidTempTenths(tempRaw); ok {
+		out.TemperatureC = tempC
+	}
+
+	if availKB, ok := parseDFDataAvailKB(dfLines); ok {
+		out.DataFreeMB = availKB / 1024
+	} else if kb, err := strconv.ParseUint(props["data_kb"], 10, 64); err == nil {
 		out.DataFreeMB = kb / 1024
 	}
 	return out
+}
+
+func parseDumpsysBattery(lines []string) (level string, temp string) {
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		switch key {
+		case "level":
+			if level == "" {
+				level = val
+			}
+		case "temperature":
+			if temp == "" {
+				temp = val
+			}
+		}
+	}
+	return level, temp
+}
+
+// parseAndroidTempTenths parses Android sysfs power_supply/battery/temp and
+// dumpsys battery temperature values. Both Android interfaces report integer
+// tenths of °C (e.g. 50 => 5.0°C, 345 => 34.5°C, -25 => -2.5°C). Explicit
+// decimal strings (e.g. "34.5") are parsed directly in °C.
+func parseAndroidTempTenths(raw string) (float32, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if strings.Contains(s, ".") {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || f < -50 || f > 200 {
+			return 0, false
+		}
+		return float32(f), true
+	}
+	tenths, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || tenths < -500 || tenths > 2000 {
+		return 0, false
+	}
+	return float32(tenths) / 10.0, true
+}
+
+// parseDFDataAvailKB parses POSIX/toybox `df -k /data` output, handling both
+// single-line rows and wrapped rows where a long block device path occupies its
+// own line ahead of the 1K-blocks / Used / Available columns.
+func parseDFDataAvailKB(lines []string) (uint64, bool) {
+	if len(lines) < 2 {
+		return 0, false
+	}
+	// Skip header line ("Filesystem 1K-blocks Used Available Use% Mounted on");
+	// flatten remaining tokens so wrapped device paths parse identically.
+	var tokens []string
+	for _, line := range lines[1:] {
+		tokens = append(tokens, strings.Fields(line)...)
+	}
+	// Expected layout: <filesystem> <1K-blocks> <used> <available> <use%> <mountpoint>
+	if len(tokens) < 4 {
+		return 0, false
+	}
+	avail, err := strconv.ParseUint(tokens[3], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return avail, true
 }
 
 // DetectPlatform classifies MTK / UNISOC / OTHER chipsets from Android build/hardware properties.

@@ -39,20 +39,30 @@ type AuthConfig struct {
 	Password string
 }
 
-// RedactURL removes embedded userinfo and query parameters from a NATS URL
-// before logging so credentials never appear in logs.
+// RedactURL removes embedded userinfo and query parameters from single or
+// comma-separated multi-server NATS URLs before logging so credentials never
+// appear in logs.
 func RedactURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return "<invalid-nats-url>"
 	}
-	if u.User != nil {
-		u.User = url.User("***")
+	parts := strings.Split(trimmed, ",")
+	redacted := make([]string, 0, len(parts))
+	for _, part := range parts {
+		u, err := url.Parse(strings.TrimSpace(part))
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return "<invalid-nats-url>"
+		}
+		if u.User != nil {
+			u.User = url.User("***")
+		}
+		if u.RawQuery != "" {
+			u.RawQuery = "redacted=1"
+		}
+		redacted = append(redacted, u.String())
 	}
-	if u.RawQuery != "" {
-		u.RawQuery = "redacted=1"
-	}
-	return u.String()
+	return strings.Join(redacted, ",")
 }
 
 // BuildTLSConfig constructs a TLS 1.2+ config when any TLS file is configured.
@@ -154,6 +164,22 @@ func (a AuthConfig) AuthKeyFingerprint() (string, error) {
 		pub, err := kp.PublicKey()
 		if err != nil {
 			return "", fmt.Errorf("natsclient: derive NKey public key: %w", err)
+		}
+		sum := sha256.Sum256([]byte("nkey:" + pub))
+		return hex.EncodeToString(sum[:]), nil
+	}
+	if creds := strings.TrimSpace(a.CredsFile); creds != "" {
+		raw, err := os.ReadFile(creds)
+		if err != nil {
+			return "", fmt.Errorf("natsclient: read creds file for fingerprint: %w", err)
+		}
+		kp, err := nkeys.ParseDecoratedNKey(raw)
+		if err != nil {
+			return "", fmt.Errorf("natsclient: parse NKey from creds file: %w", err)
+		}
+		pub, err := kp.PublicKey()
+		if err != nil {
+			return "", fmt.Errorf("natsclient: derive public key from creds file: %w", err)
 		}
 		sum := sha256.Sum256([]byte("nkey:" + pub))
 		return hex.EncodeToString(sum[:]), nil

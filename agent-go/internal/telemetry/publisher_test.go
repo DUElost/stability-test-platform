@@ -76,11 +76,32 @@ func (f *fakeProber) Probe(ctx context.Context, dev adb.DeviceInfo) (DeviceProbe
 }
 
 func TestParseProbeOutputAndPlatformDetection(t *testing.T) {
-	raw := "boot=1\nmodel=P525AA\nproduct=p525\nbuild=P525_V406\nhw=sp9863a\nplat=ums9230\nbat=82\ntemp=345\ndata_kb=2097152\n"
+	// N2: Test toybox dumpsys battery fallback (no awk), cold-room 5.0°C (50 tenths),
+	// and wrapped multi-line `df -k /data` output.
+	raw := "" +
+		"__STP_PROP__boot=1\n" +
+		"__STP_PROP__model=P525AA\n" +
+		"__STP_PROP__product=p525\n" +
+		"__STP_PROP__build=P525_V406\n" +
+		"__STP_PROP__hw=sp9863a\n" +
+		"__STP_PROP__plat=ums9230\n" +
+		"__STP_PROP__sysfs_bat=\n" +
+		"__STP_PROP__sysfs_temp=\n" +
+		"__STP_DUMPSYS_BEGIN__\n" +
+		"Current Battery Service state:\n" +
+		"  AC powered: false\n" +
+		"  level: 82\n" +
+		"  temperature: 50\n" +
+		"__STP_DUMPSYS_END__\n" +
+		"__STP_DF_BEGIN__\n" +
+		"Filesystem                                         1K-blocks     Used Available Use% Mounted on\n" +
+		"/dev/block/platform/bootdevice/by-name/userdata\n" +
+		"                                                   115241234 12345678   2097152  11% /data\n" +
+		"__STP_DF_END__\n"
 	res := ParseProbeOutput(raw, adb.DeviceInfo{Serial: "S1"})
 	if !res.BootCompleted || res.Model != "P525AA" || res.BuildVersion != "P525_V406" ||
 		res.Platform != agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC ||
-		res.BatteryLevel != 82 || res.TemperatureC != 34.5 || res.DataFreeMB != 2048 {
+		res.BatteryLevel != 82 || res.TemperatureC != 5.0 || res.DataFreeMB != 2048 {
 		t.Fatalf("ParseProbeOutput unexpected: %+v", res)
 	}
 
@@ -135,13 +156,19 @@ func TestPublisherHotplugCapabilitiesEdgeEventAndProbeResilience(t *testing.T) {
 		t.Fatalf("EnsureTopology: %v", err)
 	}
 
-	// Subscribe to core NATS presence edge subject to verify structural change broadcast.
+	// Subscribe to core NATS presence edge & capabilities broadcast subjects.
 	edgeCh := make(chan *nats.Msg, 4)
 	sub, err := client.Conn().ChanSubscribe(natsclient.PresenceHostEventSubject("host-t1"), edgeCh)
 	if err != nil {
-		t.Fatalf("ChanSubscribe: %v", err)
+		t.Fatalf("ChanSubscribe presence: %v", err)
 	}
 	defer sub.Unsubscribe()
+	capsEvCh := make(chan *nats.Msg, 4)
+	subCaps, err := client.Conn().ChanSubscribe(natsclient.HostCapabilitiesEventSubject("host-t1"), capsEvCh)
+	if err != nil {
+		t.Fatalf("ChanSubscribe capabilities: %v", err)
+	}
+	defer subCaps.Unsubscribe()
 	_ = client.Conn().Flush()
 
 	tracker := &fakeTracker{ch: make(chan adb.TrackEvent, 4)}
@@ -244,7 +271,7 @@ func TestPublisherHotplugCapabilitiesEdgeEventAndProbeResilience(t *testing.T) {
 		t.Fatalf("expected probe_device error callback for SER_FLAKY")
 	}
 
-	// Verify dynamic UpdateCapabilities refreshes host_capabilities KV.
+	// Verify dynamic UpdateCapabilities refreshes host_capabilities KV AND broadcasts wake event (N3).
 	pub.UpdateCapabilities(&agentv2.HostCapabilitiesSnapshot{
 		AgentVersion: "2.0.1",
 		Capabilities: []string{"adb_tcp_v2"},
@@ -259,6 +286,19 @@ func TestPublisherHotplugCapabilitiesEdgeEventAndProbeResilience(t *testing.T) {
 			t.Fatalf("timed out waiting for updated capabilities, last=(%v, %v)", gotCaps, err)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	var sawCapsBroadcast bool
+	capsDeadline := time.After(2 * time.Second)
+	for !sawCapsBroadcast {
+		select {
+		case msg := <-capsEvCh:
+			var evCaps agentv2.HostCapabilitiesSnapshot
+			if err := proto.Unmarshal(msg.Data, &evCaps); err == nil && evCaps.GetAgentVersion() == "2.0.1" {
+				sawCapsBroadcast = true
+			}
+		case <-capsDeadline:
+			t.Fatalf("timed out waiting for stp.events.host.capabilities broadcast")
+		}
 	}
 
 	stopRun()

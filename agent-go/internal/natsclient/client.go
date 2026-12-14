@@ -44,12 +44,13 @@ type TopologyConfig struct {
 	PresenceTTL    time.Duration
 }
 
-// SyncPackagesItem matches backend/services/admission_v2.py::_publish_package_sync_command.
+// SyncPackagesItem matches backend/services/admission_v2.py::evaluate_hosts_from_kv
+// missing_pkgs entries emitted via _publish_package_sync_command.
 type SyncPackagesItem struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	SHA256  string `json:"sha256"`
-	Kind    string `json:"kind"`
+	Name           string `json:"name"`
+	Version        string `json:"version"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+	ActualSHA256   string `json:"actual_sha256,omitempty"`
 }
 
 // SyncPackagesCommand is the JSON command published by V2 admission when a host

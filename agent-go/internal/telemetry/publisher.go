@@ -181,6 +181,9 @@ func (p *Publisher) Run(ctx context.Context) error {
 }
 
 func (p *Publisher) publishCapabilities(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	p.capsMu.RLock()
 	cur := p.caps
 	p.capsMu.RUnlock()
@@ -193,13 +196,27 @@ func (p *Publisher) publishCapabilities(ctx context.Context) {
 		sort.Strings(snap.Capabilities)
 	}
 	if _, err := p.store.PutHostCapabilities(ctx, snap); err != nil {
-		p.reportError("put_host_capabilities", err)
+		if ctx.Err() == nil {
+			p.reportError("put_host_capabilities", err)
+		}
+		return
+	}
+	if raw, err := proto.Marshal(snap); err == nil {
+		if err := p.store.PublishCore(natsclient.HostCapabilitiesEventSubject(p.cfg.HostID), raw); err != nil && ctx.Err() == nil {
+			p.reportError("publish_host_capabilities", err)
+		}
 	}
 }
 
 func (p *Publisher) publishPresence(ctx context.Context, devices []adb.DeviceInfo, structuralEdge bool) {
+	if ctx.Err() != nil {
+		return
+	}
 	nowMs := time.Now().UnixMilli()
 	deltas := p.buildDeviceDeltas(ctx, devices, nowMs)
+	if ctx.Err() != nil {
+		return
+	}
 	metrics := p.cfg.MetricsFn()
 
 	hostSnap := &agentv2.HostTelemetrySnapshot{
@@ -214,16 +231,23 @@ func (p *Publisher) publishPresence(ctx context.Context, devices []adb.DeviceInf
 	}
 
 	if _, err := p.store.PutHostPresence(ctx, hostSnap); err != nil {
-		p.reportError("put_host_presence", err)
-	}
-	for _, d := range deltas {
-		if _, err := p.store.PutDevicePresence(ctx, d); err != nil {
-			p.reportError("put_device_presence", err)
+		if ctx.Err() == nil {
+			p.reportError("put_host_presence", err)
 		}
 	}
-	if structuralEdge {
+	for _, d := range deltas {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := p.store.PutDevicePresence(ctx, d); err != nil {
+			if ctx.Err() == nil {
+				p.reportError("put_device_presence", err)
+			}
+		}
+	}
+	if structuralEdge && ctx.Err() == nil {
 		if raw, err := proto.Marshal(hostSnap); err == nil {
-			if err := p.store.PublishCore(natsclient.PresenceHostEventSubject(p.cfg.HostID), raw); err != nil {
+			if err := p.store.PublishCore(natsclient.PresenceHostEventSubject(p.cfg.HostID), raw); err != nil && ctx.Err() == nil {
 				p.reportError("publish_presence_edge", err)
 			}
 		}

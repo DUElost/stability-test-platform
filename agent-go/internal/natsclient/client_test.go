@@ -2,10 +2,10 @@ package natsclient
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -79,8 +79,16 @@ func TestAuthConfigNKeyFingerprintTLSValidationAndRedactURL(t *testing.T) {
 	if got := RedactURL("nats://198.51.100.10:4222"); got != "nats://198.51.100.10:4222" {
 		t.Fatalf("RedactURL clean URL modified: %q", got)
 	}
+	// R4: Comma-separated multi-server NATS URLs must redact EVERY server entry.
+	multi := RedactURL("nats://user1:topsecret1@198.51.100.10:4222, nats://user2:topsecret2@198.51.100.11:4222?token=xyz")
+	if strings.Contains(multi, "topsecret1") || strings.Contains(multi, "topsecret2") || strings.Contains(multi, "user1") || strings.Contains(multi, "user2") || strings.Contains(multi, "xyz") {
+		t.Fatalf("R4 violation: RedactURL leaked multi-server credentials: %q", multi)
+	}
+	if !strings.Contains(multi, "198.51.100.10:4222") || !strings.Contains(multi, "198.51.100.11:4222") {
+		t.Fatalf("RedactURL dropped hosts in multi-server URL: %q", multi)
+	}
 
-	// Generate real Ed25519 NKey seed and verify fingerprint + BuildOptions.
+	// Generate real Ed25519 NKey seed and verify fingerprint + BuildOptions + .creds fingerprint (N3).
 	kp, err := nkeys.CreateUser()
 	if err != nil {
 		t.Fatalf("CreateUser nkey: %v", err)
@@ -93,6 +101,11 @@ func TestAuthConfigNKeyFingerprintTLSValidationAndRedactURL(t *testing.T) {
 	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
 		t.Fatalf("write seed: %v", err)
 	}
+	credsPath := filepath.Join(t.TempDir(), "host.creds")
+	credsBody := "-----BEGIN NATS USER JWT-----\ndummy\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n" + string(seed) + "\n------END USER NKEY SEED------\n"
+	if err := os.WriteFile(credsPath, []byte(credsBody), 0o600); err != nil {
+		t.Fatalf("write creds: %v", err)
+	}
 
 	a1 := AuthConfig{NKeySeedFile: seedPath}
 	fp1, err := a1.AuthKeyFingerprint()
@@ -103,6 +116,11 @@ func TestAuthConfigNKeyFingerprintTLSValidationAndRedactURL(t *testing.T) {
 	fp2, err := a2.AuthKeyFingerprint()
 	if err != nil || fp2 != fp1 {
 		t.Fatalf("AuthKeyFingerprint(inline) = (%q, %v), want %q", fp2, err, fp1)
+	}
+	a3 := AuthConfig{CredsFile: credsPath}
+	fp3, err := a3.AuthKeyFingerprint()
+	if err != nil || fp3 != fp1 {
+		t.Fatalf("AuthKeyFingerprint(creds) = (%q, %v), want %q", fp3, err, fp1)
 	}
 	if _, err := a1.BuildOptions(); err != nil {
 		t.Fatalf("BuildOptions(nkey): %v", err)
@@ -268,60 +286,99 @@ func TestConsumeHostCommandsEnvelopeSyncPackagesAndRetry(t *testing.T) {
 		t.Fatalf("publish dispatch: %v", err)
 	}
 
-	syncPayload, _ := json.Marshal(SyncPackagesCommand{
-		Command:   "sync_packages",
-		PlanRunID: 999,
-		HostID:    "host.01",
-		Packages:  []SyncPackagesItem{{Name: "flash_firmware", Version: "1.4.2", Kind: "script", SHA256: "bbbb"}},
-	})
+	// R1: Exact JSON payload emitted by Python backend/services/admission_v2.py:284-291.
+	const wantExpectedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const wantActualSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	syncPayload := []byte(`{"command":"sync_packages","emitted_at_unix_ms":1796862500000,"host_id":"host.01","packages":[{"actual_sha256":"` + wantActualSHA + `","expected_sha256":"` + wantExpectedSHA + `","name":"flash_firmware","version":"1.4.2"}],"plan_run_id":999}`)
 	if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host.01", "sync_packages"), syncPayload, jetstream.WithMsgID("sync-1")); err != nil {
 		t.Fatalf("publish sync_packages: %v", err)
 	}
 
-	// Poison pill must be Term'd cleanly without stalling valid messages.
+	// Poison pill must be Term'd cleanly without stalling valid messages or staying pending (N1).
 	if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host.01", "dispatch"), []byte{0xff, 0xff, 0xff}, jetstream.WithMsgID("bad-1")); err != nil {
 		t.Fatalf("publish poison: %v", err)
 	}
 
+	const durableName = "test_host01_poison_check"
 	consumeCtx, stopConsume := context.WithCancel(ctx)
 	var dispatchAttempts atomic.Int32
 	var gotSync atomic.Bool
+	var syncPkgExpectedSHA atomic.Value
+	var syncPkgActualSHA atomic.Value
 	done := make(chan error, 1)
 	go func() {
-		done <- client.ConsumeHostCommands(consumeCtx, "host.01", "", func(_ context.Context, cmd ReceivedCommand) CommandOutcome {
+		done <- client.ConsumeHostCommands(consumeCtx, "host.01", durableName, func(_ context.Context, cmd ReceivedCommand) CommandOutcome {
 			if cmd.Envelope != nil && cmd.Envelope.GetStageDispatch() != nil {
 				if dispatchAttempts.Add(1) == 1 {
 					// Verify NakWithDelay triggers redelivery.
 					return CommandOutcome{Disposition: CommandNak, NakDelay: 20 * time.Millisecond}
 				}
-				if gotSync.Load() {
-					stopConsume()
-				}
 				return CommandOutcome{Disposition: CommandAck}
 			}
-			if cmd.SyncPackages != nil && cmd.SyncPackages.PlanRunID == 999 {
+			if cmd.SyncPackages != nil && cmd.SyncPackages.PlanRunID == 999 && len(cmd.SyncPackages.Packages) == 1 {
+				syncPkgExpectedSHA.Store(cmd.SyncPackages.Packages[0].ExpectedSHA256)
+				syncPkgActualSHA.Store(cmd.SyncPackages.Packages[0].ActualSHA256)
 				gotSync.Store(true)
-				if dispatchAttempts.Load() >= 2 {
-					stopConsume()
-				}
 				return CommandOutcome{Disposition: CommandAck}
 			}
 			return CommandOutcome{Disposition: CommandAck}
 		})
 	}()
 
+	// N1: Wait until consumer has fully drained ALL 3 messages (1 Nak redelivery + 1 sync + 1 Term'd poison pill).
+	stream, err := client.JetStream().Stream(ctx, StreamCommands)
+	if err != nil {
+		t.Fatalf("Stream(%s): %v", StreamCommands, err)
+	}
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for {
+		if dispatchAttempts.Load() >= 2 && gotSync.Load() {
+			if cons, cerr := stream.Consumer(ctx, durableName); cerr == nil {
+				if info, ierr := cons.Info(ctx); ierr == nil && info.NumPending == 0 && info.NumAckPending == 0 {
+					stopConsume()
+					break
+				}
+			}
+		}
+		if time.Now().After(waitDeadline) {
+			stopConsume()
+			t.Fatalf("timed out waiting for consumer drain (attempts=%d sync=%v)", dispatchAttempts.Load(), gotSync.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	select {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("ConsumeHostCommands unexpected err: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		stopConsume()
-		t.Fatalf("timed out waiting for ConsumeHostCommands")
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for ConsumeHostCommands exit")
 	}
 
-	if dispatchAttempts.Load() < 2 || !gotSync.Load() {
-		t.Fatalf("expected >=2 dispatch attempts (Nak retry) and sync_packages, got attempts=%d sync=%v", dispatchAttempts.Load(), gotSync.Load())
+	// Verify R1 JSON fields survived intact.
+	if got, _ := syncPkgExpectedSHA.Load().(string); got != wantExpectedSHA {
+		t.Fatalf("R1 SyncPackagesItem.ExpectedSHA256 = %q, want %q", got, wantExpectedSHA)
+	}
+	if got, _ := syncPkgActualSHA.Load().(string); got != wantActualSHA {
+		t.Fatalf("R1 SyncPackagesItem.ActualSHA256 = %q, want %q", got, wantActualSHA)
+	}
+
+	// N1: Assert poison-pill was Term'd (never Nak-redelivered):
+	// 3 stream messages (cmd-1, sync-1, bad-1) with exactly 1 intentional Nak on cmd-1
+	// => NumPending=0, NumAckPending=0, NumRedelivered=0, Delivered.Consumer=4, AckFloor.Stream=3.
+	cons, err := stream.Consumer(ctx, durableName)
+	if err != nil {
+		t.Fatalf("inspect consumer: %v", err)
+	}
+	info, err := cons.Info(ctx)
+	if err != nil {
+		t.Fatalf("consumer info: %v", err)
+	}
+	if info.NumPending != 0 || info.NumAckPending != 0 || info.NumRedelivered != 0 ||
+		info.Delivered.Consumer != 4 || info.AckFloor.Stream != 3 {
+		t.Fatalf("N1 poison-pill invariant violated: pending=%d ackPending=%d redelivered=%d delivered=%d ackFloor=%d (want 0,0,0,4,3)",
+			info.NumPending, info.NumAckPending, info.NumRedelivered, info.Delivered.Consumer, info.AckFloor.Stream)
 	}
 }
 

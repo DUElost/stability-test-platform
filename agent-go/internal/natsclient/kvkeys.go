@@ -108,6 +108,12 @@ func PresenceHostEventSubject(hostID string) string {
 	return "stp.events.presence.host." + EncodeKVSegment(hostID)
 }
 
+// HostCapabilitiesEventSubject returns the core NATS capability update broadcast subject
+// matching backend/services/telemetry_kv.py::publish_host_capabilities.
+func HostCapabilitiesEventSubject(hostID string) string {
+	return "stp.events.host.capabilities." + EncodeKVSegment(hostID)
+}
+
 // JobEventSubject returns the JetStream `STP_EVENTS` subject for a job lifecycle event.
 func JobEventSubject(jobID int64, event string) string {
 	return fmt.Sprintf("stp.events.job.%d.%s", jobID, EncodeKVSegment(event))

@@ -54,7 +54,8 @@ var (
 	// ErrChecksumMismatch indicates a streamed download failed SHA-256 verification.
 	ErrChecksumMismatch = errors.New("objstore: sha256 checksum mismatch")
 
-	safeSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	// Mirrors backend/core/object_store.py::_SAFE_KEY_SEGMENT_RE byte-for-byte.
+	safeSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._:@+=-]+$`)
 	sha256HexRe   = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
@@ -96,6 +97,9 @@ type Config struct {
 	ControlPlaneBaseURL string
 	AgentSecret         string
 	HostID              string
+	// TempDir overrides the staging directory used by UploadFileZstd (defaults to os.TempDir;
+	// production hosts can point this to a local HDD partition to avoid filling tmpfs).
+	TempDir             string
 	ControlPlaneTLS     *tls.Config
 	StorageTLS          *tls.Config
 	ControlPlaneTimeout time.Duration
@@ -109,6 +113,7 @@ type Client struct {
 	baseURL     string
 	agentSecret string
 	hostID      string
+	tempDir     string
 	cpClient    *http.Client
 	dataClient  *http.Client
 }
@@ -161,6 +166,7 @@ func NewClient(cfg Config) (*Client, error) {
 		baseURL:     base,
 		agentSecret: cfg.AgentSecret,
 		hostID:      strings.TrimSpace(cfg.HostID),
+		tempDir:     strings.TrimSpace(cfg.TempDir),
 		cpClient:    cpClient,
 		dataClient:  dataClient,
 	}, nil
@@ -266,10 +272,24 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("objstore: %s failed with HTTP %d", e.Operation, e.StatusCode)
 }
 
-type apiEnvelope[T any] struct {
-	Code    int    `json:"code"`
+// APIErrorDetail mirrors backend/api/response.py::ErrorDetail.
+type APIErrorDetail struct {
+	Code    string `json:"code"`
 	Message string `json:"message"`
-	Data    T      `json:"data"`
+}
+
+func (e *APIErrorDetail) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("objstore: API error %s: %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("objstore: API error %s", e.Code)
+}
+
+// apiEnvelope mirrors backend/api/response.py::ApiResponse[T]:
+// {"data": <T | null>, "error": {"code": "...", "message": "..."} | null}.
+type apiEnvelope[T any] struct {
+	Data  T               `json:"data"`
+	Error *APIErrorDetail `json:"error"`
 }
 
 func (c *Client) requireBaseURL() error {
@@ -420,8 +440,8 @@ func (c *Client) doControlPlaneJSON(
 	if err := json.Unmarshal(rawResp, &env); err != nil {
 		return fmt.Errorf("objstore: decode API envelope: %w", err)
 	}
-	if env.Code != 0 {
-		return fmt.Errorf("objstore: API error code=%d message=%s", env.Code, env.Message)
+	if env.Error != nil {
+		return env.Error
 	}
 	if len(env.Data) == 0 || string(env.Data) == "null" {
 		return errors.New("objstore: API envelope contained empty data")
@@ -622,7 +642,12 @@ func (c *Client) UploadFileZstd(ctx context.Context, localPath string, meta Uplo
 		return UploadZstdResult{}, err
 	}
 
-	tmpFile, err := os.CreateTemp("", "stp-zstd-upload-*.zst")
+	if c.tempDir != "" {
+		if err := os.MkdirAll(c.tempDir, 0o755); err != nil {
+			return UploadZstdResult{}, fmt.Errorf("objstore: ensure tempDir %q: %w", c.tempDir, err)
+		}
+	}
+	tmpFile, err := os.CreateTemp(c.tempDir, "stp-zstd-upload-*.zst")
 	if err != nil {
 		return UploadZstdResult{}, fmt.Errorf("objstore: create staging zst: %w", err)
 	}
@@ -712,6 +737,9 @@ func (c *Client) DownloadFile(
 	grant, err := c.PresignDownload(ctx, role, objectKey, 0)
 	if err != nil {
 		return TransferResult{}, err
+	}
+	if grant.Method != "" && !strings.EqualFold(grant.Method, http.MethodGet) {
+		return TransferResult{}, fmt.Errorf("objstore: unexpected presign download method %q", grant.Method)
 	}
 	dir := filepath.Dir(destPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
