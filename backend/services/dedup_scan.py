@@ -143,6 +143,12 @@ def _register_scan_artifacts_from_nfs(
         if host_filter is not None and (host_id is None or host_id not in host_filter):
             continue
         size = xls.stat().st_size if xls.exists() else 0
+        if size <= 0:
+            logger.warning(
+                "scan_artifact_zero_byte_skipped plan_run=%d host=%s path=%s",
+                plan_run_id, host_id, xls,
+            )
+            continue
         if _insert_artifact_row(
             db, plan_run_id, str(xls),
             host_id=host_id, size_bytes=size, scan_round_id=scan_round_id,
@@ -213,10 +219,17 @@ def _register_manifest_artifacts(
     for e in entries:
         if not e["registerable"]:
             continue
+        size_bytes = int(e.get("size_bytes") or 0)
+        if size_bytes <= 0:
+            logger.warning(
+                "scan_manifest_artifact_zero_byte_skipped plan_run=%d host=%s file_key=%s",
+                plan_run_id, e["host_id"], e["file_key"],
+            )
+            continue
         storage_uri = str(Path(nfs_root) / "dedup" / str(plan_run_id) / e["file_key"])
         if _insert_artifact_row(
             db, plan_run_id, storage_uri,
-            host_id=e["host_id"], size_bytes=int(e["size_bytes"]),
+            host_id=e["host_id"], size_bytes=size_bytes,
             scan_round_id=scan_round_id,
         ):
             count += 1
