@@ -39,6 +39,7 @@ from ..collector import CollectorError, EventMetadata
 from ...contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
     UNIVIEW_INFO_LEGACY_FILENAME,
+    extract_uniview_event_summary,
     fold_unievent_info,
     infer_uniview_package_fallback,
     normalize_uniview_subtype,
@@ -132,4 +133,5 @@ class UnisocPlatformCollector:
             package_name=str(package).strip() if package else None,
             device_timestamp=device_ts,
             device_timestamp_raw=device_ts_raw,
+            extra_summary=extract_uniview_event_summary(folded) or None,
         )

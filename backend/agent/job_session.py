@@ -219,8 +219,19 @@ class JobSession:
         """
         drain_timeout = self._policy.exit_drain_timeout_seconds
 
-        # ---- Phase 1a: 停 AeeDbHistoryReconciler(若启动) ----
+        # ---- Phase 1a: 停 AeeDbHistoryReconciler / UnisocUniviewReconciler(若启动) ----
         if self._reconciler is not None:
+            # #4469：UNISOC 退出前执行一次有界末次补扫（防 180s 周期漏掉刚发生的 Reboot/异常）
+            final_sweep = getattr(self._reconciler, "request_final_sweep", None)
+            if callable(final_sweep):
+                try:
+                    final_sweep(timeout=min(drain_timeout, 4.0))
+                except Exception:
+                    logger.debug(
+                        "reconciler_final_sweep_failed_in_phase1 job_id=%d",
+                        self._job_id,
+                        exc_info=True,
+                    )
             try:
                 stats = self._reconciler.stop(timeout=min(drain_timeout, 3.0))
                 self._summary.reconciler_stats = dict(stats.to_dict())

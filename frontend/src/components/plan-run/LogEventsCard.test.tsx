@@ -413,4 +413,33 @@ describe('LogEventsCard 状态口径（#2150 裁决 B）', () => {
     const localCell = screen.getByText('LOCAL').closest('td');
     expect(localCell?.getAttribute('title')).toBeNull();
   });
+
+  it('#4469: UNIVIEW 行展示 event_summary 与供电/环境语义徽章', async () => {
+    mocks.getLogEvents.mockResolvedValue({
+      plan_run_id: 2188,
+      data_authority: 'device_log_event',
+      total: 1,
+      items: [
+        {
+          ...event({
+            id: 'ev-uvlo',
+            serial: '0008NX26C3000113',
+            platform: 'UNISOC',
+            event_type: 'UNIVIEW',
+            event_subtype: 'Reboot',
+            state: 'REMOTE',
+          }),
+          event_summary: '低电欠压断电（uvlo pwroff / Sudden momentary power loss）— 优先排查供电',
+          pwroff_reason: 'uvlo pwroff',
+          hint_category: 'environment_power',
+        },
+      ],
+      platforms: ['UNISOC'],
+    });
+    renderCard(2188, true);
+
+    const summaryEl = await screen.findByTestId('log-event-summary-ev-uvlo');
+    expect(summaryEl).toHaveTextContent('供电/环境');
+    expect(summaryEl).toHaveTextContent('低电欠压断电');
+  });
 });

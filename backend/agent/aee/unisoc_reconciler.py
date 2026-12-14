@@ -196,6 +196,9 @@ class UnisocUniviewReconciler:
         self._wake_min_interval = _env_float(
             "STP_WATCHER_UNISOC_WAKE_MIN_INTERVAL_SECONDS", 2.0,
         )
+        # #4469：Job 退出前的有界末次补扫协调事件（单线程在 _run 内执行，不并发 tick_once）
+        self._final_sweep_evt = threading.Event()
+        self._final_sweep_done = threading.Event()
         self._last_tick_monotonic = time.monotonic()
 
     def wake(self) -> None:
@@ -205,16 +208,31 @@ class UnisocUniviewReconciler:
         """
         self._wake_evt.set()
 
+    def request_final_sweep(self, timeout: float = 4.0) -> bool:
+        """#4469：在 Job 退出前触发一次有界末次 UNIVIEW 扫描（防 180s 周期漏扫）。
+
+        不与后台线程并发执行 ``tick_once``：通过 ``_final_sweep_evt`` 唤醒 ``_run``
+        跳过休眠地板立即执行一拍，最多等待 ``timeout`` 秒后返回（不阻塞锁释放）。
+        """
+        if not self._started or self._stop_evt.is_set():
+            return False
+        if self._thread is None or not self._thread.is_alive():
+            return False
+        self._final_sweep_done.clear()
+        self._final_sweep_evt.set()
+        self._wake_evt.set()
+        return self._final_sweep_done.wait(timeout=max(0.1, float(timeout)))
+
     def _wait_until_next_tick(self) -> str:
-        """休眠到下一拍；返回 ``"stop"`` / ``"wake"`` / ``"baseline"``。
+        """休眠到下一拍；返回 ``"stop"`` / ``"final_sweep"`` / ``"wake"`` / ``"baseline"``。
 
         baseline 等待可被 ``wake()`` 截断，但受 ``_wake_min_interval`` 地板约束
-        （自上一拍起算）。置位是**闩锁一次即清**：清位后再等满剩余时长，新唤醒
-        在 ``wait`` 返回 True 时重新闩锁重算——不会出现「事件已置位 → wait 秒回」
-        的热循环。``stop()`` 会同时置位唤醒事件，保证两路都即时返回。
+        （自上一拍起算）。``request_final_sweep()`` 优先级高于地板，立即返回执行末次补扫。
         """
         woke = False
         while not self._stop_evt.is_set():
+            if self._final_sweep_evt.is_set():
+                return "final_sweep"
             now = time.monotonic()
             if self._wake_evt.is_set():
                 woke = True
@@ -303,6 +321,9 @@ class UnisocUniviewReconciler:
 
     def _run(self) -> None:
         while not self._stop_evt.is_set():
+            is_final_sweep = self._final_sweep_evt.is_set()
+            if is_final_sweep:
+                self._final_sweep_evt.clear()
             try:
                 self.tick_once()
                 self._consecutive_tick_errors = 0
@@ -316,9 +337,20 @@ class UnisocUniviewReconciler:
                 if self._consecutive_tick_errors >= self._max_consecutive_tick_errors:
                     # #806：自关闭同样要复位 watcher 抑制位（与 MTK 路径一致）。
                     self._notify_self_shutdown()
+                    if is_final_sweep:
+                        self._final_sweep_done.set()
                     break
+            finally:
+                if is_final_sweep:
+                    self._final_sweep_done.set()
             self._last_tick_monotonic = time.monotonic()
             reason = self._wait_until_next_tick()
+            if reason == "final_sweep":
+                logger.debug(
+                    "unisoc_reconciler_final_sweep_tick serial=%s job=%d",
+                    self._serial, self._job_id,
+                )
+                continue
             if reason == "wake":
                 # #1998：inotifyd 唤醒提前进入下一拍（baseline 休眠被截断）。
                 self.stats.wake_ticks += 1
@@ -857,6 +889,11 @@ class UnisocUniviewReconciler:
             "pull_source": "reconciler",
             "entry_origin": "runtime",
         }
+        if isinstance(meta.extra_summary, dict):
+            for key in ("event_summary", "pwroff_reason", "reboot_reason", "kick_datetime", "hint_category"):
+                val = meta.extra_summary.get(key)
+                if isinstance(val, str) and val.strip():
+                    extra[key] = val.strip()
         if payload_skipped_kib is not None:
             # #2252：本信号的载荷**未随包拉取**（远端目录超 ``MAX_PULL_DIR_KIB``）——
             # 显式标记，避免下游把这条信号当载荷完整的异常；远端占用一并带上，

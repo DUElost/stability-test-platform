@@ -12124,18 +12124,28 @@ export interface components {
             device_timestamp?: string | null;
             /** Event Subtype */
             event_subtype?: string | null;
+            /** Event Summary */
+            event_summary?: string | null;
             /** Event Type */
             event_type: string;
+            /** Hint Category */
+            hint_category?: string | null;
             /** Host Id */
             host_id: string;
             /** Id */
             id: string;
             /** Job Id */
             job_id?: number | null;
+            /** Kick Datetime */
+            kick_datetime?: string | null;
             /** Local Path */
             local_path: string;
             /** Platform */
             platform: string;
+            /** Pwroff Reason */
+            pwroff_reason?: string | null;
+            /** Reboot Reason */
+            reboot_reason?: string | null;
             /** Remote Path */
             remote_path?: string | null;
             /** Serial */

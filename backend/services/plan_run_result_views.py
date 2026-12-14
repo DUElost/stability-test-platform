@@ -5,16 +5,22 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from backend.agent.contracts.uniview_info import (
+    UNIVIEW_INFO_FILENAME,
+    UNIVIEW_INFO_LEGACY_FILENAME,
+    summarize_unievent_info_text,
+)
 from backend.api.schemas.case_result import (
     TestCaseResultOut,
     TestCaseResultSummary,
     TestCaseResultsPayload,
 )
 from backend.api.schemas.plan_run import PlanRunLogEventOut, PlanRunLogEventsOut
+from backend.core.artifact_paths import ArtifactPathError, resolve_local_artifact_path
 from backend.models.job import JobInstance
 from backend.services import issue_fact_store as facts
 from backend.services.case_result_ingest import list_plan_run_test_case_results
@@ -23,6 +29,39 @@ from backend.services.device_log_event import (
     list_plan_run_device_log_events,
 )
 from backend.services.plan_run_read_common import iso
+
+
+def _read_dle_uniview_summary(
+    event_type: Optional[str],
+    remote_path: Optional[str],
+    cache: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """#4469：仅对白名单存储根内的 UNIVIEW DLE 目录只读解析 unievent_info 精简摘要。"""
+    if str(event_type or "").strip().upper() != "UNIVIEW":
+        return {}
+    raw_path = (remote_path or "").strip()
+    if not raw_path:
+        return {}
+    if raw_path in cache:
+        return cache[raw_path]
+
+    parsed: dict[str, Any] = {}
+    try:
+        resolved = resolve_local_artifact_path(raw_path, must_exist=False)
+        entry_dir = resolved if resolved.is_dir() else resolved.parent
+        if entry_dir.is_dir():
+            for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
+                info_path = entry_dir / name
+                if not info_path.is_file():
+                    continue
+                text_content = info_path.read_text(encoding="utf-8", errors="replace")
+                parsed = summarize_unievent_info_text(text_content)
+                break
+    except (ArtifactPathError, OSError):
+        parsed = {}
+
+    cache[raw_path] = parsed
+    return parsed
 
 
 def build_plan_run_log_events(
@@ -45,25 +84,33 @@ def build_plan_run_log_events(
     verified = facts.list_verified_publication_dle_ids(
         db, plan_run_id=run_id, dle_ids=[row.id for row in rows],
     )
-    items = [
-        PlanRunLogEventOut(
-            id=str(row.id),
-            serial=row.serial,
-            platform=row.platform,
-            event_type=row.event_type,
-            event_subtype=row.event_subtype,
-            state=row.state,
-            local_path=row.local_path,
-            remote_path=row.remote_path,
-            detected_at=iso(row.detected_at) or "",
-            device_timestamp=iso(row.device_timestamp),
-            job_id=row.job_id,
-            host_id=row.host_id,
-            signal_seq_no=row.signal_seq_no,
-            delivery_evidence=str(row.id) in verified,
+    summary_cache: dict[str, dict[str, Any]] = {}
+    items = []
+    for row in rows:
+        uv_summary = _read_dle_uniview_summary(row.event_type, row.remote_path, summary_cache)
+        items.append(
+            PlanRunLogEventOut(
+                id=str(row.id),
+                serial=row.serial,
+                platform=row.platform,
+                event_type=row.event_type,
+                event_subtype=row.event_subtype,
+                state=row.state,
+                local_path=row.local_path,
+                remote_path=row.remote_path,
+                detected_at=iso(row.detected_at) or "",
+                device_timestamp=iso(row.device_timestamp),
+                job_id=row.job_id,
+                host_id=row.host_id,
+                signal_seq_no=row.signal_seq_no,
+                delivery_evidence=str(row.id) in verified,
+                event_summary=uv_summary.get("event_summary"),
+                pwroff_reason=uv_summary.get("pwroff_reason"),
+                reboot_reason=uv_summary.get("reboot_reason"),
+                kick_datetime=uv_summary.get("kick_datetime"),
+                hint_category=uv_summary.get("hint_category"),
+            )
         )
-        for row in rows
-    ]
     return PlanRunLogEventsOut(
         plan_run_id=run_id,
         total=total,

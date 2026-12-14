@@ -666,6 +666,12 @@ class PlanRunLogEventOut(BaseModel):
     # B8 G7：先去重分区的代表证据已校验发布——即使 DLE 仍是 PRUNED / 没有
     # remote_path，也可以从证据区下载（D9 第 6–7 条）。
     delivery_evidence: bool = False
+    # #4469：UNIVIEW 事件关键摘要（如 pwroff_reason / reboot_reason / 中文语义提示）
+    event_summary: Optional[str] = None
+    pwroff_reason: Optional[str] = None
+    reboot_reason: Optional[str] = None
+    kick_datetime: Optional[str] = None
+    hint_category: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
