@@ -63,21 +63,24 @@ ALLOWED_SORT_BY = frozenset({"default", "priority", "id", "name", "devices", "cp
 ALLOWED_SORT_DIR = frozenset({"asc", "desc"})
 ALLOWED_PROJECTIONS = frozenset({"full", "list"})
 
-# #496 / #4117：projection=list 载荷硬边界与字段白名单（单页 50 台主机压到 < 100 KiB；
-# 完整 extra / mount_status / 探针历史 / 自愈细目由 GET /api/v1/hosts/{id} 按需提供）。
+# #496 / #4117 / #4392 (B17-U4)：projection=list 载荷硬边界与字段白名单
+# （单页 50 台满字段主机压到严格 < 100 KiB；完整 extra / mount_status / 抽屉身份字段 /
+# 探针历史 / 自愈细目由 GET /api/v1/hosts/{id} 与 GET /api/v1/hosts/{id}/capabilities 按需提供）。
 HOST_LIST_MAX_STR_BYTES = 256
 HOST_LIST_MAX_REASONS = 32
 HOST_LIST_MAX_REASON_BYTES = 128
 HOST_LIST_MAX_POWERED_OFF_PORTS = 32
 HOST_LIST_MAX_PORT_BYTES = 64
 
+# 仅保留列表行渲染与排序所需资源标量（cpu_cores / ram_total_gb / temperature / uptime_seconds
+# 仅在 HostDetailDrawer 展示，由 GET /api/v1/hosts/{id} 按需提供）。
 _HOST_LIST_EXTRA_SCALAR_KEYS = (
     "cpu_load",
-    "cpu_cores",
     "ram_usage",
-    "ram_total_gb",
-    "temperature",
-    "uptime_seconds",
+)
+# 对齐 frontend/src/utils/api/types.ts::Host 必填键集合，list 紧凑序列化时永不省略。
+_HOST_LIST_REQUIRED_RESPONSE_KEYS = frozenset(
+    {"id", "ssh_user", "status", "last_heartbeat", "extra", "mount_status"}
 )
 _HOST_LIST_DISK_USAGE_KEYS = ("usage_percent", "total_gb")
 _HOST_LIST_CAPACITY_SCALAR_KEYS = (
@@ -301,7 +304,9 @@ def _project_host_capacity_for_list(raw: Any) -> Optional[Dict[str, Any]]:
             for k in _HOST_LIST_USB_TOPOLOGY_KEYS
             if _is_finite_number(raw_topo.get(k))
         }
-        if topo:
+        # 常态无半枚举 Hub（unbound_hubs == 0）时列表优先级与行芯片均不消费该子树，省略以节省载荷；
+        # 一旦存在半枚举 Hub 则完整保留全部 3 键，对齐前端类型守卫与详情芯片。
+        if topo and _cap_int(topo, "unbound_hubs") > 0:
             projected["usb_hub_topology"] = topo
     raw_ctrl = raw.get("usb_controller_health")
     if isinstance(raw_ctrl, dict):
@@ -310,7 +315,9 @@ def _project_host_capacity_for_list(raw: Any) -> Optional[Dict[str, Any]]:
             for k in _HOST_LIST_USB_CTRL_KEYS
             if _is_finite_number(raw_ctrl.get(k))
         }
-        if ctrl:
+        # 5 项硬件体检计数全为 0 时与 None 在前后端列表优先级及行芯片上完全等价，省略全零子树；
+        # 任一硬件异常计数 > 0 时完整保留全部 5 键，对齐前端类型守卫。
+        if ctrl and any(_cap_int(ctrl, k) > 0 for k in _HOST_LIST_USB_CTRL_KEYS):
             projected["usb_controller_health"] = ctrl
     return projected or None
 
@@ -370,9 +377,49 @@ def _project_host_self_heal_for_list(raw: Any) -> Optional[Dict[str, Any]]:
     fuse_reason = raw.get("fuse_reason")
     if isinstance(fuse_reason, str) and fuse_reason:
         projected["fuse_reason"] = _truncate_utf8(fuse_reason, HOST_LIST_MAX_STR_BYTES)
-    elif fuse_reason is None and "fuse_reason" in raw:
-        projected["fuse_reason"] = None
     return projected or None
+
+
+def _project_host_capabilities_for_list(
+    capabilities: Dict[str, HostCapabilitySummaryOut],
+) -> Dict[str, HostCapabilitySummaryOut]:
+    """列表投影保留与 full 一致的全部能力键（含 unconfigured 状态徽标），仅剔除非列表消费的 confirmed_at。"""
+    return {
+        cap_id: summary.model_copy(update={"confirmed_at": None})
+        for cap_id, summary in capabilities.items()
+    }
+
+
+def serialize_host_out_for_list(out: HostOut) -> Dict[str, Any]:
+    """将 ``projection == "list"`` 下的 ``HostOut`` 序列化为紧凑 JSON 字典。
+
+    保持与 ``HostOut`` / ``frontend/src/utils/api/types.ts::Host`` 契约完全兼容：
+    - 必填顶层键（``id`` / ``ssh_user`` / ``status`` / ``last_heartbeat`` / ``extra`` / ``mount_status``）
+      始终保留；
+    - 值为 ``None`` 的可选字段及仅详情页填充的恒空 ``active_jobs`` / ``active_job_count=0`` 省略，
+      消除 50 台列表响应中大量 ``"field":null`` 序列化冗余；
+    - ``capabilities`` 条目省略值为 ``None`` 的可选字段（如列表不消费的 ``confirmed_at``）。
+    """
+    raw = out.model_dump(mode="json")
+    compact: Dict[str, Any] = {}
+    for key, value in raw.items():
+        if key in _HOST_LIST_REQUIRED_RESPONSE_KEYS:
+            compact[key] = value
+            continue
+        if value is None:
+            continue
+        if key == "active_jobs" and value == []:
+            continue
+        if key == "active_job_count" and value == 0:
+            continue
+        if key == "capabilities" and isinstance(value, dict):
+            compact[key] = {
+                cap_id: {ck: cv for ck, cv in cap_val.items() if cv is not None}
+                for cap_id, cap_val in value.items()
+            }
+            continue
+        compact[key] = value
+    return compact
 
 
 def load_host_ledger_summary(
@@ -510,6 +557,15 @@ def build_host_out_readonly(
         out.health = _project_host_health_for_list(extra.get("health"))
         out.health_probe = _project_host_health_probe_for_list(extra.get("health_probe"))
         out.self_heal = _project_host_self_heal_for_list(extra.get("self_heal"))
+        out.capabilities = _project_host_capabilities_for_list(out.capabilities)
+        # B17-U4 (#4392): list 投影剔除已废弃字段与仅详情抽屉/审计消费的字段
+        out.agent_resources_digest = None
+        out.boot_id = None
+        out.agent_instance_id = None
+        out.agent_installed_at = None
+        out.retire_alerted_at = None
+        out.agent_code_deployed_at = None
+        out.ssh_auth_type = None
         out.retire_reason = _truncate_optional_str(out.retire_reason, HOST_LIST_MAX_STR_BYTES)
         out.emptied_reason = _truncate_optional_str(out.emptied_reason, HOST_LIST_MAX_STR_BYTES)
         out.host_key_trust = _truncate_optional_str(out.host_key_trust, HOST_LIST_MAX_STR_BYTES)
