@@ -514,6 +514,10 @@ async def trigger_scan(
     run_id: int,
     request: Request,
     is_final: bool = Query(False),
+    host_ids: Optional[list[str]] = Query(
+        default=None,
+        description="可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -524,6 +528,9 @@ async def trigger_scan(
 
     ADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话
     allow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。
+
+    定向补扫：传入 ``host_ids`` 时仅向该子集下发 ``scan_now``，避免单机缺报表或
+    0 字节补扫时全池重跑；不在本 PlanRun 主机集内的 ``host_id`` 返回 400。
     """
     from backend.models.job import JobInstance
     from backend.models.plan_run import PlanRun
@@ -550,34 +557,76 @@ async def trigger_scan(
     if not host_rows:
         raise HTTPException(status_code=400, detail="no jobs found for this plan run")
 
+    requested_host_ids: list[str] | None = None
+    effective_host_rows = host_rows
+    if host_ids is not None:
+        requested_host_ids = list(
+            dict.fromkeys(h.strip() for h in host_ids if h and h.strip())
+        )
+        if not requested_host_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="host_ids must contain at least one non-empty host_id",
+            )
+        known_host_ids = {hid for hid, _status, _retired in host_rows}
+        unknown_host_ids = [
+            hid for hid in requested_host_ids if hid not in known_host_ids
+        ]
+        if unknown_host_ids:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "unknown_scan_host_ids",
+                    "message": (
+                        f"host_ids not in plan run {run_id}: "
+                        + ", ".join(unknown_host_ids)
+                    ),
+                    "unknown_host_ids": unknown_host_ids,
+                },
+            )
+        requested_set = set(requested_host_ids)
+        effective_host_rows = [row for row in host_rows if row[0] in requested_set]
+
     triggered, skipped_offline, skipped_retired = classify_recycle_targets(
-        host_rows, allow_retired=allow_retired,
+        effective_host_rows, allow_retired=allow_retired,
     )
 
     if not triggered:
         raise HTTPException(status_code=409, detail="no ONLINE hosts to scan")
 
-    if not await enqueue_dedup_terminal_async(
-        run_id, is_final=is_final, allow_retired=allow_retired,
-    ):
+    if requested_host_ids:
+        enqueued_ok = await enqueue_dedup_terminal_async(
+            run_id,
+            is_final=is_final,
+            allow_retired=allow_retired,
+            target_host_ids=requested_host_ids,
+        )
+    else:
+        enqueued_ok = await enqueue_dedup_terminal_async(
+            run_id, is_final=is_final, allow_retired=allow_retired,
+        )
+    if not enqueued_ok:
         # #1274: 入队失败必须显式暴露——否则 UI 收到 200 "enqueued" 但没有任何
         # scan 轮次在跑（SAQ 未运行 / Redis 故障）。
         raise HTTPException(
             status_code=503,
             detail="scan enqueue failed (SAQ/Redis unavailable); no scan round scheduled",
         )
+    audit_details: dict[str, object] = {
+        "is_final": is_final,
+        "triggered_hosts": triggered,
+        "skipped_offline": skipped_offline,
+        "skipped_retired": skipped_retired,
+        "allow_retired": allow_retired,
+    }
+    if requested_host_ids:
+        audit_details["requested_host_ids"] = requested_host_ids
     record_audit(
         db,
         action="plan_run_scan_trigger",
         resource_type="plan_run",
         resource_id=str(run_id),
-        details={
-            "is_final": is_final,
-            "triggered_hosts": triggered,
-            "skipped_offline": skipped_offline,
-            "skipped_retired": skipped_retired,
-            "allow_retired": allow_retired,
-        },
+        details=audit_details,
         user_id=current_user.id,
         username=current_user.username,
         request=request,
