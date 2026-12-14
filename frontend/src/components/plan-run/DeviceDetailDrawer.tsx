@@ -61,6 +61,11 @@ import {
 } from '@/components/plan-run/deviceLinkStatus';
 import { disarmResultLabel, familyLabel } from '@/components/device/deviceReturn';
 import {
+  formatUsbPowerText,
+  isLowMinBattery,
+  isLowUsbPowerMa,
+} from '@/components/device/usbPower';
+import {
   getSpecialtyViewConfig,
   StepOutputPreviewToggle,
 } from './specialty-views';
@@ -444,6 +449,30 @@ function DeviceDetailDrawerInner({
               ['下次重试', formatKvTime(device.next_retry_at), false],
               ['手动操作', device.manual_action || '—', false],
               ['Watcher 异常计数', String(device.log_signal_count), false],
+              ...(device.usb_current_max_ma != null || device.usb_power_type
+                ? [[
+                    'USB 供电',
+                    `${formatUsbPowerText(device.usb_current_max_ma, device.usb_power_type)}${
+                      isLowUsbPowerMa(device.usb_current_max_ma) ? '（低流风险）' : ''
+                    }`,
+                    true,
+                    isLowUsbPowerMa(device.usb_current_max_ma)
+                      ? 'text-warning font-semibold'
+                      : undefined,
+                  ] as KvRow]
+                : []),
+              ...(device.min_battery_level != null
+                ? [[
+                    '运行期最低电量',
+                    `${device.min_battery_level}%${
+                      device.min_battery_at ? ` (${formatKvTime(device.min_battery_at)})` : ''
+                    }`,
+                    true,
+                    isLowMinBattery(device.min_battery_level)
+                      ? 'text-destructive-text font-semibold'
+                      : undefined,
+                  ] as KvRow]
+                : []),
               ['最近心跳', formatKvTime(device.last_heartbeat_at), false],
               ['开始时间', formatKvTime(device.started_at), false],
               ['结束时间', formatKvTime(device.ended_at), false],
@@ -451,6 +480,27 @@ function DeviceDetailDrawerInner({
           />
 
           <DisarmResultsBlock results={device.disarm_results} />
+
+          {/* #4468 / ADR-0079 D4：运行期低电预警条（避免事后回充 70% 掩盖 UVLO 根因） */}
+          {isLowMinBattery(device.min_battery_level) && (
+            <div
+              data-testid="device-drawer-low-battery-alert"
+              className={cn(
+                'mt-4 rounded-lg border-l-4 border-destructive px-3 py-2 text-xs',
+                ALERT_BOX.destructive,
+              )}
+            >
+              <div className="font-semibold">
+                运行期最低电量曾跌至 {device.min_battery_level}%
+                {isLowUsbPowerMa(device.usb_current_max_ma)
+                  ? `（当前 USB 供电仅 ${device.usb_current_max_ma}mA）`
+                  : ''}
+              </div>
+              <p className="mt-0.5 text-xs opacity-90">
+                长稳满载下低电或 500mA 主板直插口易触发 UVLO 欠压断电；若同时出现 Reboot / Flag 缺失，请优先排查供电而非产品缺陷。
+              </p>
+            </div>
+          )}
 
           {/* ADR-0079 插槽 3：单机专项结构化结果摘要与专属产物下载 */}
           {SpecialtyDrawerSlot && device.job_id ? (

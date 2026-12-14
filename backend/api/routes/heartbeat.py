@@ -43,6 +43,12 @@ from backend.services.network_return import (
     pending_usbnet_revokes_for_host_sync,
 )
 from backend.services.network_supply import update_host_egress_barriers_sync
+from backend.services.job_battery_telemetry import (
+    extract_valid_battery_level,
+    normalize_usb_current_max_ma,
+    normalize_usb_power_type,
+    record_active_jobs_min_battery,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["heartbeat"])
 logger = logging.getLogger(__name__)
@@ -480,6 +486,7 @@ def _process_heartbeat_with_db(
     seen_serials = set()
     online_healthy_count = 0  # ADR-0019 Phase 1
     ws_device_updates: List[Dict[str, Any]] = []
+    active_job_battery_samples: List[tuple[int, int]] = []
 
     if devices_data:
         # Batch query existing devices to avoid N+1
@@ -685,12 +692,18 @@ def _process_heartbeat_with_db(
             )
 
             # Update hardware info (downsampled — connectivity always updates)
+            usb_current_max_ma = normalize_usb_current_max_ma(
+                dev_data.get("usb_current_max_ma")
+            )
+            usb_power_type = normalize_usb_power_type(dev_data.get("usb_power_type"))
             write_hw = _should_write_hardware_snapshot(device, now)
             if write_hw:
                 hardware_updated = False
                 hardware_updated |= _update_if_not_none(device, "battery_level", dev_data.get("battery_level"))
                 hardware_updated |= _update_if_not_none(device, "battery_temp", dev_data.get("battery_temp"))
                 hardware_updated |= _update_if_not_none(device, "temperature", dev_data.get("temperature"))
+                hardware_updated |= _update_if_not_none(device, "usb_current_max_ma", usb_current_max_ma)
+                hardware_updated |= _update_if_not_none(device, "usb_power_type", usb_power_type)
                 hardware_updated |= _update_if_not_none(device, "wifi_rssi", dev_data.get("wifi_rssi"))
                 hardware_updated |= _update_if_not_none(device, "wifi_ssid", dev_data.get("wifi_ssid"))
                 raw_latency = dev_data.get("network_latency")
@@ -712,9 +725,27 @@ def _process_heartbeat_with_db(
                 _update_if_not_none(device, "disk_total", dev_data.get("disk_total"))
                 _update_if_not_none(device, "disk_used", dev_data.get("disk_used"))
             else:
-                # Still accept build_display_id when first seen empty
+                # Still accept build_display_id / USB power capability when first seen empty
                 if not device.build_display_id:
                     _update_if_not_none(device, "build_display_id", dev_data.get("build_display_id"))
+                if device.usb_current_max_ma is None and usb_current_max_ma is not None:
+                    device.usb_current_max_ma = usb_current_max_ma
+                if not device.usb_power_type and usb_power_type is not None:
+                    device.usb_power_type = usb_power_type
+
+            # #4468：即使在硬件降采样窗口内，也持续记录在途 JOB 租约设备的真实低电读数，避免错过低电谷值
+            if (
+                active_lease is not None
+                and active_lease.lease_type == LeaseType.JOB.value
+                and active_lease.job_id is not None
+                and device.adb_connected
+            ):
+                valid_bat = extract_valid_battery_level(
+                    dev_data.get("battery_level"),
+                    dev_data.get("temperature"),
+                )
+                if valid_bat is not None:
+                    active_job_battery_samples.append((int(active_lease.job_id), valid_bat))
 
             # Update last_seen
             device.last_seen = now
@@ -792,6 +823,8 @@ def _process_heartbeat_with_db(
                         "status": device.status,
                         "battery_level": device.battery_level,
                         "temperature": device.temperature,
+                        "usb_current_max_ma": device.usb_current_max_ma,
+                        "usb_power_type": device.usb_power_type,
                         "network_latency": device.network_latency,
                         "adb_state": device.adb_state,
                         "adb_connected": device.adb_connected,
@@ -801,6 +834,9 @@ def _process_heartbeat_with_db(
                 )
             else:
                 device_update_suppressed_total.inc()
+
+    if active_job_battery_samples:
+        record_active_jobs_min_battery(db, active_job_battery_samples, now=now)
 
     # Mark missing devices as offline
     missing_devices = _mark_missing_devices_offline(db, host.id, seen_serials)

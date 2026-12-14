@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/table';
 import { Progress } from '@/components/ui/progress';
 import { StatusBadge } from '@/components/ui/status-badge';
+import { UsbPowerBadge } from './UsbPowerBadge';
 import {
   ArrowDown,
   ArrowUp,
@@ -89,6 +90,8 @@ export interface DeviceTableData {
   status: DeviceStatus;
   battery_level?: number;
   temperature?: number;
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   network_latency?: number | null;
   build_display_id?: string | null;
   host_id?: string | number;
@@ -1393,23 +1396,31 @@ export function ExpandableDeviceTable({
                       </div>
                     </TableCell>
                     <TableCell className="px-2 py-1.5">
-                      {device.battery_level != null ? (
-                        <div className="flex items-center gap-1" title="最近一次上报电量">
-                          <Progress
-                            value={device.battery_level}
-                            className="h-2 w-6 2xl:w-10"
-                            indicatorClassName={resourceUsageBgClass(100 - device.battery_level)}
-                          />
-                          <span className={cn(
-                            'font-mono text-xs',
-                            resourceUsageTextClass(100 - device.battery_level),
-                          )}>
-                            {device.battery_level.toFixed(0)}%
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground/40">—</span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {device.battery_level != null ? (
+                          <div className="flex items-center gap-1" title="最近一次上报电量">
+                            <Progress
+                              value={device.battery_level}
+                              className="h-2 w-6 2xl:w-10"
+                              indicatorClassName={resourceUsageBgClass(100 - device.battery_level)}
+                            />
+                            <span className={cn(
+                              'font-mono text-xs',
+                              resourceUsageTextClass(100 - device.battery_level),
+                            )}>
+                              {device.battery_level.toFixed(0)}%
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
+                        <UsbPowerBadge
+                          currentMaxMa={device.usb_current_max_ma}
+                          powerType={device.usb_power_type}
+                          compact
+                          testId={`device-row-usb-power-${device.id}`}
+                        />
+                      </div>
                     </TableCell>
                     <TableCell className="px-2 py-1.5">
                       {device.temperature != null ? (

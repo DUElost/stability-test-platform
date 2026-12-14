@@ -21,6 +21,9 @@ export interface ReadinessDevice {
   is_stale?: boolean;
   /** ADR-0063 D7 / #3918：vbus 槽位 USB 在位 */
   usb_presence?: { state: string; host_online?: boolean } | null;
+  /** #4468：设备 USB 供电限流（mA，≤500 为低流口） */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   /** ADR-0061：按专项的归还状态；任一专项为 `debt` 即有欠账（D4 第 2 条：欠账设备不放行） */
   return_state?: Record<string, { state?: string } | null | undefined> | null;
   /**

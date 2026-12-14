@@ -107,6 +107,8 @@ function toDeviceTableData(device: DeviceListItem | Device): DeviceTableData {
     adb_state: device.adb_state,
     battery_level: device.battery_level ?? undefined,
     temperature: device.temperature ?? device.battery_temp ?? undefined,
+    usb_current_max_ma: device.usb_current_max_ma ?? null,
+    usb_power_type: device.usb_power_type ?? null,
     network_latency: device.network_latency ?? null,
     build_display_id: device.build_display_id ?? null,
     disk_total: device.disk_total ?? null,

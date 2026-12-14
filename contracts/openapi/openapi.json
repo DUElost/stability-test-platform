@@ -7119,6 +7119,12 @@
           "temperature": {
             "title": "Temperature"
           },
+          "usb_current_max_ma": {
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "title": "Usb Power Type"
+          },
           "usb_presence": {
             "title": "Usb Presence"
           },
@@ -7714,6 +7720,28 @@
             ],
             "title": "Manual Action"
           },
+          "min_battery_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery At"
+          },
+          "min_battery_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery Level"
+          },
           "next_retry_at": {
             "anyOf": [
               {
@@ -7798,6 +7826,28 @@
           "ui_status": {
             "title": "Ui Status",
             "type": "string"
+          },
+          "usb_current_max_ma": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Power Type"
           }
         },
         "required": [
@@ -7919,6 +7969,12 @@
           },
           "temperature": {
             "title": "Temperature"
+          },
+          "usb_current_max_ma": {
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "title": "Usb Power Type"
           },
           "usb_presence": {
             "title": "Usb Presence"
@@ -16624,6 +16680,28 @@
             ],
             "title": "Manual Action"
           },
+          "min_battery_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery At"
+          },
+          "min_battery_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery Level"
+          },
           "next_retry_at": {
             "anyOf": [
               {
@@ -16717,6 +16795,28 @@
           "ui_status": {
             "title": "Ui Status",
             "type": "string"
+          },
+          "usb_current_max_ma": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Power Type"
           },
           "watcher_capability": {
             "anyOf": [

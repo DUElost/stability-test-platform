@@ -43,6 +43,8 @@ import { useQuery } from '@tanstack/react-query';
 import { fetchAllHosts } from '@/utils/api';
 import { hostKeys } from '@/utils/api/queryKeys';
 import { hostLabel } from '@/utils/hostDisplay';
+import { MinBatteryBadge } from '@/components/device/UsbPowerBadge';
+import { isLowMinBattery } from '@/components/device/usbPower';
 import {
   DEVICE_TABLE_OVERSCAN,
   DEVICE_TABLE_ROW_PX,
@@ -521,11 +523,21 @@ function DeviceTable({
                     : '—'}
                 </TableCell>
                 <TableCell className={cn('px-2 py-2 text-right text-xs', TEXT.body)}>
-                  {d.log_signal_count > 0 ? (
-                    <span className="font-mono tabular-nums text-warning-text">⚠ {d.log_signal_count}</span>
-                  ) : (
-                    '—'
-                  )}
+                  <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                    {d.log_signal_count > 0 ? (
+                      <span className="font-mono tabular-nums text-warning-text">⚠ {d.log_signal_count}</span>
+                    ) : !isLowMinBattery(d.min_battery_level) ? (
+                      '—'
+                    ) : null}
+                    {isLowMinBattery(d.min_battery_level) && (
+                      <MinBatteryBadge
+                        minBatteryLevel={d.min_battery_level}
+                        minBatteryAt={d.min_battery_at}
+                        compact
+                        testId={`device-row-min-battery-${d.job_id}`}
+                      />
+                    )}
+                  </div>
                 </TableCell>
                 {specialtyColumns.map((col, idx) => (
                   <TableCell
