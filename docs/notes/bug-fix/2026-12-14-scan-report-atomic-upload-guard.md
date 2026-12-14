@@ -21,7 +21,7 @@ Class: bug-fix
 ## Verification
 
 - Agent 测试：`.venv/bin/python scripts/run_pytest.py backend/agent/tests/test_upload_manager.py -q`（含 0 字节拒绝、原子替换无残留临时文件、拷贝失败不破坏既有有效目标文件、非空 sidecar 校验）。
-- 控制面单测：`.venv/bin/python scripts/run_pytest.py backend/tests/services/test_scan_artifact_zero_byte_guard.py -q`。
+- 控制面单测：`.venv/bin/python scripts/run_pytest.py backend/tests/services/test_scan_artifact_zero_byte.py -q`。
 - 仓级门禁：`.venv/bin/python scripts/run_gates.py check:quick`。
 
 ## Revisit
