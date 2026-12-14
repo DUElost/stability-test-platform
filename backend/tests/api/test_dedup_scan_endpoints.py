@@ -194,6 +194,185 @@ class TestScanEndpoint:
         assert resp.status_code == 503, resp.text
         assert "enqueue failed" in resp.json()["detail"]
 
+    def test_scan_targeted_host_ids_filters_hosts_and_passes_target_host_ids(
+        self, client, auth_headers, db_session,
+        sample_plan_run, sample_plan, sample_device, sample_host,
+    ):
+        """定向补扫：传入 host_ids 时仅触发子集并透传去重后的 target_host_ids。"""
+        from backend.models.enums import HostStatus, JobStatus
+        from backend.models.host import Device, Host
+        from backend.models.job import JobInstance
+
+        host_b = Host(
+            id="202",
+            hostname="test-host-202",
+            name="test-host-b",
+            ip="192.0.2.202",
+            ip_address="192.0.2.202",
+            status=HostStatus.ONLINE.value,
+            last_heartbeat=datetime.now(timezone.utc),
+        )
+        device_b = Device(serial="test-device-202", host_id=host_b.id, status="ONLINE")
+        db_session.add_all([host_b, device_b])
+        db_session.flush()
+        db_session.add_all([
+            JobInstance(
+                plan_run_id=sample_plan_run.id,
+                plan_id=sample_plan.id,
+                device_id=sample_device.id,
+                host_id=sample_host.id,
+                status=JobStatus.COMPLETED.value,
+                pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            ),
+            JobInstance(
+                plan_run_id=sample_plan_run.id,
+                plan_id=sample_plan.id,
+                device_id=device_b.id,
+                host_id=host_b.id,
+                status=JobStatus.COMPLETED.value,
+                pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            ),
+        ])
+        db_session.commit()
+
+        with patch(
+            "backend.services.dedup_scan.enqueue_dedup_terminal_async",
+            new=AsyncMock(return_value=True),
+        ) as mock_enqueue:
+            resp = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/scan",
+                params=[("host_ids", host_b.id), ("host_ids", f" {host_b.id} ")],
+                headers=auth_headers,
+            )
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()["data"]
+        assert body["triggered_hosts"] == [host_b.id]
+        assert body["skipped_offline"] == []
+        mock_enqueue.assert_awaited_once_with(
+            sample_plan_run.id,
+            is_final=False,
+            allow_retired=False,
+            target_host_ids=[host_b.id],
+        )
+
+    def test_scan_targeted_unknown_or_empty_host_ids_returns_400(
+        self, client, auth_headers, db_session,
+        sample_plan_run, sample_plan, sample_device, sample_host,
+    ):
+        """定向补扫：未知 host_id 或空白 host_ids 返回 400 且不入队。"""
+        from backend.models.enums import JobStatus
+        from backend.models.job import JobInstance
+
+        db_session.add(JobInstance(
+            plan_run_id=sample_plan_run.id,
+            plan_id=sample_plan.id,
+            device_id=sample_device.id,
+            host_id=sample_host.id,
+            status=JobStatus.COMPLETED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+        ))
+        db_session.commit()
+
+        with patch(
+            "backend.services.dedup_scan.enqueue_dedup_terminal_async",
+            new=AsyncMock(return_value=True),
+        ) as mock_enqueue:
+            resp_unknown = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/scan",
+                params=[("host_ids", "host-not-in-run")],
+                headers=auth_headers,
+            )
+            resp_blank = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/scan",
+                params=[("host_ids", "   ")],
+                headers=auth_headers,
+            )
+
+        assert resp_unknown.status_code == 400
+        assert resp_unknown.json()["detail"]["code"] == "unknown_scan_host_ids"
+        assert resp_unknown.json()["detail"]["unknown_host_ids"] == ["host-not-in-run"]
+        assert resp_blank.status_code == 400
+        mock_enqueue.assert_not_awaited()
+
+    def test_scan_targeted_offline_host_returns_409(
+        self, client, auth_headers, db_session,
+        sample_plan_run, sample_plan, sample_device, sample_host, sample_offline_host,
+    ):
+        """即使 run 里有其它 ONLINE 主机，定向补扫离线主机仍返回 409。"""
+        from backend.models.enums import JobStatus
+        from backend.models.host import Device
+        from backend.models.job import JobInstance
+
+        dev_off = Device(
+            serial="test-device-off-targeted",
+            host_id=sample_offline_host.id,
+            status="OFFLINE",
+        )
+        db_session.add(dev_off)
+        db_session.flush()
+        db_session.add_all([
+            JobInstance(
+                plan_run_id=sample_plan_run.id,
+                plan_id=sample_plan.id,
+                device_id=sample_device.id,
+                host_id=sample_host.id,
+                status=JobStatus.COMPLETED.value,
+                pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            ),
+            JobInstance(
+                plan_run_id=sample_plan_run.id,
+                plan_id=sample_plan.id,
+                device_id=dev_off.id,
+                host_id=sample_offline_host.id,
+                status=JobStatus.COMPLETED.value,
+                pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            ),
+        ])
+        db_session.commit()
+
+        with patch(
+            "backend.services.dedup_scan.enqueue_dedup_terminal_async",
+            new=AsyncMock(return_value=True),
+        ) as mock_enqueue:
+            resp = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/scan",
+                params=[("host_ids", sample_offline_host.id)],
+                headers=auth_headers,
+            )
+
+        assert resp.status_code == 409
+        mock_enqueue.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_enqueue_dedup_terminal_async_distinct_saq_key_for_targeted_hosts(self):
+        """定向补扫 SAQ key 独立于全池 key，且对输入顺序幂等。"""
+        from backend.services.dedup_scan import enqueue_dedup_terminal_async
+
+        enqueued_jobs = []
+        queue = MagicMock()
+
+        async def _capture(job):
+            enqueued_jobs.append(job)
+            return job
+
+        queue.enqueue = AsyncMock(side_effect=_capture)
+        with patch("backend.core.task_queue.get_queue", return_value=queue):
+            assert await enqueue_dedup_terminal_async(77, is_final=False) is True
+            assert await enqueue_dedup_terminal_async(
+                77, is_final=False, target_host_ids=["host-b", "host-a"],
+            ) is True
+            assert await enqueue_dedup_terminal_async(
+                77, is_final=False, target_host_ids=["host-a", "host-b", "host-a"],
+            ) is True
+
+        full_job, target_job_1, target_job_2 = enqueued_jobs
+        assert full_job.key == "scan:77:inc"
+        assert "target_host_ids" not in full_job.kwargs
+        assert target_job_1.key.startswith("scan:77:inc:h")
+        assert target_job_1.key == target_job_2.key
+        assert target_job_1.kwargs["target_host_ids"] == ["host-a", "host-b"]
+
 
 class TestDedupStatusEndpoint:
     """GET /api/v1/plan-runs/{run_id}/dedup/status"""
