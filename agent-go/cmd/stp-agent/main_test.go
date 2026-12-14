@@ -70,6 +70,19 @@ func TestConfigParsingValidationAndRedaction(t *testing.T) {
 	if cfg.FlashKLaneLimit != 4 || cfg.VBUSSlotCount != 12 {
 		t.Fatalf("unexpected lane/slot values: %+v", cfg)
 	}
+	// Overflow / negative uint32 env values must safely fall back to 0 without narrowing truncation.
+	badEnv := map[string]string{
+		"STP_HOST_ID":         "host-cfg-01",
+		"STP_NATS_URL":        "nats://198.51.100.10:4222",
+		"STP_VBUS_SLOT_COUNT": "9999999999999999",
+	}
+	badCfg, err := ParseConfig(nil, func(k string) string { return badEnv[k] }, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("ParseConfig(overflow): %v", err)
+	}
+	if badCfg.VBUSSlotCount != 0 {
+		t.Fatalf("expected overflow VBUSSlotCount=0 fallback, got %d", badCfg.VBUSSlotCount)
+	}
 	summary := cfg.RedactedSummary()
 	if strings.Contains(summary, "supersecret") {
 		t.Fatalf("RedactedSummary leaked NATS password: %s", summary)

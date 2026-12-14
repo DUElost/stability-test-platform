@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,8 +63,8 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 	}
 	getInt := func(key string, fallback int) int {
 		if v := strings.TrimSpace(envLookup(key)); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				return n
+			if n, err := strconv.ParseInt(v, 10, 32); err == nil {
+				return int(n)
 			}
 		}
 		return fallback
@@ -72,6 +73,14 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		if v := strings.TrimSpace(envLookup(key)); v != "" {
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				return n
+			}
+		}
+		return fallback
+	}
+	getUint32 := func(key string, fallback uint32) uint32 {
+		if v := strings.TrimSpace(envLookup(key)); v != "" {
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				return uint32(n)
 			}
 		}
 		return fallback
@@ -108,7 +117,7 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		PythonBin:            getEnv("STP_PYTHON_BIN", "python3"),
 		DiskPath:             getEnv("STP_DISK_PATH", "/"),
 		FlashKLaneLimit:      getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
-		VBUSSlotCount:        uint32(maxInt(0, getInt("STP_VBUS_SLOT_COUNT", 0))),
+		VBUSSlotCount:        getUint32("STP_VBUS_SLOT_COUNT", 0),
 		HeartbeatInterval:    time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
 		CapabilitiesInterval: time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
 		HealthTimeout:        time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
@@ -141,8 +150,20 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 	}
 	if cfg.FlashKLaneLimit <= 0 {
 		cfg.FlashKLaneLimit = engine.DefaultFlashKLaneLimit
+	} else if cfg.FlashKLaneLimit > math.MaxUint32 {
+		cfg.FlashKLaneLimit = math.MaxUint32
 	}
 	return cfg, nil
+}
+
+func clampIntToUint32(v int) uint32 {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(v)
 }
 
 // Validate checks mandatory fields before starting the daemon or health check.

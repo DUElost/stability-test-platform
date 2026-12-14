@@ -226,7 +226,11 @@ func (e *DefaultStepExecutor) builtinCheckDataFree(ctx context.Context, sctx Ste
 			Message:  "unable to parse df -k /data output",
 		}, nil
 	}
-	minMB := uint64(intParam(sctx.Params, "min_free_mb", 0))
+	minRaw := intParam(sctx.Params, "min_free_mb", 0)
+	var minMB uint64
+	if minRaw > 0 {
+		minMB = uint64(minRaw)
+	}
 	metrics, _ := json.Marshal(map[string]any{
 		"data_free_mb": freeMB,
 		"min_free_mb":  minMB,
@@ -310,7 +314,7 @@ func (e *DefaultStepExecutor) builtinProbeProcess(ctx context.Context, sctx Step
 	}
 	return StepResult{
 		ExitCode:             0,
-		ActivePID:            int32(pids[0]),
+		ActivePID:            pids[0],
 		ProcessProbeEvidence: fmt.Sprintf("matched_pids=%v line=%s", pids, truncateText(lines[0], 160)),
 		LaunchVerified:       true,
 		Message:              fmt.Sprintf("process %q active (pid=%d)", pattern, pids[0]),
@@ -364,7 +368,7 @@ func (e *DefaultStepExecutor) builtinStopProcess(ctx context.Context, sctx StepC
 	if len(pids) > 0 {
 		pidArgs := make([]string, len(pids))
 		for i, pid := range pids {
-			pidArgs[i] = strconv.Itoa(pid)
+			pidArgs[i] = strconv.FormatInt(int64(pid), 10)
 		}
 		termCmd := "kill -TERM " + strings.Join(pidArgs, " ") + " 2>/dev/null; true"
 		if _, err := adbClient.ShellV2(ctx, sctx.DeviceSerial, termCmd, adb.ShellOptions{}); err != nil {
@@ -392,7 +396,7 @@ func (e *DefaultStepExecutor) builtinStopProcess(ctx context.Context, sctx StepC
 		if checkErr == nil && len(stillAlive) > 0 {
 			killArgs := make([]string, len(stillAlive))
 			for i, pid := range stillAlive {
-				killArgs[i] = strconv.Itoa(pid)
+				killArgs[i] = strconv.FormatInt(int64(pid), 10)
 			}
 			killCmd := "kill -KILL " + strings.Join(killArgs, " ") + " 2>/dev/null; true"
 			if _, err := adbClient.ShellV2(ctx, sctx.DeviceSerial, killCmd, adb.ShellOptions{}); err != nil {
@@ -611,7 +615,7 @@ func applyStructuredResultFooter(sr *StepResult, stdout string) {
 	}
 }
 
-func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, pattern string) ([]int, []string, error) {
+func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, pattern string) ([]int32, []string, error) {
 	sh, err := adbClient.ShellV2(ctx, serial, "ps -A -o PID,ARGS 2>/dev/null || ps -A 2>/dev/null || ps", adb.ShellOptions{})
 	if err != nil {
 		return nil, nil, err
@@ -619,7 +623,7 @@ func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, 
 	if sh.ExitCode != 0 && len(sh.Stdout) == 0 {
 		return nil, nil, fmt.Errorf("engine: ps exited with %d: %s", sh.ExitCode, strings.TrimSpace(string(sh.Stderr)))
 	}
-	var pids []int
+	var pids []int32
 	var matchedLines []string
 	for _, rawLine := range strings.Split(strings.ReplaceAll(string(sh.Stdout), "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -634,15 +638,15 @@ func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, 
 		if len(fields) < 2 {
 			continue
 		}
-		// Handle both `PID ARGS...` and `USER PID ...` layouts.
-		pid, err := strconv.Atoi(fields[0])
+		// Handle both `PID ARGS...` and `USER PID ...` layouts with explicit 32-bit range check.
+		pid, err := strconv.ParseInt(fields[0], 10, 32)
 		if err != nil || pid <= 0 {
-			pid, err = strconv.Atoi(fields[1])
+			pid, err = strconv.ParseInt(fields[1], 10, 32)
 			if err != nil || pid <= 0 {
 				continue
 			}
 		}
-		pids = append(pids, pid)
+		pids = append(pids, int32(pid))
 		matchedLines = append(matchedLines, line)
 	}
 	return pids, matchedLines, nil
@@ -716,8 +720,8 @@ func intParam(params map[string]any, key string, fallback int) int {
 	case int64:
 		return int(n)
 	case string:
-		if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
-			return parsed
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 32); err == nil {
+			return int(parsed)
 		}
 	}
 	return fallback

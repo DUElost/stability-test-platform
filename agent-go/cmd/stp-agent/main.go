@@ -261,7 +261,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		PrivVersion:       cfg.PrivVersion,
 		Capabilities:      append([]string(nil), DefaultCapabilities...),
 		InstalledPackages: installedPkgs,
-		FlashKLaneLimit:   uint32(cfg.FlashKLaneLimit),
+		FlashKLaneLimit:   clampIntToUint32(cfg.FlashKLaneLimit),
 		VbusSlotCount:     cfg.VBUSSlotCount,
 		ReportedAtUnixMs:  time.Now().UnixMilli(),
 	}

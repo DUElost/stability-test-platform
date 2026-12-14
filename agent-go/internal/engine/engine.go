@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -175,7 +176,14 @@ func (m *Manager) FlashLanes() *FlashLanePool {
 func (m *Manager) ActiveJobCount() uint32 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return uint32(len(m.activeJobs))
+	n := len(m.activeJobs)
+	if n <= 0 {
+		return 0
+	}
+	if n > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(n)
 }
 
 // Shutdown signals all active jobs to wind down and blocks until every running
