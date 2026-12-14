@@ -113,3 +113,8 @@ deliverables/
 
 # Harness 探针本地 stderr 证据（操作者判读用，非仓库内容，勿入库）
 .probe-evidence/
+
+# V2 Go Agent 本地编译与覆盖率产物
+agent-go/bin/
+agent-go/*.cover
+agent-go/coverage.out
