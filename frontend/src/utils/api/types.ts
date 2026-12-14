@@ -504,6 +504,9 @@ export interface Device {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -696,6 +699,9 @@ export interface DeviceListItem {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -3401,6 +3407,11 @@ export interface DeviceMatrixItem {
   finishing_trigger?: 'natural_end' | 'manual_abort' | 'manual_exit' | string | null;
   /** 单 Job 护盾截止（ISO）；纯采集 teardown 恒为 null。 */
   finishing_deadline_at?: string | null;
+  /** #4468 / ADR-0079 D4：Job 运行期最低电量及设备 USB 供电档位 */
+  min_battery_level?: number | null;
+  min_battery_at?: string | null;
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
 }
 
 export interface PlanRunDevicesPayload {

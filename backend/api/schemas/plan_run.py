@@ -386,6 +386,11 @@ class DeviceMatrixItem(BaseModel):
     finishing_kind: Optional[str] = None
     finishing_trigger: Optional[str] = None
     finishing_deadline_at: Optional[str] = None
+    # #4468 / ADR-0079 D4：平台底座环境遥测（运行期最低电量与 USB 供电档位；Minimap 严禁携带）
+    min_battery_level: Optional[int] = None
+    min_battery_at: Optional[str] = None
+    usb_current_max_ma: Optional[int] = None
+    usb_power_type: Optional[str] = None
 
 
 class PlanRunDevicesOut(BaseModel):
