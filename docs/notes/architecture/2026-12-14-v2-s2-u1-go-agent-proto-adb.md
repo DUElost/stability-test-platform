@@ -39,4 +39,4 @@ Related ADRs: [ADR-0075](../../adr/ADR-0075-v2-go-agent-and-privilege-runtime.md
 ## Revisit
 
 - 后续 `V2-S2-U2`（NATS JetStream + KV 遥测 + `os/exec` 托管层 + SeaweedFS 预签名流式传输）、`V2-S2-U3`（原生六阶段状态机与落盘终态 Outbox）和 `V2-S2-U4`（Go `stp-agent-priv` + Pull 原子自更新）将直接构建在本次 `internal/proto/v2` 与 `internal/adb` 之上；
-- 当 `8.31` 与实机测试矩阵执行 ADR-0075 D6 阶段 1 验证时，若发现特定 OEM `adbd` 对 `shell,v2` `CloseStdin` 或 `STA2` 存在方言差异，在此包内以真机抓包回归补齐。
+- 当 `8.31` 与实机测试矩阵执行 ADR-0075 D6 阶段 1 验证时，重点核验 OEM `adbd` 方言边界：① 旧版/定制 `adbd` 对 `shell,v2` 与 `CloseStdin` 的兼容行为；② `sync` `LIST` 32-bit 大小上限（>4 GiB 文件按需扩展 `LIS2`/`Stat64`）；③ 未烧号重复占位串号设备下 `host:transport-id:<id>` 定向路由。

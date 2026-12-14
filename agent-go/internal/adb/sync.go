@@ -150,33 +150,41 @@ func (c *Client) Stat(ctx context.Context, serial, remotePath string) (FileStat,
 	if err := writeSyncRequest(conn, "STAT", []byte(remotePath)); err != nil {
 		return FileStat{}, wrapIOError(ctx, err)
 	}
-	var resp [16]byte
-	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+	var idBuf [4]byte
+	if _, err := io.ReadFull(conn, idBuf[:]); err != nil {
 		return FileStat{}, wrapIOError(ctx, err)
 	}
-	if string(resp[:4]) != "STAT" {
+	switch string(idBuf[:]) {
+	case "STAT":
+		var body [12]byte
+		if _, err := io.ReadFull(conn, body[:]); err != nil {
+			return FileStat{}, wrapIOError(ctx, err)
+		}
+		writeSyncQuit(conn)
+		mode := binary.LittleEndian.Uint32(body[0:4])
+		size := binary.LittleEndian.Uint32(body[4:8])
+		mtime := binary.LittleEndian.Uint32(body[8:12])
+		if mode == 0 && size == 0 && mtime == 0 {
+			return FileStat{}, os.ErrNotExist
+		}
+		return FileStat{
+			Mode:    mode,
+			Size:    uint64(size),
+			ModTime: time.Unix(int64(mtime), 0).UTC(),
+		}, nil
+	case "FAIL":
+		return FileStat{}, wrapIOError(ctx, readSyncFail(conn, "STAT"))
+	default:
 		return FileStat{}, &ProtocolError{
 			Service: "sync:STAT",
-			Message: fmt.Sprintf("unexpected response id %q", string(resp[:4])),
+			Message: fmt.Sprintf("unexpected response id %q", string(idBuf[:])),
 		}
 	}
-	writeSyncQuit(conn)
-
-	mode := binary.LittleEndian.Uint32(resp[4:8])
-	size := binary.LittleEndian.Uint32(resp[8:12])
-	mtime := binary.LittleEndian.Uint32(resp[12:16])
-	if mode == 0 && size == 0 && mtime == 0 {
-		return FileStat{}, os.ErrNotExist
-	}
-	return FileStat{
-		Mode:    mode,
-		Size:    uint64(size),
-		ModTime: time.Unix(int64(mtime), 0).UTC(),
-	}, nil
 }
 
 // Stat64 queries remote file metadata via ADB sync STA2 (64-bit size/mtime),
-// falling back automatically to v1 Stat when the target adbd does not support STA2.
+// falling back automatically to v1 Stat when the target adbd does not support STA2
+// (whether adbd closes the socket or replies FAIL and keeps the sync session open).
 func (c *Client) Stat64(ctx context.Context, serial, remotePath string) (FileStat, error) {
 	if err := validateSyncPath(remotePath); err != nil {
 		return FileStat{}, err
@@ -192,32 +200,56 @@ func (c *Client) Stat64(ctx context.Context, serial, remotePath string) (FileSta
 		return FileStat{}, wrapIOError(ctx, err)
 	}
 
-	var resp [72]byte
-	_, err = io.ReadFull(conn, resp[:])
-	unbind()
-	if err == nil && string(resp[:4]) == "STA2" {
-		writeSyncQuit(conn)
-		_ = conn.Close()
-		errno := binary.LittleEndian.Uint32(resp[4:8])
-		if errno != 0 {
-			// POSIX ENOENT = 2 on Linux/Android.
-			if errno == 2 {
-				return FileStat{}, os.ErrNotExist
+	var idBuf [4]byte
+	_, err = io.ReadFull(conn, idBuf[:])
+	if err == nil && string(idBuf[:]) == "STA2" {
+		var body [68]byte
+		_, err = io.ReadFull(conn, body[:])
+		unbind()
+		if err == nil {
+			writeSyncQuit(conn)
+			_ = conn.Close()
+			errno := binary.LittleEndian.Uint32(body[0:4])
+			if errno != 0 {
+				// POSIX ENOENT = 2 on Linux/Android.
+				if errno == 2 {
+					return FileStat{}, os.ErrNotExist
+				}
+				return FileStat{}, &ProtocolError{
+					Service: "sync:STA2",
+					Message: fmt.Sprintf("remote stat errno=%d", errno),
+				}
 			}
-			return FileStat{}, &ProtocolError{
-				Service: "sync:STA2",
-				Message: fmt.Sprintf("remote stat errno=%d", errno),
-			}
+			mode := binary.LittleEndian.Uint32(body[20:24])
+			size := binary.LittleEndian.Uint64(body[36:44])
+			mtime := int64(binary.LittleEndian.Uint64(body[52:60]))
+			return FileStat{
+				Mode:    mode,
+				Size:    size,
+				ModTime: time.Unix(mtime, 0).UTC(),
+			}, nil
 		}
-		mode := binary.LittleEndian.Uint32(resp[24:28])
-		size := binary.LittleEndian.Uint64(resp[40:48])
-		mtime := int64(binary.LittleEndian.Uint64(resp[56:64]))
-		return FileStat{
-			Mode:    mode,
-			Size:    size,
-			ModTime: time.Unix(mtime, 0).UTC(),
-		}, nil
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return FileStat{}, ctx.Err()
+		}
+		return c.Stat(ctx, serial, remotePath)
 	}
+	if err == nil && string(idBuf[:]) == "FAIL" {
+		// Consume the FAIL payload immediately instead of waiting for 72 bytes on a keep-alive sync socket.
+		failErr := readSyncFail(conn, "STA2")
+		writeSyncQuit(conn)
+		unbind()
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return FileStat{}, ctx.Err()
+		}
+		if errors.Is(failErr, os.ErrNotExist) {
+			return FileStat{}, os.ErrNotExist
+		}
+		return c.Stat(ctx, serial, remotePath)
+	}
+	unbind()
 	_ = conn.Close()
 	if ctx.Err() != nil {
 		return FileStat{}, ctx.Err()
@@ -413,7 +445,7 @@ func (c *Client) Push(
 	defer conn.Close()
 	defer unbind()
 
-	posixMode := (uint32(mode) & 0o7777) | 0o100000 // S_IFREG
+	posixMode := fileModeToPOSIX(mode) | 0o100000 // S_IFREG
 	spec := fmt.Sprintf("%s,%d", remotePath, posixMode)
 	if err := writeSyncRequest(conn, "SEND", []byte(spec)); err != nil {
 		return PushResult{}, wrapIOError(ctx, err)
@@ -472,4 +504,20 @@ func (c *Client) Push(
 			Message: fmt.Sprintf("unexpected status id %q", string(statusID[:])),
 		}
 	}
+}
+
+func fileModeToPOSIX(mode fs.FileMode) uint32 {
+	out := uint32(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		out |= 0o4000
+	}
+	if mode&fs.ModeSetgid != 0 {
+		out |= 0o2000
+	}
+	if mode&fs.ModeSticky != 0 {
+		out |= 0o1000
+	}
+	// Also preserve callers passing raw POSIX special bits directly (e.g., 0o4755).
+	out |= uint32(mode) & 0o7000
+	return out
 }

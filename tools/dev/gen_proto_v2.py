@@ -716,10 +716,36 @@ _GO_ENUM_CONST_RE = re.compile(
 )
 
 
-def _parse_go_pb_tag(tag: str) -> tuple[int, bool, str, bool] | None:
+def _expected_go_wire_kind(field: ProtoField, schema: ProtoSchema) -> str:
+    wire_map = {
+        "int32": "varint",
+        "int64": "varint",
+        "uint32": "varint",
+        "uint64": "varint",
+        "bool": "varint",
+        "sint32": "zigzag32",
+        "sint64": "zigzag64",
+        "fixed32": "fixed32",
+        "sfixed32": "fixed32",
+        "float": "fixed32",
+        "fixed64": "fixed64",
+        "sfixed64": "fixed64",
+        "double": "fixed64",
+        "string": "bytes",
+        "bytes": "bytes",
+    }
+    if field.proto_type in wire_map:
+        return wire_map[field.proto_type]
+    if field.proto_type in schema.enums:
+        return "varint"
+    return "bytes"
+
+
+def _parse_go_pb_tag(tag: str) -> tuple[str, int, bool, str, bool] | None:
     parts = tag.split(",")
     if len(parts) < 4:
         return None
+    wire_kind = parts[0]
     try:
         number = int(parts[1])
     except ValueError:
@@ -734,7 +760,7 @@ def _parse_go_pb_tag(tag: str) -> tuple[int, bool, str, bool] | None:
             is_oneof = True
     if not proto_name:
         return None
-    return number, repeated, proto_name, is_oneof
+    return wire_kind, number, repeated, proto_name, is_oneof
 
 
 def check_go_pb_surface(go_text: str, schema: ProtoSchema) -> list[str]:
@@ -773,7 +799,7 @@ def check_go_pb_surface(go_text: str, schema: ProtoSchema) -> list[str]:
             continue
 
         # 收集主 struct 以及属于该消息的 oneof wrapper struct（type <Msg>_<Branch> struct）中的全部 protobuf 字段
-        found: dict[str, tuple[int, bool, str, bool]] = {}
+        found: dict[str, tuple[str, int, bool, str, bool]] = {}
         candidate_bodies: list[tuple[bool, str]] = [(False, structs[mname])]
         wrapper_prefix = f"{mname}_"
         for sname, sbody in structs.items():
@@ -789,10 +815,10 @@ def check_go_pb_surface(go_text: str, schema: ProtoSchema) -> list[str]:
                 parsed = _parse_go_pb_tag(fm.group(3))
                 if parsed is None:
                     continue
-                num, rep, pname, is_oneof = parsed
+                wire_kind, num, rep, pname, is_oneof = parsed
                 if is_wrapper and not is_oneof:
                     continue
-                found[pname] = (num, rep, go_type, is_oneof)
+                found[pname] = (wire_kind, num, rep, go_type, is_oneof)
 
         if set(found) != set(fields):
             issues.append(
@@ -804,14 +830,21 @@ def check_go_pb_surface(go_text: str, schema: ProtoSchema) -> list[str]:
         for fname, fld in sorted(fields.items()):
             if fname not in found:
                 continue
-            act_num, act_rep, act_type, act_oneof = found[fname]
+            act_wire, act_num, act_rep, act_type, act_oneof = found[fname]
+            exp_wire = _expected_go_wire_kind(fld, schema)
             exp_type = _expected_go_type(fld, schema)
             exp_oneof = fld.oneof is not None
-            if (act_num, act_rep, act_type, act_oneof) != (fld.number, fld.repeated, exp_type, exp_oneof):
+            if (act_wire, act_num, act_rep, act_type, act_oneof) != (
+                exp_wire,
+                fld.number,
+                fld.repeated,
+                exp_type,
+                exp_oneof,
+            ):
                 issues.append(
                     f"agent_v2.pb.go 字段 {mname}.{fname} 漂移："
-                    f"actual=(num={act_num}, rep={act_rep}, type={act_type!r}, oneof={act_oneof}) != "
-                    f"expected=(num={fld.number}, rep={fld.repeated}, type={exp_type!r}, oneof={exp_oneof})"
+                    f"actual=(wire={act_wire!r}, num={act_num}, rep={act_rep}, type={act_type!r}, oneof={act_oneof}) != "
+                    f"expected=(wire={exp_wire!r}, num={fld.number}, rep={fld.repeated}, type={exp_type!r}, oneof={exp_oneof})"
                 )
 
     return issues
@@ -924,29 +957,41 @@ def _render_manifest(
     return "\n".join(lines) + "\n"
 
 
-def _render_init() -> str:
+def _render_init(*, include_go_sha: bool = True) -> str:
+    imports = []
+    exports = []
+    if include_go_sha:
+        imports.append("    GO_PB_SHA256,")
+        exports.append('    "GO_PB_SHA256",')
+    imports.extend(
+        [
+            "    PB2_SHA256,",
+            "    PYI_SHA256,",
+            "    SOURCE_PROTO_PACKAGE,",
+            "    SOURCE_PROTO_PATH,",
+            "    SOURCE_PROTO_SHA256,",
+        ]
+    )
+    exports.extend(
+        [
+            '    "PB2_SHA256",',
+            '    "PYI_SHA256",',
+            '    "SOURCE_PROTO_PACKAGE",',
+            '    "SOURCE_PROTO_PATH",',
+            '    "SOURCE_PROTO_SHA256",',
+            '    "agent_v2_pb2",',
+        ]
+    )
     return (
         '"""V2 跨语言 Protobuf 契约 Python 绑定（ADR-0075 D5，由 contracts/proto/agent_v2.proto 生成）。"""\n'
         "\n"
         "from backend.core.proto_v2 import agent_v2_pb2\n"
         "from backend.core.proto_v2._manifest import (\n"
-        "    GO_PB_SHA256,\n"
-        "    PB2_SHA256,\n"
-        "    PYI_SHA256,\n"
-        "    SOURCE_PROTO_PACKAGE,\n"
-        "    SOURCE_PROTO_PATH,\n"
-        "    SOURCE_PROTO_SHA256,\n"
-        ")\n"
-        "\n"
+        + "\n".join(imports)
+        + "\n)\n\n"
         "__all__ = [\n"
-        '    "GO_PB_SHA256",\n'
-        '    "PB2_SHA256",\n'
-        '    "PYI_SHA256",\n'
-        '    "SOURCE_PROTO_PACKAGE",\n'
-        '    "SOURCE_PROTO_PATH",\n'
-        '    "SOURCE_PROTO_SHA256",\n'
-        '    "agent_v2_pb2",\n'
-        "]\n"
+        + "\n".join(exports)
+        + "\n]\n"
     )
 
 
@@ -1013,7 +1058,7 @@ def generate(protoc_python: str | None = None, *, include_go: bool = True) -> in
         _render_manifest(proto_sha, pb2_sha, pyi_sha, schema.package, go_pb_sha=go_pb_sha),
         encoding="utf-8",
     )
-    INIT_FILE.write_text(_render_init(), encoding="utf-8")
+    INIT_FILE.write_text(_render_init(include_go_sha=bool(go_pb_sha)), encoding="utf-8")
     go_note = f", go={GO_PB_FILE.relative_to(REPO_ROOT)}" if include_go else ""
     print(
         f"[OK] 已生成 {PY_OUT_DIR.relative_to(REPO_ROOT)}{go_note} "

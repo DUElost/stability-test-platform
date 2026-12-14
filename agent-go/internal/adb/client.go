@@ -157,7 +157,13 @@ func ParseDevicesPayload(payload string) []DeviceInfo {
 		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Serial < out[j].Serial
+		if out[i].Serial != out[j].Serial {
+			return out[i].Serial < out[j].Serial
+		}
+		if out[i].TransportID != out[j].TransportID {
+			return out[i].TransportID < out[j].TransportID
+		}
+		return out[i].USB < out[j].USB
 	})
 	return out
 }
@@ -344,11 +350,11 @@ func (c *Client) emitTrack(ctx context.Context, ch chan<- TrackEvent, ev TrackEv
 func diffDevices(prev map[string]DeviceInfo, current []DeviceInfo) TrackEvent {
 	curMap := sliceToMap(current)
 	ev := TrackEvent{Snapshot: current}
-	for _, d := range current {
-		old, existed := prev[d.Serial]
+	for key, d := range curMap {
+		old, existed := prev[key]
 		if !existed {
 			ev.Added = append(ev.Added, d)
-		} else if old.State != d.State {
+		} else if old.State != d.State || old.USB != d.USB || old.TransportID != d.TransportID {
 			ev.Changed = append(ev.Changed, DeviceStateChange{
 				Serial:   d.Serial,
 				Previous: old.State,
@@ -357,21 +363,57 @@ func diffDevices(prev map[string]DeviceInfo, current []DeviceInfo) TrackEvent {
 			})
 		}
 	}
-	for serial, old := range prev {
-		if _, ok := curMap[serial]; !ok {
+	for key, old := range prev {
+		if _, ok := curMap[key]; !ok {
 			ev.Removed = append(ev.Removed, old)
 		}
 	}
-	sort.Slice(ev.Removed, func(i, j int) bool {
-		return ev.Removed[i].Serial < ev.Removed[j].Serial
+	sortDeviceInfos(ev.Added)
+	sortDeviceInfos(ev.Removed)
+	sort.Slice(ev.Changed, func(i, j int) bool {
+		if ev.Changed[i].Serial != ev.Changed[j].Serial {
+			return ev.Changed[i].Serial < ev.Changed[j].Serial
+		}
+		return ev.Changed[i].Device.TransportID < ev.Changed[j].Device.TransportID
 	})
 	return ev
 }
 
+func sortDeviceInfos(items []DeviceInfo) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Serial != items[j].Serial {
+			return items[i].Serial < items[j].Serial
+		}
+		if items[i].TransportID != items[j].TransportID {
+			return items[i].TransportID < items[j].TransportID
+		}
+		return items[i].USB < items[j].USB
+	})
+}
+
 func sliceToMap(items []DeviceInfo) map[string]DeviceInfo {
-	m := make(map[string]DeviceInfo, len(items))
+	counts := make(map[string]int, len(items))
 	for _, d := range items {
-		m[d.Serial] = d
+		counts[d.Serial]++
+	}
+	m := make(map[string]DeviceInfo, len(items))
+	seen := make(map[string]int, len(items))
+	for _, d := range items {
+		key := d.Serial
+		if counts[d.Serial] > 1 {
+			// Disambiguate duplicate placeholder serials (#3513) by transport_id / usb / ordinal.
+			switch {
+			case d.TransportID != "":
+				key = d.Serial + "\x00tid:" + d.TransportID
+			case d.USB != "":
+				key = d.Serial + "\x00usb:" + d.USB
+			default:
+				idx := seen[d.Serial]
+				seen[d.Serial] = idx + 1
+				key = fmt.Sprintf("%s\x00idx:%d", d.Serial, idx)
+			}
+		}
+		m[key] = d
 	}
 	return m
 }
@@ -381,9 +423,7 @@ func mapToSortedSlice(m map[string]DeviceInfo) []DeviceInfo {
 	for _, d := range m {
 		out = append(out, d)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Serial < out[j].Serial
-	})
+	sortDeviceInfos(out)
 	return out
 }
 

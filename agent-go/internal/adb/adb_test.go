@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ type fakeADBServer struct {
 	devicesPayload    string
 	supportTrackLong  bool
 	supportStatV2     bool
+	statV2FailKeep    bool // if true, reply FAIL("unknown command") to STA2 and keep TCP open
+	statV1FailKeep    bool // if true, reply FAIL("permission denied") to STAT and keep TCP open
 	trackFrames       []string
 	trackDropAfter    int // if >0, close track stream after N frames to test reconnect
 	trackConnCount    int
@@ -288,8 +291,13 @@ func (s *fakeADBServer) handleSync(conn net.Conn) {
 		switch id {
 		case "STAT":
 			s.mu.Lock()
+			failKeep := s.statV1FailKeep
 			f, ok := s.files[string(arg)]
 			s.mu.Unlock()
+			if failKeep {
+				writeFakeSyncFail(conn, "permission denied")
+				continue // keep sync session open like real adbd
+			}
 			var resp [16]byte
 			copy(resp[:4], "STAT")
 			if ok {
@@ -302,8 +310,13 @@ func (s *fakeADBServer) handleSync(conn net.Conn) {
 		case "STA2":
 			s.mu.Lock()
 			allowV2 := s.supportStatV2
+			failKeep := s.statV2FailKeep
 			f, ok := s.files[string(arg)]
 			s.mu.Unlock()
+			if failKeep {
+				writeFakeSyncFail(conn, "unknown command")
+				continue // keep sync session open to verify Stat64 doesn't hang waiting for 72B
+			}
 			if !allowV2 {
 				return // emulate legacy adbd closing sync socket on unknown STA2
 			}
@@ -440,6 +453,24 @@ func TestResolveServerAddr(t *testing.T) {
 
 	if _, err := ResolveServerAddr("localfilesystem:/tmp/adb.sock"); err == nil {
 		t.Fatalf("expected error for unsupported non-tcp socket")
+	}
+
+	// N1: strict host:port and 1-65535 validation for tcp: and bare addresses.
+	for _, bad := range []string{
+		"tcp:bad:host:port",
+		"tcp::",
+		"tcp::5037",
+		"tcp:127.0.0.1:99999",
+		"tcp:127.0.0.1:0",
+		"127.0.0.1:70000",
+		":5037",
+	} {
+		if got, err := ResolveServerAddr(bad); err == nil {
+			t.Fatalf("ResolveServerAddr(%q) = %q, expected error", bad, got)
+		}
+	}
+	if got, err := ResolveServerAddr("tcp:[::1]:5037"); err != nil || got != "[::1]:5037" {
+		t.Fatalf("ResolveServerAddr IPv6 = (%q, %v), want [::1]:5037", got, err)
 	}
 }
 
@@ -721,5 +752,213 @@ func TestCLIExecPinsADBServerSocket(t *testing.T) {
 	want := "SOCK=tcp:127.0.0.1:5099 ARGS=-s SER99 install-multiple a.apk b.apk\n"
 	if string(res.Stdout) != want || res.ExitCode != 0 {
 		t.Fatalf("CLIExec = (%q, exit=%d), want %q", string(res.Stdout), res.ExitCode, want)
+	}
+}
+
+func TestCLIExecContextTimeoutGrandchildAndNonZeroExit(t *testing.T) {
+	client, err := NewClient("127.0.0.1:5099")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// R1a: Single binary killed by ctx timeout must return context.DeadlineExceeded (never nil).
+	client.ADBBinary = "/bin/sleep"
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel1()
+	t0 := time.Now()
+	_, err = client.CLIExec(ctx1, "", "10")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CLIExec(sleep 10) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("CLIExec(sleep 10) took %v, expected prompt cancellation", elapsed)
+	}
+
+	// R1b: Script spawning a background grandchild inheriting stdout/stderr must be
+	// terminated via process-group kill without hanging for the grandchild's 10s sleep.
+	gcScript := filepath.Join(t.TempDir(), "grandchild.sh")
+	if err := os.WriteFile(gcScript, []byte("#!/bin/sh\nsleep 10 &\nwait\n"), 0o755); err != nil {
+		t.Fatalf("write grandchild script: %v", err)
+	}
+	client.ADBBinary = gcScript
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel2()
+	t1 := time.Now()
+	_, err = client.CLIExec(ctx2, "")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CLIExec(grandchild) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 2*time.Second {
+		t.Fatalf("CLIExec(grandchild) hung for %v (process group not cleaned up)", elapsed)
+	}
+
+	// R1c: Normal non-zero exit with concurrent stdout+stderr must return ExitCode and nil err (race-free).
+	exitScript := filepath.Join(t.TempDir(), "nonzero.sh")
+	if err := os.WriteFile(exitScript, []byte("#!/bin/sh\necho out_line\necho err_line >&2\nexit 7\n"), 0o755); err != nil {
+		t.Fatalf("write nonzero script: %v", err)
+	}
+	client.ADBBinary = exitScript
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel3()
+	res, err := client.CLIExec(ctx3, "")
+	if err != nil || res.ExitCode != 7 || string(res.Stdout) != "out_line\n" || string(res.Stderr) != "err_line\n" {
+		t.Fatalf("CLIExec(nonzero) = (%+v, %v), want exit=7 nil err", res, err)
+	}
+}
+
+func TestShellV2BlockingStdinDoesNotDeadlock(t *testing.T) {
+	srv := newFakeADBServer(t)
+	srv.shellHandlers["fast_exit"] = func(conn net.Conn, _ []byte) {
+		_ = writeShellV2Packet(conn, shellV2IDStdout, []byte("done\n"))
+		_ = writeShellV2Packet(conn, shellV2IDExit, []byte{1})
+	}
+	srv.shellHandlers["hang_with_stdin"] = func(conn net.Conn, _ []byte) {
+		time.Sleep(5 * time.Second)
+	}
+
+	client, _ := NewClient(srv.Addr())
+
+	// R2a: Remote exits immediately while Stdin is an open blocking io.Pipe.
+	pr1, pw1 := io.Pipe()
+	defer pw1.Close()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel1()
+	t0 := time.Now()
+	res, err := client.ShellV2(ctx1, "SER01", "fast_exit", ShellOptions{Stdin: pr1})
+	if err != nil || res.ExitCode != 1 || string(res.Stdout) != "done\n" {
+		t.Fatalf("ShellV2(fast_exit + blocking stdin) = (%+v, %v), want exit=1", res, err)
+	}
+	if elapsed := time.Since(t0); elapsed > 400*time.Millisecond {
+		t.Fatalf("ShellV2(fast_exit + blocking stdin) took %v, expected prompt return", elapsed)
+	}
+
+	// R2b: Remote hangs while Stdin is blocked; ctx timeout must return promptly.
+	pr2, pw2 := io.Pipe()
+	defer pw2.Close()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel2()
+	t1 := time.Now()
+	_, err = client.ShellV2(ctx2, "SER01", "hang_with_stdin", ShellOptions{Stdin: pr2})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ShellV2(hang + blocking stdin) err = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 400*time.Millisecond {
+		t.Fatalf("ShellV2(hang + blocking stdin) blocked for %v", elapsed)
+	}
+}
+
+func TestShellV2MidFrameTruncationReturnsErrShellProtocolTruncated(t *testing.T) {
+	srv := newFakeADBServer(t)
+	srv.shellHandlers["mid_hdr_cut"] = func(conn net.Conn, _ []byte) {
+		// Write only 2 bytes of a 5-byte shell,v2 frame header then close.
+		_, _ = conn.Write([]byte{shellV2IDStdout, 0x05})
+	}
+	srv.shellHandlers["mid_payload_cut"] = func(conn net.Conn, _ []byte) {
+		// Declare 100-byte STDOUT payload, write only 12 bytes then close.
+		var hdr [5]byte
+		hdr[0] = shellV2IDStdout
+		binary.LittleEndian.PutUint32(hdr[1:5], 100)
+		_, _ = conn.Write(hdr[:])
+		_, _ = conn.Write([]byte("partial-data"))
+	}
+
+	client, _ := NewClient(srv.Addr())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// R4: Both mid-header and mid-payload EOF must classify as ErrShellProtocolTruncated.
+	for _, cmd := range []string{"mid_hdr_cut", "mid_payload_cut"} {
+		if _, err := client.ShellV2(ctx, "SER01", cmd, ShellOptions{}); !errors.Is(err, ErrShellProtocolTruncated) {
+			t.Fatalf("ShellV2(%s) err = %v, want errors.Is(_, ErrShellProtocolTruncated)", cmd, err)
+		}
+	}
+}
+
+func TestSyncStatAndStat64FailOnKeepAliveAndSpecialPushBits(t *testing.T) {
+	srv := newFakeADBServer(t)
+	modTime := time.Unix(1_796_860_800, 0).UTC()
+	payload := []byte("hello-stat64-fallback")
+	srv.files["/data/local/tmp/sample"] = fakeRemoteFile{
+		mode:    0o100644,
+		mtime:   modTime,
+		content: payload,
+	}
+
+	client, _ := NewClient(srv.Addr())
+
+	// R3a: STA2 replies FAIL("unknown command") and keeps TCP open -> Stat64 must immediately fall back to STAT.
+	srv.mu.Lock()
+	srv.statV2FailKeep = true
+	srv.mu.Unlock()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel1()
+	t0 := time.Now()
+	st, err := client.Stat64(ctx1, "SER01", "/data/local/tmp/sample")
+	if err != nil || st.Size != uint64(len(payload)) {
+		t.Fatalf("Stat64(FAIL keep-alive) = (%+v, %v), want size=%d", st, err, len(payload))
+	}
+	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
+		t.Fatalf("Stat64(FAIL keep-alive) took %v, expected immediate fallback", elapsed)
+	}
+
+	// R3b: STAT replies FAIL("permission denied") and keeps TCP open -> Stat must immediately return ProtocolError.
+	srv.mu.Lock()
+	srv.statV1FailKeep = true
+	srv.mu.Unlock()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	t1 := time.Now()
+	_, err = client.Stat(ctx2, "SER01", "/data/local/tmp/sample")
+	var protoErr *ProtocolError
+	if !errors.As(err, &protoErr) || !strings.Contains(protoErr.Message, "permission denied") {
+		t.Fatalf("Stat(FAIL keep-alive) err = %v, want ProtocolError(permission denied)", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 200*time.Millisecond {
+		t.Fatalf("Stat(FAIL keep-alive) took %v, expected immediate FAIL return", elapsed)
+	}
+
+	// N3: Push preserves Go fs.ModeSetuid / fs.ModeSetgid / fs.ModeSticky into POSIX mode bits.
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel3()
+	_, err = client.Push(
+		ctx3,
+		"SER01",
+		"/data/local/tmp/suid_tool",
+		0o755|fs.ModeSetuid|fs.ModeSticky,
+		modTime,
+		bytes.NewReader(payload),
+	)
+	if err != nil {
+		t.Fatalf("Push(special bits): %v", err)
+	}
+	srv.mu.Lock()
+	gotMode := srv.pushed["/data/local/tmp/suid_tool"].mode
+	srv.mu.Unlock()
+	if gotMode != 0o105755 {
+		t.Fatalf("pushed POSIX mode = %#o, want 0105755", gotMode)
+	}
+}
+
+func TestDiffDevicesDuplicatePlaceholderSerialsAndUSBChange(t *testing.T) {
+	// N3: Two unburned devices sharing placeholder serial must both be preserved (not overwrite each other).
+	snap1 := ParseDevicesPayload(strings.Join([]string{
+		"0123456789ABCDEF device usb:1-2.1 transport_id:7",
+		"0123456789ABCDEF device usb:1-2.2 transport_id:8",
+		"UNIQUE_SER       device usb:1-3.1 transport_id:9",
+	}, "\n"))
+	ev1 := diffDevices(map[string]DeviceInfo{}, snap1)
+	if len(ev1.Added) != 3 {
+		t.Fatalf("ev1.Added = %+v, want 3 distinct devices", ev1.Added)
+	}
+
+	// Moving UNIQUE_SER to a new USB port / transport_id must emit a Changed event.
+	snap2 := ParseDevicesPayload(strings.Join([]string{
+		"0123456789ABCDEF device usb:1-2.1 transport_id:7",
+		"0123456789ABCDEF device usb:1-2.2 transport_id:8",
+		"UNIQUE_SER       device usb:1-4.2 transport_id:15",
+	}, "\n"))
+	ev2 := diffDevices(sliceToMap(snap1), snap2)
+	if len(ev2.Added) != 0 || len(ev2.Removed) != 0 || len(ev2.Changed) != 1 || ev2.Changed[0].Device.USB != "1-4.2" {
+		t.Fatalf("ev2 = %+v, want single USB/TransportID change for UNIQUE_SER", ev2)
 	}
 }

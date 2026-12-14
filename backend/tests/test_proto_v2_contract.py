@@ -31,6 +31,7 @@ from tools.dev.gen_proto_v2 import (
     PYI_FILE,
     REPO_ROOT,
     _has_protobuf_v5_runtime,
+    _render_init,
     _render_manifest,
     check_drift,
     sha256_bytes,
@@ -144,6 +145,18 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
     )
     assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_go_struct)
 
+    # 4b) N2: 仅篡改 agent_v2.pb.go protobuf tag 首段 wire 编码名（varint -> fixed32）也必须被拦下
+    errs_go_wire = _run_case(
+        orig_proto,
+        pyi_bytes.decode("utf-8"),
+        go_text=go_bytes.decode("utf-8").replace(
+            'protobuf:"varint,10,opt,name=effective_duration_seconds',
+            'protobuf:"fixed32,10,opt,name=effective_duration_seconds',
+            1,
+        ),
+    )
+    assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_go_wire)
+
     # 5) 枚举编号变异：DISARM_RESULT_READBACK_FAILED 4 -> 40
     errs_enum = _run_case(
         orig_proto.replace(
@@ -154,6 +167,10 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
     )
     assert any("agent_v2_pb2.py" in e and "DisarmResultStatus" in e for e in errs_enum)
     assert any("agent_v2.pb.go" in e and "DisarmResultStatus" in e for e in errs_enum)
+
+    # N2: 无 Go 绑定模式渲染 __init__.py 不得导入缺失的 GO_PB_SHA256
+    assert "GO_PB_SHA256" not in _render_init(include_go_sha=False)
+    assert "GO_PB_SHA256" in _render_init(include_go_sha=True)
 
 
 def test_disarm_enum_and_adr0073_align_with_device_return_contract():

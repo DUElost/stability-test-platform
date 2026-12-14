@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 const (
@@ -40,6 +41,9 @@ type ShellResult struct {
 // ShellOptions configures ShellV2 / ShellV2Stream execution.
 type ShellOptions struct {
 	// Stdin, if non-nil, is streamed via shell,v2 stdin packets before closing stdin.
+	// If the remote command exits early or ctx cancels while Stdin is blocked in Read,
+	// ShellV2Stream closes the transport and returns immediately without waiting for
+	// Stdin; callers should close pipe-backed Stdin readers when finished.
 	Stdin io.Reader
 	// MaxOutputBytes caps combined stdout+stderr buffered by ShellV2 (default 16 MiB).
 	// Ignored by ShellV2Stream, which streams directly to caller writers.
@@ -102,8 +106,11 @@ func (c *Client) ShellV2Stream(
 	if err != nil {
 		return -1, err
 	}
-	defer conn.Close()
-	defer bindContext(ctx, conn)()
+	unbind := bindContext(ctx, conn)
+	defer func() {
+		unbind()
+		_ = conn.Close()
+	}()
 
 	if err := selectTransport(ctx, conn, serial); err != nil {
 		return -1, err
@@ -117,21 +124,21 @@ func (c *Client) ShellV2Stream(
 	// (equivalent to `adb shell -n`) so non-interactive commands never stall on stdin.
 	// When no stdin is supplied, ignore advisory CloseStdin write errors in case a
 	// fast remote command already emitted EXIT and closed the transport.
-	var stdinErrCh chan error
+	var stdinStop chan struct{}
 	if opts.Stdin != nil {
-		stdinErrCh = make(chan error, 1)
-		go func() {
-			stdinErrCh <- pumpShellV2Stdin(conn, opts.Stdin)
-		}()
+		stdinStop = make(chan struct{})
+		go pumpShellV2Stdin(conn, opts.Stdin, stdinStop)
 	} else {
 		_ = writeShellV2Packet(conn, shellV2IDCloseStdin, nil)
 	}
 
 	exitCode, readErr := readShellV2Frames(conn, stdout, stderr)
-	if stdinErrCh != nil {
-		// Closing the connection unblocks any remaining stdin write if the remote exited early.
+	if stdinStop != nil {
+		// Signal pump goroutine to stop and close transport immediately; do NOT block
+		// waiting on opts.Stdin.Read which may be a caller-controlled blocking pipe.
+		close(stdinStop)
+		unbind()
 		_ = conn.Close()
-		<-stdinErrCh
 	}
 	if readErr != nil {
 		return -1, wrapIOError(ctx, readErr)
@@ -139,20 +146,35 @@ func (c *Client) ShellV2Stream(
 	return exitCode, nil
 }
 
-func pumpShellV2Stdin(w io.Writer, r io.Reader) error {
+func pumpShellV2Stdin(w io.Writer, r io.Reader, stop <-chan struct{}) {
 	buf := make([]byte, 32*1024)
 	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		n, err := r.Read(buf)
 		if n > 0 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			if werr := writeShellV2Packet(w, shellV2IDStdin, buf[:n]); werr != nil {
-				return werr
+				return
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return writeShellV2Packet(w, shellV2IDCloseStdin, nil)
+				select {
+				case <-stop:
+					return
+				default:
+					_ = writeShellV2Packet(w, shellV2IDCloseStdin, nil)
+				}
 			}
-			return err
+			return
 		}
 	}
 }
@@ -187,6 +209,9 @@ func readShellV2Frames(r io.Reader, stdout, stderr io.Writer) (int, error) {
 				}
 				return -1, ErrShellProtocolTruncated
 			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return -1, fmt.Errorf("%w: truncated frame header (%v)", ErrShellProtocolTruncated, err)
+			}
 			return -1, err
 		}
 
@@ -205,6 +230,9 @@ func readShellV2Frames(r io.Reader, stdout, stderr io.Writer) (int, error) {
 		payload := buf[:length]
 		if length > 0 {
 			if _, err := io.ReadFull(r, payload); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return -1, fmt.Errorf("%w: truncated frame payload (%v)", ErrShellProtocolTruncated, err)
+				}
 				return -1, err
 			}
 		}
@@ -235,6 +263,7 @@ func readShellV2Frames(r io.Reader, stdout, stderr io.Writer) (int, error) {
 }
 
 type cappedPairWriter struct {
+	mu        sync.Mutex
 	remaining int
 	truncated bool
 }
@@ -245,6 +274,8 @@ type cappedChildWriter struct {
 }
 
 func (w *cappedChildWriter) Write(p []byte) (int, error) {
+	w.parent.mu.Lock()
+	defer w.parent.mu.Unlock()
 	if w.parent.remaining <= 0 {
 		w.parent.truncated = true
 		return len(p), nil
@@ -276,21 +307,29 @@ func (c *Client) CLIExec(ctx context.Context, serial string, args ...string) (Sh
 
 	cmd := exec.CommandContext(ctx, bin, fullArgs...)
 	cmd.Env = withADBServerEnv(os.Environ(), c.Addr)
+	configureCLIExecProcessGroup(cmd)
 	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	lim := &cappedPairWriter{remaining: DefaultMaxShellOutputBytes}
+	cmd.Stdout = &cappedChildWriter{parent: lim, dst: &outBuf}
+	cmd.Stderr = &cappedChildWriter{parent: lim, dst: &errBuf}
 	err := cmd.Run()
 	res := ShellResult{
-		Stdout: outBuf.Bytes(),
-		Stderr: errBuf.Bytes(),
+		Stdout:    outBuf.Bytes(),
+		Stderr:    errBuf.Bytes(),
+		Truncated: lim.truncated,
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			res.ExitCode = exitErr.ExitCode()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return res, ctxErr
+		}
+		if exitErr != nil {
 			return res, nil
 		}
-		return res, wrapIOError(ctx, err)
+		return res, err
 	}
 	return res, nil
 }

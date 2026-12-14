@@ -101,15 +101,22 @@ func normalizeTCPAddr(raw string) (string, error) {
 			}
 			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
 		}
-		return s, nil
 	}
 	if strings.Contains(s, "://") || strings.HasPrefix(s, "localfilesystem:") || strings.HasPrefix(s, "localabstract:") {
 		return "", fmt.Errorf("adb: unsupported non-tcp server socket %q", raw)
 	}
-	if _, _, err := net.SplitHostPort(s); err != nil {
+	host, portRaw, err := net.SplitHostPort(s)
+	if err != nil {
 		return "", fmt.Errorf("adb: invalid server address %q: %w", raw, err)
 	}
-	return s, nil
+	if strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("adb: missing host in server address %q", raw)
+	}
+	port, err := strconv.Atoi(portRaw)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("adb: invalid port %q in server address %q", portRaw, raw)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 // bindContext wires context cancellation and deadline to a net.Conn without
