@@ -2,6 +2,7 @@
 
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.proto_v2._manifest import (
+    GO_PB_SHA256,
     PB2_SHA256,
     PYI_SHA256,
     SOURCE_PROTO_PACKAGE,
@@ -10,6 +11,7 @@ from backend.core.proto_v2._manifest import (
 )
 
 __all__ = [
+    "GO_PB_SHA256",
     "PB2_SHA256",
     "PYI_SHA256",
     "SOURCE_PROTO_PACKAGE",

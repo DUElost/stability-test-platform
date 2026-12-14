@@ -144,6 +144,17 @@ jobs:
           # tests/test_ci_promtool_scenario_gate.py 在 PR 路径上守住。
           PROMTOOL_REQUIRED: "1"
         run: python -m pytest tests/ -q
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          go-version-file: agent-go/go.mod
+          cache-dependency-path: agent-go/go.sum
+      - name: Run Go agent tests (ADR-0075)
+        if: ${{ !cancelled() }}
+        working-directory: agent-go
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
 
   # #3572：`backend-test` 的**信息性** PR 侧副本。2026-10-01 评估结论——触发条件已响 4 次
   # 且全部经重跑判定为确定性缺陷（#2628/#2970/#3060/#3247），但**不转 required**：
@@ -589,6 +600,16 @@ jobs:
           PARALLEL_DIR="${RUNNER_TEMP:-/tmp}/stp-pr-agent-parallel"
           test -f "$PARALLEL_DIR/repo.rc"
           test "$(cat "$PARALLEL_DIR/repo.rc")" = "0"
+      # ADR-0075 D1/D5：独立 Go Agent 模块静态检查与竞态单测（与存量 Python Agent 完全隔离）。
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: agent-go/go.mod
+          cache-dependency-path: agent-go/go.sum
+      - name: Run Go agent tests (ADR-0075)
+        working-directory: agent-go
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
 
   # #510 教训（P0-2）：空库迁移守卫。独立 required check——上线即炸的空库
   # 迁移回归在 PR 上必拦；成本 ~1 分钟（含依赖安装），不跑整套 backend/tests。
