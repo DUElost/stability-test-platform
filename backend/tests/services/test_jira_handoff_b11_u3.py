@@ -819,3 +819,150 @@ def test_b11_u6_u3_nested_only_chmod_000_fail_closed_no_fast_path_residue(
             except OSError:
                 pass
         reset_export_runtime_state_for_tests()
+
+
+def test_b11_u7_dec_extract_custom_work_dir_and_nice_isolation(tmp_path, monkeypatch):
+    """配置隔离工作目录与 nice 值后：临时目录落在独立目录、命令包裹 nice、结束后清理。"""
+    storage = tmp_path / "center"
+    custom_work_root = tmp_path / "isolated-work-root"
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR", str(custom_work_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_NICE", "17")
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB", "1")
+    reset_export_runtime_state_for_tests()
+
+    captured: dict[str, Any] = {}
+
+    def _run(cmd, cwd=None, capture_output=True, timeout=None, check=False):  # noqa: ARG001
+        captured["cmd"] = list(cmd)
+        captured["cwd"] = Path(cwd)
+        dbg = Path(cmd[-1])
+        dec = Path(cwd) / f"{dbg.name}.DEC"
+        dec.mkdir(parents=True, exist_ok=True)
+        (dec / "__exp_main.txt").write_text("Exception Class: JE\n", encoding="utf-8")
+        return _FakeProc(0)
+
+    tool = tmp_path / "fake_aee_extract_work_dir"
+    tool.write_text("#!/bin/true\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setattr("backend.services.jira_handoff_export.subprocess.run", _run)
+    monkeypatch.setattr(
+        "backend.services.jira_handoff_export.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"nice", "ionice"} else None,
+    )
+
+    _, _, _, evidence_dir = _seed_frozen_manifest(storage, handoff_id="hf_u7_work_dir")
+    exp_main = ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+
+    assert exp_main.is_file()
+    assert captured["cwd"].parent == custom_work_root
+    assert captured["cwd"].name.startswith("stp-handoff-dec-")
+    assert not captured["cwd"].exists()  # 用毕清理
+    assert captured["cmd"][:5] == ["/usr/bin/ionice", "-c", "3", "/usr/bin/nice", "-n"]
+    assert captured["cmd"][5] == "17"
+    assert captured["cmd"][6] == str(tool)
+
+
+def test_b11_u7_dec_extract_nice_zero_disables_nice_wrapper(tmp_path, monkeypatch):
+    """STP_JIRA_HANDOFF_DEC_EXTRACT_NICE=0 时不拼接 nice，仅保留 ionice（若可用）。"""
+    storage = tmp_path / "center"
+    custom_work_root = tmp_path / "isolated-work-zero"
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR", str(custom_work_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_NICE", "0")
+    reset_export_runtime_state_for_tests()
+
+    captured: dict[str, Any] = {}
+
+    def _run(cmd, cwd=None, capture_output=True, timeout=None, check=False):  # noqa: ARG001
+        captured["cmd"] = list(cmd)
+        dbg = Path(cmd[-1])
+        dec = Path(cwd) / f"{dbg.name}.DEC"
+        dec.mkdir(parents=True, exist_ok=True)
+        (dec / "__exp_main.txt").write_text("Exception Class: JE\n", encoding="utf-8")
+        return _FakeProc(0)
+
+    tool = tmp_path / "fake_aee_extract_nice_zero"
+    tool.write_text("#!/bin/true\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setattr("backend.services.jira_handoff_export.subprocess.run", _run)
+    monkeypatch.setattr(
+        "backend.services.jira_handoff_export.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"nice", "ionice"} else None,
+    )
+
+    _, _, _, evidence_dir = _seed_frozen_manifest(storage, handoff_id="hf_u7_nice_zero")
+    ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+
+    assert captured["cmd"][:4] == ["/usr/bin/ionice", "-c", "3", str(tool)]
+
+
+def test_b11_u7_dec_extract_work_dir_symlink_rejected(tmp_path, monkeypatch):
+    """工作目录或其祖先含符号链接时 fail-closed 拒解，不调 subprocess。"""
+    storage = tmp_path / "center"
+    real_dir = tmp_path / "real-work"
+    real_dir.mkdir()
+    link_dir = tmp_path / "symlink-work"
+    link_dir.symlink_to(real_dir)
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR", str(link_dir))
+    reset_export_runtime_state_for_tests()
+
+    called = {"n": 0}
+
+    def _unexpected_run(*args, **kwargs):  # noqa: ARG001
+        called["n"] += 1
+        raise AssertionError("subprocess.run must not be called when work_dir is symlink")
+
+    tool = tmp_path / "fake_aee_extract_symlink"
+    tool.write_text("#!/bin/true\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setattr("backend.services.jira_handoff_export.subprocess.run", _unexpected_run)
+
+    _, _, _, evidence_dir = _seed_frozen_manifest(storage, handoff_id="hf_u7_symlink")
+    with pytest.raises(JiraHandoffError) as ei:
+        ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+
+    assert ei.value.status_code == 400
+    assert ei.value.code == "handoff_symlink_rejected"
+    assert called["n"] == 0
+
+
+def test_b11_u7_dec_extract_low_disk_space_fail_closed(tmp_path, monkeypatch):
+    """剩余空间低于 STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB 时 fail-closed 507 且不调用子进程。"""
+
+    class _FakeUsage:
+        total = 10 * 1024**3
+        used = 9900 * 1024**2
+        free = 100 * 1024**2
+
+    storage = tmp_path / "center"
+    custom_work_root = tmp_path / "low-disk-work"
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR", str(custom_work_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB", "512")
+    reset_export_runtime_state_for_tests()
+
+    monkeypatch.setattr(
+        "backend.services.jira_handoff_export.shutil.disk_usage",
+        lambda _path: _FakeUsage(),
+    )
+    called = {"n": 0}
+
+    def _unexpected_run(*args, **kwargs):  # noqa: ARG001
+        called["n"] += 1
+        raise AssertionError("subprocess.run must not be called when disk space is low")
+
+    tool = tmp_path / "fake_aee_extract_low_disk"
+    tool.write_text("#!/bin/true\n", encoding="utf-8")
+    tool.chmod(0o755)
+    monkeypatch.setattr("backend.services.jira_handoff_export.subprocess.run", _unexpected_run)
+
+    _, _, _, evidence_dir = _seed_frozen_manifest(storage, handoff_id="hf_u7_low_disk")
+    with pytest.raises(JiraHandoffError) as ei:
+        ensure_dec_for_entry(evidence_dir, aee_extract_tool=tool)
+
+    assert ei.value.status_code == 507
+    assert ei.value.code == "handoff_dec_extract_disk_low"
+    assert called["n"] == 0
+    assert get_active_extract_peak_for_tests() == 0

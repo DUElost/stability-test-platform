@@ -34689,7 +34689,7 @@
     },
     "/api/v1/plan-runs/{run_id}/dedup/scan": {
       "post": {
-        "description": "手动触发/重跑 scan：enqueue 统一 ``scan_task`` 轮次编排（#1077）。\n\n不再仅 emit ``scan_now``（那不会登记产物/后继链）。SAQ ``scan_task`` 负责\n下发、轮询登记、upload/merge。本端点仍返回目标 host 预览供 UI。\n\nADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话\nallow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。",
+        "description": "手动触发/重跑 scan：enqueue 统一 ``scan_task`` 轮次编排（#1077）。\n\n不再仅 emit ``scan_now``（那不会登记产物/后继链）。SAQ ``scan_task`` 负责\n下发、轮询登记、upload/merge。本端点仍返回目标 host 预览供 UI。\n\nADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话\nallow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。\n\n定向补扫：传入 ``host_ids`` 时仅向该子集下发 ``scan_now``，避免单机缺报表或\n0 字节补扫时全池重跑；不在本 PlanRun 主机集内的 ``host_id`` 返回 400。",
         "operationId": "trigger_scan_api_v1_plan_runs__run_id__dedup_scan_post",
         "parameters": [
           {
@@ -34709,6 +34709,27 @@
               "default": false,
               "title": "Is Final",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
+            "in": "query",
+            "name": "host_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
+              "title": "Host Ids"
             }
           }
         ],

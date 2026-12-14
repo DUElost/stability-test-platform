@@ -3122,6 +3122,9 @@ export interface paths {
          *
          *     ADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话
          *     allow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。
+         *
+         *     定向补扫：传入 ``host_ids`` 时仅向该子集下发 ``scan_now``，避免单机缺报表或
+         *     0 字节补扫时全池重跑；不在本 PlanRun 主机集内的 ``host_id`` 返回 400。
          */
         post: operations["trigger_scan_api_v1_plan_runs__run_id__dedup_scan_post"];
         delete?: never;
@@ -20486,6 +20489,8 @@ export interface operations {
     trigger_scan_api_v1_plan_runs__run_id__dedup_scan_post: {
         parameters: {
             query?: {
+                /** @description 可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。 */
+                host_ids?: string[] | null;
                 is_final?: boolean;
             };
             header?: never;

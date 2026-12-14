@@ -9,6 +9,7 @@ config-gated：未配置对应平台工具 env 则跳过 + 503。
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -142,6 +143,12 @@ def _register_scan_artifacts_from_nfs(
         if host_filter is not None and (host_id is None or host_id not in host_filter):
             continue
         size = xls.stat().st_size if xls.exists() else 0
+        if size <= 0:
+            logger.warning(
+                "scan_artifact_zero_byte_skipped plan_run=%d host=%s path=%s",
+                plan_run_id, host_id, xls,
+            )
+            continue
         if _insert_artifact_row(
             db, plan_run_id, str(xls),
             host_id=host_id, size_bytes=size, scan_round_id=scan_round_id,
@@ -212,10 +219,17 @@ def _register_manifest_artifacts(
     for e in entries:
         if not e["registerable"]:
             continue
+        size_bytes = int(e.get("size_bytes") or 0)
+        if size_bytes <= 0:
+            logger.warning(
+                "scan_manifest_artifact_zero_byte_skipped plan_run=%d host=%s file_key=%s",
+                plan_run_id, e["host_id"], e["file_key"],
+            )
+            continue
         storage_uri = str(Path(nfs_root) / "dedup" / str(plan_run_id) / e["file_key"])
         if _insert_artifact_row(
             db, plan_run_id, storage_uri,
-            host_id=e["host_id"], size_bytes=int(e["size_bytes"]),
+            host_id=e["host_id"], size_bytes=size_bytes,
             scan_round_id=scan_round_id,
         ):
             count += 1
@@ -1893,7 +1907,11 @@ def resolve_manual_merge_round(
 
 
 async def enqueue_dedup_terminal_async(
-    plan_run_id: int, *, is_final: bool = True, allow_retired: bool = False,
+    plan_run_id: int,
+    *,
+    is_final: bool = True,
+    allow_retired: bool = False,
+    target_host_ids: Collection[str] | None = None,
 ) -> bool:
     """异步 enqueue scan_task（scan_task 完成后自行串行 enqueue upload + merge）。
 
@@ -1903,9 +1921,27 @@ async def enqueue_dedup_terminal_async(
 
     ADR-0038 D5：``allow_retired=True`` 仅由显式 admin 回收触发传入；目标集不同
     ⇒ SAQ 键追加 ``:ar`` 后缀，避免与自动轮次互相去重（策略不串台）。
+
+    定向补扫：传入非空 ``target_host_ids`` 时按排序去重后的目标集哈希追加
+    ``:h<8hex>`` 后缀，既避免与全池扫描互相去重，又保持同一子集重复触发幂等。
     """
+    normalized_targets = sorted(
+        {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
+    )
     suffix = ("" if is_final else ":inc") + (":ar" if allow_retired else "")
+    if normalized_targets:
+        target_digest = hashlib.sha256(
+            ",".join(normalized_targets).encode("utf-8")
+        ).hexdigest()[:8]
+        suffix += f":h{target_digest}"
     key = f"scan:{plan_run_id}{suffix}"
+    job_kwargs: dict[str, object] = {
+        "plan_run_id": plan_run_id,
+        "is_final": is_final,
+        "allow_retired": allow_retired,
+    }
+    if normalized_targets:
+        job_kwargs["target_host_ids"] = normalized_targets
     try:
         from backend.core.task_queue import get_queue
         from saq import Job as SaqJob
@@ -1914,11 +1950,7 @@ async def enqueue_dedup_terminal_async(
         result = await queue.enqueue(
             SaqJob(
                 function="scan_task",
-                kwargs={
-                    "plan_run_id": plan_run_id,
-                    "is_final": is_final,
-                    "allow_retired": allow_retired,
-                },
+                kwargs=job_kwargs,
                 key=key,
                 timeout=_SCAN_TASK_SAQ_TIMEOUT,
                 retries=2,

@@ -243,3 +243,69 @@ def test_shard_corrupt_existing_is_rebuilt(tmp_path):
     data = json.loads(shard.read_text(encoding="utf-8"))
     assert data["schema_version"] == 1
     assert [a["file_key"] for a in data["artifacts"]] == ["host-x_Result_a_org.xls"]
+
+
+def test_upload_scan_report_rejects_zero_byte_source(tmp_path, caplog):
+    import logging
+
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    m = _make_manager(str(nfs))
+    empty_xls = tmp_path / "Result_empty_org.xls"
+    empty_xls.write_bytes(b"")
+
+    caplog.set_level(logging.WARNING)
+    assert m.upload_scan_report(42, "host-1", str(empty_xls), platform_subdir="mtk") is None
+    assert "upload_scan_report_source_empty" in caplog.text
+    assert not (nfs / "dedup" / "42").exists()
+    assert not _shard(nfs, 42, "host-1").exists()
+
+
+def test_upload_scan_report_atomic_copy_preserves_existing_on_failure(tmp_path, monkeypatch):
+    import shutil
+
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    m = _make_manager(str(nfs))
+    src = tmp_path / "Result_shanghai_org.xls"
+    src.write_bytes(b"good-v1-content")
+
+    first = m.upload_scan_report(42, "host-1", str(src), platform_subdir="mtk")
+    assert first is not None
+    dest = Path(first)
+    assert dest.read_bytes() == b"good-v1-content"
+
+    # Simulate partial write / CIFS drop leaving truncated tmp file
+    src.write_bytes(b"new-v2-longer-content")
+
+    def broken_copy2(_src, tmp_dst):
+        Path(tmp_dst).write_bytes(b"")  # 0-byte truncated write
+        raise OSError("CIFS connection reset")
+
+    monkeypatch.setattr(shutil, "copy2", broken_copy2)
+    assert m.upload_scan_report(42, "host-1", str(src), platform_subdir="mtk") is None
+    # Pre-existing valid report is untouched and no .tmp residue remains
+    assert dest.read_bytes() == b"good-v1-content"
+    leftover_tmps = [p for p in dest.parent.iterdir() if ".tmp." in p.name]
+    assert leftover_tmps == []
+
+
+def test_upload_scan_report_skips_zero_byte_membership_sidecar(tmp_path, caplog):
+    import logging
+
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    m = _make_manager(str(nfs))
+    src = tmp_path / "Result_shanghai_org.xls"
+    src.write_bytes(b"valid-org-xls")
+    sidecar = tmp_path / "Result_shanghai_members.json"
+    sidecar.write_bytes(b"")
+
+    caplog.set_level(logging.WARNING)
+    res = m.upload_scan_report(
+        42, "host-1", str(src), platform_subdir="mtk", fact_round_id=9,
+    )
+    assert res is not None
+    assert "upload_scan_report_membership_empty" in caplog.text
+    dest_dir = Path(res).parent
+    assert not (dest_dir / "host-1_Result_shanghai_members.json").exists()
