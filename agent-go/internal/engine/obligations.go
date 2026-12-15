@@ -98,6 +98,67 @@ func SpecialtyObligationFamily(specialtyKey string) string {
 	}
 }
 
+func isAlwaysOnlineSpecialty(spec string) bool {
+	switch spec {
+	case "monkey", "mtbf", "sleep", "gpu", "standby":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOfflineExpected mirrors backend/services/plan_run_offline_policy.py (ADR-0072 D2.1)
+// with V2 stage scoping (ADR-0073 D2.1 & D4.1): returns true when device ADB
+// offline/reboot is expected DURING Stage 4A monitoring (power-cycle, aging-ddr,
+// or pure flash runs). Stage 1 WORKFLOW_STAGE_FLASH steps inside a combined Plan
+// (e.g. 1.FLASH -> 3.TEST_LAUNCH(monkey) -> 4A) have already completed and booted
+// before Stage 4A starts, so they MUST NOT disable Stage 4A sys.boot_completed=1.
+func IsOfflineExpected(specialtyKey string, steps []*agentv2.StageStepSpec) bool {
+	spec := strings.ToLower(strings.TrimSpace(specialtyKey))
+	switch spec {
+	case "power-cycle", "powercycle", "power_cycle",
+		"aging-ddr", "aging_ddr", "ddr",
+		"flash", "vbus-flash", "vbus_flash":
+		return true
+	}
+
+	alwaysOnline := isAlwaysOnlineSpecialty(spec)
+	hasFlashStageStep := false
+	hasPostFlashStageStep := false
+
+	for _, st := range steps {
+		if st == nil {
+			continue
+		}
+		stage := st.GetStage()
+		if stage == agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH {
+			hasFlashStageStep = true
+			continue
+		}
+		if stage == agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM ||
+			stage == agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT {
+			continue
+		}
+		if stage == agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH ||
+			stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR ||
+			stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL ||
+			stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+			hasPostFlashStageStep = true
+		}
+
+		name := strings.ToLower(NormalizeActionName(st.GetActionName()))
+		switch name {
+		case "powercycle_setup", "powercycle_check", "powercycle_adb_patrol",
+			"aging_ddr_setup", "aging_ddr_check":
+			return true
+		}
+		if !alwaysOnline && (strings.HasPrefix(name, "flash_") || strings.HasPrefix(name, "vbus_flash")) {
+			return true
+		}
+	}
+	return hasFlashStageStep && !hasPostFlashStageStep && !alwaysOnline
+}
+
 // FootprintFamilyForStep returns the obligation family conservatively established
 // when step begins execution (ADR-0061 / device_return.py::FAMILY_STEPS + ADR-0073 D5.1).
 func FootprintFamilyForStep(stage agentv2.WorkflowStage, actionName string, params map[string]any) string {

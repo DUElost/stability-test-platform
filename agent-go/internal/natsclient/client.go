@@ -68,9 +68,19 @@ type SyncPackagesCommand struct {
 type ReceivedCommand struct {
 	Subject      string
 	MsgID        string
+	NumDelivered uint64
 	Envelope     *agentv2.Envelope
 	SyncPackages *SyncPackagesCommand
 	Raw          []byte
+}
+
+// CommandConsumeOptions configures JetStream pull consumption on STP_COMMANDS.
+type CommandConsumeOptions struct {
+	HostID             string
+	DurableName        string
+	AckWait            time.Duration
+	InProgressInterval time.Duration
+	FetchMaxWait       time.Duration
 }
 
 // CommandDisposition instructs ConsumeHostCommands how to acknowledge a message.
@@ -96,8 +106,20 @@ type Client struct {
 	nc *nats.Conn
 	js jetstream.JetStream
 
+	closeOnce sync.Once
+	closedCh  chan struct{}
+
 	kvMu    sync.RWMutex
 	kvCache map[string]jetstream.KeyValue
+}
+
+func (c *Client) markClosed() {
+	if c == nil || c.closedCh == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
 }
 
 // Connect establishes a NATS + JetStream connection with validated per-host auth.
@@ -134,12 +156,23 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
+	client := &Client{
+		closedCh: make(chan struct{}),
+		kvCache:  make(map[string]jetstream.KeyValue, 4),
+	}
+
 	opts := []nats.Option{
 		nats.Name(name),
 		nats.Timeout(timeout),
 		nats.ReconnectWait(reconnectWait),
 		nats.MaxReconnects(-1),
 		nats.RetryOnFailedConnect(false),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			client.markClosed()
+			if cfg.OnClosed != nil {
+				cfg.OnClosed()
+			}
+		}),
 	}
 	if cfg.OnDisconnect != nil {
 		opts = append(opts, nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
@@ -149,11 +182,6 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.OnReconnect != nil {
 		opts = append(opts, nats.ReconnectHandler(func(nc *nats.Conn) {
 			cfg.OnReconnect(RedactURL(nc.ConnectedUrl()))
-		}))
-	}
-	if cfg.OnClosed != nil {
-		opts = append(opts, nats.ClosedHandler(func(_ *nats.Conn) {
-			cfg.OnClosed()
 		}))
 	}
 
@@ -175,11 +203,9 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		nc.Close()
 		return nil, fmt.Errorf("natsclient: init jetstream: %w", err)
 	}
-	return &Client{
-		nc:      nc,
-		js:      js,
-		kvCache: make(map[string]jetstream.KeyValue, 4),
-	}, nil
+	client.nc = nc
+	client.js = js
+	return client, nil
 }
 
 // IsConnected reports whether the underlying NATS TCP session is active.
@@ -207,9 +233,36 @@ func (c *Client) Drain() error {
 
 // Close immediately terminates the NATS connection.
 func (c *Client) Close() {
-	if c != nil && c.nc != nil {
+	if c == nil {
+		return
+	}
+	c.markClosed()
+	if c.nc != nil {
 		c.nc.Close()
 	}
+}
+
+// VerifyTopology performs a strictly read-only check that the control-plane-owned
+// V2 streams (STP_EVENTS, STP_COMMANDS) and KV buckets (device_presence,
+// host_capabilities, job_progress) already exist and are accessible under the
+// current host credential. It NEVER invokes CreateStream or CreateKeyValue,
+// supporting least-privilege per-host NKey/mTLS deployments (ADR-0075 D5).
+func (c *Client) VerifyTopology(ctx context.Context) error {
+	for _, streamName := range []string{StreamEvents, StreamCommands} {
+		if _, err := c.js.Stream(ctx, streamName); err != nil {
+			return fmt.Errorf("natsclient: verify stream %s: %w", streamName, err)
+		}
+	}
+	for _, bucketName := range []string{KVDevicePresence, KVHostCapabilities, KVJobProgress} {
+		kv, err := c.js.KeyValue(ctx, bucketName)
+		if err != nil {
+			return fmt.Errorf("natsclient: verify kv bucket %s: %w", bucketName, err)
+		}
+		c.kvMu.Lock()
+		c.kvCache[bucketName] = kv
+		c.kvMu.Unlock()
+	}
+	return nil
 }
 
 // EnsureTopology idempotently creates or updates the 3 V2 streams and 4 KV
@@ -519,53 +572,184 @@ func (c *Client) ConsumeHostCommands(
 	durableName string,
 	handler CommandHandler,
 ) error {
-	if strings.TrimSpace(hostID) == "" {
+	return c.ConsumeHostCommandsWithOptions(ctx, CommandConsumeOptions{
+		HostID:      hostID,
+		DurableName: durableName,
+	}, handler)
+}
+
+// ConsumeHostCommandsWithOptions runs the durable JetStream pull consumer using
+// strictly non-overlapping single-message Fetch(1) requests so queued messages
+// never start their AckWait timer while a long-running handler (e.g. sync_packages
+// or AgentReleaseNotice) is executing with active InProgress() heartbeats.
+func (c *Client) ConsumeHostCommandsWithOptions(
+	ctx context.Context,
+	opts CommandConsumeOptions,
+	handler CommandHandler,
+) error {
+	if strings.TrimSpace(opts.HostID) == "" {
 		return errors.New("natsclient: hostID is required")
 	}
 	if handler == nil {
 		return errors.New("natsclient: nil CommandHandler")
 	}
-	durable := strings.TrimSpace(durableName)
+	durable := strings.TrimSpace(opts.DurableName)
 	if durable == "" {
-		durable = "stp_agent_" + sanitizeDurableToken(hostID)
+		durable = "stp_agent_" + sanitizeDurableToken(opts.HostID)
+	}
+	ackWait := opts.AckWait
+	if ackWait <= 0 {
+		ackWait = 60 * time.Second
+	}
+	inProgInterval := opts.InProgressInterval
+	if inProgInterval <= 0 {
+		inProgInterval = ackWait / 3
+		if inProgInterval < 25*time.Millisecond {
+			inProgInterval = 25 * time.Millisecond
+		}
+	}
+	fetchWait := opts.FetchMaxWait
+	if fetchWait <= 0 {
+		fetchWait = 500 * time.Millisecond
 	}
 
-	stream, err := c.js.Stream(ctx, StreamCommands)
-	if err != nil {
-		return fmt.Errorf("natsclient: bind stream %s: %w", StreamCommands, err)
-	}
-	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable:       durable,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       60 * time.Second,
-		MaxDeliver:    10,
-		FilterSubject: HostCommandWildcard(hostID),
-	})
-	if err != nil {
-		return fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
+	bindConsumer := func(bctx context.Context) (jetstream.Consumer, error) {
+		stream, err := c.js.Stream(bctx, StreamCommands)
+		if err != nil {
+			return nil, fmt.Errorf("natsclient: bind stream %s: %w", StreamCommands, err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(bctx, jetstream.ConsumerConfig{
+			Durable:       durable,
+			AckPolicy:     jetstream.AckExplicitPolicy,
+			AckWait:       ackWait,
+			MaxDeliver:    10,
+			FilterSubject: HostCommandWildcard(opts.HostID),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
+		}
+		return cons, nil
 	}
 
-	iter, err := cons.Messages(jetstream.PullMaxMessages(16))
+	cons, err := bindConsumer(ctx)
 	if err != nil {
-		return fmt.Errorf("natsclient: start pull iterator: %w", err)
+		return err
 	}
-	defer iter.Stop()
 
-	stop := context.AfterFunc(ctx, func() {
-		iter.Stop()
-	})
-	defer stop()
+	const (
+		initialRetryBackoff = 50 * time.Millisecond
+		maxRetryBackoff     = 2 * time.Second
+	)
+	retryBackoff := initialRetryBackoff
+	needRebind := false
+
+	waitRetry := func() error {
+		d := retryBackoff
+		retryBackoff *= 2
+		if retryBackoff > maxRetryBackoff {
+			retryBackoff = maxRetryBackoff
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.closedCh:
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
+		case <-timer.C:
+			return nil
+		}
+	}
 
 	for {
-		msg, err := iter.Next()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if c.nc.IsClosed() {
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
+		}
+		if !c.nc.IsConnected() {
+			needRebind = true
+			if err := waitRetry(); err != nil {
+				return err
+			}
+			continue
+		}
+		if needRebind {
+			rebindCtx, cancelRebind := context.WithTimeout(ctx, 3*time.Second)
+			rebound, rebindErr := bindConsumer(rebindCtx)
+			cancelRebind()
+			if rebindErr != nil {
+				if isFatalConsumeError(ctx, c.nc, rebindErr) {
+					return rebindErr
+				}
+				if err := waitRetry(); err != nil {
+					return err
+				}
+				continue
+			}
+			cons = rebound
+			needRebind = false
+			retryBackoff = initialRetryBackoff
+		}
+
+		// Pull strictly 1 message at a time with zero overlapping prefetch so
+		// messages waiting behind a slow handler never time out in a local buffer.
+		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(fetchWait))
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if isFatalConsumeError(ctx, c.nc, err) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("natsclient: fetch command: %w", err)
 			}
-			if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
-				return nil
+			needRebind = true
+			if wErr := waitRetry(); wErr != nil {
+				return wErr
 			}
-			return fmt.Errorf("natsclient: consume command: %w", err)
+			continue
+		}
+
+		var msg jetstream.Msg
+		select {
+		case <-ctx.Done():
+			// If a message raced into the channel right at cancellation, NAK it cleanly.
+			select {
+			case m, ok := <-batch.Messages():
+				if ok && m != nil {
+					_ = m.Nak()
+				}
+			default:
+			}
+			return ctx.Err()
+		case <-c.closedCh:
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
+		case m, ok := <-batch.Messages():
+			if !ok || m == nil {
+				batchErr := batch.Error()
+				if batchErr == nil ||
+					errors.Is(batchErr, nats.ErrTimeout) ||
+					errors.Is(batchErr, context.DeadlineExceeded) {
+					retryBackoff = initialRetryBackoff
+					continue
+				}
+				if isFatalConsumeError(ctx, c.nc, batchErr) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return fmt.Errorf("natsclient: consume command: %w", batchErr)
+				}
+				// Recoverable transport/broker restart error (e.g. "nats: server shutdown",
+				// ErrDisconnected, ErrNoHeartbeat, leadership change): keep consumer alive
+				// with bounded backoff until NATS reconnects and consumer rebinds cleanly.
+				needRebind = true
+				if wErr := waitRetry(); wErr != nil {
+					return wErr
+				}
+				continue
+			}
+			retryBackoff = initialRetryBackoff
+			msg = m
 		}
 
 		cmd, parseErr := decodeCommandMessage(msg)
@@ -575,7 +759,29 @@ func (c *Client) ConsumeHostCommands(
 			continue
 		}
 
+		// Extend JetStream AckWait while long-running handlers (e.g. sync_packages
+		// or AgentReleaseNotice downloads) execute without redelivery races.
+		inProgDone := make(chan struct{})
+		var inProgWG sync.WaitGroup
+		inProgWG.Add(1)
+		go func(m jetstream.Msg) {
+			defer inProgWG.Done()
+			t := time.NewTicker(inProgInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-inProgDone:
+					return
+				case <-t.C:
+					_ = m.InProgress()
+				}
+			}
+		}(msg)
+
 		outcome := handler(ctx, cmd)
+		close(inProgDone)
+		inProgWG.Wait()
+
 		switch outcome.Disposition {
 		case CommandAck:
 			_ = msg.Ack()
@@ -593,12 +799,31 @@ func (c *Client) ConsumeHostCommands(
 	}
 }
 
+func isFatalConsumeError(ctx context.Context, nc *nats.Conn, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if nc == nil || nc.IsClosed() {
+		return true
+	}
+	if errors.Is(err, nats.ErrConnectionClosed) ||
+		errors.Is(err, nats.ErrAuthorization) ||
+		errors.Is(err, nats.ErrPermissionViolation) {
+		return true
+	}
+	return false
+}
+
 func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 	subject := msg.Subject()
 	raw := msg.Data()
 	var msgID string
 	if hdr := msg.Headers(); hdr != nil {
 		msgID = hdr.Get(jetstream.MsgIDHeader)
+	}
+	var numDelivered uint64
+	if meta, err := msg.Metadata(); err == nil && meta != nil {
+		numDelivered = meta.NumDelivered
 	}
 
 	if strings.HasSuffix(subject, ".sync_packages") {
@@ -612,6 +837,7 @@ func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 		return ReceivedCommand{
 			Subject:      subject,
 			MsgID:        msgID,
+			NumDelivered: numDelivered,
 			SyncPackages: &sp,
 			Raw:          raw,
 		}, nil
@@ -625,10 +851,11 @@ func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 		return ReceivedCommand{}, errors.New("decoded protobuf Envelope has empty payload")
 	}
 	return ReceivedCommand{
-		Subject:  subject,
-		MsgID:    msgID,
-		Envelope: &env,
-		Raw:      raw,
+		Subject:      subject,
+		MsgID:        msgID,
+		NumDelivered: numDelivered,
+		Envelope:     &env,
+		Raw:          raw,
 	}, nil
 }
 

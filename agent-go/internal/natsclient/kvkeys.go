@@ -118,3 +118,9 @@ func HostCapabilitiesEventSubject(hostID string) string {
 func JobEventSubject(jobID int64, event string) string {
 	return fmt.Sprintf("stp.events.job.%d.%s", jobID, EncodeKVSegment(event))
 }
+
+// HostReleaseEventSubject returns the JetStream `STP_EVENTS` subject for
+// reporting AgentReleaseResult promotion or rollback outcomes (ADR-0075 D4).
+func HostReleaseEventSubject(hostID string) string {
+	return "stp.events.host.release." + EncodeKVSegment(hostID)
+}

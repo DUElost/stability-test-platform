@@ -771,10 +771,11 @@ func (m *Manager) runJob(
 		}
 
 		// Track 4A: process monitor + sys.boot_completed=1 gate with private failure_streak.
+		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
 		loopWG.Add(1)
 		go func() {
 			defer loopWG.Done()
-			m.runMonitor4ALoop(loopCtx, info, handle, parts.monitor4A, duration > 0, setLoopFail)
+			m.runMonitor4ALoop(loopCtx, info, handle, parts.monitor4A, duration > 0, offlineExpected, setLoopFail)
 			if duration == 0 {
 				// One-shot monitor without duration: stop 4B/4C after single monitor cycle.
 				cancelLoop()
@@ -1052,6 +1053,7 @@ func (m *Manager) runMonitor4ALoop(
 	handle *activeJobHandle,
 	steps []*agentv2.StageStepSpec,
 	hasDuration bool,
+	offlineExpected bool,
 	onFatal func(reason string),
 ) {
 	interval := m.cfg.DefaultMonitorInterval
@@ -1069,8 +1071,10 @@ func (m *Manager) runMonitor4ALoop(
 		interval = DefaultMonitorInterval
 	}
 
-	// Pure duration wait when no 4A steps and RequireBootCompleted4A is false.
-	if len(steps) == 0 && !m.cfg.RequireBootCompleted4A {
+	enforceBootGate := m.cfg.RequireBootCompleted4A && !offlineExpected && !hasBootCompletedStep(steps)
+
+	// Pure duration wait when no 4A steps and implicit boot gate is inactive.
+	if len(steps) == 0 && !enforceBootGate {
 		if hasDuration {
 			<-ctx.Done()
 		}
@@ -1085,8 +1089,9 @@ func (m *Manager) runMonitor4ALoop(
 		cycleOK := true
 		failDetail := ""
 
-		// ADR-0073 D4.1 (#4222): sys.boot_completed=1 online readiness baseline.
-		if m.cfg.RequireBootCompleted4A && !hasBootCompletedStep(steps) {
+		// ADR-0073 D4.1 (#4222) + ADR-0072 D2.1: enforce sys.boot_completed=1 online
+		// readiness baseline on non-offline-expected specialties.
+		if enforceBootGate {
 			bootStep := &agentv2.StageStepSpec{
 				StepId:     "builtin-boot-completed-4a",
 				Stage:      agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,

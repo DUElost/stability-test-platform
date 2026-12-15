@@ -25,29 +25,37 @@ var Version = "2.0.0-dev"
 
 // Config holds runtime configuration for the stp-agent V2 Go daemon.
 type Config struct {
-	HostID               string
-	AgentInstanceID      string
-	AgentVersion         string
-	PrivVersion          string
-	NATSURL              string
-	NATSAuth             natsclient.AuthConfig
-	NATSStreamMaxBytes   int64
-	DurableConsumer      string
-	ADBAddr              string
-	ADBBin               string
-	StateDir             string
-	ScriptsRoot          string
-	PythonBin            string
-	DiskPath             string
-	FlashKLaneLimit      int
-	VBUSSlotCount        uint32
-	HeartbeatInterval    time.Duration
-	CapabilitiesInterval time.Duration
-	HealthTimeout        time.Duration
-	ShutdownGrace        time.Duration
-	RequireADBHealth     bool
-	ShowVersion          bool
-	HealthCheck          bool
+	HostID                 string
+	AgentInstanceID        string
+	AgentVersion           string
+	PrivVersion            string
+	NATSURL                string
+	NATSAuth               natsclient.AuthConfig
+	NATSStreamMaxBytes     int64
+	ReadOnlyTopology       bool
+	DurableConsumer        string
+	ControlPlaneURL        string
+	AgentSecret            string
+	BinaryPath             string
+	ADBAddr                string
+	ADBBin                 string
+	StateDir               string
+	ScriptsRoot            string
+	PythonBin              string
+	DiskPath               string
+	FlashKLaneLimit        int
+	VBUSSlotCount          uint32
+	HeartbeatInterval      time.Duration
+	CapabilitiesInterval   time.Duration
+	HealthTimeout          time.Duration
+	ShutdownGrace          time.Duration
+	RequireADBHealth       bool
+	ShowVersion            bool
+	HealthCheck            bool
+	Supervise              bool
+	SupervisedChild        bool
+	ReadyFile              string
+	SupervisedHealthWindow time.Duration
 }
 
 // ParseConfig loads Config from envLookup + CLI args without mutating global flags.
@@ -86,7 +94,20 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		return fallback
 	}
 
+	getBool := func(key string, fallback bool) bool {
+		v := strings.ToLower(strings.TrimSpace(envLookup(key)))
+		switch v {
+		case "1", "true", "yes", "on":
+			return true
+		case "0", "false", "no", "off":
+			return false
+		default:
+			return fallback
+		}
+	}
+
 	defaultHost, _ := os.Hostname()
+	defaultBinPath, _ := os.Executable()
 	defaultStateDir := filepath.Join(os.TempDir(), "stp-agent-state")
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		defaultStateDir = filepath.Join(home, ".local", "state", "stp-agent")
@@ -108,20 +129,27 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 			TLSCertFile:  getEnv("STP_NATS_TLS_CERT_FILE", ""),
 			TLSKeyFile:   getEnv("STP_NATS_TLS_KEY_FILE", ""),
 		},
-		NATSStreamMaxBytes:   getInt64("STP_NATS_STREAM_MAX_BYTES", natsclient.DefaultStreamMaxBytes),
-		DurableConsumer:      getEnv("STP_NATS_DURABLE_CONSUMER", ""),
-		ADBAddr:              getEnv("STP_ADB_ADDR", adb.DefaultServerAddr),
-		ADBBin:               getEnv("STP_ADB_BIN", "adb"),
-		StateDir:             getEnv("STP_STATE_DIR", defaultStateDir),
-		ScriptsRoot:          getEnv("STP_SCRIPTS_ROOT", ""),
-		PythonBin:            getEnv("STP_PYTHON_BIN", "python3"),
-		DiskPath:             getEnv("STP_DISK_PATH", "/"),
-		FlashKLaneLimit:      getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
-		VBUSSlotCount:        getUint32("STP_VBUS_SLOT_COUNT", 0),
-		HeartbeatInterval:    time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
-		CapabilitiesInterval: time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
-		HealthTimeout:        time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
-		ShutdownGrace:        time.Duration(maxInt(1, getInt("STP_SHUTDOWN_GRACE_SECONDS", 15))) * time.Second,
+		NATSStreamMaxBytes:     getInt64("STP_NATS_STREAM_MAX_BYTES", natsclient.DefaultStreamMaxBytes),
+		ReadOnlyTopology:       getBool("STP_NATS_READONLY_TOPOLOGY", false),
+		DurableConsumer:        getEnv("STP_NATS_DURABLE_CONSUMER", ""),
+		ControlPlaneURL:        getEnv("STP_CONTROL_PLANE_URL", ""),
+		AgentSecret:            getEnv("STP_AGENT_SECRET", ""),
+		BinaryPath:             getEnv("STP_BINARY_PATH", defaultBinPath),
+		ADBAddr:                getEnv("STP_ADB_ADDR", adb.DefaultServerAddr),
+		ADBBin:                 getEnv("STP_ADB_BIN", "adb"),
+		StateDir:               getEnv("STP_STATE_DIR", defaultStateDir),
+		ScriptsRoot:            getEnv("STP_SCRIPTS_ROOT", ""),
+		PythonBin:              getEnv("STP_PYTHON_BIN", "python3"),
+		DiskPath:               getEnv("STP_DISK_PATH", "/"),
+		FlashKLaneLimit:        getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
+		VBUSSlotCount:          getUint32("STP_VBUS_SLOT_COUNT", 0),
+		HeartbeatInterval:      time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
+		CapabilitiesInterval:   time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
+		HealthTimeout:          time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
+		ShutdownGrace:          time.Duration(maxInt(1, getInt("STP_SHUTDOWN_GRACE_SECONDS", 15))) * time.Second,
+		SupervisedChild:        getBool("STP_SUPERVISED", false),
+		ReadyFile:              getEnv("STP_READY_FILE", ""),
+		SupervisedHealthWindow: time.Duration(maxInt64(0, getInt64("STP_HEALTH_WINDOW_MS", 0))) * time.Millisecond,
 	}
 
 	fs := flag.NewFlagSet("stp-agent", flag.ContinueOnError)
@@ -131,8 +159,12 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "print stp-agent version and exit")
 	fs.BoolVar(&cfg.HealthCheck, "health-check", false, "verify NATS (+ optional ADB) connectivity and exit")
 	fs.BoolVar(&cfg.RequireADBHealth, "require-adb", false, "fail --health-check if local ADB server is unreachable")
+	fs.BoolVar(&cfg.ReadOnlyTopology, "readonly-topology", cfg.ReadOnlyTopology, "verify NATS topology read-only without CreateStream/CreateKeyValue (env: STP_NATS_READONLY_TOPOLOGY)")
+	fs.BoolVar(&cfg.Supervise, "supervise", false, "run as rollback-capable parent supervisor for stp-agent (ADR-0075 D4)")
 	fs.StringVar(&cfg.HostID, "host-id", cfg.HostID, "host identifier (env: STP_HOST_ID)")
 	fs.StringVar(&cfg.NATSURL, "nats-url", cfg.NATSURL, "NATS JetStream URL (env: STP_NATS_URL)")
+	fs.StringVar(&cfg.ControlPlaneURL, "control-plane-url", cfg.ControlPlaneURL, "control plane base URL for V2 presign APIs (env: STP_CONTROL_PLANE_URL)")
+	fs.StringVar(&cfg.BinaryPath, "binary-path", cfg.BinaryPath, "path to stp-agent binary for atomic self-update (env: STP_BINARY_PATH)")
 	fs.StringVar(&cfg.ADBAddr, "adb-addr", cfg.ADBAddr, "local ADB server TCP addr (env: STP_ADB_ADDR)")
 	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "persistent local state/outbox directory (env: STP_STATE_DIR)")
 	fs.StringVar(&cfg.ScriptsRoot, "scripts-root", cfg.ScriptsRoot, "external script packages root (env: STP_SCRIPTS_ROOT)")
@@ -186,11 +218,12 @@ func (c Config) Validate() error {
 // RedactedSummary returns a safe diagnostic summary with zero credentials.
 func (c Config) RedactedSummary() string {
 	return fmt.Sprintf(
-		"host_id=%s instance=%s version=%s nats=%s adb=%s state_dir=%s k_lane=%d",
+		"host_id=%s instance=%s version=%s nats=%s readonly_topology=%t adb=%s state_dir=%s k_lane=%d",
 		c.HostID,
 		c.AgentInstanceID,
 		c.AgentVersion,
 		natsclient.RedactURL(c.NATSURL),
+		c.ReadOnlyTopology,
 		c.ADBAddr,
 		c.StateDir,
 		c.FlashKLaneLimit,
@@ -208,6 +241,13 @@ func generateInstanceID(hostID string) string {
 }
 
 func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a
 	}

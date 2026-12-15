@@ -1,11 +1,18 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,8 +21,10 @@ import (
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/outbox"
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
@@ -391,7 +400,7 @@ func TestCommandHandlerAcksStaleEpochDispatchInsteadOfNak(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	handler := buildCommandHandler(engMgr, obStore, func(string, ...any) {})
+	handler := buildCommandHandler(engMgr, obStore, nil, nil, nil, nil, nil, func(string, ...any) {})
 	activeCmd := &agentv2.StageDispatchCommand{
 		CommandId: "r3-e2", PlanRunId: 1, RootPlanRunId: 1, JobId: 7777, HostId: "host-r3-cmd", DeviceSerial: "D-R3",
 		ExecutionEpoch: 2, LeaseFencingToken: 10,
@@ -431,4 +440,420 @@ func (b blockExecutor) Execute(_ context.Context, _ engine.StepContext) (engine.
 	close(b.started)
 	<-b.gate
 	return engine.StepResult{ExitCode: 0}, nil
+}
+
+func TestReadOnlyTopologyHealthCheckFailsClosedOnEmptyNATS(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	boundedEnv := func(k string) string {
+		// Keep stream quota well within embedded NATS storage so non-readonly
+		// EnsureTopology would succeed if the readonly guard were removed (R5).
+		if k == "STP_NATS_STREAM_MAX_BYTES" {
+			return "67108864"
+		}
+		return ""
+	}
+
+	// 1. --readonly-topology MUST fail on unprovisioned broker with explicit readonly error AND zero mutations.
+	var outBuf, errBuf bytes.Buffer
+	code := runCLI(
+		[]string{"--health-check", "--readonly-topology", "--host-id", "host-ro-cli", "--nats-url", natsURL},
+		boundedEnv,
+		&outBuf,
+		&errBuf,
+	)
+	if code == 0 {
+		t.Fatalf("expected --health-check --readonly-topology to fail on empty NATS, stdout=%s", outBuf.String())
+	}
+	var failRep HealthReport
+	if err := json.Unmarshal(outBuf.Bytes(), &failRep); err != nil {
+		t.Fatalf("unmarshal failure HealthReport: %v (stdout=%s)", err, outBuf.String())
+	}
+	if failRep.OK || !strings.Contains(failRep.Error, "read-only topology verification failed") || !strings.Contains(errBuf.String(), "read-only topology verification failed") {
+		t.Fatalf("R5 regression: expected explicit read-only topology failure, got report=%+v stderr=%q", failRep, errBuf.String())
+	}
+
+	// Verify empty broker still has ZERO streams and ZERO KV buckets created!
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cp, err := natsclient.Connect(ctx, natsclient.Config{URL: natsURL, HostID: "cp"})
+	if err != nil {
+		t.Fatalf("cp Connect: %v", err)
+	}
+	defer cp.Close()
+	if _, err := cp.JetStream().Stream(ctx, natsclient.StreamEvents); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("R5 regression: --readonly-topology mutated broker StreamEvents: err=%v", err)
+	}
+	if _, err := cp.JetStream().KeyValue(ctx, natsclient.KVHostCapabilities); !errors.Is(err, jetstream.ErrBucketNotFound) {
+		t.Fatalf("R5 regression: --readonly-topology mutated broker KVHostCapabilities: err=%v", err)
+	}
+
+	// 2. Provision topology as control plane, then --readonly-topology MUST succeed.
+	if err := cp.EnsureTopology(ctx, natsclient.TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runCLI(
+		[]string{"--health-check", "--readonly-topology", "--host-id", "host-ro-cli", "--nats-url", natsURL},
+		boundedEnv,
+		&outBuf,
+		&errBuf,
+	)
+	if code != 0 {
+		t.Fatalf("expected --health-check --readonly-topology to pass after provisioning, code=%d stderr=%s", code, errBuf.String())
+	}
+}
+
+type fakePkgDownloader struct {
+	tarballs map[string][]byte
+}
+
+func (f fakePkgDownloader) DownloadFile(
+	_ context.Context,
+	role objstore.ObjectRole,
+	objectKey string,
+	destPath string,
+	expectedSHA256 string,
+) (objstore.TransferResult, error) {
+	if role != objstore.RoleTool {
+		return objstore.TransferResult{}, fmt.Errorf("unexpected role %q", role)
+	}
+	raw, ok := f.tarballs[objectKey]
+	if !ok {
+		return objstore.TransferResult{}, fmt.Errorf("missing object %q", objectKey)
+	}
+	sum := sha256.Sum256(raw)
+	gotHex := hex.EncodeToString(sum[:])
+	if expectedSHA256 != "" && gotHex != strings.ToLower(expectedSHA256) {
+		return objstore.TransferResult{}, objstore.ErrChecksumMismatch
+	}
+	if err := os.WriteFile(destPath, raw, 0o600); err != nil {
+		return objstore.TransferResult{}, err
+	}
+	return objstore.TransferResult{SHA256Hex: gotHex, Bytes: int64(len(raw))}, nil
+}
+
+func makeTestTarGz(t *testing.T, files map[string]string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o755,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func TestDaemonSyncPackagesUpdatesCapabilitiesKVAndReleaseNoticeTriggersGracefulRestart(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	stateDir := t.TempDir()
+	scriptsRoot := filepath.Join(stateDir, "scripts")
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Bin := []byte("stp-agent-binary-v2.0.0")
+	v2Bin := []byte("stp-agent-binary-v2.1.0")
+	v2Sum := sha256.Sum256(v2Bin)
+	v2SHA := hex.EncodeToString(v2Sum[:])
+	if err := os.WriteFile(binPath, v1Bin, 0o755); err != nil {
+		t.Fatalf("WriteFile v1 bin: %v", err)
+	}
+
+	pkgBytes, pkgSHA := makeTestTarGz(t, map[string]string{"run.py": "print('synced')\n"})
+	pkgDL := fakePkgDownloader{
+		tarballs: map[string][]byte{
+			"tools/packages/flash_firmware/1.4.2.tar.gz": pkgBytes,
+		},
+	}
+
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stp-agent-2.1.0" {
+			_, _ = w.Write(v2Bin)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer relSrv.Close()
+
+	// Control plane provisions topology first so daemon can run with ReadOnlyTopology=true!
+	cpCtx, cancelCP := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelCP()
+	cpClient, err := natsclient.Connect(cpCtx, natsclient.Config{URL: natsURL, HostID: "control-plane"})
+	if err != nil {
+		t.Fatalf("cp Connect: %v", err)
+	}
+	defer cpClient.Close()
+	if err := cpClient.EnsureTopology(cpCtx, natsclient.TopologyConfig{StreamMaxBytes: 64 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	defer cancelDaemon()
+	readyCh := make(chan struct{})
+	daemonDone := make(chan error, 1)
+
+	cfg := Config{
+		HostID:               "host-u4a-01",
+		AgentInstanceID:      "host-u4a-01-v1",
+		AgentVersion:         "2.0.0",
+		NATSURL:              natsURL,
+		ReadOnlyTopology:     true,
+		BinaryPath:           binPath,
+		ADBAddr:              "127.0.0.1:1",
+		StateDir:             stateDir,
+		ScriptsRoot:          scriptsRoot,
+		FlashKLaneLimit:      2,
+		HeartbeatInterval:    500 * time.Millisecond,
+		CapabilitiesInterval: 10 * time.Second, // long interval proves sync_packages triggers IMMEDIATE KV refresh!
+		HealthTimeout:        5 * time.Second,
+		ShutdownGrace:        3 * time.Second,
+	}
+	go func() {
+		daemonDone <- RunWithOptions(daemonCtx, cfg, nil, RuntimeOptions{
+			Executor:          daemonTestExecutor{},
+			PackageDownloader: pkgDL,
+			OnReady:           func() { close(readyCh) },
+		})
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("daemon v2.0.0 did not become ready")
+	}
+
+	// 1. Send control-plane JSON sync_packages command -> expect immediate host_capabilities KV refresh with exact pkgSHA!
+	syncJSON := []byte(`{"command":"sync_packages","emitted_at_unix_ms":1796862500000,"host_id":"host-u4a-01","packages":[{"name":"flash_firmware","version":"1.4.2","expected_sha256":"` + pkgSHA + `","actual_sha256":null}],"plan_run_id":404}`)
+	if _, err := cpClient.JetStream().Publish(cpCtx, natsclient.HostCommandSubject("host-u4a-01", "sync_packages"), syncJSON, jetstream.WithMsgID("sync-u4a-1")); err != nil {
+		t.Fatalf("publish sync_packages: %v", err)
+	}
+
+	var matchedPkg bool
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		caps, err := cpClient.GetHostCapabilities(cpCtx, "host-u4a-01")
+		if err == nil && caps != nil {
+			for _, p := range caps.GetInstalledPackages() {
+				if p.GetName() == "flash_firmware" && p.GetVersion() == "1.4.2" && p.GetSha256() == pkgSHA {
+					matchedPkg = true
+					break
+				}
+			}
+			if matchedPkg {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !matchedPkg {
+		t.Fatalf("host_capabilities KV did not reflect synced flash_firmware@1.4.2 with exact .stp-verified sha256=%s", pkgSHA)
+	}
+
+	// Listen for AgentReleaseResult events on STP_EVENTS.
+	evStream, err := cpClient.JetStream().Stream(cpCtx, natsclient.StreamEvents)
+	if err != nil {
+		t.Fatalf("Stream(STP_EVENTS): %v", err)
+	}
+	relCons, err := evStream.CreateOrUpdateConsumer(cpCtx, jetstream.ConsumerConfig{
+		Durable:       "cp_rel_u4a",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		FilterSubject: natsclient.HostReleaseEventSubject("host-u4a-01"),
+	})
+	if err != nil {
+		t.Fatalf("CreateOrUpdateConsumer: %v", err)
+	}
+
+	// 2. Send forbidden stp-agent-priv AgentReleaseNotice -> daemon rejects fail-closed and stays running!
+	_, err = cpClient.PublishEventEnvelope(cpCtx, natsclient.HostCommandSubject("host-u4a-01", "release"), "rel-priv-u4a", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_AgentReleaseNotice{
+			AgentReleaseNotice: &agentv2.AgentReleaseNotice{
+				ReleaseId:            "rel-priv-u4a",
+				TargetVersion:        "2.1.0",
+				Component:            "stp-agent-priv",
+				PresignedDownloadUrl: relSrv.URL + "/stp-agent-2.1.0",
+				Sha256:               v2SHA,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("publish forbidden release: %v", err)
+	}
+	rejMsg, err := relCons.Next(jetstream.FetchMaxWait(4 * time.Second))
+	if err != nil {
+		t.Fatalf("expected rejection AgentReleaseResult on STP_EVENTS: %v", err)
+	}
+	_ = rejMsg.Ack()
+	var rejEnv agentv2.Envelope
+	if err := proto.Unmarshal(rejMsg.Data(), &rejEnv); err != nil {
+		t.Fatalf("unmarshal rejection: %v", err)
+	}
+	if rejEnv.GetAgentReleaseResult().GetCurrentVersion() != "2.0.0" || !strings.Contains(rejEnv.GetAgentReleaseResult().GetDetail(), "rejected") {
+		t.Fatalf("unexpected rejection AgentReleaseResult: %+v", rejEnv.GetAgentReleaseResult())
+	}
+
+	// 3. Send valid stp-agent 2.1.0 AgentReleaseNotice -> daemon swaps binary and exits with ErrRestartForUpdate!
+	_, err = cpClient.PublishEventEnvelope(cpCtx, natsclient.HostCommandSubject("host-u4a-01", "release"), "rel-2.1.0-u4a", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_AgentReleaseNotice{
+			AgentReleaseNotice: &agentv2.AgentReleaseNotice{
+				ReleaseId:            "rel-2.1.0-u4a",
+				TargetVersion:        "2.1.0",
+				Component:            "stp-agent",
+				PresignedDownloadUrl: relSrv.URL + "/stp-agent-2.1.0",
+				Sha256:               v2SHA,
+				HealthWindowSeconds:  30,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("publish valid release: %v", err)
+	}
+	select {
+	case runErr := <-daemonDone:
+		if !errors.Is(runErr, ErrRestartForUpdate) {
+			t.Fatalf("expected ErrRestartForUpdate after staged release, got %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("daemon did not exit for staged self-update")
+	}
+
+	gotBin, _ := os.ReadFile(binPath)
+	if !bytes.Equal(gotBin, v2Bin) {
+		t.Fatalf("expected swapped binary v2.1.0 on disk")
+	}
+
+	// 4. Simulate systemd restarting into newly swapped v2.1.0 -> verifies NATS + capabilities KV, promotes & publishes result!
+	v2Ctx, cancelV2 := context.WithCancel(context.Background())
+	defer cancelV2()
+	v2Ready := make(chan struct{})
+	v2Done := make(chan error, 1)
+	cfgV2 := cfg
+	cfgV2.AgentInstanceID = "host-u4a-01-v2"
+	cfgV2.AgentVersion = "2.1.0"
+	go func() {
+		v2Done <- RunWithOptions(v2Ctx, cfgV2, nil, RuntimeOptions{
+			Executor:          daemonTestExecutor{},
+			PackageDownloader: pkgDL,
+			OnReady:           func() { close(v2Ready) },
+		})
+	}()
+	select {
+	case <-v2Ready:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("restarted v2.1.0 daemon did not become ready")
+	}
+
+	promoMsg, err := relCons.Next(jetstream.FetchMaxWait(4 * time.Second))
+	if err != nil {
+		t.Fatalf("expected promoted AgentReleaseResult on STP_EVENTS: %v", err)
+	}
+	_ = promoMsg.Ack()
+	var promoEnv agentv2.Envelope
+	if err := proto.Unmarshal(promoMsg.Data(), &promoEnv); err != nil {
+		t.Fatalf("unmarshal promotion: %v", err)
+	}
+	promo := promoEnv.GetAgentReleaseResult()
+	if promo == nil || promo.GetRolledBack() || promo.GetCurrentVersion() != "2.1.0" || promo.GetDetail() != "promoted" {
+		t.Fatalf("unexpected promotion AgentReleaseResult: %+v", promo)
+	}
+
+	cancelV2()
+	select {
+	case err := <-v2Done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("v2 daemon shutdown err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("v2 daemon did not stop cleanly")
+	}
+}
+
+func TestSystemdStartupRollbackOnMidInitFailure(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	stateDir := t.TempDir()
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Bin := []byte("known-good-v1-binary")
+	v2Bin := []byte("broken-v2-binary")
+	v2Sum := sha256.Sum256(v2Bin)
+	if err := os.WriteFile(binPath, v1Bin, 0o755); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(v2Bin)
+	}))
+	defer relSrv.Close()
+
+	// Stage a pending release v2.0.0 -> v2.1.0.
+	mgr, err := updater.NewManager(updater.Config{
+		HostID:         "host-r4-midinit",
+		CurrentVersion: "2.0.0",
+		BinaryPath:     binPath,
+		StateDir:       filepath.Join(stateDir, "updater"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("updater.NewManager: %v", err)
+	}
+	if _, err := mgr.ApplyRelease(context.Background(), &agentv2.AgentReleaseNotice{
+		ReleaseId:            "rel-r4-midinit",
+		TargetVersion:        "2.1.0",
+		Component:            updater.ComponentAgent,
+		PresignedDownloadUrl: relSrv.URL,
+		Sha256:               hex.EncodeToString(v2Sum[:]),
+	}); err != nil {
+		t.Fatalf("ApplyRelease: %v", err)
+	}
+
+	// Boot v2.1.0 in systemd mode with NATS reachable & topology valid, but broken objstore ControlPlaneURL
+	// causing a mid-init failure AFTER NATS connect (R4).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = RunWithOptions(ctx, Config{
+		HostID:             "host-r4-midinit",
+		AgentInstanceID:    "host-r4-midinit-v2",
+		AgentVersion:       "2.1.0",
+		NATSURL:            natsURL,
+		NATSStreamMaxBytes: 32 * 1024 * 1024,
+		ControlPlaneURL:    "://invalid-control-plane-url",
+		BinaryPath:         binPath,
+		ADBAddr:            "127.0.0.1:1",
+		StateDir:           stateDir,
+		ScriptsRoot:        filepath.Join(stateDir, "scripts"),
+		FlashKLaneLimit:    2,
+		SupervisedChild:    false,
+	}, nil, RuntimeOptions{})
+	if err == nil {
+		t.Fatalf("expected RunWithOptions to fail on invalid ControlPlaneURL")
+	}
+
+	// Verify automatic rollback restored v1 binary, cleared pending_release.json, and persisted RolledBack=true!
+	restored, _ := os.ReadFile(binPath)
+	if !bytes.Equal(restored, v1Bin) {
+		t.Fatalf("R4 regression: mid-init failure did NOT roll back binary to v1")
+	}
+	if pending, _ := mgr.StateStore().LoadPendingRelease(); pending != nil {
+		t.Fatalf("R4 regression: pending_release.json still exists after mid-init rollback: %+v", pending)
+	}
+	res, _ := mgr.StateStore().LoadPendingResult()
+	if res == nil || !res.RolledBack || res.CurrentVersion != "2.0.0" {
+		t.Fatalf("R4 regression: expected RolledBack=true result for 2.0.0, got %+v", res)
+	}
 }
