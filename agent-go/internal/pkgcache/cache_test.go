@@ -7,9 +7,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -39,15 +43,23 @@ func buildTarGzBytes(t *testing.T, entries []tarSpec) ([]byte, string) {
 				mode = 0o644
 			}
 		}
-		hdr := &tar.Header{
-			Name:     e.name,
-			Typeflag: e.typeflag,
-			Mode:     mode,
-			Size:     int64(len(e.body)),
-			Linkname: e.linkname,
-		}
-		if e.typeflag != tar.TypeReg {
-			hdr.Size = 0
+		var hdr *tar.Header
+		if e.typeflag == tar.TypeXGlobalHeader {
+			hdr = &tar.Header{
+				Typeflag:   tar.TypeXGlobalHeader,
+				PAXRecords: map[string]string{"comment": "git-archive-meta"},
+			}
+		} else {
+			hdr = &tar.Header{
+				Name:     e.name,
+				Typeflag: e.typeflag,
+				Mode:     mode,
+				Size:     int64(len(e.body)),
+				Linkname: e.linkname,
+			}
+			if e.typeflag != tar.TypeReg {
+				hdr.Size = 0
+			}
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatalf("WriteHeader(%s): %v", e.name, err)
@@ -107,7 +119,7 @@ func TestSyncPackagesCacheHitAndADR0051MarkerScanParity(t *testing.T) {
 	})
 	dl := &fakeDownloader{
 		objects: map[string][]byte{
-			"packages/monkey_launch/2.3.11.tar.gz": tarBytes,
+			"tools/packages/monkey_launch/2.3.11.tar.gz": tarBytes,
 		},
 	}
 	root := t.TempDir()
@@ -237,8 +249,9 @@ func TestExtractTarGzSafeRejectsUnsafe3169Vectors(t *testing.T) {
 		})
 	}
 
-	// Positive sanity: allowlisted system python symlink + in-root relative symlink (venv convention per ADR-0051) with no child writes through them MUST be allowed.
+	// Positive sanity: allowlisted system python symlink + in-root relative symlink + PAX global header (git archive).
 	rawOK, _ := buildTarGzBytes(t, []tarSpec{
+		{name: "pax_global_header", typeflag: tar.TypeXGlobalHeader},
 		{name: "venv/bin/python3", typeflag: tar.TypeSymlink, linkname: "/usr/bin/python3"},
 		{name: "venv/bin/python", typeflag: tar.TypeSymlink, linkname: "python3"},
 		{name: "run.py", typeflag: tar.TypeReg, body: "print('ok')\n"},
@@ -249,5 +262,90 @@ func TestExtractTarGzSafeRejectsUnsafe3169Vectors(t *testing.T) {
 	}
 	if err := ExtractTarGzSafe(tarOK, t.TempDir()); err != nil {
 		t.Fatalf("expected valid venv symlink package to extract cleanly, got %v", err)
+	}
+}
+
+func TestPkgCacheWithRealObjstoreClientEnforcingRoleToolPrefix(t *testing.T) {
+	tarBytes, pkgSHA := buildTarGzBytes(t, []tarSpec{
+		{name: "run.py", typeflag: tar.TypeReg, body: "print('r1-verified')\n", mode: 0o755},
+	})
+
+	// Separate storage server (presigned GET must carry zero control-plane secret headers).
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Agent-Secret") != "" {
+			http.Error(w, "secret leaked to storage", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != "/bucket/tools/packages/flash_firmware/1.4.2.tar.gz" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(tarBytes)
+	}))
+	defer s3Srv.Close()
+
+	// Control-plane presign server enforcing backend/services/artifact_store_v2.py::_ROLE_REQUIRED_PREFIX[TOOL]="tools/".
+	var requestedKey string
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/artifacts/presign-download" {
+			http.NotFound(w, r)
+			return
+		}
+		role := r.URL.Query().Get("role")
+		key := r.URL.Query().Get("object_key")
+		requestedKey = key
+		w.Header().Set("Content-Type", "application/json")
+		if role != "tool" || !strings.HasPrefix(key, "tools/") {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": nil,
+				"error": map[string]any{
+					"code":    "OBJECT_KEY_PREFIX_FORBIDDEN",
+					"message": "role=tool requires key prefix 'tools/'",
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"download_url": s3Srv.URL + "/bucket/" + key,
+				"method":       "GET",
+				"bucket":       "stp-v2",
+				"object_key":   key,
+				"ttl_seconds":  300,
+			},
+			"error": nil,
+		})
+	}))
+	defer cpSrv.Close()
+
+	objClient, err := objstore.NewClient(objstore.Config{
+		ControlPlaneBaseURL: cpSrv.URL,
+		AgentSecret:         "test-secret-do-not-leak",
+		HostID:              "host-r1-01",
+		TempDir:             t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("objstore.NewClient: %v", err)
+	}
+
+	scriptsRoot := t.TempDir()
+	cache, err := NewCache(scriptsRoot, objClient)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+
+	sum := cache.SyncPackages(context.Background(), []natsclient.SyncPackagesItem{
+		{Name: "flash_firmware", Version: "1.4.2", ExpectedSHA256: pkgSHA},
+	})
+	if sum.Failed != 0 || !sum.Changed || len(sum.Results) != 1 || sum.Results[0].Status != "installed" {
+		t.Fatalf("SyncPackages via real objstore.Client failed: %+v", sum)
+	}
+	if requestedKey != "tools/packages/flash_firmware/1.4.2.tar.gz" {
+		t.Fatalf("presign-download received key=%q, want tools/packages/flash_firmware/1.4.2.tar.gz", requestedKey)
+	}
+	pkgs := ScanInstalled(scriptsRoot)
+	if len(pkgs) != 1 || pkgs[0].GetSha256() != pkgSHA {
+		t.Fatalf("ScanInstalled mismatch after real objstore sync: %+v", pkgs)
 	}
 }

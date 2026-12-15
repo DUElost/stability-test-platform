@@ -1618,6 +1618,24 @@ func TestOfflineExpectedSpecialtiesSkipImplicit4ABootCompletedGate(t *testing.T)
 	if !IsOfflineExpected("", []*agentv2.StageStepSpec{{ActionName: "script:powercycle_setup"}}) {
 		t.Fatalf("IsOfflineExpected missed powercycle_setup step")
 	}
+	// R2: Single-Plan combined Stage 1 FLASH + Stage 3/4A monkey (with or without explicit specialty_key)
+	// MUST NOT disable Stage 4A sys.boot_completed=1!
+	combinedFlashMonkeySteps := []*agentv2.StageStepSpec{
+		{StepId: "flash", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "flash_firmware"},
+		{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+		{StepId: "mon", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+	}
+	if IsOfflineExpected("monkey", combinedFlashMonkeySteps) {
+		t.Fatalf("R2 regression: Stage 1 flash_firmware must NOT mark combined monkey plan as offline-expected")
+	}
+	if IsOfflineExpected("", combinedFlashMonkeySteps) {
+		t.Fatalf("R2 regression: Stage 1 flash_firmware + Stage 3/4A steps with empty specialty must NOT disable 4A boot gate")
+	}
+	if !IsOfflineExpected("", []*agentv2.StageStepSpec{
+		{StepId: "flash-only", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "flash_firmware"},
+	}) {
+		t.Fatalf("pure Stage 1 flash-only plan should remain offline-expected")
+	}
 
 	var bootChecks atomic.Int32
 	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
@@ -1674,5 +1692,25 @@ func TestOfflineExpectedSpecialtiesSkipImplicit4ABootCompletedGate(t *testing.T)
 	mgr.Wait()
 	if repMK.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED || bootChecks.Load() < 2 {
 		t.Fatalf("expected monkey to fail on implicit boot gate, got status=%v bootChecks=%d", repMK.GetTerminalStatus(), bootChecks.Load())
+	}
+
+	// 3. R2: Combined single-Plan 1.FLASH (flash_firmware) + 3.TEST_LAUNCH + 4A (monkey)
+	//    MUST still enforce implicit sys.boot_completed=1 gate during Stage 4A!
+	bootChecks.Store(0)
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r2-flash-monkey", PlanRunId: 3, RootPlanRunId: 3, JobId: 9803, HostId: "h-offline-policy", DeviceSerial: "D-FM",
+		ExecutionEpoch: 1, LeaseFencingToken: 3, SpecialtyKey: "monkey", EffectiveDurationSeconds: 5,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "flash", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "flash_firmware"},
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+			{StepId: "mon", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch(flash+monkey): %v", err)
+	}
+	repFM := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if repFM.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED || bootChecks.Load() < 2 {
+		t.Fatalf("R2 regression: combined 1.FLASH+4A monkey job skipped implicit boot gate: status=%v bootChecks=%d", repFM.GetTerminalStatus(), bootChecks.Load())
 	}
 }

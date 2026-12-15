@@ -10,23 +10,23 @@ Related ADRs: [ADR-0075](../../adr/ADR-0075-v2-go-agent-and-privilege-runtime.md
 
 承接 `V2-S2-U3`（`#4494`）中留待本单元收口的四项运行时生产就绪能力，在保持 `agent-go/` 与存量 `backend/agent/` 完全隔离的前提下，完成竖切 2 第四子单元 `V2-S2-U4a`（将提权二进制 `cmd/stp-agent-priv/` 独立切分为紧随其后的 `V2-S2-U4b`，确保每笔 PR 评审面清晰收敛）：
 
-1. **`agent-go/internal/pkgcache/`（ADR-0051 / `#3169` / `admission_v2.py` 对齐）**：
-   - 新增内容寻址脚本/工具包本地缓存与 V2 `sync_packages` 处理器：`EnsurePackage` 按 `packages/<name>/<version>.tar.gz` 经 `objstore`（`RoleTool`）按需拉取，下载后执行独立二次 SHA-256 校验（防自定义下载器遗漏校验），再通过两阶段 `#3169` 安全解包守卫与 Go `os.OpenRoot` 内核级根目录约束解包（与 `backend/agent/tool_cache.py` 对齐并收紧绝对软链面：仅放行普通文件/目录/软链，拒绝对路径、`..` 越界、驱动器前缀、重复成员、跨成员经软链前缀落盘、相对软链 `..` 逃逸、任意宿主路径绝对软链、归档伪造 `.stp-verified` 标记及单文件 256 MiB / 总量 512 MiB / 成员数 10000 上限，绝对软链仅白名单放行工具 venv 所需的系统 Python 解释器路径）；
+1. **`agent-go/internal/pkgcache/`（ADR-0051 / `#3169` / `artifact_store_v2.py` & `admission_v2.py` 对齐）**：
+   - 新增内容寻址脚本/工具包本地缓存与 V2 `sync_packages` 处理器：`EnsurePackage` 按与控制面 `backend/services/artifact_store_v2.py::_ROLE_REQUIRED_PREFIX[ObjectRole.TOOL] = "tools/"` 严格一致的 `tools/packages/<name>/<version>.tar.gz` 经 `objstore`（`RoleTool`）按需拉取，下载后执行独立二次 SHA-256 校验（防自定义下载器遗漏校验），再通过两阶段 `#3169` 安全解包守卫与 Go `os.OpenRoot` 内核级根目录约束解包（仅放行普通文件/目录/软链并跳过 PAX 全局头，拒绝对路径、`..` 越界、驱动器前缀、重复成员、跨成员经软链前缀落盘、相对软链 `..` 逃逸、任意宿主路径绝对软链、归档伪造 `.stp-verified` 标记及单文件 256 MiB / 总量 512 MiB / 成员数 10000 上限，绝对软链仅白名单放行工具 venv 所需的系统 Python 解释器路径）；
    - 解包校验通过后在目录内原子落盘 `.stp-verified`（内容为 64 位小写 `package_sha256`）并以原子 `rename` 切换目录；`ScanInstalled` 优先读取 `.stp-verified`，消除 `V2-S2-U3` 时期目录哈希与控制面 `Script.package_sha256` 口径分叉，确保 `HostCapabilitiesSnapshot.installed_packages` 与 `backend/services/admission_v2.py` 字节级一致；
-   - `cmd/stp-agent/` 收到 `sync_packages` 并在缓存发生变更时立即调用 `telPub.UpdateCapabilities(...)` 刷新 `host_capabilities` KV（无需等待周期心跳）。
+   - `cmd/stp-agent/` 仅在配置了 `PackageDownloader` 时动态广告 `pkgcache_adr0051`，收到 `sync_packages` 时按瞬态错误（`CommandNak` 带退避）与确定性校验错误（`CommandAck`）分流，并在变更或全命中时立即调用 `telPub.UpdateCapabilities(...)` 刷新 `host_capabilities` KV。
 2. **`agent-go/internal/updater/`（ADR-0075 D4 / `#3324` / ADR-0037 边界）**：
-   - `Manager.ApplyRelease` 严格验证 `AgentReleaseNotice`，对任何 `component != "stp-agent"`（包括 `stp-agent-priv`）执行 fail-closed 拒收，完整守住 ADR-0037 提权器 `root:root 0755` 不可由非特权 Agent 自改写的不变量；
+   - `Manager.ApplyRelease` 严格验证 `AgentReleaseNotice`（规范化 `TrimSpace` 后的 `release_id` 与 URL），对任何 `component != "stp-agent"`（包括 `stp-agent-priv`）执行 fail-closed 拒收，完整守住 ADR-0037 提权器 `root:root 0755` 不可由非特权 Agent 自改写的不变量；
    - 若磁盘存在未确认的 `pending_release.json`，直接返回 `ErrUpdateInProgress`，防止重叠发布覆盖上一已知良好 `.prev` 备份；
-   - 通过无重定向、零控制面凭据的预签名流下载候选二进制至同目录临时文件、校验 64 位 SHA-256、`chmod 0755` + `fsync`，原子备份当前在线二进制至 `.prev` 并持久化 `pending_release.json`（`0600` + 原子 `rename` + 目录 `fsync`），随后原子 `rename` 切换目标二进制并通知守护进程优雅结束活跃作业（执行有界 5A 解除与 Outbox 落盘）后以退出码 `75`（`ExitCodeRestartForUpdate`）退出；
-   - 提供双模式 30 秒健康窗口验收与自动回滚：
-     - **内置监督器模式（`stp-agent --supervise`）**：父进程为子进程注入 `STP_SUPERVISED=1` 与独立 `STP_READY_FILE`，绝不在命令行参数泄露 NATS 凭据；子进程必须在完成 NATS 建连、拓扑校验、可选本地 ADB 探测及首次 `host_capabilities` KV 写入（`telemetry.Publisher.PublishCapabilitiesOnce`）后原子写入含精确 `pid` 与 `agent_version` 的 `ReadyMarker`；窗口内子进程崩溃、版本不符或超时未就绪，监督器终止子进程组、核验 `.prev` SHA-256 后原子回滚并写入 `pending_result.json`（`RolledBack=true`）重启旧版；
-     - **systemd 托管模式（默认无 `--supervise`）**：新进程启动时若存在 `pending_release.json`，在 NATS 建连、拓扑校验、版本核对、可选 ADB 探测与首次 `host_capabilities` KV 写入任一步失败时由 `ReconcilePendingOnStartup` 立即原子回滚至 `.prev`、写入 `pending_result.json` 并返回 `ErrRolledBack` 触发 systemd 重启旧版；
+   - 通过无重定向、零控制面凭据的预签名流下载候选二进制至同目录临时文件（硬上限 256 MiB）、校验流内与落盘独立二次 64 位 SHA-256、`chmod 0755` + `fsync`，原子备份当前在线二进制至 `.prev` 并持久化 `pending_release.json`（`0600` + 原子 `rename` + 目录 `fsync`），随后原子 `rename` 切换目标二进制并通知守护进程优雅结束活跃作业（执行有界 5A 解除与 Outbox 落盘）后以退出码 `75`（`ExitCodeRestartForUpdate`）退出；
+   - 提供双模式 30 秒健康窗口验收与自动回滚，强校验非空 `HostID`、`TargetVersion` 与回滚备份 `PreviousSHA256`（不得因空串跳过）：
+     - **内置监督器模式（`stp-agent --supervise`）**：父进程为子进程注入 `STP_SUPERVISED=1`、`STP_READY_FILE` 与与有效健康窗口一致的 `STP_HEALTH_WINDOW_MS`，绝不在命令行参数泄露 NATS 凭据；子进程必须在完成 NATS 建连、拓扑校验、可选本地 ADB 探测及首次 `host_capabilities` KV 写入（`telemetry.Publisher.PublishCapabilitiesOnce`）后原子写入含精确 `pid`、`host_id` 与 `agent_version` 的 `ReadyMarker`；窗口内子进程崩溃、身份/版本不符或超时未就绪，监督器终止子进程组、核验 `.prev` SHA-256 后原子回滚并写入 `pending_result.json`（`RolledBack=true`）重启旧版；晋升写入 `pending_result.json` 或清除 `pending_release.json` 失败时绝不静默吞错；
+     - **systemd 托管模式（默认无 `--supervise`）**：`updMgr` 作为启动第一步初始化，后续任一启动初始化步骤（`outbox`/`nats`/`topology`/`adb`/`objstore`/`pkgcache`/`engine`/`telemetry`）或启动健康核验（NATS、版本/HostID、可选 ADB、首次 `host_capabilities` KV）失败时均统一走 `ReconcilePendingOnStartup` 立即原子回滚至 `.prev`、写入 `pending_result.json` 并返回错误触发 systemd 重启旧版；
    - `FlushPendingResult` 在启动与周期循环中将 `pending_result.json` 以 `AgentReleaseResult` Envelope 发布到 `STP_EVENTS`（`stp.events.host.release.<enc_host>`），仅在收到 JetStream Broker 确认后清除本地持久化文件。
 3. **`agent-go/internal/natsclient/`（ADR-0075 D5 最小权限拓扑与长任务续租）**：
    - 新增纯只读 `VerifyTopology(ctx)`，仅调用只读 `Stream(...)` 与 `KeyValue(...)` 校验 `STP_EVENTS`、`STP_COMMANDS` 及 `device_presence`/`host_capabilities`/`job_progress` 可访问性，绝不触发 `CreateStream`/`CreateKeyValue`；`cmd/stp-agent/` 启动与 `--health-check` 均改为优先只读验证，配合 `--readonly-topology` / `STP_NATS_READONLY_TOPOLOGY=1` 在拓扑缺失时 fail-closed，解除每主机最小权限 NKey/mTLS 凭据的权限假设；
-   - 为 `ConsumeHostCommands` 增加执行期 `msg.InProgress()` 续租心跳（每 20s，handler 返回前同步回收 goroutine），避免大体积 `sync_packages` 或自更新下载超过 `AckWait=60s` 导致 JetStream 误重投。
-4. **`agent-go/internal/engine/`（ADR-0072 D2.1 / `plan_run_offline_policy.py` 对齐）**：
-   - 新增 `IsOfflineExpected(specialtyKey, steps)`（对齐 `backend/services/plan_run_offline_policy.py`：`power-cycle` / `aging-ddr` / `flash` 及对应步骤名/前缀），Stage 4A 在命中预期离线专项时自动跳过隐式 `check_boot_completed` 门禁，同时对 `monkey` / `mtbf` 等常在线专项继续严格执行 `sys.boot_completed=1` 连续失败判定。
+   - `ConsumeHostCommands`（委托 `ConsumeHostCommandsWithOptions`）采用无重叠预取的单条 `Fetch(1)` 拉取循环与执行期 `msg.InProgress()` 续租心跳（默认 `AckWait=60s`、每 `20s` 续租，handler 返回前同步回收 goroutine），既防止大包/自更新下载超 `AckWait` 重投，又彻底避免预取缓冲区内后续消息因队头阻塞而提前触发 `AckWait` 误重投。
+4. **`agent-go/internal/engine/`（ADR-0072 D2.1 / ADR-0073 D2.1 & D4.1 分阶段预期离线策略）**：
+   - 新增阶段感知的 `IsOfflineExpected(specialtyKey, steps)`：对显式离线专项（`power-cycle`/`aging-ddr`/`flash`）及非刷机阶段的对应步骤跳过 Stage 4A 隐式 `check_boot_completed` 门禁；同时忽略已完成前置 Stage 1 `WORKFLOW_STAGE_FLASH` 与后置 Stage 5A/5B 步骤，确保单 Plan 内置「`1.FLASH` + `3.TEST_LAUNCH(monkey/mtbf/sleep/gpu)` + `4A`」常在线专项严格保留 `sys.boot_completed=1` 门禁。
 
 ## Alternatives
 

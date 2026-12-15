@@ -476,3 +476,109 @@ func TestSupervisorAutoRollbackOnCrashingAndUnhealthyCandidate(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdaterStrictVersionHostIDBackupSHAAndPromotionPersistenceErrors(t *testing.T) {
+	// 1. verifyChildReadyMarker MUST reject empty AgentVersion, empty HostID, and wrong HostID (R4).
+	readyPath := filepath.Join(t.TempDir(), "ready.json")
+	pending := &PendingReleaseState{
+		ReleaseID:     "rel-r4",
+		HostID:        "host-real",
+		TargetVersion: "2.1.0",
+	}
+	badMarkers := []ReadyMarker{
+		{PID: 42, HostID: "host-real", AgentVersion: "", NATSOK: true, CapabilitiesPublished: true},
+		{PID: 42, HostID: "WRONG-HOST", AgentVersion: "2.1.0", NATSOK: true, CapabilitiesPublished: true},
+		{PID: 42, HostID: "", AgentVersion: "2.1.0", NATSOK: true, CapabilitiesPublished: true},
+		{PID: 42, HostID: "host-real", AgentVersion: "2.0.0", NATSOK: true, CapabilitiesPublished: true},
+	}
+	for i, m := range badMarkers {
+		if err := WriteReadyMarker(readyPath, m); err != nil {
+			t.Fatalf("WriteReadyMarker(%d): %v", i, err)
+		}
+		if err := verifyChildReadyMarker(readyPath, 42, pending, false); err == nil {
+			t.Fatalf("R4 regression: verifyChildReadyMarker accepted invalid marker #%d: %+v", i, m)
+		}
+	}
+
+	// 2. restoreBackupAtomic MUST fail closed when PreviousSHA256 is empty (R4).
+	backupPath := filepath.Join(t.TempDir(), "stp-agent.prev")
+	targetPath := filepath.Join(t.TempDir(), "stp-agent")
+	_ = os.WriteFile(backupPath, []byte("v1"), 0o755)
+	_ = os.WriteFile(targetPath, []byte("v2"), 0o755)
+	if err := restoreBackupAtomic(&PendingReleaseState{
+		PreviousBackupPath: backupPath,
+		TargetBinaryPath:   targetPath,
+		PreviousSHA256:     "",
+	}); err == nil {
+		t.Fatalf("R4 regression: restoreBackupAtomic skipped checksum validation on empty PreviousSHA256")
+	}
+
+	// 3. ReconcilePendingOnStartup MUST fail and roll back when CurrentVersion is empty or HostID mismatches (R4).
+	stateDir := filepath.Join(t.TempDir(), "updater")
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Payload := []byte("known-good-v1")
+	v2Payload := []byte("candidate-v2")
+	_ = os.WriteFile(binPath, v1Payload, 0o755)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(v2Payload)
+	}))
+	defer srv.Close()
+
+	mgrV1, _ := NewManager(Config{HostID: "host-real", CurrentVersion: "2.0.0", BinaryPath: binPath, StateDir: stateDir}, nil)
+	if _, err := mgrV1.ApplyRelease(context.Background(), &agentv2.AgentReleaseNotice{
+		ReleaseId:            "rel-empty-ver",
+		TargetVersion:        "2.1.0",
+		Component:            ComponentAgent,
+		PresignedDownloadUrl: srv.URL,
+		Sha256:               sha256Bytes(v2Payload),
+	}); err != nil {
+		t.Fatalf("ApplyRelease: %v", err)
+	}
+	mgrEmptyVer, _ := NewManager(Config{HostID: "host-real", CurrentVersion: "", BinaryPath: binPath, StateDir: stateDir}, nil)
+	if _, err := mgrEmptyVer.ReconcilePendingOnStartup(context.Background(), 200*time.Millisecond, func(context.Context) error { return nil }); !errors.Is(err, ErrRolledBack) {
+		t.Fatalf("R4 regression: ReconcilePendingOnStartup with empty CurrentVersion must roll back, got err=%v", err)
+	}
+	if restored, _ := os.ReadFile(binPath); !bytes.Equal(restored, v1Payload) {
+		t.Fatalf("expected rollback to v1 after empty CurrentVersion")
+	}
+
+	// 4. RunSupervisor MUST NOT swallow SavePendingResult / ClearPendingRelease errors on promotion (R4).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		supState := filepath.Join(t.TempDir(), "sup-ro")
+		supBinDir := t.TempDir()
+		supBin := filepath.Join(supBinDir, "stp-agent")
+		_ = os.WriteFile(supBin, []byte("#!/bin/sh\nsleep 2\nexit 0\n"), 0o755)
+		store, _ := OpenStateStore(supState)
+		_ = store.SavePendingRelease(&PendingReleaseState{
+			ReleaseID:           "rel-ro-promote",
+			HostID:              "host-ro",
+			Component:           ComponentAgent,
+			PreviousVersion:     "2.0.0",
+			TargetVersion:       "2.1.0",
+			PreviousBackupPath:  supBin,
+			PreviousSHA256:      sha256Bytes([]byte("#!/bin/sh\nsleep 2\nexit 0\n")),
+			TargetBinaryPath:    supBin,
+			TargetSHA256:        sha256Bytes([]byte("#!/bin/sh\nsleep 2\nexit 0\n")),
+			HealthWindowSeconds: 5,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		err := RunSupervisor(ctx, SupervisorConfig{
+			BinaryPath:         supBin,
+			StateDir:           supState,
+			HealthPollInterval: 20 * time.Millisecond,
+			WindowOverride:     500 * time.Millisecond,
+			ShutdownGrace:      500 * time.Millisecond,
+			HealthProbeFn: func(_ context.Context, _ string) error {
+				// Make stateDir read-only right before promotion writes pending_result.json.
+				_ = os.Chmod(supState, 0o500)
+				return nil
+			},
+		})
+		_ = os.Chmod(supState, 0o700)
+		if err == nil || !strings.Contains(err.Error(), "persist promotion result") {
+			t.Fatalf("R4 regression: RunSupervisor swallowed promotion persistence error, got err=%v", err)
+		}
+	}
+}

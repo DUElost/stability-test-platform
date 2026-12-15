@@ -1,8 +1,9 @@
 // Package pkgcache implements the ADR-0051 content-addressed script/tool package
 // cache and V2 `sync_packages` pull handler (ADR-0074 D4, ADR-0075 D2, ADR-0076 D1).
 //
-// Alignment with Python `backend/agent/tool_cache.py`:
-//   - Packages live at object key `packages/<name>/<version>.tar.gz` under ObjectRole `tool`.
+// Alignment with Python `backend/agent/tool_cache.py` & `backend/services/artifact_store_v2.py`:
+//   - Packages live at object key `tools/packages/<name>/<version>.tar.gz` under ObjectRole `tool`
+//     (matching `_ROLE_REQUIRED_PREFIX[ObjectRole.TOOL] = "tools/"`).
 //   - Downloaded tarballs are verified against `expected_sha256` before extraction.
 //   - Extraction enforces #3169 two-pass archive rejection (no traversal, no hardlinks/devices,
 //     no duplicate paths, no writes through symlink prefixes, plus bounded tar-bomb limits).
@@ -37,6 +38,10 @@ const (
 	// VerifyMarkerFile mirrors backend/agent/tool_cache.py::_VERIFY_MARKER.
 	VerifyMarkerFile = ".stp-verified"
 
+	// DefaultObjectKeyPrefix aligns ADR-0051 packages with control-plane
+	// backend/services/artifact_store_v2.py::_ROLE_REQUIRED_PREFIX[ObjectRole.TOOL] = "tools/".
+	DefaultObjectKeyPrefix = "tools/packages"
+
 	maxArchiveMembers    = 10000
 	maxArchiveFileBytes  = 256 * 1024 * 1024 // 256 MiB per member
 	maxArchiveTotalBytes = 512 * 1024 * 1024 // 512 MiB total uncompressed
@@ -49,6 +54,9 @@ var (
 
 	// ErrUnsafeArchive indicates a tar.gz package violated #3169 extraction boundaries.
 	ErrUnsafeArchive = errors.New("pkgcache: unsafe archive member")
+
+	// ErrDownloaderNotConfigured indicates a cache miss occurred with no PackageDownloader.
+	ErrDownloaderNotConfigured = errors.New("pkgcache: downloader not configured")
 
 	safeRefRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,128}$`)
 
@@ -99,7 +107,6 @@ type SyncSummary struct {
 type Cache struct {
 	scriptsRoot string
 	downloader  PackageDownloader
-	keyPrefix   string
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -115,7 +122,6 @@ func NewCache(scriptsRoot string, downloader PackageDownloader) (*Cache, error) 
 	return &Cache{
 		scriptsRoot: root,
 		downloader:  downloader,
-		keyPrefix:   "packages",
 		locks:       make(map[string]*sync.Mutex),
 	}, nil
 }
@@ -133,13 +139,14 @@ func ValidatePackageRef(name, version string) (string, string, error) {
 	return n, v, nil
 }
 
-// ObjectKeyForPackage returns the canonical ADR-0051 object key `packages/<name>/<version>.tar.gz`.
+// ObjectKeyForPackage returns the canonical V2 RoleTool object key
+// `tools/packages/<name>/<version>.tar.gz` matching backend/services/artifact_store_v2.py.
 func ObjectKeyForPackage(name, version string) (string, error) {
 	n, v, err := ValidatePackageRef(name, version)
 	if err != nil {
 		return "", err
 	}
-	key := fmt.Sprintf("packages/%s/%s.tar.gz", n, v)
+	key := fmt.Sprintf("%s/%s/%s.tar.gz", DefaultObjectKeyPrefix, n, v)
 	return objstore.ValidateObjectKey(key)
 }
 
@@ -179,7 +186,7 @@ func (c *Cache) EnsurePackage(ctx context.Context, name, version, expectedSHA256
 	}
 
 	if c.downloader == nil {
-		return "", false, fmt.Errorf("pkgcache: downloader not configured for missing package %s@%s", n, v)
+		return "", false, fmt.Errorf("%w for missing package %s@%s", ErrDownloaderNotConfigured, n, v)
 	}
 	objectKey, err := ObjectKeyForPackage(n, v)
 	if err != nil {
@@ -374,6 +381,9 @@ func ExtractTarGzSafe(tarGzPath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("pkgcache: read tar: %w", err)
 		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
 		if strings.Contains(hdr.Name, "..") || strings.HasPrefix(hdr.Name, "/") || strings.Contains(hdr.Name, "\\") {
 			return fmt.Errorf("%w: unsafe member path %q", ErrUnsafeArchive, hdr.Name)
 		}
@@ -478,6 +488,9 @@ func validateTarGzArchive(tarGzPath string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("pkgcache: scan tar: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		if len(all) >= maxArchiveMembers {
 			return fmt.Errorf("%w: archive exceeds max member count %d", ErrUnsafeArchive, maxArchiveMembers)

@@ -25,36 +25,37 @@ var Version = "2.0.0-dev"
 
 // Config holds runtime configuration for the stp-agent V2 Go daemon.
 type Config struct {
-	HostID               string
-	AgentInstanceID      string
-	AgentVersion         string
-	PrivVersion          string
-	NATSURL              string
-	NATSAuth             natsclient.AuthConfig
-	NATSStreamMaxBytes   int64
-	ReadOnlyTopology     bool
-	DurableConsumer      string
-	ControlPlaneURL      string
-	AgentSecret          string
-	BinaryPath           string
-	ADBAddr              string
-	ADBBin               string
-	StateDir             string
-	ScriptsRoot          string
-	PythonBin            string
-	DiskPath             string
-	FlashKLaneLimit      int
-	VBUSSlotCount        uint32
-	HeartbeatInterval    time.Duration
-	CapabilitiesInterval time.Duration
-	HealthTimeout        time.Duration
-	ShutdownGrace        time.Duration
-	RequireADBHealth     bool
-	ShowVersion          bool
-	HealthCheck          bool
-	Supervise            bool
-	SupervisedChild      bool
-	ReadyFile            string
+	HostID                 string
+	AgentInstanceID        string
+	AgentVersion           string
+	PrivVersion            string
+	NATSURL                string
+	NATSAuth               natsclient.AuthConfig
+	NATSStreamMaxBytes     int64
+	ReadOnlyTopology       bool
+	DurableConsumer        string
+	ControlPlaneURL        string
+	AgentSecret            string
+	BinaryPath             string
+	ADBAddr                string
+	ADBBin                 string
+	StateDir               string
+	ScriptsRoot            string
+	PythonBin              string
+	DiskPath               string
+	FlashKLaneLimit        int
+	VBUSSlotCount          uint32
+	HeartbeatInterval      time.Duration
+	CapabilitiesInterval   time.Duration
+	HealthTimeout          time.Duration
+	ShutdownGrace          time.Duration
+	RequireADBHealth       bool
+	ShowVersion            bool
+	HealthCheck            bool
+	Supervise              bool
+	SupervisedChild        bool
+	ReadyFile              string
+	SupervisedHealthWindow time.Duration
 }
 
 // ParseConfig loads Config from envLookup + CLI args without mutating global flags.
@@ -128,26 +129,27 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 			TLSCertFile:  getEnv("STP_NATS_TLS_CERT_FILE", ""),
 			TLSKeyFile:   getEnv("STP_NATS_TLS_KEY_FILE", ""),
 		},
-		NATSStreamMaxBytes:   getInt64("STP_NATS_STREAM_MAX_BYTES", natsclient.DefaultStreamMaxBytes),
-		ReadOnlyTopology:     getBool("STP_NATS_READONLY_TOPOLOGY", false),
-		DurableConsumer:      getEnv("STP_NATS_DURABLE_CONSUMER", ""),
-		ControlPlaneURL:      getEnv("STP_CONTROL_PLANE_URL", ""),
-		AgentSecret:          getEnv("STP_AGENT_SECRET", ""),
-		BinaryPath:           getEnv("STP_BINARY_PATH", defaultBinPath),
-		ADBAddr:              getEnv("STP_ADB_ADDR", adb.DefaultServerAddr),
-		ADBBin:               getEnv("STP_ADB_BIN", "adb"),
-		StateDir:             getEnv("STP_STATE_DIR", defaultStateDir),
-		ScriptsRoot:          getEnv("STP_SCRIPTS_ROOT", ""),
-		PythonBin:            getEnv("STP_PYTHON_BIN", "python3"),
-		DiskPath:             getEnv("STP_DISK_PATH", "/"),
-		FlashKLaneLimit:      getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
-		VBUSSlotCount:        getUint32("STP_VBUS_SLOT_COUNT", 0),
-		HeartbeatInterval:    time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
-		CapabilitiesInterval: time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
-		HealthTimeout:        time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
-		ShutdownGrace:        time.Duration(maxInt(1, getInt("STP_SHUTDOWN_GRACE_SECONDS", 15))) * time.Second,
-		SupervisedChild:      getBool("STP_SUPERVISED", false),
-		ReadyFile:            getEnv("STP_READY_FILE", ""),
+		NATSStreamMaxBytes:     getInt64("STP_NATS_STREAM_MAX_BYTES", natsclient.DefaultStreamMaxBytes),
+		ReadOnlyTopology:       getBool("STP_NATS_READONLY_TOPOLOGY", false),
+		DurableConsumer:        getEnv("STP_NATS_DURABLE_CONSUMER", ""),
+		ControlPlaneURL:        getEnv("STP_CONTROL_PLANE_URL", ""),
+		AgentSecret:            getEnv("STP_AGENT_SECRET", ""),
+		BinaryPath:             getEnv("STP_BINARY_PATH", defaultBinPath),
+		ADBAddr:                getEnv("STP_ADB_ADDR", adb.DefaultServerAddr),
+		ADBBin:                 getEnv("STP_ADB_BIN", "adb"),
+		StateDir:               getEnv("STP_STATE_DIR", defaultStateDir),
+		ScriptsRoot:            getEnv("STP_SCRIPTS_ROOT", ""),
+		PythonBin:              getEnv("STP_PYTHON_BIN", "python3"),
+		DiskPath:               getEnv("STP_DISK_PATH", "/"),
+		FlashKLaneLimit:        getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
+		VBUSSlotCount:          getUint32("STP_VBUS_SLOT_COUNT", 0),
+		HeartbeatInterval:      time.Duration(maxInt(1, getInt("STP_HEARTBEAT_INTERVAL_SECONDS", int(telemetry.DefaultHeartbeatInterval/time.Second)))) * time.Second,
+		CapabilitiesInterval:   time.Duration(maxInt(1, getInt("STP_CAPABILITIES_INTERVAL_SECONDS", int(telemetry.DefaultCapabilitiesInterval/time.Second)))) * time.Second,
+		HealthTimeout:          time.Duration(maxInt(1, getInt("STP_HEALTH_TIMEOUT_SECONDS", 10))) * time.Second,
+		ShutdownGrace:          time.Duration(maxInt(1, getInt("STP_SHUTDOWN_GRACE_SECONDS", 15))) * time.Second,
+		SupervisedChild:        getBool("STP_SUPERVISED", false),
+		ReadyFile:              getEnv("STP_READY_FILE", ""),
+		SupervisedHealthWindow: time.Duration(maxInt64(0, getInt64("STP_HEALTH_WINDOW_MS", 0))) * time.Millisecond,
 	}
 
 	fs := flag.NewFlagSet("stp-agent", flag.ContinueOnError)
@@ -239,6 +241,13 @@ func generateInstanceID(hostID string) string {
 }
 
 func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a
 	}

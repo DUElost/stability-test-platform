@@ -31,7 +31,25 @@ const (
 	// ExitCodeRestartForUpdate signals the supervisor (`--supervise`) to
 	// immediately restart into the newly atomically swapped binary.
 	ExitCodeRestartForUpdate = 75
+
+	// maxCandidateBinaryBytes bounds candidate self-update downloads (256 MiB).
+	maxCandidateBinaryBytes int64 = 256 * 1024 * 1024
 )
+
+type boundedWriter struct {
+	w       io.Writer
+	limit   int64
+	written int64
+}
+
+func (b *boundedWriter) Write(p []byte) (int, error) {
+	if b.written+int64(len(p)) > b.limit {
+		return 0, fmt.Errorf("updater: candidate binary exceeds max size %d bytes", b.limit)
+	}
+	n, err := b.w.Write(p)
+	b.written += int64(n)
+	return n, err
+}
 
 var (
 	// ErrInvalidNotice indicates malformed or missing fields on AgentReleaseNotice.
@@ -231,8 +249,11 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 		}, err
 	}
 
+	rid := strings.TrimSpace(notice.GetReleaseId())
+	dlURL := strings.TrimSpace(notice.GetPresignedDownloadUrl())
+
 	binDir := filepath.Dir(m.cfg.BinaryPath)
-	stageFile, err := os.CreateTemp(binDir, ".stp-agent.stage-"+notice.GetReleaseId()+"-*.tmp")
+	stageFile, err := os.CreateTemp(binDir, ".stp-agent.stage-"+rid+"-*.tmp")
 	if err != nil {
 		return ApplyOutcome{
 			Result: baseResult(false, m.cfg.CurrentVersion, "stage_create_failed: "+err.Error()),
@@ -246,14 +267,15 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 		}
 	}()
 
-	tr, dlErr := m.fetcher.GetStream(ctx, notice.GetPresignedDownloadUrl(), stageFile, wantSHA)
+	bw := &boundedWriter{w: stageFile, limit: maxCandidateBinaryBytes}
+	tr, dlErr := m.fetcher.GetStream(ctx, dlURL, bw, wantSHA)
 	if dlErr != nil {
 		_ = stageFile.Close()
 		return ApplyOutcome{
 			Result: baseResult(false, m.cfg.CurrentVersion, "download_or_verify_failed: "+dlErr.Error()),
 		}, dlErr
 	}
-	if tr.Bytes == 0 {
+	if tr.Bytes == 0 || bw.written == 0 {
 		_ = stageFile.Close()
 		err := errors.New("updater: downloaded candidate binary is empty")
 		return ApplyOutcome{
@@ -275,6 +297,21 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 	if err := stageFile.Close(); err != nil {
 		return ApplyOutcome{
 			Result: baseResult(false, m.cfg.CurrentVersion, "close_failed: "+err.Error()),
+		}, err
+	}
+
+	// Defense-in-depth: independently verify staged binary SHA-256 on disk even
+	// if a custom StreamFetcher omitted digest validation.
+	gotStageSHA, hashErr := sha256File(stagePath)
+	if hashErr != nil {
+		return ApplyOutcome{
+			Result: baseResult(false, m.cfg.CurrentVersion, "stage_hash_failed: "+hashErr.Error()),
+		}, hashErr
+	}
+	if gotStageSHA != wantSHA {
+		err := fmt.Errorf("%w: staged binary got=%s want=%s", objstore.ErrChecksumMismatch, gotStageSHA, wantSHA)
+		return ApplyOutcome{
+			Result: baseResult(false, m.cfg.CurrentVersion, "stage_verify_failed: "+err.Error()),
 		}, err
 	}
 
@@ -362,11 +399,18 @@ func (m *Manager) ReconcilePendingOnStartup(
 	defer cancel()
 
 	var hcErr error
-	if m.cfg.CurrentVersion != "" && pending.TargetVersion != "" && m.cfg.CurrentVersion != pending.TargetVersion {
-		hcErr = fmt.Errorf("running version %q does not match pending target %q", m.cfg.CurrentVersion, pending.TargetVersion)
-	} else if healthFn == nil {
+	curHost := strings.TrimSpace(m.cfg.HostID)
+	wantHost := strings.TrimSpace(pending.HostID)
+	curVer := strings.TrimSpace(m.cfg.CurrentVersion)
+	wantVer := strings.TrimSpace(pending.TargetVersion)
+	switch {
+	case wantHost == "" || curHost == "" || curHost != wantHost:
+		hcErr = fmt.Errorf("running host_id %q does not match pending host_id %q", curHost, wantHost)
+	case wantVer == "" || curVer == "" || curVer != wantVer:
+		hcErr = fmt.Errorf("running version %q does not match pending target %q", curVer, wantVer)
+	case healthFn == nil:
 		hcErr = errors.New("updater: nil health verification callback")
-	} else {
+	default:
 		hcErr = healthFn(hcCtx)
 	}
 
@@ -413,14 +457,16 @@ func restoreBackupAtomic(pending *PendingReleaseState) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Errorf("updater: backup binary %q is not a regular file", pending.PreviousBackupPath)
 	}
-	if pending.PreviousSHA256 != "" {
-		gotSHA, err := sha256File(pending.PreviousBackupPath)
-		if err != nil {
-			return fmt.Errorf("updater: hash backup binary: %w", err)
-		}
-		if gotSHA != pending.PreviousSHA256 {
-			return fmt.Errorf("updater: backup binary sha mismatch got=%s want=%s", gotSHA, pending.PreviousSHA256)
-		}
+	wantPrevSHA, err := objstore.ValidateSHA256(pending.PreviousSHA256)
+	if err != nil {
+		return fmt.Errorf("updater: missing or invalid backup previous_sha256: %w", err)
+	}
+	gotSHA, err := sha256File(pending.PreviousBackupPath)
+	if err != nil {
+		return fmt.Errorf("updater: hash backup binary: %w", err)
+	}
+	if gotSHA != wantPrevSHA {
+		return fmt.Errorf("updater: backup binary sha mismatch got=%s want=%s", gotSHA, wantPrevSHA)
 	}
 	if _, err := copyFileAtomic(pending.PreviousBackupPath, pending.TargetBinaryPath, 0o755); err != nil {
 		return fmt.Errorf("updater: restore backup binary: %w", err)

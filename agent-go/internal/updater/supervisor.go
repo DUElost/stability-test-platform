@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -74,15 +76,27 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 		// stale markers can never falsely promote a broken candidate.
 		_ = os.Remove(readyFilePath)
 
+		var effectiveWindow time.Duration
+		if pending != nil {
+			effectiveWindow = time.Duration(clampHealthWindow(pending.HealthWindowSeconds)) * time.Second
+			if cfg.WindowOverride > 0 {
+				effectiveWindow = cfg.WindowOverride
+			}
+		}
+
 		cmd := exec.Command(cfg.BinaryPath, cfg.ChildArgs...)
 		baseEnv := cfg.ChildEnv
 		if len(baseEnv) == 0 {
 			baseEnv = os.Environ()
 		}
-		cmd.Env = withEnvOverrides(baseEnv, map[string]string{
+		envOverrides := map[string]string{
 			"STP_SUPERVISED": "1",
 			"STP_READY_FILE": readyFilePath,
-		})
+		}
+		if effectiveWindow > 0 {
+			envOverrides["STP_HEALTH_WINDOW_MS"] = strconv.FormatInt(effectiveWindow.Milliseconds(), 10)
+		}
+		cmd.Env = withEnvOverrides(baseEnv, envOverrides)
 		if cfg.Stdout != nil {
 			cmd.Stdout = cfg.Stdout
 		} else {
@@ -113,10 +127,7 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 		}()
 
 		if pending != nil {
-			window := time.Duration(clampHealthWindow(pending.HealthWindowSeconds)) * time.Second
-			if cfg.WindowOverride > 0 {
-				window = cfg.WindowOverride
-			}
+			window := effectiveWindow
 			probeFn := cfg.HealthProbeFn
 			if probeFn == nil {
 				probeFn = func(_ context.Context, _ string) error {
@@ -141,7 +152,7 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 				continue
 			}
 			cfg.Logf("supervisor: candidate %s passed health window; promoting release %s", pending.TargetVersion, pending.ReleaseID)
-			_ = store.SavePendingResult(&PendingResultRecord{
+			if err := store.SavePendingResult(&PendingResultRecord{
 				ReleaseID:       pending.ReleaseID,
 				HostID:          pending.HostID,
 				Component:       pending.Component,
@@ -150,8 +161,16 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 				RolledBack:      false,
 				Detail:          "promoted",
 				ReportedAtMs:    time.Now().UnixMilli(),
-			})
-			_ = store.ClearPendingRelease()
+			}); err != nil {
+				cfg.Logf("supervisor: failed to persist promotion result: %v", err)
+				terminateChildGroup(pid, waitCh, cfg.ShutdownGrace)
+				return fmt.Errorf("supervisor: persist promotion result: %w", err)
+			}
+			if err := store.ClearPendingRelease(); err != nil {
+				cfg.Logf("supervisor: failed to clear pending_release.json after promotion: %v", err)
+				terminateChildGroup(pid, waitCh, cfg.ShutdownGrace)
+				return fmt.Errorf("supervisor: clear pending_release.json: %w", err)
+			}
 		}
 
 		// Steady-state supervision: wait for child exit or parent shutdown signal.
@@ -188,6 +207,9 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 }
 
 func verifyChildReadyMarker(readyPath string, expectedPID int, pending *PendingReleaseState, requireADB bool) error {
+	if pending == nil {
+		return errors.New("nil pending release state")
+	}
 	m, err := ReadReadyMarker(readyPath)
 	if err != nil {
 		return err
@@ -198,6 +220,16 @@ func verifyChildReadyMarker(readyPath string, expectedPID int, pending *PendingR
 	if m.PID != expectedPID {
 		return fmt.Errorf("ready marker pid=%d does not match candidate pid=%d", m.PID, expectedPID)
 	}
+	wantHost := strings.TrimSpace(pending.HostID)
+	gotHost := strings.TrimSpace(m.HostID)
+	if wantHost == "" || gotHost == "" || gotHost != wantHost {
+		return fmt.Errorf("candidate host_id %q != expected %q", gotHost, wantHost)
+	}
+	wantVer := strings.TrimSpace(pending.TargetVersion)
+	gotVer := strings.TrimSpace(m.AgentVersion)
+	if wantVer == "" || gotVer == "" || gotVer != wantVer {
+		return fmt.Errorf("candidate version %q != target %q", gotVer, wantVer)
+	}
 	if !m.NATSOK {
 		return errors.New("candidate NATS connection not ready")
 	}
@@ -206,9 +238,6 @@ func verifyChildReadyMarker(readyPath string, expectedPID int, pending *PendingR
 	}
 	if requireADB && !m.ADBOK {
 		return errors.New("candidate local ADB health check failed")
-	}
-	if pending != nil && pending.TargetVersion != "" && m.AgentVersion != "" && m.AgentVersion != pending.TargetVersion {
-		return fmt.Errorf("candidate version %q != target %q", m.AgentVersion, pending.TargetVersion)
 	}
 	return nil
 }

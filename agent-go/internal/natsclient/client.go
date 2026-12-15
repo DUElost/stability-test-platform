@@ -68,9 +68,19 @@ type SyncPackagesCommand struct {
 type ReceivedCommand struct {
 	Subject      string
 	MsgID        string
+	NumDelivered uint64
 	Envelope     *agentv2.Envelope
 	SyncPackages *SyncPackagesCommand
 	Raw          []byte
+}
+
+// CommandConsumeOptions configures JetStream pull consumption on STP_COMMANDS.
+type CommandConsumeOptions struct {
+	HostID             string
+	DurableName        string
+	AckWait            time.Duration
+	InProgressInterval time.Duration
+	FetchMaxWait       time.Duration
 }
 
 // CommandDisposition instructs ConsumeHostCommands how to acknowledge a message.
@@ -542,15 +552,45 @@ func (c *Client) ConsumeHostCommands(
 	durableName string,
 	handler CommandHandler,
 ) error {
-	if strings.TrimSpace(hostID) == "" {
+	return c.ConsumeHostCommandsWithOptions(ctx, CommandConsumeOptions{
+		HostID:      hostID,
+		DurableName: durableName,
+	}, handler)
+}
+
+// ConsumeHostCommandsWithOptions runs the durable JetStream pull consumer using
+// strictly non-overlapping single-message Fetch(1) requests so queued messages
+// never start their AckWait timer while a long-running handler (e.g. sync_packages
+// or AgentReleaseNotice) is executing with active InProgress() heartbeats.
+func (c *Client) ConsumeHostCommandsWithOptions(
+	ctx context.Context,
+	opts CommandConsumeOptions,
+	handler CommandHandler,
+) error {
+	if strings.TrimSpace(opts.HostID) == "" {
 		return errors.New("natsclient: hostID is required")
 	}
 	if handler == nil {
 		return errors.New("natsclient: nil CommandHandler")
 	}
-	durable := strings.TrimSpace(durableName)
+	durable := strings.TrimSpace(opts.DurableName)
 	if durable == "" {
-		durable = "stp_agent_" + sanitizeDurableToken(hostID)
+		durable = "stp_agent_" + sanitizeDurableToken(opts.HostID)
+	}
+	ackWait := opts.AckWait
+	if ackWait <= 0 {
+		ackWait = 60 * time.Second
+	}
+	inProgInterval := opts.InProgressInterval
+	if inProgInterval <= 0 {
+		inProgInterval = ackWait / 3
+		if inProgInterval < 25*time.Millisecond {
+			inProgInterval = 25 * time.Millisecond
+		}
+	}
+	fetchWait := opts.FetchMaxWait
+	if fetchWait <= 0 {
+		fetchWait = 500 * time.Millisecond
 	}
 
 	stream, err := c.js.Stream(ctx, StreamCommands)
@@ -560,35 +600,54 @@ func (c *Client) ConsumeHostCommands(
 	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
 		Durable:       durable,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       60 * time.Second,
+		AckWait:       ackWait,
 		MaxDeliver:    10,
-		FilterSubject: HostCommandWildcard(hostID),
+		FilterSubject: HostCommandWildcard(opts.HostID),
 	})
 	if err != nil {
 		return fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
 	}
 
-	iter, err := cons.Messages(jetstream.PullMaxMessages(16))
-	if err != nil {
-		return fmt.Errorf("natsclient: start pull iterator: %w", err)
-	}
-	defer iter.Stop()
-
-	stop := context.AfterFunc(ctx, func() {
-		iter.Stop()
-	})
-	defer stop()
-
 	for {
-		msg, err := iter.Next()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		// Pull strictly 1 message at a time with zero overlapping prefetch so
+		// messages waiting behind a slow handler never time out in a local buffer.
+		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(fetchWait))
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
-				return nil
+			return fmt.Errorf("natsclient: fetch command: %w", err)
+		}
+
+		var msg jetstream.Msg
+		select {
+		case <-ctx.Done():
+			// If a message raced into the channel right at cancellation, NAK it cleanly.
+			select {
+			case m, ok := <-batch.Messages():
+				if ok && m != nil {
+					_ = m.Nak()
+				}
+			default:
 			}
-			return fmt.Errorf("natsclient: consume command: %w", err)
+			return ctx.Err()
+		case m, ok := <-batch.Messages():
+			if !ok || m == nil {
+				if batchErr := batch.Error(); batchErr != nil &&
+					!errors.Is(batchErr, nats.ErrTimeout) &&
+					!errors.Is(batchErr, context.DeadlineExceeded) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return fmt.Errorf("natsclient: consume command: %w", batchErr)
+				}
+				continue
+			}
+			msg = m
 		}
 
 		cmd, parseErr := decodeCommandMessage(msg)
@@ -605,7 +664,7 @@ func (c *Client) ConsumeHostCommands(
 		inProgWG.Add(1)
 		go func(m jetstream.Msg) {
 			defer inProgWG.Done()
-			t := time.NewTicker(20 * time.Second)
+			t := time.NewTicker(inProgInterval)
 			defer t.Stop()
 			for {
 				select {
@@ -645,6 +704,10 @@ func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 	if hdr := msg.Headers(); hdr != nil {
 		msgID = hdr.Get(jetstream.MsgIDHeader)
 	}
+	var numDelivered uint64
+	if meta, err := msg.Metadata(); err == nil && meta != nil {
+		numDelivered = meta.NumDelivered
+	}
 
 	if strings.HasSuffix(subject, ".sync_packages") {
 		var sp SyncPackagesCommand
@@ -657,6 +720,7 @@ func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 		return ReceivedCommand{
 			Subject:      subject,
 			MsgID:        msgID,
+			NumDelivered: numDelivered,
 			SyncPackages: &sp,
 			Raw:          raw,
 		}, nil
@@ -670,10 +734,11 @@ func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {
 		return ReceivedCommand{}, errors.New("decoded protobuf Envelope has empty payload")
 	}
 	return ReceivedCommand{
-		Subject:  subject,
-		MsgID:    msgID,
-		Envelope: &env,
-		Raw:      raw,
+		Subject:      subject,
+		MsgID:        msgID,
+		NumDelivered: numDelivered,
+		Envelope:     &env,
+		Raw:          raw,
 	}, nil
 }
 

@@ -521,3 +521,97 @@ func TestVerifyTopologyReadOnlyFailsWhenMissingAndSucceedsOnceProvisioned(t *tes
 		t.Fatalf("HostReleaseEventSubject = %q, want stp.events.host.release.host=2E01", got)
 	}
 }
+
+func TestConsumeHostCommandsSlowHandlerDoesNotRedeliverQueuedMessage(t *testing.T) {
+	ns := startEmbeddedNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{URL: ns.ClientURL(), HostID: "host-r3-slow"})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+	if err := client.EnsureTopology(ctx, TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	// Publish slow-cmd followed immediately by fast-cmd BEFORE starting consumer.
+	publishCmd := func(id string, jobID int64) {
+		raw, _ := proto.Marshal(&agentv2.Envelope{
+			SchemaVersion: 2,
+			Payload: &agentv2.Envelope_StageDispatch{
+				StageDispatch: &agentv2.StageDispatchCommand{
+					CommandId:         id,
+					JobId:             jobID,
+					HostId:            "host-r3-slow",
+					DeviceSerial:      "SER-R3",
+					ExecutionEpoch:    1,
+					LeaseFencingToken: 1,
+				},
+			},
+		})
+		if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host-r3-slow", "dispatch"), raw, jetstream.WithMsgID(id)); err != nil {
+			t.Fatalf("publish %s: %v", id, err)
+		}
+	}
+	publishCmd("slow-cmd", 1)
+	publishCmd("fast-cmd", 2)
+
+	const durableName = "test_r3_no_prefetch_redeliver"
+	consumeCtx, stopConsume := context.WithCancel(ctx)
+	var slowDeliveries, fastDeliveries atomic.Uint64
+	var seenCount atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- client.ConsumeHostCommandsWithOptions(consumeCtx, CommandConsumeOptions{
+			HostID:             "host-r3-slow",
+			DurableName:        durableName,
+			AckWait:            400 * time.Millisecond,
+			InProgressInterval: 100 * time.Millisecond,
+			FetchMaxWait:       100 * time.Millisecond,
+		}, func(_ context.Context, cmd ReceivedCommand) CommandOutcome {
+			cid := cmd.Envelope.GetStageDispatch().GetCommandId()
+			switch cid {
+			case "slow-cmd":
+				slowDeliveries.Store(cmd.NumDelivered)
+				// Exceed AckWait (400ms) while protected by InProgress() heartbeats.
+				time.Sleep(750 * time.Millisecond)
+			case "fast-cmd":
+				fastDeliveries.Store(cmd.NumDelivered)
+			}
+			if seenCount.Add(1) >= 2 {
+				stopConsume()
+			}
+			return CommandOutcome{Disposition: CommandAck}
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeHostCommandsWithOptions err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for slow+fast commands")
+	}
+
+	if slowDeliveries.Load() != 1 || fastDeliveries.Load() != 1 {
+		t.Fatalf("R3 regression: expected NumDelivered=1 for both commands, got slow=%d fast=%d", slowDeliveries.Load(), fastDeliveries.Load())
+	}
+	stream, err := client.JetStream().Stream(ctx, StreamCommands)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	cons, err := stream.Consumer(ctx, durableName)
+	if err != nil {
+		t.Fatalf("Consumer: %v", err)
+	}
+	info, err := cons.Info(ctx)
+	if err != nil {
+		t.Fatalf("Consumer.Info: %v", err)
+	}
+	if info.NumAckPending != 0 || info.Delivered.Stream != 2 {
+		t.Fatalf("R3 regression: unexpected consumer state NumAckPending=%d Delivered.Stream=%d (want 0 and 2)", info.NumAckPending, info.Delivered.Stream)
+	}
+}

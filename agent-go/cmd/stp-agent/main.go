@@ -33,12 +33,12 @@ import (
 	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
 )
 
-// DefaultCapabilities lists the built-in capabilities advertised by stp-agent V2.
+// DefaultCapabilities lists the built-in capabilities always advertised by stp-agent V2.
+// "pkgcache_adr0051" is advertised dynamically only when a package downloader is configured.
 var DefaultCapabilities = []string{
 	"builtin_adb_wire",
 	"durable_outbox",
 	"execrunner",
-	"pkgcache_adr0051",
 	"pull_self_update",
 	"readonly_topology",
 	"v2_six_stage",
@@ -234,21 +234,11 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	}
 	logf("starting %s", cfg.RedactedSummary())
 
-	// 1. Open crash-safe local disk outbox before connecting to NATS so any
-	//    unacknowledged JobCompletionReports from prior runs are ready to replay.
-	outboxDir := filepath.Join(cfg.StateDir, "outbox")
-	obStore, err := outbox.Open(outboxDir)
-	if err != nil {
-		return fmt.Errorf("stp-agent: open outbox: %w", err)
-	}
-	if n := obStore.Len(); n > 0 {
-		logf("recovered %d unacknowledged completion report(s) from %s", n, outboxDir)
-	}
-
-	// Initialize updater early so a startup NATS/topology failure under systemd
-	// still rolls back a broken pending candidate automatically (ADR-0075 D4).
+	// 1. Initialize updater first so ANY subsequent startup/component initialization
+	//    failure under systemd automatically rolls back a broken pending candidate (ADR-0075 D4).
 	var updMgr *updater.Manager
 	if strings.TrimSpace(cfg.BinaryPath) != "" {
+		var err error
 		updMgr, err = updater.NewManager(updater.Config{
 			HostID:         cfg.HostID,
 			CurrentVersion: cfg.AgentVersion,
@@ -258,6 +248,29 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		if err != nil {
 			return fmt.Errorf("stp-agent: init updater: %w", err)
 		}
+	}
+
+	rollbackPendingOnStartupError := func(stage string, initErr error) {
+		if cfg.SupervisedChild || updMgr == nil || initErr == nil {
+			return
+		}
+		if _, rbErr := updMgr.ReconcilePendingOnStartup(context.Background(), 0, func(context.Context) error {
+			return fmt.Errorf("%s: %w", stage, initErr)
+		}); rbErr != nil {
+			logf("startup rollback triggered after %s error: %v", stage, rbErr)
+		}
+	}
+
+	// Open crash-safe local disk outbox before connecting to NATS so any
+	// unacknowledged JobCompletionReports from prior runs are ready to replay.
+	outboxDir := filepath.Join(cfg.StateDir, "outbox")
+	obStore, err := outbox.Open(outboxDir)
+	if err != nil {
+		rollbackPendingOnStartupError("open_outbox", err)
+		return fmt.Errorf("stp-agent: open outbox: %w", err)
+	}
+	if n := obStore.Len(); n > 0 {
+		logf("recovered %d unacknowledged completion report(s) from %s", n, outboxDir)
 	}
 
 	// 2. Connect NATS JetStream client & verify (or ensure) V2 topology.
@@ -273,11 +286,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		},
 	})
 	if err != nil {
-		if !cfg.SupervisedChild && updMgr != nil {
-			if _, rbErr := updMgr.ReconcilePendingOnStartup(context.Background(), 0, func(context.Context) error { return err }); rbErr != nil {
-				logf("startup rollback triggered after NATS connect error: %v", rbErr)
-			}
-		}
+		rollbackPendingOnStartupError("nats_connect", err)
 		return fmt.Errorf("stp-agent: connect nats: %w", err)
 	}
 	defer func() {
@@ -286,17 +295,14 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	}()
 
 	if err := ensureOrVerifyTopology(ctx, nc, cfg); err != nil {
-		if !cfg.SupervisedChild && updMgr != nil {
-			if _, rbErr := updMgr.ReconcilePendingOnStartup(context.Background(), 0, func(context.Context) error { return err }); rbErr != nil {
-				logf("startup rollback triggered after topology error: %v", rbErr)
-			}
-		}
+		rollbackPendingOnStartupError("nats_topology", err)
 		return fmt.Errorf("stp-agent: verify/ensure nats topology: %w", err)
 	}
 
 	// 3. Wire ADB client, package cache, outbox dispatcher, execution engine, and telemetry publisher.
 	adbClient, err := adb.NewClient(cfg.ADBAddr)
 	if err != nil {
+		rollbackPendingOnStartupError("init_adb", err)
 		return fmt.Errorf("stp-agent: init adb client: %w", err)
 	}
 	if cfg.ADBBin != "" {
@@ -312,12 +318,14 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 			TempDir:             filepath.Join(cfg.StateDir, "tmp"),
 		})
 		if objErr != nil {
+			rollbackPendingOnStartupError("init_objstore", objErr)
 			return fmt.Errorf("stp-agent: init objstore client: %w", objErr)
 		}
 		pkgDownloader = objClient
 	}
 	pkgCache, err := pkgcache.NewCache(cfg.ScriptsRoot, pkgDownloader)
 	if err != nil {
+		rollbackPendingOnStartupError("init_pkgcache", err)
 		return fmt.Errorf("stp-agent: init pkgcache: %w", err)
 	}
 
@@ -327,6 +335,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		},
 	})
 	if err != nil {
+		rollbackPendingOnStartupError("init_outbox_dispatcher", err)
 		return fmt.Errorf("stp-agent: init outbox dispatcher: %w", err)
 	}
 
@@ -357,15 +366,20 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		obStore,
 	)
 	if err != nil {
+		rollbackPendingOnStartupError("init_engine", err)
 		return fmt.Errorf("stp-agent: init six-stage engine: %w", err)
 	}
 
 	buildCapsSnapshot := func() *agentv2.HostCapabilitiesSnapshot {
+		caps := append([]string(nil), DefaultCapabilities...)
+		if pkgDownloader != nil {
+			caps = append(caps, "pkgcache_adr0051")
+		}
 		return &agentv2.HostCapabilitiesSnapshot{
 			HostId:            cfg.HostID,
 			AgentVersion:      cfg.AgentVersion,
 			PrivVersion:       cfg.PrivVersion,
-			Capabilities:      append([]string(nil), DefaultCapabilities...),
+			Capabilities:      caps,
 			InstalledPackages: ScanInstalledPackages(cfg.ScriptsRoot),
 			FlashKLaneLimit:   clampIntToUint32(cfg.FlashKLaneLimit),
 			VbusSlotCount:     cfg.VBUSSlotCount,
@@ -392,6 +406,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		buildCapsSnapshot(),
 	)
 	if err != nil {
+		rollbackPendingOnStartupError("init_telemetry", err)
 		return fmt.Errorf("stp-agent: init telemetry publisher: %w", err)
 	}
 
@@ -424,8 +439,32 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 			logf("promoted pending release %s -> %s", res.GetReleaseId(), res.GetCurrentVersion())
 		}
 	} else if cfg.SupervisedChild && strings.TrimSpace(cfg.ReadyFile) != "" {
-		readyCtx, cancelReady := context.WithTimeout(ctx, cfg.HealthTimeout)
-		adbOK, hErr := verifyStartupHealth(readyCtx)
+		// Align supervised child readiness window with supervisor's effective health window
+		// (default 30s per ADR-0075 D4) instead of truncating at the 10s CLI health-check timeout.
+		readyTimeout := cfg.SupervisedHealthWindow
+		if readyTimeout <= 0 {
+			readyTimeout = time.Duration(updater.DefaultHealthWindowSeconds) * time.Second
+			if cfg.HealthTimeout > readyTimeout {
+				readyTimeout = cfg.HealthTimeout
+			}
+		}
+		readyCtx, cancelReady := context.WithTimeout(ctx, readyTimeout)
+		var (
+			adbOK bool
+			hErr  error
+		)
+		for {
+			adbOK, hErr = verifyStartupHealth(readyCtx)
+			if hErr == nil || readyCtx.Err() != nil {
+				break
+			}
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-readyCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
 		cancelReady()
 		if hErr != nil {
 			return fmt.Errorf("stp-agent: supervised startup health failed: %w", hErr)
@@ -573,8 +612,11 @@ func buildCommandHandler(
 			cancel()
 			logf("sync_packages plan_run=%d total=%d changed=%t failed=%d",
 				cmd.SyncPackages.PlanRunID, len(cmd.SyncPackages.Packages), summary.Changed, summary.Failed)
-			if summary.Changed && refreshCapabilities != nil {
+			if (summary.Changed || (summary.Failed == 0 && len(cmd.SyncPackages.Packages) > 0)) && refreshCapabilities != nil {
 				refreshCapabilities()
+			}
+			if summary.Failed > 0 && hasTransientSyncFailure(summary) {
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandNak, NakDelay: 5 * time.Second}
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 		}
@@ -661,4 +703,22 @@ func buildCommandHandler(
 // `.stp-verified` package SHA-256 digests match control-plane admission_v2.py.
 func ScanInstalledPackages(scriptsRoot string) []*agentv2.PackageDigest {
 	return pkgcache.ScanInstalled(scriptsRoot)
+}
+
+func hasTransientSyncFailure(summary pkgcache.SyncSummary) bool {
+	for _, r := range summary.Results {
+		if r.Error == nil {
+			continue
+		}
+		if errors.Is(r.Error, pkgcache.ErrInvalidPackageRef) ||
+			errors.Is(r.Error, pkgcache.ErrUnsafeArchive) ||
+			errors.Is(r.Error, pkgcache.ErrDownloaderNotConfigured) ||
+			errors.Is(r.Error, objstore.ErrInvalidObjectKey) ||
+			errors.Is(r.Error, objstore.ErrInvalidSHA256) ||
+			errors.Is(r.Error, objstore.ErrChecksumMismatch) {
+			continue
+		}
+		return true
+	}
+	return false
 }

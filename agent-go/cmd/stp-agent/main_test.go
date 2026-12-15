@@ -24,6 +24,7 @@ import (
 	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/outbox"
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
@@ -443,20 +444,35 @@ func (b blockExecutor) Execute(_ context.Context, _ engine.StepContext) (engine.
 
 func TestReadOnlyTopologyHealthCheckFailsClosedOnEmptyNATS(t *testing.T) {
 	natsURL := startEmbeddedNATSForDaemon(t)
+	boundedEnv := func(k string) string {
+		// Keep stream quota well within embedded NATS storage so non-readonly
+		// EnsureTopology would succeed if the readonly guard were removed (R5).
+		if k == "STP_NATS_STREAM_MAX_BYTES" {
+			return "67108864"
+		}
+		return ""
+	}
 
-	// 1. --readonly-topology MUST fail on unprovisioned broker without creating streams/KV.
+	// 1. --readonly-topology MUST fail on unprovisioned broker with explicit readonly error AND zero mutations.
 	var outBuf, errBuf bytes.Buffer
 	code := runCLI(
 		[]string{"--health-check", "--readonly-topology", "--host-id", "host-ro-cli", "--nats-url", natsURL},
-		func(string) string { return "" },
+		boundedEnv,
 		&outBuf,
 		&errBuf,
 	)
 	if code == 0 {
 		t.Fatalf("expected --health-check --readonly-topology to fail on empty NATS, stdout=%s", outBuf.String())
 	}
+	var failRep HealthReport
+	if err := json.Unmarshal(outBuf.Bytes(), &failRep); err != nil {
+		t.Fatalf("unmarshal failure HealthReport: %v (stdout=%s)", err, outBuf.String())
+	}
+	if failRep.OK || !strings.Contains(failRep.Error, "read-only topology verification failed") || !strings.Contains(errBuf.String(), "read-only topology verification failed") {
+		t.Fatalf("R5 regression: expected explicit read-only topology failure, got report=%+v stderr=%q", failRep, errBuf.String())
+	}
 
-	// 2. Provision topology as control plane, then --readonly-topology MUST succeed.
+	// Verify empty broker still has ZERO streams and ZERO KV buckets created!
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cp, err := natsclient.Connect(ctx, natsclient.Config{URL: natsURL, HostID: "cp"})
@@ -464,6 +480,14 @@ func TestReadOnlyTopologyHealthCheckFailsClosedOnEmptyNATS(t *testing.T) {
 		t.Fatalf("cp Connect: %v", err)
 	}
 	defer cp.Close()
+	if _, err := cp.JetStream().Stream(ctx, natsclient.StreamEvents); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("R5 regression: --readonly-topology mutated broker StreamEvents: err=%v", err)
+	}
+	if _, err := cp.JetStream().KeyValue(ctx, natsclient.KVHostCapabilities); !errors.Is(err, jetstream.ErrBucketNotFound) {
+		t.Fatalf("R5 regression: --readonly-topology mutated broker KVHostCapabilities: err=%v", err)
+	}
+
+	// 2. Provision topology as control plane, then --readonly-topology MUST succeed.
 	if err := cp.EnsureTopology(ctx, natsclient.TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
 		t.Fatalf("EnsureTopology: %v", err)
 	}
@@ -472,7 +496,7 @@ func TestReadOnlyTopologyHealthCheckFailsClosedOnEmptyNATS(t *testing.T) {
 	errBuf.Reset()
 	code = runCLI(
 		[]string{"--health-check", "--readonly-topology", "--host-id", "host-ro-cli", "--nats-url", natsURL},
-		func(string) string { return "" },
+		boundedEnv,
 		&outBuf,
 		&errBuf,
 	)
@@ -556,7 +580,7 @@ func TestDaemonSyncPackagesUpdatesCapabilitiesKVAndReleaseNoticeTriggersGraceful
 	pkgBytes, pkgSHA := makeTestTarGz(t, map[string]string{"run.py": "print('synced')\n"})
 	pkgDL := fakePkgDownloader{
 		tarballs: map[string][]byte{
-			"packages/flash_firmware/1.4.2.tar.gz": pkgBytes,
+			"tools/packages/flash_firmware/1.4.2.tar.gz": pkgBytes,
 		},
 	}
 
@@ -759,5 +783,77 @@ func TestDaemonSyncPackagesUpdatesCapabilitiesKVAndReleaseNoticeTriggersGraceful
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("v2 daemon did not stop cleanly")
+	}
+}
+
+func TestSystemdStartupRollbackOnMidInitFailure(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	stateDir := t.TempDir()
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Bin := []byte("known-good-v1-binary")
+	v2Bin := []byte("broken-v2-binary")
+	v2Sum := sha256.Sum256(v2Bin)
+	if err := os.WriteFile(binPath, v1Bin, 0o755); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(v2Bin)
+	}))
+	defer relSrv.Close()
+
+	// Stage a pending release v2.0.0 -> v2.1.0.
+	mgr, err := updater.NewManager(updater.Config{
+		HostID:         "host-r4-midinit",
+		CurrentVersion: "2.0.0",
+		BinaryPath:     binPath,
+		StateDir:       filepath.Join(stateDir, "updater"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("updater.NewManager: %v", err)
+	}
+	if _, err := mgr.ApplyRelease(context.Background(), &agentv2.AgentReleaseNotice{
+		ReleaseId:            "rel-r4-midinit",
+		TargetVersion:        "2.1.0",
+		Component:            updater.ComponentAgent,
+		PresignedDownloadUrl: relSrv.URL,
+		Sha256:               hex.EncodeToString(v2Sum[:]),
+	}); err != nil {
+		t.Fatalf("ApplyRelease: %v", err)
+	}
+
+	// Boot v2.1.0 in systemd mode with NATS reachable & topology valid, but broken objstore ControlPlaneURL
+	// causing a mid-init failure AFTER NATS connect (R4).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = RunWithOptions(ctx, Config{
+		HostID:             "host-r4-midinit",
+		AgentInstanceID:    "host-r4-midinit-v2",
+		AgentVersion:       "2.1.0",
+		NATSURL:            natsURL,
+		NATSStreamMaxBytes: 32 * 1024 * 1024,
+		ControlPlaneURL:    "://invalid-control-plane-url",
+		BinaryPath:         binPath,
+		ADBAddr:            "127.0.0.1:1",
+		StateDir:           stateDir,
+		ScriptsRoot:        filepath.Join(stateDir, "scripts"),
+		FlashKLaneLimit:    2,
+		SupervisedChild:    false,
+	}, nil, RuntimeOptions{})
+	if err == nil {
+		t.Fatalf("expected RunWithOptions to fail on invalid ControlPlaneURL")
+	}
+
+	// Verify automatic rollback restored v1 binary, cleared pending_release.json, and persisted RolledBack=true!
+	restored, _ := os.ReadFile(binPath)
+	if !bytes.Equal(restored, v1Bin) {
+		t.Fatalf("R4 regression: mid-init failure did NOT roll back binary to v1")
+	}
+	if pending, _ := mgr.StateStore().LoadPendingRelease(); pending != nil {
+		t.Fatalf("R4 regression: pending_release.json still exists after mid-init rollback: %+v", pending)
+	}
+	res, _ := mgr.StateStore().LoadPendingResult()
+	if res == nil || !res.RolledBack || res.CurrentVersion != "2.0.0" {
+		t.Fatalf("R4 regression: expected RolledBack=true result for 2.0.0, got %+v", res)
 	}
 }
