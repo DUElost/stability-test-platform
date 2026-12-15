@@ -15,11 +15,14 @@ Refs: #4392
 
 采取最小安全修复（严格保持 ADR-0071 §4.2 fail-closed 语义，零改动 `backend/agent/**`）：
 - **`tools/ansible/playbooks/converge_host_capabilities.yml`**：
-  - 在只读残余核验中补充检查 `/run/stp-agent-priv/usbnet-bindings.json`（特权 wrapper 运行期绑定台账），即使配置被带外删除仍能 fail-closed 拦截残余绑定；
-  - 调用 `usbnet-status` 前先只读执行 `[priv, "capabilities"]`：仅当 `rc == 0` 且明确不含 `usbnet-status`（存量旧版 wrapper）时跳过 `usbnet-status`；
-  - 若 `usbnet-status` 返回非零，除既有 `STP_USBNET_DISABLED` 外，仅在 `/etc/stp-usbnet.conf` 确实不存在且报错为缺少该配置文件时视为空白主机放行；其余一切错误（sudo 失败、权限异常、配置损坏、活跃绑定）仍严格 fail-closed。
-- **`backend/services/host_capabilities.py`**：在 `_REMOTE_USBNET_IDLE_STRUCTURED_PROBE` 同步上述两项空白主机判定，保持控制面只读探针与 playbook 口径一致。
-- **`backend/tests/services/test_b17_u2_host_capabilities.py`**：新增真实子进程回归测试，覆盖旧 wrapper 缺 `usbnet-status`、新 wrapper 缺 `/etc/stp-usbnet.conf`、未知错误 fail-closed（`probe_failed`）及存在 `active_bindings`（`residual_detected`）四条分支。
+  - 残余核验增加 `/run/stp-agent-priv` 与 `/run/stp-agent-priv/usbnet-bindings.json` 严格校验：`os.path.lexists` + `os.lstat` 拒绝 symlink/非常规文件，经 `O_NOFOLLOW` 读取 JSON 并强校验 `isinstance(pdata, dict)` 且 `isinstance(pdata.get("active_bindings"), dict)`（非 dict、null、损坏或非空绑定一律 `sys.exit(2)` fail-closed）；
+  - 调用 `usbnet-status` 前先只读执行 `[priv, "capabilities"]`：仅当 `rc == 0` 且明确不含 `usbnet-status`（存量旧版 wrapper）时跳过 `usbnet-status`；`usbnet-status` 返回 `rc == 0` 时同样校验 `dict` 与 `active_bindings` 为 `list`；
+  - 若 `usbnet-status` 返回非零，除既有 `STP_USBNET_DISABLED` 外，仅在 `/etc/stp-usbnet.conf` 确实不存在且报错精确包含 `cannot open usbnet config /etc/stp-usbnet.conf` 以及 `No such file or directory` / `Errno 2` 时放行（移除过宽的裸 `No such file or directory` 匹配，杜绝缺失 `STP_AGENT_PRIV_CONF` 或 `sudo` ENOENT 误放行）。
+- **`backend/services/host_capabilities.py`**：
+  - 在 `_REMOTE_USBNET_IDLE_STRUCTURED_PROBE` 同步收紧 `missing_conf` 精确匹配、补齐 `/run/stp-agent-priv` 校验（`os.geteuid() == 0` 同口径经 `O_NOFOLLOW` 校验 `usbnet-bindings.json`；非 root 若 `/run/stp-agent-priv` 已存在则禁止走 `missing_conf` 或旧 wrapper 豁免，直接 `probe_failed` fail-closed）；
+  - 非 root 执行 `capabilities` 失败时补充 `sudo -n` 只读回退，兼容 `/etc/stp-agent-priv.conf` 权限收紧主机。
+- **`backend/tests/services/test_b17_u2_host_capabilities.py`**：
+  - 直接通过 `yaml.safe_load` 提取并子进程真实执行 `converge_host_capabilities.yml` 嵌入脚本，以及同步子进程测试 `_REMOTE_USBNET_IDLE_STRUCTURED_PROBE`（含模拟 root 与非 root、真实 `backend/agent/stp_agent_priv.py` 缺 `STP_AGENT_PRIV_CONF` 反例、无关 ENOENT、`conf` 存在伪造报错、`usbnet-bindings.json` 活跃/非 dict/null/悬空 symlink、目录 symlink 及非 root `priv_run_dir` 存在拦截），全部通过路径本地化执行，消除宿主机文件系统条件跳过。
 
 ## Alternatives
 
@@ -29,9 +32,10 @@ Refs: #4392
 ## Verification
 
 - `ansible-playbook --syntax-check playbooks/converge_host_capabilities.yml`：PASS。
-- `scripts/run_pytest.py backend/tests/services/test_b17_u2_host_capabilities.py backend/tests/api/test_b17_u2_host_capabilities_api.py backend/tests/services/test_b17_u1_host_gates.py`：**59 passed**；修正单测 `PATH` 环境变量扫描后重跑 `test_b17_u2_host_capabilities.py`：**10 passed**（真实子进程覆盖旧 wrapper 缺 `usbnet-status`、空白主机缺 `/etc/stp-usbnet.conf`、未知错误 `probe_failed` 与活跃绑定 `residual_detected` 四条分支）。
+- `scripts/run_pytest.py backend/tests/services/test_b17_u2_host_capabilities.py backend/tests/api/test_b17_u2_host_capabilities_api.py backend/tests/services/test_b17_u1_host_gates.py`：**60 passed**（含 `test_playbook_usbnet_residual_check_subprocess_all_branches` 与 `test_host_capabilities_residual_probe_subprocess_all_branches`，零宿主机跳过）。
+- `tools/dev/export_openapi.py --check`：PASS（live-backend 266 路径 / 524 Schemas 零漂移）。
 - `check:quick` 门禁：`schema-at-head`、`env-inventory`（356 键）、`ruff`、`eslint`、`tsc`、`compileall`、`layering`、`orphan-models`、`gov-surface`、`ai-work`、`god-files`、`inner-imports`、`tool-contract-fixture`、`tool-manifest`、`transitions`、`proto-drift`、`sync-db-ratchet` **17/17 PASS**，`tools/dev/check-internal-ip-leak.py` **PASS**（本机共享 `frontend/node_modules` 未含 `openapi-typescript`，`knip` 与 `openapi-drift --require-ts` 留待远端 CI `npm ci` 环境核验；本 PR 未改动前端与 API Schema）。
-- 远端 6 项 required CI：待 PR 推送后观察。
+- 远端 6 项 required CI：待第 2 轮提交推送后观察。
 
 ## Revisit
 

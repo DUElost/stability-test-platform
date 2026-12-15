@@ -924,7 +924,7 @@ def check_management_credentials(
 
 
 _REMOTE_USBNET_IDLE_STRUCTURED_PROBE = """
-import json, os, subprocess, sys
+import json, os, stat, subprocess, sys
 from pathlib import Path
 
 ACTIVE_STATUSES = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
@@ -998,6 +998,40 @@ for line in ip_proc.stdout.splitlines():
     if "br-stpusb-" in line:
         residuals.append(f"kernel_bridge:{line.strip()[:120]}")
 
+priv_run_dir = "/run/stp-agent-priv"
+priv_ledger = os.path.join(priv_run_dir, "usbnet-bindings.json")
+priv_run_dir_exists = os.path.lexists(priv_run_dir)
+if priv_run_dir_exists:
+    try:
+        dir_meta = os.lstat(priv_run_dir)
+    except OSError as exc:
+        print(json.dumps({"status": "probe_failed", "reason": f"priv_run_dir_stat_failed:{exc}"}))
+        sys.exit(0)
+    if not stat.S_ISDIR(dir_meta.st_mode):
+        print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_not_dir"}))
+        sys.exit(0)
+    if os.geteuid() == 0 and os.path.lexists(priv_ledger):
+        try:
+            led_meta = os.lstat(priv_ledger)
+        except OSError as exc:
+            print(json.dumps({"status": "probe_failed", "reason": f"priv_ledger_stat_failed:{exc}"}))
+            sys.exit(0)
+        if not stat.S_ISREG(led_meta.st_mode):
+            print(json.dumps({"status": "probe_failed", "reason": "priv_ledger_not_regular_file"}))
+            sys.exit(0)
+        try:
+            fd = os.open(priv_ledger, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                pdata = json.load(fh)
+        except Exception as exc:
+            print(json.dumps({"status": "probe_failed", "reason": f"priv_ledger_unreadable:{exc}"}))
+            sys.exit(0)
+        if not isinstance(pdata, dict) or not isinstance(pdata.get("active_bindings"), dict):
+            print(json.dumps({"status": "probe_failed", "reason": "priv_ledger_malformed"}))
+            sys.exit(0)
+        if pdata["active_bindings"]:
+            residuals.append(f"priv_ledger_active_bindings:{len(pdata['active_bindings'])}")
+
 install_for_priv = (os.environ.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
 dotenv_priv = _read_dotenv(Path(install_for_priv) / ".env")
 priv_bin = (
@@ -1005,16 +1039,21 @@ priv_bin = (
     or (dotenv_priv.get("STP_USB_NET_PRIV_BIN") or "").strip()
     or "/usr/local/sbin/stp-agent-priv"
 )
+usbnet_conf = "/etc/stp-usbnet.conf"
 if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
     cap_proc = subprocess.run([priv_bin, "capabilities"], capture_output=True, text=True, check=False)
+    if cap_proc.returncode != 0 and os.geteuid() != 0:
+        cap_proc = subprocess.run(["sudo", "-n", priv_bin, "capabilities"], capture_output=True, text=True, check=False)
     caps = (
         {ln.strip() for ln in (cap_proc.stdout or "").splitlines() if ln.strip()}
         if cap_proc.returncode == 0
         else None
     )
     if caps is not None and "usbnet-status" not in caps:
-        # Legacy pre-B17 wrapper without usbnet-status: ledger & kernel br-stpusb-* bridges already checked above.
-        pass
+        if os.geteuid() != 0 and priv_run_dir_exists:
+            print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_unreadable_nonroot"}))
+            sys.exit(0)
+        # Legacy pre-B17 wrapper without usbnet-status: ledger, priv runtime dir/ledger, and kernel br-stpusb-* verified above.
     else:
         argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
         st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
@@ -1036,10 +1075,17 @@ if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
         else:
             combined = f"{st_proc.stdout or ''} {st_proc.stderr or ''}"
             missing_conf = (
-                not os.path.lexists("/etc/stp-usbnet.conf")
-                and ("cannot open usbnet config" in combined or "No such file or directory" in combined)
+                not os.path.lexists(usbnet_conf)
+                and f"cannot open usbnet config {usbnet_conf}" in combined
+                and ("No such file or directory" in combined or "Errno 2" in combined)
             )
-            if "STP_USBNET_DISABLED" not in combined and not missing_conf:
+            if "STP_USBNET_DISABLED" in combined:
+                pass
+            elif missing_conf:
+                if os.geteuid() != 0 and priv_run_dir_exists:
+                    print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_unreadable_nonroot"}))
+                    sys.exit(0)
+            else:
                 print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_rc={st_proc.returncode}"}))
                 sys.exit(0)
 
