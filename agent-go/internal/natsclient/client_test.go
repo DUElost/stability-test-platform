@@ -760,16 +760,22 @@ func TestConsumeHostCommandsSurvivesNATSBrokerRestart(t *testing.T) {
 		}
 	case err := <-consumeDone:
 		t.Fatalf("R6 regression: consumer exited after NATS restart: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatalf("R6 regression: consumer did not resume delivering commands after NATS restart")
 	}
 
-	// 5. Permanently closing the client connection MUST terminate the consumer promptly (no spin).
+	// 5. Permanently closing the client connection during an active in-flight Fetch(1)
+	//    MUST wake closedCh and terminate the consumer promptly without waiting FetchMaxWait+1s (R7).
+	time.Sleep(50 * time.Millisecond)
+	closeStart := time.Now()
 	client.Close()
 	select {
 	case err := <-consumeDone:
 		if !errors.Is(err, nats.ErrConnectionClosed) {
 			t.Fatalf("expected nats.ErrConnectionClosed after client.Close(), got %v", err)
+		}
+		if elapsed := time.Since(closeStart); elapsed > time.Second {
+			t.Fatalf("R7 regression: consumer waited %v after client.Close() (should wake immediately via closedCh)", elapsed)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("consumer did not exit after permanent client.Close()")

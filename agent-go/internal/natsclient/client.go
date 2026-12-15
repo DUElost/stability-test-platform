@@ -106,8 +106,20 @@ type Client struct {
 	nc *nats.Conn
 	js jetstream.JetStream
 
+	closeOnce sync.Once
+	closedCh  chan struct{}
+
 	kvMu    sync.RWMutex
 	kvCache map[string]jetstream.KeyValue
+}
+
+func (c *Client) markClosed() {
+	if c == nil || c.closedCh == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
 }
 
 // Connect establishes a NATS + JetStream connection with validated per-host auth.
@@ -144,12 +156,23 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
+	client := &Client{
+		closedCh: make(chan struct{}),
+		kvCache:  make(map[string]jetstream.KeyValue, 4),
+	}
+
 	opts := []nats.Option{
 		nats.Name(name),
 		nats.Timeout(timeout),
 		nats.ReconnectWait(reconnectWait),
 		nats.MaxReconnects(-1),
 		nats.RetryOnFailedConnect(false),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			client.markClosed()
+			if cfg.OnClosed != nil {
+				cfg.OnClosed()
+			}
+		}),
 	}
 	if cfg.OnDisconnect != nil {
 		opts = append(opts, nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
@@ -159,11 +182,6 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.OnReconnect != nil {
 		opts = append(opts, nats.ReconnectHandler(func(nc *nats.Conn) {
 			cfg.OnReconnect(RedactURL(nc.ConnectedUrl()))
-		}))
-	}
-	if cfg.OnClosed != nil {
-		opts = append(opts, nats.ClosedHandler(func(_ *nats.Conn) {
-			cfg.OnClosed()
 		}))
 	}
 
@@ -185,11 +203,9 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		nc.Close()
 		return nil, fmt.Errorf("natsclient: init jetstream: %w", err)
 	}
-	return &Client{
-		nc:      nc,
-		js:      js,
-		kvCache: make(map[string]jetstream.KeyValue, 4),
-	}, nil
+	client.nc = nc
+	client.js = js
+	return client, nil
 }
 
 // IsConnected reports whether the underlying NATS TCP session is active.
@@ -217,7 +233,11 @@ func (c *Client) Drain() error {
 
 // Close immediately terminates the NATS connection.
 func (c *Client) Close() {
-	if c != nil && c.nc != nil {
+	if c == nil {
+		return
+	}
+	c.markClosed()
+	if c.nc != nil {
 		c.nc.Close()
 	}
 }
@@ -634,6 +654,8 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-c.closedCh:
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
 		case <-timer.C:
 			return nil
 		}
@@ -700,6 +722,8 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 			default:
 			}
 			return ctx.Err()
+		case <-c.closedCh:
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
 		case m, ok := <-batch.Messages():
 			if !ok || m == nil {
 				batchErr := batch.Error()
