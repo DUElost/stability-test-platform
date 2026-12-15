@@ -216,17 +216,44 @@
         if any("br-stpusb-" in ln for ln in ip_proc.stdout.splitlines()):
             print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: active br-stpusb bridge in kernel")
             sys.exit(2)
+        priv_ledger = Path("/run/stp-agent-priv/usbnet-bindings.json")
+        if priv_ledger.exists():
+            try:
+                pdata = json.loads(priv_ledger.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv ledger unreadable: {exc}")
+                sys.exit(2)
+            pbindings = (pdata.get("bindings") or pdata.get("active_bindings")) if isinstance(pdata, dict) else None
+            if pbindings:
+                print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv runtime ledger bindings non-empty")
+                sys.exit(2)
         priv = "/usr/local/sbin/stp-agent-priv"
         if os.path.isfile(priv) and os.access(priv, os.X_OK):
-            st = subprocess.run([priv, "usbnet-status"], capture_output=True, text=True, check=False)
-            if st.returncode == 0:
-                payload = json.loads(st.stdout or "{}")
-                if payload.get("active_bindings"):
-                    print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv active_bindings non-empty")
-                    sys.exit(2)
-            elif "STP_USBNET_DISABLED" not in f"{st.stdout} {st.stderr}":
-                print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: usbnet-status rc={st.returncode}")
-                sys.exit(2)
+            cap_proc = subprocess.run([priv, "capabilities"], capture_output=True, text=True, check=False)
+            caps = (
+                {ln.strip() for ln in (cap_proc.stdout or "").splitlines() if ln.strip()}
+                if cap_proc.returncode == 0
+                else None
+            )
+            if caps is not None and "usbnet-status" not in caps:
+                # Legacy pre-B17 wrapper without usbnet-status: ledger + priv runtime ledger + br-stpusb-* verified clean above.
+                pass
+            else:
+                st = subprocess.run([priv, "usbnet-status"], capture_output=True, text=True, check=False)
+                if st.returncode == 0:
+                    payload = json.loads(st.stdout or "{}")
+                    if payload.get("active_bindings"):
+                        print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv active_bindings non-empty")
+                        sys.exit(2)
+                else:
+                    combined = f"{st.stdout or ''} {st.stderr or ''}"
+                    missing_conf = (
+                        not os.path.lexists("/etc/stp-usbnet.conf")
+                        and ("cannot open usbnet config" in combined or "No such file or directory" in combined)
+                    )
+                    if "STP_USBNET_DISABLED" not in combined and not missing_conf:
+                        print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: usbnet-status rc={st.returncode}")
+                        sys.exit(2)
         print("OK: usbnet idle")
         PY
       changed_when: false

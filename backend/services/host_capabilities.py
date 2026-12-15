@@ -1006,28 +1006,42 @@ priv_bin = (
     or "/usr/local/sbin/stp-agent-priv"
 )
 if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
-    argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
-    st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-    if st_proc.returncode == 0:
-        try:
-            payload = json.loads(st_proc.stdout or "")
-        except Exception as exc:
-            print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_json_error:{exc}"}))
-            sys.exit(0)
-        if not isinstance(payload, dict):
-            print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_not_dict"}))
-            sys.exit(0)
-        bindings = payload.get("active_bindings")
-        if not isinstance(bindings, list):
-            print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_missing_bindings_field"}))
-            sys.exit(0)
-        if bindings:
-            residuals.append(f"priv_active_bindings:{len(bindings)}")
+    cap_proc = subprocess.run([priv_bin, "capabilities"], capture_output=True, text=True, check=False)
+    caps = (
+        {ln.strip() for ln in (cap_proc.stdout or "").splitlines() if ln.strip()}
+        if cap_proc.returncode == 0
+        else None
+    )
+    if caps is not None and "usbnet-status" not in caps:
+        # Legacy pre-B17 wrapper without usbnet-status: ledger & kernel br-stpusb-* bridges already checked above.
+        pass
     else:
-        combined = f"{st_proc.stdout or ''} {st_proc.stderr or ''}"
-        if "STP_USBNET_DISABLED" not in combined:
-            print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_rc={st_proc.returncode}"}))
-            sys.exit(0)
+        argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
+        st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if st_proc.returncode == 0:
+            try:
+                payload = json.loads(st_proc.stdout or "")
+            except Exception as exc:
+                print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_json_error:{exc}"}))
+                sys.exit(0)
+            if not isinstance(payload, dict):
+                print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_not_dict"}))
+                sys.exit(0)
+            bindings = payload.get("active_bindings")
+            if not isinstance(bindings, list):
+                print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_missing_bindings_field"}))
+                sys.exit(0)
+            if bindings:
+                residuals.append(f"priv_active_bindings:{len(bindings)}")
+        else:
+            combined = f"{st_proc.stdout or ''} {st_proc.stderr or ''}"
+            missing_conf = (
+                not os.path.lexists("/etc/stp-usbnet.conf")
+                and ("cannot open usbnet config" in combined or "No such file or directory" in combined)
+            )
+            if "STP_USBNET_DISABLED" not in combined and not missing_conf:
+                print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_rc={st_proc.returncode}"}))
+                sys.exit(0)
 
 if residuals:
     print(json.dumps({"status": "residual_detected", "reason": "residual_usbnet_state", "residuals": residuals}))

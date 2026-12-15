@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -258,3 +259,104 @@ def test_build_ansible_inventory_file_preserves_numeric_and_special_passwords(
             assert "agent_usbnet_packages" in parsed
     finally:
         os.unlink(inv_path)
+
+
+def test_virgin_host_residual_probe_handles_legacy_wrapper_missing_conf_and_stays_fail_closed(
+    tmp_path: Path,
+):
+    """Regression: virgin hosts with legacy stp-agent-priv (no usbnet-status) or missing /etc/stp-usbnet.conf must not deadlock."""
+    from backend.services.host_capabilities import _REMOTE_USBNET_IDLE_STRUCTURED_PROBE
+
+    # 1) Playbook residual check must inspect capabilities, /run/stp-agent-priv/usbnet-bindings.json, and missing conf
+    playbook = (
+        REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml"
+    ).read_text(encoding="utf-8")
+    assert '"/run/stp-agent-priv/usbnet-bindings.json"' in playbook
+    assert '[priv, "capabilities"]' in playbook
+    assert '"usbnet-status" not in caps' in playbook
+    assert 'not os.path.lexists("/etc/stp-usbnet.conf")' in playbook
+
+    # 2) Execute the real _REMOTE_USBNET_IDLE_STRUCTURED_PROBE script in isolated subprocesses
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_sudo = fake_bin_dir / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+
+    # Also stub `ip` so host bridges on the test runner cannot pollute the test
+    fake_ip = fake_bin_dir / "ip"
+    fake_ip.write_text("#!/bin/sh\necho '1: lo: <LOOPBACK,UP>'\nexit 0\n", encoding="utf-8")
+    fake_ip.chmod(0o755)
+
+    def _run_probe(priv_script: str) -> dict:
+        fake_priv = tmp_path / "fake-stp-agent-priv"
+        fake_priv.write_text(priv_script, encoding="utf-8")
+        fake_priv.chmod(0o755)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("STP_USB_NET_LEDGER_PATH", "STP_AGENT_STATE_DB", "AGENT_INSTALL_DIR")
+        }
+        env["STP_USB_NET_LEDGER_PATH"] = str(tmp_path / "no-ledger.json")
+        env["AGENT_INSTALL_DIR"] = str(tmp_path / "agent")
+        env["STP_USB_NET_PRIV_BIN"] = str(fake_priv)
+        env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        proc = subprocess.run(
+            [sys.executable, "-c", _REMOTE_USBNET_IDLE_STRUCTURED_PROBE],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # Case A: Legacy pre-B17 wrapper lacking usbnet-status (rc=2 invalid choice if called) -> idle
+    res_legacy = _run_probe(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then\n"
+        "  printf 'apply-code\\nrestart\\nxhci-rebind\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo \"stp-agent-priv: error: argument command: invalid choice: '$1'\" >&2\n"
+        "exit 2\n"
+    )
+    assert res_legacy["status"] == "idle", res_legacy
+
+    # Case B: New wrapper with usbnet-status, virgin host without /etc/stp-usbnet.conf -> idle
+    if not os.path.lexists("/etc/stp-usbnet.conf"):
+        res_missing_conf = _run_probe(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = 'capabilities' ]; then\n"
+            "  printf 'apply-code\\nusbnet-status\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo 'STP_AGENT_PRIV_ERROR: cannot open usbnet config /etc/stp-usbnet.conf: [Errno 2] No such file or directory' >&2\n"
+            "exit 2\n"
+        )
+        assert res_missing_conf["status"] == "idle", res_missing_conf
+
+    # Case C: New wrapper with unexpected error (e.g. sudo failure / broken conf) -> fail-closed probe_failed
+    res_broken = _run_probe(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then\n"
+        "  printf 'apply-code\\nusbnet-status\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'STP_AGENT_PRIV_ERROR: permission denied or invalid json' >&2\n"
+        "exit 2\n"
+    )
+    assert res_broken["status"] == "probe_failed", res_broken
+
+    # Case D: New wrapper reporting active_bindings -> fail-closed residual_detected
+    res_active = _run_probe(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then\n"
+        "  printf 'apply-code\\nusbnet-status\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo '{\"usbnet_enabled\": true, \"active_bindings\": [{\"serial\": \"SN-LIVE\"}]}'\n"
+        "exit 0\n"
+    )
+    assert res_active["status"] == "residual_detected", res_active
+    assert res_active["residuals"] == ["priv_active_bindings:1"]
