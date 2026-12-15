@@ -480,3 +480,44 @@ func TestLiveRehearsalNATS(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyTopologyReadOnlyFailsWhenMissingAndSucceedsOnceProvisioned(t *testing.T) {
+	ns := startEmbeddedNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{URL: ns.ClientURL(), HostID: "host-ro-1"})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+
+	// 1. On an unprovisioned broker, VerifyTopology MUST fail closed AND must NOT create streams/KV.
+	if err := client.VerifyTopology(ctx); err == nil {
+		t.Fatalf("expected VerifyTopology to fail on empty JetStream broker")
+	}
+	if _, err := client.JetStream().Stream(ctx, StreamEvents); err == nil {
+		t.Fatalf("VerifyTopology unexpectedly created %s stream!", StreamEvents)
+	}
+	if _, err := client.JetStream().KeyValue(ctx, KVHostCapabilities); err == nil {
+		t.Fatalf("VerifyTopology unexpectedly created %s KV bucket!", KVHostCapabilities)
+	}
+
+	// 2. Once control plane provisions topology, VerifyTopology succeeds and warms KV cache.
+	if err := client.EnsureTopology(ctx, TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+	roClient, err := Connect(ctx, Config{URL: ns.ClientURL(), HostID: "host-ro-2"})
+	if err != nil {
+		t.Fatalf("Connect(ro2): %v", err)
+	}
+	defer roClient.Close()
+	if err := roClient.VerifyTopology(ctx); err != nil {
+		t.Fatalf("VerifyTopology after EnsureTopology failed: %v", err)
+	}
+
+	// 3. Verify HostReleaseEventSubject conforms to STP_EVENTS `stp.events.>` filter.
+	if got := HostReleaseEventSubject("host.01"); got != "stp.events.host.release.host=2E01" {
+		t.Fatalf("HostReleaseEventSubject = %q, want stp.events.host.release.host=2E01", got)
+	}
+}

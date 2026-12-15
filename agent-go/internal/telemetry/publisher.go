@@ -180,15 +180,17 @@ func (p *Publisher) Run(ctx context.Context) error {
 	}
 }
 
-func (p *Publisher) publishCapabilities(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
+// PublishCapabilitiesOnce synchronously publishes the current HostCapabilitiesSnapshot
+// to `host_capabilities` KV and emits the core wakeup notification, returning any KV error.
+func (p *Publisher) PublishCapabilitiesOnce(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	p.capsMu.RLock()
 	cur := p.caps
 	p.capsMu.RUnlock()
 	if cur == nil {
-		return
+		return nil
 	}
 	snap := proto.Clone(cur).(*agentv2.HostCapabilitiesSnapshot)
 	snap.ReportedAtUnixMs = time.Now().UnixMilli()
@@ -199,13 +201,18 @@ func (p *Publisher) publishCapabilities(ctx context.Context) {
 		if ctx.Err() == nil {
 			p.reportError("put_host_capabilities", err)
 		}
-		return
+		return err
 	}
 	if raw, err := proto.Marshal(snap); err == nil {
 		if err := p.store.PublishCore(natsclient.HostCapabilitiesEventSubject(p.cfg.HostID), raw); err != nil && ctx.Err() == nil {
 			p.reportError("publish_host_capabilities", err)
 		}
 	}
+	return nil
+}
+
+func (p *Publisher) publishCapabilities(ctx context.Context) {
+	_ = p.PublishCapabilitiesOnce(ctx)
 }
 
 func (p *Publisher) publishPresence(ctx context.Context, devices []adb.DeviceInfo, structuralEdge bool) {

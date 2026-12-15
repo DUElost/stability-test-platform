@@ -1607,3 +1607,72 @@ func TestLaunchReceiptVerifiedTruthfulnessAndFreezeBaselineDegradesTeardown(t *t
 		t.Fatalf("N2 multi-step merge regression: got %+v", sink.launches[1])
 	}
 }
+
+func TestOfflineExpectedSpecialtiesSkipImplicit4ABootCompletedGate(t *testing.T) {
+	if !IsOfflineExpected("power-cycle", nil) || !IsOfflineExpected("aging-ddr", nil) || !IsOfflineExpected("flash", nil) {
+		t.Fatalf("IsOfflineExpected returned false for expected-offline specialties")
+	}
+	if IsOfflineExpected("monkey", nil) || IsOfflineExpected("mtbf", nil) {
+		t.Fatalf("IsOfflineExpected returned true for always-online specialties")
+	}
+	if !IsOfflineExpected("", []*agentv2.StageStepSpec{{ActionName: "script:powercycle_setup"}}) {
+		t.Fatalf("IsOfflineExpected missed powercycle_setup step")
+	}
+
+	var bootChecks atomic.Int32
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		if NormalizeActionName(sctx.Step.GetActionName()) == "check_boot_completed" {
+			bootChecks.Add(1)
+			return StepResult{ExitCode: 1, Stdout: "0"}, nil
+		}
+		return StepResult{ExitCode: 0, LaunchVerified: true, ReadbackConfirmed: true}, nil
+	}}
+
+	sink := &memSink{}
+	ob := newMemOutbox()
+	mgr, err := NewManager(ManagerConfig{
+		HostID:                  "h-offline-policy",
+		DefaultMonitorInterval:  15 * time.Millisecond,
+		MonitorFailureThreshold: 2,
+		RequireBootCompleted4A:  true,
+	}, exec, sink, ob, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. power-cycle with RequireBootCompleted4A=true MUST skip implicit boot gate and complete cleanly!
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "pc-1", PlanRunId: 1, RootPlanRunId: 1, JobId: 9801, HostId: "h-offline-policy", DeviceSerial: "D-PC",
+		ExecutionEpoch: 1, LeaseFencingToken: 1, SpecialtyKey: "power-cycle", EffectiveDurationSeconds: 1,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch(power-cycle): %v", err)
+	}
+	repPC := ob.waitReport(t, 4*time.Second)
+	mgr.Wait()
+	if repPC.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED {
+		t.Fatalf("power-cycle job unexpectedly failed under RequireBootCompleted4A=true: status=%v reason=%s", repPC.GetTerminalStatus(), repPC.GetTerminationReason())
+	}
+	if bootChecks.Load() != 0 {
+		t.Fatalf("expected 0 implicit check_boot_completed calls for power-cycle, got %d", bootChecks.Load())
+	}
+
+	// 2. monkey with RequireBootCompleted4A=true MUST enforce implicit boot gate and fail when boot_completed=0.
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "mk-1", PlanRunId: 2, RootPlanRunId: 2, JobId: 9802, HostId: "h-offline-policy", DeviceSerial: "D-MK",
+		ExecutionEpoch: 1, LeaseFencingToken: 2, SpecialtyKey: "monkey", EffectiveDurationSeconds: 5,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch(monkey): %v", err)
+	}
+	repMK := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if repMK.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED || bootChecks.Load() < 2 {
+		t.Fatalf("expected monkey to fail on implicit boot gate, got status=%v bootChecks=%d", repMK.GetTerminalStatus(), bootChecks.Load())
+	}
+}

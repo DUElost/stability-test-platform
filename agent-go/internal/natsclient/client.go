@@ -212,6 +212,29 @@ func (c *Client) Close() {
 	}
 }
 
+// VerifyTopology performs a strictly read-only check that the control-plane-owned
+// V2 streams (STP_EVENTS, STP_COMMANDS) and KV buckets (device_presence,
+// host_capabilities, job_progress) already exist and are accessible under the
+// current host credential. It NEVER invokes CreateStream or CreateKeyValue,
+// supporting least-privilege per-host NKey/mTLS deployments (ADR-0075 D5).
+func (c *Client) VerifyTopology(ctx context.Context) error {
+	for _, streamName := range []string{StreamEvents, StreamCommands} {
+		if _, err := c.js.Stream(ctx, streamName); err != nil {
+			return fmt.Errorf("natsclient: verify stream %s: %w", streamName, err)
+		}
+	}
+	for _, bucketName := range []string{KVDevicePresence, KVHostCapabilities, KVJobProgress} {
+		kv, err := c.js.KeyValue(ctx, bucketName)
+		if err != nil {
+			return fmt.Errorf("natsclient: verify kv bucket %s: %w", bucketName, err)
+		}
+		c.kvMu.Lock()
+		c.kvCache[bucketName] = kv
+		c.kvMu.Unlock()
+	}
+	return nil
+}
+
 // EnsureTopology idempotently creates or updates the 3 V2 streams and 4 KV
 // buckets matching backend/core/nats_bus.py::build_default_topology.
 func (c *Client) EnsureTopology(ctx context.Context, cfg TopologyConfig) error {
@@ -575,7 +598,29 @@ func (c *Client) ConsumeHostCommands(
 			continue
 		}
 
+		// Extend JetStream AckWait while long-running handlers (e.g. sync_packages
+		// or AgentReleaseNotice downloads) execute without redelivery races.
+		inProgDone := make(chan struct{})
+		var inProgWG sync.WaitGroup
+		inProgWG.Add(1)
+		go func(m jetstream.Msg) {
+			defer inProgWG.Done()
+			t := time.NewTicker(20 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-inProgDone:
+					return
+				case <-t.C:
+					_ = m.InProgress()
+				}
+			}
+		}(msg)
+
 		outcome := handler(ctx, cmd)
+		close(inProgDone)
+		inProgWG.Wait()
+
 		switch outcome.Disposition {
 		case CommandAck:
 			_ = msg.Ack()

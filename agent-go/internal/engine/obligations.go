@@ -98,6 +98,34 @@ func SpecialtyObligationFamily(specialtyKey string) string {
 	}
 }
 
+// IsOfflineExpected mirrors backend/services/plan_run_offline_policy.py (ADR-0072 D2.1):
+// returns true when device ADB offline/reboot is an expected part of the test specialty
+// (power-cycle, aging-ddr, flash), so Stage 4A must NOT kill the job via implicit
+// sys.boot_completed=1 checks.
+func IsOfflineExpected(specialtyKey string, steps []*agentv2.StageStepSpec) bool {
+	switch strings.ToLower(strings.TrimSpace(specialtyKey)) {
+	case "power-cycle", "powercycle", "power_cycle",
+		"aging-ddr", "aging_ddr", "ddr",
+		"flash", "vbus-flash", "vbus_flash":
+		return true
+	}
+	for _, st := range steps {
+		if st == nil {
+			continue
+		}
+		name := strings.ToLower(NormalizeActionName(st.GetActionName()))
+		switch name {
+		case "powercycle_setup", "powercycle_check", "powercycle_adb_patrol",
+			"aging_ddr_setup", "aging_ddr_check":
+			return true
+		}
+		if strings.HasPrefix(name, "flash_") || strings.HasPrefix(name, "vbus_flash") {
+			return true
+		}
+	}
+	return false
+}
+
 // FootprintFamilyForStep returns the obligation family conservatively established
 // when step begins execution (ADR-0061 / device_return.py::FAMILY_STEPS + ADR-0073 D5.1).
 func FootprintFamilyForStep(stage agentv2.WorkflowStage, actionName string, params map[string]any) string {
