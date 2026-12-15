@@ -452,7 +452,18 @@ func (rt *Runtime) agentIdentity(conf *Conf) (uint32, uint32, []uint32, error) {
 	if err != nil {
 		return 0, 0, nil, privFail("unknown AGENT_GROUP %q: %v", conf.AgentGroup, err)
 	}
-	return uRec.UID, gRec.GID, uRec.Groups, nil
+	groups := append([]uint32(nil), uRec.Groups...)
+	hasGID := false
+	for _, g := range groups {
+		if g == gRec.GID {
+			hasGID = true
+			break
+		}
+	}
+	if !hasGID {
+		groups = append(groups, gRec.GID)
+	}
+	return uRec.UID, gRec.GID, groups, nil
 }
 
 func defaultLookupUser(name string) (UserRecord, error) {

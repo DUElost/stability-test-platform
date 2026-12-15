@@ -288,7 +288,7 @@ func (rt *Runtime) requireTrustedUSBNetBinary(path string) error {
 
 func (rt *Runtime) runUSBNetCmd(argv []string, check bool) (int, string, string, error) {
 	if err := rt.requireTrustedUSBNetBinary(argv[0]); err != nil {
-		return 0, "", "", err
+		return -1, "", err.Error(), err
 	}
 	limit := rt.USBNetCmdTimeout
 	maxLimit := time.Duration(USBNetCmdTimeoutSeconds) * time.Second
@@ -669,7 +669,13 @@ func (rt *Runtime) detachSingleBindingLocked(ledger *USBNetLedger, binding *USBN
 	gen := binding.Generation
 	serial := binding.DeviceSerial
 	boundIface := binding.Iface
-	expectedBridge := uconf.EgressProfiles[binding.Egress].Bridge
+	expectedBridge := USBNetEgressBridgeName[binding.Egress]
+	if prof, ok := uconf.EgressProfiles[binding.Egress]; ok && prof != nil {
+		expectedBridge = prof.Bridge
+	}
+	if expectedBridge == "" {
+		return "", privFail("unknown egress %q for binding %s#%d", binding.Egress, sid, gen)
+	}
 	key := usbnetBindingKey(sid, gen)
 
 	live, liveErr := rt.inspectUSBNetIface(boundIface, false)
@@ -1065,8 +1071,8 @@ func cmdUSBNetAttach(rt *Runtime, args *parsedArgs, _ *Conf) (int, error) {
 			}
 			// Fail closed: force DOWN first, then best-effort nomaster.
 			_, _, _, _ = rt.runUSBNetCmd([]string{rt.IPBin, "link", "set", "dev", iface, "down"}, false)
-			nomasterRC, _, _, _ := rt.runUSBNetCmd([]string{rt.IPBin, "link", "set", "dev", iface, "nomaster"}, false)
-			unbridged := nomasterRC == 0
+			nomasterRC, _, _, nomasterErr := rt.runUSBNetCmd([]string{rt.IPBin, "link", "set", "dev", iface, "nomaster"}, false)
+			unbridged := nomasterErr == nil && nomasterRC == 0
 			if !unbridged {
 				if m, mErr := readNetMaster(live.NetReal); mErr == nil && m == "" {
 					unbridged = true

@@ -518,10 +518,16 @@ func printUsage(rt *Runtime, specs map[string]*subcommandSpec, cmd string) {
 // Run executes the stp-agent-priv CLI against rt and returns the exact exit
 // code: 0 (success), 1 (selftest failure), 2 (validation/security/disabled
 // rejection), or 3 (runtime execution failure with structured stderr marker).
-func Run(rt *Runtime, argv []string) int {
+func Run(rt *Runtime, argv []string) (exitCode int) {
 	if rt == nil {
 		rt = DefaultRuntime()
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(rt.Stderr, "STP_AGENT_PRIV_ERROR: unexpected: %v\n", r)
+			exitCode = 2
+		}
+	}()
 	specs := buildSubcommands()
 	args, err := parseCLI(specs, argv)
 	if err != nil {

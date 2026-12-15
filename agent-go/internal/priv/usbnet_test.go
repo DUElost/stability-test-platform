@@ -231,12 +231,16 @@ func TestUSBNetDisabledFailsClosedOnAllSixSubcommands(t *testing.T) {
 func TestUSBNetGrantAndSysfsIdentityRejections(t *testing.T) {
 	f := newUSBNetFixture(t, true)
 	f.addFakeUSBIface("usb0", "1-1.2", "rndis_host", "MTK0001", "02:11:22:33:44:55", "11", "1")
-	f.addFakeUSBIface("usb1", "1-1.2", "asix", "MTK0001", "02:11:22:33:44:56", "12", "1")
+	f.addFakeUSBIface("usb1", "1-1.3", "asix", "MTK0002", "02:11:22:33:44:56", "12", "1")
 
-	// Tampered signature rejected.
+	// Tampered signature rejected (deterministic flip, never no-op when sig starts with 'A').
 	good := f.makeGrant("sess-1", 1, "MTK0001", "1-1.2", "direct", f.now-10, f.now+600)
 	parts := strings.Split(good, ".")
-	tampered := parts[0] + "." + "A" + parts[1][1:]
+	flipChar := "A"
+	if parts[1][0] == 'A' {
+		flipChar = "B"
+	}
+	tampered := parts[0] + "." + flipChar + parts[1][1:]
 	rc, _, errOut := f.run("usbnet-attach", "--grant", tampered, "--iface", "usb0", "--expect-devpath", "1-1.2")
 	if rc != 2 || !strings.Contains(errOut, "signature verification failed") {
 		t.Fatalf("expected tampered grant rejection, got rc=%d err=%q", rc, errOut)
@@ -261,8 +265,9 @@ func TestUSBNetGrantAndSysfsIdentityRejections(t *testing.T) {
 		}
 	}
 
-	// Disallowed driver (asix) rejected.
-	rc, _, errOut = f.run("usbnet-attach", "--grant", good, "--iface", "usb1", "--expect-devpath", "1-1.2")
+	// Disallowed driver (asix) on isolated devpath 1-1.3 rejected.
+	goodUSB1 := f.makeGrant("sess-asix", 1, "MTK0002", "1-1.3", "direct", f.now-10, f.now+600)
+	rc, _, errOut = f.run("usbnet-attach", "--grant", goodUSB1, "--iface", "usb1", "--expect-devpath", "1-1.3")
 	if rc != 2 || !strings.Contains(errOut, "driver must be in") {
 		t.Fatalf("expected disallowed driver rejection, got rc=%d err=%q", rc, errOut)
 	}
@@ -569,5 +574,124 @@ func TestUSBNetAttachingCrashRecoveryAndTeardownIncompleteBarrier(t *testing.T) 
 	rc, _, errOut = f.run("usbnet-attach", "--grant", preGrant, "--iface", "usb0", "--expect-devpath", "1-1.2")
 	if rc != 3 || !strings.Contains(errOut, USBNetMarkerGrantRevoked) || !strings.Contains(errOut, "iat_below_egress_barrier") {
 		t.Fatalf("expected persisted iat barrier after incomplete teardown, got rc=%d err=%q", rc, errOut)
+	}
+}
+
+func TestUSBNetMissingConfContractMatchesHostCapabilities(t *testing.T) {
+	f := newUSBNetFixture(t, true)
+	if err := os.Remove(f.rt.USBNetConfPath); err != nil {
+		t.Fatalf("remove usbnet conf: %v", err)
+	}
+	rc, out, errOut := f.run("usbnet-status")
+	if rc != 2 {
+		t.Fatalf("expected exit 2 on missing usbnet conf, got rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	combined := out + " " + errOut
+	wantPrefix := "cannot open usbnet config " + f.rt.USBNetConfPath
+	if !strings.Contains(combined, "STP_AGENT_PRIV_ERROR:") ||
+		!strings.Contains(combined, wantPrefix) ||
+		!strings.Contains(combined, "No such file or directory") ||
+		!strings.Contains(combined, "Errno 2") {
+		t.Fatalf("missing-conf stderr breaks host_capabilities/ansible contract: %q", combined)
+	}
+}
+
+func TestUSBNetAttachRollbackUntrustedIPBinKeepsAttachingLedger(t *testing.T) {
+	f := newUSBNetFixture(t, true)
+	// isolated="0" triggers rollback AFTER `ip link set dev usb0 master br-stpusb-dir`.
+	netReal := f.addFakeUSBIface("usb0", "1-1.2", "rndis_host", "MTK0001", "02:11:22:33:44:55", "11", "0")
+	bridgeDir := filepath.Join(f.netSysfs, "br-stpusb-dir")
+	_ = os.MkdirAll(bridgeDir, 0o755)
+
+	f.cmdHook = func(spec CmdSpec) CmdResult {
+		joined := strings.Join(spec.Argv, " ")
+		if strings.Contains(joined, "master br-stpusb-dir") {
+			_ = os.Symlink(bridgeDir, filepath.Join(netReal, "master"))
+			// Tamper IPBin permissions mid-flight so rollback's `nomaster` fails requireTrustedUSBNetBinary.
+			_ = os.Chmod(f.rt.IPBin, 0o777)
+		}
+		return CmdResult{ExitCode: 0}
+	}
+	defer func() { _ = os.Chmod(f.rt.IPBin, 0o755) }()
+
+	grant := f.makeGrant("sess-r2", 1, "MTK0001", "1-1.2", "direct", f.now-10, f.now+600)
+	rc, _, errOut := f.run("usbnet-attach", "--grant", grant, "--iface", "usb0", "--expect-devpath", "1-1.2")
+	if rc != 3 || !strings.Contains(errOut, USBNetMarkerAttachRollback) || !strings.Contains(errOut, "rollback=incomplete_port_down") {
+		t.Fatalf("expected rollback=incomplete_port_down when nomaster cannot run, got rc=%d err=%q", rc, errOut)
+	}
+	if _, err := os.Lstat(filepath.Join(netReal, "master")); err != nil {
+		t.Fatalf("expected master symlink to still exist: %v", err)
+	}
+	// Verify runUSBNetCmd itself returns non-zero rc when binary trust check fails.
+	if cmdRC, _, _, cmdErr := f.rt.runUSBNetCmd([]string{f.rt.IPBin, "link"}, false); cmdRC == 0 || cmdErr == nil {
+		t.Fatalf("runUSBNetCmd on untrusted binary must return non-zero rc and error, got rc=%d err=%v", cmdRC, cmdErr)
+	}
+	// Verify on-disk ledger preserves the attaching record for subsequent cleanup.
+	rawLedger, err := os.ReadFile(filepath.Join(f.rt.USBNetRunDir, USBNetLedgerFilename))
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	var ledger USBNetLedger
+	if err := json.Unmarshal(rawLedger, &ledger); err != nil {
+		t.Fatalf("unmarshal ledger: %v", err)
+	}
+	b, ok := ledger.ActiveBindings["sess-r2#1"]
+	if !ok || b.State != "attaching" {
+		t.Fatalf("expected attaching binding retained in ledger after incomplete rollback, got %+v", ledger.ActiveBindings)
+	}
+}
+
+func TestUSBNetDetachLegacyEgressRemovedFromConfDoesNotPanic(t *testing.T) {
+	f := newUSBNetFixture(t, true)
+	netReal := f.addFakeUSBIface("usb0", "1-1.2", "rndis_host", "MTK0001", "02:11:22:33:44:55", "11", "1")
+	vpnBridgeDir := filepath.Join(f.netSysfs, "br-stpusb-vpn")
+	_ = os.MkdirAll(vpnBridgeDir, 0o755)
+	_ = os.Symlink(vpnBridgeDir, filepath.Join(netReal, "master"))
+
+	// Seed an active vpn binding while vpn was enabled.
+	if _, err := f.rt.withLockedUSBNetLedger(func(dirFD int, ledger *USBNetLedger) (int, error) {
+		ledger.ActiveBindings["sess-vpn#1"] = &USBNetBinding{
+			SessionID: "sess-vpn", Generation: 1, State: "attached", Egress: "vpn",
+			DeviceSerial: "MTK0001", Iface: "usb0", IfIndex: 11, USBDevpath: "1-1.2",
+			MAC: "02:11:22:33:44:55", AttachedAt: f.now - 5,
+		}
+		return 0, f.rt.writeUSBNetLedgerAt(dirFD, ledger)
+	}); err != nil {
+		t.Fatalf("seed vpn binding: %v", err)
+	}
+
+	// Rewrite /etc/stp-usbnet.conf removing vpn from allowed_egresses and egress_profiles.
+	directOnlyConf := map[string]any{
+		"usbnet_enabled":              true,
+		"host_id":                     "host-lab-01",
+		"control_plane_verify_pubkey": f.spkiPEM(),
+		"allowed_usb_ports":           []string{"1-1.2"},
+		"allowed_egresses":            []string{"direct"},
+		"usbnet_max_devices":          2,
+		"egress_profiles": map[string]any{
+			"direct": map[string]any{
+				"bridge":            "br-stpusb-dir",
+				"subnet_cidr":       "10.200.1.0/24",
+				"upstream_dns":      []string{"198.51.100.53"},
+				"uplink_iface":      "eth0",
+				"local_dns_forward": false,
+				"vpn_gateway_ips":   []string{},
+			},
+		},
+	}
+	rawConf, _ := json.Marshal(directOnlyConf)
+	if err := os.WriteFile(f.rt.USBNetConfPath, rawConf, 0o644); err != nil {
+		t.Fatalf("write direct-only conf: %v", err)
+	}
+
+	f.cmds = nil
+	rc, out, errOut := f.run("usbnet-detach", "--session-id", "sess-vpn", "--generation", "1")
+	if rc != 0 || !strings.Contains(out, `"result":"detached"`) {
+		t.Fatalf("detach of legacy vpn binding failed (expected clean detach, no panic): rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	if len(f.cmds) != 2 ||
+		!strings.HasSuffix(strings.Join(f.cmds[0].Argv, " "), "link set dev usb0 down") ||
+		!strings.HasSuffix(strings.Join(f.cmds[1].Argv, " "), "link set dev usb0 nomaster") {
+		t.Fatalf("expected down+nomaster on legacy vpn iface, got %+v", f.cmds)
 	}
 }

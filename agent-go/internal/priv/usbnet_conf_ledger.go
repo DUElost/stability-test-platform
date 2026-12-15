@@ -479,6 +479,12 @@ func (rt *Runtime) loadUSBNetConf() (*USBNetConf, error) {
 
 	fd, err := unix.Open(rt.USBNetConfPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, privFail(
+				"cannot open usbnet config %s: [Errno 2] No such file or directory: '%s'",
+				rt.USBNetConfPath, rt.USBNetConfPath,
+			)
+		}
 		return nil, privFail("cannot open usbnet config %s: %v", rt.USBNetConfPath, err)
 	}
 	defer func() { _ = unix.Close(fd) }()

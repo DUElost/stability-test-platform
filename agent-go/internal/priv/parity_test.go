@@ -3,6 +3,7 @@
 package priv
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -107,5 +109,35 @@ print(json.dumps(out))
 	}
 	if py.Ed25519VerifyBad {
 		t.Error("Python ed25519_verify unexpectedly accepted tampered Go Ed25519 signature")
+	}
+
+	// Verify Go usbnet-status missing-conf stderr satisfies the exact predicate
+	// used by backend/services/host_capabilities.py & converge_host_capabilities.yml (#4392 / PR #4499).
+	missingDir := t.TempDir()
+	_ = os.Chmod(missingDir, 0o755)
+	missingConf := filepath.Join(missingDir, "stp-usbnet.conf")
+	rt := DefaultRuntime()
+	rt.USBNetConfPath = missingConf
+	rt.USBNetTrustedUID = uint32(os.Getuid())
+	rt.USBNetTrustedGID = uint32(os.Getgid())
+	rt.ConfTrustedUID = uint32(os.Getuid())
+	rt.Geteuid = func() int { return 0 }
+	privConf := filepath.Join(missingDir, "stp-agent-priv.conf")
+	_ = os.WriteFile(privConf, []byte("INSTALL_DIR=/srv/stp\nAGENT_USER=android\nAGENT_GROUP=android\nSERVICE_NAME=stp-agent\n"), 0o644)
+	rt.DefaultConfPath = privConf
+	rt.Getenv = func(string) string { return "" }
+	var outBuf, errBuf bytes.Buffer
+	rt.Stdout = &outBuf
+	rt.Stderr = &errBuf
+
+	rc := Run(rt, []string{"usbnet-status"})
+	if rc != 2 {
+		t.Fatalf("missing usbnet conf expected exit 2, got %d", rc)
+	}
+	combined := outBuf.String() + " " + errBuf.String()
+	wantPrefix := "cannot open usbnet config " + missingConf
+	if !strings.Contains(combined, wantPrefix) ||
+		(!strings.Contains(combined, "No such file or directory") && !strings.Contains(combined, "Errno 2")) {
+		t.Fatalf("Go missing-conf output does not satisfy host_capabilities/ansible predicate: %q", combined)
 	}
 }

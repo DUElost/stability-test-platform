@@ -570,3 +570,12 @@ func TestFixOwnershipAndRestart(t *testing.T) {
 		t.Fatalf("unexpected systemctl argv: %+v", h.cmds)
 	}
 }
+
+func TestRunRecoversUnexpectedPanicWithSentinel(t *testing.T) {
+	h := newTestHarness(t)
+	h.rt.Geteuid = func() int { panic("simulated unexpected failure") }
+	rc, _, errOut := h.run("restart")
+	if rc != 2 || !strings.Contains(errOut, "STP_AGENT_PRIV_ERROR: unexpected: simulated unexpected failure") {
+		t.Fatalf("expected recovered exit 2 + sentinel, got rc=%d err=%q", rc, errOut)
+	}
+}

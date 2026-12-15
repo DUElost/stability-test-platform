@@ -667,6 +667,7 @@ func defaultRunKernelLog(argv []string, timeout time.Duration, maxBytes int) Ker
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(&stderrBuf, io.LimitReader(stderrPipe, 8192))
+		_, _ = io.Copy(io.Discard, stderrPipe)
 	}()
 
 	type readOutcome struct {
