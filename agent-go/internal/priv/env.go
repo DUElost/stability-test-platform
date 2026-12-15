@@ -603,7 +603,7 @@ func ValidateUSBPowerExpectSlot(value string) (string, int, error) {
 }
 
 // ValidateUSBPowerRequest validates --action and optional --delay.
-func ValidateUSBPowerRequest(action string, delay *int64) (string, *int, error) {
+func ValidateUSBPowerRequest(action string, delay *int64) (string, *int64, error) {
 	valid := false
 	for _, a := range USBPowerActions {
 		if action == a {
@@ -620,10 +620,10 @@ func ValidateUSBPowerRequest(action string, delay *int64) (string, *int, error) 
 	if action != "cycle" {
 		return "", nil, privFail("--delay is only valid with --action cycle")
 	}
-	if *delay < 1 || *delay > USBPowerMaxDelay {
-		return "", nil, privFail("--delay must be within 1..%d, got %d", USBPowerMaxDelay, *delay)
+	d := *delay
+	if d < 1 || d > USBPowerMaxDelay {
+		return "", nil, privFail("--delay must be within 1..%d, got %d", USBPowerMaxDelay, d)
 	}
-	d := int(*delay)
 	return action, &d, nil
 }
 

@@ -98,7 +98,7 @@ print(json.dumps(out))
 	if got := BuildKernelLogArgv(DefaultJournalctlBin, false, &since, nil); !reflect.DeepEqual(got, py.KernelLogArgvSince) {
 		t.Errorf("BuildKernelLogArgv(since) drift:\n got: %v\nwant: %v", got, py.KernelLogArgvSince)
 	}
-	delay12 := 12
+	delay12 := int64(12)
 	if got := BuildUSBPowerArgv(DefaultUhuhctlBin, "1-1.4", 3, "cycle", &delay12); !reflect.DeepEqual(got, py.USBPowerArgv) {
 		t.Errorf("BuildUSBPowerArgv drift:\n got: %v\nwant: %v", got, py.USBPowerArgv)
 	}

@@ -325,13 +325,13 @@ func (rt *Runtime) loadUSBPowerSlots() (map[string]USBPowerSlot, error) {
 }
 
 // BuildUSBPowerArgv constructs the fixed uhubctl argv (ADR-0037 D8 / #3892).
-func BuildUSBPowerArgv(uhubctlBin, location string, port int, action string, delay *int) []string {
+func BuildUSBPowerArgv(uhubctlBin, location string, port int, action string, delay *int64) []string {
 	if uhubctlBin == "" {
 		uhubctlBin = DefaultUhuhctlBin
 	}
 	argv := []string{uhubctlBin, "-l", location, "-p", strconv.Itoa(port), "-a", action}
 	if delay != nil {
-		argv = append(argv, "-d", strconv.Itoa(*delay))
+		argv = append(argv, "-d", strconv.FormatInt(*delay, 10))
 	}
 	return argv
 }
