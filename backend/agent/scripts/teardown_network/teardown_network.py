@@ -68,7 +68,7 @@ except ImportError:
         )
 
 _SCRIPT_NAME = "teardown_network"
-_SCRIPT_VERSION = "1.0.1"
+_SCRIPT_VERSION = "1.0.2"
 
 
 def _load_wifi_snapshot() -> Optional[dict[str, Any]]:
@@ -227,11 +227,20 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
                 return str(val)
             return None
 
-        def _add_target(sid: Any, gen: Any, devpath: Any, prior_wifi: Any) -> None:
+        def _add_target(
+            sid: Any,
+            gen: Any,
+            devpath: Any,
+            prior_wifi: Any,
+            prior_root_uid: Any = None,
+            root_elevated: Any = None,
+        ) -> None:
             sid_i = _norm_int(sid)
             gen_i = _norm_int(gen)
             devpath_s = str(devpath or "").strip() or None
             prior_wifi_s = _norm_prior_wifi(prior_wifi)
+            prior_root_s = str(prior_root_uid).strip() if prior_root_uid not in (None, "") else None
+            root_elev_b = bool(root_elevated) if root_elevated is not None else None
             if sid_i is not None:
                 key = (sid_i, gen_i)
                 existing = by_key.get(key)
@@ -240,27 +249,59 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
                         existing["usb_devpath"] = devpath_s
                     if existing["prior_wifi_on"] is None and prior_wifi_s is not None:
                         existing["prior_wifi_on"] = prior_wifi_s
+                    if existing["prior_root_uid"] is None and prior_root_s is not None:
+                        existing["prior_root_uid"] = prior_root_s
+                    if existing["root_elevated_by_session"] is None and root_elev_b is not None:
+                        existing["root_elevated_by_session"] = root_elev_b
                     return
             entry = {
                 "session_id": sid_i,
                 "generation": gen_i,
                 "usb_devpath": devpath_s,
                 "prior_wifi_on": prior_wifi_s,
+                "prior_root_uid": prior_root_s,
+                "root_elevated_by_session": root_elev_b,
             }
             if sid_i is not None:
                 by_key[(sid_i, gen_i)] = entry
             targets.append(entry)
 
         if sess.get("resource_type") == "usb_net" or sess.get("session_id") is not None:
-            _add_target(sess.get("session_id"), sess.get("generation"), sess.get("usb_devpath"), sess.get("prior_wifi_on"))
+            _add_target(
+                sess.get("session_id"),
+                sess.get("generation"),
+                sess.get("usb_devpath"),
+                sess.get("prior_wifi_on"),
+                sess.get("prior_root_uid"),
+                sess.get("root_elevated_by_session"),
+            )
         for item in param_sessions:
             if isinstance(item, dict):
-                _add_target(item.get("session_id"), item.get("generation"), item.get("usb_devpath"), item.get("prior_wifi_on"))
+                _add_target(
+                    item.get("session_id"),
+                    item.get("generation"),
+                    item.get("usb_devpath"),
+                    item.get("prior_wifi_on"),
+                    item.get("prior_root_uid"),
+                    item.get("root_elevated_by_session"),
+                )
         for row in tracked_rows:
-            _add_target(row.get("session_id"), row.get("generation"), row.get("usb_devpath"), row.get("prior_wifi_on"))
+            _add_target(
+                row.get("session_id"),
+                row.get("generation"),
+                row.get("usb_devpath"),
+                row.get("prior_wifi_on"),
+                row.get("prior_root_uid"),
+                row.get("root_elevated_by_session"),
+            )
 
         primary = targets[0] if targets else {
-            "session_id": None, "generation": None, "usb_devpath": None, "prior_wifi_on": None,
+            "session_id": None,
+            "generation": None,
+            "usb_devpath": None,
+            "prior_wifi_on": None,
+            "prior_root_uid": None,
+            "root_elevated_by_session": None,
         }
         verdict = teardown_usbnet_session(
             adb_path=adb,
@@ -269,7 +310,11 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
             generation=primary["generation"],
             usb_devpath=primary["usb_devpath"],
             prior_wifi_on=primary["prior_wifi_on"],
+            prior_root_uid=primary["prior_root_uid"],
+            root_elevated_by_session=primary["root_elevated_by_session"],
             ledger=ledger,
+            script_name=_SCRIPT_NAME,
+            script_version=_SCRIPT_VERSION,
         )
         # Detach any extra tracked sessions for this serial
         extra_ok = True
@@ -291,9 +336,13 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
         extra_evidence: dict[str, Any] = {
             "wifi_restore_attempted": bool(verdict.get("wifi_restore_attempted", False)),
             "wifi_restore_ok": wifi_restore_ok,
+            "root_restore_attempted": bool(verdict.get("root_restore_attempted", False)),
+            "root_restore_ok": bool(verdict.get("root_restore_ok", True)),
         }
         if verdict.get("wifi_restore_error"):
             extra_evidence["wifi_restore_error"] = verdict["wifi_restore_error"]
+        if verdict.get("root_restore_error"):
+            extra_evidence["root_restore_error"] = verdict["root_restore_error"]
         summary = (
             verdict.get("wifi_restore_error")
             or verdict.get("host_detail")

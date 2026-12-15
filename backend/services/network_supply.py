@@ -723,14 +723,30 @@ def finalize_manual_usbnet_enable_sync(
             session.assigned_ip = str(assigned_ip)[:64]
         if isinstance(prior_network_snapshot, Mapping):
             snap = dict(session.prior_network_snapshot or {})
-            snap.update(dict(prior_network_snapshot))
+            for k, v in prior_network_snapshot.items():
+                # Preserve first recorded pre-session recovery snapshot fields.
+                if k in ("prior_wifi_on", "prior_root_uid") and snap.get(k) is not None:
+                    continue
+                if k == "root_elevated_by_session" and snap.get(k) is True:
+                    continue
+                snap[k] = v
             session.prior_network_snapshot = snap
+            flag_modified(session, "prior_network_snapshot")
         session.updated_at = now
     else:
-        if error_message:
+        if error_message or isinstance(prior_network_snapshot, Mapping):
             snap = dict(session.prior_network_snapshot or {})
-            snap["_last_enable_error"] = str(error_message)[:500]
+            if isinstance(prior_network_snapshot, Mapping):
+                for k, v in prior_network_snapshot.items():
+                    if k in ("prior_wifi_on", "prior_root_uid") and snap.get(k) is not None:
+                        continue
+                    if k == "root_elevated_by_session" and snap.get(k) is True:
+                        continue
+                    snap[k] = v
+            if error_message:
+                snap["_last_enable_error"] = str(error_message)[:500]
             session.prior_network_snapshot = snap
+            flag_modified(session, "prior_network_snapshot")
         if session.status == "PROVISIONING":
             if rollback_clean:
                 session.status = "RELEASED"

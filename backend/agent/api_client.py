@@ -493,6 +493,67 @@ def renew_usbnet_grant(
     return dict(payload.get("data") if isinstance(payload, dict) and "data" in payload else payload)
 
 
+def _post_json_with_retry(
+    url: str,
+    payload: Dict[str, Any],
+    context: str,
+    timeout: int = 10,
+    attempts: Optional[int] = None,
+    definitive_statuses: tuple[int, ...] = (),
+) -> Optional[Dict[str, Any]]:
+    """POST with retry and return parsed JSON ``data`` dict when available."""
+    agent_secret = _get_agent_secret()
+    post_retries = max(1, int(attempts if attempts is not None else _get_post_retries()))
+    retry_base_delay = _get_post_retry_base_delay()
+
+    headers = {"X-Agent-Secret": agent_secret} if agent_secret else {}
+    last_error: Optional[Exception] = None
+    for attempt in range(1, post_retries + 1):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            try:
+                body = resp.json()
+            except ValueError:
+                return None
+            if isinstance(body, dict):
+                data = body.get("data")
+                return dict(data) if isinstance(data, dict) else dict(body)
+            return None
+        except requests.HTTPError as exc:
+            if exc.response is not None and (
+                exc.response.status_code == 409
+                or exc.response.status_code in definitive_statuses
+            ):
+                logger.warning(
+                    "agent_post_conflict",
+                    extra={"context": context, "status": exc.response.status_code, "detail": str(exc)},
+                )
+                raise
+            last_error = exc
+            if attempt >= post_retries:
+                logger.warning(
+                    "agent_post_failed",
+                    extra={"context": context, "attempts": attempt, "error": str(exc)},
+                )
+                raise
+            delay = retry_base_delay * (2 ** (attempt - 1))
+            time.sleep(delay)
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= post_retries:
+                logger.warning(
+                    "agent_post_failed",
+                    extra={"context": context, "attempts": attempt, "error": str(exc)},
+                )
+                raise
+            delay = retry_base_delay * (2 ** (attempt - 1))
+            time.sleep(delay)
+    if last_error:
+        raise last_error
+    return None
+
+
 def report_manual_network_release(
     api_url: str,
     session_id: int,
@@ -502,8 +563,8 @@ def report_manual_network_release(
     confirmed: bool,
     evidence: Optional[Dict[str, Any]] = None,
     error_message: Optional[str] = None,
-) -> None:
-    """Report manual wifi/usb_net release confirmation or failure to control plane."""
+) -> Optional[Dict[str, Any]]:
+    """Report manual wifi/usb_net release confirmation or replay settlement check."""
     body: Dict[str, Any] = {
         "host_id": str(host_id),
         "generation": int(generation),
@@ -513,11 +574,11 @@ def report_manual_network_release(
         body["evidence"] = dict(evidence)
     if error_message:
         body["error_message"] = str(error_message)[:512]
-    _post_with_retry(
+    return _post_json_with_retry(
         f"{api_url}/api/v1/agent/network-sessions/{int(session_id)}/release-report",
         body,
         context=f"manual_network_release:{session_id}",
-        definitive_statuses=(409, 410, 422),
+        definitive_statuses=(400, 404, 409, 410, 422),
     )
 
 

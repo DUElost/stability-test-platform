@@ -119,10 +119,21 @@ agent_flash_prereq_packages_unisoc:
 agent_flash_prereq_packages_vbus:
   - uhubctl
 
-# USB 反向供网宿主依赖与 opt-in 开关（ADR-0071 / B17-U2；与 backend/services/host_capabilities.py 同源）
+# USB 反向供网宿主依赖与 opt-in 开关（ADR-0066 / ADR-0071；与 backend/agent/contracts/usb_net.py 同源）
 agent_configure_usbnet: false
 agent_usbnet_packages:
   - dnsmasq-base
   - iptables
+agent_usbnet_default_upstream_dns:
+  - "223.5.5.5"
+  - "223.6.6.6"
+agent_usbnet_default_egress_profiles:
+  direct:
+    bridge: br-stpusb-dir
+    subnet_cidr: 10.200.0.0/22
+    upstream_dns: "{{ agent_usbnet_default_upstream_dns }}"
+    uplink_iface: null
+    local_dns_forward: false
+    vpn_gateway_ips: []
 
 # 进程日志轮转（#2205）变量已移至 group_vars/all.yml（#2218：两面共享）。
