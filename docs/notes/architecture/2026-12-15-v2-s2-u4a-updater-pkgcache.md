@@ -11,7 +11,7 @@ Related ADRs: [ADR-0075](../../adr/ADR-0075-v2-go-agent-and-privilege-runtime.md
 承接 `V2-S2-U3`（`#4494`）中留待本单元收口的四项运行时生产就绪能力，在保持 `agent-go/` 与存量 `backend/agent/` 完全隔离的前提下，完成竖切 2 第四子单元 `V2-S2-U4a`（将提权二进制 `cmd/stp-agent-priv/` 独立切分为紧随其后的 `V2-S2-U4b`，确保每笔 PR 评审面清晰收敛）：
 
 1. **`agent-go/internal/pkgcache/`（ADR-0051 / `#3169` / `admission_v2.py` 对齐）**：
-   - 新增内容寻址脚本/工具包本地缓存与 V2 `sync_packages` 处理器：`EnsurePackage` 按 `packages/<name>/<version>.tar.gz` 经 `objstore`（`RoleTool`）按需拉取，下载后执行独立二次 SHA-256 校验（防自定义下载器遗漏校验），再通过两阶段 `#3169` 安全解包守卫（与 `backend/agent/tool_cache.py` 逐条对齐：仅放行普通文件/目录/软链，拒绝对路径、`..` 越界、驱动器前缀、重复成员、跨成员经软链前缀落盘、相对软链 `..` 逃逸、归档伪造 `.stp-verified` 标记及单文件 256 MiB / 总量 512 MiB / 成员数 10000 上限，同时允许工具 venv 所需的绝对系统解释器软链）；
+   - 新增内容寻址脚本/工具包本地缓存与 V2 `sync_packages` 处理器：`EnsurePackage` 按 `packages/<name>/<version>.tar.gz` 经 `objstore`（`RoleTool`）按需拉取，下载后执行独立二次 SHA-256 校验（防自定义下载器遗漏校验），再通过两阶段 `#3169` 安全解包守卫与 Go `os.OpenRoot` 内核级根目录约束解包（与 `backend/agent/tool_cache.py` 对齐并收紧绝对软链面：仅放行普通文件/目录/软链，拒绝对路径、`..` 越界、驱动器前缀、重复成员、跨成员经软链前缀落盘、相对软链 `..` 逃逸、任意宿主路径绝对软链、归档伪造 `.stp-verified` 标记及单文件 256 MiB / 总量 512 MiB / 成员数 10000 上限，绝对软链仅白名单放行工具 venv 所需的系统 Python 解释器路径）；
    - 解包校验通过后在目录内原子落盘 `.stp-verified`（内容为 64 位小写 `package_sha256`）并以原子 `rename` 切换目录；`ScanInstalled` 优先读取 `.stp-verified`，消除 `V2-S2-U3` 时期目录哈希与控制面 `Script.package_sha256` 口径分叉，确保 `HostCapabilitiesSnapshot.installed_packages` 与 `backend/services/admission_v2.py` 字节级一致；
    - `cmd/stp-agent/` 收到 `sync_packages` 并在缓存发生变更时立即调用 `telPub.UpdateCapabilities(...)` 刷新 `host_capabilities` KV（无需等待周期心跳）。
 2. **`agent-go/internal/updater/`（ADR-0075 D4 / `#3324` / ADR-0037 边界）**：

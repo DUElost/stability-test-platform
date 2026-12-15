@@ -51,6 +51,21 @@ var (
 	ErrUnsafeArchive = errors.New("pkgcache: unsafe archive member")
 
 	safeRefRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,128}$`)
+
+	// allowedSystemInterpreterTargets restricts absolute symlinks inside ADR-0051
+	// tool packages solely to canonical host Python interpreter paths required by
+	// packaged venvs (e.g. venv/bin/python3 -> /usr/bin/python3), rejecting
+	// arbitrary host filesystem targets (such as /etc or /tmp).
+	allowedSystemInterpreterTargets = map[string]string{
+		"/usr/bin/python":        "/usr/bin/python",
+		"/usr/bin/python3":       "/usr/bin/python3",
+		"/usr/bin/python3.10":    "/usr/bin/python3.10",
+		"/usr/bin/python3.11":    "/usr/bin/python3.11",
+		"/usr/bin/python3.12":    "/usr/bin/python3.12",
+		"/usr/bin/python3.13":    "/usr/bin/python3.13",
+		"/usr/bin/python3.14":    "/usr/bin/python3.14",
+		"/usr/local/bin/python3": "/usr/local/bin/python3",
+	}
 )
 
 // PackageDownloader is the narrow subset of *objstore.Client needed by Cache.
@@ -317,7 +332,8 @@ func ScanInstalled(scriptsRoot string) []*agentv2.PackageDigest {
 }
 
 // ExtractTarGzSafe extracts a verified `.tar.gz` archive into destDir after
-// running two-pass #3169 security validation over every archive member.
+// running two-pass #3169 security validation over every archive member and
+// confining all filesystem mutations beneath destDir via os.OpenRoot.
 func ExtractTarGzSafe(tarGzPath, destDir string) error {
 	if err := validateTarGzArchive(tarGzPath); err != nil {
 		return err
@@ -327,6 +343,14 @@ func ExtractTarGzSafe(tarGzPath, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("pkgcache: resolve destDir: %w", err)
 	}
+	destAbs = filepath.Clean(destAbs)
+	destPrefix := destAbs + string(filepath.Separator)
+
+	destRoot, err := os.OpenRoot(destAbs)
+	if err != nil {
+		return fmt.Errorf("pkgcache: open extraction root: %w", err)
+	}
+	defer destRoot.Close()
 
 	f, err := os.Open(tarGzPath)
 	if err != nil {
@@ -350,6 +374,9 @@ func ExtractTarGzSafe(tarGzPath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("pkgcache: read tar: %w", err)
 		}
+		if strings.Contains(hdr.Name, "..") || strings.HasPrefix(hdr.Name, "/") || strings.Contains(hdr.Name, "\\") {
+			return fmt.Errorf("%w: unsafe member path %q", ErrUnsafeArchive, hdr.Name)
+		}
 		rel, skip, err := normalizeTarMemberPath(hdr.Name, hdr.Typeflag)
 		if err != nil {
 			return err
@@ -358,22 +385,27 @@ func ExtractTarGzSafe(tarGzPath, destDir string) error {
 			continue
 		}
 
-		target := filepath.Join(destAbs, filepath.FromSlash(rel))
-		cleanTarget := filepath.Clean(target)
-		if cleanTarget != destAbs && !strings.HasPrefix(cleanTarget, destAbs+string(filepath.Separator)) {
+		osRel := filepath.FromSlash(rel)
+		cleanTarget := filepath.Clean(filepath.Join(destAbs, osRel))
+		if !strings.HasPrefix(cleanTarget, destPrefix) {
+			return fmt.Errorf("%w: target %q escapes root", ErrUnsafeArchive, hdr.Name)
+		}
+		if relCheck, relErr := filepath.Rel(destAbs, cleanTarget); relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("%w: target %q escapes root", ErrUnsafeArchive, hdr.Name)
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(cleanTarget, safeDirMode(hdr.Mode)); err != nil {
+			if err := destRoot.MkdirAll(osRel, safeDirMode(hdr.Mode)); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
-				return err
+			if parent := filepath.Dir(osRel); parent != "." && parent != "" {
+				if err := destRoot.MkdirAll(parent, 0o755); err != nil {
+					return err
+				}
 			}
-			outFile, err := os.OpenFile(cleanTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, safeFileMode(hdr.Mode))
+			outFile, err := destRoot.OpenFile(osRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, safeFileMode(hdr.Mode))
 			if err != nil {
 				return err
 			}
@@ -393,10 +425,16 @@ func ExtractTarGzSafe(tarGzPath, destDir string) error {
 				return fmt.Errorf("%w: total extracted bytes exceed %d", ErrUnsafeArchive, maxArchiveTotalBytes)
 			}
 		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
-				return err
+			if parent := filepath.Dir(osRel); parent != "." && parent != "" {
+				if err := destRoot.MkdirAll(parent, 0o755); err != nil {
+					return err
+				}
 			}
-			if err := os.Symlink(hdr.Linkname, cleanTarget); err != nil {
+			safeLinkTarget, linkErr := resolveSafeSymlinkTarget(hdr.Name, hdr.Linkname, cleanTarget, destAbs, destPrefix)
+			if linkErr != nil {
+				return linkErr
+			}
+			if err := destRoot.Symlink(safeLinkTarget, osRel); err != nil {
 				return err
 			}
 		default:
@@ -496,16 +534,11 @@ func validateTarGzArchive(tarGzPath string) error {
 }
 
 func normalizeTarMemberPath(rawName string, typeflag byte) (string, bool, error) {
-	if strings.ContainsRune(rawName, 0) || strings.Contains(rawName, "\\") {
-		return "", false, fmt.Errorf("%w: illegal character in %q", ErrUnsafeArchive, rawName)
+	if strings.ContainsRune(rawName, 0) || strings.Contains(rawName, "\\") || strings.Contains(rawName, "..") {
+		return "", false, fmt.Errorf("%w: illegal path in %q", ErrUnsafeArchive, rawName)
 	}
 	if strings.HasPrefix(rawName, "/") {
 		return "", false, fmt.Errorf("%w: absolute path %q", ErrUnsafeArchive, rawName)
-	}
-	for _, seg := range strings.Split(rawName, "/") {
-		if seg == ".." {
-			return "", false, fmt.Errorf("%w: parent traversal in %q", ErrUnsafeArchive, rawName)
-		}
 	}
 	cleaned := path.Clean(strings.TrimSuffix(rawName, "/"))
 	if cleaned == "." || cleaned == "" {
@@ -530,16 +563,41 @@ func validateSymlinkTarget(memberName, linkname string) error {
 	if linkname == "" || strings.ContainsRune(linkname, 0) || strings.Contains(linkname, "\\") {
 		return fmt.Errorf("%w: invalid symlink target %q for %q", ErrUnsafeArchive, linkname, memberName)
 	}
-	// Absolute system symlinks (e.g. /usr/bin/python3 in tool venvs) are allowed per ADR-0051 / tool_cache.py.
 	if strings.HasPrefix(linkname, "/") {
+		if _, ok := allowedSystemInterpreterTargets[linkname]; !ok {
+			return fmt.Errorf("%w: disallowed absolute symlink target %q for %q", ErrUnsafeArchive, linkname, memberName)
+		}
 		return nil
 	}
-	for _, seg := range strings.Split(linkname, "/") {
-		if seg == ".." {
-			return fmt.Errorf("%w: relative symlink escape %q -> %q", ErrUnsafeArchive, memberName, linkname)
+	if strings.Contains(linkname, "..") {
+		for _, seg := range strings.Split(linkname, "/") {
+			if seg == ".." {
+				return fmt.Errorf("%w: relative symlink escape %q -> %q", ErrUnsafeArchive, memberName, linkname)
+			}
 		}
 	}
 	return nil
+}
+
+func resolveSafeSymlinkTarget(memberName, linkname, cleanMemberTarget, destAbs, destPrefix string) (string, error) {
+	if err := validateSymlinkTarget(memberName, linkname); err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(linkname, "/") {
+		// Return the static allowlisted constant rather than passing raw header input.
+		if constTarget, ok := allowedSystemInterpreterTargets[linkname]; ok {
+			return constTarget, nil
+		}
+		return "", fmt.Errorf("%w: disallowed absolute symlink target %q for %q", ErrUnsafeArchive, linkname, memberName)
+	}
+	resolved := filepath.Clean(filepath.Join(filepath.Dir(cleanMemberTarget), filepath.FromSlash(linkname)))
+	if !strings.HasPrefix(resolved, destPrefix) {
+		return "", fmt.Errorf("%w: relative symlink %q -> %q escapes extraction root", ErrUnsafeArchive, memberName, linkname)
+	}
+	if relCheck, err := filepath.Rel(destAbs, resolved); err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: relative symlink %q -> %q escapes extraction root", ErrUnsafeArchive, memberName, linkname)
+	}
+	return linkname, nil
 }
 
 func permissionBitsFromInt64(raw int64) os.FileMode {

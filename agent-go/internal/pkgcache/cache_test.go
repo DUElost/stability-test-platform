@@ -195,10 +195,23 @@ func TestExtractTarGzSafeRejectsUnsafe3169Vectors(t *testing.T) {
 			},
 		},
 		{
-			name: "write_through_symlink_prefix_3169_rejected",
+			name: "disallowed_absolute_symlink_rejected",
 			entries: []tarSpec{
-				{name: "d", typeflag: tar.TypeSymlink, linkname: "/tmp"},
+				{name: "badabs", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+			},
+		},
+		{
+			name: "write_through_relative_symlink_prefix_3169_rejected",
+			entries: []tarSpec{
+				{name: "d", typeflag: tar.TypeSymlink, linkname: "realdir"},
 				{name: "d/payload.py", typeflag: tar.TypeReg, body: "escape"},
+			},
+		},
+		{
+			name: "write_through_allowed_venv_symlink_prefix_3169_rejected",
+			entries: []tarSpec{
+				{name: "venv/bin/python3", typeflag: tar.TypeSymlink, linkname: "/usr/bin/python3"},
+				{name: "venv/bin/python3/payload.py", typeflag: tar.TypeReg, body: "escape"},
 			},
 		},
 		{
@@ -224,9 +237,10 @@ func TestExtractTarGzSafeRejectsUnsafe3169Vectors(t *testing.T) {
 		})
 	}
 
-	// Positive sanity: absolute symlink to system python (venv convention per ADR-0051) with no child writes through it MUST be allowed.
+	// Positive sanity: allowlisted system python symlink + in-root relative symlink (venv convention per ADR-0051) with no child writes through them MUST be allowed.
 	rawOK, _ := buildTarGzBytes(t, []tarSpec{
 		{name: "venv/bin/python3", typeflag: tar.TypeSymlink, linkname: "/usr/bin/python3"},
+		{name: "venv/bin/python", typeflag: tar.TypeSymlink, linkname: "python3"},
 		{name: "run.py", typeflag: tar.TypeReg, body: "print('ok')\n"},
 	})
 	tarOK := filepath.Join(t.TempDir(), "ok.tar.gz")
