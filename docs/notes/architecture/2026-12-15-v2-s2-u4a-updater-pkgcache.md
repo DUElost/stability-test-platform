@@ -24,7 +24,7 @@ Related ADRs: [ADR-0075](../../adr/ADR-0075-v2-go-agent-and-privilege-runtime.md
    - `FlushPendingResult` 在启动与周期循环中将 `pending_result.json` 以 `AgentReleaseResult` Envelope 发布到 `STP_EVENTS`（`stp.events.host.release.<enc_host>`），仅在收到 JetStream Broker 确认后清除本地持久化文件。
 3. **`agent-go/internal/natsclient/`（ADR-0075 D5 最小权限拓扑与长任务续租）**：
    - 新增纯只读 `VerifyTopology(ctx)`，仅调用只读 `Stream(...)` 与 `KeyValue(...)` 校验 `STP_EVENTS`、`STP_COMMANDS` 及 `device_presence`/`host_capabilities`/`job_progress` 可访问性，绝不触发 `CreateStream`/`CreateKeyValue`；`cmd/stp-agent/` 启动与 `--health-check` 均改为优先只读验证，配合 `--readonly-topology` / `STP_NATS_READONLY_TOPOLOGY=1` 在拓扑缺失时 fail-closed，解除每主机最小权限 NKey/mTLS 凭据的权限假设；
-   - `ConsumeHostCommands`（委托 `ConsumeHostCommandsWithOptions`）采用无重叠预取的单条 `Fetch(1)` 拉取循环与执行期 `msg.InProgress()` 续租心跳（默认 `AckWait=60s`、每 `20s` 续租，handler 返回前同步回收 goroutine），既防止大包/自更新下载超 `AckWait` 重投，又彻底避免预取缓冲区内后续消息因队头阻塞而提前触发 `AckWait` 误重投。
+   - `ConsumeHostCommands`（委托 `ConsumeHostCommandsWithOptions`）采用无重叠预取的单条 `Fetch(1)` 拉取循环与执行期 `msg.InProgress()` 续租心跳（默认 `AckWait=60s`、每 `20s` 续租，handler 返回前同步回收 goroutine），并在 NATS 短暂断线/Broker 重启等可恢复瞬态错误时按有界指数退避（`50ms → 2s`）保活等待重连并自动重建 Consumer Handle（仅在 `ctx` 取消、连接永久关闭或鉴权/权限错误时致命退出），兼顾防预取队头误重投与 Broker 滚动重启不停机续连。
 4. **`agent-go/internal/engine/`（ADR-0072 D2.1 / ADR-0073 D2.1 & D4.1 分阶段预期离线策略）**：
    - 新增阶段感知的 `IsOfflineExpected(specialtyKey, steps)`：对显式离线专项（`power-cycle`/`aging-ddr`/`flash`）及非刷机阶段的对应步骤跳过 Stage 4A 隐式 `check_boot_completed` 门禁；同时忽略已完成前置 Stage 1 `WORKFLOW_STAGE_FLASH` 与后置 Stage 5A/5B 步骤，确保单 Plan 内置「`1.FLASH` + `3.TEST_LAUNCH(monkey/mtbf/sleep/gpu)` + `4A`」常在线专项严格保留 `sys.boot_completed=1` 门禁。
 

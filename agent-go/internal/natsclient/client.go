@@ -593,34 +593,99 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 		fetchWait = 500 * time.Millisecond
 	}
 
-	stream, err := c.js.Stream(ctx, StreamCommands)
-	if err != nil {
-		return fmt.Errorf("natsclient: bind stream %s: %w", StreamCommands, err)
+	bindConsumer := func(bctx context.Context) (jetstream.Consumer, error) {
+		stream, err := c.js.Stream(bctx, StreamCommands)
+		if err != nil {
+			return nil, fmt.Errorf("natsclient: bind stream %s: %w", StreamCommands, err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(bctx, jetstream.ConsumerConfig{
+			Durable:       durable,
+			AckPolicy:     jetstream.AckExplicitPolicy,
+			AckWait:       ackWait,
+			MaxDeliver:    10,
+			FilterSubject: HostCommandWildcard(opts.HostID),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
+		}
+		return cons, nil
 	}
-	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable:       durable,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       ackWait,
-		MaxDeliver:    10,
-		FilterSubject: HostCommandWildcard(opts.HostID),
-	})
+
+	cons, err := bindConsumer(ctx)
 	if err != nil {
-		return fmt.Errorf("natsclient: create consumer %s: %w", durable, err)
+		return err
+	}
+
+	const (
+		initialRetryBackoff = 50 * time.Millisecond
+		maxRetryBackoff     = 2 * time.Second
+	)
+	retryBackoff := initialRetryBackoff
+	needRebind := false
+
+	waitRetry := func() error {
+		d := retryBackoff
+		retryBackoff *= 2
+		if retryBackoff > maxRetryBackoff {
+			retryBackoff = maxRetryBackoff
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
 	}
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if c.nc.IsClosed() {
+			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
+		}
+		if !c.nc.IsConnected() {
+			needRebind = true
+			if err := waitRetry(); err != nil {
+				return err
+			}
+			continue
+		}
+		if needRebind {
+			rebindCtx, cancelRebind := context.WithTimeout(ctx, 3*time.Second)
+			rebound, rebindErr := bindConsumer(rebindCtx)
+			cancelRebind()
+			if rebindErr != nil {
+				if isFatalConsumeError(ctx, c.nc, rebindErr) {
+					return rebindErr
+				}
+				if err := waitRetry(); err != nil {
+					return err
+				}
+				continue
+			}
+			cons = rebound
+			needRebind = false
+			retryBackoff = initialRetryBackoff
+		}
 
 		// Pull strictly 1 message at a time with zero overlapping prefetch so
 		// messages waiting behind a slow handler never time out in a local buffer.
 		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(fetchWait))
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if isFatalConsumeError(ctx, c.nc, err) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("natsclient: fetch command: %w", err)
 			}
-			return fmt.Errorf("natsclient: fetch command: %w", err)
+			needRebind = true
+			if wErr := waitRetry(); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 
 		var msg jetstream.Msg
@@ -637,16 +702,29 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 			return ctx.Err()
 		case m, ok := <-batch.Messages():
 			if !ok || m == nil {
-				if batchErr := batch.Error(); batchErr != nil &&
-					!errors.Is(batchErr, nats.ErrTimeout) &&
-					!errors.Is(batchErr, context.DeadlineExceeded) {
+				batchErr := batch.Error()
+				if batchErr == nil ||
+					errors.Is(batchErr, nats.ErrTimeout) ||
+					errors.Is(batchErr, context.DeadlineExceeded) {
+					retryBackoff = initialRetryBackoff
+					continue
+				}
+				if isFatalConsumeError(ctx, c.nc, batchErr) {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
 					return fmt.Errorf("natsclient: consume command: %w", batchErr)
 				}
+				// Recoverable transport/broker restart error (e.g. "nats: server shutdown",
+				// ErrDisconnected, ErrNoHeartbeat, leadership change): keep consumer alive
+				// with bounded backoff until NATS reconnects and consumer rebinds cleanly.
+				needRebind = true
+				if wErr := waitRetry(); wErr != nil {
+					return wErr
+				}
 				continue
 			}
+			retryBackoff = initialRetryBackoff
 			msg = m
 		}
 
@@ -695,6 +773,21 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 			_ = msg.Ack()
 		}
 	}
+}
+
+func isFatalConsumeError(ctx context.Context, nc *nats.Conn, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if nc == nil || nc.IsClosed() {
+		return true
+	}
+	if errors.Is(err, nats.ErrConnectionClosed) ||
+		errors.Is(err, nats.ErrAuthorization) ||
+		errors.Is(err, nats.ErrPermissionViolation) {
+		return true
+	}
+	return false
 }
 
 func decodeCommandMessage(msg jetstream.Msg) (ReceivedCommand, error) {

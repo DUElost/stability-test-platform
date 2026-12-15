@@ -3,6 +3,8 @@ package natsclient
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 	"google.golang.org/protobuf/proto"
@@ -613,5 +616,162 @@ func TestConsumeHostCommandsSlowHandlerDoesNotRedeliverQueuedMessage(t *testing.
 	}
 	if info.NumAckPending != 0 || info.Delivered.Stream != 2 {
 		t.Fatalf("R3 regression: unexpected consumer state NumAckPending=%d Delivered.Stream=%d (want 0 and 2)", info.NumAckPending, info.Delivered.Stream)
+	}
+}
+
+func TestConsumeHostCommandsSurvivesNATSBrokerRestart(t *testing.T) {
+	// Reserve a fixed local port and persistent JetStream StoreDir so we can
+	// stop and restart the embedded NATS broker mid-flight (exact R6 scenario).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	storeDir := t.TempDir()
+
+	startServer := func() *server.Server {
+		srv, err := server.NewServer(&server.Options{
+			Host:      "127.0.0.1",
+			Port:      port,
+			JetStream: true,
+			StoreDir:  storeDir,
+			NoLog:     true,
+			NoSigs:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		go srv.Start()
+		if !srv.ReadyForConnections(5 * time.Second) {
+			t.Fatalf("embedded NATS did not become ready on port %d", port)
+		}
+		return srv
+	}
+
+	srv1 := startServer()
+	var activeSrv atomic.Pointer[server.Server]
+	activeSrv.Store(srv1)
+	t.Cleanup(func() {
+		if s := activeSrv.Load(); s != nil {
+			s.Shutdown()
+			s.WaitForShutdown()
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{
+		URL:           fmt.Sprintf("nats://127.0.0.1:%d", port),
+		HostID:        "host-r6-restart",
+		ReconnectWait: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+	if err := client.EnsureTopology(ctx, TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	publishCmd := func(id string, jobID int64) {
+		raw, _ := proto.Marshal(&agentv2.Envelope{
+			SchemaVersion: 2,
+			Payload: &agentv2.Envelope_StageDispatch{
+				StageDispatch: &agentv2.StageDispatchCommand{
+					CommandId:         id,
+					JobId:             jobID,
+					HostId:            "host-r6-restart",
+					DeviceSerial:      "SER-R6",
+					ExecutionEpoch:    1,
+					LeaseFencingToken: 1,
+				},
+			},
+		})
+		if _, err := client.JetStream().Publish(ctx, HostCommandSubject("host-r6-restart", "dispatch"), raw, jetstream.WithMsgID(id)); err != nil {
+			t.Fatalf("publish %s: %v", id, err)
+		}
+	}
+
+	gotIDs := make(chan string, 4)
+	consumeCtx, stopConsume := context.WithCancel(ctx)
+	defer stopConsume()
+	consumeDone := make(chan error, 1)
+	go func() {
+		consumeDone <- client.ConsumeHostCommandsWithOptions(consumeCtx, CommandConsumeOptions{
+			HostID:       "host-r6-restart",
+			DurableName:  "test_r6_restart_survival",
+			FetchMaxWait: 2 * time.Second,
+		}, func(_ context.Context, cmd ReceivedCommand) CommandOutcome {
+			if d := cmd.Envelope.GetStageDispatch(); d != nil {
+				gotIDs <- d.GetCommandId()
+			}
+			return CommandOutcome{Disposition: CommandAck}
+		})
+	}()
+
+	// 1. Verify command delivery BEFORE broker shutdown.
+	publishCmd("before-restart", 101)
+	select {
+	case id := <-gotIDs:
+		if id != "before-restart" {
+			t.Fatalf("got %q before restart, want before-restart", id)
+		}
+	case err := <-consumeDone:
+		t.Fatalf("consumer exited prematurely before restart: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for before-restart command")
+	}
+
+	// Allow the consumer loop to enter an active in-flight Fetch(1) before shutting down the broker,
+	// ensuring broker shutdown delivers a real mid-Fetch batch.Error() ("nats: server shutdown").
+	time.Sleep(50 * time.Millisecond)
+
+	// 2. Shut down the NATS broker for 250ms; consumer MUST stay alive during disconnect!
+	srv1.Shutdown()
+	srv1.WaitForShutdown()
+	activeSrv.Store(nil)
+
+	select {
+	case err := <-consumeDone:
+		t.Fatalf("R6 regression: consumer died during 250ms NATS broker shutdown: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// 3. Restart the NATS broker on the same port/StoreDir and wait for auto-reconnect.
+	srv2 := startServer()
+	activeSrv.Store(srv2)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !client.IsConnected() && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !client.IsConnected() {
+		t.Fatalf("client did not reconnect after NATS broker restart")
+	}
+
+	// 4. Publish a new command AFTER restart; the SAME running consumer MUST receive it!
+	publishCmd("after-restart", 102)
+	select {
+	case id := <-gotIDs:
+		if id != "after-restart" {
+			t.Fatalf("got %q after restart, want after-restart", id)
+		}
+	case err := <-consumeDone:
+		t.Fatalf("R6 regression: consumer exited after NATS restart: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("R6 regression: consumer did not resume delivering commands after NATS restart")
+	}
+
+	// 5. Permanently closing the client connection MUST terminate the consumer promptly (no spin).
+	client.Close()
+	select {
+	case err := <-consumeDone:
+		if !errors.Is(err, nats.ErrConnectionClosed) {
+			t.Fatalf("expected nats.ErrConnectionClosed after client.Close(), got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("consumer did not exit after permanent client.Close()")
 	}
 }
