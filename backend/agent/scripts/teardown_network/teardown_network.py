@@ -12,6 +12,12 @@ Supports:
     dual-side ``disarm_results["usb_net"]`` evidence for control-plane ruling.
   - For ``wifi``: when ``disconnect_on_teardown=true``, reverts WiFi per the
     pre-setup snapshot and reads back confirmation.
+
+Agent 代码前置依赖与发布顺序（#4212 2.6）：
+- ``teardown_network@1.0.2`` 依赖 PR 1 在 ``usb_net_manager.teardown_usbnet_session`` 新增的关键字参数
+  （``prior_root_uid``、``root_elevated_by_session``、``script_name``、``script_version``）；
+- 必须先将目标主机 Agent 代码热更新至包含 PR 1 的版本，再发布并激活 ``teardown_network@1.0.2``，
+  不得在旧版 Agent 主机上提前下发/启用该版本（否则将触发 ``TypeError``）。
 """
 
 from __future__ import annotations

@@ -5,11 +5,16 @@ Implements ADR-0066 D3.2 / D3.4 / D4.1-D4.3 & #4212 B13-U4:
   device WiFi, then connects with shell-safe quoting & exact-match readback.
 - ``usb_net`` branch: thin adapter delegating to
   ``usb_net_manager.provision_usbnet_session`` (fail-closed MTK / host /
-  cooldown checks, single per-device lock, recovery ledger persisted BEFORE
-  root/RNDIS mutation, controlled bounded auto-root on ``ro.debuggable=1``,
-  EthernetTracker check, bridge + grant attach, ``usb0`` + DHCP, structured
-  DNS/TCP/HTTP egress verification, and rollback keeping ``RELEASING`` until
-  control-plane settlement confirmation).
+  cooldown checks, single per-device lock, lock-held pre-flight snapshot and
+  recovery ledger persisted BEFORE root/RNDIS mutation, controlled bounded
+  auto-root on ``ro.debuggable=1``, EthernetTracker check, bridge + grant
+  attach, ``usb0`` + DHCP, structured DNS/TCP/HTTP egress verification, and
+  rollback keeping ``RELEASING`` until control-plane settlement confirmation).
+
+Agent 代码前置依赖与发布顺序（#4212 2.6）：
+- ``setup_network@1.0.3`` 依赖 PR 1 新增导出 ``usb_net_manager.provision_usbnet_session``；
+- 必须先将目标主机 Agent 代码热更新至包含 PR 1 的版本，再发布并激活 ``setup_network@1.0.3``，
+  不得在旧版 Agent 主机上提前下发/启用该版本（否则将触发 ``ImportError``）。
 """
 
 from __future__ import annotations

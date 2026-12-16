@@ -2699,7 +2699,7 @@
         },
         {
           "artifact": "packages/setup_network/1.0.3.tar.gz",
-          "package_sha256": "8d310b64a080045e23e71924e2766380d2304742fa140df27d72fa74bdd23465",
+          "package_sha256": "ef5457a6ae2e12211f8065c7e491d918b257ca2e406c758be3202a1ac37246b5",
           "python": null,
           "retired": false,
           "script": "setup_network.py",
@@ -3029,7 +3029,7 @@
         },
         {
           "artifact": "packages/teardown_network/1.0.2.tar.gz",
-          "package_sha256": "485010ed5635b7b6057e13eabec21c76a0e9828cd6c5af23e9163e99bd67ddf9",
+          "package_sha256": "d18bd93004ded384baaf434b5cc0d7906aefd3bb1d396b03cafe8e5ac84377fd",
           "python": null,
           "retired": false,
           "script": "teardown_network.py",

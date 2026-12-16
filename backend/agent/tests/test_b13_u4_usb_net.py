@@ -434,7 +434,11 @@ def test_heartbeat_pending_revoke_and_manual_wifi_release(monkeypatch, tmp_path)
     import backend.agent.usb_net_manager as um
 
     monkeypatch.setattr(api_client, "ack_usbnet_revoke", lambda url, sid, **kw: acks.append((url, sid, kw)))
-    monkeypatch.setattr(api_client, "report_manual_network_release", lambda url, sid, **kw: manual_reports.append({"sid": sid, **kw}))
+    monkeypatch.setattr(
+        api_client,
+        "report_manual_network_release",
+        lambda url, sid, **kw: (manual_reports.append({"sid": sid, **kw}), {"status": "RELEASED"})[1],
+    )
     monkeypatch.setattr(um, "_rollback_manual_wifi", lambda *_a: {"confirmed": True, "wifi_on": "0"})
 
     coord = UsbNetRuntimeCoordinator(
@@ -460,6 +464,7 @@ def test_heartbeat_pending_revoke_and_manual_wifi_release(monkeypatch, tmp_path)
         },
         [{"serial": "WIFI-10", "adb_connected": True}],
     )
+    assert coord.wait_idle(timeout=5.0) is True
     assert any("usbnet-revoke" in c for c in priv_calls)
     assert acks and acks[0][1] == 95
     assert ledger.get_entry(95) is None
@@ -833,8 +838,22 @@ def test_verify_usb0_egress_rollback_branches_and_wifi_disable_polling(monkeypat
     assert not dns_calls[0][0][1].startswith("sh -c ")
     assert len(http_calls) == 1
     assert len(http_calls[0][0]) == 2 and http_calls[0][0][0] == "shell"
-    assert "toybox nc -4 -z -w 2 " in http_calls[0][0][1]
+    # http:// without curl MUST use real HTTP GET via toybox nc and NEVER fall back to pure TCP `nc -z`
+    assert "toybox nc -4 -w 2 " in http_calls[0][0][1]
+    assert "toybox nc -4 -z" not in http_calls[0][0][1]
     assert http_calls[0][1] >= 8
+
+    # https:// without curl uses pure TCP `toybox nc -4 -z` (and reports http_ok=None)
+    probe_calls.clear()
+    conn_seq = iter([conn_usb0_default, conn_usb0_default])
+    ok_https, diag_https, _ = um._verify_usb0_real_egress(
+        "adb", "S1", gateway_ip="10.200.0.1", dns_host="example.com", http_url="https://example.com",
+        timeout=2, disable_wifi_on_usb_net=False, require_validated=False,
+    )
+    assert ok_https is True
+    https_calls = [(args, t) for args, t in probe_calls if any("curl -fsS" in a for a in args)]
+    assert len(https_calls) == 1
+    assert "toybox nc -4 -z -w 2 " in https_calls[0][0][1]
 
     reset_agent_settings_caches()
     assert get_usb_net_settings().stp_usb_net_http_probe_url == "http://connect.rom.miui.com/generate_204"

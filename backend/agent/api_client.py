@@ -515,10 +515,18 @@ def _post_json_with_retry(
             try:
                 body = resp.json()
             except ValueError:
+                logger.warning(
+                    "agent_post_non_json_response",
+                    extra={"context": context, "status": resp.status_code},
+                )
                 return None
             if isinstance(body, dict):
                 data = body.get("data")
                 return dict(data) if isinstance(data, dict) else dict(body)
+            logger.warning(
+                "agent_post_unexpected_json_shape",
+                extra={"context": context, "status": resp.status_code},
+            )
             return None
         except requests.HTTPError as exc:
             if exc.response is not None and (

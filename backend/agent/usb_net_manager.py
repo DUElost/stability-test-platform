@@ -1251,7 +1251,11 @@ def _verify_usb0_real_egress(
     quoted_url = shlex.quote(http_url)
     quoted_target_host = shlex.quote(target_host)
     quoted_path = shlex.quote(target_path)
+    keepopen = max(1, min(2, probe_timeout))
     if scheme == "http":
+        # Missing curl on http:// MUST verify a real HTTP 2xx/3xx status line via
+        # toybox nc (holding stdin open briefly to avoid premature EOF) and preserve
+        # stderr/exit code on failure — NEVER fall back to pure TCP `nc -z`.
         egress_cmd = (
             f"if command -v curl >/dev/null 2>&1; then "
             f"echo 'STP_EGRESS_METHOD=curl_http'; "
@@ -1259,16 +1263,17 @@ def _verify_usb0_real_egress(
             f"-w 'STP_HTTP_STATUS=%{{http_code}}\\n' {quoted_url}; "
             f"elif command -v toybox >/dev/null 2>&1; then "
             f"echo 'STP_EGRESS_CURL_MISSING=1'; "
-            f"hdr=$(printf 'GET %s HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' "
-            f"{quoted_path} {quoted_target_host} "
-            f"| toybox nc -4 -w {probe_timeout} {quoted_target_host} {target_port} 2>/dev/null "
-            f"| head -n 1 | tr -d '\\r'); "
-            f"if printf '%s' \"$hdr\" | grep -Eq '^HTTP/[0-9.]+[[:space:]]+[23][0-9]{{2}}'; then "
-            f"echo 'STP_EGRESS_METHOD=toybox_nc_http'; printf 'STP_HTTP_LINE=%s\\n' \"$hdr\"; exit 0; fi; "
-            f"if printf '%s' \"$hdr\" | grep -Eq '^HTTP/[0-9.]+[[:space:]]+[0-9]{{3}}'; then "
-            f"echo 'STP_EGRESS_METHOD=toybox_nc_http'; printf 'STP_HTTP_LINE=%s\\n' \"$hdr\"; exit 1; fi; "
-            f"echo 'STP_EGRESS_METHOD=toybox_nc_tcp'; "
-            f"toybox nc -4 -z -w {probe_timeout} {quoted_target_host} {target_port}; "
+            f"echo 'STP_EGRESS_METHOD=toybox_nc_http'; "
+            f"out=$( (printf 'GET %s HTTP/1.1\\r\\nHost: %s\\r\\nConnection: close\\r\\n\\r\\n' "
+            f"{quoted_path} {quoted_target_host}; sleep {keepopen}) "
+            f"| toybox nc -4 -w {probe_timeout} {quoted_target_host} {target_port} 2>&1 ); "
+            f"nc_rc=$?; "
+            f"hdr=$(printf '%s\\n' \"$out\" | head -n 1 | tr -d '\\r'); "
+            f"if [ -n \"$hdr\" ]; then printf 'STP_HTTP_LINE=%s\\n' \"$hdr\"; fi; "
+            f"if printf '%s' \"$hdr\" | grep -Eq '^HTTP/[0-9.]+[[:space:]]+[23][0-9]{{2}}'; then exit 0; fi; "
+            f"if [ -n \"$out\" ]; then printf '%s\\n' \"$out\" >&2; fi; "
+            f"if [ \"$nc_rc\" -ne 0 ]; then exit \"$nc_rc\"; fi; "
+            f"exit 1; "
             f"else echo 'STP_EGRESS_METHOD=none STP_EGRESS_NO_CLIENT=1'; exit 127; fi"
         )
     else:
@@ -1319,8 +1324,9 @@ def _verify_usb0_real_egress(
     elif egress_method == "toybox_nc_http":
         http_ok = http_status is not None and (200 <= http_status < 400)
     elif egress_method == "toybox_nc_tcp":
-        # TCP connect succeeded via nc -z, NOT an HTTP content proof!
-        http_ok = None
+        # Pure TCP connect via nc -z is ONLY allowed for non-http (e.g. https:// without curl),
+        # and is NEVER labeled as HTTP proof (`http_ok=None`).
+        http_ok = False if scheme == "http" else None
     else:
         http_ok = None
 
@@ -1581,12 +1587,25 @@ def _bringup_usbnet_locked(
     priv_runner: Optional[Callable[..., Any]] = None,
     progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     devpath_scanner: Optional[Callable[[], dict[str, str]]] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[bool, dict[str, Any], Optional[str], Optional[str]]:
     """Shared lock-held USB-Net bring-up consumed by BOTH initial setup and self-heal.
 
     Returns ``(ok, metrics_or_diag, error_stage, error_message)``.
     """
     cfg = get_usb_net_settings()
+
+    def _remaining(cap: float, *, floor: float = 1.0) -> float:
+        if deadline is None:
+            return cap
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return 0.0
+        return max(floor, min(cap, rem)) if rem >= floor else rem
+
+    if deadline is not None and deadline - time.monotonic() <= 1.0:
+        return False, {}, "provision_budget_exhausted", "usb_net end-to-end provisioning budget exhausted before bridge setup"
+
     if progress_cb:
         progress_cb({"phase": "usbnet_ensure_bridge", "egress": egress})
     br_res = run_priv_usbnet(["usbnet-ensure-bridge", "--egress", egress], runner=priv_runner)
@@ -1609,7 +1628,8 @@ def _bringup_usbnet_locked(
     if progress_cb:
         progress_cb({"phase": "usbnet_set_rndis", "serial": serial})
     _run_adb(adb_path, serial, ["shell", "svc", "usb", "setFunctions", "rndis"], timeout=10)
-    if not _wait_for_adb_device(adb_path, serial, cfg.stp_usb_net_adb_reconnect_timeout_seconds):
+    rndis_wait = _remaining(float(cfg.stp_usb_net_adb_reconnect_timeout_seconds))
+    if rndis_wait <= 0 or not _wait_for_adb_device(adb_path, serial, int(max(1, rndis_wait))):
         return (
             False,
             {},
@@ -1633,7 +1653,8 @@ def _bringup_usbnet_locked(
         )
 
     iface: Optional[str] = None
-    iface_deadline = time.monotonic() + 10.0
+    iface_wait = _remaining(10.0)
+    iface_deadline = time.monotonic() + max(0.0, iface_wait)
     for _ in range(25):
         iface = find_usbnet_iface_for_devpath(usb_devpath)
         if iface:
@@ -1678,7 +1699,8 @@ def _bringup_usbnet_locked(
         )
 
     assigned_ip: Optional[str] = None
-    ip_deadline = time.monotonic() + 15.0
+    ip_wait = _remaining(15.0)
+    ip_deadline = time.monotonic() + max(0.0, ip_wait)
     for _ in range(20):
         assigned_ip = _read_device_usb0_ip(adb_path, serial, subnet_cidr)
         if assigned_ip:
@@ -1695,6 +1717,17 @@ def _bringup_usbnet_locked(
             f"device usb0 failed to obtain DHCP IP in {subnet_cidr}",
         )
 
+    if deadline is not None and deadline - time.monotonic() <= 1.0:
+        return (
+            False,
+            {"iface": iface, "assigned_ip": assigned_ip},
+            "provision_budget_exhausted",
+            "usb_net end-to-end provisioning budget exhausted before egress verification",
+        )
+
+    probe_timeout = int(
+        max(1, min(cfg.stp_usb_net_probe_timeout_seconds, _remaining(float(cfg.stp_usb_net_probe_timeout_seconds))))
+    )
     if progress_cb:
         progress_cb({"phase": "usbnet_verify_egress", "assigned_ip": assigned_ip})
     ok_net, diag, err_net = _verify_usb0_real_egress(
@@ -1703,7 +1736,7 @@ def _bringup_usbnet_locked(
         gateway_ip=_gateway_from_cidr(subnet_cidr),
         dns_host=cfg.stp_usb_net_dns_probe_host,
         http_url=cfg.stp_usb_net_http_probe_url,
-        timeout=cfg.stp_usb_net_probe_timeout_seconds,
+        timeout=probe_timeout,
         disable_wifi_on_usb_net=disable_wifi_on_usb_net,
         require_validated=require_validated,
     )
@@ -1737,6 +1770,7 @@ def provision_usbnet_session(
     require_validated: bool = False,
     root_budget_seconds: float = _USBNET_ROOT_BUDGET_SECONDS,
     root_max_attempts: int = _USBNET_ROOT_MAX_ATTEMPTS,
+    total_budget_seconds: float = 70.0,
     ledger: Optional[UsbNetLedger] = None,
     priv_runner: Optional[Callable[..., Any]] = None,
     progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
@@ -1747,13 +1781,17 @@ def provision_usbnet_session(
 
     Order:
     1. Non-mutating fail-closed checks (egress, MTK, host capability, cooldown,
-       session metadata, non-debuggable unrooted reject).
-    2. Acquire single ``device_usbnet_lock(serial)`` + persist ``PROVISIONING``
-       recovery obligation BEFORE any root elevation or RNDIS mutation.
-    3. Controlled bounded auto-root (idempotent if already root) + EthernetTracker check.
-    4. Shared ``_bringup_usbnet_locked`` (bridge, RNDIS, identity recheck, attach,
+       session metadata).
+    2. Acquire single ``device_usbnet_lock(serial)`` FIRST so concurrent teardown
+       cannot leave stale pre-lock snapshots.
+    3. Under lock: read fresh ``id -u`` / ``ro.debuggable`` / ``wifi_on`` (reject
+       non-debuggable BEFORE persisting ledger or mutating device), then persist
+       ``PROVISIONING`` recovery obligation BEFORE any root/RNDIS mutation.
+    4. Controlled bounded auto-root (idempotent if already root) + EthernetTracker check,
+       sharing an end-to-end ``total_budget_seconds`` deadline that preserves rollback headroom.
+    5. Shared ``_bringup_usbnet_locked`` (bridge, RNDIS, identity recheck, attach,
        ``usb0``, DHCP, structured real egress verify).
-    5. On any post-obligation failure: run lock-held ``_teardown_usbnet_locked``
+    6. On any post-obligation failure: run lock-held ``_teardown_usbnet_locked``
        (including conditional ``unroot`` if elevated by this session) keeping
        ledger in ``RELEASING`` until control plane confirms settlement.
     """
@@ -1815,32 +1853,38 @@ def provision_usbnet_session(
     sid = int(session_id)
     gen = int(generation)
     real_source = str(source or ("job" if job_id is not None else "manual")).strip() or "job"
-
-    # Non-mutating pre-flight snapshot BEFORE acquiring lock / mutating device
-    is_root_before, prior_root_uid = _read_device_id_u(adb_path, serial)
-    if not is_root_before:
-        debuggable = _read_device_debuggable(adb_path, serial)
-        if debuggable != "1":
-            return {
-                "ok": False,
-                "error_message": (
-                    f"usb_net requires rooted device (id -u == 0) or ro.debuggable=1 test firmware "
-                    f"(id -u={prior_root_uid!r}, ro.debuggable={debuggable!r}); please switch to a wifi resource pool"
-                ),
-                "metrics": {
-                    "resource_type": "usb_net",
-                    "session_id": sid,
-                    "error_stage": "root_unsupported",
-                    "prior_root_uid": prior_root_uid,
-                    "debuggable": debuggable,
-                    "rollback_clean": True,
-                },
-            }
-
-    prior_wifi_on = _read_device_wifi_on(adb_path, serial)
     store = ledger or UsbNetLedger()
 
     with device_usbnet_lock(serial, ledger_path=store.path):
+        # Capture pre-flight device snapshot strictly INSIDE device lock so a concurrent
+        # teardown finishing `svc wifi enable` / `adb unroot` cannot poison the baseline.
+        is_root_before, prior_root_uid = _read_device_id_u(adb_path, serial)
+        if not is_root_before:
+            debuggable = _read_device_debuggable(adb_path, serial)
+            if debuggable != "1":
+                return {
+                    "ok": False,
+                    "error_message": (
+                        f"usb_net requires rooted device (id -u == 0) or ro.debuggable=1 test firmware "
+                        f"(id -u={prior_root_uid!r}, ro.debuggable={debuggable!r}); please switch to a wifi resource pool"
+                    ),
+                    "metrics": {
+                        "resource_type": "usb_net",
+                        "session_id": sid,
+                        "error_stage": "root_unsupported",
+                        "prior_root_uid": prior_root_uid,
+                        "debuggable": debuggable,
+                        "rollback_clean": True,
+                    },
+                }
+
+        prior_wifi_on = _read_device_wifi_on(adb_path, serial)
+        provision_deadline = (
+            time.monotonic() + max(10.0, float(total_budget_seconds))
+            if total_budget_seconds and float(total_budget_seconds) > 0
+            else None
+        )
+
         # Persist recovery obligation BEFORE mutating adbd root or USB mode (ADR-0066 D4.3 & D5.1)
         reg = store.register_provisioning(
             session_id=sid,
@@ -1919,6 +1963,7 @@ def provision_usbnet_session(
             expected_usb_devpath=usb_devpath,
             budget_seconds=root_budget_seconds,
             max_attempts=root_max_attempts,
+            deadline=provision_deadline,
             devpath_scanner=devpath_scanner,
         )
         if not root_res["ok"]:
@@ -1953,6 +1998,7 @@ def provision_usbnet_session(
             priv_runner=priv_runner,
             progress_cb=progress_cb,
             devpath_scanner=devpath_scanner,
+            deadline=provision_deadline,
         )
         if not ok_up:
             return _fail_with_rollback(
@@ -2142,6 +2188,7 @@ def _rollback_manual_wifi(
 
 
 _STALE_PROVISIONING_SECONDS = 600.0
+_REAL_MONOTONIC = time.monotonic
 
 
 def _pid_is_dead(pid: Any) -> bool:
@@ -2189,7 +2236,13 @@ def _is_dead_provisioner(entry: Mapping[str, Any], *, now_ts: float) -> bool:
 
 
 class UsbNetRuntimeCoordinator:
-    """Heartbeat-driven handler for revokes, manual releases, settlement reconciliation & self-heal."""
+    """Non-blocking heartbeat coordinator for revokes, releases, reconciliation & self-heal.
+
+    ADR-0066 v2.2 D5.2: ``handle_heartbeat_response`` never blocks the heartbeat
+    loop on ADB / ``stp-agent-priv`` / HTTP calls. All per-device work is grouped
+    by ``serial``, deduplicated while in-flight, and executed on a bounded daemon
+    worker pool (default ``max_workers=4``).
+    """
 
     def __init__(
         self,
@@ -2201,6 +2254,8 @@ class UsbNetRuntimeCoordinator:
         priv_runner: Optional[Callable[..., Any]] = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        max_workers: int = 4,
+        sync_execution: bool = False,
     ) -> None:
         self.api_url = api_url
         self.host_id = host_id
@@ -2209,15 +2264,51 @@ class UsbNetRuntimeCoordinator:
         self.priv_runner = priv_runner
         self.clock = clock
         self.wall_clock = wall_clock
+        self._max_workers = max(1, int(max_workers))
+        self._sync_execution = bool(sync_execution)
+        self._state_lock = threading.Lock()
+        self._idle_cond = threading.Condition(self._state_lock)
+        self._inflight_serials: set[str] = set()
+        self._pending_by_serial: dict[str, dict[str, Any]] = {}
+        self._active_workers: int = 0
 
     def collect_heartbeat_payload(self) -> dict[str, Any]:
         return collect_usbnet_heartbeat_fields(runner=self.priv_runner)
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Wait until all queued and in-flight per-serial background tasks complete."""
+        deadline = None if timeout is None else (_REAL_MONOTONIC() + max(0.0, float(timeout)))
+        with self._idle_cond:
+            while self._active_workers > 0 or self._pending_by_serial:
+                if deadline is not None:
+                    remaining = deadline - _REAL_MONOTONIC()
+                    if remaining <= 0:
+                        return False
+                    self._idle_cond.wait(timeout=remaining)
+                else:
+                    self._idle_cond.wait()
+            return True
+
+    @staticmethod
+    def _merge_session_rows(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = list(existing)
+        seen = {
+            (r.get("session_id"), r.get("generation"), r.get("resource_type"))
+            for r in existing
+        }
+        for row in incoming:
+            key = (row.get("session_id"), row.get("generation"), row.get("resource_type"))
+            if key not in seen:
+                seen.add(key)
+                merged.append(row)
+        return merged
 
     def handle_heartbeat_response(
         self,
         response: Optional[Mapping[str, Any]],
         devices: list[dict[str, Any]],
     ) -> None:
+        """Schedule per-serial work asynchronously without blocking the heartbeat thread."""
         if not isinstance(response, Mapping):
             return
         online_serials = {
@@ -2225,21 +2316,126 @@ class UsbNetRuntimeCoordinator:
             for d in devices
             if isinstance(d, Mapping) and d.get("adb_connected") is True and d.get("serial")
         }
+
+        revokes_by_serial: dict[str, list[dict[str, Any]]] = {}
+        raw_revokes = response.get("pending_usbnet_revokes")
+        if isinstance(raw_revokes, list):
+            for item in raw_revokes:
+                if not isinstance(item, Mapping):
+                    continue
+                serial = item.get("device_serial")
+                if item.get("session_id") is None or item.get("generation") is None or not isinstance(serial, str) or not serial:
+                    continue
+                revokes_by_serial.setdefault(serial, []).append(dict(item))
+
+        releases_by_serial: dict[str, list[dict[str, Any]]] = {}
+        raw_releases = response.get("pending_manual_network_releases")
+        if isinstance(raw_releases, list):
+            for item in raw_releases:
+                if not isinstance(item, Mapping):
+                    continue
+                serial = item.get("serial")
+                if (
+                    item.get("session_id") is None
+                    or item.get("generation") is None
+                    or not isinstance(serial, str)
+                    or serial not in online_serials
+                ):
+                    continue
+                releases_by_serial.setdefault(serial, []).append(dict(item))
+
+        ledger_serials: set[str] = set()
+        for entry in self.ledger.list_entries():
+            serial = str(entry.get("serial") or "").strip()
+            if serial:
+                ledger_serials.add(serial)
+
+        target_serials = sorted(
+            set(revokes_by_serial.keys()) | set(releases_by_serial.keys()) | ledger_serials
+        )
+        if not target_serials:
+            return
+
+        to_spawn: list[tuple[str, dict[str, Any]]] = []
+        for serial in target_serials:
+            work = {
+                "revokes": revokes_by_serial.get(serial, []),
+                "releases": releases_by_serial.get(serial, []),
+                "online": serial in online_serials,
+            }
+            if self._sync_execution:
+                self._run_serial_work(serial, work)
+                continue
+            with self._idle_cond:
+                prev = self._pending_by_serial.get(serial)
+                if prev is not None:
+                    work = {
+                        "revokes": self._merge_session_rows(prev["revokes"], work["revokes"]),
+                        "releases": self._merge_session_rows(prev["releases"], work["releases"]),
+                        "online": work["online"],
+                    }
+                self._pending_by_serial[serial] = work
+                if serial not in self._inflight_serials and self._active_workers < self._max_workers:
+                    next_work = self._pending_by_serial.pop(serial)
+                    self._inflight_serials.add(serial)
+                    self._active_workers += 1
+                    to_spawn.append((serial, next_work))
+
+        for serial, work in to_spawn:
+            t = threading.Thread(
+                target=self._worker_loop,
+                args=(serial, work),
+                name=f"usbnet-rt-{_safe_serial_slug(serial)}",
+                daemon=True,
+            )
+            t.start()
+
+    def _worker_loop(self, serial: str, work: dict[str, Any]) -> None:
+        cur_serial: Optional[str] = serial
+        cur_work: Optional[dict[str, Any]] = work
+        while cur_serial is not None and cur_work is not None:
+            try:
+                self._run_serial_work(cur_serial, cur_work)
+            except Exception:
+                logger.exception("usbnet_runtime_worker_failed serial=%s", cur_serial)
+            finally:
+                next_serial: Optional[str] = None
+                next_work: Optional[dict[str, Any]] = None
+                with self._idle_cond:
+                    self._inflight_serials.discard(cur_serial)
+                    for cand_serial in list(self._pending_by_serial.keys()):
+                        if cand_serial not in self._inflight_serials:
+                            next_serial = cand_serial
+                            next_work = self._pending_by_serial.pop(cand_serial)
+                            self._inflight_serials.add(cand_serial)
+                            break
+                    if next_serial is None:
+                        self._active_workers -= 1
+                        self._idle_cond.notify_all()
+                cur_serial = next_serial
+                cur_work = next_work
+
+    def _run_serial_work(self, serial: str, work: Mapping[str, Any]) -> None:
+        online_serials = {serial} if work.get("online") else set()
         handled_keys: set[tuple[int, int]] = set()
         self._process_pending_revokes(
-            response.get("pending_usbnet_revokes"),
+            work.get("revokes") or [],
             handled_keys=handled_keys,
         )
         self._process_pending_manual_releases(
-            response.get("pending_manual_network_releases"),
+            work.get("releases") or [],
             online_serials=online_serials,
             handled_keys=handled_keys,
         )
         self._reconcile_local_ledger_entries(
             online_serials=online_serials,
             skip_keys=handled_keys,
+            target_serial=serial,
         )
-        self._run_bounded_self_heal(online_serials=online_serials)
+        self._run_bounded_self_heal(
+            online_serials=online_serials,
+            target_serial=serial,
+        )
 
     def _process_pending_revokes(
         self,
@@ -2380,7 +2576,9 @@ class UsbNetRuntimeCoordinator:
                     evidence=evidence,
                     error_message=err_msg,
                 )
-                settled = resp is None or (isinstance(resp, Mapping) and resp.get("status") == "RELEASED")
+                # ADR-0066 v2.2 D5.2: fail-closed — require explicit status == "RELEASED"
+                # from the control plane before removing local RELEASING row.
+                settled = isinstance(resp, Mapping) and resp.get("status") == "RELEASED"
                 if confirmed and settled and rtype == "usb_net":
                     confirm_usbnet_session_settled(
                         self.ledger,
@@ -2388,6 +2586,11 @@ class UsbNetRuntimeCoordinator:
                         generation=gen_i,
                         serial=serial,
                         require_local_confirmed=False,
+                    )
+                elif confirmed and not settled and rtype == "usb_net":
+                    logger.warning(
+                        "manual_network_release_unconfirmed_settlement session=%s resp=%r",
+                        sid_i, resp,
                     )
             except Exception as exc:
                 logger.warning(
@@ -2399,6 +2602,7 @@ class UsbNetRuntimeCoordinator:
         *,
         online_serials: set[str],
         skip_keys: set[tuple[int, int]],
+        target_serial: Optional[str] = None,
     ) -> None:
         """Recover crashed ``PROVISIONING`` rows and replay settlement for ``RELEASING`` rows.
 
@@ -2415,6 +2619,8 @@ class UsbNetRuntimeCoordinator:
             raw_gen = entry.get("generation")
             serial = str(entry.get("serial") or "").strip()
             if raw_sid is None or raw_gen is None or not serial:
+                continue
+            if target_serial is not None and serial != target_serial:
                 continue
             try:
                 sid = int(raw_sid)
@@ -2453,6 +2659,10 @@ class UsbNetRuntimeCoordinator:
                             runner=self.priv_runner,
                         )
                         if det["ok"] or "STP_USBNET_DISABLED" in (det.get("stderr") or ""):
+                            # Invariant: DB partial unique index `uq_device_network_session_active_per_device`
+                            # guarantees the superseded session is already `RELEASED` on the control plane,
+                            # so `report_manual_network_release_sync` returns idempotent `200 RELEASED`
+                            # without passing this delegated marker through `probe_result_policy`.
                             self.ledger.update_entry(
                                 sid,
                                 auto_heal_enabled=False,
@@ -2516,6 +2726,9 @@ class UsbNetRuntimeCoordinator:
                         local_evidence = dict(latest["local_teardown_evidence"])
                     elif self.ledger.has_other_active_for_serial(serial, exclude_session_id=sid):
                         # Newer ACTIVE/PROVISIONING session owns USB; only detach old (sid, gen).
+                        # Under DB partial unique index `uq_device_network_session_active_per_device`,
+                        # the old session is guaranteed already `RELEASED` on the control plane, so
+                        # release-report returns idempotent `200 RELEASED` without invoking probe policy.
                         det = run_priv_usbnet(
                             [
                                 "usbnet-detach",
@@ -2568,6 +2781,16 @@ class UsbNetRuntimeCoordinator:
                                 det_args.extend(["--expect-devpath", str(latest["usb_devpath"])])
                             det = run_priv_usbnet(det_args, runner=self.priv_runner)
                             if det["ok"] or "STP_USBNET_DISABLED" in (det.get("stderr") or ""):
+                                wifi_restore_attempted = False
+                                wifi_restore_ok = True
+                                if latest.get("prior_wifi_on") == "1":
+                                    cur_wifi = _read_device_wifi_on(self.adb_path, serial)
+                                    if cur_wifi == "0":
+                                        wifi_restore_attempted = True
+                                        rc_w, _out_w, _err_w = _run_adb(
+                                            self.adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
+                                        )
+                                        wifi_restore_ok = rc_w == 0
                                 root_restore = _maybe_restore_unroot_locked(
                                     self.adb_path,
                                     serial,
@@ -2577,25 +2800,28 @@ class UsbNetRuntimeCoordinator:
                                     ledger=self.ledger,
                                     exclude_session_id=sid,
                                 )
-                                local_evidence = {
-                                    "mode": "disarm",
-                                    "readback": "clear",
-                                    "kind": "ok",
-                                    "success": True,
-                                    "device_usb_state": "adb",
-                                    "host_bridge_detached": True,
-                                    "reconciled_readback": True,
-                                    "root_restore_attempted": bool(root_restore.get("attempted", False)),
-                                    "root_restore_ok": bool(root_restore.get("ok", True)),
-                                }
-                                local_confirmed = True
-                                self.ledger.update_entry(
-                                    sid,
-                                    auto_heal_enabled=False,
-                                    status="RELEASING",
-                                    local_teardown_confirmed=True,
-                                    local_teardown_evidence=local_evidence,
-                                )
+                                if wifi_restore_ok:
+                                    local_evidence = {
+                                        "mode": "disarm",
+                                        "readback": "clear",
+                                        "kind": "ok",
+                                        "success": True,
+                                        "device_usb_state": "adb",
+                                        "host_bridge_detached": True,
+                                        "reconciled_readback": True,
+                                        "wifi_restore_attempted": wifi_restore_attempted,
+                                        "wifi_restore_ok": True,
+                                        "root_restore_attempted": bool(root_restore.get("attempted", False)),
+                                        "root_restore_ok": bool(root_restore.get("ok", True)),
+                                    }
+                                    local_confirmed = True
+                                    self.ledger.update_entry(
+                                        sid,
+                                        auto_heal_enabled=False,
+                                        status="RELEASING",
+                                        local_teardown_confirmed=True,
+                                        local_teardown_evidence=local_evidence,
+                                    )
                         else:
                             td = _teardown_usbnet_locked(
                                 adb_path=self.adb_path,
@@ -2613,7 +2839,7 @@ class UsbNetRuntimeCoordinator:
                             local_confirmed = bool(td.get("success"))
                             local_evidence = td.get("evidence") if local_confirmed else None
 
-            # 3) Replay control-plane settlement confirmation; delete ONLY on status == RELEASED
+            # 3) Replay control-plane settlement confirmation; delete ONLY on explicit status == RELEASED
             if not local_confirmed or not local_evidence or not self.api_url:
                 continue
             try:
@@ -2631,7 +2857,8 @@ class UsbNetRuntimeCoordinator:
                     sid, gen, exc,
                 )
                 continue
-            settled = resp is None or (isinstance(resp, Mapping) and resp.get("status") == "RELEASED")
+            # ADR-0066 v2.2 D5.2: fail-closed — non-JSON / missing status keeps RELEASING row.
+            settled = isinstance(resp, Mapping) and resp.get("status") == "RELEASED"
             if settled:
                 confirm_usbnet_session_settled(
                     self.ledger,
@@ -2640,18 +2867,33 @@ class UsbNetRuntimeCoordinator:
                     serial=serial,
                     require_local_confirmed=True,
                 )
+            else:
+                logger.warning(
+                    "usbnet_ledger_reconcile_unconfirmed_settlement session=%s gen=%s resp=%r",
+                    sid, gen, resp,
+                )
 
-    def _run_bounded_self_heal(self, *, online_serials: set[str]) -> None:
+    def _run_bounded_self_heal(
+        self,
+        *,
+        online_serials: set[str],
+        target_serial: Optional[str] = None,
+    ) -> None:
         entries = self.ledger.list_entries()
         if not entries:
             return
+        candidates = [
+            entry
+            for entry in entries
+            if entry.get("status") == "ACTIVE"
+            and entry.get("auto_heal_enabled") is True
+            and str(entry.get("serial") or "") in online_serials
+            and (target_serial is None or str(entry.get("serial") or "") == target_serial)
+        ]
+        if not candidates:
+            return
         status = probe_usbnet_host_status(runner=self.priv_runner)
-        for entry in entries:
-            if entry.get("status") != "ACTIVE" or entry.get("auto_heal_enabled") is not True:
-                continue
-            serial = str(entry.get("serial") or "")
-            if not serial or serial not in online_serials:
-                continue
+        for entry in candidates:
             self.heal_session(int(entry["session_id"]), status=status)
 
     def heal_session(

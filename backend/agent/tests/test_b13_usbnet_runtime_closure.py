@@ -21,9 +21,17 @@ Covers:
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
 import sys
+import threading
+import time
 from unittest.mock import MagicMock
+
+import requests
 
 from backend.agent import api_client
 from backend.agent import usb_net_manager as um
@@ -40,6 +48,7 @@ from backend.agent.usb_net_manager import (
     UsbNetLedger,
     UsbNetRuntimeCoordinator,
     confirm_usbnet_session_settled,
+    device_usbnet_lock,
     provision_usbnet_session,
     teardown_usbnet_session,
 )
@@ -761,6 +770,7 @@ def test_heartbeat_recovers_crashed_provisioning_legacy_releasing_and_protects_n
             {"serial": "SER-SHARED", "adb_connected": True},
         ],
     )
+    assert coord.wait_idle(timeout=5.0) is True
 
     # All 3 old sessions (44, 45, 46) settled and removed; newer active session 47 untouched!
     assert ledger.get_entry(44) is None
@@ -810,3 +820,574 @@ def test_normalized_usbnet_dns_defaults_and_ansible_symmetry():
     assert "agent_usbnet_default_egress_profiles" in converge_yml
     assert "agent_usbnet_default_egress_profiles" in update_yml
     assert "default_direct_egress_profile" in host_caps_py
+
+
+# ── 5. Round-1 Review Closure Regressions (5 blocking + non-blocking #7) ────
+
+
+def test_heartbeat_response_is_non_blocking_per_serial_and_deduplicates_inflight(
+    monkeypatch, tmp_path,
+):
+    """Finding #1: handle_heartbeat_response must never block heartbeat thread on root/heal."""
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+    reset_agent_settings_caches()
+
+    ledger = UsbNetLedger(ledger_path)
+    ledger.register_provisioning(
+        session_id=801,
+        generation=1,
+        serial="MTK-ASYNC",
+        usb_devpath="1-8.1",
+        subnet_cidr="10.200.0.0/22",
+        usbnet_grant="valid-grant",
+        usbnet_grant_exp=2_000_000_000,
+    )
+    ledger.update_entry(801, status="ACTIVE", auto_heal_enabled=True)
+
+    entered = threading.Event()
+    release = threading.Event()
+    observed_tids: list[int] = []
+    inflight_counter = {"cur": 0, "max": 0}
+    counter_lock = threading.Lock()
+
+    def slow_ensure_root(*_a, **_k):
+        with counter_lock:
+            inflight_counter["cur"] += 1
+            inflight_counter["max"] = max(inflight_counter["max"], inflight_counter["cur"])
+            observed_tids.append(threading.get_ident())
+        entered.set()
+        release.wait(timeout=5.0)
+        with counter_lock:
+            inflight_counter["cur"] -= 1
+        return {"ok": False, "status": "failed", "elevated": False, "error": "simulated slow root"}
+
+    monkeypatch.setattr(um, "_read_device_usb0_ip", lambda *_a: None)
+    monkeypatch.setattr(um, "ensure_usbnet_device_root", slow_ensure_root)
+
+    coord = UsbNetRuntimeCoordinator(
+        api_url="http://cp.invalid",
+        host_id="h-async",
+        adb_path="adb",
+        ledger=ledger,
+        priv_runner=lambda *_a, **_k: {
+            "ok": True,
+            "rc": 0,
+            "stdout": "",
+            "stderr": "",
+            "data": {
+                "usbnet_enabled": True,
+                "active_bindings": [],
+                "revocation_state": {"min_allowed_iat_by_egress": {"direct": 0}},
+            },
+        },
+        clock=lambda: 500.0,
+        wall_clock=lambda: 500.0,
+    )
+
+    caller_tid = threading.get_ident()
+    t0 = time.monotonic()
+    coord.handle_heartbeat_response(
+        {"pending_usbnet_revokes": [], "pending_manual_network_releases": []},
+        [{"serial": "MTK-ASYNC", "adb_connected": True}],
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5, f"handle_heartbeat_response blocked heartbeat thread for {elapsed:.2f}s"
+    assert entered.wait(timeout=3.0) is True
+    assert observed_tids and observed_tids[0] != caller_tid
+
+    # Second heartbeat tick while MTK-ASYNC is still in-flight must NOT block or overlap
+    t1 = time.monotonic()
+    coord.handle_heartbeat_response(
+        {"pending_usbnet_revokes": [], "pending_manual_network_releases": []},
+        [{"serial": "MTK-ASYNC", "adb_connected": True}],
+    )
+    assert (time.monotonic() - t1) < 0.5
+    assert inflight_counter["max"] == 1
+
+    release.set()
+    assert coord.wait_idle(timeout=5.0) is True
+    assert inflight_counter["max"] == 1
+
+
+def _start_local_tcp_server(response_bytes: bytes | None, *, hold_seconds: float = 2.5):
+    """Spin up an ephemeral 127.0.0.1 TCP responder (None = silent TCP blackhole)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop_ev = threading.Event()
+
+    def _serve():
+        srv.settimeout(0.2)
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(1024)
+                except socket.timeout:
+                    pass
+                if response_bytes is not None:
+                    conn.sendall(response_bytes)
+                else:
+                    stop_ev.wait(timeout=hold_seconds)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    def _close():
+        stop_ev.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        t.join(timeout=1.0)
+
+    return port, _close
+
+
+def test_http_probe_without_curl_fails_on_tcp_blackhole_and_passes_on_real_http_204(
+    monkeypatch, tmp_path,
+):
+    """Finding #2: execute actual egress shell command via /bin/sh with NO curl against real sockets."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ("grep", "head", "tr", "sleep"):
+        found = shutil.which(tool)
+        assert found, f"required POSIX tool {tool} missing"
+        os.symlink(found, fake_bin / tool)
+
+    # Minimal toybox shim implementing `toybox nc -4 [-z] [-w N] host port`
+    toybox_shim = fake_bin / "toybox"
+    toybox_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import select, socket, sys\n"
+        "args = sys.argv[1:]\n"
+        "if not args or args[0] != 'nc':\n"
+        "    sys.exit(2)\n"
+        "args = args[1:]\n"
+        "zero = False\n"
+        "timeout = 2.0\n"
+        "pos = []\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] == '-4':\n"
+        "        i += 1\n"
+        "    elif args[i] == '-z':\n"
+        "        zero = True; i += 1\n"
+        "    elif args[i] == '-w' and i + 1 < len(args):\n"
+        "        timeout = float(args[i + 1]); i += 2\n"
+        "    else:\n"
+        "        pos.append(args[i]); i += 1\n"
+        "host, port = pos[0], int(pos[1])\n"
+        "s = socket.create_connection((host, port), timeout=timeout)\n"
+        "s.settimeout(timeout)\n"
+        "if zero:\n"
+        "    s.close(); sys.exit(0)\n"
+        "r, _, _ = select.select([sys.stdin], [], [], 0.3)\n"
+        "if r:\n"
+        "    data = os.read(0, 4096) if hasattr(sys, 'os') else sys.stdin.buffer.read1(4096)\n"
+        "    if data:\n"
+        "        s.sendall(data)\n"
+        "try:\n"
+        "    chunks = []\n"
+        "    while True:\n"
+        "        b = s.recv(4096)\n"
+        "        if not b:\n"
+        "            break\n"
+        "        chunks.append(b)\n"
+        "    sys.stdout.buffer.write(b''.join(chunks))\n"
+        "    sys.stdout.buffer.flush()\n"
+        "except socket.timeout:\n"
+        "    sys.stderr.write('nc: read timed out\\n')\n"
+        "    sys.exit(1)\n"
+        "finally:\n"
+        "    s.close()\n",
+        encoding="utf-8",
+    )
+    toybox_shim.chmod(0o755)
+    conn_usb0 = _make_dumpsys_connectivity(default_id="102", usb0_validated=True)
+
+    def run_real_shell_for_egress(_adb, _serial, args, timeout=10):
+        cmd = " ".join(args)
+        if "dumpsys connectivity" in cmd:
+            return 0, conn_usb0, ""
+        if "settings get global wifi_on" in cmd:
+            return 0, "0", ""
+        if "STP_DNS_METHOD=ping_usb0" in cmd:
+            return 0, "STP_DNS_METHOD=ping_usb0\nPING 127.0.0.1 (127.0.0.1)\n", ""
+        if len(args) == 2 and args[0] == "shell" and "STP_EGRESS_METHOD=" in args[1]:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", args[1]],
+                env={"PATH": str(fake_bin)},
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", run_real_shell_for_egress)
+
+    # A) Silent TCP blackhole on http:// MUST FAIL (never fall back to nc -z -> ok=True!)
+    p_bh, close_bh = _start_local_tcp_server(None, hold_seconds=2.5)
+    try:
+        ok_bh, diag_bh, err_bh = um._verify_usb0_real_egress(
+            "adb",
+            "MTK-BH",
+            gateway_ip="10.200.0.1",
+            dns_host="127.0.0.1",
+            http_url=f"http://127.0.0.1:{p_bh}/generate_204",
+            timeout=1,
+            disable_wifi_on_usb_net=False,
+            require_validated=False,
+        )
+        assert ok_bh is False and err_bh is not None
+        assert diag_bh["error_stage"] == "egress"
+        assert diag_bh["egress"]["method"] == "toybox_nc_http"
+        assert diag_bh["http_ok"] is False
+        assert "timed out" in (diag_bh["egress"]["stderr"] or "")
+
+        # Same silent port on https:// without curl -> honest TCP-only check (`http_ok is None`)
+        ok_tls, diag_tls, err_tls = um._verify_usb0_real_egress(
+            "adb",
+            "MTK-BH",
+            gateway_ip="10.200.0.1",
+            dns_host="127.0.0.1",
+            http_url=f"https://127.0.0.1:{p_bh}/",
+            timeout=1,
+            disable_wifi_on_usb_net=False,
+            require_validated=False,
+        )
+        assert ok_tls is True and err_tls is None
+        assert diag_tls["egress"]["method"] == "toybox_nc_tcp"
+        assert diag_tls["tcp_ok"] is True
+        assert diag_tls["http_ok"] is None
+    finally:
+        close_bh()
+
+    # B) Real HTTP 204 over toybox nc -> PASS with http_ok=True & status=204
+    p_204, close_204 = _start_local_tcp_server(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    try:
+        ok_204, diag_204, err_204 = um._verify_usb0_real_egress(
+            "adb",
+            "MTK-204",
+            gateway_ip="10.200.0.1",
+            dns_host="127.0.0.1",
+            http_url=f"http://127.0.0.1:{p_204}/generate_204",
+            timeout=2,
+            disable_wifi_on_usb_net=False,
+            require_validated=False,
+        )
+        assert ok_204 is True and err_204 is None
+        assert diag_204["egress"]["method"] == "toybox_nc_http"
+        assert diag_204["tcp_ok"] is True
+        assert diag_204["http_ok"] is True
+        assert diag_204["target_http_status"] == 204
+    finally:
+        close_204()
+
+    # C) Real HTTP 503 over toybox nc -> FAIL with http_ok=False & status=503
+    p_503, close_503 = _start_local_tcp_server(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    try:
+        ok_503, diag_503, err_503 = um._verify_usb0_real_egress(
+            "adb",
+            "MTK-503",
+            gateway_ip="10.200.0.1",
+            dns_host="127.0.0.1",
+            http_url=f"http://127.0.0.1:{p_503}/generate_204",
+            timeout=2,
+            disable_wifi_on_usb_net=False,
+            require_validated=False,
+        )
+        assert ok_503 is False and err_503 is not None
+        assert diag_503["error_stage"] == "egress"
+        assert diag_503["egress"]["method"] == "toybox_nc_http"
+        assert diag_503["tcp_ok"] is True
+        assert diag_503["http_ok"] is False
+        assert diag_503["target_http_status"] == 503
+    finally:
+        close_503()
+
+
+def test_release_report_non_json_200_fails_closed_and_preserves_releasing_ledger(
+    monkeypatch, tmp_path,
+):
+    """Finding #3: HTTP 200 non-JSON proxy HTML must NOT clear local RELEASING rows."""
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+    reset_agent_settings_caches()
+
+    ledger = UsbNetLedger(ledger_path)
+    # Row 901: local RELEASING row reconciled via _reconcile_local_ledger_entries
+    ledger.register_provisioning(session_id=901, generation=1, serial="SER-NONJSON-1", usb_devpath="1-4.1")
+    ledger.update_entry(
+        901,
+        status="RELEASING",
+        auto_heal_enabled=False,
+        local_teardown_confirmed=True,
+        local_teardown_evidence={"mode": "disarm", "device_usb_state": "adb", "host_bridge_detached": True},
+    )
+    # Row 902: pending manual release delivered by heartbeat
+    ledger.register_provisioning(session_id=902, generation=2, serial="SER-NONJSON-2", usb_devpath="1-4.2")
+    ledger.update_entry(
+        902,
+        status="RELEASING",
+        auto_heal_enabled=False,
+        local_teardown_confirmed=True,
+        local_teardown_evidence={"mode": "disarm", "device_usb_state": "adb", "host_bridge_detached": True},
+    )
+
+    def fake_non_json_post(*_a, **_k):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b"<html><body>proxy maintenance</body></html>"
+        return resp
+
+    monkeypatch.setattr(api_client.requests, "post", fake_non_json_post)
+
+    coord = UsbNetRuntimeCoordinator(
+        api_url="http://cp.invalid",
+        host_id="h-nonjson",
+        adb_path="adb",
+        ledger=ledger,
+        priv_runner=lambda *_a, **_k: {"ok": True, "rc": 0, "stdout": "", "stderr": "", "data": {}},
+    )
+    coord.handle_heartbeat_response(
+        {
+            "pending_usbnet_revokes": [],
+            "pending_manual_network_releases": [
+                {
+                    "session_id": 902,
+                    "generation": 2,
+                    "serial": "SER-NONJSON-2",
+                    "resource_type": "usb_net",
+                    "usb_devpath": "1-4.2",
+                }
+            ],
+        },
+        [
+            {"serial": "SER-NONJSON-1", "adb_connected": True},
+            {"serial": "SER-NONJSON-2", "adb_connected": True},
+        ],
+    )
+    assert coord.wait_idle(timeout=5.0) is True
+    # BOTH rows MUST remain RELEASING until explicit {"status": "RELEASED"} arrives
+    assert ledger.get_entry(901) is not None and ledger.get_entry(901)["status"] == "RELEASING"
+    assert ledger.get_entry(902) is not None and ledger.get_entry(902)["status"] == "RELEASING"
+
+
+def test_provision_captures_root_and_wifi_snapshot_inside_device_lock_during_concurrent_teardown(
+    monkeypatch, tmp_path,
+):
+    """Finding #4: concurrent teardown finishing unroot+wifi restore must not poison next snapshot."""
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+    reset_agent_settings_caches()
+
+    serial = "MTK-RACE-LOCK"
+    hw = {"uid": "0", "wifi_on": "0", "usb_state": "rndis,adb", "root_calls": 0, "unroot_calls": 0}
+    lock_held = threading.Event()
+
+    def concurrent_teardown_holder():
+        with device_usbnet_lock(serial, ledger_path=ledger_path):
+            lock_held.set()
+            # Keep lock briefly while provision_usbnet_session starts waiting on the lock
+            time.sleep(0.15)
+            # Finish teardown: restore pure adb, restore WiFi=1, and adb unroot -> uid=2000
+            hw["usb_state"] = "adb"
+            hw["wifi_on"] = "1"
+            hw["uid"] = "2000"
+
+    def fake_run_adb(_adb, ser, args, **_k):
+        cmd = " ".join(args)
+        if args == ["get-serialno"]:
+            return 0, ser, ""
+        if args == ["root"]:
+            hw["root_calls"] += 1
+            hw["uid"] = "0"
+            return 0, "restarting adbd as root", ""
+        if args == ["unroot"]:
+            hw["unroot_calls"] += 1
+            hw["uid"] = "2000"
+            return 0, "restarting adbd as non root", ""
+        if "id -u" in cmd:
+            return 0, hw["uid"], ""
+        if "getprop ro.debuggable" in cmd:
+            return 0, "1", ""
+        if "settings get global wifi_on" in cmd:
+            return 0, hw["wifi_on"], ""
+        if "dumpsys ethernet" in cmd:
+            return 0, "Ethernet State: enabled", ""
+        if "getprop sys.usb.state" in cmd:
+            return 0, hw["usb_state"], ""
+        if "svc usb setFunctions rndis" in cmd:
+            hw["usb_state"] = "rndis,adb"
+            return 0, "", ""
+        if args == ["shell", "svc", "usb", "setFunctions"]:
+            hw["usb_state"] = "adb"
+            return 0, "", ""
+        if "svc wifi enable" in cmd:
+            hw["wifi_on"] = "1"
+            return 0, "", ""
+        if "svc wifi disable" in cmd:
+            hw["wifi_on"] = "0"
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_detect_mtk_platform", lambda *_a: (True, "mt6768"))
+    monkeypatch.setattr(um, "_run_adb", fake_run_adb)
+    monkeypatch.setattr(um, "_wait_for_adb_device", lambda *_a: True)
+    monkeypatch.setattr(um, "find_usbnet_iface_for_devpath", lambda *_a: "usb0host")
+    monkeypatch.setattr(um, "_ensure_device_usb0_name", lambda *_a: True)
+    monkeypatch.setattr(um, "_read_device_usb0_ip", lambda *_a: "10.200.1.99")
+    monkeypatch.setattr(
+        um,
+        "_verify_usb0_real_egress",
+        lambda *_a, **_k: (True, {"prior_wifi_on": hw["wifi_on"]}, None),
+    )
+    priv_runner = lambda *_a, **_k: {
+        "ok": True,
+        "rc": 0,
+        "stdout": "",
+        "stderr": "",
+        "data": {"usbnet_enabled": True, "active_bindings": [], "revocation_state": {"min_allowed_iat_by_egress": {"direct": 0}}},
+    }
+
+    t_td = threading.Thread(target=concurrent_teardown_holder, daemon=True)
+    t_td.start()
+    assert lock_held.wait(timeout=2.0) is True
+
+    res = provision_usbnet_session(
+        adb_path="adb",
+        serial=serial,
+        session_id=950,
+        generation=2,
+        usb_devpath="1-5.9",
+        usbnet_grant="signed-grant",
+        usbnet_grant_exp=2_000_000_000,
+        source="manual",
+        ledger=UsbNetLedger(ledger_path),
+        priv_runner=priv_runner,
+        devpath_scanner=lambda: {serial: "1-5.9"},
+    )
+    t_td.join(timeout=2.0)
+    assert res["ok"] is True
+    # Snapshot MUST reflect post-teardown state (uid="2000", wifi_on="1"), NOT pre-lock stale "0"/"0"!
+    assert hw["root_calls"] == 1
+    assert res["metrics"]["prior_root_uid"] == "2000"
+    assert res["metrics"]["prior_wifi_on"] == "1"
+    assert res["metrics"]["root_elevated_by_session"] is True
+
+    # Simulate WiFi disabled during session -> teardown must restore BOTH unroot AND WiFi=1!
+    hw["wifi_on"] = "0"
+    td = teardown_usbnet_session(
+        adb_path="adb",
+        serial=serial,
+        session_id=950,
+        generation=2,
+        usb_devpath="1-5.9",
+        ledger=UsbNetLedger(ledger_path),
+        priv_runner=priv_runner,
+    )
+    assert td["success"] is True
+    assert td["root_restore_attempted"] is True and td["root_restore_ok"] is True
+    assert td["wifi_restore_attempted"] is True and td["wifi_restore_ok"] is True
+    assert hw["uid"] == "2000" and hw["unroot_calls"] == 1
+    assert hw["wifi_on"] == "1"
+
+
+def test_legacy_releasing_readback_restores_wifi_when_crashed_after_adb_reset(
+    monkeypatch, tmp_path,
+):
+    """Non-blocking #7: RELEASING row already at sys.usb.state==adb still restores prior_wifi_on=1 if wifi_on==0."""
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    monkeypatch.setenv("STP_USB_NET_ENABLED", "true")
+    reset_agent_settings_caches()
+
+    ledger = UsbNetLedger(ledger_path)
+    ledger.register_provisioning(
+        session_id=960,
+        generation=1,
+        serial="SER-WIFI-CRASH",
+        usb_devpath="1-6.5",
+        source="manual",
+        prior_wifi_on="1",
+    )
+    ledger.update_entry(960, status="RELEASING", auto_heal_enabled=False)
+
+    hw = {"wifi_on": "0", "wifi_enables": 0, "setfunctions": 0}
+
+    def fake_adb(_a, _s, args, **_k):
+        cmd = " ".join(args)
+        if "getprop sys.usb.state" in cmd:
+            return 0, "adb", ""
+        if "settings get global wifi_on" in cmd:
+            return 0, hw["wifi_on"], ""
+        if "svc wifi enable" in cmd:
+            hw["wifi_enables"] += 1
+            hw["wifi_on"] = "1"
+            return 0, "", ""
+        if "setFunctions" in cmd:
+            hw["setfunctions"] += 1
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_adb)
+    monkeypatch.setattr(
+        api_client,
+        "report_manual_network_release",
+        lambda *_a, **_k: {"status": "RELEASED", "idempotent": True},
+    )
+
+    coord = UsbNetRuntimeCoordinator(
+        api_url="http://cp.invalid",
+        host_id="h-wifi",
+        adb_path="adb",
+        ledger=ledger,
+        priv_runner=lambda *_a, **_k: {
+            "ok": True,
+            "rc": 0,
+            "stdout": "",
+            "stderr": "",
+            "data": {"usbnet_enabled": True, "active_bindings": []},
+        },
+    )
+    coord.handle_heartbeat_response(
+        {"pending_usbnet_revokes": [], "pending_manual_network_releases": []},
+        [{"serial": "SER-WIFI-CRASH", "adb_connected": True}],
+    )
+    assert coord.wait_idle(timeout=5.0) is True
+    assert hw["setfunctions"] == 0
+    assert hw["wifi_enables"] == 1
+    assert hw["wifi_on"] == "1"
+    assert ledger.get_entry(960) is None
+
+
+def test_script_docstrings_declare_agent_upgrade_prerequisite():
+    """Finding #5: setup_network@1.0.3 & teardown_network@1.0.2 must document Agent code dependency."""
+    setup_src = (SETUP_SCRIPT_DIR / "setup_network.py").read_text(encoding="utf-8")
+    td_src = (TEARDOWN_SCRIPT_DIR / "teardown_network.py").read_text(encoding="utf-8")
+    assert "setup_network@1.0.3" in setup_src and "provision_usbnet_session" in setup_src
+    assert "Agent" in setup_src
+    assert "teardown_network@1.0.2" in td_src and "teardown_usbnet_session" in td_src
+    assert "Agent" in td_src

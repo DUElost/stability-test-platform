@@ -508,6 +508,7 @@ def test_e2e_mid_stage_egress_fail_lost_fast_confirm_healed_by_heartbeat_replay_
             {"serial": dev_legacy.serial, "adb_connected": True},
         ],
     )
+    assert restarted_coord.wait_idle(timeout=5.0) is True
 
     # Both the lost-confirm rollback row AND the legacy .84 row settled via real release-report!
     assert UsbNetLedger(ledger_path).get_entry(failed_sid) is None
