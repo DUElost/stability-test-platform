@@ -122,7 +122,7 @@
 | [ADR-0063](./ADR-0063-vbus-cycle-flash-without-adb.md) | 无 ADB 设备的 USB 切电刷机（`trigger_mode=vbus_cycle`） | Accepted | P1 | M7 | v1.5：已验收生效；`vbus_slots` 归口 K-Lane，`verify_version` 允许按需关闭 |
 | [ADR-0064](./ADR-0064-host-firmware-cache-and-transfer-pacing.md) | Agent host 固件本地缓存、全局传输限流与心跳 NFS 隔离 | Accepted | P1 | M7 | v1.0：B10（#4086）推进；`staging_manifest`、L1 缓存、Redis 传输许可与心跳隔离 |
 | [ADR-0065](./ADR-0065-graceful-abort-critical-section-and-finishing-projection.md) | 统一「收尾中（`finishing`）」过渡态模型与临界区保护 | Accepted | P1 | M7 | v1.0：`ui_status="finishing"`、`FinishingGuard` 与 `flash_integrity` 欠账模型 |
-| [ADR-0066](./ADR-0066-unified-network-supply-and-usb-net.md) | 统一网络供给模块（WiFi 与 USB 反向供网） | Accepted | P2 | M7 | v2.1：B13 收窄首期——`setup_network` 无池直连与 `/devices` 批量直控 USB 供网 |
+| [ADR-0066](./ADR-0066-unified-network-supply-and-usb-net.md) | 统一网络供给模块（WiFi 与 USB 反向供网） | Accepted | P2 | M7 | v2.2：受控自动 root、结构化出口探针、控制面确认后清账闭环与归一化上游 DNS 默认契约 |
 | [ADR-0067](./ADR-0067-project-log-profile-and-param-layering.md) | 项目级日志预设（`TestProject.log_profile`）与五层参数合并序 | Accepted | P1 | M7 | v1.1：B16 W1-U3 实施；通用 Plan 单归属自动派生 `log_profile` 与 `stp-l1-v3:` 指纹 |
 | [ADR-0068](./ADR-0068-specialty-segment-evidence.md) | 开关机与 Aging DDR 的段级设备执行量与证据归属 | Accepted | P1 | M7 | v0.2：B14（#4263）推进；冻结 `(job_id, slot_key) → segment_id` 与段级证据 |
 | [ADR-0069](./ADR-0069-flash-pipeline-lane-scheduling.md) | 刷机流水线通道调度与并发隔离契约（K-Lane） | Accepted | P2 | M7 | v1.0：主机级 K-Lane（首期 MTK `adb_reboot` 默认 `K=1`），统一收编 `vbus_slots` |
@@ -149,7 +149,7 @@
 | M4 | 2026-06+ | ADR-0025（方案 C Sprint 1–4） |
 | M5 | 2026-07 | ADR-0026（P0–P2） |
 | M6 | 待定 | ADR-0027（控制面水平扩展） |
-| M7 | 进行中 | **Superseded**：ADR-0039、ADR-0046、ADR-0053。<br>**Accepted**：ADR-0029（v2.7）、0030（v1.10）、0032（v1.3）、0033（v1.15）、0034（v1.15）、0036（v1.0）、0037（v0.9）、0038（v0.3）、0040（v1.2）、0042（v1.3）、0043（v1.1）、0044（v1.1）、0045（v1.0）、**ADR-0047**（v1.3）、0048（v1.1）、0049（v1.0）、0050（v1.0）、**0051**（v1.9）、**0052**（v1.1）、**0054**（v1.0）、0055（v1.0）、0056（v1.0）、0057（v1.1）、0058（v1.8）、0059（v1.0）、0060（v1.2）、**0061**（v1.2）、**0062**（v2.2）、**0063**（v1.5）、**0064**（v1.0）、**0065**（v1.0）、**0066**（v2.1）、**0067**（v1.1）、**0068**（v0.2）、**0069**（v1.0）、**0070**（v1.0）、**0071**（v1.0）、**0072**（v1.0）。 |
+| M7 | 进行中 | **Superseded**：ADR-0039、ADR-0046、ADR-0053。<br>**Accepted**：ADR-0029（v2.7）、0030（v1.10）、0032（v1.3）、0033（v1.15）、0034（v1.15）、0036（v1.0）、0037（v0.9）、0038（v0.3）、0040（v1.2）、0042（v1.3）、0043（v1.1）、0044（v1.1）、0045（v1.0）、**ADR-0047**（v1.3）、0048（v1.1）、0049（v1.0）、0050（v1.0）、**0051**（v1.9）、**0052**（v1.1）、**0054**（v1.0）、0055（v1.0）、0056（v1.0）、0057（v1.1）、0058（v1.8）、0059（v1.0）、0060（v1.2）、**0061**（v1.2）、**0062**（v2.2）、**0063**（v1.5）、**0064**（v1.0）、**0065**（v1.0）、**0066**（v2.2）、**0067**（v1.1）、**0068**（v0.2）、**0069**（v1.0）、**0070**（v1.0）、**0071**（v1.0）、**0072**（v1.0）。 |
 | M8 | V2 进行中 | **Accepted**：ADR-0073（v1.0）、0074（v1.0）、0075（v1.0）、0076（v1.0）、0077（v1.0）、0078（v1.0）、0079（v1.0）。 |
 
 ## 维护约定

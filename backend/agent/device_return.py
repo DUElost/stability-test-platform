@@ -17,7 +17,7 @@ from .contracts.device_return import ONBOARDED, make_disarm_result
 from .operation_scheduler import OperationScheduler, PermitDenied
 from .script_packages import PackageUnavailable, resolve_script_path
 from .settings import get_usb_net_settings
-from .usb_net_manager import UsbNetLedger
+from .usb_net_manager import UsbNetLedger, confirm_usbnet_session_settled
 
 logger = logging.getLogger(__name__)
 INIT_CHECK_CAPABILITY_KEY = "return_init_check_available"
@@ -380,6 +380,7 @@ class ReturnDebtConsumer:
                 try:
                     extra_params: dict | None = None
                     usbnet_ledger: UsbNetLedger | None = None
+                    usbnet_discharged_keys: list[tuple[int, int]] = []
                     if family == "usb_net":
                         # ADR-0066 D5.5: revoke self-heal eligibility BEFORE dual-side cleanup.
                         usbnet_ledger = UsbNetLedger()
@@ -393,6 +394,12 @@ class ReturnDebtConsumer:
                                     "generation": row.get("generation"),
                                     "usb_devpath": row.get("usb_devpath"),
                                 })
+                        for s_item in sessions:
+                            if s_item.get("session_id") is not None and s_item.get("generation") is not None:
+                                try:
+                                    usbnet_discharged_keys.append((int(s_item["session_id"]), int(s_item["generation"])))
+                                except (TypeError, ValueError):
+                                    pass
                         if sessions:
                             extra_params = {"usbnet_sessions": sessions}
                     entry = execute_registered(engine, family, "disarm", with_permit=False, extra_params=extra_params)
@@ -418,8 +425,14 @@ class ReturnDebtConsumer:
                     report_return_discharge(self.api_url, debt.device_id, debt.token, {family: entry})
                     value = entry["result"]
                     if usbnet_ledger is not None and value in _CONTINUE_RESULTS:
-                        for row in usbnet_ledger.get_by_serial(debt.serial):
-                            usbnet_ledger.remove_entry(int(row["session_id"]))
+                        for sid_i, gen_i in usbnet_discharged_keys:
+                            confirm_usbnet_session_settled(
+                                usbnet_ledger,
+                                session_id=sid_i,
+                                generation=gen_i,
+                                serial=debt.serial,
+                                require_local_confirmed=False,
+                            )
                     logger.info(
                         "return_debt_discharged_attempt device_id=%s family=%s result=%s",
                         debt.device_id, family, value,

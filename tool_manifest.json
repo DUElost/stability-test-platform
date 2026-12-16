@@ -2696,6 +2696,14 @@
           "retired": false,
           "script": "setup_network.py",
           "version": "1.0.2"
+        },
+        {
+          "artifact": "packages/setup_network/1.0.3.tar.gz",
+          "package_sha256": "ef5457a6ae2e12211f8065c7e491d918b257ca2e406c758be3202a1ac37246b5",
+          "python": null,
+          "retired": false,
+          "script": "setup_network.py",
+          "version": "1.0.3"
         }
       ]
     },
@@ -3018,6 +3026,14 @@
           "retired": false,
           "script": "teardown_network.py",
           "version": "1.0.1"
+        },
+        {
+          "artifact": "packages/teardown_network/1.0.2.tar.gz",
+          "package_sha256": "d18bd93004ded384baaf434b5cc0d7906aefd3bb1d396b03cafe8e5ac84377fd",
+          "python": null,
+          "retired": false,
+          "script": "teardown_network.py",
+          "version": "1.0.2"
         }
       ]
     },
