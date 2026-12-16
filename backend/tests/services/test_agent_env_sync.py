@@ -305,14 +305,43 @@ def test_flash_firmware_root_is_path_verified(monkeypatch):
     assert "STP_FLASH_FIRMWARE_ROOT" in keys
 
 
-def test_unisoc_scoped_keys_are_written_to_unprefixed_agent_keys(monkeypatch):
-    monkeypatch.setenv("STP_AGENT_UNISOC_LOG_SCAN_PYTHON", "/mnt/automation-toolkit/venv/bin/python")
-    monkeypatch.setenv("STP_AGENT_UNISOC_LOG_SCAN_SCRIPT", "/mnt/automation-toolkit/scan_log_gt.py")
-    monkeypatch.setenv("STP_AGENT_UNISOC_SCAN_RESULT_PYTHON", "/mnt/automation-toolkit/venv/bin/python")
-    monkeypatch.setenv("STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT", "/mnt/automation-toolkit/scan_result.py")
+def test_retired_unisoc_path_keys_are_neither_synced_nor_retained(monkeypatch):
+    """ADR-0051 Phase 4b：原展锐四路径源键/代理键已移除，不再渲染下发且从主机 .env 清除。"""
+    monkeypatch.setenv("STP_AGENT_UNISOC_LOG_SCAN_PYTHON", "/mnt/automation-toolkit/venv/bin/python")  # 已移除
+    monkeypatch.setenv("STP_AGENT_UNISOC_LOG_SCAN_SCRIPT", "/mnt/automation-toolkit/scan_log_gt.py")  # 已移除
+    monkeypatch.setenv("STP_AGENT_UNISOC_SCAN_RESULT_PYTHON", "/mnt/automation-toolkit/venv/bin/python")  # 已移除
+    monkeypatch.setenv("STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT", "/mnt/automation-toolkit/scan_result.py")  # 已移除
     overrides = hot_update_env_overrides("/opt/stability-test-agent")
-    assert overrides["STP_UNISOC_LOG_SCAN_SCRIPT"] == "/mnt/automation-toolkit/scan_log_gt.py"
-    assert "STP_AGENT_UNISOC_LOG_SCAN_PYTHON" not in overrides
+    for retired in (
+        "STP_UNISOC_LOG_SCAN_PYTHON",  # 已移除
+        "STP_UNISOC_LOG_SCAN_SCRIPT",  # 已移除
+        "STP_UNISOC_SCAN_RESULT_PYTHON",  # 已移除
+        "STP_UNISOC_SCAN_RESULT_SCRIPT",  # 已移除
+        "STP_AGENT_UNISOC_LOG_SCAN_PYTHON",  # 已移除
+        "STP_AGENT_UNISOC_LOG_SCAN_SCRIPT",  # 已移除
+        "STP_AGENT_UNISOC_SCAN_RESULT_PYTHON",  # 已移除
+        "STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT",  # 已移除
+    ):
+        assert retired not in overrides
+        assert retired in RETIRED_ENV_KEYS
+
+    new_lines, _updated, removed = merge_env_overrides(
+        [
+            "HOST_ID=1",
+            "STP_UNISOC_LOG_SCAN_PYTHON=/usr/bin/python3",  # 已移除
+            "STP_UNISOC_LOG_SCAN_SCRIPT=/old/scan_log_gt.py",  # 已移除
+            "STP_UNISOC_SCAN_RESULT_PYTHON=/usr/bin/python3",  # 已移除
+            "STP_UNISOC_SCAN_RESULT_SCRIPT=/old/scan_result.py",  # 已移除
+        ],
+        overrides,
+    )
+    assert removed == [
+        "STP_UNISOC_LOG_SCAN_PYTHON",  # 已移除
+        "STP_UNISOC_LOG_SCAN_SCRIPT",  # 已移除
+        "STP_UNISOC_SCAN_RESULT_PYTHON",  # 已移除
+        "STP_UNISOC_SCAN_RESULT_SCRIPT",  # 已移除
+    ]
+    assert all(not ln.startswith("STP_UNISOC_") for ln in new_lines)
 
 
 def test_script_packages_switch_is_agent_scoped_and_off_by_default(monkeypatch):

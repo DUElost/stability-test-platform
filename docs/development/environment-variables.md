@@ -84,10 +84,10 @@
 | `STP_FLASH_TOOL_V6_DIR` | **引擎按步注入（Agent 步骤子进程）**：SP Flash Tool **V6** 包根（入口 `SPFlashToolV6`）。`flash_firmware@1.3.19` / `flash_preflight@1.0.7` 声明 `flashtool_v6@1.2444.00.100` 后由引擎整包核验注入，语义与 `STP_FLASH_TOOL_DIR` 同（fail-closed，不回退主机值；ADR-0051 v1.7 D7）。535 / MLD_NX2 等 V6 代际机型用这一代工具；V5 机型不读这个键。**包未发布时声明它的脚本版本整步 exit 2**——发布顺序见 [刷机 Runbook §7](../operations/honor-flash-runbook.md)。运维不配置 |
 | `STP_TOOLS_CACHE_ROOT` | **可选（Agent）**：本机解包缓存根覆盖；缺省派生自 `{AGENT_INSTALL_DIR}/tools_cache` |
 | `STP_JIRA_BASE_URL` / `STP_JIRA_TOKEN` | **可选**：JIRA REST 基址与 Bearer token（#710）。配置后 dedup 提单前对 `jira_project_key` 做一次存在性探测（`GET /rest/api/2/project/{key}`），404 记 WARNING 不阻断；未配置则跳过探测（保持 best-effort） |
-| `STP_AGENT_UNISOC_LOG_SCAN_PYTHON` / `_SCRIPT` | **仅控制面**：展锐采集工具（`Monkey-Log-Scan-GT-SPRD`）路径的源键，hot-update 写成 `STP_UNISOC_LOG_SCAN_*`（ADR-0032） |
-| `STP_AGENT_UNISOC_SCAN_RESULT_PYTHON` / `_SCRIPT` | **仅控制面**：展锐汇总去重工具（`Scan-Result-GT`）路径的源键，hot-update 写成 `STP_UNISOC_SCAN_RESULT_*`（ADR-0032） |
-| `STP_UNISOC_LOG_SCAN_PYTHON` / `_SCRIPT` | **仅 Agent**：展锐采集工具路径；属 `AGENT_PATH_ENV_KEYS`（推送后校验路径存在）。与下两行四键齐备才启用，缺任一 = 静默 no-op |
-| `STP_UNISOC_SCAN_RESULT_PYTHON` / `_SCRIPT` | **仅 Agent**：展锐汇总去重工具路径；同上属路径校验集 |
+| `STP_UNISOC_LOG_SCAN_PACKAGE_REF` | **仅 Agent**：展锐采集工具（`Monkey-Log-Scan-GT-SPRD`）包引用 `"<name>/<version>"`（ADR-0051 Phase 4a/4b），唯一配置通道；由控制面 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` 经 hot-update 写入，包未配置或核验失败即静默 no-op |
+| `STP_UNISOC_SCAN_RESULT_PACKAGE_REF` | **仅 Agent**：展锐汇总去重工具（`Scan-Result-GT`）包引用 `"<name>/<version>"`（ADR-0051 Phase 4a/4b），同上唯一配置通道 |
+| `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` | **仅控制面**：展锐采集工具包引用的源键，hot-update 写成 `STP_UNISOC_LOG_SCAN_PACKAGE_REF`（空值不推） |
+| `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` | **仅控制面**：展锐汇总去重工具包引用的源键，hot-update 写成 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF`（空值不推） |
 | `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | **仅 Agent**：展锐采集轮询间隔秒（默认 `60`）；host 级手工键，**不进** fleet 同步列表 |
 | `STP_SCAN_POLL_MAX_WAIT` | 控制面 `scan_task` 主轮询预算秒数（默认 `300`；#732） |
 | `STP_SCAN_ROUND_SHADOW_ENABLED` | B8 G2 影子扫描开关，默认 `0`（关闭）；开启后 Agent 每个扫描周期额外扫描一次，报表仅用于影子轮次与覆盖事实，不进入现行上传、merge 或 extract。由 Owner 决定开启时间 |
@@ -241,6 +241,14 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `BACKPRESSURE_RELEASE_THRESHOLD` | 已移除（同 `BACKPRESSURE_LAG_THRESHOLD`） | 无 | 同上——迟滞释放对（lag/release）随 Redis 背压一起消失，不再存在「恢复阈值」 |
 | `BACKPRESSURE_LOG_RATE_LIMIT` | 已移除（同上） | 无 | 日志速率上限不再取静态 env：`suggested_log_rate_limit()` 按在线 host 数派生，真实旋钮是 `STP_LOG_RATE_LIMIT_BASE` / `STP_LOG_RATE_LIMIT_MIN` |
 | `ENABLE_CRON_SCHEDULER` | 已移除（**全仓零读取点**，#2999 登记；此前只留在 ADR-0002 正文与 `docs/archive/**` 里，既无账也无门禁） | 无 | cron 派发常驻无开关：`backend/scheduler/app_scheduler.py::register_schedules` 无条件 `_add(..., id="cron_check")`，真实旋钮是 `CRON_POLL_INTERVAL`；`backend/scheduler/cron_scheduler.py::check_and_fire_schedules` 由该 interval 驱动。ADR-0002 正文已按 `USE_SESSION_WATCHDOG` 的同形写法加行内标注 |
+| `STP_UNISOC_LOG_SCAN_PYTHON` | 已移除（ADR-0051 Phase 4b，ADR-0042 D3 v1.3 豁免；`.env*.example` 同步清除） | 无 | `UnisocScanRunner.configure` 统一经 `STP_UNISOC_LOG_SCAN_PACKAGE_REF` + `tools_cache` 解析包内入口（`python=null` 使用 Agent 自身解释器），不再读 env 路径回退 |
+| `STP_UNISOC_LOG_SCAN_SCRIPT` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | 同上——脚本路径由 `Monkey-Log-Scan-GT-SPRD` 包 manifest 给出 |
+| `STP_UNISOC_SCAN_RESULT_PYTHON` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | `UnisocScanRunner.configure` 统一经 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF` + `tools_cache` 解析包内入口（`python=null` 使用 Agent 自身解释器） |
+| `STP_UNISOC_SCAN_RESULT_SCRIPT` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | 同上——脚本路径由 `Scan-Result-GT` 包 manifest 给出 |
+| `STP_AGENT_UNISOC_LOG_SCAN_PYTHON` | 已移除（ADR-0051 Phase 4b；`agent_env_sync` 与 `backend/.env.example` 同步清除） | 无 | 源键改用 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_LOG_SCAN_SCRIPT` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_SCAN_RESULT_PYTHON` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` |
 
 ---
 
@@ -258,7 +266,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 
 <!-- env-inventory:begin（generated：python tools/dev/env_inventory.py --write） -->
 
-共 **356** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**309** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
+共 **352** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**305** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
 示例文件是**运维模板**（承载需要运维/机型调整的子集）；本表是**代码侧完整清单**。
 门禁：每个读取名必须「登记进示例」或「内部声明」二选一，二者之外即红。
 
@@ -419,8 +427,8 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_ARTIFACT_DIGEST_CACHE` | `` | — | 运行时 | `backend/services/artifact_digest.py:49` |
 | `STP_AUDIT_BACKEND` | `` | — | 运行时 | `backend/scripts/audit_stage_a_env.py:10` |
 | `STP_AUDIT_ENV_FILE` | `-` | — | 运行时 | `backend/scripts/audit_stage_a_env.py:11` |
-| `STP_BACKEND_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:65` |
-| `STP_BACKEND_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:66` |
+| `STP_BACKEND_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:66` |
+| `STP_BACKEND_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/services/dedup_scan.py:67` |
 | `STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF` | `-` | ✅ | 运行时 | `backend/services/dedup/scan_result_gt_merge.py:208` |
 | `STP_BACKEND_URL` | `http://127.0.0.1:8000` | — | 运行时 | `backend/scripts/batch_hot_update.py:1053` |
 | `STP_BARRIER_MAX_WAIT_SECONDS` | `1800` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:284` |
@@ -440,7 +448,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_DEDUP_FIRST_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:82` |
 | `STP_DEDUP_FIRST_PLAN_RUN_IDS` | `` | ✅ | 运行时 | `backend/core/settings/scheduler.py:86` |
 | `STP_DEDUP_LOG_ENCODING` | `utf-8` | — | 运行时 | `backend/main.py:258` |
-| `STP_DEDUP_PLACE` | `SH` | — | 运行时 | `backend/services/dedup_scan.py:83` |
+| `STP_DEDUP_PLACE` | `SH` | — | 运行时 | `backend/services/dedup_scan.py:84` |
 | `STP_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:552` |
 | `STP_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/evidence_uploader.py:284` |
 | `STP_DEDUP_SCAN_TAG` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:567` |
@@ -548,10 +556,6 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_TRUSTED_PROXIES` | `-` | ✅ | 运行时 | `backend/core/limiter.py:57` |
 | `STP_UI_RATE_LIMIT_REQUESTS` | `300` | ✅ | 运行时 | `backend/api/middleware/limiter.py:31` |
 | `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:180` |
-| `STP_UNISOC_LOG_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:70` |
-| `STP_UNISOC_LOG_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:71` |
-| `STP_UNISOC_SCAN_RESULT_PYTHON` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:72` |
-| `STP_UNISOC_SCAN_RESULT_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:73` |
 | `STP_USBNET_GRANT_SIGNING_KEY` | `` | ✅ | 运行时 | `backend/core/settings/network_supply.py:19` |
 | `STP_USBNET_GRANT_TTL_SECONDS` | `900` | ✅ | 运行时 | `backend/core/settings/network_supply.py:20` |
 | `STP_USB_NET_ADB_RECONNECT_TIMEOUT_SECONDS` | `20` | — | 运行时 | `backend/agent/settings.py:392` |
