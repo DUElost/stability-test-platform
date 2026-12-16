@@ -52,7 +52,10 @@ from backend.services.device_return import (
     try_apply_late_confirmed,
     verify_job_results,
 )
-from backend.services.disarm_derive import derive_disarm_results_from_traces
+from backend.services.disarm_derive import (
+    _step_id_to_script,
+    derive_disarm_results_from_traces,
+)
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 
 logger = logging.getLogger(__name__)
@@ -569,6 +572,9 @@ async def complete_agent_job(
     }
     snapshot_output = json.dumps(snapshot, ensure_ascii=False)
     now_ts = datetime.now(timezone.utc)
+    # 与上面的 JobStateMachine.transition 合并到同一次 autoflush，避免两次 UPDATE job_instance。
+    job.ended_at = now_ts
+    job.terminal_payload_digest = payload_digest
     existing_snapshot = (
         await db.execute(
             select(StepTrace).where(
@@ -590,12 +596,9 @@ async def complete_agent_job(
                 error_message=payload.update.get("error_message"),
                 trace_event_id=f"terminal:{job_id}:{payload_digest}",
                 original_ts=now_ts,
-                created_at=datetime.now(timezone.utc),
+                created_at=now_ts,
             )
         )
-
-    job.ended_at = datetime.now(timezone.utc)
-    job.terminal_payload_digest = payload_digest
 
     # Watcher 摘要回填（来自 Agent JobSession.summary.to_complete_payload）
     # 字段契约见 backend/agent/contracts/watcher_contracts.py WatcherSummaryPayload
@@ -605,20 +608,26 @@ async def complete_agent_job(
     # ADR-0061 D4 / #3723 §3.3 U2：解除结果落库（不得写入 status_reason）
     reported = normalize_disarm_results(payload.disarm_results)
     if reported is None or reported:
-        existing_traces = (
-            await db.execute(
-                select(StepTrace)
-                .where(StepTrace.job_id == job_id)
-                .order_by(
-                    StepTrace.original_ts.asc().nulls_last(),
-                    StepTrace.id.asc(),
+        if _step_id_to_script(job.pipeline_def):
+            existing_traces = (
+                await db.execute(
+                    select(StepTrace)
+                    .where(StepTrace.job_id == job_id)
+                    .order_by(
+                        StepTrace.original_ts.asc().nulls_last(),
+                        StepTrace.id.asc(),
+                    )
                 )
-            )
-        ).scalars().all()
-        derived = derive_disarm_results_from_traces(job.pipeline_def, existing_traces)
-        reported = await db.run_sync(lambda sync_db: verify_job_results(
-            sync_db, job, reported or {}, derived, token_valid=True,
-        ))
+            ).scalars().all()
+            derived = derive_disarm_results_from_traces(job.pipeline_def, existing_traces)
+        else:
+            derived = {}
+        if reported:
+            reported = await db.run_sync(lambda sync_db: verify_job_results(
+                sync_db, job, reported, derived, token_valid=True,
+            ))
+        else:
+            reported = derived
     if reported:
         apply_disarm_results(job, reported)
 
