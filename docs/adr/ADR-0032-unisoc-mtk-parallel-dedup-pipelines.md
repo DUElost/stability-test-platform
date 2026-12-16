@@ -80,13 +80,13 @@ PlanRun 活跃期间按 **`device.platform`** 路由；两层 **共享路由键�
 
 | 角色 | MTK | UNISOC |
 |------|-----|--------|
-| Agent 归档采集 | `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | `STP_UNISOC_LOG_SCAN_PYTHON` / `_SCRIPT` |
-| Agent 归档汇总 | `run_dedup_org`（同脚本） | `STP_UNISOC_SCAN_RESULT_PYTHON` / `_SCRIPT` |
+| Agent 归档采集 | `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | ~~`STP_UNISOC_LOG_SCAN_PYTHON` / `STP_UNISOC_LOG_SCAN_SCRIPT`~~（已移除，ADR-0051 Phase 4b 改走 `STP_UNISOC_LOG_SCAN_PACKAGE_REF`） |
+| Agent 归档汇总 | `run_dedup_org`（同脚本） | ~~`STP_UNISOC_SCAN_RESULT_PYTHON` / `STP_UNISOC_SCAN_RESULT_SCRIPT`~~（已移除，ADR-0051 Phase 4b 改走 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF`） |
 | Agent Watcher | 内置于 Agent | **(w1) 内置于 Agent**，**不**另设外置 Watcher 脚本 env 键 |
 | 控制面 merge | `STP_BACKEND_DEDUP_SCAN_*` | Scan-Result-GT 自有 merge 链（D11）；不得使用 `STP_BACKEND_DEDUP_SCAN_*`；输入按 B1 子目录 |
 | fleet `-side` | `STP_DEDUP_SCAN_TAG` | **裁定 A：与 MTK 共用** `STP_DEDUP_SCAN_TAG`（factory/shanghai 逻辑不变） |
 
-hot-update：`STP_AGENT_UNISOC_*` 源键 → Agent 无前缀键；纳入 `AGENT_PATH_ENV_KEYS`；**不得**写入 MTK 键。
+> 历史注释（ADR-0051 Phase 4b）：原 `STP_AGENT_UNISOC_*` / `STP_UNISOC_*` 四组路径源键与代理键及 `AGENT_PATH_ENV_KEYS` 校验已移除，统一走 `STP_AGENT_UNISOC_*_PACKAGE_REF` → `STP_UNISOC_*_PACKAGE_REF` 包面解析。hot-update：`STP_AGENT_UNISOC_*` 源键 → Agent 无前缀键；纳入 `AGENT_PATH_ENV_KEYS`（路径键已移除）；**不得**写入 MTK 键。
 
 **v0.9（R3 条件裁决已达成）**：平台路由修订提案曾将「同一 merge 工具」由断言降级为**待验证假设**并绑定条件裁决——B3 通过则维持，失败则引入 `STP_BACKEND_UNISOC_MERGE_PYTHON` / `_SCRIPT` 由 `run_merge_sync` 按平台解析工具。B3 已于 **v0.8（2026-09-15）执行并通过**（§B3：五项验收实测通过），故**条件达成：D3 维持「同一 merge 工具」**，§B3 验收项作为证据入库，B3 作为下一里程碑门禁的要求同步满足。仍**未**验证的是 `merge/unisoc/` 的**平台侧发布路径**（工具能力已验、控制面 HTTP 全链路未验），见 §Revisit。
 

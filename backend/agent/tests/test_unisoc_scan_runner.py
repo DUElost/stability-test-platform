@@ -245,21 +245,17 @@ class TestScanStartWatermark:
 
 
 class TestPackagePlane:
-    """ADR-0051 Phase 4a：显式传参 > 包面（*PACKAGE_REF）> env 路径键；空键 = 整体 no-op。"""
+    """ADR-0051 Phase 4b：显式传参 > 包面（*PACKAGE_REF）；已移除四项 env 路径回退。"""
 
     def _pkg(self, python, script):
         from backend.agent.tool_cache import PackageTool
 
         return PackageTool(name="X", version="1", python=python, script=script)
 
-    def test_package_plane_replaces_env_keys(self, monkeypatch):
+    def test_package_plane_configures_both_slots(self, monkeypatch):
         import backend.agent.unisoc_scan_runner as mod
 
         mod.UnisocScanRunner._instance = None
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_PYTHON", "/usr/bin/python3")
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_SCRIPT", "/tools/log/scan_log_gt.py")
-        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_PYTHON", "/usr/bin/python3")
-        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_SCRIPT", "/tools/res/scan_result.py")
         calls = []
 
         def fake_resolve(key, env=None):
@@ -274,6 +270,7 @@ class TestPackagePlane:
         assert calls == ["STP_UNISOC_LOG_SCAN_PACKAGE_REF", "STP_UNISOC_SCAN_RESULT_PACKAGE_REF"]
         assert runner._scan_script == "/cache/log/scan_log_gt.py"
         assert runner._result_script == "/cache/res/scan_result.py"
+        assert runner.is_configured()
 
     def test_explicit_params_win_over_package(self, monkeypatch):
         import backend.agent.unisoc_scan_runner as mod
@@ -286,28 +283,29 @@ class TestPackagePlane:
                          result_python="p2", result_script="s2", force=True)
         assert runner._scan_python == "p1" and runner._result_script == "s2"
 
-    def test_no_package_falls_back_to_env(self, monkeypatch):
+    def test_no_package_stays_unconfigured_and_ignores_retired_env_keys(self, monkeypatch):
+        """Phase 4b 撤除路径回退后，即使宿主机残存旧 env 键也不再回退生效。"""
         import backend.agent.unisoc_scan_runner as mod
 
         mod.UnisocScanRunner._instance = None
         monkeypatch.setattr(mod, "resolve_packaged_tool", lambda key, env=None: None)
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_PYTHON", "lp")
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_SCRIPT", "ls")
-        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_PYTHON", "rp")
-        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_SCRIPT", "rs")
+        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_PYTHON", "lp")  # 已移除
+        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_SCRIPT", "ls")  # 已移除
+        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_PYTHON", "rp")  # 已移除
+        monkeypatch.setenv("STP_UNISOC_SCAN_RESULT_SCRIPT", "rs")  # 已移除
         runner = mod.UnisocScanRunner.instance()
         runner.configure(force=True)
-        assert runner._scan_python == "lp" and runner._result_python == "rp" and runner.is_configured()
+        assert runner._scan_python == "" and runner._result_python == "" and not runner.is_configured()
 
-    def test_half_package_none_keeps_env_pair(self, monkeypatch):
-        """result 有包、log 无包：log 保持 env 值——两槽独立。"""
+    def test_half_package_none_keeps_runner_unconfigured(self, monkeypatch):
+        """result 有包、log 无包：log 保持空（无 env 回退），整 runner 保持未配置。"""
         import backend.agent.unisoc_scan_runner as mod
 
         mod.UnisocScanRunner._instance = None
         monkeypatch.setattr(mod, "resolve_packaged_tool",
                             lambda key, env=None: self._pkg("x", "pkg-r") if "RESULT" in key else None)
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_PYTHON", "lp")
-        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_SCRIPT", "ls")
+        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_PYTHON", "lp")  # 已移除
+        monkeypatch.setenv("STP_UNISOC_LOG_SCAN_SCRIPT", "ls")  # 已移除
         runner = mod.UnisocScanRunner.instance()
         runner.configure(force=True)
-        assert runner._scan_python == "lp" and runner._result_python == "x"
+        assert runner._scan_python == "" and runner._result_python == "x" and not runner.is_configured()
