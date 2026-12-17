@@ -37,6 +37,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 import xlrd
 
+from backend.agent.contracts.scan_device_id import normalize_device_id
 from backend.core.artifact_paths import (
     ArtifactPathError,
     coerce_local_artifact_path,
@@ -150,7 +151,7 @@ _VENDOR_PLACEHOLDER_VALUES = frozenset(
     }
 )
 
-_AEE_EXP_ENTRY_RE = re.compile(r"/([^/]+)/aee_exp/([^/]+)(?:/|$)")
+_AEE_EXP_ENTRY_RE = re.compile(r"/([^/]+)/(?:vendor_)?aee_exp/([^/]+)(?:/|$)")
 _EXP_TIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y/%m/%d %H:%M:%S",
@@ -270,6 +271,7 @@ def is_placeholder_org_row(row_fields: Mapping[str, Any]) -> Optional[str]:
 
 def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, str]:
     """从报表 Path 或 DLE 路径提取 ``(serial, event_entry)``；失败返回空串对。"""
+    clean_device_id = normalize_device_id(device_id) or ""
     normalized = str(raw_path or "").replace("\\", "/").strip()
     if normalized:
         match = _AEE_EXP_ENTRY_RE.search(normalized)
@@ -282,14 +284,17 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
         for idx, part in enumerate(parts):
             if part.endswith(".DEC") and idx >= 2:
                 entry = parts[idx - 1].strip()
-                serial = (device_id or parts[idx - 2]).strip()
+                path_serial = parts[idx - 2].strip()
+                if path_serial in ("aee_exp", "vendor_aee_exp"):
+                    path_serial = parts[idx - 3].strip() if idx >= 3 else ""
+                serial = (clean_device_id or path_serial).strip()
                 if serial and entry and not entry.endswith("_temp"):
                     return serial, entry
-        if len(parts) >= 2 and device_id:
+        if len(parts) >= 2 and clean_device_id:
             for part in reversed(parts):
                 if "db." in part and not part.endswith(".DEC") and not part.endswith(".dbg"):
-                    return device_id.strip(), part.strip()
-    return device_id.strip(), ""
+                    return clean_device_id, part.strip()
+    return clean_device_id, ""
 
 
 def _dle_entry_name(dle: DeviceLogEvent) -> str:
@@ -1181,7 +1186,7 @@ def collect_handoff_identity(
                 total_org_rows += 1
                 row_no = idx + 2  # Excel 1-based，表头为第 1 行
                 raw_path = row.get("Path", "")
-                serial_hint = row.get("DeviceId", "").strip()
+                serial_hint = normalize_device_id(row.get("DeviceId", "")) or ""
                 parsed_serial, parsed_entry = extract_serial_and_entry(raw_path, serial_hint)
                 serial = serial_hint or parsed_serial
 
