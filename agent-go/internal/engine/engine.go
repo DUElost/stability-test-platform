@@ -547,6 +547,8 @@ func (m *Manager) runJob(
 		} else {
 			atomicMaxUint64(&trackedSeq, cp.StreamSeq)
 		}
+		// N6: derive canonical EventId from the live fenced ExecutionEpoch whenever
+		// the collector leaves EventId unset (handles JobResumeResponse e1 -> e2 cleanly).
 		if cp.EventId == "" {
 			cp.EventId = fmt.Sprintf("job-%d-e%d-seq-%d", info.JobID, cp.ExecutionEpoch, cp.StreamSeq)
 		}

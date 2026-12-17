@@ -15,9 +15,11 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/adb"
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
@@ -168,16 +170,56 @@ func PlatformTag(p agentv2.DevicePlatform) string {
 	}
 }
 
+// CanonicalPlatformName returns the uppercase platform identifier matching
+// backend/agent/device_platform.py and backend/agent/contracts/occurrence_key.py.
+func CanonicalPlatformName(p agentv2.DevicePlatform) string {
+	switch p {
+	case agentv2.DevicePlatform_DEVICE_PLATFORM_MTK:
+		return "MTK"
+	case agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC:
+		return "UNISOC"
+	case agentv2.DevicePlatform_DEVICE_PLATFORM_OTHER:
+		return "OTHER"
+	default:
+		return "UNKNOWN"
+	}
+}
+
 // ComputeOccurrenceKey computes the deterministic 64-char SHA-256 occurrence identity
-// per ADR-0062 I1 / ADR-0076 D3: uniquely identifies one anomaly directory on one device.
-func ComputeOccurrenceKey(platform agentv2.DevicePlatform, serial, eventDirName string) string {
+// mirroring backend/agent/contracts/occurrence_key.py::compute_occurrence_key byte-for-byte
+// (ADR-0062 §3 / ADR-0076 D3):
+//
+//	sha256("".join(f"{len(part)}:{part}" for part in (platform, serial, db_path, aee_ts, raw_event_type)))
+//
+// Including full db_path (e.g. /data/aee_exp/db.01 vs /data/vendor/aee_exp/db.01),
+// raw device timestamp aee_ts (distinguishing wrapped db.NN slots and reused UNISOC
+// event dirs), and raw_event_type prevents occurrence collisions across long runs.
+// Returns "" if platform, serial, dbPath, or rawTimestamp is empty (fail-open contract).
+func ComputeOccurrenceKey(
+	platform agentv2.DevicePlatform,
+	serial string,
+	dbPath string,
+	rawTimestamp string,
+	rawEventType string,
+) string {
+	plat := CanonicalPlatformName(platform)
+	ser := strings.TrimSpace(serial)
+	dp := strings.TrimSpace(dbPath)
+	ts := strings.TrimSpace(rawTimestamp)
+	if plat == "" || ser == "" || dp == "" || ts == "" {
+		return ""
+	}
+	return computeCanonicalOccurrenceKey(plat, ser, dp, ts, rawEventType)
+}
+
+func computeCanonicalOccurrenceKey(platform, serial, dbPath, rawTimestamp, rawEventType string) string {
 	h := sha256.New()
-	_, _ = io.WriteString(h, "v2|")
-	_, _ = io.WriteString(h, PlatformTag(platform))
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, strings.TrimSpace(serial))
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, strings.TrimSpace(eventDirName))
+	parts := [5]string{platform, serial, dbPath, rawTimestamp, rawEventType}
+	for _, p := range parts {
+		_, _ = io.WriteString(h, strconv.Itoa(utf8.RuneCountInString(p)))
+		_, _ = io.WriteString(h, ":")
+		_, _ = io.WriteString(h, p)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -207,14 +249,15 @@ var (
 		`(?i)(?:^|[^a-z0-9])(swt|fatal ne|fatal je|hwt|kernel \(ke\)|ke|hardware reboot|hw reboot|hang|modem ee|combo ee|ocp reboot|assert|kernel_panic|kernel_crash|watchdog|sysdump|minidump|ramdump)(?:$|[^a-z0-9])`,
 	)
 	singleEventRiskBRe = regexp.MustCompile(
-		`(?i)(?:^|[^a-z0-9])(anr|java|je|native|ne|kernel api dump|system api dump|jank|reboot)(?:$|[^a-z0-9])`,
+		`(?i)(?:^|[^a-z0-9])(anr|java|je|native|ne|kernel api dump|system api dump|jank)(?:$|[^a-z0-9])`,
 	)
 )
 
 // ClassifyRiskLevel maps a single anomaly occurrence's subtype/raw text to ADR-0045
-// RiskLevel (S/A/B), mirroring backend/services/report_service.py::_SINGLE_EVENT_RISK_PATTERNS.
-// Frequency-escalated A-level thresholds (e.g. ANR >= 10, JE >= 3, NE >= 2) are evaluated
-// on aggregated PG counts in Slice 3 control plane.
+// RiskLevel (S/A/B/UNKNOWN), mirroring backend/services/report_service.py::classify_single_event_risk_level.
+// Unknown or unmatched events MUST return RISK_LEVEL_UNKNOWN (NEVER silently folded into B,
+// per ADR-0045 D2/D4). Frequency-escalated A-level thresholds (e.g. ANR >= 10, JE >= 3, NE >= 2)
+// are evaluated on aggregated PG counts in Slice 3 control plane.
 func ClassifyRiskLevel(subtype, rawType, detail string) agentv2.RiskLevel {
 	for _, text := range []string{subtype, rawType, detail} {
 		if strings.TrimSpace(text) == "" {
@@ -232,7 +275,7 @@ func ClassifyRiskLevel(subtype, rawType, detail string) agentv2.RiskLevel {
 			return agentv2.RiskLevel_RISK_LEVEL_B
 		}
 	}
-	return agentv2.RiskLevel_RISK_LEVEL_B
+	return agentv2.RiskLevel_RISK_LEVEL_UNKNOWN
 }
 
 // DeviceMetadata holds the device platform and build version captured at baseline freeze.

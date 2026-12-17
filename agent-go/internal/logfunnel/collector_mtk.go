@@ -42,8 +42,9 @@ func (c CollectorConfig) withDefaults() CollectorConfig {
 // MTKCollector implements the single-reconciler MTK AEE Stage 4B log funnel
 // (ADR-0076 D2/D3): freezes /data/aee_exp/db_history and /data/vendor/aee_exp/db_history
 // BEFORE Stage 3, pulls only post-baseline db.* directories into local HDD spool,
-// parses ZZ_INTERNAL / __exp_main.txt, and emits fenced LogOccurrenceSummary +
-// CollectorHealthReport events.
+// parses ZZ_INTERNAL / __exp_main.txt, computes canonical ADR-0062 §3 occurrence_key
+// (including full db_path + raw aee_ts + raw_event_type), and emits fenced
+// LogOccurrenceSummary + CollectorHealthReport events.
 type MTKCollector struct {
 	dev   DeviceClient
 	spool *SpoolManager
@@ -61,7 +62,7 @@ type MTKCollector struct {
 	pullFailures   map[string]int
 	seq            uint64
 	emittedCount   uint64
-	degraded       bool
+	permanentLoss  bool
 }
 
 // NewMTKCollector constructs a fresh MTK AEE single-reconciler collector for one job.
@@ -117,8 +118,8 @@ func (c *MTKCollector) FreezeBaseline(ctx context.Context, info engine.JobInfo) 
 		}
 	}
 
-	sysLines, sysErr := c.readDBHistory(ctx, info.DeviceSerial, MTKSystemAEERoot+"/db_history", AEETypeSystem)
-	venLines, venErr := c.readDBHistory(ctx, info.DeviceSerial, MTKVendorAEERoot+"/db_history", AEETypeVendor)
+	sysLines, sysErr := readDBHistoryViaShell(ctx, c.dev, info.DeviceSerial, MTKSystemAEERoot+"/db_history", AEETypeSystem)
+	venLines, venErr := readDBHistoryViaShell(ctx, c.dev, info.DeviceSerial, MTKVendorAEERoot+"/db_history", AEETypeVendor)
 
 	if sysErr != nil && venErr != nil {
 		he := pickSevereHealthError(sysErr, venErr)
@@ -138,10 +139,14 @@ func (c *MTKCollector) FreezeBaseline(ctx context.Context, info engine.JobInfo) 
 	c.lastPollOK = nowMs
 	if sysErr != nil || venErr != nil {
 		// One root succeeded while the other failed (e.g. vendor root permission denied):
-		// report degraded health explicitly without blocking the healthy root.
+		// report degraded health explicitly without blocking the healthy root; if the
+		// failure is transient, later clean polls may recover unless it persists through FlushFinal.
 		he := pickSevereHealthError(sysErr, venErr)
 		c.lastHealth = he.CollectorHealthStatus()
-		c.degraded = true
+		if he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED ||
+			he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL {
+			c.permanentLoss = true
+		}
 	} else {
 		c.lastHealth = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	}
@@ -171,7 +176,6 @@ func (c *MTKCollector) Run(
 	healthTicker := time.NewTicker(c.cfg.HealthInterval)
 	defer healthTicker.Stop()
 
-	// Immediate initial poll so early Stage 3 crashes are observed without waiting one full interval.
 	c.pollOnce(ctx, info)
 
 	for {
@@ -229,10 +233,13 @@ func (c *MTKCollector) pollOnce(ctx context.Context, info engine.JobInfo) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, err := c.readDBHistory(ctx, info.DeviceSerial, r.path, r.aeeType)
+		entries, err := readDBHistoryViaShell(ctx, c.dev, info.DeviceSerial, r.path, r.aeeType)
 		if err != nil {
 			he := ClassifyIOError(err, "read_db_history:"+r.path)
-			c.setHealth(he.CollectorHealthStatus(), true)
+			// R4: transient offline/ADB poll errors update live health without
+			// permanently poisoning Complete; recovery on a clean poll + FlushFinal
+			// restores COLLECTOR_HEALTH_OK unless permanentLoss occurred.
+			c.setHealth(he.CollectorHealthStatus(), he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL)
 			c.emitHealth(info, he.CollectorHealthStatus(), he.Error())
 			if firstErr == nil {
 				firstErr = he
@@ -258,8 +265,9 @@ func (c *MTKCollector) pollOnce(ctx context.Context, info engine.JobInfo) error 
 				he := ClassifyIOError(err, "ingest_mtk:"+entry.EventDirName)
 				c.mu.Lock()
 				c.pullFailures[lineKey]++
-				if c.pullFailures[lineKey] >= maxPullAttemptsPerEntry {
-					c.degraded = true
+				if c.pullFailures[lineKey] >= maxPullAttemptsPerEntry ||
+					he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL {
+					c.permanentLoss = true
 				}
 				c.lastHealth = he.CollectorHealthStatus()
 				c.mu.Unlock()
@@ -279,18 +287,38 @@ func (c *MTKCollector) pollOnce(ctx context.Context, info engine.JobInfo) error 
 
 	if anyOK && firstErr == nil {
 		nowMs := c.cfg.Clock().UnixMilli()
+		var recovered bool
 		c.mu.Lock()
 		c.lastPollOK = nowMs
-		if !c.degraded {
+		if !c.permanentLoss && c.lastHealth != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK {
+			if c.lastHealth != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
+				recovered = true
+			}
 			c.lastHealth = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 		}
 		c.mu.Unlock()
+		if recovered {
+			c.emitHealth(info, agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK, "mtk_collector_recovered")
+		}
 	}
 	return firstErr
 }
 
 func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, entry DBHistoryEntry) error {
-	occKey := ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, info.DeviceSerial, entry.EventDirName)
+	// R2: canonical ADR-0062 §3 occurrence_key includes full db_path (distinguishing
+	// /data/aee_exp vs /data/vendor/aee_exp), raw device timestamp aee_ts (distinguishing
+	// db.NN wrap-around), and raw_event_type.
+	occKey := ComputeOccurrenceKey(
+		agentv2.DevicePlatform_DEVICE_PLATFORM_MTK,
+		info.DeviceSerial,
+		entry.DBPath,
+		entry.Timestamp,
+		entry.RawEventType,
+	)
+	if occKey == "" {
+		return fmt.Errorf("logfunnel(mtk): cannot derive canonical occurrence_key for %q", entry.DBPath)
+	}
+
 	c.mu.Lock()
 	_, alreadyEmitted := c.seenOccKeys[occKey]
 	buildVer := c.buildVersion
@@ -335,8 +363,6 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 
 	nowMs := c.cfg.Clock().UnixMilli()
 	if c.spool != nil {
-		// Register in local HDD spool BEFORE emitting LogOccurrenceSummary so any
-		// immediate RepresentativeUploadGrant from control plane hits a ready original.
 		if err := c.spool.Register(SpoolEntry{
 			OccurrenceKey:   occKey,
 			JobID:           info.JobID,
@@ -371,7 +397,6 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 
 	if emitFn != nil {
 		emitFn(&agentv2.LogOccurrenceSummary{
-			EventId:           fmt.Sprintf("job-%d-e%d-seq-%d", info.JobID, info.ExecutionEpoch, seq),
 			PlanRunId:         info.PlanRunID,
 			RootPlanRunId:     info.RootPlanRunID,
 			JobId:             info.JobID,
@@ -394,9 +419,11 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 	return nil
 }
 
-func (c *MTKCollector) readDBHistory(ctx context.Context, serial, historyPath, aeeType string) ([]DBHistoryEntry, error) {
-	cmd := fmt.Sprintf("if [ -e %s ]; then cat %s; else echo '__STP_MISSING__'; fi", historyPath, historyPath)
-	sh, err := c.dev.ShellV2(ctx, serial, cmd, adb.ShellOptions{})
+// readDBHistoryViaShell executes `cat <historyPath>` directly WITHOUT `[ -e ]` pre-checks
+// so parent-directory EACCES surfaces `Permission denied` reliably instead of being masked
+// as missing (#3786 / R3).
+func readDBHistoryViaShell(ctx context.Context, dev DeviceClient, serial, historyPath, aeeType string) ([]DBHistoryEntry, error) {
+	sh, err := dev.ShellV2(ctx, serial, "cat "+historyPath, adb.ShellOptions{})
 	if err != nil {
 		return nil, ClassifyIOError(err, "shell_cat:"+historyPath)
 	}
@@ -404,12 +431,12 @@ func (c *MTKCollector) readDBHistory(ctx context.Context, serial, historyPath, a
 	stderr := strings.TrimSpace(string(sh.Stderr))
 
 	if sh.ExitCode != 0 {
-		combined := stderr + " " + stdout
+		combined := strings.TrimSpace(stderr + " " + stdout)
 		if isPermissionDeniedText(combined) {
 			return nil, &HealthError{
 				Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
 				Detail: historyPath,
-				Err:    errors.New(strings.TrimSpace(combined)),
+				Err:    errors.New(combined),
 			}
 		}
 		if isNotFoundText(combined) {
@@ -418,11 +445,8 @@ func (c *MTKCollector) readDBHistory(ctx context.Context, serial, historyPath, a
 		return nil, &HealthError{
 			Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_ERROR,
 			Detail: historyPath,
-			Err:    fmt.Errorf("exit=%d %s", sh.ExitCode, strings.TrimSpace(combined)),
+			Err:    fmt.Errorf("exit=%d %s", sh.ExitCode, combined),
 		}
-	}
-	if strings.TrimSpace(stdout) == "__STP_MISSING__" {
-		return nil, nil
 	}
 	if isPermissionDeniedText(stderr) {
 		return nil, &HealthError{
@@ -441,11 +465,11 @@ func (c *MTKCollector) readDBHistory(ctx context.Context, serial, historyPath, a
 	return out, nil
 }
 
-func (c *MTKCollector) setHealth(status agentv2.CollectorHealthStatus, degraded bool) {
+func (c *MTKCollector) setHealth(status agentv2.CollectorHealthStatus, permanentLoss bool) {
 	c.mu.Lock()
 	c.lastHealth = status
-	if degraded {
-		c.degraded = true
+	if permanentLoss {
+		c.permanentLoss = true
 	}
 	c.mu.Unlock()
 }
@@ -482,7 +506,7 @@ func (c *MTKCollector) snapshotWatermark(finalPollOK bool) engine.CollectorWater
 	if st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
 		st = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	}
-	complete := finalPollOK && !c.degraded && st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
+	complete := finalPollOK && !c.permanentLoss && st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	return engine.CollectorWatermark{
 		FinalSeq:               c.seq,
 		OccurrenceCount:        c.emittedCount,

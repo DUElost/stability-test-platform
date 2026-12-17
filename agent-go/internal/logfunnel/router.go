@@ -56,8 +56,14 @@ func (r *PlatformRoutingCollector) SetEmitters(
 
 // FreezeBaseline probes device platform/build_version, instantiates the matching
 // single-reconciler delegate, forwards emitters, and freezes the device baseline.
+// N1: only fail-open to MTK when ProbeDeviceMetadata succeeded with empty/unknown
+// platform properties; transport or permission errors are surfaced directly so a
+// UNISOC device is never silently misrouted to MTKCollector on ADB failure.
 func (r *PlatformRoutingCollector) FreezeBaseline(ctx context.Context, info engine.JobInfo) (int64, error) {
-	meta, _ := ProbeDeviceMetadata(ctx, r.cfg.Device, info.DeviceSerial)
+	meta, err := ProbeDeviceMetadata(ctx, r.cfg.Device, info.DeviceSerial)
+	if err != nil {
+		return 0, err
+	}
 
 	var del engine.LogCollector
 	switch meta.Platform {

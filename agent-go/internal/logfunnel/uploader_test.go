@@ -110,6 +110,13 @@ func TestArchiveDirTarZstdDeterministicSkipsSymlinksAndEnforcesMaxBytes(t *testi
 	if _, err := ArchiveDirTarZstd(context.Background(), src, tinyDst, 16); !errors.Is(err, ErrArchiveTooLarge) {
 		t.Fatalf("expected ErrArchiveTooLarge for maxBytes=16, got %v", err)
 	}
+
+	// N2: Empty directory (0 regular files) MUST fail closed with ErrEmptyArchive.
+	emptyDir := t.TempDir()
+	emptyDst := filepath.Join(t.TempDir(), "empty.tar.zst")
+	if _, err := ArchiveDirTarZstd(context.Background(), emptyDir, emptyDst, 1024*1024); !errors.Is(err, ErrEmptyArchive) {
+		t.Fatalf("N2 regression: expected ErrEmptyArchive for 0-file directory, got %v", err)
+	}
 }
 
 func TestRepresentativeUploaderHappyPathAndFailoverReceipts(t *testing.T) {
@@ -117,7 +124,7 @@ func TestRepresentativeUploaderHappyPathAndFailoverReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	occKey := ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, "MTK-01", "db.01.JE")
+	occKey := ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, "MTK-01", "/data/aee_exp/db.01.JE", "2026-12-17 10:00:01", "Java (JE)")
 	occDir, err := spool.OccurrenceDir(9001, occKey)
 	if err != nil {
 		t.Fatal(err)

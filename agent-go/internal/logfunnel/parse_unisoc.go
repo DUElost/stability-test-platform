@@ -2,6 +2,7 @@ package logfunnel
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +20,48 @@ const (
 	// UniviewInfoLegacyFilename is the legacy fallback metadata file name.
 	UniviewInfoLegacyFilename = "unievent_info.json"
 )
+
+// UnisocDirParseState distinguishes write-in-progress / truncated metadata files
+// from deterministic normalboot-only directories and genuinely reportable anomalies.
+type UnisocDirParseState int
+
+const (
+	// UnisocParseIncomplete indicates unievent_info is missing, empty, truncated,
+	// or contains only header/meta lines with no occurrence lines flushed yet.
+	// Callers MUST NOT permanently mark this directory as processed without retrying.
+	UnisocParseIncomplete UnisocDirParseState = iota
+
+	// UnisocParseNormalbootOnly indicates unievent_info was parsed cleanly and ALL
+	// C-class occurrence lines were normal reboots (#2083). Safe to skip for the
+	// current remote content signature, while still re-checking if the file later grows.
+	UnisocParseNormalbootOnly
+
+	// UnisocParseReportable indicates at least one reportable non-normalboot
+	// occurrence line was extracted.
+	UnisocParseReportable
+)
+
+// UnisocEventMetadata holds one parsed reportable UNISOC uniview occurrence.
+type UnisocEventMetadata struct {
+	Reportable      bool
+	EventSubtype    string
+	RawEventType    string
+	PackageName     string
+	RebootReason    string
+	EventName       string
+	SummaryExcerpt  string
+	RawTimestamp    string
+	OccurredAtMs    int64
+	SoftwareVersion string
+}
+
+// UnisocDirParseResult contains the tri-state parse outcome and all reportable
+// occurrences extracted from a UNISOC uniview directory's unievent_info JSONL.
+type UnisocDirParseResult struct {
+	State           UnisocDirParseState
+	Occurrences     []UnisocEventMetadata
+	SoftwareVersion string
+}
 
 var (
 	univiewGenericRebootReasons = map[string]struct{}{
@@ -52,40 +95,56 @@ var (
 	univiewOccKeys       = []string{"kick_datetime", "event_time", "timestamp", "reboot_reason"}
 )
 
-// UnisocEventMetadata holds the folded, normalboot-filtered UNISOC uniview event metadata.
-type UnisocEventMetadata struct {
-	Reportable      bool
-	EventSubtype    string
-	PackageName     string
-	RebootReason    string
-	EventName       string
-	SummaryExcerpt  string
-	OccurredAtMs    int64
-	SoftwareVersion string
-}
-
-// ParseUnisocEventDir reads unievent_info (falling back to unievent_info.json)
-// and enforces #2083: only C-class occurrence lines count as reportable events,
-// and normalboot-only Reboot directories are dropped (Reportable=false).
-func ParseUnisocEventDir(eventDir, dirName string) UnisocEventMetadata {
+// ParseUnisocEventDirOccurrences reads unievent_info (falling back to unievent_info.json)
+// and returns the tri-state parse result with ALL reportable non-normalboot C-class
+// occurrences in file order (supporting #2010 reused UNISOC directories and write-in-progress
+// race detection).
+func ParseUnisocEventDirOccurrences(eventDir, dirName string) UnisocDirParseResult {
 	infoPath := filepath.Join(eventDir, UniviewInfoFilename)
 	raw, err := os.ReadFile(infoPath)
 	if err != nil {
 		raw, err = os.ReadFile(filepath.Join(eventDir, UniviewInfoLegacyFilename))
 		if err != nil {
-			return UnisocEventMetadata{Reportable: false}
+			return UnisocDirParseResult{State: UnisocParseIncomplete}
 		}
 	}
-	return FoldUnieventInfo(string(raw), dirName)
+	return ParseUnieventInfoText(string(raw), dirName)
 }
 
-// FoldUnieventInfo mirrors backend/agent/contracts/uniview_info.py::fold_unievent_info.
+// ParseUnisocEventDir parses a single directory and returns its latest reportable occurrence.
+func ParseUnisocEventDir(eventDir, dirName string) UnisocEventMetadata {
+	res := ParseUnisocEventDirOccurrences(eventDir, dirName)
+	if res.State != UnisocParseReportable || len(res.Occurrences) == 0 {
+		return UnisocEventMetadata{Reportable: false}
+	}
+	return res.Occurrences[len(res.Occurrences)-1]
+}
+
+// FoldUnieventInfo mirrors backend/agent/contracts/uniview_info.py::fold_unievent_info,
+// returning the latest reportable occurrence (or Reportable=false if none).
 func FoldUnieventInfo(text, dirName string) UnisocEventMetadata {
+	res := ParseUnieventInfoText(text, dirName)
+	if res.State != UnisocParseReportable || len(res.Occurrences) == 0 {
+		return UnisocEventMetadata{Reportable: false}
+	}
+	return res.Occurrences[len(res.Occurrences)-1]
+}
+
+// ParseUnieventInfoText parses raw unievent_info JSONL text into a tri-state result
+// preserving every reportable C-class occurrence in order (#2010 / #2083).
+func ParseUnieventInfoText(text, dirName string) UnisocDirParseResult {
+	if strings.TrimSpace(text) == "" {
+		return UnisocDirParseResult{State: UnisocParseIncomplete}
+	}
+
 	meta := make(map[string]any, 4)
 	var swVersion string
-	var occurrences []map[string]any
+	var reportableObjs []map[string]any
+	var parsedObjects int
+	var normalbootCount int
 
 	absorb := func(obj map[string]any) {
+		parsedObjects++
 		if sw := cleanAnyString(obj["software_version"]); sw != "" && swVersion == "" {
 			swVersion = sw
 		}
@@ -105,9 +164,10 @@ func FoldUnieventInfo(text, dirName string) UnisocEventMetadata {
 			return
 		}
 		if isNormalRebootEvent(obj) {
+			normalbootCount++
 			return
 		}
-		occurrences = append(occurrences, obj)
+		reportableObjs = append(reportableObjs, obj)
 	}
 
 	for _, rawLine := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
@@ -120,35 +180,62 @@ func FoldUnieventInfo(text, dirName string) UnisocEventMetadata {
 		}
 	}
 
-	if len(occurrences) == 0 {
+	if len(reportableObjs) == 0 && normalbootCount == 0 {
 		if whole, ok := parseUniviewJSONObject(strings.TrimSpace(text)); ok {
 			absorb(whole)
 		}
 	}
 
-	if len(occurrences) == 0 {
-		return UnisocEventMetadata{Reportable: false}
+	if parsedObjects == 0 {
+		return UnisocDirParseResult{State: UnisocParseIncomplete}
 	}
-
-	folded := make(map[string]any, len(meta)+len(occurrences[len(occurrences)-1]))
-	for k, v := range meta {
-		folded[k] = v
-	}
-	for k, v := range occurrences[len(occurrences)-1] {
-		if !isEmptyValue(v) {
-			folded[k] = v
+	if len(reportableObjs) == 0 {
+		if normalbootCount > 0 {
+			return UnisocDirParseResult{
+				State:           UnisocParseNormalbootOnly,
+				SoftwareVersion: swVersion,
+			}
+		}
+		// Only device-header (A) or event-meta (B) lines parsed so far; C-class
+		// occurrence lines may still be flushing -> treat as incomplete for retry.
+		return UnisocDirParseResult{
+			State:           UnisocParseIncomplete,
+			SoftwareVersion: swVersion,
 		}
 	}
 
+	occs := make([]UnisocEventMetadata, 0, len(reportableObjs))
+	for idx, occObj := range reportableObjs {
+		folded := make(map[string]any, len(meta)+len(occObj))
+		for k, v := range meta {
+			folded[k] = v
+		}
+		for k, v := range occObj {
+			if !isEmptyValue(v) {
+				folded[k] = v
+			}
+		}
+		occs = append(occs, buildUnisocOccurrenceMetadata(folded, dirName, swVersion, idx+1))
+	}
+
+	return UnisocDirParseResult{
+		State:           UnisocParseReportable,
+		Occurrences:     occs,
+		SoftwareVersion: swVersion,
+	}
+}
+
+func buildUnisocOccurrenceMetadata(folded map[string]any, dirName, swVersion string, ordinal int) UnisocEventMetadata {
 	eventName := cleanAnyString(folded["event_name"])
 	rebootReason := cleanAnyString(folded["reboot_reason"])
+	dirPrefix := eventTypePrefixFromDir(dirName)
 	rawSubtype := eventName
 	if rawSubtype == "" {
-		rawSubtype = eventTypePrefixFromDir(dirName)
+		rawSubtype = dirPrefix
 	}
 	subtype := NormalizeUniviewSubtype(rawSubtype, dirName)
 	if subtype == "" {
-		subtype = eventTypePrefixFromDir(dirName)
+		subtype = dirPrefix
 	}
 
 	pkg := firstNonEmptyString(
@@ -170,6 +257,14 @@ func FoldUnieventInfo(text, dirName string) UnisocEventMetadata {
 		}
 	}
 
+	rawTS := firstNonEmptyString(
+		cleanAnyString(folded["kick_datetime"]),
+		cleanAnyString(folded["event_time"]),
+		cleanAnyString(folded["timestamp"]),
+	)
+	if rawTS == "" {
+		rawTS = fmt.Sprintf("occ#%d", ordinal)
+	}
 	occurredMs := parseUniviewEventTimeMs(folded["event_time"])
 
 	var excerptParts []string
@@ -192,10 +287,12 @@ func FoldUnieventInfo(text, dirName string) UnisocEventMetadata {
 	return UnisocEventMetadata{
 		Reportable:      true,
 		EventSubtype:    subtype,
+		RawEventType:    firstNonEmptyString(eventName, dirPrefix),
 		PackageName:     pkg,
 		RebootReason:    rebootReason,
 		EventName:       eventName,
 		SummaryExcerpt:  truncateSummary(strings.Join(excerptParts, " | "), maxSummaryExcerptLen),
+		RawTimestamp:    rawTS,
 		OccurredAtMs:    occurredMs,
 		SoftwareVersion: swVersion,
 	}
@@ -255,7 +352,6 @@ func parseUniviewJSONObject(raw string) (map[string]any, bool) {
 		}
 		obj[key] = val
 	}
-	// Consume closing '}'
 	endTok, err := dec.Token()
 	if err != nil {
 		return nil, false
@@ -263,7 +359,6 @@ func parseUniviewJSONObject(raw string) (map[string]any, bool) {
 	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
 		return nil, false
 	}
-	// Reject trailing garbage inside single-object parse
 	if extra, err := dec.Token(); err != io.EOF || extra != nil {
 		return nil, false
 	}

@@ -870,7 +870,7 @@ func TestDaemonHandlesRepresentativeUploadGrantEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSpool: %v", err)
 	}
-	occKey := logfunnel.ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, "MTK-E2E-01", "db.01.JE")
+	occKey := logfunnel.ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, "MTK-E2E-01", "/data/aee_exp/db.01.JE", "2026-12-17 10:00:01", "Java (JE)")
 	occDir, err := preSpool.OccurrenceDir(4201, occKey)
 	if err != nil {
 		t.Fatal(err)

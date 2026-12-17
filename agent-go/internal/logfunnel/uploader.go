@@ -25,6 +25,10 @@ import (
 // exceeds the grant's max_bytes ceiling.
 var ErrArchiveTooLarge = errors.New("logfunnel: representative archive exceeds max_bytes limit")
 
+// ErrEmptyArchive indicates the spooled event directory contains zero regular files
+// and cannot produce a valid representative archive (N2).
+var ErrEmptyArchive = errors.New("logfunnel: source directory contains no regular files")
+
 // ArchiveResult summarizes a deterministic pure-Go tar+zstd archive.
 type ArchiveResult struct {
 	SHA256Hex    string
@@ -82,6 +86,9 @@ func ArchiveDirTarZstd(ctx context.Context, srcDir, dstPath string, maxBytes uin
 	})
 	if walkErr != nil {
 		return ArchiveResult{}, walkErr
+	}
+	if len(relPaths) == 0 {
+		return ArchiveResult{}, fmt.Errorf("%w: %q", ErrEmptyArchive, absSrc)
 	}
 	sort.Strings(relPaths)
 

@@ -1,11 +1,17 @@
 package logfunnel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -16,41 +22,59 @@ import (
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 )
 
+const (
+	// maxIncompleteDirRetries bounds retries when a UNISOC directory exists on device
+	// with missing/empty/header-only unievent_info (write-in-progress guard, R1).
+	maxIncompleteDirRetries = 5
+
+	// maxBaselineInfoBytes caps lightweight unievent_info reads during FreezeBaseline.
+	maxBaselineInfoBytes = 4 * 1024 * 1024
+)
+
 // UNISOCCollector implements the single-reconciler UNISOC uniview Stage 4B log funnel
-// (ADR-0076 D2/D3, ADR-0032 D8): monitors ONLY /data/ylog/uniview_exception, freezes
-// baseline directories BEFORE Stage 3, pulls post-baseline event directories into
-// local HDD spool, parses unievent_info JSONL with #2083 normalboot filtering, and
-// emits fenced LogOccurrenceSummary + CollectorHealthReport events.
+// (ADR-0076 D2/D3, ADR-0032 D8, ADR-0062 D2.5):
+//   - monitors ONLY /data/ylog/uniview_exception
+//   - tracks per-directory remote content signatures (size+mtime/hash of unievent_info)
+//     so reused {Type}.{event_id} directories (#2010) appending new crashes post-baseline
+//     are reliably detected without re-pulling unchanged historical directories
+//   - handles write-in-progress races (missing/empty unievent_info is retried, NEVER
+//     permanently black-holed)
+//   - enforces #2083 normalboot filtering and ADR-0062 §3 canonical occurrence_key
+//   - separates transient device-offline jitter from permanent data loss (R4)
 type UNISOCCollector struct {
 	dev   DeviceClient
 	spool *SpoolManager
 	cfg   CollectorConfig
 
-	mu             sync.Mutex
-	emitHealthFn   func(*agentv2.CollectorHealthReport)
-	emitOccFn      func(*agentv2.LogOccurrenceSummary)
-	buildVersion   string
-	baselineFrozen int64
-	lastPollOK     int64
-	lastHealth     agentv2.CollectorHealthStatus
-	seenDirs       map[string]struct{}
-	seenOccKeys    map[string]struct{}
-	pullFailures   map[string]int
-	seq            uint64
-	emittedCount   uint64
-	degraded       bool
+	mu                 sync.Mutex
+	emitHealthFn       func(*agentv2.CollectorHealthReport)
+	emitOccFn          func(*agentv2.LogOccurrenceSummary)
+	buildVersion       string
+	baselineFrozen     int64
+	lastPollOK         int64
+	lastHealth         agentv2.CollectorHealthStatus
+	dirProcessedSig    map[string]string
+	baselineOccKeys    map[string]struct{}
+	seenOccKeys        map[string]struct{}
+	pullFailures       map[string]int
+	incompleteAttempts map[string]int
+	seq                uint64
+	emittedCount       uint64
+	permanentLoss      bool
 }
 
 // NewUNISOCCollector constructs a fresh UNISOC uniview single-reconciler collector.
 func NewUNISOCCollector(dev DeviceClient, spool *SpoolManager, cfg CollectorConfig) *UNISOCCollector {
 	return &UNISOCCollector{
-		dev:          dev,
-		spool:        spool,
-		cfg:          cfg.withDefaults(),
-		lastHealth:   agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED,
-		seenDirs:     make(map[string]struct{}),
-		seenOccKeys:  make(map[string]struct{}),
-		pullFailures: make(map[string]int),
+		dev:                dev,
+		spool:              spool,
+		cfg:                cfg.withDefaults(),
+		lastHealth:         agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED,
+		dirProcessedSig:    make(map[string]string),
+		baselineOccKeys:    make(map[string]struct{}),
+		seenOccKeys:        make(map[string]struct{}),
+		pullFailures:       make(map[string]int),
+		incompleteAttempts: make(map[string]int),
 	}
 }
 
@@ -73,7 +97,10 @@ func (c *UNISOCCollector) SetBuildVersion(build string) {
 }
 
 // FreezeBaseline snapshots existing directories under /data/ylog/uniview_exception
-// strictly AFTER Stage 2 and BEFORE Stage 3 so pre-test anomalies are excluded.
+// strictly AFTER Stage 2 and BEFORE Stage 3: records each baseline directory's
+// remote unievent_info content signature and existing occurrence_keys (reading ONLY
+// the lightweight metadata file, never pulling historical dumps) so unchanged old
+// events are excluded while later appends to reused directories (#2010) ARE captured.
 func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInfo) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -100,17 +127,63 @@ func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInf
 		return 0, he
 	}
 
+	baseSigs := make(map[string]string, len(dirs))
+	baseKeys := make(map[string]struct{})
+	for _, dirName := range dirs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		sig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
+		if statErr != nil {
+			if engine.HealthStatusFromError(statErr) == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+				he := ClassifyIOError(statErr, "unisoc_baseline_stat:"+dirName)
+				c.setHealth(he.CollectorHealthStatus(), true)
+				return 0, he
+			}
+			continue
+		}
+		if !exists {
+			// Directory exists without unievent_info yet: do NOT mark processed so
+			// post-baseline writes into it are not missed.
+			continue
+		}
+		text, pullErr := c.pullUniviewInfoText(ctx, info.DeviceSerial, dirName)
+		if pullErr == nil {
+			res := ParseUnieventInfoText(text, dirName)
+			remoteDir := path.Join(UnisocUniviewRoot, dirName)
+			for _, occ := range res.Occurrences {
+				if key := ComputeOccurrenceKey(
+					agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC,
+					info.DeviceSerial,
+					remoteDir,
+					occ.RawTimestamp,
+					occ.RawEventType,
+				); key != "" {
+					baseKeys[key] = struct{}{}
+				}
+			}
+			// Include content digest in baseline signature so even same-size same-mtime
+			// updates inside reused directories are detected cleanly.
+			sum := sha256.Sum256([]byte(text))
+			sig = sig + "|h=" + hex.EncodeToString(sum[:8])
+		}
+		baseSigs[dirName] = sig
+	}
+
 	nowMs := c.cfg.Clock().UnixMilli()
 	c.mu.Lock()
-	for _, d := range dirs {
-		c.seenDirs[d] = struct{}{}
+	for d, s := range baseSigs {
+		c.dirProcessedSig[d] = s
+	}
+	for k := range baseKeys {
+		c.baselineOccKeys[k] = struct{}{}
 	}
 	c.baselineFrozen = nowMs
 	c.lastPollOK = nowMs
 	c.lastHealth = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	c.mu.Unlock()
 
-	c.emitHealth(info, agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK, fmt.Sprintf("unisoc_baseline_frozen:%d_dirs", len(dirs)))
+	c.emitHealth(info, agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK, fmt.Sprintf("unisoc_baseline_frozen:%d_dirs,%d_occs", len(dirs), len(baseKeys)))
 	return nowMs, nil
 }
 
@@ -171,7 +244,9 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 	dirs, err := c.listUniviewDirs(ctx, info.DeviceSerial)
 	if err != nil {
 		he := ClassifyIOError(err, "unisoc_list:"+UnisocUniviewRoot)
-		c.setHealth(he.CollectorHealthStatus(), true)
+		// R4: transient list/offline error does NOT set permanentLoss; subsequent
+		// healthy poll + clean FlushFinal recovers health and watermark.
+		c.setHealth(he.CollectorHealthStatus(), he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL)
 		c.emitHealth(info, he.CollectorHealthStatus(), he.Error())
 		return he
 	}
@@ -181,20 +256,46 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c.mu.Lock()
-		_, seen := c.seenDirs[dirName]
-		fails := c.pullFailures[dirName]
-		c.mu.Unlock()
-		if seen || fails >= maxPullAttemptsPerEntry {
+
+		remoteSig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
+		if statErr != nil {
+			he := ClassifyIOError(statErr, "unisoc_stat:"+dirName)
+			c.setHealth(he.CollectorHealthStatus(), false)
+			c.emitHealth(info, he.CollectorHealthStatus(), he.Error())
+			if firstErr == nil {
+				firstErr = he
+			}
+			continue
+		}
+		if !exists {
+			// R1 write-in-progress race: directory created before unievent_info is flushed.
+			// Never record in dirProcessedSig so the next poll picks up the finished file.
 			continue
 		}
 
-		if err := c.ingestDir(ctx, info, dirName); err != nil {
-			he := ClassifyIOError(err, "ingest_unisoc:"+dirName)
+		c.mu.Lock()
+		prevSig := c.dirProcessedSig[dirName]
+		fails := c.pullFailures[dirName+"|"+remoteSig]
+		c.mu.Unlock()
+
+		// Fast path: if remote size+mtime matches the prefix of prevSig, check whether
+		// we already processed this exact revision.
+		if prevSig != "" && (prevSig == remoteSig || strings.HasPrefix(prevSig, remoteSig+"|h=")) {
+			continue
+		}
+		if fails >= maxPullAttemptsPerEntry {
+			continue
+		}
+
+		finalSig, markDone, ingestErr := c.ingestDir(ctx, info, dirName, remoteSig)
+		if ingestErr != nil {
+			he := ClassifyIOError(ingestErr, "ingest_unisoc:"+dirName)
+			failKey := dirName + "|" + remoteSig
 			c.mu.Lock()
-			c.pullFailures[dirName]++
-			if c.pullFailures[dirName] >= maxPullAttemptsPerEntry {
-				c.degraded = true
+			c.pullFailures[failKey]++
+			exhausted := c.pullFailures[failKey] >= maxPullAttemptsPerEntry
+			if exhausted || he.Status == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL {
+				c.permanentLoss = true
 			}
 			c.lastHealth = he.CollectorHealthStatus()
 			c.mu.Unlock()
@@ -206,131 +307,333 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 		}
 
 		c.mu.Lock()
-		c.seenDirs[dirName] = struct{}{}
-		delete(c.pullFailures, dirName)
+		delete(c.pullFailures, dirName+"|"+remoteSig)
+		if markDone {
+			c.dirProcessedSig[dirName] = finalSig
+			delete(c.incompleteAttempts, dirName+"|"+remoteSig)
+		}
 		c.mu.Unlock()
 	}
 
 	if firstErr == nil {
 		nowMs := c.cfg.Clock().UnixMilli()
+		var recovered bool
 		c.mu.Lock()
 		c.lastPollOK = nowMs
-		if !c.degraded {
+		if !c.permanentLoss && c.lastHealth != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK {
+			if c.lastHealth != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
+				recovered = true
+			}
 			c.lastHealth = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 		}
 		c.mu.Unlock()
+		if recovered {
+			c.emitHealth(info, agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK, "unisoc_collector_recovered")
+		}
 	}
 	return firstErr
 }
 
-func (c *UNISOCCollector) ingestDir(ctx context.Context, info engine.JobInfo, dirName string) error {
-	occKey := ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC, info.DeviceSerial, dirName)
-	c.mu.Lock()
-	_, alreadyEmitted := c.seenOccKeys[occKey]
-	buildVer := c.buildVersion
-	c.mu.Unlock()
-	if alreadyEmitted {
-		return nil
-	}
-
-	var localDir string
-	isTemp := false
+// ingestDir pulls dirName into an isolated staging directory, parses ALL reportable
+// occurrences, emits unseen post-baseline occurrences with unique canonical occurrence_keys,
+// and returns (effectiveSig, markProcessed, err).
+func (c *UNISOCCollector) ingestDir(
+	ctx context.Context,
+	info engine.JobInfo,
+	dirName string,
+	remoteSig string,
+) (string, bool, error) {
+	stagingParent := ""
 	if c.spool != nil {
-		dir, err := c.spool.OccurrenceDir(info.JobID, occKey)
-		if err != nil {
-			return err
-		}
-		localDir = dir
-	} else {
-		tmp, err := os.MkdirTemp("", "stp-unisoc-event-*")
-		if err != nil {
-			return ClassifyIOError(err, "mktemp_unisoc_event")
-		}
-		localDir = tmp
-		isTemp = true
-		defer os.RemoveAll(tmp)
+		stagingParent = c.spool.Root()
 	}
+	tmpDir, err := os.MkdirTemp(stagingParent, ".unisoc-pull-*")
+	if err != nil {
+		return "", false, ClassifyIOError(err, "mktemp_unisoc_pull")
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 
 	remotePath := path.Join(UnisocUniviewRoot, dirName)
-	if _, err := PullRemoteDir(ctx, c.dev, info.DeviceSerial, remotePath, localDir, c.cfg.PullLimits); err != nil {
-		return err
+	if _, err := PullRemoteDir(ctx, c.dev, info.DeviceSerial, remotePath, tmpDir, c.cfg.PullLimits); err != nil {
+		return "", false, err
 	}
 
-	meta := ParseUnisocEventDir(localDir, dirName)
-	if !meta.Reportable {
-		// #2083 invariant: normalboot-only or metadata-only uniview dirs are NOT reportable
-		// anomalies. Discard their temporary local dir without emitting or indexing.
-		if !isTemp {
-			_ = os.RemoveAll(localDir)
+	// Compute content hash of pulled unievent_info for accurate revision signature.
+	effectiveSig := remoteSig
+	if rawInfo, rErr := readLocalUniviewInfo(tmpDir); rErr == nil {
+		sum := sha256.Sum256(rawInfo)
+		effectiveSig = remoteSig + "|h=" + hex.EncodeToString(sum[:8])
+	}
+
+	parseRes := ParseUnisocEventDirOccurrences(tmpDir, dirName)
+	switch parseRes.State {
+	case UnisocParseIncomplete:
+		// R1 write-in-progress guard: do NOT permanently drop while file may still be flushing.
+		// After maxIncompleteDirRetries on the exact same signature, cache effectiveSig so we
+		// stop re-pulling an orphan empty dir, while still detecting any future growth!
+		attemptKey := dirName + "|" + remoteSig
+		c.mu.Lock()
+		c.incompleteAttempts[attemptKey]++
+		attempts := c.incompleteAttempts[attemptKey]
+		c.mu.Unlock()
+		if attempts >= maxIncompleteDirRetries {
+			return effectiveSig, true, nil
 		}
-		return nil
+		return "", false, nil
+
+	case UnisocParseNormalbootOnly:
+		// #2083 invariant: normalboot-only dir is NOT a reportable anomaly.
+		// Record effectiveSig so unchanged dir isn't re-pulled, while any later
+		// crash appended to this dir will change remoteSig and be picked up.
+		return effectiveSig, true, nil
 	}
 
-	if buildVer == "" && meta.SoftwareVersion != "" && !strings.EqualFold(meta.SoftwareVersion, "unknown") {
-		buildVer = meta.SoftwareVersion
+	c.mu.Lock()
+	buildVer := c.buildVersion
+	c.mu.Unlock()
+	if buildVer == "" && parseRes.SoftwareVersion != "" && !strings.EqualFold(parseRes.SoftwareVersion, "unknown") {
+		buildVer = parseRes.SoftwareVersion
+	}
+
+	type pendingOcc struct {
+		meta   UnisocEventMetadata
+		occKey string
+	}
+	var toEmit []pendingOcc
+	c.mu.Lock()
+	for _, occ := range parseRes.Occurrences {
+		occKey := ComputeOccurrenceKey(
+			agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC,
+			info.DeviceSerial,
+			remotePath,
+			occ.RawTimestamp,
+			occ.RawEventType,
+		)
+		if occKey == "" {
+			continue
+		}
+		if _, inBase := c.baselineOccKeys[occKey]; inBase {
+			continue
+		}
+		if _, inSeen := c.seenOccKeys[occKey]; inSeen {
+			continue
+		}
+		toEmit = append(toEmit, pendingOcc{meta: occ, occKey: occKey})
+	}
+	c.mu.Unlock()
+
+	if len(toEmit) == 0 {
+		return effectiveSig, true, nil
 	}
 
 	nowMs := c.cfg.Clock().UnixMilli()
-	occurredAtMs := meta.OccurredAtMs
-	if occurredAtMs <= 0 {
-		occurredAtMs = nowMs
-	}
+	for i, item := range toEmit {
+		var targetDir string
+		if c.spool != nil {
+			dir, err := c.spool.OccurrenceDir(info.JobID, item.occKey)
+			if err != nil {
+				return "", false, err
+			}
+			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+				return "", false, ClassifyIOError(err, "mkdir_unisoc_spool_parent")
+			}
+			if len(toEmit) == 1 && i == 0 {
+				if err := replaceDirAtomically(tmpDir, dir); err != nil {
+					return "", false, err
+				}
+				cleanupTmp = false
+			} else {
+				if err := copyDirContents(tmpDir, dir); err != nil {
+					return "", false, err
+				}
+			}
+			targetDir = dir
+			if err := c.spool.Register(SpoolEntry{
+				OccurrenceKey:   item.occKey,
+				JobID:           info.JobID,
+				PlanRunID:       info.PlanRunID,
+				RootPlanRunID:   info.RootPlanRunID,
+				HostID:          info.HostID,
+				DeviceSerial:    info.DeviceSerial,
+				Platform:        PlatformTag(agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC),
+				BuildVersion:    buildVer,
+				EventDirName:    dirName,
+				LocalDir:        targetDir,
+				CreatedAtUnixMs: nowMs,
+			}); err != nil {
+				return "", false, err
+			}
+		}
 
-	if c.spool != nil {
-		if err := c.spool.Register(SpoolEntry{
-			OccurrenceKey:   occKey,
-			JobID:           info.JobID,
-			PlanRunID:       info.PlanRunID,
-			RootPlanRunID:   info.RootPlanRunID,
-			HostID:          info.HostID,
-			DeviceSerial:    info.DeviceSerial,
-			Platform:        PlatformTag(agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC),
-			BuildVersion:    buildVer,
-			EventDirName:    dirName,
-			LocalDir:        localDir,
-			CreatedAtUnixMs: nowMs,
-		}); err != nil {
-			return err
+		c.mu.Lock()
+		c.seenOccKeys[item.occKey] = struct{}{}
+		c.seq++
+		seq := c.seq
+		c.emittedCount++
+		health := c.lastHealth
+		if health == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
+			health = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
+		}
+		emitFn := c.emitOccFn
+		c.mu.Unlock()
+
+		occurredAtMs := item.meta.OccurredAtMs
+		if occurredAtMs <= 0 {
+			occurredAtMs = nowMs
+		}
+		sig := BuildIssueSignature(agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC, item.meta.EventSubtype, item.meta.PackageName, item.meta.RebootReason)
+		risk := ClassifyRiskLevel(item.meta.EventSubtype, item.meta.EventName, item.meta.RebootReason+" "+item.meta.SummaryExcerpt)
+
+		if emitFn != nil {
+			emitFn(&agentv2.LogOccurrenceSummary{
+				PlanRunId:         info.PlanRunID,
+				RootPlanRunId:     info.RootPlanRunID,
+				JobId:             info.JobID,
+				HostId:            info.HostID,
+				DeviceSerial:      info.DeviceSerial,
+				Platform:          agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC,
+				BuildVersion:      buildVer,
+				OccurrenceKey:     item.occKey,
+				IssueSignature:    sig,
+				RiskLevel:         risk,
+				EventDirName:      dirName,
+				SummaryExcerpt:    item.meta.SummaryExcerpt,
+				OccurredAtUnixMs:  occurredAtMs,
+				CollectorHealth:   health,
+				ExecutionEpoch:    info.ExecutionEpoch,
+				LeaseFencingToken: info.LeaseFencingToken,
+				StreamSeq:         seq,
+			})
 		}
 	}
 
-	c.mu.Lock()
-	c.seenOccKeys[occKey] = struct{}{}
-	c.seq++
-	seq := c.seq
-	c.emittedCount++
-	health := c.lastHealth
-	if health == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
-		health = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
-	}
-	emitFn := c.emitOccFn
-	c.mu.Unlock()
+	return effectiveSig, true, nil
+}
 
-	sig := BuildIssueSignature(agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC, meta.EventSubtype, meta.PackageName, meta.RebootReason)
-	risk := ClassifyRiskLevel(meta.EventSubtype, meta.EventName, meta.RebootReason+" "+meta.SummaryExcerpt)
-
-	if emitFn != nil {
-		emitFn(&agentv2.LogOccurrenceSummary{
-			EventId:           fmt.Sprintf("job-%d-e%d-seq-%d", info.JobID, info.ExecutionEpoch, seq),
-			PlanRunId:         info.PlanRunID,
-			RootPlanRunId:     info.RootPlanRunID,
-			JobId:             info.JobID,
-			HostId:            info.HostID,
-			DeviceSerial:      info.DeviceSerial,
-			Platform:          agentv2.DevicePlatform_DEVICE_PLATFORM_UNISOC,
-			BuildVersion:      buildVer,
-			OccurrenceKey:     occKey,
-			IssueSignature:    sig,
-			RiskLevel:         risk,
-			EventDirName:      dirName,
-			SummaryExcerpt:    meta.SummaryExcerpt,
-			OccurredAtUnixMs:  occurredAtMs,
-			CollectorHealth:   health,
-			ExecutionEpoch:    info.ExecutionEpoch,
-			LeaseFencingToken: info.LeaseFencingToken,
-			StreamSeq:         seq,
-		})
+func (c *UNISOCCollector) probeUniviewInfoSig(ctx context.Context, serial, dirName string) (string, bool, error) {
+	for _, fname := range []string{UniviewInfoFilename, UniviewInfoLegacyFilename} {
+		remoteInfo := path.Join(UnisocUniviewRoot, dirName, fname)
+		st, err := c.dev.Stat64(ctx, serial, remoteInfo)
+		if err == nil {
+			if st.Size == 0 {
+				// Empty unievent_info is still being written.
+				return "", false, nil
+			}
+			return fmt.Sprintf("f=%s:sz=%d:mt=%d", fname, st.Size, st.ModTime.UnixNano()), true, nil
+		}
+		if isPermissionDeniedText(err.Error()) {
+			return "", false, &HealthError{
+				Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
+				Detail: remoteInfo,
+				Err:    err,
+			}
+		}
+		if !isNotFoundText(err.Error()) {
+			return "", false, ClassifyIOError(err, "stat_unievent_info:"+remoteInfo)
+		}
 	}
+	return "", false, nil
+}
+
+func (c *UNISOCCollector) pullUniviewInfoText(ctx context.Context, serial, dirName string) (string, error) {
+	for _, fname := range []string{UniviewInfoFilename, UniviewInfoLegacyFilename} {
+		remoteInfo := path.Join(UnisocUniviewRoot, dirName, fname)
+		var buf bytes.Buffer
+		lw := &limitedBytesWriter{buf: &buf, limit: maxBaselineInfoBytes}
+		if _, err := c.dev.Pull(ctx, serial, remoteInfo, lw); err == nil {
+			return buf.String(), nil
+		} else if !isNotFoundText(err.Error()) {
+			return "", err
+		}
+	}
+	return "", os.ErrNotExist
+}
+
+type limitedBytesWriter struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (l *limitedBytesWriter) Write(p []byte) (int, error) {
+	if l.buf.Len()+len(p) > l.limit {
+		return 0, fmt.Errorf("logfunnel: unievent_info exceeds %d bytes limit", l.limit)
+	}
+	return l.buf.Write(p)
+}
+
+func readLocalUniviewInfo(dir string) ([]byte, error) {
+	if raw, err := os.ReadFile(filepath.Join(dir, UniviewInfoFilename)); err == nil {
+		return raw, nil
+	}
+	return os.ReadFile(filepath.Join(dir, UniviewInfoLegacyFilename))
+}
+
+func copyDirContents(srcDir, dstDir string) error {
+	stageDir := dstDir + ".copy.tmp"
+	_ = os.RemoveAll(stageDir)
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		return ClassifyIOError(err, "mkdir_copy_stage")
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	err := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if p == srcDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		dstPath := filepath.Join(stageDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dstPath, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = in.Close()
+			return ClassifyIOError(err, "open_copy_dst")
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		_ = in.Close()
+		if copyErr != nil {
+			return ClassifyIOError(copyErr, "copy_spool_file")
+		}
+		if closeErr != nil {
+			return ClassifyIOError(closeErr, "close_copy_file")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := replaceDirAtomically(stageDir, dstDir); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -359,32 +662,47 @@ func (c *UNISOCCollector) listUniviewDirs(ctx context.Context, serial string) ([
 		return nil, nil
 	}
 
-	// Fallback to ShellV2 ls if adbd sync LIST fails on restricted vendor builds.
-	cmd := fmt.Sprintf("if [ -d %s ]; then ls -1 %s; else echo '__STP_MISSING__'; fi", UnisocUniviewRoot, UnisocUniviewRoot)
-	sh, shErr := c.dev.ShellV2(ctx, serial, cmd, adb.ShellOptions{})
+	// R3 + N4: execute `ls -1p <root>` directly WITHOUT `[ -d ]` pre-check so parent
+	// EACCES surfaces Permission denied explicitly (#3786), and trailing `/` ensures
+	// regular files like `uniview.lock` are never mistaken for event directories.
+	return listUniviewDirsViaShell(ctx, c.dev, serial, UnisocUniviewRoot)
+}
+
+func listUniviewDirsViaShell(ctx context.Context, dev DeviceClient, serial, rootPath string) ([]string, error) {
+	sh, shErr := dev.ShellV2(ctx, serial, "ls -1p "+rootPath, adb.ShellOptions{})
 	if shErr != nil {
-		return nil, ClassifyIOError(shErr, "shell_ls:"+UnisocUniviewRoot)
+		return nil, ClassifyIOError(shErr, "shell_ls:"+rootPath)
 	}
-	combined := strings.TrimSpace(string(sh.Stderr) + " " + string(sh.Stdout))
+	stdout := string(sh.Stdout)
+	stderr := strings.TrimSpace(string(sh.Stderr))
+	combined := strings.TrimSpace(stderr + " " + stdout)
 	if sh.ExitCode != 0 {
 		if isPermissionDeniedText(combined) {
 			return nil, &HealthError{
 				Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
-				Detail: UnisocUniviewRoot,
+				Detail: rootPath,
 				Err:    errors.New(combined),
 			}
 		}
 		if isNotFoundText(combined) {
 			return nil, nil
 		}
-		return nil, ClassifyIOError(fmt.Errorf("ls exited %d: %s", sh.ExitCode, combined), "shell_ls:"+UnisocUniviewRoot)
+		return nil, ClassifyIOError(fmt.Errorf("ls exited %d: %s", sh.ExitCode, combined), "shell_ls:"+rootPath)
 	}
-	if strings.TrimSpace(string(sh.Stdout)) == "__STP_MISSING__" {
-		return nil, nil
+	if isPermissionDeniedText(stderr) {
+		return nil, &HealthError{
+			Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
+			Detail: rootPath,
+			Err:    errors.New(stderr),
+		}
 	}
 	var out []string
-	for _, rawLine := range strings.Split(strings.ReplaceAll(string(sh.Stdout), "\r\n", "\n"), "\n") {
-		name := strings.TrimSpace(rawLine)
+	for _, rawLine := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		entry := strings.TrimSpace(rawLine)
+		if !strings.HasSuffix(entry, "/") {
+			continue
+		}
+		name := strings.TrimSuffix(entry, "/")
 		if isUniviewEventDirName(name) {
 			out = append(out, name)
 		}
@@ -397,16 +715,15 @@ func isUniviewEventDirName(name string) bool {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 		return false
 	}
-	// Canonical UNISOC uniview event dir format: {Type}.{event_id} (e.g. JE.103000004, ANR.103000005, Reboot.103000002).
 	idx := strings.IndexByte(name, '.')
 	return idx > 0 && idx < len(name)-1
 }
 
-func (c *UNISOCCollector) setHealth(status agentv2.CollectorHealthStatus, degraded bool) {
+func (c *UNISOCCollector) setHealth(status agentv2.CollectorHealthStatus, permanentLoss bool) {
 	c.mu.Lock()
 	c.lastHealth = status
-	if degraded {
-		c.degraded = true
+	if permanentLoss {
+		c.permanentLoss = true
 	}
 	c.mu.Unlock()
 }
@@ -443,7 +760,7 @@ func (c *UNISOCCollector) snapshotWatermark(finalPollOK bool) engine.CollectorWa
 	if st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
 		st = agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	}
-	complete := finalPollOK && !c.degraded && st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
+	complete := finalPollOK && !c.permanentLoss && st == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
 	return engine.CollectorWatermark{
 		FinalSeq:               c.seq,
 		OccurrenceCount:        c.emittedCount,

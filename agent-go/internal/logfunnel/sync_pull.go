@@ -94,17 +94,37 @@ func PullRemoteDir(
 		return stats, err
 	}
 
-	// Atomically promote staging dir into final localDir.
-	if _, statErr := os.Stat(absLocal); statErr == nil {
-		if rmErr := os.RemoveAll(absLocal); rmErr != nil {
-			return stats, ClassifyIOError(rmErr, "replace_existing_spool_dir")
-		}
-	}
-	if err := os.Rename(stageDir, absLocal); err != nil {
-		return stats, ClassifyIOError(err, "rename_pull_stage")
+	// Atomically promote staging dir into final localDir without deleting any
+	// existing target until the replacement rename succeeds (N3).
+	if err := replaceDirAtomically(stageDir, absLocal); err != nil {
+		return stats, err
 	}
 	cleanup = false
 	return stats, nil
+}
+
+// replaceDirAtomically swaps stageDir into absLocal with rollback protection if
+// absLocal already exists (N3: never deletes an existing original before rename succeeds).
+func replaceDirAtomically(stageDir, absLocal string) error {
+	if _, statErr := os.Stat(absLocal); statErr == nil {
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		backupDir := fmt.Sprintf("%s.bak.%s", absLocal, hex.EncodeToString(rnd[:]))
+		if err := os.Rename(absLocal, backupDir); err != nil {
+			return ClassifyIOError(err, "backup_existing_spool_dir")
+		}
+		if err := os.Rename(stageDir, absLocal); err != nil {
+			// Best-effort rollback of previous directory on swap failure.
+			_ = os.Rename(backupDir, absLocal)
+			return ClassifyIOError(err, "rename_pull_stage")
+		}
+		_ = os.RemoveAll(backupDir)
+		return nil
+	}
+	if err := os.Rename(stageDir, absLocal); err != nil {
+		return ClassifyIOError(err, "rename_pull_stage")
+	}
+	return nil
 }
 
 func pullDirRecursive(

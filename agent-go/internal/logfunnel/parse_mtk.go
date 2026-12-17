@@ -215,14 +215,14 @@ func normalizeExpMainClass(value, exceptionType string) string {
 		return "System API Dump"
 	case "Hardware Reboot":
 		return "HW Reboot"
-	case "OCP Reboot":
+	case "OCP reboot", "OCP Reboot":
 		return "OCP Reboot"
-	case "External (EE)", "Externel (EE)":
-		low := strings.ToLower(strings.TrimSpace(exceptionType))
-		if strings.Contains(low, "comb") {
-			return "Combo EE"
+	case "External (EE)":
+		byType := NormalizeAEESubtype(exceptionType, "CRASH")
+		if byType != "其他" {
+			return byType
 		}
-		return "Modem EE"
+		return "Combo EE"
 	default:
 		sub := NormalizeAEESubtype(normalized, "CRASH")
 		if sub == "其他" {
@@ -285,7 +285,9 @@ func parseZZInternal(zzPath string) (MTKEventMetadata, bool) {
 		expClass = "UNKNOWN"
 	}
 
-	subtype := normalizeExpMainClass(expClass, content)
+	// Match backend/agent/contracts/aee_metadata.py:168-170 verbatim (N5):
+	// pass empty exception_type so "Externel (EE)" + scp does not fabricate "Modem EE".
+	subtype := normalizeExpMainClass(expClass, "")
 	if subtype == "" {
 		subtype = NormalizeAEESubtype(expClass, "CRASH")
 	}
@@ -334,10 +336,15 @@ func parseExpMainTxt(expMainPath string) MTKEventMetadata {
 		case currentProcess == "" && strings.HasPrefix(line, "Process:"):
 			currentProcess = NormalizePackageName(strings.SplitN(line, ":", 2)[1])
 		case currentProcess == "" && line == "Current Executing Process:":
-			for j := i + 1; j < len(lines); j++ {
-				cand := strings.TrimSpace(lines[j])
-				if cand != "" {
-					currentProcess = NormalizePackageName(cand)
+			// Match backend/agent/contracts/aee_metadata.py::_read_following_process (N5):
+			// scan at most the next 3 lines so unrelated lines further down are never captured.
+			limit := i + 4
+			if limit > len(lines) {
+				limit = len(lines)
+			}
+			for j := i + 1; j < limit; j++ {
+				if cand := NormalizePackageName(lines[j]); cand != "" {
+					currentProcess = cand
 					break
 				}
 			}
