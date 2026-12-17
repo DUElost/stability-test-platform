@@ -29,6 +29,10 @@
    - 使用 `GOMEMLIMIT=1GiB` 限制 Go 堆软上限；
    - **不得**预设 `-s3.readerCacheSizeMB=256`（保持默认 `0` 无界，避免复现 4.47 并发 S3 GET 读放大回归；若后续观测到真实内存压力确需开启预算，建议从 `≥768 MiB` 起步并监控 S3 GET p95，一旦劣化立即回退为 `0`）。
 4. **单 master 扩展触发点**：`weed mini` 为单 master 设计，适合单节点 8.31/15.4 部署；未来若需要多 master 高可用或单机 CPU/磁盘触顶，须迁移至 `weed master / volume / filer / s3` 分离部署模式。
+5. **端口固定与重启边界（8.31 演练实证加固）**：
+   - `weed mini` 若未显式传入 `-master.port` / `-volume.port` / `-filer.port`，在强杀后秒级重启遇到端口瞬态占用时会自动漂移至相邻端口（如 `:9333` → `:9334`）并创建新元数据目录 `m9334`，引发 `TopologyId` 失配与 `volume growth frozen`，在旧空卷被 Vacuum 回收后导致新对象 PUT 超时失败；
+   - 部署者**必须**通过 `stp-object-store.service` 显式固定 `-master.port=9333`、`-volume.port=9340`、`-filer.port=8888`、`-s3.port=9000`、`-admin.port=12535`，并配合 `KillMode=control-group`、`TimeoutStopSec=30` 与 `RestartSec=5`，确保端口冲突时 `mini` 直接以 `rc=1` 快速失败并在旧进程组清理完成后重试，**不得**回退为依赖默认隐式端口分配；
+   - 运维巡检建议核查 `${STP_S3_DATA_DIR}` 下仅存在单一 master 目录 `m9333`（无 `m9334` 等漂移目录），且 `journalctl -u stp-object-store` 不含 `volume growth frozen`；若因历史非托管拉起触发冻结，先停掉异常实例并确认原 `9333` master 恢复后，再执行 `echo "volume.growth.resume" | weed shell -master=127.0.0.1:9333` 解冻。
 
 ## 4. 标准安装步骤（生产窗口执行）
 

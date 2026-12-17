@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
+import yaml
 
 from backend.core.object_store import (
     InvalidDigestError,
@@ -147,3 +150,105 @@ async def test_object_store_live_s3_presigned_put_stat_get():
     health = await client.health_check()
     assert health["ready"] is True
     assert health["missing_buckets"] == []
+
+
+def _parse_systemd_service_directives(unit_path: Path) -> dict[str, str]:
+    """Parse non-comment key=value directives in [Service], joining trailing backslashes."""
+    directives: dict[str, str] = {}
+    in_service = False
+    current_key: str | None = None
+    current_parts: list[str] = []
+
+    for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_key is not None:
+                directives[current_key] = " ".join(current_parts)
+                current_key = None
+                current_parts = []
+            in_service = stripped == "[Service]"
+            continue
+        if not in_service:
+            continue
+        if current_key is not None:
+            continued = stripped.endswith("\\")
+            current_parts.append(stripped[:-1].strip() if continued else stripped)
+            if not continued:
+                directives[current_key] = " ".join(current_parts)
+                current_key = None
+                current_parts = []
+            continue
+        if "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if val.endswith("\\"):
+            current_key = key
+            current_parts = [val[:-1].strip()]
+        else:
+            directives[key] = val
+
+    if current_key is not None:
+        directives[current_key] = " ".join(current_parts)
+    return directives
+
+
+def test_storage_154_systemd_unit_pins_ports_and_restart_boundaries():
+    repo_root = Path(__file__).resolve().parents[2]
+    unit_path = repo_root / "deploy" / "storage-154" / "systemd" / "stp-object-store.service"
+    directives = _parse_systemd_service_directives(unit_path)
+
+    exec_tokens = shlex.split(directives["ExecStart"])
+    assert exec_tokens[:2] == ["/usr/local/bin/weed", "mini"]
+
+    # Explicit port pinning ensures SeaweedFS 4.57 fails closed (rc=1) instead of
+    # silently auto-shifting master to :9334 / m9334 and freezing volume growth.
+    for required_flag in (
+        "-master.port=9333",
+        "-volume.port=9340",
+        "-filer.port=8888",
+        "-s3.port=9000",
+        "-admin.port=12535",
+        "-master.garbageThreshold=0.1",
+        "-admin.allowInsecureBind=false",
+    ):
+        assert required_flag in exec_tokens, f"Missing required weed mini flag: {required_flag}"
+
+    # Upstream PR #11384 memory guard: never pre-set -s3.readerCacheSizeMB.
+    assert not any(tok.startswith("-s3.readerCacheSizeMB") for tok in exec_tokens)
+    assert directives["Environment"] == "GOMEMLIMIT=1GiB"
+
+    # Restart & process-group termination boundaries.
+    assert directives["KillMode"] == "control-group"
+    assert directives["TimeoutStopSec"] == "30"
+    assert directives["Restart"] == "always"
+    assert directives["RestartSec"] == "5"
+
+    # Production Samba share isolation guard (ADR-0076 D1).
+    assert "/home/jxtinno" not in directives["ExecStart"]
+    assert "/home/jxtinno" not in directives["ReadWritePaths"]
+
+
+def test_dev_compose_v2_object_store_pins_ports_matching_systemd():
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_path = repo_root / "deploy" / "dev" / "docker-compose.v2.yml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    svc = compose["services"]["object-store-v2"]
+    cmd = list(svc["command"])
+
+    for required_flag in (
+        "-master.port=9333",
+        "-volume.port=9340",
+        "-filer.port=8888",
+        "-s3.port=9000",
+        "-admin.port=12535",
+        "-master.garbageThreshold=0.1",
+        "-admin.allowInsecureBind=false",
+    ):
+        assert required_flag in cmd, f"Missing required compose flag: {required_flag}"
+
+    assert not any(str(tok).startswith("-s3.readerCacheSizeMB") for tok in cmd)
+    assert svc["environment"]["GOMEMLIMIT"] == "1GiB"
