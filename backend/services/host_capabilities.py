@@ -70,6 +70,10 @@ from backend.services.network_grant import (
     load_ed25519_private_key,
 )
 from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
+from backend.services.usbnet_host_probe import (
+    build_remote_usbnet_probe_cmd,
+    get_remote_usbnet_probe_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -234,13 +238,22 @@ def compute_capability_target_digest(
             "contract_digest": FLASH_PREREQS_CONTRACT_DIGEST,
         }
     elif cap_id == USB_NET:
+        effective_profiles = (
+            dict(egress_profiles)
+            if isinstance(egress_profiles, dict) and egress_profiles
+            else (
+                {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)}
+                if target_state == "enabled"
+                else {}
+            )
+        )
         payload = {
             "capability_id": USB_NET,
             "target_state": target_state,
             "allowed_usb_ports": list(allowed_usb_ports or []),
             "allowed_egresses": list(allowed_egresses or ["direct"]),
             "usbnet_max_devices": usbnet_max_devices,
-            "egress_profiles": egress_profiles or {},
+            "egress_profiles": effective_profiles,
             "verify_pubkey_fp": _pubkey_fingerprint(verify_pubkey),
         }
     else:
@@ -917,177 +930,7 @@ def check_management_credentials(
     return True, [], 200, "ok"
 
 
-_REMOTE_USBNET_IDLE_STRUCTURED_PROBE = """
-import json, os, stat, subprocess, sys
-from pathlib import Path
-
-ACTIVE_STATUSES = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
-
-def _read_dotenv(env_file: Path) -> dict:
-    out = {}
-    if not env_file.is_file():
-        return out
-    try:
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
-    except OSError:
-        return {}
-    return out
-
-def _candidate_ledgers() -> list[Path]:
-    env = os.environ
-    explicit = (env.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    if explicit:
-        return [Path(explicit)]
-    state_db = (env.get("STP_AGENT_STATE_DB") or "").strip()
-    if state_db:
-        return [Path(state_db).resolve().parent / "usbnet-sessions.json"]
-    install_dir = (env.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
-    dotenv = _read_dotenv(Path(install_dir) / ".env")
-    d_explicit = (dotenv.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    d_state_db = (dotenv.get("STP_AGENT_STATE_DB") or "").strip()
-    if d_explicit:
-        return [Path(d_explicit)]
-    if d_state_db:
-        return [Path(d_state_db).resolve().parent / "usbnet-sessions.json"]
-    candidates = [
-        Path(install_dir) / "usbnet-sessions.json",
-        Path("/opt/stability-test-agent/usbnet-sessions.json"),
-        Path("/run/stp-agent/usbnet-sessions.json"),
-    ]
-    seen = set()
-    uniq = []
-    for p in candidates:
-        s = str(p)
-        if s not in seen:
-            seen.add(s)
-            uniq.append(p)
-    return uniq
-
-residuals = []
-for ledger in _candidate_ledgers():
-    if not ledger.exists():
-        continue
-    try:
-        data = json.loads(ledger.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(json.dumps({"status": "probe_failed", "reason": f"ledger_unreadable:{exc}"}))
-        sys.exit(0)
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        print(json.dumps({"status": "probe_failed", "reason": "ledger_malformed"}))
-        sys.exit(0)
-    for sid, val in data["sessions"].items():
-        if isinstance(val, dict) and val.get("status") in ACTIVE_STATUSES:
-            residuals.append(f"ledger_session:{sid}:{val.get('status')}")
-
-ip_proc = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False)
-if ip_proc.returncode != 0:
-    print(json.dumps({"status": "probe_failed", "reason": f"ip_link_failed:rc={ip_proc.returncode}"}))
-    sys.exit(0)
-for line in ip_proc.stdout.splitlines():
-    if "br-stpusb-" in line:
-        residuals.append(f"kernel_bridge:{line.strip()[:120]}")
-
-priv_run_dir = "/run/stp-agent-priv"
-priv_ledger = os.path.join(priv_run_dir, "usbnet-bindings.json")
-priv_run_dir_exists = os.path.lexists(priv_run_dir)
-if priv_run_dir_exists:
-    try:
-        dir_meta = os.lstat(priv_run_dir)
-    except OSError as exc:
-        print(json.dumps({"status": "probe_failed", "reason": f"priv_run_dir_stat_failed:{exc}"}))
-        sys.exit(0)
-    if not stat.S_ISDIR(dir_meta.st_mode):
-        print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_not_dir"}))
-        sys.exit(0)
-    if os.geteuid() == 0 and os.path.lexists(priv_ledger):
-        try:
-            led_meta = os.lstat(priv_ledger)
-        except OSError as exc:
-            print(json.dumps({"status": "probe_failed", "reason": f"priv_ledger_stat_failed:{exc}"}))
-            sys.exit(0)
-        if not stat.S_ISREG(led_meta.st_mode):
-            print(json.dumps({"status": "probe_failed", "reason": "priv_ledger_not_regular_file"}))
-            sys.exit(0)
-        try:
-            fd = os.open(priv_ledger, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                pdata = json.load(fh)
-        except Exception as exc:
-            print(json.dumps({"status": "probe_failed", "reason": f"priv_ledger_unreadable:{exc}"}))
-            sys.exit(0)
-        if not isinstance(pdata, dict) or not isinstance(pdata.get("active_bindings"), dict):
-            print(json.dumps({"status": "probe_failed", "reason": "priv_ledger_malformed"}))
-            sys.exit(0)
-        if pdata["active_bindings"]:
-            residuals.append(f"priv_ledger_active_bindings:{len(pdata['active_bindings'])}")
-
-install_for_priv = (os.environ.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
-dotenv_priv = _read_dotenv(Path(install_for_priv) / ".env")
-priv_bin = (
-    (os.environ.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or (dotenv_priv.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or "/usr/local/sbin/stp-agent-priv"
-)
-usbnet_conf = "/etc/stp-usbnet.conf"
-if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
-    cap_proc = subprocess.run([priv_bin, "capabilities"], capture_output=True, text=True, check=False)
-    if cap_proc.returncode != 0 and os.geteuid() != 0:
-        cap_proc = subprocess.run(["sudo", "-n", priv_bin, "capabilities"], capture_output=True, text=True, check=False)
-    caps = (
-        {ln.strip() for ln in (cap_proc.stdout or "").splitlines() if ln.strip()}
-        if cap_proc.returncode == 0
-        else None
-    )
-    if caps is not None and "usbnet-status" not in caps:
-        if os.geteuid() != 0 and priv_run_dir_exists:
-            print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_unreadable_nonroot"}))
-            sys.exit(0)
-        # Legacy pre-B17 wrapper without usbnet-status: ledger, priv runtime dir/ledger, and kernel br-stpusb-* verified above.
-    else:
-        argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
-        st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-        if st_proc.returncode == 0:
-            try:
-                payload = json.loads(st_proc.stdout or "")
-            except Exception as exc:
-                print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_json_error:{exc}"}))
-                sys.exit(0)
-            if not isinstance(payload, dict):
-                print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_not_dict"}))
-                sys.exit(0)
-            bindings = payload.get("active_bindings")
-            if not isinstance(bindings, list):
-                print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_missing_bindings_field"}))
-                sys.exit(0)
-            if bindings:
-                residuals.append(f"priv_active_bindings:{len(bindings)}")
-        else:
-            combined = f"{st_proc.stdout or ''} {st_proc.stderr or ''}"
-            missing_conf = (
-                not os.path.lexists(usbnet_conf)
-                and f"cannot open usbnet config {usbnet_conf}" in combined
-                and ("No such file or directory" in combined or "Errno 2" in combined)
-            )
-            if "STP_USBNET_DISABLED" in combined:
-                pass
-            elif missing_conf:
-                if os.geteuid() != 0 and priv_run_dir_exists:
-                    print(json.dumps({"status": "probe_failed", "reason": "priv_run_dir_unreadable_nonroot"}))
-                    sys.exit(0)
-            else:
-                print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_rc={st_proc.returncode}"}))
-                sys.exit(0)
-
-if residuals:
-    print(json.dumps({"status": "residual_detected", "reason": "residual_usbnet_state", "residuals": residuals}))
-else:
-    print(json.dumps({"status": "idle", "reason": "verified_idle", "residuals": []}))
-""".strip()
+_REMOTE_USBNET_IDLE_STRUCTURED_PROBE = get_remote_usbnet_probe_source()
 
 
 def verify_usbnet_host_idle_readonly(
@@ -1095,10 +938,11 @@ def verify_usbnet_host_idle_readonly(
     *,
     ssh_client_factory: Callable[..., Any] = create_ssh_client,
 ) -> dict[str, Any]:
-    """Three-branch fail-closed readonly check (ADR-0071 §4.2 bullet 3).
+    """Three-branch fail-closed readonly check (ADR-0071 v1.1 §4.2 bullet 3).
 
     Returns a dict with ``status`` in ``{"idle", "residual_detected", "probe_failed"}``,
-    ``reason`` and ``residuals``. Never interprets a probe error as idle.
+    ``reason``, ``residuals``, ``facility_state``, ``standby_bridges`` and
+    ``standby_egresses``. Never interprets a probe error as idle.
     """
     if not host.ip:
         return {"status": "probe_failed", "reason": "missing_host_ip", "residuals": []}
@@ -1115,7 +959,7 @@ def verify_usbnet_host_idle_readonly(
     if not creds.password and not creds.key_path:
         return {"status": "probe_failed", "reason": "missing_ssh_credentials", "residuals": []}
 
-    cmd = f"python3 -c {shlex.quote(_REMOTE_USBNET_IDLE_STRUCTURED_PROBE)}"
+    cmd = build_remote_usbnet_probe_cmd(mode="structured")
     client = None
     try:
         client = ssh_client_factory(
@@ -1147,11 +991,18 @@ def verify_usbnet_host_idle_readonly(
                 "reason": "remote_probe_malformed_output",
                 "residuals": [],
             }
-        return {
+        out: dict[str, Any] = {
             "status": str(parsed["status"]),
             "reason": str(parsed.get("reason") or ""),
             "residuals": list(parsed.get("residuals") or []),
         }
+        if "facility_state" in parsed:
+            out["facility_state"] = str(parsed["facility_state"])
+        if "standby_bridges" in parsed:
+            out["standby_bridges"] = list(parsed.get("standby_bridges") or [])
+        if "standby_egresses" in parsed:
+            out["standby_egresses"] = list(parsed.get("standby_egresses") or [])
+        return out
     except Exception as exc:
         return {
             "status": "probe_failed",
@@ -1213,8 +1064,8 @@ def capture_rollback_snapshot(
             "allowed_egresses": list(policy.allowed_egresses or ["direct"]),
             "usbnet_max_devices": policy.usbnet_max_devices or 8,
             "egress_profiles": dict(policy.egress_profiles)
-            if isinstance(policy.egress_profiles, dict)
-            else dict(_DEFAULT_DIRECT_EGRESS_PROFILE),
+            if isinstance(policy.egress_profiles, dict) and policy.egress_profiles
+            else {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)},
             "previous_digest": policy.current_digest,
             "previous_version": policy.current_version,
             "wrapper_capabilities": sorted(
@@ -1357,7 +1208,11 @@ def prepare_capability_converge(
                 usbnet_max_dev = int(rollback_snapshot.get("usbnet_max_devices") or 8)
                 snap_profiles = rollback_snapshot.get("egress_profiles")
                 if isinstance(snap_profiles, dict) and snap_profiles:
-                    usbnet_profiles = dict(snap_profiles)
+                    if "bridge" in snap_profiles and "direct" not in snap_profiles:
+                        # Defensively wrap legacy pre-PR2 unwrapped direct profile snapshots.
+                        usbnet_profiles = {"direct": dict(snap_profiles)}
+                    else:
+                        usbnet_profiles = dict(snap_profiles)
                 if usbnet_enabled:
                     usbnet_pubkey = resolve_control_plane_verify_pubkey(required=True) or ""
             else:

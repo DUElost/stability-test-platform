@@ -1868,3 +1868,168 @@ def test_cleanup_cancel_consistency_across_runconsole_install_and_flash_status(
                 h.maintenance_until = None
                 s.commit()
         RunConsole._reset_for_tests()
+
+
+def test_host_maintenance_probe_fails_closed_on_status_error_and_allows_enabled_standby(tmp_path):
+    """ADR-0071 v1.1 PR 2: host_maintenance shares canonical probe — closes non-zero usbnet-status fail-open and allows authorized standby bridge."""
+    repo_root = Path(__file__).resolve().parents[3]
+    probe_cmd = _build_remote_readonly_probe_cmd()
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("STP_USB_NET_LEDGER_PATH", "STP_AGENT_STATE_DB", "AGENT_INSTALL_DIR", "STP_USB_NET_PRIV_BIN")
+    }
+
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_sudo = fake_bin_dir / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+
+    # 1) Fail-closed on non-zero usbnet-status (e.g. broken wrapper / missing STP_AGENT_PRIV_CONF)
+    real_priv_runner = tmp_path / "real_priv.sh"
+    real_priv_runner.write_text(
+        f"#!/bin/sh\nexec {sys.executable} {repo_root / 'backend/agent/stp_agent_priv.py'} \"$@\"\n",
+        encoding="utf-8",
+    )
+    real_priv_runner.chmod(0o755)
+    err_env = dict(
+        base_env,
+        STP_USB_NET_LEDGER_PATH=str(tmp_path / "no-ledger.json"),
+        STP_USB_NET_PRIV_BIN=str(real_priv_runner),
+        STP_AGENT_PRIV_CONF=str(tmp_path / "missing-priv-conf.json"),
+        PATH=f"{fake_bin_dir}:{base_env.get('PATH', '/usr/bin:/bin')}",
+    )
+    res_err = subprocess.run(["/bin/sh", "-c", probe_cmd], env=err_env, capture_output=True, text=True)
+    assert res_err.returncode == 2, f"host_maintenance probe must fail-closed on usbnet-status error: {res_err.stdout} {res_err.stderr}"
+
+    # 2) Authorized enabled standby empty br-stpusb-dir -> rc=0 (orphan takeover not deadlocked); real member -> rc=2
+    from backend.services.usbnet_host_probe import build_remote_usbnet_probe_cmd
+
+    sysfs = tmp_path / "sysfs"
+    (sysfs / "br-stpusb-dir" / "brif").mkdir(parents=True)
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir()
+    fake_ip = fake_bin_dir / "ip"
+    fake_ip.write_text(
+        "#!/bin/sh\nprintf '1: lo: <LOOPBACK,UP>\\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\\n'\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_ip.chmod(0o755)
+    standby_priv = tmp_path / "standby-priv"
+    standby_priv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\nusbnet-teardown\\n'; exit 0; fi\n"
+        "echo '{\"usbnet_enabled\": true, \"allowed_egresses\": [\"direct\"], "
+        "\"managed_bridges\": {\"direct\": {\"bridge\": \"br-stpusb-dir\", \"exists\": true}}, \"active_bindings\": []}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    standby_priv.chmod(0o755)
+    conf = tmp_path / "stp-usbnet.conf"
+    conf.write_text('{"usbnet_enabled": true}\n', encoding="utf-8")
+
+    scoped_cmd = build_remote_usbnet_probe_cmd(
+        mode="exit-code",
+        extra_args=(
+            "--install-dir", str(tmp_path / "agent"),
+            "--run-agent-ledger", str(tmp_path / "run-ledger.json"),
+            "--priv-run-dir", str(tmp_path / "absent-priv-run"),
+            "--usbnet-conf", str(conf),
+            "--net-sysfs-base", str(sysfs),
+            "--proc-root", str(proc_dir),
+            "--priv-bin", str(standby_priv),
+        ),
+    )
+    standby_env = dict(
+        base_env,
+        STP_USB_NET_LEDGER_PATH=str(tmp_path / "no-ledger.json"),
+        PATH=f"{fake_bin_dir}:{base_env.get('PATH', '/usr/bin:/bin')}",
+    )
+    res_standby = subprocess.run(["/bin/sh", "-c", scoped_cmd], env=standby_env, capture_output=True, text=True)
+    assert res_standby.returncode == 0, res_standby.stderr
+
+    # Add real bridge member -> must fail-closed (rc=2)
+    (sysfs / "br-stpusb-dir" / "brif" / "usb0").write_text("", encoding="utf-8")
+    res_member = subprocess.run(["/bin/sh", "-c", scoped_cmd], env=standby_env, capture_output=True, text=True)
+    assert res_member.returncode == 2
+
+
+def test_begin_host_upgrade_blocks_lingering_job_unreleased_network_session(db_session):
+    """ADR-0071 v1.1 §4.2: lingering source='job' RELEASING/RELEASE_FAILED session blocks upgrade gate even with 0 active jobs."""
+    host, dev = _seed_host_device(
+        db_session, host_id="h-job-sess-gate", serial="SN-JOB-SESS", policy_state="enabled"
+    )
+    now = datetime.now(timezone.utc)
+    plan = Plan(name="p-job-sess-gate")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.FAILED.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    job_done = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=host.id,
+        device_id=dev.id,
+        status=JobStatus.FAILED.value,
+        pipeline_def={},
+    )
+    db_session.add(job_done)
+    db_session.flush()
+    lease = DeviceLease(
+        device_id=dev.id,
+        host_id=host.id,
+        job_id=job_done.id,
+        lease_type=LeaseType.JOB.value,
+        status=LeaseStatus.RELEASED.value,
+        lease_generation=1,
+        fencing_token=f"{dev.id}:1",
+        agent_instance_id=f"agent-{host.id}",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(lease)
+    db_session.flush()
+    sess = DeviceNetworkSession(
+        device_id=dev.id,
+        host_id=host.id,
+        resource_pool_id=None,
+        resource_type="usb_net",
+        egress="direct",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_done.id,
+        lease_id=lease.id,
+        generation=1,
+        status="RELEASE_FAILED",
+        usb_devpath="1-2.1",
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(sess)
+    db_session.commit()
+
+    with pytest.raises(HostHasActiveManualNetworkSessionError) as exc_info:
+        begin_host_upgrade(
+            db_session,
+            host.id,
+            holder="gate:lingering-job-sess",
+            abort_running_jobs=False,
+        )
+    assert exc_info.value.code == "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+    assert [s["id"] for s in exc_info.value.active_sessions] == [sess.id]
+    db_session.expire_all()
+    assert not in_maintenance_window(db_session.get(Host, host.id).maintenance_until)
+
+    sess.status = "RELEASED"
+    db_session.commit()
+    gate = begin_host_upgrade(
+        db_session,
+        host.id,
+        holder="gate:after-release",
+        abort_running_jobs=False,
+    )
+    assert gate["holder"] == "gate:after-release"
+    end_host_upgrade(db_session, host.id, "gate:after-release")

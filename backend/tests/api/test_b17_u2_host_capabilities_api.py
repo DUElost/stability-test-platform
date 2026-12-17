@@ -806,3 +806,136 @@ def test_hot_update_capability_failure_replays_terminal_status_and_edge_cases(
     finally:
         RunConsole._reset_for_tests()
 
+
+def test_disable_converge_accepts_standby_empty_bridge_and_blocks_lingering_job_session(
+    client, admin_headers, sample_host, sample_device, db_session, monkeypatch, tmp_path, ed25519_keypair
+):
+    """PR 2 API closure: idle warm standby bridge passes disable converge, while lingering source='job' RELEASING session returns 409."""
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+
+    client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={"target_state": "disabled"},
+        headers=admin_headers,
+    )
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.check_management_credentials",
+        lambda _h: (True, [], 200, "ok"),
+    )
+
+    # 1) Lingering source='job' RELEASING session (after JobInstance reached FAILED) blocks disable converge with 409
+    from backend.models.device_lease import DeviceLease
+    from backend.models.enums import JobStatus, LeaseStatus, LeaseType, PlanRunStatus
+    from backend.models.job import JobInstance
+    from backend.models.plan import Plan
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    plan = Plan(name="p-disable-lingering-job")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.FAILED.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    job_done = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=sample_host.id,
+        device_id=sample_device.id,
+        status=JobStatus.FAILED.value,
+        pipeline_def={},
+    )
+    db_session.add(job_done)
+    db_session.flush()
+    lease = DeviceLease(
+        device_id=sample_device.id,
+        host_id=sample_host.id,
+        job_id=job_done.id,
+        lease_type=LeaseType.JOB.value,
+        status=LeaseStatus.RELEASED.value,
+        lease_generation=1,
+        fencing_token=f"{sample_device.id}:1",
+        agent_instance_id="agent-disable-test",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(lease)
+    db_session.flush()
+    lingering = DeviceNetworkSession(
+        host_id=sample_host.id,
+        device_id=sample_device.id,
+        resource_type="usb_net",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_done.id,
+        lease_id=lease.id,
+        status="RELEASING",
+        generation=1,
+        egress="direct",
+    )
+    db_session.add(lingering)
+    db_session.commit()
+
+    r_blocked = client.post(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/converge",
+        json={"capabilities": ["usb_net"]},
+        headers=admin_headers,
+    )
+    assert r_blocked.status_code == 409, r_blocked.text
+    assert r_blocked.json()["detail"]["code"] == "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+    db_session.expire_all()
+    assert not in_maintenance_window(db_session.get(Host, sample_host.id).maintenance_until)
+
+    # 2) Once session is RELEASED, idle warm standby bridge (facility_state='enabled_standby') enters RunConsole cleanly
+    lingering.status = "RELEASED"
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.verify_usbnet_host_idle_readonly",
+        lambda _h: {
+            "status": "idle",
+            "reason": "verified_idle_with_standby_facility",
+            "residuals": [],
+            "facility_state": "enabled_standby",
+            "standby_bridges": ["br-stpusb-dir"],
+            "standby_egresses": ["direct"],
+        },
+    )
+    monkeypatch.setattr(
+        hc_svc,
+        "prepare_capability_converge",
+        lambda host_id, **_kw: {
+            "ok": True,
+            "host_id": host_id,
+            "ip": sample_host.ip,
+            "cmd": [sys.executable, "-c", "print('teardown and disable ok')"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: None,
+            "cmd_line": "python -c ...",
+        },
+    )
+    try:
+        r_ok = client.post(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/converge",
+            json={"capabilities": ["usb_net"]},
+            headers=admin_headers,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        run_id = r_ok.json()["console_run_id"]
+        assert run_id
+        rc._runs[run_id]._thread.join(timeout=5.0)
+        db_session.expire_all()
+        pol = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol.convergence_stage == "pending_verify"
+        assert not in_maintenance_window(db_session.get(Host, sample_host.id).maintenance_until)
+    finally:
+        RunConsole._reset_for_tests()
+
