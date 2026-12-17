@@ -327,16 +327,7 @@
               'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
               'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
               'egress_profiles': (
-                agent_usbnet_egress_profiles | default({
-                  'direct': {
-                    'bridge': 'br-stpusb-dir',
-                    'subnet_cidr': '10.200.0.0/22',
-                    'upstream_dns': ['223.5.5.5', '114.114.114.114'],
-                    'uplink_iface': none,
-                    'local_dns_forward': false,
-                    'vpn_gateway_ips': [],
-                  },
-                })
+                agent_usbnet_egress_profiles | default(agent_usbnet_default_egress_profiles)
               ),
             } | to_nice_json
           }}

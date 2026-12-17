@@ -880,11 +880,6 @@ def report_manual_network_release_sync(
             "code": "SESSION_NOT_FOUND",
             "message": f"network session {session_id} not found",
         })
-    if session.source != "manual":
-        raise BadRequest({
-            "code": "NOT_MANUAL_SESSION",
-            "message": "release-report applies only to manual network sessions",
-        })
     if session.host_id != host_id:
         raise Conflict({
             "code": "SESSION_HOST_MISMATCH",
@@ -896,6 +891,10 @@ def report_manual_network_release_sync(
             "message": f"session {session_id} generation mismatch",
         })
     if session.status == "RELEASED":
+        # ADR-0066 D5.2: idempotent terminal settlement confirmation for any
+        # matching (session_id, host_id, generation) — covers both manual
+        # sessions (e.g. rollback_clean / lost fast-path confirm / legacy
+        # RELEASING ledger rows) and already-settled job sessions after crash.
         return {
             "session_id": session.id,
             "status": session.status,
@@ -906,6 +905,11 @@ def report_manual_network_release_sync(
             "open_debt_count": len(_open_debts_sync(db, device.id)),
             "idempotent": True,
         }
+    if session.source != "manual":
+        raise BadRequest({
+            "code": "NOT_MANUAL_SESSION",
+            "message": "release-report applies only to manual network sessions",
+        })
 
     lease = _active_lease_sync(db, device.id)
     is_leaseless_manual_usbnet = (

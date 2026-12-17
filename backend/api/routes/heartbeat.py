@@ -857,6 +857,10 @@ def _process_heartbeat_with_db(
             }
         )
 
+    # 提前取出标量字段，避免 db.commit() 使 ORM 对象过期后在下方触发额外 SELECT host。
+    host_id = host.id
+    host_maintenance_until = host.maintenance_until
+
     db.commit()
 
     from backend.services.agent_version_gate import resolve_agent_min_version
@@ -864,21 +868,21 @@ def _process_heartbeat_with_db(
     suggested_interval = _suggested_heartbeat_interval(online_healthy_count)
     suggested_log_rate = _suggested_log_rate_limit(online_healthy_count)
     # ADR-0061 D5.5 / #3723 §3.0 第 8 条：下发该 host 在线设备的未关闭欠账。
-    return_debts = open_debts_for_host_sync(db, host.id)
+    return_debts = open_debts_for_host_sync(db, host_id)
     # ADR-0066 D3.4 & D4.5 / B13 U2：下发待回收手动供网会话与审计放行后的 usbnet-revoke 指令。
-    pending_manual_network_releases = pending_manual_network_releases_for_host_sync(db, host.id)
-    pending_usbnet_revokes = pending_usbnet_revokes_for_host_sync(db, host.id, now=now)
+    pending_manual_network_releases = pending_manual_network_releases_for_host_sync(db, host_id)
+    pending_usbnet_revokes = pending_usbnet_revokes_for_host_sync(db, host_id, now=now)
     # ADR-0037 D9.5 / #2972：给 Agent 自愈门控提供控制面只读台账行数与维护窗状态。
     host_ledger_device_rows = (
         db.query(Device.id)
-        .filter(Device.host_id == host.id, Device.retired_at.is_(None))
+        .filter(Device.host_id == host_id, Device.retired_at.is_(None))
         .count()
     )
-    host_in_maintenance = in_maintenance_window(host.maintenance_until, now=now)
+    host_in_maintenance = in_maintenance_window(host_maintenance_until, now=now)
 
     return {
         "ok": True,
-        "host_id": host.id,
+        "host_id": host_id,
         "devices_count": len(seen_serials),
         "script_catalog_outdated": script_catalog_outdated,
         # ADR-0019 Phase 3c

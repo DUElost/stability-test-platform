@@ -46,6 +46,7 @@ from backend.agent.contracts.flash_prereqs import (
     MODEMMANAGER_IGNORE_RULE_PATH,
     MTK_TTYACM_UDEV_RULE_PATH,
 )
+from backend.agent.contracts.usb_net import default_direct_egress_profile
 from backend.core import database as _core_database
 from backend.core.ssh_security import (
     SshSecurityConfigError,
@@ -79,14 +80,7 @@ _USB_PORT_RE = re.compile(r"^\d+-\d+(?:\.\d+)*$")
 _VALID_EGRESSES = frozenset({"direct", "vpn"})
 _VALID_TARGET_STATES = frozenset({"enabled", "disabled", "unconfigured"})
 
-_DEFAULT_DIRECT_EGRESS_PROFILE: dict[str, Any] = {
-    "bridge": "br-stpusb-dir",
-    "subnet_cidr": "10.200.0.0/22",
-    "upstream_dns": ["223.5.5.5", "114.114.114.114"],
-    "uplink_iface": None,
-    "local_dns_forward": False,
-    "vpn_gateway_ips": [],
-}
+_DEFAULT_DIRECT_EGRESS_PROFILE: dict[str, Any] = default_direct_egress_profile()
 
 _MIGRATION_BACKFILL_ACTOR = "migration:b17u1a2b3c4d"
 

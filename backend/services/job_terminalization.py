@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import weakref
 from typing import Optional
 
 from saq import Job as SaqJob
@@ -68,21 +69,86 @@ def _pending_insert_stmt(plan_run_id: int, job_id: int):
     ).on_conflict_do_nothing(index_elements=["plan_run_id", "job_id"])
 
 
+class _InlineDrainGate:
+    """TESTING=1 单飞合并闸：同一 plan_run_id 并发终态共享单条排空线程与同步连接。
+
+    生产路径由 SAQ ``key="agg:{plan_run_id}"`` 去重；``TESTING=1`` 原本每次终态
+    各自 ``asyncio.to_thread(drain_plan_run_aggregation_sync)``，高并发风暴下会把
+    默认执行器与同步连接池全部占满在 ``SELECT plan_run ... FOR NO KEY UPDATE`` 上，
+    进而饿死共享同一线程池/同步池的 ``/api/v1/heartbeat``（#4502）。
+
+    按单调 epoch 保证线性一致性：每个调用方等到一次「**严格晚于自己进入后启动**」
+    的完整排空结束后才返回，保持「返回时父 Run 计数/终态已收敛」的测试契约。
+    """
+
+    __slots__ = ("running", "started_epoch", "finished_epoch", "waiters", "current_fut")
+
+    def __init__(self) -> None:
+        self.running = False
+        self.started_epoch = 0
+        self.finished_epoch = 0
+        self.waiters = 0
+        self.current_fut: Optional[asyncio.Future[None]] = None
+
+
+_INLINE_DRAIN_GATES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[int, _InlineDrainGate]
+] = weakref.WeakKeyDictionary()
+
+
+async def _drain_plan_run_inline_coalesced(plan_run_id: int) -> None:
+    from backend.services.plan_run_finalization import (
+        drain_plan_run_aggregation_sync,
+    )
+
+    loop = asyncio.get_running_loop()
+    gates = _INLINE_DRAIN_GATES.get(loop)
+    if gates is None:
+        gates = {}
+        _INLINE_DRAIN_GATES[loop] = gates
+
+    gate = gates.get(plan_run_id)
+    if gate is None:
+        gate = _InlineDrainGate()
+        gates[plan_run_id] = gate
+
+    # 需要一轮「严格晚于本次 commit 进入后才启动」的排空，才能保证本次 pending
+    # 标记一定已被读取并收敛。
+    needed_epoch = gate.started_epoch + 1
+    gate.waiters += 1
+    try:
+        while gate.finished_epoch < needed_epoch:
+            if gate.running and gate.current_fut is not None:
+                await asyncio.shield(gate.current_fut)
+                continue
+
+            gate.running = True
+            gate.started_epoch += 1
+            run_epoch = gate.started_epoch
+            fut: asyncio.Future[None] = loop.create_future()
+            gate.current_fut = fut
+            try:
+                await asyncio.to_thread(drain_plan_run_aggregation_sync, plan_run_id)
+            except Exception:
+                logger.exception(
+                    "aggregate_inline_drain_failed_async plan_run=%s", plan_run_id,
+                )
+            finally:
+                gate.finished_epoch = run_epoch
+                gate.running = False
+                gate.current_fut = None
+                if not fut.done():
+                    fut.set_result(None)
+    finally:
+        gate.waiters -= 1
+        if gate.waiters == 0 and not gate.running:
+            gates.pop(plan_run_id, None)
+
+
 async def _wake_parent_aggregation_async(plan_run_id: int) -> None:
     """提交后唤醒聚合者。永不外溢异常（唤醒丢失 = 延迟，事实不丢，D4 恢复矩阵）。"""
     if _is_testing_env():
-        from backend.services.plan_run_finalization import (
-            drain_plan_run_aggregation_sync,
-        )
-
-        try:
-            # 与生产 SAQ 任务同一执行器（sync 核心 + 线程），测试语义 = 旧「终态
-            # 即聚合」：本函数返回时父 Run 计数/终态已收敛。
-            await asyncio.to_thread(drain_plan_run_aggregation_sync, plan_run_id)
-        except Exception:
-            logger.exception(
-                "aggregate_inline_drain_failed_async plan_run=%s", plan_run_id,
-            )
+        await _drain_plan_run_inline_coalesced(int(plan_run_id))
         return
 
     try:

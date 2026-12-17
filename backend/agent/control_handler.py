@@ -30,7 +30,11 @@ from .script_packages import PackageUnavailable, inject_required_tools, resolve_
 from .settings import reset_agent_settings_caches
 from .unisoc_scan_runner import UnisocScanRunner
 from .upload_manager import UploadManager
-from .usb_net_manager import teardown_usbnet_session
+from .usb_net_manager import (
+    UsbNetLedger,
+    confirm_usbnet_session_settled,
+    teardown_usbnet_session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -542,14 +546,14 @@ def _bulk_usb_net(
         if isinstance(net_sess, dict):
             env["STP_NETWORK_SESSION"] = json.dumps(net_sess, ensure_ascii=False)
 
-        def _recover_failed_enable() -> bool:
+        def _recover_failed_enable() -> tuple[bool, Optional[Dict[str, Any]]]:
             if not serial:
-                return False
+                return False, None
             sess_meta = net_sess if isinstance(net_sess, dict) else {}
             raw_sid = item.get("session_id") if item.get("session_id") is not None else sess_meta.get("session_id")
             raw_gen = item.get("generation") if item.get("generation") is not None else sess_meta.get("generation")
             if raw_sid is None or raw_gen is None:
-                return False
+                return False, None
             try:
                 td = teardown_usbnet_session(
                     adb_path=adb_path,
@@ -557,12 +561,27 @@ def _bulk_usb_net(
                     session_id=int(raw_sid),
                     generation=int(raw_gen),
                     usb_devpath=str(sess_meta.get("usb_devpath") or "") or None,
-                    prior_wifi_on=str(sess_meta.get("prior_wifi_on")) if sess_meta.get("prior_wifi_on") is not None else None,
+                    prior_wifi_on=(
+                        str(sess_meta.get("prior_wifi_on"))
+                        if sess_meta.get("prior_wifi_on") is not None
+                        else None
+                    ),
+                    prior_root_uid=(
+                        str(sess_meta.get("prior_root_uid"))
+                        if sess_meta.get("prior_root_uid") is not None
+                        else None
+                    ),
+                    root_elevated_by_session=(
+                        bool(sess_meta.get("root_elevated_by_session"))
+                        if sess_meta.get("root_elevated_by_session") is not None
+                        else None
+                    ),
                 )
             except Exception as rec_exc:  # noqa: BLE001 — unverified fallback stays RELEASING
                 logger.warning("control_bulk_usb_net_rollback_failed serial=%s err=%s", serial, rec_exc)
-                return False
-            return bool(isinstance(td, dict) and td.get("success") is True)
+                return False, None
+            ev = td.get("evidence") if isinstance(td, dict) and isinstance(td.get("evidence"), dict) else None
+            return bool(isinstance(td, dict) and td.get("success") is True), ev
 
         try:
             completed = subprocess.run(
@@ -602,8 +621,13 @@ def _bulk_usb_net(
                 parsed_metrics = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
                 if parsed_metrics.get("rollback_clean") is True:
                     res["rollback_clean"] = True
+                    if "evidence" not in res and isinstance(parsed_metrics.get("rollback_evidence"), dict):
+                        res["evidence"] = parsed_metrics["rollback_evidence"]
                 else:
-                    res["rollback_clean"] = _recover_failed_enable()
+                    rb_ok, rb_ev = _recover_failed_enable()
+                    res["rollback_clean"] = rb_ok
+                    if rb_ev is not None:
+                        res["evidence"] = rb_ev
             return res
         except subprocess.TimeoutExpired:
             res = {
@@ -615,7 +639,10 @@ def _bulk_usb_net(
                 "error": "timeout",
             }
             if action == "enable":
-                res["rollback_clean"] = _recover_failed_enable()
+                rb_ok, rb_ev = _recover_failed_enable()
+                res["rollback_clean"] = rb_ok
+                if rb_ev is not None:
+                    res["evidence"] = rb_ev
             return res
         except Exception as exc:  # noqa: BLE001 — per-serial failure must not abort batch
             res = {
@@ -627,7 +654,10 @@ def _bulk_usb_net(
                 "error": str(exc)[:200],
             }
             if action == "enable":
-                res["rollback_clean"] = _recover_failed_enable()
+                rb_ok, rb_ev = _recover_failed_enable()
+                res["rollback_clean"] = rb_ok
+                if rb_ev is not None:
+                    res["evidence"] = rb_ev
             return res
 
     results: List[Optional[Dict[str, Any]]] = [None] * len(items)
@@ -883,6 +913,39 @@ def build_control_handler(
                 script=payload.get("script"),
                 items=payload.get("items"),
             )
+        elif command == "usbnet_settlement_confirm":
+            sessions = payload.get("sessions")
+            if not isinstance(sessions, list):
+                return {"ok": False, "error": "sessions must be a list"}
+            ledger = UsbNetLedger()
+            settled = 0
+            for row in sessions:
+                if not isinstance(row, dict):
+                    continue
+                raw_sid = row.get("session_id")
+                raw_gen = row.get("generation")
+                if raw_sid is None or raw_gen is None:
+                    continue
+                try:
+                    sid_i = int(raw_sid)
+                    gen_i = int(raw_gen)
+                except (TypeError, ValueError):
+                    continue
+                serial_s = str(row.get("serial") or "").strip() or None
+                if confirm_usbnet_session_settled(
+                    ledger,
+                    session_id=sid_i,
+                    generation=gen_i,
+                    serial=serial_s,
+                    require_local_confirmed=True,
+                ):
+                    settled += 1
+            logger.info(
+                "control_usbnet_settlement_confirm requested=%d settled=%d",
+                len(sessions),
+                settled,
+            )
+            return {"ok": True, "settled": settled}
         else:
             logger.warning("unknown_control_command: %s", command)
             return {"ok": False, "error": f"unknown command: {command}"}
