@@ -212,6 +212,9 @@ def test_uploader_exception_is_swallowed(mock_instance, db):
         ("db_history", "1795192503709_db_history"),
         ("file_tree.txt", "1795192503731_file_tree.txt"),
         ("SWT_JBT_TRACES", "1795322515947_SWT_JBT_TRACES"),
+        ("slog", "1797466890563_slog"),
+        ("slog_bak", "1797424525650_slog_bak"),
+        ("arbitrary_noise.dat", "1797424525650_arbitrary_noise.dat"),
     ],
 )
 def test_non_issue_aee_metadata_files_are_skipped(mock_instance, db, filename, uri_name):
@@ -227,5 +230,18 @@ def test_non_issue_aee_metadata_files_are_skipped(mock_instance, db, filename, u
     w._on_pull_done(
         ev,
         {"artifact_uri": f"/mnt/nfs/jobs/77/AEE/{uri_name}", "sha256": "e" * 64, "size_bytes": 128},
+    )
+    uploader.submit.assert_not_called()
+
+
+@patch("backend.agent.artifact_uploader.ArtifactUploader.instance")
+def test_reconciler_active_skips_artifact_submit_even_for_db_entry(mock_instance, db):
+    uploader = MagicMock()
+    mock_instance.return_value = uploader
+    w = _watcher(db, aee_reconciler_active=True)
+
+    w._on_pull_done(
+        _event("AEE", filename="db.0.0"),
+        {"artifact_uri": "/mnt/nfs/jobs/77/AEE/1700000000_db.0.0", "sha256": "f" * 64, "size_bytes": 256},
     )
     uploader.submit.assert_not_called()

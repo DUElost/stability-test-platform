@@ -499,6 +499,24 @@ describe('DeviceDetailDrawer — 解除结果（ADR-0061 D1.2 / U6）', () => {
         created_at: '2026-11-24T05:00:03Z',
       },
       {
+        id: 6,
+        job_id: 3009,
+        filename: '1797466890563_slog',
+        artifact_type: 'aee_crash',
+        size_bytes: 32554,
+        checksum: null,
+        created_at: '2026-12-17T00:25:00Z',
+      },
+      {
+        id: 7,
+        job_id: 3009,
+        filename: '1797424525650_slog_bak',
+        artifact_type: 'aee_crash',
+        size_bytes: 32468,
+        checksum: null,
+        created_at: '2026-12-17T00:25:01Z',
+      },
+      {
         id: 5,
         job_id: 3009,
         filename: '1795322515999_db.01.NE.dbg',
@@ -518,6 +536,7 @@ describe('DeviceDetailDrawer — 解除结果（ADR-0061 D1.2 / U6）', () => {
     expect(block).not.toHaveTextContent('db_history');
     expect(block).not.toHaveTextContent('file_tree.txt');
     expect(block).not.toHaveTextContent('SWT_JBT_TRACES');
+    expect(block).not.toHaveTextContent('_slog');
   });
 
   it('B3-3: 阶段时间线与 Watcher 异常明细默认折叠不请求，展开时按 (runId, jobId) 延迟加载有上限子查询', async () => {

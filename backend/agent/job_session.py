@@ -220,6 +220,8 @@ class JobSession:
         drain_timeout = self._policy.exit_drain_timeout_seconds
 
         # ---- Phase 1a: 停 AeeDbHistoryReconciler / UnisocUniviewReconciler(若启动) ----
+        self._clear_aee_wake()
+        self._clear_unisoc_wake()
         if self._reconciler is not None:
             # #4469：UNISOC 退出前执行一次有界末次补扫（防 180s 周期漏掉刚发生的 Reboot/异常）
             final_sweep = getattr(self._reconciler, "request_final_sweep", None)
@@ -357,6 +359,31 @@ class JobSession:
                 "unisoc_inotifyd_paths_apply_failed job_id=%d serial=%s",
                 self._job_id, self._serial,
             )
+
+    def _wire_aee_wake(self) -> None:
+        """MTK AEE reconciler 启动成功后，把 db_history 更新唤醒回调注入 DeviceLogWatcher。
+
+        watcher 侧仅在 /data/[vendor/]aee_exp/db_history 更新时调用 ``reconciler.wake()``；
+        回滚/自关闭/退出经 ``_clear_aee_wake()`` 清除，防止回调引用已停 reconciler。
+        """
+        try:
+            impl = getattr(self._handle, "impl", None) if self._handle else None
+            setter = getattr(impl, "set_aee_wake", None) if impl is not None else None
+            wake = getattr(self._reconciler, "wake", None) if self._reconciler is not None else None
+            if callable(setter) and callable(wake):
+                setter(wake)
+        except Exception:
+            logger.exception("aee_wake_wire_failed job_id=%d", self._job_id)
+
+    def _clear_aee_wake(self) -> None:
+        """清除 MTK AEE db_history 唤醒回调（reconciler 停摆/回滚/退出后不得再唤醒）。"""
+        try:
+            impl = getattr(self._handle, "impl", None) if self._handle else None
+            setter = getattr(impl, "set_aee_wake", None) if impl is not None else None
+            if callable(setter):
+                setter(None)
+        except Exception:
+            logger.debug("aee_wake_clear_failed job_id=%d", self._job_id)
 
     def _wire_unisoc_wake(self) -> None:
         """#1998：展锐 reconciler 启动成功后，把唤醒回调注入 DeviceLogWatcher。
@@ -497,6 +524,9 @@ class JobSession:
             if platform == PLATFORM_UNISOC:
                 # #1998 P2 实时性：唤醒回调接线（watcher UNIVIEW 事件 → reconciler.wake）
                 self._wire_unisoc_wake()
+            else:
+                # MTK AEE：watcher 仅以 db_history 更新唤醒 AeeDbHistoryReconciler
+                self._wire_aee_wake()
             logger.info(
                 "platform_reconciler_active job_id=%d serial=%s platform=%s",
                 self._job_id, self._serial, platform,
@@ -509,6 +539,7 @@ class JobSession:
             try:
                 if self._handle is not None and self._handle.impl is not None:
                     self._handle.impl.set_aee_reconciler_active(False)
+                    self._clear_aee_wake()
                     self._clear_unisoc_wake()
             except Exception:
                 pass
@@ -533,6 +564,7 @@ class JobSession:
             try:
                 if self._handle is not None and self._handle.impl is not None:
                     self._handle.impl.set_aee_reconciler_active(False)
+                    self._clear_aee_wake()
                     self._clear_unisoc_wake()
             except Exception:
                 logger.exception(

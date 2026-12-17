@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -82,9 +82,9 @@ def test_aee_events_flow_to_outbox_via_batch(db):
         probe_result=_probe_all_root(),
     )
     lines = [
-        "n\t/data/aee_exp\ttrace_a\n",
-        "n\t/data/aee_exp\ttrace_b\n",
-        "n\t/data/aee_exp\ttrace_c\n",
+        "n\t/data/aee_exp\tdb.00.JE\n",
+        "n\t/data/aee_exp\tdb.01.ANR\n",
+        "n\t/data/aee_exp\tdb.02.NE\n",
     ]
     fake = _FakePopen(lines)
     with patch("subprocess.Popen", return_value=fake):
@@ -103,7 +103,7 @@ def test_aee_events_flow_to_outbox_via_batch(db):
     cats = sorted(e["category"] for e in envelopes)
     assert cats == ["AEE", "AEE", "AEE"]
     paths = sorted(e["path_on_device"] for e in envelopes)
-    assert paths == ["/data/aee_exp/trace_a", "/data/aee_exp/trace_b", "/data/aee_exp/trace_c"]
+    assert paths == ["/data/aee_exp/db.00.JE", "/data/aee_exp/db.01.ANR", "/data/aee_exp/db.02.NE"]
     # source/sink 字段契约
     assert all(e["source"] == "inotifyd" for e in envelopes)
     assert all(e["host_id"] == "HOST" and e["device_serial"] == "SX" for e in envelopes)
@@ -198,7 +198,7 @@ def test_stop_drain_flushes_pending_aee(db):
         capability=WatcherCapability.INOTIFYD_ROOT,
         probe_result=_probe_all_root(),
     )
-    lines = ["n\t/data/aee_exp\tlast_trace\n"]
+    lines = ["n\t/data/aee_exp\tdb.99.SWT\n"]
     fake = _FakePopen(lines)
     with patch("subprocess.Popen", return_value=fake):
         watcher.start()
@@ -214,7 +214,7 @@ def test_stop_drain_flushes_pending_aee(db):
 
     rows = db.get_pending_log_signals()
     assert len(rows) == 1, "drain 应把 AEE 事件同步出库"
-    assert rows[0]["envelope"]["path_on_device"] == "/data/aee_exp/last_trace"
+    assert rows[0]["envelope"]["path_on_device"] == "/data/aee_exp/db.99.SWT"
 
 
 # ----------------------------------------------------------------------
@@ -233,8 +233,8 @@ def test_signals_count_matches_outbox(db):
     )
     lines = [
         "n\t/data/aee_exp\tdb.a\n",               # immediate
-        "n\t/data/vendor/aee_exp\ttrace_x\n",     # immediate
-        "n\t/data/vendor/aee_exp\ttrace_y\n",     # immediate
+        "n\t/data/vendor/aee_exp\tdb.01.KE\n",   # immediate
+        "n\t/data/vendor/aee_exp\tdb.02.KE\n",   # immediate
     ]
     fake = _FakePopen(lines)
     with patch("subprocess.Popen", return_value=fake):
@@ -348,7 +348,7 @@ def test_aee_emit_active_when_reconciler_inactive(db):
 
 
 def test_on_pull_done_skips_emit_for_aee_when_reconciler_active(db):
-    """_on_pull_done 路径:reconciler 接管时跳 _safe_emit,但 ArtifactUploader 仍可走。"""
+    """_on_pull_done 路径：reconciler 接管时同时跳过 _safe_emit 与 ArtifactUploader。"""
     watcher = DeviceLogWatcher(
         adb_path="adb", local_db=db,
         host_id="HOST", serial="SR3", job_id=803,
@@ -363,11 +363,74 @@ def test_on_pull_done_skips_emit_for_aee_when_reconciler_active(db):
         "size_bytes":   1024,
         "first_lines":  "header",
     }
-    # 直接驱动 _on_pull_done(模拟 LogPuller 回调)
-    watcher._on_pull_done(_make_aee_event("db.0.0", "AEE"), enrichment)
+    uploader = MagicMock()
+    with patch("backend.agent.artifact_uploader.ArtifactUploader.instance", return_value=uploader):
+        watcher._on_pull_done(_make_aee_event("db.0.0", "AEE"), enrichment)
 
     rows = db.get_pending_log_signals()
     assert rows == [], "reconciler 接管期间 _on_pull_done 不应 emit AEE log_signal"
+    uploader.submit.assert_not_called()
+
+
+def test_aee_reconciler_active_only_wakes_on_db_history_and_skips_puller(db):
+    """reconciler 接管期间，/data/[vendor/]aee_exp 仅 db_history 唤醒 reconciler，不走 puller。"""
+    puller = MagicMock()
+    wake_cb = MagicMock()
+    watcher = DeviceLogWatcher(
+        adb_path="adb", local_db=db,
+        host_id="HOST", serial="SR6", job_id=806,
+        policy=WatcherPolicy(),
+        capability=WatcherCapability.INOTIFYD_ROOT,
+        probe_result=_probe_all_root(),
+        puller=puller,
+        aee_reconciler_active=True,
+    )
+    watcher.set_aee_wake(wake_cb)
+
+    # 非 db_history 文件（slog / 伴生文件 / db 目录本身）一律忽略，不唤醒、不拉取、不 emit
+    for cat, fname in [
+        ("AEE", "slog"),
+        ("AEE", "slog_bak"),
+        ("AEE", "aee.lck"),
+        ("AEE", "file_tree.txt"),
+        ("AEE", "SWT_JBT_TRACES"),
+        ("AEE", "db.00.JE"),
+        ("VENDOR_AEE", "db.02.KernelAPI"),
+    ]:
+        watcher._on_immediate(_make_aee_event(fname, cat))
+
+    wake_cb.assert_not_called()
+    puller.submit.assert_not_called()
+    assert db.get_pending_log_signals() == []
+
+    # db_history 更新 → 立即唤醒 reconciler，仍不走 puller 与 inotifyd emit
+    watcher._on_immediate(_make_aee_event("db_history", "AEE"))
+    watcher._on_immediate(_make_aee_event("db_history", "VENDOR_AEE"))
+
+    assert wake_cb.call_count == 2
+    puller.submit.assert_not_called()
+    assert db.get_pending_log_signals() == []
+
+
+def test_aee_wake_exception_is_swallowed_without_falling_through(db):
+    """db_history 唤醒回调抛异常时被吞掉，不得回落到 LogPuller。"""
+    puller = MagicMock()
+    wake_cb = MagicMock(side_effect=RuntimeError("wake boom"))
+    watcher = DeviceLogWatcher(
+        adb_path="adb", local_db=db,
+        host_id="HOST", serial="SR7", job_id=807,
+        policy=WatcherPolicy(),
+        capability=WatcherCapability.INOTIFYD_ROOT,
+        probe_result=_probe_all_root(),
+        puller=puller,
+        aee_reconciler_active=True,
+    )
+    watcher.set_aee_wake(wake_cb)
+
+    watcher._on_immediate(_make_aee_event("db_history", "AEE"))
+    wake_cb.assert_called_once()
+    puller.submit.assert_not_called()
+    assert db.get_pending_log_signals() == []
 
 
 def test_aee_reconciler_active_does_not_affect_anr(db):

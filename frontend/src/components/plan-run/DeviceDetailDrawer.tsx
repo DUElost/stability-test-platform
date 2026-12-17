@@ -804,14 +804,7 @@ function KvList({ rows }: { rows: KvRow[] }) {
 
 const CRASH_ARTIFACT_TYPES = ['aee_crash', 'vendor_aee_crash', 'bugreport'];
 const AEE_ARTIFACT_TYPES = new Set(['aee_crash', 'vendor_aee_crash']);
-const NON_ISSUE_AEE_EXACT_NAMES = new Set([
-  'aee.lck',
-  'db_history',
-  'file_tree.txt',
-  'swt_jbt_traces',
-  'temp',
-]);
-const NON_ISSUE_AEE_SUFFIXES = ['.lck', '.lock', '.tmp', '.temp'];
+const VALID_AEE_ARTIFACT_PREFIXES = ['db.', 'bugreport'];
 
 function isNonIssueAeeArtifactFilename(filename: string | null | undefined): boolean {
   if (!filename) return false;
@@ -819,12 +812,7 @@ function isNonIssueAeeArtifactFilename(filename: string | null | undefined): boo
   if (!base) return false;
   const normalized = base.replace(/^(?:\d+_)+/, '').toLowerCase();
   if (!normalized) return false;
-  if (NON_ISSUE_AEE_EXACT_NAMES.has(normalized)) return true;
-  if (NON_ISSUE_AEE_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) return true;
-  if (normalized.startsWith('db_history.') || normalized.startsWith('swt_jbt_traces')) {
-    return true;
-  }
-  return false;
+  return !VALID_AEE_ARTIFACT_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 const ARTIFACT_LABELS: Record<string, string> = {

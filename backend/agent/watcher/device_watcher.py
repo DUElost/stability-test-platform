@@ -141,9 +141,10 @@ class DeviceLogWatcher:
         self._probe_result = probe_result
         self._puller = puller   # 5B1: immediate 路径富化，None = 直接 emit
         # M0/PR #2: 当 AeeDbHistoryReconciler 由 JobSession 启动时,本 watcher 跳过
-        # AEE/VENDOR_AEE 的 emit(reconciler 通过 db_history 唯一 emit);
-        # 仍保留 LogPuller pull + ArtifactUploader,ANR/MOBILELOG 不受影响。
+        # AEE/VENDOR_AEE 的 emit/pull/ArtifactUploader,仅在 db_history 更新时唤醒
+        # reconciler(由 reconciler diff db_history 后定向拉取对应的 db.* 目录)。
         self._aee_reconciler_active = bool(aee_reconciler_active)
+        self._aee_wake: Optional[Callable[[], None]] = None
         # #1998 P2 实时性：UNIVIEW inotifyd 事件 → reconciler.wake() 的回调，
         # 由 JobSession 在 UnisocUniviewReconciler 启动成功后注入（见
         # set_unisoc_wake）。None = 未接线，UNIVIEW 事件仍被消费（不 emit）。
@@ -233,6 +234,14 @@ class DeviceLogWatcher:
         reconciler 又没跑,崩溃信号会静默丢失。bool 赋值在 CPython 下原子,无需加锁。
         """
         self._aee_reconciler_active = bool(active)
+
+    def set_aee_wake(self, callback: Optional[Callable[[], None]]) -> None:
+        """注入/清除 AEE/VENDOR_AEE db_history → AeeDbHistoryReconciler.wake() 回调。
+
+        JobSession 在 AeeDbHistoryReconciler 启动成功后注入；回滚/自关闭/退出时传
+        None 清除（与 set_unisoc_wake 对称）。回调抛异常不允许打断事件消费。
+        """
+        self._aee_wake = callback
 
     def set_unisoc_wake(self, callback: Optional[Callable[[], None]]) -> None:
         """#1998 P2 实时性：注入/清除 UNIVIEW → reconciler.wake() 回调。
@@ -508,47 +517,68 @@ class DeviceLogWatcher:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_non_issue_aee_filename(name: Optional[str]) -> bool:
-        """过滤 /data/[vendor/]aee_exp 下伴生的锁/索引/非崩溃元数据文件。"""
+    def _is_aee_db_history_trigger(name: Optional[str]) -> bool:
+        """判断 /data/[vendor/]aee_exp 下事件是否为 db_history 触发点更新。"""
+        if not name:
+            return False
+        base = str(name).rsplit("/", 1)[-1].strip()
+        return base == "db_history"
+
+    @staticmethod
+    def _is_aee_db_entry_name(name: Optional[str]) -> bool:
+        """兜底路径正向判定：仅匹配 MTK AEE 的 db.* 崩溃目录/条目，无需维护黑名单。"""
         if not name:
             return False
         base = str(name).rsplit("/", 1)[-1].strip()
         if not base:
             return False
-        # 剥离 LogPuller 添加的前导 `<timestamp>_` 前缀（兼容直接传原文件名或本地拉取路径）
+        # 剥离 LogPuller 添加的前导 `<timestamp>_` 前缀（兼容原文件名或本地拉取路径）
         parts = base.split("_")
         idx = 0
         while idx < len(parts) - 1 and parts[idx].isdigit():
             idx += 1
         normalized = "_".join(parts[idx:]).lower()
-        if not normalized:
+        return normalized.startswith("db.")
+
+    def _route_aee_reconciler_wake(self, event: WatcherEvent) -> bool:
+        """AeeDbHistoryReconciler 接管期间，AEE/VENDOR_AEE 仅以 db_history 更新唤醒 reconciler。
+
+        不再对 /data/[vendor/]aee_exp 下其它文件执行黑名单过滤、LogPuller 拉取或
+        ArtifactUploader 上送（避免双拉及 slog/aee.lck/file_tree.txt 等伴生文件刷屏）；
+        真实崩溃目录由 reconciler diff db_history 后直接定位并拉取对应 db.* 文件夹。
+        返回 True = 事件已被本路由消费。
+        """
+        if not self._aee_reconciler_active or event.category not in ("AEE", "VENDOR_AEE"):
             return False
-        if normalized in {"aee.lck", "db_history", "file_tree.txt", "swt_jbt_traces", "temp"}:
-            return True
-        if normalized.endswith((".lck", ".lock", ".tmp", ".temp")):
-            return True
-        if normalized.startswith(("db_history.", "swt_jbt_traces")):
-            return True
-        return False
+        if self._is_aee_db_history_trigger(event.filename):
+            wake = self._aee_wake
+            if wake is not None:
+                try:
+                    wake()
+                except Exception:
+                    logger.exception(
+                        "aee_wake_callback_failed serial=%s job=%d",
+                        self._serial, self._job_id,
+                    )
+        return True
 
     def _on_immediate(self, event: WatcherEvent) -> None:
-        """AEE / VENDOR_AEE 类直通：若注入 puller 则走异步 pull + 富化；否则直接 emit。
+        """AEE / VENDOR_AEE / UNIVIEW 类直通路由。
 
-        5B1：关键分叉点。puller 成功/失败都会回调 _on_pull_done → _safe_emit,
-        保证 log_signal 最终落 outbox,不会因 pull 失败而丢信号。
-
-        M0/PR #2:开启 reconciler 后,AEE/VENDOR_AEE 由 reconciler 独占 emit;
-        本路径仅保留 puller 拉文件 + ArtifactUploader,不再直接 emit。
-
-        #1998:UNIVIEW 在进入 puller/emit 之前先被唤醒路由消费——UNIVIEW 已进
-        immediate 集（batch 默认 5s 会吃掉秒级收益），但不允许触发 pull
-        （reconciler 独占拉取，双拉会烧 host 提取预算 #740）。
+        - UNIVIEW（#1998）：仅唤醒 UnisocUniviewReconciler，不走 pull/emit。
+        - AEE / VENDOR_AEE（reconciler 接管）：仅以 db_history 更新唤醒
+          AeeDbHistoryReconciler，由 reconciler 按 db_history 条目拉取对应 db.* 目录，
+          不走 LogPuller 与 ArtifactUploader。
+        - AEE / VENDOR_AEE（reconciler 未接管兜底）：仅放行 db.* 条目进入 puller/emit，
+          避免伴生/锁/slog 等非崩溃文件被误拉取或上送。
         """
         if self._route_unisoc_wake(event):
             return
-        if event.category in ("AEE", "VENDOR_AEE") and self._is_non_issue_aee_filename(event.filename):
+        if self._route_aee_reconciler_wake(event):
+            return
+        if event.category in ("AEE", "VENDOR_AEE") and not self._is_aee_db_entry_name(event.filename):
             logger.debug(
-                "device_log_watcher_skip_non_issue_aee_file serial=%s job=%d cat=%s file=%s",
+                "device_log_watcher_skip_non_db_aee_entry serial=%s job=%d cat=%s file=%s",
                 self._serial, self._job_id, event.category, event.filename,
             )
             return
@@ -576,28 +606,29 @@ class DeviceLogWatcher:
             失败   →  {} （emit 时不写入这些字段）
             超大   →  { size_bytes } （artifact_uri=None，本地文件已删）
 
-        5B2：pull 成功（artifact_uri 非空）且为 AEE/VENDOR_AEE → 额外异步提交到
-        ArtifactUploader。uploader 是 fire-and-forget 单例，失败不影响主 emit 链路。
-
-        M0/PR #2:开启 reconciler 后,AEE/VENDOR_AEE 不再由本路径 emit log_signal
-        (由 AeeDbHistoryReconciler 通过 db_history diff 唯一 emit);
-        ArtifactUploader 仍照常上送。ANR/MOBILELOG 不会走 puller 路径,不受影响。
+        5B2：reconciler 未接管（兜底模式）且 pull 成功（artifact_uri 非空）且为
+        AEE/VENDOR_AEE 的 db.* 条目 → 额外异步提交到 ArtifactUploader。
+        reconciler 接管期间 AEE/VENDOR_AEE 由 reconciler 独占采集，本路径不再 emit 或
+        提交 ArtifactUploader。ANR/MOBILELOG 不会走 puller 路径，不受影响。
         """
         if self._should_emit_inotifyd(event):
             seq_no = self._safe_emit(event, enrichment=enrichment)
             self._maybe_register_device_log_event(event, enrichment, seq_no=seq_no)
-        self._maybe_submit_artifact(event, enrichment)
+            self._maybe_submit_artifact(event, enrichment)
 
     def _maybe_submit_artifact(
         self, event: WatcherEvent, enrichment: Dict[str, Any],
     ) -> None:
-        """仅 AEE / VENDOR_AEE 且 pull 成功（有 artifact_uri）时转发到 ArtifactUploader。
+        """仅兜底模式下 AEE / VENDOR_AEE 的 db.* 条目且 pull 成功时转发到 ArtifactUploader。
 
         严格边界（5B2）：
+            - reconciler 接管期间不走（避免伴生文件污染及双拉）
             - ANR / MOBILELOG 不走（快路径只记元数据）
             - 超大文件（artifact_uri=None，仅 size_bytes）不走
             - 任何异常必须被吞：log_signal 已 emit 成功，artifact 入库失败不能回退
         """
+        if self._aee_reconciler_active and event.category in ("AEE", "VENDOR_AEE"):
+            return
         artifact_uri = enrichment.get("artifact_uri")
         if not artifact_uri:
             return
@@ -608,11 +639,10 @@ class DeviceLogWatcher:
         artifact_type = cat_to_type.get(event.category)
         if artifact_type is None:
             return
-        if self._is_non_issue_aee_filename(event.filename) or self._is_non_issue_aee_filename(
-            str(artifact_uri)
-        ):
+        candidate_name = event.filename or str(artifact_uri)
+        if not self._is_aee_db_entry_name(candidate_name):
             logger.debug(
-                "device_log_watcher_artifact_skip_non_issue serial=%s job=%d file=%s uri=%s",
+                "device_log_watcher_artifact_skip_non_db serial=%s job=%d file=%s uri=%s",
                 self._serial, self._job_id, event.filename, artifact_uri,
             )
             return
