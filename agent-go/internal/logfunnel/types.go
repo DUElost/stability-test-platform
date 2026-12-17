@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -127,7 +128,7 @@ func ClassifyIOError(err error, detail string) *HealthError {
 			Err:    err,
 		}
 	}
-	if isPermissionDeniedText(err.Error()) {
+	if isPermissionDeniedError(err) {
 		return &HealthError{
 			Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
 			Detail: detail,
@@ -141,19 +142,50 @@ func ClassifyIOError(err error, detail string) *HealthError {
 	}
 }
 
+var (
+	// Matches exact POSIX EPERM (1) or EACCES (13) from adb.Client.Stat64
+	// ("remote stat errno=13") without false-matching errno=12 / errno=130.
+	permErrnoRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z_])errno=(?:1|13)(?:$|[^0-9])`)
+	// Matches exact POSIX ENOENT (2) without false-matching errno=20.
+	notFoundErrnoRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z_])errno=2(?:$|[^0-9])`)
+)
+
+func isPermissionDeniedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM) ||
+		isPermissionDeniedText(err.Error())
+}
+
 func isPermissionDeniedText(text string) bool {
 	low := strings.ToLower(text)
 	return strings.Contains(low, "permission denied") ||
 		strings.Contains(low, "operation not permitted") ||
 		strings.Contains(low, "eacces") ||
-		strings.Contains(low, "eperm")
+		strings.Contains(low, "eperm") ||
+		permErrnoRe.MatchString(low)
+}
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		isNotFoundText(err.Error())
 }
 
 func isNotFoundText(text string) bool {
 	low := strings.ToLower(text)
 	return strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "no such file") ||
+		strings.Contains(low, "does not exist") ||
 		strings.Contains(low, "not found") ||
-		strings.Contains(low, "enoent")
+		strings.Contains(low, "enoent") ||
+		notFoundErrnoRe.MatchString(low)
 }
 
 // PlatformTag returns the canonical lowercase platform token used in signatures and keys.

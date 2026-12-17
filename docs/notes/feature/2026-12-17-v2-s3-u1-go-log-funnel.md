@@ -12,7 +12,7 @@ Related: [ADR-0076](../../adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel
 1. **端侧单轨采集与严格基线冻结（`agent-go/internal/logfunnel/`）**：
    - `PlatformRoutingCollector` 在「阶段 2 完成 → 阶段 3 启动前」单次 `getprop` 探测设备平台与 `build_version`（传输/权限错误直接透传，避免瞬态 ADB 失败误把 UNISOC 路由至 MTK；仅属性为空时 fail-open 至 MTK；缺失 `build_version` 返回空串不伪造 `"unknown"`，对齐 ADR-0077 D2 `#4417`）；
    - `MTKCollector` 冻结 `/data/aee_exp/db_history` 与 `/data/vendor/aee_exp/db_history` 基线行集（根治 `#3936`/`#4033`），直接执行 `cat <path>` 消除 POSIX `[ -e ]` 对父目录 `EACCES` 静默致盲（`#3786`），按 `backend/agent/contracts/occurrence_key.py` 长度前缀 SHA-256 公式（含完整 `db_path`、原文时间戳 `aee_ts` 与 `raw_event_type`）生成发生键防止 `db.NN` 回绕与 system/vendor 槽位碰撞；4B 轮询增量 `db.*` 目录经原生 ADB 5037 `Sync` 安全递归拉取（跳过符号链接、安全备份回滚重命名），解析 `ZZ_INTERNAL` 与 `__exp_main.txt`（3 行前瞻）与 `aee_metadata.py` 1:1 对齐；
-   - `UNISOCCollector` 仅扫描唯一权威根 `/data/ylog/uniview_exception`（shell 回退直调 `ls -1p` 仅收目录并真实暴露 `EACCES`），按远端 `unievent_info` 内容签名（`size+mtime+hash`）与多发生列表解析支持 `#2010` 复用目录追加新崩溃与写中竞态重试，并严格过滤 `#2083` 正常重启 `normalboot`；
+   - `UNISOCCollector` 仅扫描唯一权威根 `/data/ylog/uniview_exception`（shell 回退直调 `ls -1p` 仅收目录并真实暴露 `EACCES`），按远端 `unievent_info` 内容签名（`size+mtime+hash`）与多发生列表解析支持 `#2010` 复用目录追加新崩溃与写中竞态重试（批次内对同文件重复发生键去重），统一经 `isNotFoundError` / `isPermissionDeniedError` 识别真实 `adb.Client` 的 `os.ErrNotExist`、`os.ErrPermission` 与 `STA2` 内核 `errno=13`/`errno=1`（确保缺失目录早退、`unievent_info.json` 兼容回退及权限拒绝精确分类），并严格过滤 `#2083` 正常重启 `normalboot`；
    - 风险分级严格遵循 ADR-0045 D2/D4 与 `classify_single_event_risk_level`（无规则命中返回 `RISK_LEVEL_UNKNOWN`，绝不折叠为 `B`）；区分瞬态离线抖动（恢复在线且 `FlushFinal` 干净通过后回切 `COLLECTOR_HEALTH_OK` 与 `Complete=true`）与不可恢复丢件/持久盲态（`permanentLoss` 保持 `Complete=false`）；权限拒绝与磁盘满通过 `HealthError` / `engine.HealthStatusCarrier` 显性上报（`#3786`）。
 2. **本地原件保护护栏与流式 `tar.zst` 代表直传（`spool.go` / `uploader.go`）**：
    - `SpoolManager` 持久化原子 `spool_index.json`（`0700`），且在发送 `LogOccurrenceSummary` 之前先登记本地原件目录；`PruneExpired` 严格要求 `VerifiedRemote == true && now >= RetentionUntilUnixMs`，未获远端核验的原件永不删除（ADR-0076 D2.4 / ADR-0062 I4）；
@@ -29,7 +29,7 @@ Related: [ADR-0076](../../adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel
 
 ## Verification
 
-- `agent-go` 全量 `go vet ./...` 与 `go test -race -count=1 ./...`（含新增 `internal/logfunnel` 解析/原件保护/MTK&UNISOC 采集/预签名直传测试、`internal/engine` 权限健康态与 fail-closed 水线测试、`cmd/stp-agent` 嵌入式 NATS `RepresentativeUploadGrant` 端到端测试）；
+- `agent-go` 全量 `go vet ./...` 与 `go test -race -count=1 ./...`（含新增 `internal/logfunnel` 解析/原件保护/MTK&UNISOC 采集/真实 `adb.Client` TCP 5037 Sync 互操作测试/预签名直传测试、`internal/engine` 权限健康态与 fail-closed 水线测试、`cmd/stp-agent` 嵌入式 NATS `RepresentativeUploadGrant` 端到端测试）；
 - `CGO_ENABLED=0 go build ./cmd/stp-agent` 零 CGo 静态二进制与生产依赖图检查（确认无 `nats-server` 测试依赖泄漏）；
 - 仓库静态门禁：`gen_proto_v2.py --check`、`check-internal-ip-leak.py --check`、`check_governance_surface.py`、`check_transitions.py`、`ruff`、`compileall`。
 

@@ -148,7 +148,17 @@ func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInf
 			continue
 		}
 		text, pullErr := c.pullUniviewInfoText(ctx, info.DeviceSerial, dirName)
-		if pullErr == nil {
+		if pullErr != nil {
+			if isPermissionDeniedError(pullErr) {
+				he := ClassifyIOError(pullErr, "unisoc_baseline_pull:"+dirName)
+				c.setHealth(he.CollectorHealthStatus(), true)
+				return 0, he
+			}
+			if isNotFoundError(pullErr) {
+				// Disappeared between Stat64 and Pull; do not mark processed.
+				continue
+			}
+		} else {
 			res := ParseUnieventInfoText(text, dirName)
 			remoteDir := path.Join(UnisocUniviewRoot, dirName)
 			for _, occ := range res.Occurrences {
@@ -405,6 +415,7 @@ func (c *UNISOCCollector) ingestDir(
 		occKey string
 	}
 	var toEmit []pendingOcc
+	seenBatch := make(map[string]struct{}, len(parseRes.Occurrences))
 	c.mu.Lock()
 	for _, occ := range parseRes.Occurrences {
 		occKey := ComputeOccurrenceKey(
@@ -423,6 +434,10 @@ func (c *UNISOCCollector) ingestDir(
 		if _, inSeen := c.seenOccKeys[occKey]; inSeen {
 			continue
 		}
+		if _, inBatch := seenBatch[occKey]; inBatch {
+			continue
+		}
+		seenBatch[occKey] = struct{}{}
 		toEmit = append(toEmit, pendingOcc{meta: occ, occKey: occKey})
 	}
 	c.mu.Unlock()
@@ -526,14 +541,14 @@ func (c *UNISOCCollector) probeUniviewInfoSig(ctx context.Context, serial, dirNa
 			}
 			return fmt.Sprintf("f=%s:sz=%d:mt=%d", fname, st.Size, st.ModTime.UnixNano()), true, nil
 		}
-		if isPermissionDeniedText(err.Error()) {
+		if isPermissionDeniedError(err) {
 			return "", false, &HealthError{
 				Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
 				Detail: remoteInfo,
 				Err:    err,
 			}
 		}
-		if !isNotFoundText(err.Error()) {
+		if !isNotFoundError(err) {
 			return "", false, ClassifyIOError(err, "stat_unievent_info:"+remoteInfo)
 		}
 	}
@@ -547,7 +562,7 @@ func (c *UNISOCCollector) pullUniviewInfoText(ctx context.Context, serial, dirNa
 		lw := &limitedBytesWriter{buf: &buf, limit: maxBaselineInfoBytes}
 		if _, err := c.dev.Pull(ctx, serial, remoteInfo, lw); err == nil {
 			return buf.String(), nil
-		} else if !isNotFoundText(err.Error()) {
+		} else if !isNotFoundError(err) {
 			return "", err
 		}
 	}
@@ -651,14 +666,14 @@ func (c *UNISOCCollector) listUniviewDirs(ctx context.Context, serial string) ([
 		return out, nil
 	}
 
-	if isPermissionDeniedText(err.Error()) {
+	if isPermissionDeniedError(err) {
 		return nil, &HealthError{
 			Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
 			Detail: UnisocUniviewRoot,
 			Err:    err,
 		}
 	}
-	if isNotFoundText(err.Error()) {
+	if isNotFoundError(err) {
 		return nil, nil
 	}
 

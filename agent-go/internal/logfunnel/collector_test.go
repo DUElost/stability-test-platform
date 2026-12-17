@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -70,7 +74,7 @@ func (f *fakeDeviceClient) List(_ context.Context, _, remoteDir string) ([]adb.D
 	}
 	entries, ok := f.dirs[clean]
 	if !ok {
-		return nil, errors.New("no such file or directory")
+		return nil, &adb.ProtocolError{Service: "sync:LIST", Message: "does not exist", Cause: os.ErrNotExist}
 	}
 	cp := append([]adb.DirEntry(nil), entries...)
 	return cp, nil
@@ -86,7 +90,7 @@ func (f *fakeDeviceClient) Pull(_ context.Context, _, remotePath string, dst io.
 	data, ok := f.files[remotePath]
 	f.mu.Unlock()
 	if !ok {
-		return adb.PullResult{}, errors.New("no such file or directory")
+		return adb.PullResult{}, &adb.ProtocolError{Service: "sync:RECV", Message: "does not exist", Cause: os.ErrNotExist}
 	}
 	n, err := dst.Write(data)
 	if err != nil {
@@ -109,7 +113,8 @@ func (f *fakeDeviceClient) Stat64(_ context.Context, _, remotePath string) (adb.
 	if _, ok := f.dirs[strings.TrimRight(remotePath, "/")]; ok {
 		return adb.FileStat{Mode: posixTypeDir | 0o755}, nil
 	}
-	return adb.FileStat{}, errors.New("no such file or directory")
+	// Align with production adb.Client.Stat64 (sync.go:168,216,248) which returns os.ErrNotExist.
+	return adb.FileStat{}, os.ErrNotExist
 }
 
 // realShellDeviceClient executes commands on real local /bin/sh to verify POSIX
@@ -546,5 +551,389 @@ func TestPlatformRoutingCollectorSurfacesProbeErrors(t *testing.T) {
 	col := factory(engine.JobInfo{JobID: 8001, DeviceSerial: "UNI-OFFLINE"})
 	if _, err := col.FreezeBaseline(context.Background(), engine.JobInfo{JobID: 8001, DeviceSerial: "UNI-OFFLINE"}); err == nil {
 		t.Fatalf("N1 regression: FreezeBaseline swallowed ProbeDeviceMetadata error and misrouted device")
+	}
+}
+
+func TestErrorClassificationMatchesRealADBSentinelAndErrno(t *testing.T) {
+	notFoundCases := []error{
+		os.ErrNotExist,
+		fmt.Errorf("wrapped: %w", os.ErrNotExist),
+		&adb.ProtocolError{Service: "sync:LIST", Message: "does not exist", Cause: os.ErrNotExist},
+		errors.New("file does not exist"),
+		errors.New("adb protocol error (sync:STA2): remote stat errno=2"),
+	}
+	for _, err := range notFoundCases {
+		if !isNotFoundError(err) {
+			t.Fatalf("expected isNotFoundError(%v) == true", err)
+		}
+	}
+	if isNotFoundError(errors.New("remote stat errno=20")) {
+		t.Fatalf("errno=20 (ENOTDIR) must not false-match ENOENT")
+	}
+
+	permCases := []error{
+		os.ErrPermission,
+		fmt.Errorf("wrapped: %w", os.ErrPermission),
+		&adb.ProtocolError{Service: "sync:STA2", Message: "remote stat errno=13"},
+		&adb.ProtocolError{Service: "sync:STA2", Message: "remote stat errno=1"},
+		errors.New("Permission denied"),
+	}
+	for _, err := range permCases {
+		if !isPermissionDeniedError(err) {
+			t.Fatalf("expected isPermissionDeniedError(%v) == true", err)
+		}
+		he := ClassifyIOError(err, "test_perm")
+		if he.Status != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+			t.Fatalf("ClassifyIOError(%v) status=%v, want PERMISSION_DENIED", err, he.Status)
+		}
+	}
+	for _, nonPerm := range []error{
+		errors.New("remote stat errno=12"),
+		errors.New("remote stat errno=130"),
+		errors.New("remote stat errno=17"),
+	} {
+		if isPermissionDeniedError(nonPerm) {
+			t.Fatalf("expected isPermissionDeniedError(%v) == false", nonPerm)
+		}
+	}
+}
+
+// loopbackADBServer implements a minimal real ADB 5037 smart-socket + sync wire server
+// so production adb.Client error semantics (os.ErrNotExist, STA2 errno=2/13, LIST/RECV FAIL)
+// are exercised end-to-end against UNISOCCollector without mock drift (R2-1).
+type loopbackADBServer struct {
+	ln           net.Listener
+	mu           sync.Mutex
+	dirs         map[string][]adb.DirEntry
+	files        map[string][]byte
+	fileModTime  map[string]time.Time
+	statErrnos   map[string]uint32
+	shellCalls   int
+	closed       bool
+	activeConns  map[net.Conn]struct{}
+}
+
+func startLoopbackADBServer(t *testing.T) *loopbackADBServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback adb: %v", err)
+	}
+	s := &loopbackADBServer{
+		ln:          ln,
+		dirs:        map[string][]adb.DirEntry{},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+		statErrnos:  map[string]uint32{},
+		activeConns: map[net.Conn]struct{}{},
+	}
+	go s.acceptLoop()
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *loopbackADBServer) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	_ = s.ln.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *loopbackADBServer) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.activeConns[conn] = struct{}{}
+		s.mu.Unlock()
+		go func() {
+			defer func() {
+				s.mu.Lock()
+				delete(s.activeConns, conn)
+				s.mu.Unlock()
+				_ = conn.Close()
+			}()
+			s.handleConn(conn)
+		}()
+	}
+}
+
+func readADBLenPrefixed(r io.Reader) (string, error) {
+	var hexLen [4]byte
+	if _, err := io.ReadFull(r, hexLen[:]); err != nil {
+		return "", err
+	}
+	n, err := strconv.ParseInt(string(hexLen[:]), 16, 32)
+	if err != nil || n < 0 {
+		return "", fmt.Errorf("bad hex len %q", string(hexLen[:]))
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+func writeADBSyncFail(w io.Writer, msg string) {
+	var hdr [8]byte
+	copy(hdr[:4], "FAIL")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(msg)))
+	_, _ = w.Write(hdr[:])
+	_, _ = w.Write([]byte(msg))
+}
+
+func (s *loopbackADBServer) handleConn(conn net.Conn) {
+	req, err := readADBLenPrefixed(conn)
+	if err != nil {
+		return
+	}
+	if strings.HasPrefix(req, "host:transport:") {
+		_, _ = conn.Write([]byte("OKAY"))
+		req, err = readADBLenPrefixed(conn)
+		if err != nil {
+			return
+		}
+	}
+	switch {
+	case req == "sync:":
+		_, _ = conn.Write([]byte("OKAY"))
+		s.handleSync(conn)
+	case strings.HasPrefix(req, "shell,v2:"):
+		s.mu.Lock()
+		s.shellCalls++
+		s.mu.Unlock()
+		_, _ = conn.Write([]byte("OKAY"))
+		// Return empty stdout with exit=0.
+		var frame [6]byte
+		frame[0] = 3 // exit
+		binary.LittleEndian.PutUint32(frame[1:5], 1)
+		frame[5] = 0
+		_, _ = conn.Write(frame[:])
+	default:
+		msg := "unsupported:" + req
+		_, _ = fmt.Fprintf(conn, "FAIL%04x%s", len(msg), msg)
+	}
+}
+
+func (s *loopbackADBServer) handleSync(conn net.Conn) {
+	var hdr [8]byte
+	for {
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		id := string(hdr[:4])
+		argLen := binary.LittleEndian.Uint32(hdr[4:8])
+		if id == "QUIT" {
+			return
+		}
+		arg := make([]byte, argLen)
+		if argLen > 0 {
+			if _, err := io.ReadFull(conn, arg); err != nil {
+				return
+			}
+		}
+		p := string(arg)
+		switch id {
+		case "STA2":
+			s.mu.Lock()
+			forcedErrno, hasForced := s.statErrnos[p]
+			data, ok := s.files[p]
+			mt := s.fileModTime[p]
+			s.mu.Unlock()
+			var resp [72]byte
+			copy(resp[:4], "STA2")
+			if hasForced {
+				binary.LittleEndian.PutUint32(resp[4:8], forcedErrno)
+			} else if !ok {
+				binary.LittleEndian.PutUint32(resp[4:8], 2) // POSIX ENOENT -> os.ErrNotExist
+			} else {
+				if mt.IsZero() {
+					mt = time.Unix(1797473000, 0)
+				}
+				binary.LittleEndian.PutUint32(resp[24:28], posixTypeReg|0o644)
+				binary.LittleEndian.PutUint64(resp[40:48], uint64(len(data)))
+				binary.LittleEndian.PutUint64(resp[56:64], uint64(mt.Unix()))
+			}
+			_, _ = conn.Write(resp[:])
+		case "LIST":
+			s.mu.Lock()
+			entries, ok := s.dirs[p]
+			s.mu.Unlock()
+			if !ok {
+				writeADBSyncFail(conn, "does not exist")
+				return
+			}
+			for _, e := range entries {
+				var dent [20]byte
+				copy(dent[:4], "DENT")
+				binary.LittleEndian.PutUint32(dent[4:8], e.Mode)
+				binary.LittleEndian.PutUint32(dent[8:12], e.Size)
+				binary.LittleEndian.PutUint32(dent[12:16], uint32(e.ModTime.Unix()))
+				binary.LittleEndian.PutUint32(dent[16:20], uint32(len(e.Name)))
+				_, _ = conn.Write(dent[:])
+				_, _ = conn.Write([]byte(e.Name))
+			}
+			var done [20]byte
+			copy(done[:4], "DONE")
+			_, _ = conn.Write(done[:])
+		case "RECV":
+			s.mu.Lock()
+			data, ok := s.files[p]
+			s.mu.Unlock()
+			if !ok {
+				writeADBSyncFail(conn, "does not exist")
+				return
+			}
+			if len(data) > 0 {
+				var dh [8]byte
+				copy(dh[:4], "DATA")
+				binary.LittleEndian.PutUint32(dh[4:8], uint32(len(data)))
+				_, _ = conn.Write(dh[:])
+				_, _ = conn.Write(data)
+			}
+			var done [8]byte
+			copy(done[:4], "DONE")
+			_, _ = conn.Write(done[:])
+		}
+	}
+}
+
+func TestUNISOCCollectorRealADBClientTCP5037SyncInterop(t *testing.T) {
+	srv := startLoopbackADBServer(t)
+	realClient, err := adb.NewClient(srv.ln.Addr().String())
+	if err != nil {
+		t.Fatalf("adb.NewClient: %v", err)
+	}
+	realClient.DialTimeout = 2 * time.Second
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col := NewUNISOCCollector(realClient, spool, CollectorConfig{PollInterval: 20 * time.Millisecond})
+	col.SetBuildVersion("P532AA-16-V170")
+	info := engine.JobInfo{
+		PlanRunID: 901, RootPlanRunID: 901, JobID: 9011,
+		HostID: "h-uni-adb", DeviceSerial: "UNI-REAL-ADB", ExecutionEpoch: 1, LeaseFencingToken: 41,
+	}
+
+	var mu sync.Mutex
+	var occs []*agentv2.LogOccurrenceSummary
+	var healths []*agentv2.CollectorHealthReport
+	col.SetEmitters(
+		func(h *agentv2.CollectorHealthReport) {
+			mu.Lock()
+			healths = append(healths, h)
+			mu.Unlock()
+		},
+		func(o *agentv2.LogOccurrenceSummary) {
+			mu.Lock()
+			occs = append(occs, o)
+			mu.Unlock()
+		},
+	)
+
+	// 1. Missing root on FreezeBaseline: LIST returns FAIL("does not exist") -> os.ErrNotExist.
+	//    Must return cleanly WITHOUT triggering unnecessary shell fallback!
+	if _, err := col.FreezeBaseline(context.Background(), info); err != nil {
+		t.Fatalf("FreezeBaseline on missing root via real adb.Client: %v", err)
+	}
+	srv.mu.Lock()
+	shellsAfterMissingRoot := srv.shellCalls
+	srv.mu.Unlock()
+	if shellsAfterMissingRoot != 0 {
+		t.Fatalf("R2-1 regression: listUniviewDirs fell back to shell (%d calls) instead of honoring os.ErrNotExist", shellsAfterMissingRoot)
+	}
+
+	// 2. R2-1a: Write-in-progress dir JE.103000002 (no unievent_info -> STA2 errno=2 -> os.ErrNotExist).
+	//    Must NOT report COLLECTOR_HEALTH_ERROR and must stay retryable!
+	srv.mu.Lock()
+	srv.dirs[UnisocUniviewRoot] = []adb.DirEntry{
+		{Name: "JE.103000002", Mode: posixTypeDir | 0o755},
+	}
+	srv.dirs[path.Join(UnisocUniviewRoot, "JE.103000002")] = []adb.DirEntry{}
+	srv.mu.Unlock()
+
+	if err := col.pollOnce(context.Background(), info); err != nil {
+		t.Fatalf("R2-1a regression: write-in-progress dir with real os.ErrNotExist failed pollOnce: %v", err)
+	}
+
+	// 3. R2-1b + N8: Now flush JE.103000002/unievent_info (with DUPLICATE identical crash lines for N8)
+	//    AND add legacy JE.103000008 using ONLY unievent_info.json (primary unievent_info returns os.ErrNotExist)!
+	dupInfo := `{"event_id":"103000002","event_name":"Java Crash"}` + "\n" +
+		`{"kick_datetime":"2026-12-17_15:00:00","proc":"com.dup.app","tag":"system_app_crash"}` + "\n" +
+		`{"kick_datetime":"2026-12-17_15:00:00","proc":"com.dup.app","tag":"system_app_crash"}` + "\n"
+	legacyJSON := `{"event_id":"103000008","event_name":"Native Crash"}` + "\n" +
+		`{"kick_datetime":"2026-12-17_15:01:00","proc":"com.legacy.json","tag":"system_app_native_crash"}` + "\n"
+
+	srv.mu.Lock()
+	srv.dirs[UnisocUniviewRoot] = []adb.DirEntry{
+		{Name: "JE.103000002", Mode: posixTypeDir | 0o755},
+		{Name: "JE.103000008", Mode: posixTypeDir | 0o755},
+	}
+	srv.dirs[path.Join(UnisocUniviewRoot, "JE.103000002")] = []adb.DirEntry{
+		{Name: "unievent_info", Mode: posixTypeReg | 0o644, Size: uint32(len(dupInfo))},
+	}
+	srv.files[path.Join(UnisocUniviewRoot, "JE.103000002/unievent_info")] = []byte(dupInfo)
+	srv.dirs[path.Join(UnisocUniviewRoot, "JE.103000008")] = []adb.DirEntry{
+		{Name: "unievent_info.json", Mode: posixTypeReg | 0o644, Size: uint32(len(legacyJSON))},
+	}
+	srv.files[path.Join(UnisocUniviewRoot, "JE.103000008/unievent_info.json")] = []byte(legacyJSON)
+	srv.mu.Unlock()
+
+	wm, err := col.FlushFinal(context.Background(), info)
+	if err != nil {
+		t.Fatalf("R2-1b regression: FlushFinal failed with real adb.Client: %v", err)
+	}
+	if !wm.Complete || wm.OccurrenceCount != 2 || wm.FinalSeq != 2 {
+		t.Fatalf("R2-1b/N8 regression: expected Complete=true & 2 unique occurrences (1 deduped + 1 legacy .json), got %+v", wm)
+	}
+	mu.Lock()
+	gotOccs := append([]*agentv2.LogOccurrenceSummary(nil), occs...)
+	mu.Unlock()
+	if len(gotOccs) != 2 {
+		t.Fatalf("expected 2 emitted occurrences, got %d", len(gotOccs))
+	}
+	if !strings.Contains(gotOccs[0].GetIssueSignature(), "com.dup.app") ||
+		!strings.Contains(gotOccs[1].GetIssueSignature(), "com.legacy.json") {
+		t.Fatalf("unexpected signatures: %q | %q", gotOccs[0].GetIssueSignature(), gotOccs[1].GetIssueSignature())
+	}
+
+	// 4. R2-1c: STA2 returning POSIX errno=13 ("remote stat errno=13") MUST classify as PERMISSION_DENIED!
+	srv.mu.Lock()
+	srv.dirs[UnisocUniviewRoot] = append(srv.dirs[UnisocUniviewRoot], adb.DirEntry{Name: "JE.103000013", Mode: posixTypeDir | 0o755})
+	srv.statErrnos[path.Join(UnisocUniviewRoot, "JE.103000013/unievent_info")] = 13 // EACCES
+	srv.mu.Unlock()
+
+	err = col.pollOnce(context.Background(), info)
+	if err == nil {
+		t.Fatalf("expected permission error on STA2 errno=13")
+	}
+	if got := engine.HealthStatusFromError(err); got != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+		t.Fatalf("R2-1c regression: STA2 errno=13 status=%v, want COLLECTOR_HEALTH_PERMISSION_DENIED (err=%v)", got, err)
+	}
+	mu.Lock()
+	lastH := healths[len(healths)-1].GetStatus()
+	mu.Unlock()
+	if lastH != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+		t.Fatalf("expected emitted health COLLECTOR_HEALTH_PERMISSION_DENIED, got %v", lastH)
 	}
 }
