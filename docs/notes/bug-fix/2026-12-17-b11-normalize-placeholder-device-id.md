@@ -1,5 +1,9 @@
 # B11 身份解析归一化 org.xls 占位 DeviceId 与 vendor_aee_exp 路径（#4520）
 
+Status: implemented
+Class: bug-fix
+Related: #4520
+
 ## Decision
 
 在 `backend/services/jira_handoff_identity.py` 中复用共享契约 `backend/agent/contracts/scan_device_id.py` 的 `normalize_device_id()`，并将 `_AEE_EXP_ENTRY_RE` 扩展为同时匹配 `aee_exp` 与 `vendor_aee_exp`：
