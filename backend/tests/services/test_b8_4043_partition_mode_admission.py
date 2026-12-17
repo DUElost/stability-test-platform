@@ -606,3 +606,95 @@ def test_fixated_dedup_first_keeps_mode_and_records_capability_gap(
         ]
     finally:
         reset_scheduler_settings_cache()
+
+
+def test_mtk_all_runs_rollout_admits_at_or_above_floor_and_protects_historical_runs(db_session):
+    """全量放量模式：>= 水位线的新建 MTK 分区自动准入 DEDUP_FIRST，< 水位线保持存量 CURRENT（D13.2）。"""
+    old_run = _plan_run(db_session, status="SUCCESS")
+    new_run = _plan_run(db_session, status="RUNNING")
+    canary_run = _plan_run(db_session, status="RUNNING")
+    assert old_run.id < new_run.id < canary_run.id
+
+    h_ok = _host(db_session)
+    _device_job(db_session, old_run, h_ok, platform="MTK")
+    _device_job(db_session, new_run, h_ok, platform="MTK")
+    _device_job(db_session, new_run, h_ok, platform="UNISOC")
+    _device_job(db_session, canary_run, h_ok, platform="MTK")
+
+    settings = _settings(
+        stp_dedup_first_mtk_all_runs=True,
+        stp_dedup_first_min_plan_run_id=new_run.id,
+        stp_dedup_first_plan_run_ids="",
+    )
+
+    # 低于水位线的历史/在途分区不被全量开关改写（ADR-0062 D13 第 2 条）
+    old_decision = _decide(db_session, old_run.id, settings=settings)
+    assert (old_decision.mode, old_decision.reason) == (None, admission.REASON_BELOW_ROLLOUT_FLOOR)
+    assert admission.is_dedup_candidate(db_session, old_run.id, platform="mtk", settings=settings) is False
+    assert admission.fixate_partition_mode(
+        db_session, old_run.id, entrypoint=admission.ENTRY_EXTRACT, settings=settings,
+    ) is None
+    db_session.commit()
+    assert _mode_rows(db_session, old_run.id) == []
+
+    # 达到水位线的 MTK 分区自动准入，展锐侧仍拒绝写入（D13 第 3 条）
+    new_decision = _decide(db_session, new_run.id, settings=settings)
+    assert (new_decision.mode, new_decision.reason) == (
+        facts.PARTITION_MODE_DEDUP_FIRST, admission.REASON_OWNER_ADMITTED,
+    )
+    assert new_decision.detail["admission_source"] == "mtk_all_runs"
+    assert admission.is_dedup_candidate(db_session, new_run.id, platform="mtk", settings=settings) is True
+    assert admission.fixate_partition_mode(
+        db_session, new_run.id, entrypoint=admission.ENTRY_SHADOW_SWEEP, settings=settings,
+    ) == facts.PARTITION_MODE_DEDUP_FIRST
+    assert _decide(db_session, new_run.id, platform="unisoc", settings=settings).reason == (
+        admission.REASON_NON_MTK_PARTITION
+    )
+    db_session.commit()
+    assert [(row.platform, row.mode) for row in _mode_rows(db_session, new_run.id)] == [
+        ("mtk", "DEDUP_FIRST"),
+    ]
+
+    # 更高 ID 同样自动准入；关闭全量开关后已固化分区保持 DEDUP_FIRST（D13 第 5 条）
+    assert admission.fixate_partition_mode(
+        db_session, canary_run.id, entrypoint=admission.ENTRY_SCAN_TASK, settings=settings,
+    ) == facts.PARTITION_MODE_DEDUP_FIRST
+    db_session.commit()
+    disabled = _settings(stp_dedup_first_enabled=False, stp_dedup_first_mtk_all_runs=False)
+    assert _decide(db_session, new_run.id, settings=disabled).mode == "DEDUP_FIRST"
+
+
+def test_mtk_all_runs_rollout_keeps_capability_hold_and_old_chain_rejection(db_session):
+    """全量放量模式不放松任何安全门禁：缺能力仍硬阻断（held），有旧链痕迹仍固化 CURRENT。"""
+    held_run = _plan_run(db_session, status="RUNNING")
+    dirty_run = _plan_run(db_session, status="RUNNING")
+
+    bad_host = _host(db_session, capabilities=[])
+    good_host = _host(db_session)
+    _device_job(db_session, held_run, bad_host, platform="MTK")
+    _device_job(db_session, dirty_run, good_host, platform="MTK")
+    db_session.add(PlanRunArtifact(
+        plan_run_id=dirty_run.id, artifact_type="scan_result_xls", host_id=good_host,
+        storage_uri=f"/mnt/stp-log/dedup/{dirty_run.id}/mtk/{good_host}_org.xls",
+    ))
+    db_session.commit()
+
+    settings = _settings(
+        stp_dedup_first_mtk_all_runs=True,
+        stp_dedup_first_min_plan_run_id=held_run.id,
+    )
+
+    action = admission.partition_action(
+        db_session, held_run.id, platform="mtk", entrypoint=admission.ENTRY_SHADOW_SWEEP,
+        settings=settings, record_current_fallback=True,
+    )
+    assert (action.mode, action.held, action.reason) == (
+        None, True, admission.REASON_CAPABILITY_UNVERIFIED,
+    )
+    db_session.commit()
+    assert _mode_rows(db_session, held_run.id) == []
+
+    dirty_decision = _decide(db_session, dirty_run.id, settings=settings)
+    assert (dirty_decision.mode, dirty_decision.reason) == (
+        facts.PARTITION_MODE_CURRENT, admission.REASON_OLD_CHAIN_EFFECTS,
+    )
