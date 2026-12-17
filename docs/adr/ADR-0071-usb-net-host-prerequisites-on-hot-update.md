@@ -1,10 +1,11 @@
 # ADR-0071：统一主机能力前置收敛与热更新集成契约
 
-- 状态：**Accepted** v1.0（2026-12-07 Owner 依据 PR #4381 独立复核通过（`93ca05471`）裁决接受；按 ADR-0058 待立项拆批实施）
+- 状态：**Accepted** v1.1（2026-12-15 Owner 联合收敛裁决，锚定 `#4392` `issuecomment-7730484069` 与 `#4212` `issuecomment-7730505045`；原 v1.0 经 PR #4381 独立复核通过 `93ca05471`）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-12-06
 - 版本记录：
+  - v1.1（2026-12-17，落实 2026-12-15 Owner 联合收敛裁决，见 `#4392` [issuecomment-7730484069](https://github.com/DUElost/stability-test-platform/issues/4392#issuecomment-7730484069) 与 `#4212` [issuecomment-7730505045](https://github.com/DUElost/stability-test-platform/issues/4212#issuecomment-7730505045)）：增补「主机待用设施与设备占用分离」与禁用/重配清理契约（§3.6、§4.2）：① 控制面（`host_capabilities.py`、`host_maintenance.py`、`host_upgrade_gate.py`）与管理部署端（`converge_host_capabilities.yml`、`update_agent.yml`）共用统一受管状态探针（`usbnet_host_probe.py`），联合核对控制面全源未释放会话、Agent 本地未完成义务、特权活跃绑定、真实网桥成员（`/sys/class/net/br-stpusb-*/brif`）与受管设施状态；② 已授权启用主机上零义务、零绑定且零成员的待用空桥设施可以判为可收敛空闲，但零成员不得覆盖活跃绑定、未完成义务或损坏/符号链接台账，未启用或已禁用主机上的任何受管网桥、`dnsmasq` 或 `STP_USBNET_*` 规则链仍必须 fail-closed；③ 禁用、回退至禁用、移除出口或变更出口配置前，管理部署端必须在维护窗口内先调用非 `--force` 的 `stp-agent-priv usbnet-teardown` 清理受管设施，再改写 `/etc/stp-usbnet.conf` 并回读验证零残留。
   - v1.0（2026-12-07）：PR #4381 独立复核通过（`93ca05471`），Owner 同日裁决转 `Accepted` 并授权将 PR #4381 转为 Ready；同步在 `docs/design/2026-semantic-ownership.md` 登记 `network-supply` / `host-privilege-wrapper` / `flash-tool` 跨边界锚点（拆批细化时同步明确 `_recover_unconfirmed_claims` 重投与在跑会话 `grant-renew` 在禁用切换瞬间的口径）。
   - v0.5（2026-12-07 修订）：回应 PR #4381 独立复核（`b6401a318`）提出的 4 项阻塞问题：① 维护窗口实行运行期租约续期并绑定进程退出及回调释放，`RunConsole.cancel()` 不提前置终态或释锁；② 将 `source="manual"` 会话保护与维护窗口扩展至 `precheck/sync.py`、Ansible `update_agent.yml`（含 opt-in 依赖段）与 `flash-prereqs/ensure`；③ 将控制面 DB 禁用策略即时接入 `host_supports_usbnet` 及全链路供网准入，阻止旧心跳放行新会话与新授权；④ 冻结 `hot-update` 同步返回字段（`ok` / `converged` / `code_status` / `capability_status` / `capability_outcomes`）及无 `RunConsole` ID 部分失败的兼容与聚合规则，并补齐对应验收反例。
   - v0.4（2026-12-07 修订）：明确同步热更新向异步 `RunConsole` 移交 `host_upgrade_gate` 维护窗口所有权及前端/批量脚本等待终态口径，补充 `flash-prereqs/status` 兼容端点、`MISSING_MANAGEMENT_CREDS` 双入口响应与 `flash` 探针共享契约约束。
@@ -63,7 +64,7 @@
 3.3 若控制面缺少 `ansible-playbook` / `sshpass`，或目标 `Agent host` 缺少具备授权写权限的 SSH / `become` 凭据（含仅配置非 root 密钥且 `become` 预检失败无免密 sudo 权限的情况），管理部署端必须暂停该主机依赖提权的能力前置变更并报告 `MISSING_MANAGEMENT_CREDS` 与具体缺项；触发独立能力前置入口时控制面必须返回 `400` 或 `501`，触发 `hot-update` 且 `agent-code` 独立满足代码更新门禁时控制面可以完成代码更新并返回 `200`（按 2.1 与 2.3 将 `converged` 置为 `false` 并在 `capability_status` / `capability_outcomes` 报告 `MISSING_MANAGEMENT_CREDS`）。
 3.4 若 `Agent host` 缺少 `usb_net` 等必需站点策略（如缺少 `allowed_usb_ports` 或 `usbnet_max_devices`）或已有配置与策略冲突，管理部署端必须暂停该能力启用并报告具体缺项或冲突原因，不得自动写入默认放行端口。
 3.5 当控制面策略对某 `Agent host` 非「启用」状态（含落库为「显式禁用」及迁移完成后的「未配置」）时，控制面必须在统一供网准入判据（含 `host_supports_usbnet`、`/devices/bulk-usb-net`、`PlanRun` 准入与派发、`agent_claim` 签发 `usbnet_grant` 及手动 `network_supply`）中即时阻止新建 `usb_net` 会话、绑定 `usb_net` 会话与签发新 `usbnet_grant`，即使远端配置回写失败或主机心跳尚未刷新仍上报旧 `"usb_net"` 能力亦不得放行，同时控制面不得据此阻断不依赖 `usb_net` 的普通 `JobInstance` 认领；该 `Agent host` 上既有已激活的 `usb_net` 会话必须通过原任务终态 `teardown`、`/devices` 关闭或 [ADR-0061](./ADR-0061-device-return-contract.md) 归还清偿流程自然收口，控制面不得因策略变更强拆在跑会话。
-3.6 对策略为「显式禁用」的 `Agent host`，管理部署端必须保留禁用目标；若主机当前空闲无绑定且存在已开启的残余配置（如 `/etc/stp-usbnet.conf` 中 `usbnet_enabled=true`），管理部署端必须在维护窗口内将其主动收敛写回 `usbnet_enabled=false` 并关闭对应运行开关（如 `STP_USB_NET_ENABLED`）。控制面仅在核实主机实际已禁用、无对应绑定且当前心跳未声明该能力后，才可以报告「按策略禁用」；实态不符或回写失败时控制面必须报告「策略冲突」，实态未知时控制面必须报告「待核验」。
+3.6 对策略为「显式禁用」的 `Agent host`，管理部署端必须保留禁用目标；若主机当前空闲无绑定且存在已开启的残余配置（如 `/etc/stp-usbnet.conf` 中 `usbnet_enabled=true`），管理部署端必须在维护窗口内将其主动收敛写回 `usbnet_enabled=false` 并关闭对应运行开关（如 `STP_USB_NET_ENABLED`）。控制面仅在核实主机实际已禁用、无对应绑定且当前心跳未声明该能力后，才可以报告「按策略禁用」；实态不符或回写失败时控制面必须报告「策略冲突」，实态未知时控制面必须报告「待核验」。管理部署端在维护窗口内对当前已启用 `usb_net` 的 `Agent host` 执行禁用收敛、回退至禁用态、移除已授权出口或变更既有出口配置前，必须先经统一只读探针确认无设备占用，再对存在受管设施（受控网桥、`dnsmasq` 进程或 PID/租约文件、`STP_USBNET_*` 防火墙规则链）的对应出口调用非 `--force` 的 `stp-agent-priv usbnet-teardown`，随后才可以改写 `/etc/stp-usbnet.conf` 与 `STP_USB_NET_ENABLED` 开关。禁用或回退至禁用态写入完成并按需重启 `Agent` 后，管理部署端必须回读核验 `/etc/stp-usbnet.conf` 已为 `usbnet_enabled=false` 且受控网桥、受管 `dnsmasq` 进程与文件、专属 `STP_USBNET_*` 防火墙规则链及特权活跃绑定全部清零；回读核验失败时管理部署端必须以非零退出中止，控制面不得将其标记为「按策略禁用」。
 
 ### 4. 全入口并发互斥、只读核验、离线兼容与中止语义
 
@@ -72,6 +73,7 @@
    - 存在未进入终态的活跃 `JobInstance` 时，控制面必须在普通热更新、准入热更新修复与前置对齐中拒绝并发变更并返回可重试延期；
    - 不存在活跃 `JobInstance`、但存在未释放 `source="manual"` 设备网络会话（如手动 `usb_net` 或手动 `wifi`）时，控制面必须拒绝任何会改写受管网络配置或重启 Agent 进程的热更新、准入修复重启与前置变更并明确列出占用会话；控制面与管理部署端在热更新和前置收敛中不得擅自拆除既有设备会话；
    - 首次安装或 `stp-agent-priv` 处于禁用态导致 `usbnet-status` 拒绝服务时，管理部署端必须经授权管理通道执行只读检查，联合核对主机绑定台账文件与内核网络接口、受控网桥成员等实际状态；管理部署端仅在证实无绑定记录且无受管网络残留时才可以判为空闲，不得把探测失败返回的空列表解释为无绑定，探测异常或存在孤立残留时必须标记延期或待人工处理。
+   - 控制面（含 `host_upgrade_gate.py`、`host_capabilities.py`、`host_maintenance.py`）与管理部署端（含 `converge_host_capabilities.yml`、`update_agent.yml`）必须采用统一的受管状态事实与空闲判据，联合核对控制面全源未释放 `DeviceNetworkSession`（含活跃 `JobInstance` 归零后仍未收口的 `source="job"` 会话）、`Agent` 本地未完成义务（`usbnet-sessions.json`）、特权绑定（`/run/stp-agent-priv/usbnet-bindings.json` 与 `usbnet-status`）、内核受控网桥真实成员（`/sys/class/net/br-stpusb-*/brif` 与 `ip -o link show` `master` 关系）及设施状态。对于当前配置已授权启用且满足零未释放会话、零 `Agent` 未完成义务、零特权绑定与零网桥成员的待用空桥设施，控制面与管理部署端可以判为可收敛空闲；控制面与管理部署端不得仅凭零网桥成员忽略未知特权绑定、未完成义务或损坏台账，也不得在未授权、已禁用、缺配置、旧 wrapper、非 root 无法读取 `/run/stp-agent-priv`、台账损坏或符号链接及无关 `ENOENT` 分支上放行空闲判定。
 4.3 当 `管理员` 在代码热更新入口显式指定 `abort_running_jobs=true` 时，控制面必须先核查是否存在会阻止本次变更或重启的未释放 `source="manual"` 设备网络会话（存在阻塞会话时必须先拒绝，避免无谓中止活跃 `JobInstance`），随后再按 [ADR-0021](./ADR-0021-script-content-alignment-gate.md) 流程排空全部活跃 `JobInstance`；仅当活跃 `JobInstance` 已全部排空归零、维护窗口锁取得且按 4.2 再次确认无 `source="manual"` 会话阻塞时，控制面才可以继续执行热更新与能力前置收敛；排空未完成期间控制面必须按 `HOST_ABORT_PENDING` 拒绝并提示重试，管理部署端在能力前置阶段不得将中止参数用于强拆 `source="manual"` 设备供网会话。
 4.4 控制面在热更新入口（`hot-update`）必须维持目标 `Agent host` 状态为 `ONLINE` 的前提；独立能力前置对齐入口（含委托后的 `flash-prereqs/ensure`）可以针对「已安装 Agent（含 `OFFLINE`）且管理通道 SSH 可达」的 `Agent host` 执行系统环境前置补齐，执行前管理部署端仍必须获取 `host_upgrade_gate` 窗口并满足 4.2 空闲与只读残余核验，离线主机完成后控制面必须标记能力为 `PENDING_HEARTBEAT_VERIFY` 直至主机重新上线并由心跳或只读探针确认。
 
@@ -111,8 +113,8 @@
 
 ## 关联实现/文档
 
-- 热更新、准入与门禁服务：`backend/api/routes/hosts.py`、`backend/services/host_updater.py`、`backend/services/host_upgrade_gate.py`、`backend/services/host_maintenance.py`、`backend/services/run_console.py`、`backend/services/agent_env_sync.py`、`backend/services/precheck/runner.py`、`backend/services/precheck/sync.py`、`backend/scripts/batch_hot_update.py`、`backend/scripts/seed_and_smoke.py`
-- 存量前置通道与安装：`backend/services/flash_prereqs.py`、`tools/ansible/playbooks/ensure_flash_prereqs.yml`、`tools/ansible/playbooks/update_agent.yml`、`tools/ansible/roles/agent_deploy/tasks/priv_wrapper.yml`
+- 热更新、准入与门禁服务：`backend/api/routes/hosts.py`、`backend/services/host_capabilities.py`、`backend/services/usbnet_host_probe.py`、`backend/services/host_updater.py`、`backend/services/host_upgrade_gate.py`、`backend/services/host_maintenance.py`、`backend/services/run_console.py`、`backend/services/agent_env_sync.py`、`backend/services/precheck/runner.py`、`backend/services/precheck/sync.py`、`backend/scripts/batch_hot_update.py`、`backend/scripts/seed_and_smoke.py`
+- 存量前置通道与安装：`backend/services/flash_prereqs.py`、`tools/ansible/playbooks/converge_host_capabilities.yml`、`tools/ansible/playbooks/ensure_flash_prereqs.yml`、`tools/ansible/playbooks/update_agent.yml`、`tools/ansible/roles/agent_deploy/tasks/priv_wrapper.yml`
 - Agent 能力与提权边界：`backend/agent/contracts/capabilities.py`、`backend/agent/stp_agent_priv.py`、`backend/agent/usb_net_manager.py`、`backend/agent/settings.py`
 - 网络供给准入、互斥与主机模型：`backend/models/host.py`、`backend/api/schemas/host.py`、`backend/services/network_supply.py`、`backend/services/device_usbnet_bulk.py`、`backend/services/plan_dispatcher_sync.py`、`backend/services/agent_claim.py`
 - 前端主机管理面：`frontend/src/pages/hosts/HostsPage.tsx`、`frontend/src/components/host/HostBulkActionBar.tsx`、`frontend/src/components/host/HostDetailDrawer.tsx`、`frontend/src/hooks/useHostOperations.ts`

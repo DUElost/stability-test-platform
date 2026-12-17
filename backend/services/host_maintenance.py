@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shlex
 import threading
 import time
 from contextlib import contextmanager
@@ -33,6 +32,10 @@ from backend.core.ssh_security import (
 )
 from backend.models.host import Host, HostCapabilityPolicy
 from backend.services.host_updater import _resolve_ssh_creds
+from backend.services.usbnet_host_probe import (
+    build_remote_usbnet_probe_cmd,
+    get_remote_usbnet_probe_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,115 +116,12 @@ def _mark_in_progress_policies_pending_verify(
         pol.updated_at = now_utc
 
 
-_REMOTE_USBNET_PROBE_SCRIPT = """
-import json, os, subprocess, sys
-from pathlib import Path
-
-ACTIVE_STATUSES = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
-
-
-def _read_dotenv(env_file: Path) -> dict:
-    out = {}
-    if not env_file.is_file():
-        return out
-    try:
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
-    except OSError:
-        return {}
-    return out
-
-
-def _candidate_ledgers() -> list[Path]:
-    env = os.environ
-    explicit = (env.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    if explicit:
-        return [Path(explicit)]
-    state_db = (env.get("STP_AGENT_STATE_DB") or "").strip()
-    if state_db:
-        return [Path(state_db).resolve().parent / "usbnet-sessions.json"]
-    install_dir = (env.get("AGENT_INSTALL_DIR") or "").strip()
-    if install_dir:
-        dotenv = _read_dotenv(Path(install_dir) / ".env")
-        if (dotenv.get("STP_USB_NET_LEDGER_PATH") or "").strip():
-            return [Path(dotenv["STP_USB_NET_LEDGER_PATH"].strip())]
-        if (dotenv.get("STP_AGENT_STATE_DB") or "").strip():
-            return [Path(dotenv["STP_AGENT_STATE_DB"].strip()).resolve().parent / "usbnet-sessions.json"]
-        return [Path(install_dir) / "usbnet-sessions.json"]
-
-    candidates: list[Path] = []
-    dotenv = _read_dotenv(Path("/opt/stability-test-agent/.env"))
-    d_explicit = (dotenv.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    d_state_db = (dotenv.get("STP_AGENT_STATE_DB") or "").strip()
-    d_install = (dotenv.get("AGENT_INSTALL_DIR") or "").strip()
-    if d_explicit:
-        candidates.append(Path(d_explicit))
-    elif d_state_db:
-        candidates.append(Path(d_state_db).resolve().parent / "usbnet-sessions.json")
-    elif d_install:
-        candidates.append(Path(d_install) / "usbnet-sessions.json")
-    if (Path.cwd() / "backend" / "agent" / "config.py").is_file():
-        candidates.append(Path.cwd() / "usbnet-sessions.json")
-    candidates.append(Path("/opt/stability-test-agent/usbnet-sessions.json"))
-    candidates.append(Path("/run/stp-agent/usbnet-sessions.json"))
-    seen = set()
-    uniq = []
-    for p in candidates:
-        key = str(p)
-        if key not in seen:
-            seen.add(key)
-            uniq.append(p)
-    return uniq
-
-
-for ledger in _candidate_ledgers():
-    if not ledger.exists():
-        continue
-    try:
-        data = json.loads(ledger.read_text(encoding="utf-8"))
-    except Exception:
-        sys.exit(2)
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        sys.exit(2)
-    for val in data["sessions"].values():
-        if isinstance(val, dict) and val.get("status") in ACTIVE_STATUSES:
-            sys.exit(2)
-
-ip_proc = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False)
-if ip_proc.returncode != 0:
-    sys.exit(2)
-if any("br-stpusb-" in line for line in ip_proc.stdout.splitlines()):
-    sys.exit(2)
-
-install_for_priv = (os.environ.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
-dotenv_priv = _read_dotenv(Path(install_for_priv) / ".env")
-priv_bin = (
-    (os.environ.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or (dotenv_priv.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or "/usr/local/sbin/stp-agent-priv"
-)
-if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
-    argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
-    st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-    if st_proc.returncode == 0:
-        try:
-            payload = json.loads(st_proc.stdout or "")
-        except Exception:
-            sys.exit(2)
-        if not isinstance(payload, dict) or bool(payload.get("active_bindings")):
-            sys.exit(2)
-
-sys.exit(0)
-""".strip()
+_REMOTE_USBNET_PROBE_SCRIPT = get_remote_usbnet_probe_source()
 
 
 def _build_remote_readonly_probe_cmd() -> str:
-    """构造远端只读核验命令：按 Agent ``usb_net_manager.py:47-57`` 优先级查台账、网桥与特权绑定。"""
-    return f"python3 -c {shlex.quote(_REMOTE_USBNET_PROBE_SCRIPT)}"
+    """构造远端只读核验命令：与 host_capabilities / Ansible 共用统一受管状态探针（ADR-0071 v1.1）。"""
+    return build_remote_usbnet_probe_cmd(mode="exit-code")
 
 
 def _verify_host_remote_state_readonly(row: Host) -> tuple[bool, str]:
