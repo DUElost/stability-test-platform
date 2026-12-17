@@ -16,6 +16,7 @@ import (
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/adb"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/logfunnel"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/telemetry"
 )
@@ -41,6 +42,9 @@ type Config struct {
 	ADBBin                 string
 	StateDir               string
 	ScriptsRoot            string
+	EvidenceSpoolDir       string
+	LogFunnelEnabled       bool
+	LogFunnelPollInterval  time.Duration
 	PythonBin              string
 	DiskPath               string
 	FlashKLaneLimit        int
@@ -139,6 +143,9 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		ADBBin:                 getEnv("STP_ADB_BIN", "adb"),
 		StateDir:               getEnv("STP_STATE_DIR", defaultStateDir),
 		ScriptsRoot:            getEnv("STP_SCRIPTS_ROOT", ""),
+		EvidenceSpoolDir:       getEnv("STP_EVIDENCE_SPOOL_DIR", ""),
+		LogFunnelEnabled:       getBool("STP_LOG_FUNNEL_ENABLED", true),
+		LogFunnelPollInterval:  time.Duration(maxInt(1, getInt("STP_LOG_FUNNEL_POLL_SECONDS", int(logfunnel.DefaultPollInterval/time.Second)))) * time.Second,
 		PythonBin:              getEnv("STP_PYTHON_BIN", "python3"),
 		DiskPath:               getEnv("STP_DISK_PATH", "/"),
 		FlashKLaneLimit:        getInt("STP_FLASH_K_LANE_LIMIT", engine.DefaultFlashKLaneLimit),
@@ -168,6 +175,8 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 	fs.StringVar(&cfg.ADBAddr, "adb-addr", cfg.ADBAddr, "local ADB server TCP addr (env: STP_ADB_ADDR)")
 	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "persistent local state/outbox directory (env: STP_STATE_DIR)")
 	fs.StringVar(&cfg.ScriptsRoot, "scripts-root", cfg.ScriptsRoot, "external script packages root (env: STP_SCRIPTS_ROOT)")
+	fs.StringVar(&cfg.EvidenceSpoolDir, "evidence-spool-dir", cfg.EvidenceSpoolDir, "local HDD spool directory for Stage 4B original device logs (env: STP_EVIDENCE_SPOOL_DIR)")
+	fs.BoolVar(&cfg.LogFunnelEnabled, "log-funnel", cfg.LogFunnelEnabled, "enable native Stage 4B single-track MTK/UNISOC real-time log funnel (env: STP_LOG_FUNNEL_ENABLED)")
 	fs.IntVar(&cfg.FlashKLaneLimit, "flash-k-lane-limit", cfg.FlashKLaneLimit, "Stage 1 flash K-Lane concurrency limit")
 
 	if err := fs.Parse(args); err != nil {
@@ -176,6 +185,9 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 
 	if cfg.ScriptsRoot == "" && cfg.StateDir != "" {
 		cfg.ScriptsRoot = filepath.Join(cfg.StateDir, "scripts")
+	}
+	if cfg.EvidenceSpoolDir == "" && cfg.StateDir != "" {
+		cfg.EvidenceSpoolDir = filepath.Join(cfg.StateDir, "evidence_spool")
 	}
 	if cfg.AgentInstanceID == "" {
 		cfg.AgentInstanceID = generateInstanceID(cfg.HostID)

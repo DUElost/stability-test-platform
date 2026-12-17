@@ -24,6 +24,7 @@ import (
 	"github.com/DUElost/stability-test-platform/agent-go/internal/adb"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/execrunner"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/logfunnel"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/outbox"
@@ -209,6 +210,8 @@ type RuntimeOptions struct {
 	CollectorFactory  engine.LogCollectorFactory
 	PackageDownloader pkgcache.PackageDownloader
 	ReleaseFetcher    updater.StreamFetcher
+	EvidenceSpool     *logfunnel.SpoolManager
+	Uploader          *logfunnel.RepresentativeUploader
 	OnReady           func()
 }
 
@@ -309,24 +312,63 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		adbClient.ADBBinary = cfg.ADBBin
 	}
 
+	objClient, objErr := objstore.NewClient(objstore.Config{
+		ControlPlaneBaseURL: cfg.ControlPlaneURL,
+		AgentSecret:         cfg.AgentSecret,
+		HostID:              cfg.HostID,
+		TempDir:             filepath.Join(cfg.StateDir, "tmp"),
+	})
+	if objErr != nil {
+		rollbackPendingOnStartupError("init_objstore", objErr)
+		return fmt.Errorf("stp-agent: init objstore client: %w", objErr)
+	}
 	pkgDownloader := opts.PackageDownloader
 	if pkgDownloader == nil && strings.TrimSpace(cfg.ControlPlaneURL) != "" {
-		objClient, objErr := objstore.NewClient(objstore.Config{
-			ControlPlaneBaseURL: cfg.ControlPlaneURL,
-			AgentSecret:         cfg.AgentSecret,
-			HostID:              cfg.HostID,
-			TempDir:             filepath.Join(cfg.StateDir, "tmp"),
-		})
-		if objErr != nil {
-			rollbackPendingOnStartupError("init_objstore", objErr)
-			return fmt.Errorf("stp-agent: init objstore client: %w", objErr)
-		}
 		pkgDownloader = objClient
 	}
 	pkgCache, err := pkgcache.NewCache(cfg.ScriptsRoot, pkgDownloader)
 	if err != nil {
 		rollbackPendingOnStartupError("init_pkgcache", err)
 		return fmt.Errorf("stp-agent: init pkgcache: %w", err)
+	}
+
+	spoolDir := strings.TrimSpace(cfg.EvidenceSpoolDir)
+	if spoolDir == "" && strings.TrimSpace(cfg.StateDir) != "" {
+		spoolDir = filepath.Join(cfg.StateDir, "evidence_spool")
+	}
+	evidenceSpool := opts.EvidenceSpool
+	if evidenceSpool == nil && spoolDir != "" {
+		evidenceSpool, err = logfunnel.OpenSpool(spoolDir, logfunnel.DefaultSpoolRetention)
+		if err != nil {
+			rollbackPendingOnStartupError("init_evidence_spool", err)
+			return fmt.Errorf("stp-agent: init evidence spool: %w", err)
+		}
+	}
+
+	repUploader := opts.Uploader
+	if repUploader == nil && evidenceSpool != nil {
+		repUploader, err = logfunnel.NewRepresentativeUploader(logfunnel.UploaderConfig{
+			HostID:  cfg.HostID,
+			TempDir: filepath.Join(cfg.StateDir, "tmp"),
+			Spool:   evidenceSpool,
+			Putter:  objClient,
+			Pub:     nc,
+		})
+		if err != nil {
+			rollbackPendingOnStartupError("init_representative_uploader", err)
+			return fmt.Errorf("stp-agent: init representative uploader: %w", err)
+		}
+	}
+
+	collectorFactory := opts.CollectorFactory
+	if collectorFactory == nil && cfg.LogFunnelEnabled {
+		collectorFactory = logfunnel.NewPlatformCollectorFactory(logfunnel.RouterConfig{
+			Device: adbClient,
+			Spool:  evidenceSpool,
+			Collector: logfunnel.CollectorConfig{
+				PollInterval: cfg.LogFunnelPollInterval,
+			},
+		})
 	}
 
 	obDisp, err := outbox.NewDispatcher(obStore, nc, outbox.DispatcherConfig{
@@ -362,7 +404,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		executor,
 		nc,
 		obDisp,
-		opts.CollectorFactory,
+		collectorFactory,
 		obStore,
 	)
 	if err != nil {
@@ -374,6 +416,9 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		caps := append([]string(nil), DefaultCapabilities...)
 		if pkgDownloader != nil {
 			caps = append(caps, "pkgcache_adr0051")
+		}
+		if cfg.LogFunnelEnabled || repUploader != nil {
+			caps = append(caps, "log_funnel_4b")
 		}
 		return &agentv2.HostCapabilitiesSnapshot{
 			HostId:            cfg.HostID,
@@ -540,6 +585,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		obStore,
 		pkgCache,
 		updMgr,
+		repUploader,
 		nc,
 		func() { telPub.UpdateCapabilities(buildCapsSnapshot()) },
 		func() {
@@ -596,6 +642,7 @@ func buildCommandHandler(
 	obStore *outbox.Store,
 	pkgCache *pkgcache.Cache,
 	updMgr *updater.Manager,
+	repUploader *logfunnel.RepresentativeUploader,
 	relPub updater.ReleasePublisher,
 	refreshCapabilities func(),
 	requestRestart func(),
@@ -665,6 +712,25 @@ func buildCommandHandler(
 		case *agentv2.Envelope_JobResumeResponse:
 			if err := engMgr.HandleResumeResponse(p.JobResumeResponse); err != nil {
 				logf("resume response job=%d ignored: %v", p.JobResumeResponse.GetJobId(), err)
+			}
+			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+
+		case *agentv2.Envelope_RepresentativeUploadGrant:
+			if repUploader == nil {
+				logf("ignoring RepresentativeUploadGrant grant=%s (uploader disabled)", p.RepresentativeUploadGrant.GetGrantId())
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+			}
+			grantCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			receipt, pubErr := repUploader.HandleGrant(grantCtx, p.RepresentativeUploadGrant)
+			cancel()
+			if pubErr != nil {
+				logf("upload grant=%s receipt publish retry: %v", p.RepresentativeUploadGrant.GetGrantId(), pubErr)
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandNak, NakDelay: 3 * time.Second}
+			}
+			if receipt != nil && receipt.GetErrorMessage() != "" {
+				logf("upload grant=%s occ=%s failed (receipt emitted): %s", receipt.GetGrantId(), receipt.GetOccurrenceKey(), receipt.GetErrorMessage())
+			} else if receipt != nil {
+				logf("upload grant=%s occ=%s verified bytes=%d sha=%s", receipt.GetGrantId(), receipt.GetOccurrenceKey(), receipt.GetSizeBytes(), receipt.GetSha256())
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 

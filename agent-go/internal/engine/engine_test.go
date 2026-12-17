@@ -1714,3 +1714,151 @@ func TestOfflineExpectedSpecialtiesSkipImplicit4ABootCompletedGate(t *testing.T)
 		t.Fatalf("R2 regression: combined 1.FLASH+4A monkey job skipped implicit boot gate: status=%v bootChecks=%d", repFM.GetTerminalStatus(), bootChecks.Load())
 	}
 }
+
+type typedHealthErr struct {
+	status agentv2.CollectorHealthStatus
+	msg    string
+}
+
+func (e typedHealthErr) Error() string { return e.msg }
+func (e typedHealthErr) CollectorHealthStatus() agentv2.CollectorHealthStatus {
+	return e.status
+}
+
+type typedFailingFreezeCollector struct {
+	err error
+}
+
+func (c typedFailingFreezeCollector) FreezeBaseline(_ context.Context, _ JobInfo) (int64, error) {
+	return 0, c.err
+}
+func (c typedFailingFreezeCollector) Run(_ context.Context, _ JobInfo, _ func(*agentv2.CollectorHealthReport), _ func(*agentv2.LogOccurrenceSummary)) error {
+	return nil
+}
+func (c typedFailingFreezeCollector) FlushFinal(_ context.Context, _ JobInfo) (CollectorWatermark, error) {
+	return CollectorWatermark{}, nil
+}
+
+func TestEngineFreezeBaselinePreservesTypedPermissionDeniedHealth(t *testing.T) {
+	sink := &memSink{}
+	ob := newMemOutbox()
+	mgr, err := NewManager(
+		ManagerConfig{HostID: "h-perm"},
+		&funcExecutor{fn: func(_ context.Context, _ StepContext) (StepResult, error) {
+			return StepResult{ExitCode: 0, LaunchVerified: true, ActivePID: 101}, nil
+		}},
+		sink,
+		ob,
+		func(_ JobInfo) LogCollector {
+			return typedFailingFreezeCollector{err: typedHealthErr{
+				status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
+				msg:    "cat /data/aee_exp/db_history: permission denied",
+			}}
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "perm-1", PlanRunId: 1, RootPlanRunId: 1, JobId: 9901, HostId: "h-perm", DeviceSerial: "D-PERM",
+		ExecutionEpoch: 1, LeaseFencingToken: 1,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep := ob.waitReport(t, 4*time.Second)
+	mgr.Wait()
+	if rep.GetLogStreamComplete() {
+		t.Fatalf("expected LogStreamComplete=false when baseline freeze failed")
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	foundPerm := false
+	for _, h := range sink.health {
+		if h.GetStatus() == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+			foundPerm = true
+			break
+		}
+	}
+	if !foundPerm {
+		t.Fatalf("expected COLLECTOR_HEALTH_PERMISSION_DENIED in health reports, got %+v", sink.health)
+	}
+}
+
+type failingOccPublishSink struct {
+	memSink
+	occAttempts atomic.Int32
+}
+
+func (s *failingOccPublishSink) PublishEventEnvelope(ctx context.Context, subject, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	if _, isOcc := env.Payload.(*agentv2.Envelope_LogOccurrenceSummary); isOcc {
+		s.occAttempts.Add(1)
+		return nil, errors.New("simulated jetstream unavailable")
+	}
+	return s.memSink.PublishEventEnvelope(ctx, subject, msgID, env)
+}
+
+type flushEmittingCollector struct {
+	emitOcc func(*agentv2.LogOccurrenceSummary)
+}
+
+func (c *flushEmittingCollector) SetEmitters(_ func(*agentv2.CollectorHealthReport), emitOcc func(*agentv2.LogOccurrenceSummary)) {
+	c.emitOcc = emitOcc
+}
+func (c *flushEmittingCollector) FreezeBaseline(_ context.Context, _ JobInfo) (int64, error) {
+	return time.Now().UnixMilli(), nil
+}
+func (c *flushEmittingCollector) Run(ctx context.Context, _ JobInfo, _ func(*agentv2.CollectorHealthReport), _ func(*agentv2.LogOccurrenceSummary)) error {
+	<-ctx.Done()
+	return nil
+}
+func (c *flushEmittingCollector) FlushFinal(_ context.Context, _ JobInfo) (CollectorWatermark, error) {
+	if c.emitOcc != nil {
+		c.emitOcc(&agentv2.LogOccurrenceSummary{
+			OccurrenceKey: "occ-flush-fail",
+			StreamSeq:     1,
+		})
+	}
+	return CollectorWatermark{FinalSeq: 1, OccurrenceCount: 1, Complete: true}, nil
+}
+
+func TestEngineLogOccurrencePublishFailureForcesIncompleteWatermark(t *testing.T) {
+	sink := &failingOccPublishSink{}
+	ob := newMemOutbox()
+	mgr, err := NewManager(
+		ManagerConfig{HostID: "h-occ-fail"},
+		&funcExecutor{fn: func(_ context.Context, _ StepContext) (StepResult, error) {
+			return StepResult{ExitCode: 0, LaunchVerified: true, ActivePID: 102}, nil
+		}},
+		sink,
+		ob,
+		func(_ JobInfo) LogCollector { return &flushEmittingCollector{} },
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "occfail-1", PlanRunId: 2, RootPlanRunId: 2, JobId: 9902, HostId: "h-occ-fail", DeviceSerial: "D-OCC",
+		ExecutionEpoch: 1, LeaseFencingToken: 2,
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep := ob.waitReport(t, 4*time.Second)
+	mgr.Wait()
+	if sink.occAttempts.Load() != 3 {
+		t.Fatalf("expected 3 bounded publish retry attempts, got %d", sink.occAttempts.Load())
+	}
+	if rep.GetLogStreamComplete() {
+		t.Fatalf("fail-closed violation: LogStreamComplete MUST be false after exhausted LogOccurrenceSummary publish failure")
+	}
+	if rep.GetLogStreamFinalSeq() != 1 || rep.GetLogOccurrenceCount() != 1 {
+		t.Fatalf("expected watermark seq=1 occ=1 from FlushFinal, got seq=%d occ=%d", rep.GetLogStreamFinalSeq(), rep.GetLogOccurrenceCount())
+	}
+}

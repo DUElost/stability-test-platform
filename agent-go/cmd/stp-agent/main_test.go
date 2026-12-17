@@ -20,12 +20,14 @@ import (
 	"time"
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/logfunnel"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/outbox"
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
 	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 )
@@ -400,7 +402,7 @@ func TestCommandHandlerAcksStaleEpochDispatchInsteadOfNak(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	handler := buildCommandHandler(engMgr, obStore, nil, nil, nil, nil, nil, func(string, ...any) {})
+	handler := buildCommandHandler(engMgr, obStore, nil, nil, nil, nil, nil, nil, func(string, ...any) {})
 	activeCmd := &agentv2.StageDispatchCommand{
 		CommandId: "r3-e2", PlanRunId: 1, RootPlanRunId: 1, JobId: 7777, HostId: "host-r3-cmd", DeviceSerial: "D-R3",
 		ExecutionEpoch: 2, LeaseFencingToken: 10,
@@ -855,5 +857,159 @@ func TestSystemdStartupRollbackOnMidInitFailure(t *testing.T) {
 	res, _ := mgr.StateStore().LoadPendingResult()
 	if res == nil || !res.RolledBack || res.CurrentVersion != "2.0.0" {
 		t.Fatalf("R4 regression: expected RolledBack=true result for 2.0.0, got %+v", res)
+	}
+}
+
+func TestDaemonHandlesRepresentativeUploadGrantEndToEnd(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	stateDir := t.TempDir()
+	spoolDir := filepath.Join(stateDir, "evidence_spool")
+
+	// Pre-populate a spooled MTK event directory in SpoolManager.
+	preSpool, err := logfunnel.OpenSpool(spoolDir, time.Hour)
+	if err != nil {
+		t.Fatalf("OpenSpool: %v", err)
+	}
+	occKey := logfunnel.ComputeOccurrenceKey(agentv2.DevicePlatform_DEVICE_PLATFORM_MTK, "MTK-E2E-01", "db.01.JE")
+	occDir, err := preSpool.OccurrenceDir(4201, occKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(occDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(occDir, "ZZ_INTERNAL"), []byte("Java (JE),0,0,0,0,0,0,com.demo.e2e"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preSpool.Register(logfunnel.SpoolEntry{
+		OccurrenceKey: occKey, JobID: 4201, EventDirName: "db.01.JE", LocalDir: occDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var uploadedBytes []byte
+	var gotSecret string
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSecret = r.Header.Get("X-Agent-Secret")
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		uploadedBytes = buf.Bytes()
+		w.Header().Set("ETag", `"e2e-etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	defer cancelDaemon()
+	readyCh := make(chan struct{})
+	daemonDone := make(chan error, 1)
+
+	go func() {
+		daemonDone <- RunWithOptions(daemonCtx, Config{
+			HostID:               "host-upload-e2e",
+			AgentInstanceID:      "host-upload-e2e-1",
+			AgentVersion:         "2.0.0-test",
+			NATSURL:              natsURL,
+			NATSStreamMaxBytes:   64 * 1024 * 1024,
+			AgentSecret:          "secret-must-not-leak-to-presign",
+			ADBAddr:              "127.0.0.1:1",
+			StateDir:             stateDir,
+			ScriptsRoot:          filepath.Join(stateDir, "scripts"),
+			EvidenceSpoolDir:     spoolDir,
+			LogFunnelEnabled:     false, // avoid talking to unreachable ADB during dispatch
+			FlashKLaneLimit:      2,
+			HeartbeatInterval:    200 * time.Millisecond,
+			CapabilitiesInterval: 200 * time.Millisecond,
+			ShutdownGrace:        2 * time.Second,
+		}, nil, RuntimeOptions{
+			Executor: daemonTestExecutor{},
+			OnReady:  func() { close(readyCh) },
+		})
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("daemon did not become ready")
+	}
+
+	cpCtx, cancelCP := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCP()
+	cpClient, err := natsclient.Connect(cpCtx, natsclient.Config{URL: natsURL, HostID: "cp-upload-e2e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpClient.Close()
+
+	receiptCh := make(chan *agentv2.RepresentativeUploadReceipt, 4)
+	sub, err := cpClient.Conn().Subscribe(natsclient.UploadReceiptEventSubject("host-upload-e2e"), func(m *nats.Msg) {
+		var env agentv2.Envelope
+		if proto.Unmarshal(m.Data, &env) == nil && env.GetRepresentativeUploadReceipt() != nil {
+			receiptCh <- env.GetRepresentativeUploadReceipt()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	_ = cpClient.Conn().Flush()
+
+	grantEnv := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         "grant-e2e-1",
+		EmittedAtUnixMs: time.Now().UnixMilli(),
+		Payload: &agentv2.Envelope_RepresentativeUploadGrant{
+			RepresentativeUploadGrant: &agentv2.RepresentativeUploadGrant{
+				GrantId:           "grant-e2e-1",
+				OccurrenceKey:     occKey,
+				IssueSignature:    "mtk|JE|com.demo.e2e",
+				HostId:            "host-upload-e2e",
+				DeviceSerial:      "MTK-E2E-01",
+				Bucket:            "stp-evidence",
+				ObjectKey:         "runs/420/mtk/BUILD1/db.01.JE.tar.zst",
+				PresignedPutUrl:   s3Srv.URL + "/stp-evidence/runs/420/mtk/BUILD1/db.01.JE.tar.zst",
+				ExpiresAtUnixMs:   time.Now().Add(5 * time.Minute).UnixMilli(),
+				MaxBytes:          10 * 1024 * 1024,
+				ExecutionEpoch:    1,
+				LeaseFencingToken: 88,
+			},
+		},
+	}
+	rawGrant, err := proto.Marshal(grantEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cpClient.JetStream().Publish(cpCtx, natsclient.HostCommandSubject("host-upload-e2e", "upload_grant"), rawGrant); err != nil {
+		t.Fatalf("publish upload_grant: %v", err)
+	}
+
+	var rec *agentv2.RepresentativeUploadReceipt
+	select {
+	case rec = <-receiptCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for RepresentativeUploadReceipt")
+	}
+
+	cancelDaemon()
+	<-daemonDone
+
+	if rec.GetGrantId() != "grant-e2e-1" || rec.GetErrorMessage() != "" || !rec.GetZstdVerified() || rec.GetSizeBytes() == 0 {
+		t.Fatalf("unexpected E2E receipt: %+v", rec)
+	}
+	if gotSecret != "" {
+		t.Fatalf("X-Agent-Secret leaked to presigned URL: %q", gotSecret)
+	}
+	sum := sha256.Sum256(uploadedBytes)
+	if hex.EncodeToString(sum[:]) != rec.GetSha256() {
+		t.Fatalf("uploaded tar.zst sha mismatch: server=%x receipt=%s", sum, rec.GetSha256())
+	}
+
+	// Reload spool from disk and verify remote verification persisted.
+	postSpool, err := logfunnel.OpenSpool(spoolDir, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := postSpool.Lookup(occKey)
+	if err != nil || !ent.VerifiedRemote {
+		t.Fatalf("expected persisted VerifiedRemote=true after upload grant, got %+v (err=%v)", ent, err)
 	}
 }
