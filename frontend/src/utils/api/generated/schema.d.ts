@@ -9216,6 +9216,12 @@ export interface components {
         /** HandoffBundleCreateIn */
         HandoffBundleCreateIn: {
             /**
+             * Allow Periodic Snapshot
+             * @description 可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）
+             * @default false
+             */
+            allow_periodic_snapshot: boolean;
+            /**
              * Builds
              * @description 可选：仅针对指定 build 列表生成，空则覆盖全部 build
              */
@@ -9249,6 +9255,11 @@ export interface components {
         };
         /** HandoffBundleOut */
         HandoffBundleOut: {
+            /**
+             * Allow Periodic Snapshot
+             * @default false
+             */
+            allow_periodic_snapshot: boolean;
             /** Builds */
             builds: components["schemas"]["HandoffBuildBundleOut"][];
             /** Created At */
@@ -9439,6 +9450,12 @@ export interface components {
         /** HandoffPreflightIn */
         HandoffPreflightIn: {
             /**
+             * Allow Periodic Snapshot
+             * @description 可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）
+             * @default false
+             */
+            allow_periodic_snapshot: boolean;
+            /**
              * Plan Run Ids
              * @description 显式 PlanRun ID 列表（与 root_plan_run_id 二选一）
              */
@@ -9462,6 +9479,11 @@ export interface components {
         };
         /** HandoffPreflightOut */
         HandoffPreflightOut: {
+            /**
+             * Allow Periodic Snapshot
+             * @default false
+             */
+            allow_periodic_snapshot: boolean;
             /** Builds */
             builds: components["schemas"]["HandoffBuildPreviewOut"][];
             /** First Run Started At */
@@ -9518,6 +9540,13 @@ export interface components {
             plan_run_id: number;
             /** Project Key */
             project_key?: string | null;
+            /** Snapshot Round No */
+            snapshot_round_no?: number | null;
+            /**
+             * Snapshot Source
+             * @default final
+             */
+            snapshot_source: string;
             /** Started At */
             started_at?: string | null;
             /** Status */

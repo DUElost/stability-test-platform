@@ -927,6 +927,7 @@ def _render_review_workbook_xls(
         ("字段", "值"),
         ("交付包 ID", handoff_id),
         ("交付状态", f"{HANDOFF_STATUS_PENDING_EXPORT}（待阶段 B 导出与厂商 Path 校验，不可直接提单）"),
+        ("快照模式", "允许运行中 PERIODIC 快照（非终态）" if collection.allow_periodic_snapshot else "仅终态（FINAL / 现行）"),
         ("Build", build),
         ("快照截止时间(UTC)", collection.snapshot_cutoff.isoformat()),
         ("首轮开始时间(UTC)", collection.first_run_started_at.isoformat() if collection.first_run_started_at else ""),
@@ -1077,6 +1078,7 @@ def run_handoff_preflight(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     storage_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """A 段只读双门禁预检：零写盘、零外部子进程调用，并暴露完整 ``unbound_rows`` 明细。"""
@@ -1090,6 +1092,7 @@ def run_handoff_preflight(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
@@ -1097,6 +1100,7 @@ def run_handoff_preflight(
     return {
         "platform": norm_platform,
         "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+        "allow_periodic_snapshot": col.allow_periodic_snapshot,
         "first_run_started_at": (
             col.first_run_started_at.isoformat() if col.first_run_started_at else None
         ),
@@ -1106,6 +1110,8 @@ def run_handoff_preflight(
                 "plan_name": r.plan_name,
                 "status": r.status,
                 "partition_mode": r.partition_mode,
+                "snapshot_source": r.snapshot_source,
+                "snapshot_round_no": r.snapshot_round_no,
                 "started_at": r.started_at.isoformat() if r.started_at else None,
                 "ended_at": r.ended_at.isoformat() if r.ended_at else None,
                 "project_key": r.project_key,
@@ -1136,6 +1142,7 @@ def create_handoff_bundle(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     builds: Optional[Sequence[str]] = None,
     target_folder_hint: Optional[str] = None,
     storage_root: Optional[str] = None,
@@ -1159,6 +1166,7 @@ def create_handoff_bundle(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
@@ -1335,6 +1343,7 @@ def create_handoff_bundle(
             "created_by": username or (str(user_id) if user_id is not None else "unknown"),
             "plan_run_ids": [r.plan_run_id for r in col.runs],
             "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "first_run_started_at": (
                 col.first_run_started_at.isoformat() if col.first_run_started_at else None
             ),
@@ -1353,6 +1362,8 @@ def create_handoff_bundle(
                     "plan_name": r.plan_name,
                     "status": r.status,
                     "partition_mode": r.partition_mode,
+                    "snapshot_source": r.snapshot_source,
+                    "snapshot_round_no": r.snapshot_round_no,
                     "project_key": r.project_key,
                     "jira_project_key": r.jira_project_key,
                     "hosts_expected": list(r.hosts_expected),
@@ -1385,6 +1396,7 @@ def create_handoff_bundle(
             "platform": norm_platform,
             "status": HANDOFF_STATUS_PENDING_EXPORT,
             "plan_run_ids": manifest_body["plan_run_ids"],
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "builds": [b["build"] for b in build_entries],
             "issue_count_total": sum(b["issue_count"] for b in build_entries),
             "coverage_complete": col.coverage_complete,

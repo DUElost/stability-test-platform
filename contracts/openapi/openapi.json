@@ -10047,6 +10047,12 @@
       "HandoffBundleCreateIn": {
         "additionalProperties": false,
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "description": "可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "anyOf": [
               {
@@ -10130,6 +10136,11 @@
       },
       "HandoffBundleOut": {
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "items": {
               "$ref": "#/components/schemas/HandoffBuildBundleOut"
@@ -10645,6 +10656,12 @@
       "HandoffPreflightIn": {
         "additionalProperties": false,
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "description": "可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "plan_run_ids": {
             "anyOf": [
               {
@@ -10700,6 +10717,11 @@
       },
       "HandoffPreflightOut": {
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "items": {
               "$ref": "#/components/schemas/HandoffBuildPreviewOut"
@@ -10889,6 +10911,22 @@
               }
             ],
             "title": "Project Key"
+          },
+          "snapshot_round_no": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Round No"
+          },
+          "snapshot_source": {
+            "default": "final",
+            "title": "Snapshot Source",
+            "type": "string"
           },
           "started_at": {
             "anyOf": [

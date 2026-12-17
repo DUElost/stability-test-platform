@@ -442,6 +442,9 @@ class RunCoverageSummary:
     unexpected_hosts: list[str] = field(default_factory=list)
     reports: list[ReportSourceRef] = field(default_factory=list)
     run_blocking_issues: list[str] = field(default_factory=list)
+    snapshot_source: str = "final"  # "final" | "periodic" | "legacy" | "none"
+    snapshot_round_no: Optional[int] = None
+    run_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -527,6 +530,7 @@ class IdentityCollectionResult:
     identity_degraded: bool
     blocking_issues: list[str]
     warnings: list[str]
+    allow_periodic_snapshot: bool = False
 
 
 def _pick_evidence_location(dle: Optional[DeviceLogEvent]) -> tuple[str, str]:
@@ -614,12 +618,118 @@ def _load_device_build_and_product(
     return run_serial_build, serial_product, serial_fallback_build, build_devices
 
 
+def _collect_reports_from_rounds(
+    eligible_rounds: Sequence[Any],
+    *,
+    plan_run_id: int,
+    platform: str,
+    base_expected_hosts: set[str],
+) -> tuple[list[str], list[ReportSourceRef], set[str]]:
+    """从已筛选的已关闭轮次集合收集去重后的期望主机、分片引用与非期望主机集合。"""
+    round_expected_hosts: set[str] = set(base_expected_hosts)
+    for rnd in eligible_rounds:
+        for unit in (rnd.expected_set or []):
+            if not isinstance(unit, dict):
+                continue
+            unit_plat = str(unit.get("platform") or platform).lower()
+            if unit_plat != platform:
+                continue
+            hid = str(unit.get("host_id") or "").strip()
+            if not hid:
+                continue
+            if unit.get("expected", True):
+                round_expected_hosts.add(hid)
+
+    reports: list[ReportSourceRef] = []
+    unexpected_hosts: set[str] = set()
+    seen_report_keys: set[tuple[str, str]] = set()
+    seen_empty_hosts: set[str] = set()
+    for rnd in eligible_rounds:
+        for unit in (rnd.expected_set or []):
+            if not isinstance(unit, dict):
+                continue
+            unit_plat = str(unit.get("platform") or platform).lower()
+            if unit_plat != platform:
+                continue
+            hid = str(unit.get("host_id") or "").strip()
+            if not hid:
+                continue
+            unit_expected = bool(unit.get("expected", True))
+            unit_coverage = unit.get("coverage")
+            coverage_allowed = (
+                unit_coverage is None
+                or str(unit_coverage).upper() in _DEDUP_FIRST_COVERED_STATES
+            )
+            unit_reports = unit.get("reports") or []
+            if not unit_expected and hid not in round_expected_hosts:
+                if unit_reports:
+                    unexpected_hosts.add(hid)
+                continue
+            if not coverage_allowed:
+                continue
+            for rep in unit_reports:
+                if not isinstance(rep, dict):
+                    continue
+                if rep.get("empty_receipt"):
+                    if hid not in seen_empty_hosts:
+                        seen_empty_hosts.add(hid)
+                        reports.append(
+                            ReportSourceRef(
+                                plan_run_id=plan_run_id,
+                                host_id=hid,
+                                storage_uri="",
+                                mapping_uri=None,
+                                empty_receipt=True,
+                                round_id=getattr(rnd, "id", None),
+                            )
+                        )
+                    continue
+                uri = str(rep.get("storage_uri") or "").strip()
+                if not uri or not uri.endswith("_org.xls"):
+                    continue
+                dedup_rep_key = (hid, uri)
+                if dedup_rep_key in seen_report_keys:
+                    continue
+                seen_report_keys.add(dedup_rep_key)
+                mapping_uri = str(rep.get("mapping_uri") or "").strip() or None
+                reports.append(
+                    ReportSourceRef(
+                        plan_run_id=plan_run_id,
+                        host_id=hid,
+                        storage_uri=uri,
+                        mapping_uri=mapping_uri,
+                        empty_receipt=False,
+                        round_id=getattr(rnd, "id", None),
+                    )
+                )
+    return sorted(round_expected_hosts), reports, unexpected_hosts
+
+
+def _closed_periodic_rounds_before_cutoff(
+    rounds: Sequence[Any],
+    *,
+    cutoff: datetime,
+) -> list[Any]:
+    out = []
+    for rnd in rounds:
+        if rnd.kind != facts.SCAN_ROUND_KIND_PERIODIC:
+            continue
+        if rnd.status != facts.SCAN_ROUND_STATUS_CLOSED:
+            continue
+        closed_utc = ensure_utc(getattr(rnd, "closed_at", None))
+        if closed_utc is None or closed_utc > cutoff:
+            continue
+        out.append(rnd)
+    return out
+
+
 def _load_run_coverage(
     db: Session,
     run: PlanRun,
     *,
     platform: str,
     cutoff: datetime,
+    allow_periodic_snapshot: bool = False,
 ) -> RunCoverageSummary:
     """按 ``snapshot_cutoff`` 冻结加载单轮次报表分片候选集与期望主机集。
 
@@ -648,11 +758,14 @@ def _load_run_coverage(
     reports: list[ReportSourceRef] = []
     unexpected_hosts: set[str] = set()
     run_blocking_issues: list[str] = []
+    run_warnings: list[str] = []
+    snapshot_source = "none"
+    snapshot_round_no: Optional[int] = None
 
     if partition_mode == facts.PARTITION_MODE_DEDUP_FIRST:
         rounds = facts.list_scan_rounds_for_read(db, plan_run_id=run.id, platform=platform)
-        # 严格只纳入截止时间前已关闭的 FINAL + SUPPLEMENT 轮次（未关闭与 PERIODIC 轮次不得纳入）
-        eligible_rounds = []
+        # 默认严格只纳入截止时间前已关闭的 FINAL + SUPPLEMENT 轮次
+        final_supp_rounds = []
         for rnd in rounds:
             if rnd.kind not in (facts.SCAN_ROUND_KIND_FINAL, facts.SCAN_ROUND_KIND_SUPPLEMENT):
                 continue
@@ -661,89 +774,39 @@ def _load_run_coverage(
             closed_utc = ensure_utc(getattr(rnd, "closed_at", None))
             if closed_utc is None or closed_utc > cutoff:
                 continue
-            eligible_rounds.append(rnd)
+            final_supp_rounds.append(rnd)
 
-        has_closed_final = any(r.kind == facts.SCAN_ROUND_KIND_FINAL for r in eligible_rounds)
-        if not has_closed_final:
+        has_closed_final = any(r.kind == facts.SCAN_ROUND_KIND_FINAL for r in final_supp_rounds)
+        if has_closed_final:
+            eligible_rounds = final_supp_rounds
+            snapshot_source = "final"
+        elif allow_periodic_snapshot:
+            closed_periodics = _closed_periodic_rounds_before_cutoff(rounds, cutoff=cutoff)
+            if closed_periodics:
+                latest_periodic = closed_periodics[-1]
+                eligible_rounds = [latest_periodic]
+                snapshot_source = "periodic"
+                snapshot_round_no = getattr(latest_periodic, "round_no", None)
+                run_warnings.append(
+                    f"plan_run {run.id} 使用已关闭的 PERIODIC 轮次(#{snapshot_round_no})作为运行中快照（非终态 FINAL 交付）"
+                )
+            else:
+                eligible_rounds = []
+                run_blocking_issues.append(
+                    f"plan_run {run.id} 在快照截止时间前无已关闭的 FINAL 或 PERIODIC 轮次"
+                )
+        else:
+            eligible_rounds = final_supp_rounds
             run_blocking_issues.append(
                 f"plan_run {run.id} 在快照截止时间前无已关闭的 FINAL 轮次"
             )
 
-        round_expected_hosts: set[str] = set(base_expected_hosts)
-        for rnd in eligible_rounds:
-            for unit in (rnd.expected_set or []):
-                if not isinstance(unit, dict):
-                    continue
-                unit_plat = str(unit.get("platform") or platform).lower()
-                if unit_plat != platform:
-                    continue
-                hid = str(unit.get("host_id") or "").strip()
-                if not hid:
-                    continue
-                if unit.get("expected", True):
-                    round_expected_hosts.add(hid)
-
-        seen_report_keys: set[tuple[str, str]] = set()
-        seen_empty_hosts: set[str] = set()
-        for rnd in eligible_rounds:
-            for unit in (rnd.expected_set or []):
-                if not isinstance(unit, dict):
-                    continue
-                unit_plat = str(unit.get("platform") or platform).lower()
-                if unit_plat != platform:
-                    continue
-                hid = str(unit.get("host_id") or "").strip()
-                if not hid:
-                    continue
-                unit_expected = bool(unit.get("expected", True))
-                unit_coverage = unit.get("coverage")
-                coverage_allowed = (
-                    unit_coverage is None
-                    or str(unit_coverage).upper() in _DEDUP_FIRST_COVERED_STATES
-                )
-                unit_reports = unit.get("reports") or []
-                if not unit_expected and hid not in round_expected_hosts:
-                    if unit_reports:
-                        unexpected_hosts.add(hid)
-                    continue
-                if not coverage_allowed:
-                    continue
-                for rep in unit_reports:
-                    if not isinstance(rep, dict):
-                        continue
-                    if rep.get("empty_receipt"):
-                        if hid not in seen_empty_hosts:
-                            seen_empty_hosts.add(hid)
-                            reports.append(
-                                ReportSourceRef(
-                                    plan_run_id=run.id,
-                                    host_id=hid,
-                                    storage_uri="",
-                                    mapping_uri=None,
-                                    empty_receipt=True,
-                                    round_id=getattr(rnd, "id", None),
-                                )
-                            )
-                        continue
-                    uri = str(rep.get("storage_uri") or "").strip()
-                    if not uri or not uri.endswith("_org.xls"):
-                        continue
-                    dedup_rep_key = (hid, uri)
-                    if dedup_rep_key in seen_report_keys:
-                        continue
-                    seen_report_keys.add(dedup_rep_key)
-                    mapping_uri = str(rep.get("mapping_uri") or "").strip() or None
-                    reports.append(
-                        ReportSourceRef(
-                            plan_run_id=run.id,
-                            host_id=hid,
-                            storage_uri=uri,
-                            mapping_uri=mapping_uri,
-                            empty_receipt=False,
-                            round_id=getattr(rnd, "id", None),
-                        )
-                    )
-        expected_hosts = sorted(round_expected_hosts)
+        expected_hosts, reports, unexpected_hosts = _collect_reports_from_rounds(
+            eligible_rounds,
+            plan_run_id=run.id,
+            platform=platform,
+            base_expected_hosts=base_expected_hosts,
+        )
     else:
         # CURRENT 模式：按 snapshot_cutoff 冻结，取每个期望 host 截止时刻前最新已登记的 *_org.xls
         artifacts = db.execute(
@@ -782,6 +845,25 @@ def _load_run_coverage(
             )
         expected_hosts = sorted(base_expected_hosts)
         reports = [by_host[h] for h in sorted(by_host)]
+        if reports:
+            snapshot_source = "legacy"
+        elif allow_periodic_snapshot:
+            rounds = facts.list_scan_rounds_for_read(db, plan_run_id=run.id, platform=platform)
+            closed_periodics = _closed_periodic_rounds_before_cutoff(rounds, cutoff=cutoff)
+            if closed_periodics:
+                latest_periodic = closed_periodics[-1]
+                expected_hosts, reports, round_unexpected = _collect_reports_from_rounds(
+                    [latest_periodic],
+                    plan_run_id=run.id,
+                    platform=platform,
+                    base_expected_hosts=base_expected_hosts,
+                )
+                unexpected_hosts.update(round_unexpected)
+                snapshot_source = "periodic"
+                snapshot_round_no = getattr(latest_periodic, "round_no", None)
+                run_warnings.append(
+                    f"plan_run {run.id}（CURRENT）无现行扫描产物，已回退读取已关闭的影子 PERIODIC 轮次(#{snapshot_round_no})作为运行中快照；B 段导出仍要求代表证据位于中心存储"
+                )
 
     if not expected_hosts:
         run_blocking_issues.append(f"plan_run {run.id} 无期望 {platform} 主机")
@@ -807,6 +889,9 @@ def _load_run_coverage(
         unexpected_hosts=sorted(unexpected_hosts),
         reports=reports,
         run_blocking_issues=run_blocking_issues,
+        snapshot_source=snapshot_source,
+        snapshot_round_no=snapshot_round_no,
+        run_warnings=run_warnings,
     )
 
 
@@ -916,6 +1001,7 @@ def collect_handoff_identity(
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
     storage_root: Optional[str] = None,
+    allow_periodic_snapshot: bool = False,
 ) -> IdentityCollectionResult:
     """执行双门禁检查 + 跨 run 发生身份归并（纯只读，零外部写盘、零 ``aee_extract``）。"""
     cutoff = ensure_utc(snapshot_cutoff) or datetime.now(timezone.utc)
@@ -932,7 +1018,13 @@ def collect_handoff_identity(
 
     runs_ordered = [by_id[rid] for rid in ordered_ids]
     run_summaries = [
-        _load_run_coverage(db, run, platform=platform, cutoff=cutoff)
+        _load_run_coverage(
+            db,
+            run,
+            platform=platform,
+            cutoff=cutoff,
+            allow_periodic_snapshot=allow_periodic_snapshot,
+        )
         for run in runs_ordered
     ]
     start_times = [s.started_at for s in run_summaries if s.started_at is not None]
@@ -1008,6 +1100,7 @@ def collect_handoff_identity(
 
     for rs in run_summaries:
         blocking_issues.extend(rs.run_blocking_issues)
+        warnings.extend(rs.run_warnings)
         valid_covered_hosts: set[str] = set()
         invalid_hosts: set[str] = set()
         non_empty_valid_reports = 0
@@ -1447,6 +1540,7 @@ def collect_handoff_identity(
         identity_degraded=identity_degraded,
         blocking_issues=blocking_issues,
         warnings=warnings,
+        allow_periodic_snapshot=bool(allow_periodic_snapshot),
     )
 
 
