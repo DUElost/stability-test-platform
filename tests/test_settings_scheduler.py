@@ -271,3 +271,38 @@ def test_dedup_first_enabled_without_whitelist_is_allowed(monkeypatch):
     settings = SchedulerSettings()
     assert settings.stp_dedup_first_enabled is True
     assert settings.dedup_first_plan_run_whitelist == frozenset()
+    assert settings.stp_dedup_first_mtk_all_runs is False
+    assert settings.stp_dedup_first_min_plan_run_id == 0
+
+
+def test_dedup_first_mtk_all_runs_requires_enabled_and_positive_floor(monkeypatch):
+    """MTK 全量切量必须显式开启主开关且给出正整数水位线（护住历史分区，ADR-0062 D13.2）。"""
+    monkeypatch.setenv("STP_SCAN_ROUND_SHADOW_ENABLED", "1")
+    monkeypatch.delenv("STP_DEDUP_FIRST_ENABLED", raising=False)
+    monkeypatch.setenv("STP_DEDUP_FIRST_MTK_ALL_RUNS", "1")
+    monkeypatch.setenv("STP_DEDUP_FIRST_MIN_PLAN_RUN_ID", "2319")
+    with pytest.raises(ValidationError, match="STP_DEDUP_FIRST_ENABLED"):
+        SchedulerSettings()
+
+    monkeypatch.setenv("STP_DEDUP_FIRST_ENABLED", "1")
+    monkeypatch.setenv("STP_DEDUP_FIRST_MIN_PLAN_RUN_ID", "0")
+    with pytest.raises(ValidationError, match="STP_DEDUP_FIRST_MIN_PLAN_RUN_ID"):
+        SchedulerSettings()
+
+    monkeypatch.setenv("STP_DEDUP_FIRST_MIN_PLAN_RUN_ID", "-1")
+    with pytest.raises(ValidationError):
+        SchedulerSettings()
+
+
+def test_dedup_first_mtk_all_runs_approves_at_or_above_floor_and_keeps_whitelist_union(monkeypatch):
+    """全量切量生效时：>= 水位线放行，< 水位线仅白名单放行。"""
+    monkeypatch.setenv("STP_SCAN_ROUND_SHADOW_ENABLED", "1")
+    monkeypatch.setenv("STP_DEDUP_FIRST_ENABLED", "1")
+    monkeypatch.setenv("STP_DEDUP_FIRST_MTK_ALL_RUNS", "1")
+    monkeypatch.setenv("STP_DEDUP_FIRST_MIN_PLAN_RUN_ID", "2319")
+    monkeypatch.setenv("STP_DEDUP_FIRST_PLAN_RUN_IDS", "1585")
+    settings = SchedulerSettings()
+    assert settings.is_dedup_first_run_approved(1585) is True
+    assert settings.is_dedup_first_run_approved(2318) is False
+    assert settings.is_dedup_first_run_approved(2319) is True
+    assert settings.is_dedup_first_run_approved(2400) is True
