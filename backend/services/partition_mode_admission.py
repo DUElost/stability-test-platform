@@ -92,6 +92,7 @@ REASON_NON_MTK_PARTITION = "non_mtk_partition"
 REASON_PLAN_RUN_MISSING = "plan_run_missing"
 REASON_SWITCH_DISABLED = "dedup_first_switch_disabled"
 REASON_NOT_WHITELISTED = "not_in_owner_whitelist"
+REASON_BELOW_ROLLOUT_FLOOR = "below_rollout_min_plan_run_id"
 REASON_PHASE_ONE_DISABLED = "shadow_phase_disabled"
 REASON_NO_EXPECTED_HOSTS = "no_expected_mtk_hosts"
 #: 与 #4044 影子侧（``shadow_scan_rounds`` 的 coverage ``reason``）逐字同值：入场被挡与
@@ -216,7 +217,7 @@ def old_chain_effects(db: Session, plan_run_id: int) -> dict[str, Any]:
 
 def is_dedup_candidate(db: Session, plan_run_id: int, *, platform: str,
                        settings: Optional[SchedulerSettings] = None) -> bool:
-    """该分区是不是 Owner 点名的准入候选（MTK + 阶段二开 + 实际 run 在白名单里）。
+    """该分区是不是获批的准入候选（MTK + 阶段二开 + 命中白名单或全量切量下界）。
 
     候选与非候选的区别决定「无模式记录」怎么解释：候选 = 等待能力证据，必须停住本分区动作；
     非候选 = 存量/未获批/开关关闭，继续按 D13 第 2 条读作现行。
@@ -226,7 +227,7 @@ def is_dedup_candidate(db: Session, plan_run_id: int, *, platform: str,
     conf = settings or get_scheduler_settings()
     if not conf.stp_dedup_first_enabled or not conf.stp_scan_round_shadow_enabled:
         return False
-    return int(plan_run_id) in conf.dedup_first_plan_run_whitelist
+    return conf.is_dedup_first_run_approved(int(plan_run_id))
 
 
 def mark_legacy_scan_dispatched(
@@ -310,7 +311,23 @@ def decide_partition_mode(
             REASON_SWITCH_DISABLED,
             {"platform": scope},
         )
-    if int(plan_run_id) not in conf.dedup_first_plan_run_whitelist:
+    in_whitelist = int(plan_run_id) in conf.dedup_first_plan_run_whitelist
+    in_rollout = (
+        conf.stp_dedup_first_mtk_all_runs
+        and conf.stp_dedup_first_min_plan_run_id > 0
+        and int(plan_run_id) >= conf.stp_dedup_first_min_plan_run_id
+    )
+    if not in_whitelist and not in_rollout:
+        if conf.stp_dedup_first_mtk_all_runs:
+            return PartitionModeDecision(
+                facts.PARTITION_MODE_CURRENT if record_current_fallback else None,
+                REASON_BELOW_ROLLOUT_FLOOR,
+                {
+                    "platform": scope,
+                    "min_plan_run_id": conf.stp_dedup_first_min_plan_run_id,
+                    "whitelist": sorted(conf.dedup_first_plan_run_whitelist),
+                },
+            )
         return PartitionModeDecision(
             facts.PARTITION_MODE_CURRENT if record_current_fallback else None,
             REASON_NOT_WHITELISTED,
@@ -368,6 +385,7 @@ def decide_partition_mode(
         facts.PARTITION_MODE_DEDUP_FIRST, REASON_OWNER_ADMITTED,
         {
             "platform": scope, "expected_hosts": hosts,
+            "admission_source": "whitelist" if in_whitelist else "mtk_all_runs",
             "capability_evidence": evidence.as_dict(),
         },
     )

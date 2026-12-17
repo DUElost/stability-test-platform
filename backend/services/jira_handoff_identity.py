@@ -45,6 +45,7 @@ from backend.core.artifact_paths import (
 from backend.core.dedup_platform import scan_artifact_uri_platform
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.host import Device
+from backend.models.issue_fact import EvidencePublication
 from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunTargetDevice
@@ -533,7 +534,14 @@ class IdentityCollectionResult:
     allow_periodic_snapshot: bool = False
 
 
-def _pick_evidence_location(dle: Optional[DeviceLogEvent]) -> tuple[str, str]:
+def _pick_evidence_location(
+    dle: Optional[DeviceLogEvent],
+    *,
+    verified_evidence_rel_path: Optional[str] = None,
+) -> tuple[str, str]:
+    pub_rel = (verified_evidence_rel_path or "").strip()
+    if pub_rel:
+        return pub_rel, "evidence"
     if dle is None:
         return "", "none"
     remote = (dle.remote_path or "").strip()
@@ -548,7 +556,8 @@ def _pick_evidence_location(dle: Optional[DeviceLogEvent]) -> tuple[str, str]:
     return "", "none"
 
 
-_EVIDENCE_TIER_RANK = {"evidence": 3, "devices": 2, "local": 1, "none": 0}
+EVIDENCE_TIER_RANK: dict[str, int] = {"evidence": 3, "devices": 2, "local": 1, "none": 0}
+_EVIDENCE_TIER_RANK = EVIDENCE_TIER_RANK
 
 
 def _load_device_build_and_product(
@@ -1064,6 +1073,22 @@ def collect_handoff_identity(
                 (int(dle.plan_run_id), dle_host, dle_serial, entry_name), []
             ).append(dle)
 
+    # 一次性拉取选中 run 集合的已校验 S8 代表证据发布台账（ADR-0062 D8/D9）：
+    # DEDUP_FIRST 下 Agent 只回执 evidence_publication.destination_rel_path，不回写 DLE.remote_path。
+    pub_rows = db.execute(
+        select(EvidencePublication).where(
+            EvidencePublication.plan_run_id.in_(ordered_ids),
+            func.lower(EvidencePublication.platform) == platform.lower(),
+            EvidencePublication.state == facts.PUBLICATION_STATE_VERIFIED,
+        )
+    ).scalars().all()
+    verified_evidence_by_dle_id: dict[str, str] = {}
+    for pub in pub_rows:
+        rel = str(getattr(pub, "destination_rel_path", "") or "").strip()
+        pub_dle_id = getattr(pub, "dle_id", None)
+        if rel and pub_dle_id is not None:
+            verified_evidence_by_dle_id[str(pub_dle_id)] = rel
+
     unbound_rows: list[UnboundRowRecord] = []
     unbound_counter: Counter[str] = Counter()
     deduped_by_key: dict[str, DedupedEvent] = {}
@@ -1406,8 +1431,13 @@ def collect_handoff_identity(
                     detected_utc,
                     first_run_started_at,
                 )
-                ev_loc, ev_tier = _pick_evidence_location(matched_dle)
                 dle_id_str = str(matched_dle.id) if matched_dle is not None else None
+                ev_loc, ev_tier = _pick_evidence_location(
+                    matched_dle,
+                    verified_evidence_rel_path=(
+                        verified_evidence_by_dle_id.get(dle_id_str) if dle_id_str else None
+                    ),
+                )
                 cur_run_started = run_started_map.get(rs.plan_run_id)
 
                 existing = deduped_by_key.get(dedup_key)
@@ -1545,6 +1575,7 @@ def collect_handoff_identity(
 
 
 __all__ = [
+    "EVIDENCE_TIER_RANK",
     "FORM_COLUMNS",
     "HANDOFF_STATUS_PENDING_EXPORT",
     "ORG_COLUMNS",

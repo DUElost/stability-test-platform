@@ -42,6 +42,7 @@ from backend.core.storage_root import resolve_shared_storage_root
 from backend.services.audit_writer import record_audit
 from backend.services.dedup_scan import resolve_scan_tool
 from backend.services.jira_handoff_identity import (
+    EVIDENCE_TIER_RANK,
     FORM_COLUMNS,
     HANDOFF_STATUS_PENDING_EXPORT,
     ORG_COLUMNS,
@@ -571,6 +572,30 @@ def _is_strict_int(val: Any) -> bool:
     return type(val) is int
 
 
+def _select_group_representative(
+    member_events: Sequence[DedupedEvent],
+    *,
+    baseline_class: str,
+    tool_rep: DedupedEvent,
+) -> DedupedEvent:
+    """在问题分组内选择代表事件：mixed 优先本次发生，同池内优先中心已校验/已上传证据。"""
+    if baseline_class == "mixed":
+        current_members = [ev for ev in member_events if ev.baseline_class == "current"]
+        pool = current_members if current_members else list(member_events)
+        default_rep = current_members[0] if current_members else tool_rep
+    else:
+        pool = list(member_events)
+        default_rep = tool_rep
+
+    best_rank = max(EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) for ev in pool)
+    if EVIDENCE_TIER_RANK.get(default_rep.evidence_tier, 0) == best_rank:
+        return default_rep
+    for ev in pool:
+        if EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) == best_rank:
+            return ev
+    return default_rep
+
+
 def _validate_and_aggregate_groups(
     *,
     build: str,
@@ -791,11 +816,11 @@ def _validate_and_aggregate_groups(
 
         member_events = [events[n - 1] for n in member_nums]
         baseline_class = classify_issue_baseline([ev.baseline_class for ev in member_events])
-        if baseline_class == "mixed":
-            current_members = [ev for ev in member_events if ev.baseline_class == "current"]
-            rep_event = current_members[0] if current_members else events[rep_row - 1]
-        else:
-            rep_event = events[rep_row - 1]
+        rep_event = _select_group_representative(
+            member_events,
+            baseline_class=baseline_class,
+            tool_rep=events[rep_row - 1],
+        )
 
         device_ids = sorted({ev.serial for ev in member_events if ev.serial})
         source_runs = sorted({rid for ev in member_events for rid in ev.source_runs})
