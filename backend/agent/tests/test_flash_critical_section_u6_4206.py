@@ -572,7 +572,7 @@ def test_c11_templates_pin_new_versions_and_atomic_group():
     assert bsl_steps["oobe_skip"].get("skip_satisfies_delivery") is not True
 
     uni_steps = {s["step_id"]: s for s in uni["lifecycle"]["init"]}
-    assert uni_steps["flash_firmware_unisoc"]["version"] == "1.0.8"
+    assert uni_steps["flash_firmware_unisoc"]["version"] == "1.0.9"
     assert uni_steps["flash_firmware_unisoc"]["atomic_group"] == "flash_delivery"
     assert uni_steps["oobe_skip"]["atomic_group"] == "flash_delivery"
     assert "atomic_group" not in uni_steps["check_device"]

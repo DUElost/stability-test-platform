@@ -28,7 +28,7 @@
       {
         "step_id": "flash_firmware_unisoc",
         "action": "script:flash_firmware_unisoc",
-        "version": "1.0.8",
+        "version": "1.0.9",
         "timeout_seconds": 3600,
         "retry": 0,
         "atomic_group": "flash_delivery",
@@ -36,7 +36,8 @@
           "wipe": true,
           "verify_version": true,
           "verify_wait_seconds": 420,
-          "flash_spl": "auto"
+          "flash_spl": "auto",
+          "flash_deltanv": true
         }
       },
       {
