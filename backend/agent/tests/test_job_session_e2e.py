@@ -307,8 +307,8 @@ def test_e2e_anr_event_flows_through_batcher_without_puller_enrichment(
     )
 
     aee_lines = [
-        "n\t/data/aee_exp\ttrace_01.txt\n",
-        "n\t/data/aee_exp\ttrace_02.txt\n",
+        "n\t/data/aee_exp\tdb.01.ANR\n",
+        "n\t/data/aee_exp\tdb.02.ANR\n",
     ]
     fake_popen = _FakePopen(aee_lines)
 

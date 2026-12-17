@@ -129,8 +129,12 @@ class TestNonIssueAeeArtifactFilter:
             "1795192503709_db_history",
             "1795192503731_file_tree.txt",
             "1795322515947_SWT_JBT_TRACES",
+            "1797466890563_slog",
+            "1797424525650_slog_bak",
+            "slog",
             "aee.lck",
             "1795192503706_foo.tmp",
+            "1797466890563_unknown_meta.dat",
         ):
             assert is_non_issue_aee_artifact_filename(name) is True, name
 

@@ -1034,3 +1034,82 @@ def test_reconciler_self_shutdown_wiring_resets_watcher(
 
     session.__exit__(None, None, None)
     assert 101 not in lock_tracker.active_jobs
+
+
+def test_aee_reconciler_wires_and_clears_aee_wake(
+    patch_manager, lock_tracker, monkeypatch,
+):
+    """MTK AeeDbHistoryReconciler 启动时接线 set_aee_wake(wake)，自关闭与退出时清除。"""
+    from backend.agent.aee.reconciler import ReconcilerStats
+
+    monkeypatch.setenv("STP_WATCHER_AEE_RECONCILE_ENABLED", "1")
+    monkeypatch.setattr(
+        "backend.agent.device_platform.detect_device_platform",
+        lambda adb_path, serial: "MTK",
+    )
+
+    captured = {}
+
+    class _FakeImpl:
+        def __init__(self):
+            self._aee_reconciler_active = True
+            self.emitter = object()
+            self.aee_wake_calls = []
+
+        def set_aee_reconciler_active(self, active: bool) -> None:
+            self._aee_reconciler_active = bool(active)
+
+        def set_aee_wake(self, cb) -> None:
+            self.aee_wake_calls.append(cb)
+
+    impl = _FakeImpl()
+
+    class _MgrWithDeps(_FakeManager):
+        def get_dep(self, key, default=None):
+            return {
+                "nfs_base_dir": "",
+                "local_db": object(),
+                "adb_path": "adb",
+            }.get(key, default)
+
+    patch_manager(_MgrWithDeps(mode="ok", capability="inotifyd_root"))
+
+    class _FakeReconciler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def start(self):
+            return True
+
+        def wake(self):
+            pass
+
+        def stop(self, timeout=0):
+            return ReconcilerStats()
+
+    monkeypatch.setattr(
+        "backend.agent.aee.reconciler.AeeDbHistoryReconciler", _FakeReconciler,
+    )
+
+    session = JobSession(
+        job_payload=_make_payload(),
+        host_id="host-unittest",
+        log_dir="/tmp/jobs/101",
+        lock_register=lock_tracker.reg_job,
+        lock_deregister=lock_tracker.dereg_job,
+    )
+    session.__enter__()
+    session._handle.impl = impl
+    session._maybe_start_aee_reconciler()
+
+    assert len(impl.aee_wake_calls) == 1
+    assert impl.aee_wake_calls[0] == session._reconciler.wake
+
+    # 自关闭回调必须清除 wake 回调并复位抑制位
+    captured["on_self_shutdown"]()
+    assert impl._aee_reconciler_active is False
+    assert impl.aee_wake_calls[-1] is None
+
+    session.__exit__(None, None, None)
+    assert impl.aee_wake_calls[-1] is None
+    assert 101 not in lock_tracker.active_jobs
