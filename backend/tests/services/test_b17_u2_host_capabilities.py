@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -27,11 +28,15 @@ from backend.services.host_capabilities import (
     CAPABILITY_REGISTRY,
     CapabilityServiceError,
     _build_ansible_inventory_file,
+    capture_rollback_snapshot,
+    compute_capability_target_digest,
+    prepare_capability_converge,
     resolve_control_plane_verify_pubkey,
     validate_wrapper_rollback_safety,
     verify_usbnet_host_idle_readonly,
 )
 from backend.services.host_updater import required_priv_wrapper_capabilities
+from backend.services.usbnet_host_probe import get_remote_usbnet_probe_source
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -195,12 +200,33 @@ def test_converge_playbook_guards_shared_packages_and_wrapper_rollback():
             if isinstance(cmd, str):
                 assert "apt-get remove" not in cmd
                 assert "apt-get purge" not in cmd
+                assert "--force" not in cmd
 
     rendered_tasks = json.dumps(tasks, ensure_ascii=False)
     assert "(agent_cap_action | default('converge')) != 'rollback'" in rendered_tasks
-    assert "STP_USBNET_RESIDUAL_OR_UNVERIFIED" in rendered_tasks
+    assert "--mode precheck" in rendered_tasks
+    assert "--mode teardown-if-needed" in rendered_tasks
+    assert "--mode verify-disabled" in rendered_tasks
+    assert "STP_USBNET_RESIDUAL_OR_UNVERIFIED" in get_remote_usbnet_probe_source()
     assert "STP_MISSING_MANAGEMENT_CREDS: become_nopasswd_required" in rendered_tasks
     assert "/usr/local/sbin/stp-agent-priv restart" in rendered_tasks
+
+    # Strict ordering: precheck -> teardown-if-needed -> deploy conf -> restart -> verify-disabled
+    names = [t.get("name", "") for t in tasks]
+    idx_precheck = next(i for i, n in enumerate(names) if "Read-only residual check before usb_net" in n)
+    idx_teardown = next(i for i, n in enumerate(names) if "Tear down idle managed usb_net facilities" in n)
+    idx_conf = next(i for i, n in enumerate(names) if "Deploy root-owned /etc/stp-usbnet.conf" in n)
+    idx_restart = next(i for i, n in enumerate(names) if "Restart agent service" in n)
+    idx_verify = next(i for i, n in enumerate(names) if "Verify zero managed usb_net facility residue" in n)
+    assert idx_precheck < idx_teardown < idx_conf < idx_restart < idx_verify
+
+    # update_agent.yml opt-in usbnet block must carry the exact same 3 lifecycle guards in order
+    upd_pb = REPO_ROOT / "tools/ansible/playbooks/update_agent.yml"
+    upd_text = upd_pb.read_text(encoding="utf-8")
+    assert upd_text.index("--mode precheck") < upd_text.index("--mode teardown-if-needed")
+    assert upd_text.index("--mode teardown-if-needed") < upd_text.index("Deploy root-owned /etc/stp-usbnet.conf template")
+    assert upd_text.index("Restart agent after usbnet env change") < upd_text.index("--mode verify-disabled")
+
     # B17 L2 regression (#4392): Ansible 2.19 parses pure-digit INI passwords as
     # _AnsibleTaggedInt, so | string is required before | length.
     first_when = tasks[0].get("when") or []
@@ -261,140 +287,254 @@ def test_build_ansible_inventory_file_preserves_numeric_and_special_passwords(
         os.unlink(inv_path)
 
 
-def _extract_playbook_residual_python() -> str:
-    """Parse tools/ansible/playbooks/converge_host_capabilities.yml and return the exact embedded residual-check script."""
-    plays = yaml.safe_load(
-        (REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml").read_text(
-            encoding="utf-8"
-        )
-    )
-    tasks = plays[0]["tasks"]
-    target = next(
-        t for t in tasks if "Read-only residual check before usb_net" in t.get("name", "")
-    )
-    shell_body = target["ansible.builtin.shell"]
-    marker = "python3 - <<'PY'\n"
-    start = shell_body.index(marker) + len(marker)
-    end = shell_body.rindex("\nPY")
-    return shell_body[start:end]
-
-
-def _make_fake_bin_dir(tmp_path: Path) -> Path:
+def _make_fake_bin_dir(
+    tmp_path: Path,
+    *,
+    ip_stdout: str = "1: lo: <LOOPBACK,UP>\n",
+    ip_rc: int = 0,
+    iptables_filter_stdout: str = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n",
+    iptables_nat_stdout: str = "-P POSTROUTING ACCEPT\n",
+    iptables_rc: int = 0,
+) -> tuple[Path, Path]:
     fake_bin_dir = tmp_path / "fake_bin"
-    fake_bin_dir.mkdir(exist_ok=True)
+    fake_bin_dir.mkdir(parents=True, exist_ok=True)
     fake_sudo = fake_bin_dir / "sudo"
-    fake_sudo.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    fake_sudo.write_text("#!/bin/sh\nshift\nFAKE_SUDO_RAN=1 exec \"$@\"\n", encoding="utf-8")
     fake_sudo.chmod(0o755)
     fake_ip = fake_bin_dir / "ip"
-    fake_ip.write_text("#!/bin/sh\necho '1: lo: <LOOPBACK,UP>'\nexit 0\n", encoding="utf-8")
+    fake_ip.write_text(
+        f"#!/bin/sh\ncat <<'IP_EOF'\n{ip_stdout.rstrip()}\nIP_EOF\nexit {ip_rc}\n",
+        encoding="utf-8",
+    )
     fake_ip.chmod(0o755)
-    return fake_bin_dir
+    fake_iptables = fake_bin_dir / "iptables"
+    fake_iptables.write_text(
+        "#!/bin/sh\n"
+        f"if [ {iptables_rc} -ne 0 ]; then echo 'iptables failed' >&2; exit {iptables_rc}; fi\n"
+        "table='filter'\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-t' ]; then table=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "if [ \"$table\" = 'nat' ]; then\n"
+        f"  cat <<'NAT_EOF'\n{iptables_nat_stdout.rstrip()}\nNAT_EOF\n"
+        "else\n"
+        f"  cat <<'FLT_EOF'\n{iptables_filter_stdout.rstrip()}\nFLT_EOF\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_iptables.chmod(0o755)
+    return fake_bin_dir, fake_iptables
+
+
+def _make_sandbox_sysfs_and_proc(
+    case_dir: Path,
+    *,
+    bridges: dict[str, list[str] | None] | None = None,
+    dnsmasq_bridges: list[str] | None = None,
+) -> tuple[Path, Path]:
+    """Build isolated fake ``/sys/class/net`` (with ``brif``) and ``/proc`` trees."""
+    sysfs = case_dir / "sys_class_net"
+    sysfs.mkdir(parents=True, exist_ok=True)
+    for br_name, members in (bridges or {}).items():
+        br_dir = sysfs / br_name
+        br_dir.mkdir(parents=True, exist_ok=True)
+        if members is not None:
+            brif = br_dir / "brif"
+            brif.mkdir(parents=True, exist_ok=True)
+            for member in members:
+                (brif / member).write_text("", encoding="utf-8")
+
+    proc_root = case_dir / "proc"
+    proc_root.mkdir(parents=True, exist_ok=True)
+    for idx, br_name in enumerate(dnsmasq_bridges or [], start=4200):
+        pid_dir = proc_root / str(idx)
+        pid_dir.mkdir(parents=True, exist_ok=True)
+        cmdline = b"\x00".join(
+            [
+                b"/usr/sbin/dnsmasq",
+                b"--port=0",
+                f"--interface={br_name}".encode("utf-8"),
+                b"--bind-interfaces",
+            ]
+        ) + b"\x00"
+        (pid_dir / "cmdline").write_bytes(cmdline)
+    return sysfs, proc_root
+
+
+def _run_probe_subprocess(
+    tmp_path: Path,
+    case_name: str,
+    *,
+    mode: str,
+    priv_script: str | None = None,
+    priv_path_override: Path | None = None,
+    conf_content: str | None = None,
+    conf_symlink: bool = False,
+    agent_ledger_content: str | None = None,
+    agent_ledger_symlink: bool = False,
+    priv_run_dir_mode: str = "absent",  # absent | empty | valid_empty | active | non_dict | null_bindings | dangling_symlink | dir_symlink
+    priv_dnsmasq_files: list[str] | None = None,
+    ip_stdout: str = "1: lo: <LOOPBACK,UP>\n",
+    ip_rc: int = 0,
+    bridges: dict[str, list[str] | None] | None = None,
+    dnsmasq_bridges: list[str] | None = None,
+    iptables_filter_stdout: str = "-P INPUT ACCEPT\n",
+    iptables_nat_stdout: str = "-P POSTROUTING ACCEPT\n",
+    iptables_rc: int = 0,
+    simulate_root: bool = False,
+    extra_cli_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    case_dir = tmp_path / case_name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    install_dir = case_dir / "agent"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    run_agent_ledger = case_dir / "run_agent_sessions.json"
+    priv_run_dir = case_dir / "run_priv"
+    usbnet_conf = case_dir / "etc_stp_usbnet.conf"
+
+    if conf_symlink:
+        os.symlink(str(case_dir / "target_conf.json"), usbnet_conf)
+    elif conf_content is not None:
+        usbnet_conf.write_text(conf_content, encoding="utf-8")
+
+    agent_ledger = install_dir / "usbnet-sessions.json"
+    if agent_ledger_symlink:
+        os.symlink(str(case_dir / "dangling_agent_ledger.json"), agent_ledger)
+    elif agent_ledger_content is not None:
+        agent_ledger.write_text(agent_ledger_content, encoding="utf-8")
+
+    if priv_run_dir_mode == "dir_symlink":
+        os.symlink(str(case_dir / "nonexistent_dir"), priv_run_dir)
+    elif priv_run_dir_mode != "absent":
+        priv_run_dir.mkdir(parents=True, exist_ok=True)
+        ledger = priv_run_dir / "usbnet-bindings.json"
+        if priv_run_dir_mode == "valid_empty":
+            ledger.write_text(json.dumps({"schema": 1, "active_bindings": {}}), encoding="utf-8")
+        elif priv_run_dir_mode == "active":
+            ledger.write_text(
+                json.dumps({"schema": 1, "active_bindings": {"1:1": {"state": "attached"}}}),
+                encoding="utf-8",
+            )
+        elif priv_run_dir_mode == "non_dict":
+            ledger.write_text('["corrupted-non-dict"]', encoding="utf-8")
+        elif priv_run_dir_mode == "null_bindings":
+            ledger.write_text(json.dumps({"schema": 1, "active_bindings": None}), encoding="utf-8")
+        elif priv_run_dir_mode == "dangling_symlink":
+            os.symlink(str(case_dir / "dangling_target.json"), ledger)
+        for fname in priv_dnsmasq_files or []:
+            (priv_run_dir / fname).write_text("9999\n", encoding="utf-8")
+
+    if priv_path_override is not None:
+        priv_bin = priv_path_override
+    elif priv_script is not None:
+        priv_bin = case_dir / "fake-stp-agent-priv"
+        priv_bin.write_text(priv_script, encoding="utf-8")
+        priv_bin.chmod(0o755)
+    else:
+        priv_bin = case_dir / "absent-stp-agent-priv"
+
+    fake_bin_dir, fake_iptables = _make_fake_bin_dir(
+        case_dir,
+        ip_stdout=ip_stdout,
+        ip_rc=ip_rc,
+        iptables_filter_stdout=iptables_filter_stdout,
+        iptables_nat_stdout=iptables_nat_stdout,
+        iptables_rc=iptables_rc,
+    )
+    sysfs_dir, proc_dir = _make_sandbox_sysfs_and_proc(
+        case_dir,
+        bridges=bridges,
+        dnsmasq_bridges=dnsmasq_bridges,
+    )
+
+    source = get_remote_usbnet_probe_source()
+    if simulate_root:
+        anchor = "from __future__ import annotations\n"
+        assert anchor in source
+        source = source.replace(
+            anchor,
+            anchor + "import os as _os; _os.geteuid = lambda: 0\n",
+            1,
+        )
+
+    argv = [
+        sys.executable,
+        "-c",
+        source,
+        "--mode",
+        mode,
+        "--install-dir",
+        str(install_dir),
+        "--run-agent-ledger",
+        str(run_agent_ledger),
+        "--priv-run-dir",
+        str(priv_run_dir),
+        "--usbnet-conf",
+        str(usbnet_conf),
+        "--net-sysfs-base",
+        str(sysfs_dir),
+        "--proc-root",
+        str(proc_dir),
+        "--priv-bin",
+        str(priv_bin),
+        "--iptables-bin",
+        str(fake_iptables),
+        *(extra_cli_args or []),
+    ]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("STP_USB_NET_LEDGER_PATH", "STP_AGENT_STATE_DB", "AGENT_INSTALL_DIR", "STP_USB_NET_PRIV_BIN")
+    }
+    env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
 
 
 def test_playbook_usbnet_residual_check_subprocess_all_branches(tmp_path: Path):
-    """Execute the exact embedded Python script from converge_host_capabilities.yml across all R1-R3 branches."""
-    raw_script = _extract_playbook_residual_python()
-    for literal in (
-        '{{ agent_install_dir | default(\'/opt/stability-test-agent\') }}',
-        '"/run/stp-agent/usbnet-sessions.json"',
-        '"/run/stp-agent-priv"',
-        '"/usr/local/sbin/stp-agent-priv"',
-        '"/etc/stp-usbnet.conf"',
-    ):
-        assert literal in raw_script, f"Expected path anchor {literal} in playbook residual check"
-
-    fake_bin_dir = _make_fake_bin_dir(tmp_path)
-
-    def _run_playbook_check(
-        case_name: str,
-        *,
-        priv_script: str | None = None,
-        priv_path_override: Path | None = None,
-        create_conf: bool = False,
-        priv_run_dir_mode: str = "absent",  # absent | empty | valid_empty | active | non_dict | null_bindings | dangling_symlink | dir_symlink
-        extra_env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        case_dir = tmp_path / case_name
-        case_dir.mkdir(parents=True, exist_ok=True)
-        install_dir = case_dir / "agent"
-        run_agent_ledger = case_dir / "run_agent_sessions.json"
-        priv_run_dir = case_dir / "run_priv"
-        usbnet_conf = case_dir / "etc_stp_usbnet.conf"
-
-        if create_conf:
-            usbnet_conf.write_text('{"usbnet_enabled": true}\n', encoding="utf-8")
-
-        if priv_run_dir_mode == "dir_symlink":
-            os.symlink(str(case_dir / "nonexistent_dir"), priv_run_dir)
-        elif priv_run_dir_mode != "absent":
-            priv_run_dir.mkdir()
-            ledger = priv_run_dir / "usbnet-bindings.json"
-            if priv_run_dir_mode == "valid_empty":
-                ledger.write_text(json.dumps({"schema": 1, "active_bindings": {}}), encoding="utf-8")
-            elif priv_run_dir_mode == "active":
-                ledger.write_text(
-                    json.dumps({"schema": 1, "active_bindings": {"1:1": {"state": "attached"}}}),
-                    encoding="utf-8",
-                )
-            elif priv_run_dir_mode == "non_dict":
-                ledger.write_text('["corrupted-non-dict"]', encoding="utf-8")
-            elif priv_run_dir_mode == "null_bindings":
-                ledger.write_text(json.dumps({"schema": 1, "active_bindings": None}), encoding="utf-8")
-            elif priv_run_dir_mode == "dangling_symlink":
-                os.symlink(str(case_dir / "dangling_target.json"), ledger)
-
-        if priv_path_override is not None:
-            priv_bin = priv_path_override
-        else:
-            priv_bin = case_dir / "fake-stp-agent-priv"
-            assert priv_script is not None
-            priv_bin.write_text(priv_script, encoding="utf-8")
-            priv_bin.chmod(0o755)
-
-        localized = (
-            raw_script.replace(
-                "{{ agent_install_dir | default('/opt/stability-test-agent') }}",
-                str(install_dir),
-            )
-            .replace('"/run/stp-agent/usbnet-sessions.json"', json.dumps(str(run_agent_ledger)))
-            .replace('"/run/stp-agent-priv"', json.dumps(str(priv_run_dir)))
-            .replace('"/usr/local/sbin/stp-agent-priv"', json.dumps(str(priv_bin)))
-            .replace('"/etc/stp-usbnet.conf"', json.dumps(str(usbnet_conf)))
-        )
-
-        env = dict(os.environ)
-        env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
-        if extra_env:
-            env.update(extra_env)
-        return subprocess.run(
-            [sys.executable, "-c", localized],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    """Execute the canonical probe in ``precheck`` mode across all PR #4499 R1-R3 + PR 2 facility/occupancy branches."""
+    # 0) Blank host without wrapper or conf -> idle (rc=0)
+    r_blank = _run_probe_subprocess(tmp_path, "blank_host", mode="precheck", simulate_root=True)
+    assert r_blank.returncode == 0 and "OK: usbnet idle (absent" in r_blank.stdout, r_blank.stdout + r_blank.stderr
 
     # 1) Legacy pre-B17 wrapper lacking usbnet-status -> idle (rc=0)
-    r_legacy = _run_playbook_check(
-        "legacy",
-        priv_script=(
-            "#!/bin/sh\n"
-            "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nrestart\\n'; exit 0; fi\n"
-            "echo \"stp-agent-priv: error: argument command: invalid choice: '$1'\" >&2\n"
-            "exit 2\n"
-        ),
+    legacy_priv = (
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nrestart\\n'; exit 0; fi\n"
+        "echo \"stp-agent-priv: error: argument command: invalid choice: '$1'\" >&2\n"
+        "exit 2\n"
     )
+    r_legacy = _run_probe_subprocess(tmp_path, "legacy", mode="precheck", priv_script=legacy_priv, simulate_root=True)
     assert r_legacy.returncode == 0 and "OK: usbnet idle" in r_legacy.stdout, r_legacy.stdout + r_legacy.stderr
 
+    # 1b) Legacy host with orphan empty br-stpusb-dir -> MUST fail-closed (rc=2)
+    r_legacy_orphan = _run_probe_subprocess(
+        tmp_path,
+        "legacy_orphan_bridge",
+        mode="precheck",
+        priv_script=legacy_priv,
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+    )
+    assert r_legacy_orphan.returncode == 2 and "orphan_bridge:br-stpusb-dir" in r_legacy_orphan.stdout
+
     # 2) New wrapper + absent /etc/stp-usbnet.conf + exact missing-conf error -> idle (rc=0)
-    r_missing = _run_playbook_check(
+    r_missing = _run_probe_subprocess(
+        tmp_path,
         "missing_conf",
+        mode="precheck",
         priv_script=(
             "#!/bin/sh\n"
             "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
             f"echo 'STP_AGENT_PRIV_ERROR: cannot open usbnet config {tmp_path / 'missing_conf' / 'etc_stp_usbnet.conf'}: [Errno 2] No such file or directory' >&2\n"
             "exit 2\n"
         ),
+        simulate_root=True,
     )
     assert r_missing.returncode == 0 and "OK: usbnet idle" in r_missing.stdout, r_missing.stdout + r_missing.stderr
 
@@ -405,156 +545,261 @@ def test_playbook_usbnet_residual_check_subprocess_all_branches(tmp_path: Path):
         encoding="utf-8",
     )
     real_priv_wrapper.chmod(0o755)
-    r_real_missing_priv_conf = _run_playbook_check(
+    r_real_missing_priv_conf = _run_probe_subprocess(
+        tmp_path,
         "real_missing_priv_conf",
+        mode="precheck",
         priv_path_override=real_priv_wrapper,
         extra_env={"STP_AGENT_PRIV_CONF": str(tmp_path / "does-not-exist-priv.conf")},
+        simulate_root=True,
     )
-    assert r_real_missing_priv_conf.returncode == 2, (
-        "Missing STP_AGENT_PRIV_CONF must fail-closed even when /etc/stp-usbnet.conf is absent"
-    )
+    assert r_real_missing_priv_conf.returncode == 2
 
-    # 4) R1 counterexample: generic unrelated ENOENT (e.g. sudo or unrelated file) -> MUST fail-closed (rc=2)
-    r_generic_enoent = _run_playbook_check(
+    # 4) R1 counterexample: generic unrelated ENOENT -> MUST fail-closed (rc=2)
+    r_generic_enoent = _run_probe_subprocess(
+        tmp_path,
         "generic_enoent",
+        mode="precheck",
         priv_script=(
             "#!/bin/sh\n"
             "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
             "echo 'sudo: /usr/local/sbin/stp-agent-priv: No such file or directory' >&2\n"
             "exit 2\n"
         ),
+        simulate_root=True,
     )
     assert r_generic_enoent.returncode == 2
 
     # 5) Conf file EXISTS + spoofed missing-conf stderr -> MUST fail-closed (rc=2)
-    r_conf_exists_spoof = _run_playbook_check(
+    r_conf_exists_spoof = _run_probe_subprocess(
+        tmp_path,
         "conf_exists_spoof",
-        create_conf=True,
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true}\n',
         priv_script=(
             "#!/bin/sh\n"
             "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
             f"echo 'STP_AGENT_PRIV_ERROR: cannot open usbnet config {tmp_path / 'conf_exists_spoof' / 'etc_stp_usbnet.conf'}: [Errno 2] No such file or directory' >&2\n"
             "exit 2\n"
         ),
+        simulate_root=True,
     )
     assert r_conf_exists_spoof.returncode == 2
 
-    # 6) R2 counterexamples: /run/stp-agent-priv & usbnet-bindings.json (valid empty vs active/malformed/symlink)
+    # 6) R2 counterexamples: /run/stp-agent-priv & usbnet-bindings.json + disabled facility residuals
     disabled_priv = (
         "#!/bin/sh\n"
-        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\nusbnet-teardown\\n'; exit 0; fi\n"
         "echo 'STP_USBNET_DISABLED: disabled' >&2\n"
         "exit 2\n"
     )
-    assert _run_playbook_check("priv_valid_empty", priv_script=disabled_priv, priv_run_dir_mode="valid_empty").returncode == 0
+    assert (
+        _run_probe_subprocess(
+            tmp_path,
+            "priv_valid_empty",
+            mode="precheck",
+            conf_content='{"usbnet_enabled": false}\n',
+            priv_script=disabled_priv,
+            priv_run_dir_mode="valid_empty",
+            simulate_root=True,
+        ).returncode
+        == 0
+    )
     for bad_mode in ("active", "non_dict", "null_bindings", "dangling_symlink", "dir_symlink"):
-        r_bad = _run_playbook_check(f"priv_{bad_mode}", priv_script=disabled_priv, priv_run_dir_mode=bad_mode)
-        assert r_bad.returncode == 2, f"Playbook must fail-closed for priv_run_dir_mode={bad_mode}: {r_bad.stdout}"
+        r_bad = _run_probe_subprocess(
+            tmp_path,
+            f"priv_{bad_mode}",
+            mode="precheck",
+            conf_content='{"usbnet_enabled": false}\n',
+            priv_script=disabled_priv,
+            priv_run_dir_mode=bad_mode,
+            simulate_root=True,
+        )
+        assert r_bad.returncode == 2, f"precheck must fail-closed for priv_run_dir_mode={bad_mode}: {r_bad.stdout}"
 
-    # 7) Active bindings reported by usbnet-status -> MUST fail-closed (rc=2)
-    r_active_st = _run_playbook_check(
-        "active_st",
-        create_conf=True,
+    # Disabled host with orphan empty bridge / running dnsmasq / pid file / iptables chain -> MUST fail-closed (rc=2)
+    r_dis_bridge = _run_probe_subprocess(
+        tmp_path,
+        "disabled_orphan_bridge",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+    )
+    assert r_dis_bridge.returncode == 2 and "orphan_bridge:br-stpusb-dir" in r_dis_bridge.stdout
+
+    r_dis_dm = _run_probe_subprocess(
+        tmp_path,
+        "disabled_orphan_dnsmasq",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="valid_empty",
+        dnsmasq_bridges=["br-stpusb-dir"],
+        simulate_root=True,
+    )
+    assert r_dis_dm.returncode == 2 and "orphan_dnsmasq:br-stpusb-dir" in r_dis_dm.stdout
+
+    r_dis_ipt = _run_probe_subprocess(
+        tmp_path,
+        "disabled_orphan_iptables",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="valid_empty",
+        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n",
+        simulate_root=True,
+    )
+    assert r_dis_ipt.returncode == 2 and "orphan_iptables:filter:STP_USBNET_IN_DIR" in r_dis_ipt.stdout
+
+    # 7) PR 2 core: Authorized enabled host with warm empty br-stpusb-dir + dnsmasq + iptables -> IDLE (convergible!)
+    enabled_idle_priv = (
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\nusbnet-teardown\\n'; exit 0; fi\n"
+        "echo '{\"usbnet_enabled\": true, \"allowed_egresses\": [\"direct\"], "
+        "\"managed_bridges\": {\"direct\": {\"bridge\": \"br-stpusb-dir\", \"exists\": true}}, "
+        "\"dnsmasq\": {\"direct\": {\"running\": true}}, \"active_bindings\": []}'\n"
+        "exit 0\n"
+    )
+    r_standby = _run_probe_subprocess(
+        tmp_path,
+        "enabled_warm_standby",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true, "allowed_egresses": ["direct"]}\n',
+        priv_script=enabled_idle_priv,
+        priv_run_dir_mode="valid_empty",
+        priv_dnsmasq_files=["dnsmasq-direct.pid", "dnsmasq-direct.leases"],
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,BROADCAST,MULTICAST,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        dnsmasq_bridges=["br-stpusb-dir"],
+        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n-N STP_USBNET_FWD_DIR\n",
+        iptables_nat_stdout="-N STP_USBNET_NAT_DIR\n",
+        simulate_root=True,
+    )
+    assert r_standby.returncode == 0, r_standby.stdout + r_standby.stderr
+    assert "enabled_standby" in r_standby.stdout
+
+    # 8) Real bridge member in brif -> MUST fail-closed (rc=2)
+    r_br_member = _run_probe_subprocess(
+        tmp_path,
+        "enabled_bridge_member",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true, "allowed_egresses": ["direct"]}\n',
+        priv_script=enabled_idle_priv,
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <BROADCAST,MULTICAST,UP> state UP\n",
+        bridges={"br-stpusb-dir": ["enx021122334455"]},
+        simulate_root=True,
+    )
+    assert r_br_member.returncode == 2 and "bridge_member:br-stpusb-dir:enx021122334455" in r_br_member.stdout
+
+    # 8b) Real bridge member reported via ip link master -> MUST fail-closed (rc=2)
+    r_master_member = _run_probe_subprocess(
+        tmp_path,
+        "enabled_ip_master_member",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true, "allowed_egresses": ["direct"]}\n',
+        priv_script=enabled_idle_priv,
+        priv_run_dir_mode="valid_empty",
+        ip_stdout=(
+            "1: lo: <LOOPBACK,UP>\n"
+            "14: br-stpusb-dir: <UP> state UP\n"
+            "15: usb0: <UP> master br-stpusb-dir state UP\n"
+        ),
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+    )
+    assert r_master_member.returncode == 2 and "bridge_member:br-stpusb-dir:usb0" in r_master_member.stdout
+
+    # 8c) Bridge in ip link with missing/unreadable brif -> MUST fail-closed probe_failed (rc=2)
+    r_no_brif = _run_probe_subprocess(
+        tmp_path,
+        "enabled_bridge_no_brif",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true, "allowed_egresses": ["direct"]}\n',
+        priv_script=enabled_idle_priv,
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <UP> state DOWN\n",
+        bridges={"br-stpusb-dir": None},
+        simulate_root=True,
+    )
+    assert r_no_brif.returncode == 2 and "bridge_brif_unreadable:br-stpusb-dir" in r_no_brif.stdout
+
+    # 8d) Zero bridge members NEVER overrides active_bindings or Agent RELEASING obligation or unauthorized bridge
+    r_zero_mem_active_binding = _run_probe_subprocess(
+        tmp_path,
+        "zero_mem_active_binding",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true}\n',
         priv_script=(
             "#!/bin/sh\n"
             "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
-            "echo '{\"usbnet_enabled\": true, \"active_bindings\": [{\"serial\": \"SN-LIVE\"}]}'\n"
+            "echo '{\"usbnet_enabled\": true, \"managed_bridges\": {\"direct\": {\"bridge\": \"br-stpusb-dir\"}}, \"active_bindings\": [{\"serial\": \"SN-LIVE\"}]}'\n"
             "exit 0\n"
         ),
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
     )
-    assert r_active_st.returncode == 2
+    assert r_zero_mem_active_binding.returncode == 2 and "priv_active_bindings:1" in r_zero_mem_active_binding.stdout
+
+    r_zero_mem_agent_releasing = _run_probe_subprocess(
+        tmp_path,
+        "zero_mem_agent_releasing",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true}\n',
+        priv_script=enabled_idle_priv,
+        agent_ledger_content=json.dumps({"sessions": {"44": {"status": "RELEASING"}}}),
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+    )
+    assert r_zero_mem_agent_releasing.returncode == 2 and "ledger_session:44:RELEASING" in r_zero_mem_agent_releasing.stdout
+
+    r_unauth_bridge = _run_probe_subprocess(
+        tmp_path,
+        "enabled_unauthorized_bridge",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true}\n',
+        priv_script=enabled_idle_priv,
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-vpn: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-vpn": []},
+        simulate_root=True,
+    )
+    assert r_unauth_bridge.returncode == 2 and "unauthorized_bridge:br-stpusb-vpn" in r_unauth_bridge.stdout
+
+    # 8e) Symlinked Agent ledger -> MUST fail-closed probe_failed (rc=2)
+    r_sym_agent = _run_probe_subprocess(
+        tmp_path,
+        "agent_ledger_symlink",
+        mode="precheck",
+        priv_script=legacy_priv,
+        agent_ledger_symlink=True,
+        simulate_root=True,
+    )
+    assert r_sym_agent.returncode == 2 and "ledger_not_regular_file" in r_sym_agent.stdout
 
 
 def test_host_capabilities_residual_probe_subprocess_all_branches(tmp_path: Path):
-    """Execute _REMOTE_USBNET_IDLE_STRUCTURED_PROBE in isolated subprocesses covering R1-R3 (root + non-root, zero host-fs skips)."""
-    from backend.services.host_capabilities import _REMOTE_USBNET_IDLE_STRUCTURED_PROBE
+    """Execute structured probe in isolated subprocesses covering root + non-root R1-R3 and PR 2 standby separation."""
 
-    fake_bin_dir = _make_fake_bin_dir(tmp_path)
-
-    def _run_probe(
-        case_name: str,
-        *,
-        priv_script: str | None = None,
-        priv_path_override: Path | None = None,
-        create_conf: bool = False,
-        priv_run_dir_mode: str = "absent",
-        simulate_root: bool = False,
-        extra_env: dict[str, str] | None = None,
-    ) -> dict:
-        case_dir = tmp_path / case_name
-        case_dir.mkdir(parents=True, exist_ok=True)
-        priv_run_dir = case_dir / "run_priv"
-        usbnet_conf = case_dir / "etc_stp_usbnet.conf"
-
-        if create_conf:
-            usbnet_conf.write_text('{"usbnet_enabled": true}\n', encoding="utf-8")
-
-        if priv_run_dir_mode == "dir_symlink":
-            os.symlink(str(case_dir / "nonexistent_dir"), priv_run_dir)
-        elif priv_run_dir_mode != "absent":
-            priv_run_dir.mkdir()
-            ledger = priv_run_dir / "usbnet-bindings.json"
-            if priv_run_dir_mode == "valid_empty":
-                ledger.write_text(json.dumps({"schema": 1, "active_bindings": {}}), encoding="utf-8")
-            elif priv_run_dir_mode == "active":
-                ledger.write_text(
-                    json.dumps({"schema": 1, "active_bindings": {"1:1": {"state": "attached"}}}),
-                    encoding="utf-8",
-                )
-            elif priv_run_dir_mode == "non_dict":
-                ledger.write_text('["corrupted-non-dict"]', encoding="utf-8")
-            elif priv_run_dir_mode == "null_bindings":
-                ledger.write_text(json.dumps({"schema": 1, "active_bindings": None}), encoding="utf-8")
-            elif priv_run_dir_mode == "dangling_symlink":
-                os.symlink(str(case_dir / "dangling_target.json"), ledger)
-
-        if priv_path_override is not None:
-            fake_priv = priv_path_override
-        else:
-            fake_priv = case_dir / "fake-stp-agent-priv"
-            assert priv_script is not None
-            fake_priv.write_text(priv_script, encoding="utf-8")
-            fake_priv.chmod(0o755)
-
-        localized = (
-            _REMOTE_USBNET_IDLE_STRUCTURED_PROBE.replace(
-                '"/run/stp-agent-priv"', json.dumps(str(priv_run_dir))
-            ).replace('"/etc/stp-usbnet.conf"', json.dumps(str(usbnet_conf)))
-        )
-        if simulate_root:
-            localized = "import os as _os; _os.geteuid = lambda: 0\n" + localized
-
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("STP_USB_NET_LEDGER_PATH", "STP_AGENT_STATE_DB", "AGENT_INSTALL_DIR")
-        }
-        env["STP_USB_NET_LEDGER_PATH"] = str(case_dir / "no-ledger.json")
-        env["AGENT_INSTALL_DIR"] = str(case_dir / "agent")
-        env["STP_USB_NET_PRIV_BIN"] = str(fake_priv)
-        env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
-        if extra_env:
-            env.update(extra_env)
-        proc = subprocess.run(
-            [sys.executable, "-c", localized],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def _run_structured(case_name: str, **kwargs) -> dict:
+        proc = _run_probe_subprocess(tmp_path, case_name, mode="structured", **kwargs)
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
-    # 1) Legacy pre-B17 wrapper lacking usbnet-status -> idle (when priv_run_dir absent)
     legacy_priv = (
         "#!/bin/sh\n"
         "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nrestart\\nxhci-rebind\\n'; exit 0; fi\n"
         "echo \"stp-agent-priv: error: argument command: invalid choice: '$1'\" >&2\n"
         "exit 2\n"
     )
-    assert _run_probe("legacy", priv_script=legacy_priv)["status"] == "idle"
+    assert _run_structured("legacy", priv_script=legacy_priv)["status"] == "idle"
 
-    # 1b) Non-blocking: legacy wrapper whose capabilities needs sudo -n fallback -> idle
+    # Legacy wrapper whose capabilities needs sudo -n fallback -> idle
     sudo_only_caps = (
         "#!/bin/sh\n"
         "if [ \"$1\" = 'capabilities' ]; then\n"
@@ -564,13 +809,10 @@ def test_host_capabilities_residual_probe_subprocess_all_branches(tmp_path: Path
         "fi\n"
         "exit 2\n"
     )
-    fake_sudo = fake_bin_dir / "sudo"
-    fake_sudo.write_text("#!/bin/sh\nshift\nFAKE_SUDO_RAN=1 exec \"$@\"\n", encoding="utf-8")
-    fake_sudo.chmod(0o755)
-    assert _run_probe("legacy_sudo_caps", priv_script=sudo_only_caps)["status"] == "idle"
+    assert _run_structured("legacy_sudo_caps", priv_script=sudo_only_caps)["status"] == "idle"
 
-    # 2) New wrapper + absent usbnet_conf + absent priv_run_dir + exact missing-conf error -> idle (zero host-fs skip!)
-    res_missing = _run_probe(
+    # Missing conf + absent priv_run_dir -> idle
+    res_missing = _run_structured(
         "missing_conf",
         priv_script=(
             "#!/bin/sh\n"
@@ -581,47 +823,22 @@ def test_host_capabilities_residual_probe_subprocess_all_branches(tmp_path: Path
     )
     assert res_missing["status"] == "idle", res_missing
 
-    # 3) R1 counterexample: real stp_agent_priv.py with missing STP_AGENT_PRIV_CONF -> MUST fail-closed probe_failed
+    # Real stp_agent_priv.py with missing STP_AGENT_PRIV_CONF -> probe_failed
     real_priv_wrapper = tmp_path / "real_priv_probe_runner.sh"
     real_priv_wrapper.write_text(
         f"#!/bin/sh\nexec {sys.executable} {REPO_ROOT / 'backend/agent/stp_agent_priv.py'} \"$@\"\n",
         encoding="utf-8",
     )
     real_priv_wrapper.chmod(0o755)
-    res_real_missing = _run_probe(
+    res_real_missing = _run_structured(
         "real_missing_priv_conf",
         priv_path_override=real_priv_wrapper,
         extra_env={"STP_AGENT_PRIV_CONF": str(tmp_path / "missing-priv-conf.json")},
     )
     assert res_real_missing["status"] == "probe_failed", res_real_missing
 
-    # 4) R1 counterexample: generic unrelated ENOENT -> probe_failed
-    res_generic = _run_probe(
-        "generic_enoent",
-        priv_script=(
-            "#!/bin/sh\n"
-            "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
-            "echo 'sudo: /usr/local/sbin/stp-agent-priv: No such file or directory' >&2\n"
-            "exit 2\n"
-        ),
-    )
-    assert res_generic["status"] == "probe_failed", res_generic
-
-    # 5) usbnet_conf EXISTS + spoofed missing-conf stderr -> probe_failed
-    res_spoof = _run_probe(
-        "conf_exists_spoof",
-        create_conf=True,
-        priv_script=(
-            "#!/bin/sh\n"
-            "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
-            f"echo 'STP_AGENT_PRIV_ERROR: cannot open usbnet config {tmp_path / 'conf_exists_spoof' / 'etc_stp_usbnet.conf'}: [Errno 2] No such file or directory' >&2\n"
-            "exit 2\n"
-        ),
-    )
-    assert res_spoof["status"] == "probe_failed", res_spoof
-
-    # 6) R2 non-root counterexample: out-of-band deleted usbnet_conf while /run/stp-agent-priv exists -> probe_failed
-    res_nonroot_run_dir = _run_probe(
+    # Non-root with priv_run_dir present + missing conf or legacy wrapper -> probe_failed
+    res_nonroot_run_dir = _run_structured(
         "nonroot_run_dir_missing_conf",
         priv_run_dir_mode="active",
         priv_script=(
@@ -631,40 +848,467 @@ def test_host_capabilities_residual_probe_subprocess_all_branches(tmp_path: Path
             "exit 2\n"
         ),
     )
-    assert res_nonroot_run_dir["status"] == "probe_failed", res_nonroot_run_dir
+    assert res_nonroot_run_dir["status"] == "probe_failed"
     assert res_nonroot_run_dir["reason"] == "priv_run_dir_unreadable_nonroot"
 
-    # Non-root with legacy wrapper while /run/stp-agent-priv exists -> probe_failed
-    res_nonroot_legacy = _run_probe("nonroot_legacy_run_dir", priv_script=legacy_priv, priv_run_dir_mode="empty")
+    res_nonroot_legacy = _run_structured("nonroot_legacy_run_dir", priv_script=legacy_priv, priv_run_dir_mode="empty")
     assert res_nonroot_legacy["status"] == "probe_failed"
     assert res_nonroot_legacy["reason"] == "priv_run_dir_unreadable_nonroot"
 
-    # 7) R2 root-mode counterexamples: directly inspect /run/stp-agent-priv/usbnet-bindings.json
+    # Root-mode inspection of /run/stp-agent-priv/usbnet-bindings.json under STP_USBNET_DISABLED
     disabled_priv = (
         "#!/bin/sh\n"
         "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
         "echo 'STP_USBNET_DISABLED: disabled' >&2\n"
         "exit 2\n"
     )
-    assert _run_probe("root_valid_empty", priv_script=disabled_priv, priv_run_dir_mode="valid_empty", simulate_root=True)["status"] == "idle"
-    res_root_active = _run_probe("root_active", priv_script=disabled_priv, priv_run_dir_mode="active", simulate_root=True)
+    assert (
+        _run_structured(
+            "root_valid_empty",
+            conf_content='{"usbnet_enabled": false}\n',
+            priv_script=disabled_priv,
+            priv_run_dir_mode="valid_empty",
+            simulate_root=True,
+        )["status"]
+        == "idle"
+    )
+    res_root_active = _run_structured(
+        "root_active",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="active",
+        simulate_root=True,
+    )
     assert res_root_active["status"] == "residual_detected"
     assert res_root_active["residuals"] == ["priv_ledger_active_bindings:1"]
     for bad_mode in ("non_dict", "null_bindings", "dangling_symlink", "dir_symlink"):
-        res_bad = _run_probe(f"root_{bad_mode}", priv_script=disabled_priv, priv_run_dir_mode=bad_mode, simulate_root=True)
+        res_bad = _run_structured(
+            f"root_{bad_mode}",
+            conf_content='{"usbnet_enabled": false}\n',
+            priv_script=disabled_priv,
+            priv_run_dir_mode=bad_mode,
+            simulate_root=True,
+        )
         assert res_bad["status"] == "probe_failed", f"Root probe must fail-closed on {bad_mode}: {res_bad}"
 
-    # 8) Active bindings via usbnet-status -> residual_detected; STP_USBNET_DISABLED with priv_run_dir -> idle
-    res_active = _run_probe(
-        "active_usbnet_status",
-        create_conf=True,
-        priv_script=(
-            "#!/bin/sh\n"
-            "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\n'; exit 0; fi\n"
-            "echo '{\"usbnet_enabled\": true, \"active_bindings\": [{\"serial\": \"SN-LIVE\"}]}'\n"
-            "exit 0\n"
-        ),
+    # Non-root disabled host with valid conf and clean bridges/dnsmasq -> idle
+    assert (
+        _run_structured(
+            "disabled_with_run_dir",
+            conf_content='{"usbnet_enabled": false}\n',
+            priv_script=disabled_priv,
+            priv_run_dir_mode="valid_empty",
+        )["status"]
+        == "idle"
     )
-    assert res_active["status"] == "residual_detected", res_active
-    assert res_active["residuals"] == ["priv_active_bindings:1"]
-    assert _run_probe("disabled_with_run_dir", create_conf=True, priv_script=disabled_priv, priv_run_dir_mode="valid_empty")["status"] == "idle"
+    # Non-root disabled host with symlinked conf -> probe_failed
+    assert (
+        _run_structured(
+            "disabled_symlink_conf",
+            conf_symlink=True,
+            priv_script=disabled_priv,
+        )["status"]
+        == "probe_failed"
+    )
+
+    # Non-root authorized enabled host with warm empty standby br-stpusb-dir -> idle + standby metadata!
+    enabled_standby_priv = (
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\nusbnet-teardown\\n'; exit 0; fi\n"
+        "echo '{\"usbnet_enabled\": true, \"allowed_egresses\": [\"direct\"], "
+        "\"managed_bridges\": {\"direct\": {\"bridge\": \"br-stpusb-dir\", \"exists\": true}}, "
+        "\"active_bindings\": []}'\n"
+        "exit 0\n"
+    )
+    res_standby = _run_structured(
+        "nonroot_enabled_standby",
+        conf_content='{"usbnet_enabled": true}\n',
+        priv_script=enabled_standby_priv,
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        dnsmasq_bridges=["br-stpusb-dir"],
+    )
+    assert res_standby["status"] == "idle", res_standby
+    assert res_standby["facility_state"] == "enabled_standby"
+    assert res_standby["standby_bridges"] == ["br-stpusb-dir"]
+    assert res_standby["standby_egresses"] == ["direct"]
+
+
+def test_usbnet_teardown_if_needed_and_verify_disabled_subprocesses(tmp_path: Path):
+    """Test real subprocess teardown-if-needed (non---force) and verify-disabled across all lifecycle transitions."""
+    old_direct_profile = {
+        "bridge": "br-stpusb-dir",
+        "subnet_cidr": "10.200.0.0/22",
+        "upstream_dns": ["223.5.5.5", "114.114.114.114"],
+        "uplink_iface": None,
+        "local_dns_forward": False,
+        "vpn_gateway_ips": [],
+    }
+    new_direct_profile = {
+        **old_direct_profile,
+        "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+    }
+    vpn_profile = {
+        "bridge": "br-stpusb-vpn",
+        "subnet_cidr": "10.200.4.0/22",
+        "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+        "uplink_iface": "tun0",
+        "local_dns_forward": False,
+        "vpn_gateway_ips": ["10.200.4.2"],
+    }
+
+    def _recording_priv_script(log_path: Path, *, egresses: list[str], teardown_rc: int = 0, include_teardown_cap: bool = True) -> str:
+        caps = "apply-code\\nusbnet-status\\n" + ("usbnet-teardown\\n" if include_teardown_cap else "")
+        bridges_json = json.dumps(
+            {eg: {"bridge": "br-stpusb-dir" if eg == "direct" else "br-stpusb-vpn", "exists": True} for eg in egresses}
+        )
+        egresses_json = json.dumps(egresses)
+        return (
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {shlex.quote(str(log_path))}\n"
+            f"if [ \"$1\" = 'capabilities' ]; then printf '{caps}'; exit 0; fi\n"
+            "if [ \"$1\" = 'usbnet-status' ]; then\n"
+            f"  printf '{{\"usbnet_enabled\": true, \"allowed_egresses\": %s, \"managed_bridges\": %s, \"active_bindings\": []}}\\n' "
+            f"{shlex.quote(egresses_json)} {shlex.quote(bridges_json)}\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = 'usbnet-teardown' ]; then\n"
+            f"  if [ {teardown_rc} -ne 0 ]; then echo 'STP_USBNET_ACTIVE_BINDINGS egress=direct count=1' >&2; exit {teardown_rc}; fi\n"
+            "  echo '{\"result\": \"teardown_ok\", \"egress\": \"'\"$3\"'\"}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 2\n"
+        )
+
+    # 1) Disable enabled host with warm empty br-stpusb-dir -> invokes non---force usbnet-teardown!
+    log_dis = tmp_path / "calls_disable.log"
+    r_dis = _run_probe_subprocess(
+        tmp_path,
+        "td_disable",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": old_direct_profile}}),
+        priv_script=_recording_priv_script(log_dis, egresses=["direct"]),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        dnsmasq_bridges=["br-stpusb-dir"],
+        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n",
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "false", "--desired-config-json", json.dumps({"allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}})],
+    )
+    assert r_dis.returncode == 0 and "TEARDOWN_DONE: direct" in r_dis.stdout, r_dis.stdout + r_dis.stderr
+    td_lines = [ln for ln in log_dis.read_text(encoding="utf-8").splitlines() if ln.startswith("usbnet-teardown")]
+    assert td_lines == ["usbnet-teardown --egress direct"], f"Must call non---force teardown, got {td_lines}"
+
+    # 2) Disable enabled host with ZERO facilities (never used) -> NOOP, never calls usbnet-teardown
+    log_noop_dis = tmp_path / "calls_noop_dis.log"
+    r_noop_dis = _run_probe_subprocess(
+        tmp_path,
+        "td_disable_noop",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}}),
+        priv_script=_recording_priv_script(log_noop_dis, egresses=["direct"]),
+        priv_run_dir_mode="valid_empty",
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "false"],
+    )
+    assert r_noop_dis.returncode == 0 and "NOOP:" in r_noop_dis.stdout
+    assert not any(ln.startswith("usbnet-teardown") for ln in log_noop_dis.read_text(encoding="utf-8").splitlines())
+
+    # 3) Re-converge enabled host with changed upstream_dns (114 -> 223.6.6.6) -> tears down direct cleanly
+    log_dns = tmp_path / "calls_dns.log"
+    r_dns = _run_probe_subprocess(
+        tmp_path,
+        "td_dns_change",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": old_direct_profile}}),
+        priv_script=_recording_priv_script(log_dns, egresses=["direct"]),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "true", "--desired-config-json", json.dumps({"allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}})],
+    )
+    assert r_dns.returncode == 0 and "TEARDOWN_DONE: direct" in r_dns.stdout
+    assert "usbnet-teardown --egress direct" in log_dns.read_text(encoding="utf-8")
+
+    # 4) Re-converge enabled host removing egress 'vpn' while keeping unchanged 'direct' -> tears down ONLY 'vpn'
+    log_rm_eg = tmp_path / "calls_rm_eg.log"
+    r_rm_eg = _run_probe_subprocess(
+        tmp_path,
+        "td_remove_vpn",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct", "vpn"], "egress_profiles": {"direct": new_direct_profile, "vpn": vpn_profile}}),
+        priv_script=_recording_priv_script(log_rm_eg, egresses=["direct", "vpn"]),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n15: br-stpusb-vpn: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": [], "br-stpusb-vpn": []},
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "true", "--desired-config-json", json.dumps({"allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}})],
+    )
+    assert r_rm_eg.returncode == 0 and "TEARDOWN_DONE: vpn" in r_rm_eg.stdout
+    td_rm_lines = [ln for ln in log_rm_eg.read_text(encoding="utf-8").splitlines() if ln.startswith("usbnet-teardown")]
+    assert td_rm_lines == ["usbnet-teardown --egress vpn"]
+
+    # 5) Re-converge enabled host with unchanged profile (e.g. ports-only update) -> NOOP (no 30s cooldown)
+    log_ports = tmp_path / "calls_ports.log"
+    r_ports = _run_probe_subprocess(
+        tmp_path,
+        "td_ports_only",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}}),
+        priv_script=_recording_priv_script(log_ports, egresses=["direct"]),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "true", "--desired-config-json", json.dumps({"allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}})],
+    )
+    assert r_ports.returncode == 0 and "NOOP:" in r_ports.stdout
+    assert not any(ln.startswith("usbnet-teardown") for ln in log_ports.read_text(encoding="utf-8").splitlines())
+
+    # 6) Negative: wrapper lacking usbnet-teardown capability -> fails closed
+    log_nocap = tmp_path / "calls_nocap.log"
+    r_nocap = _run_probe_subprocess(
+        tmp_path,
+        "td_no_cap",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": old_direct_profile}}),
+        priv_script=_recording_priv_script(log_nocap, egresses=["direct"], include_teardown_cap=False),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "false"],
+    )
+    assert r_nocap.returncode == 2 and "lacks usbnet-teardown" in r_nocap.stdout
+
+    # 7) Negative: wrapper usbnet-teardown fails (rc=3 active bindings race) -> fails closed
+    log_race = tmp_path / "calls_race.log"
+    r_race = _run_probe_subprocess(
+        tmp_path,
+        "td_race_fail",
+        mode="teardown-if-needed",
+        conf_content=json.dumps({"usbnet_enabled": True, "allowed_egresses": ["direct"], "egress_profiles": {"direct": old_direct_profile}}),
+        priv_script=_recording_priv_script(log_race, egresses=["direct"], teardown_rc=3),
+        priv_run_dir_mode="valid_empty",
+        ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
+        bridges={"br-stpusb-dir": []},
+        simulate_root=True,
+        extra_cli_args=["--target-enabled", "false"],
+    )
+    assert r_race.returncode == 2 and "STP_USBNET_TEARDOWN_FAILED" in r_race.stdout
+
+    # 8) verify-disabled: clean disabled host -> rc=0
+    disabled_priv = (
+        "#!/bin/sh\n"
+        "if [ \"$1\" = 'capabilities' ]; then printf 'apply-code\\nusbnet-status\\nusbnet-teardown\\n'; exit 0; fi\n"
+        "echo 'STP_USBNET_DISABLED: disabled' >&2\n"
+        "exit 2\n"
+    )
+    r_vok = _run_probe_subprocess(
+        tmp_path,
+        "verify_dis_ok",
+        mode="verify-disabled",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="valid_empty",
+        simulate_root=True,
+    )
+    assert r_vok.returncode == 0 and "OK: usbnet disabled zero-residue verified" in r_vok.stdout
+
+    # 9) verify-disabled counterexamples: leftover conf=true / bridge / dnsmasq / pid-file / iptables / iptables error -> rc=2
+    for cname, overrides in (
+        ("vd_conf_true", {"conf_content": '{"usbnet_enabled": true}\n'}),
+        ("vd_bridge", {"ip_stdout": "1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n", "bridges": {"br-stpusb-dir": []}}),
+        ("vd_dnsmasq", {"dnsmasq_bridges": ["br-stpusb-dir"]}),
+        ("vd_pidfile", {"priv_dnsmasq_files": ["dnsmasq-direct.leases"]}),
+        ("vd_iptables", {"iptables_nat_stdout": "-N STP_USBNET_NAT_DIR\n"}),
+        ("vd_ipt_err", {"iptables_rc": 1}),
+    ):
+        kw = {
+            "conf_content": '{"usbnet_enabled": false}\n',
+            "priv_script": disabled_priv,
+            "priv_run_dir_mode": "valid_empty",
+            "simulate_root": True,
+        }
+        kw.update(overrides)
+        r_fail = _run_probe_subprocess(tmp_path, cname, mode="verify-disabled", **kw)
+        assert r_fail.returncode == 2 and "STP_USBNET_DISABLE_VERIFY_FAILED" in r_fail.stdout, (
+            f"verify-disabled must fail closed for {cname}: rc={r_fail.returncode} out={r_fail.stdout}"
+        )
+
+
+def test_ansible_rendered_usbnet_lifecycle_scripts_execute_in_subprocess(tmp_path: Path):
+    """Render exact converge_host_capabilities.yml tasks via real Ansible 2.19 and execute them via /bin/sh."""
+    if not shutil.which("ansible-playbook"):
+        pytest.skip("ansible-playbook unavailable")
+
+    pb = yaml.safe_load(
+        (REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml").read_text(encoding="utf-8")
+    )
+    tasks = pb[0]["tasks"]
+    precheck_tpl = next(t["ansible.builtin.shell"] for t in tasks if "Read-only residual check before usb_net" in t.get("name", ""))
+    teardown_tpl = next(t["ansible.builtin.shell"] for t in tasks if "Tear down idle managed usb_net facilities" in t.get("name", ""))
+    verify_tpl = next(t["ansible.builtin.shell"] for t in tasks if "Verify zero managed usb_net facility residue" in t.get("name", ""))
+
+    out_file = tmp_path / "rendered.json"
+    render_pb = tmp_path / "render.yml"
+    render_pb.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "name": "Render converge_host_capabilities usbnet scripts",
+                    "hosts": "localhost",
+                    "connection": "local",
+                    "gather_facts": False,
+                    "vars": {
+                        "stp_repo_root": str(REPO_ROOT),
+                        "agent_install_dir": str(tmp_path / "agent"),
+                        "agent_usbnet_enabled": False,
+                        "agent_usbnet_allowed_egresses": ["direct"],
+                        "agent_usbnet_default_egress_profiles": {
+                            "direct": {
+                                "bridge": "br-stpusb-dir",
+                                "subnet_cidr": "10.200.0.0/22",
+                                "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+                            }
+                        },
+                    },
+                    "tasks": [
+                        {
+                            "name": "Dump rendered shell scripts",
+                            "ansible.builtin.copy": {
+                                "dest": str(out_file),
+                                "content": "{{ {'precheck': p_s, 'teardown': t_s, 'verify': v_s} | to_json }}",
+                            },
+                            "vars": {
+                                "p_s": precheck_tpl,
+                                "t_s": teardown_tpl,
+                                "v_s": verify_tpl,
+                            },
+                        }
+                    ],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    render_proc = subprocess.run(["ansible-playbook", str(render_pb)], capture_output=True, text=True, check=False)
+    assert render_proc.returncode == 0, render_proc.stdout + render_proc.stderr
+    rendered = json.loads(out_file.read_text(encoding="utf-8"))
+    for name, script in rendered.items():
+        chk = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True, check=False)
+        assert chk.returncode == 0, f"Rendered {name} failed sh -n: {chk.stderr}"
+        assert "STP_USBNET_PROBE_EOF" in script
+    assert "--desired-config-b64" in rendered["teardown"]
+
+
+def test_rollback_snapshot_wraps_default_egress_profile_and_digest_reflects_defaults(
+    monkeypatch, tmp_path: Path
+):
+    host = Host(
+        id="h-snap",
+        hostname="h-snap",
+        ip="192.0.2.84",
+        ssh_port=22,
+        ssh_user="android",
+        ssh_auth_type="key",
+        ssh_key_path="/tmp/fake.key",
+        agent_capabilities=["usb_net"],
+    )
+    policy = SimpleNamespace(
+        capability_id="usb_net",
+        current_digest="sha256:" + "1" * 64,
+        current_version="usbnet/grant-v1",
+        convergence_stage="ready",
+        allowed_usb_ports=["1-1.2"],
+        allowed_egresses=["direct"],
+        usbnet_max_devices=4,
+        egress_profiles=None,
+    )
+    snap = capture_rollback_snapshot(host, policy)
+    assert "direct" in snap["egress_profiles"]
+    assert snap["egress_profiles"]["direct"]["bridge"] == "br-stpusb-dir"
+    assert snap["egress_profiles"]["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+
+    # prepare_capability_converge(action="rollback") defensively wraps legacy unwrapped direct profile
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    monkeypatch.setenv("STP_USBNET_GRANT_SIGNING_KEY", priv_pem)
+    reset_network_supply_settings_cache()
+
+    class _FakeDB:
+        def get(self, _model, hid):
+            return host if hid == host.id else None
+
+        def query(self, _model):
+            return SimpleNamespace(filter=lambda *_a, **_k: SimpleNamespace(all=lambda: []))
+
+        def close(self):
+            pass
+
+    from backend.services import host_capabilities as hc_mod
+
+    monkeypatch.setattr(hc_mod._core_database, "SessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    legacy_unwrapped = {
+        "capability_id": "usb_net",
+        "usbnet_enabled": True,
+        "allowed_usb_ports": ["1-1.2"],
+        "allowed_egresses": ["direct"],
+        "usbnet_max_devices": 4,
+        "egress_profiles": {
+            "bridge": "br-stpusb-dir",
+            "subnet_cidr": "10.200.0.0/22",
+            "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+        },
+    }
+    prep = prepare_capability_converge(
+        host.id,
+        capabilities=["usb_net"],
+        action="rollback",
+        rollback_snapshot=legacy_unwrapped,
+    )
+    assert prep["ok"] is True, prep
+    try:
+        ev_arg = next(a for a in prep["cmd"] if a.startswith("@"))[1:]
+        ev = json.loads(Path(ev_arg).read_text(encoding="utf-8"))
+        assert "direct" in ev["agent_usbnet_egress_profiles"]
+        assert ev["agent_usbnet_egress_profiles"]["direct"]["bridge"] == "br-stpusb-dir"
+    finally:
+        prep["cleanup"]()
+
+    # Digest reflects effective default egress_profiles vs custom DNS
+    d_default = compute_capability_target_digest(
+        "usb_net",
+        target_state="enabled",
+        allowed_usb_ports=["1-1.2"],
+        allowed_egresses=["direct"],
+        usbnet_max_devices=4,
+        egress_profiles=None,
+        verify_pubkey="PUBKEY",
+    )
+    d_old_dns = compute_capability_target_digest(
+        "usb_net",
+        target_state="enabled",
+        allowed_usb_ports=["1-1.2"],
+        allowed_egresses=["direct"],
+        usbnet_max_devices=4,
+        egress_profiles={
+            "direct": {
+                "bridge": "br-stpusb-dir",
+                "subnet_cidr": "10.200.0.0/22",
+                "upstream_dns": ["223.5.5.5", "114.114.114.114"],
+                "uplink_iface": None,
+                "local_dns_forward": False,
+                "vpn_gateway_ips": [],
+            }
+        },
+        verify_pubkey="PUBKEY",
+    )
+    assert d_default != d_old_dns
