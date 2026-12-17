@@ -15,7 +15,9 @@
 - `internal/updater/`：ADR-0075 D4 Pull-based 原子自更新与 30s 健康窗口自动回滚（`#3324`）：严格拒收 `component != "stp-agent"`（守住 ADR-0037 `stp-agent-priv` root 边界）、防并发更新覆盖已知良好 `.prev` 备份、崩溃安全 `pending_release.json` / `pending_result.json` 持久化、systemd 模式启动自愈 `ReconcilePendingOnStartup`，以及内置 `--supervise` 父进程监督器（校验候选子进程真实 `ReadyMarker` PID / NATS / ADB / `host_capabilities` KV 就绪态并在崩溃或超时时自动回滚）。
 - `internal/outbox/`：防崩溃本地磁盘终态 Outbox（ADR-0073 D5.2 / `07-execution-protocol` §1）：原子写入 + `fsync` + `rename` + 目录 `fsync` 持久化 `JobCompletionReport`，按确定性 `terminal_payload_digest` 做幂等与冲突校验，启动自动回放并指数退避重试直至收到围栏匹配的终局 `JobCompletionAck`（`ACCEPTED` / `IDEMPOTENT_DUPLICATE` / `STALE_EPOCH_OR_LEASE` / `PAYLOAD_CONFLICT`）。
 - `internal/engine/`：V2 原生六阶段执行引擎（ADR-0073 / ADR-0061 / ADR-0069 / ADR-0048）：`1.FLASH`（跳过软件 `init_return_check` 与主机级 K-Lane 互斥）、`2.PRE_TEST`、严格位于 2→3 之间的 `4B` 基线冻结、`3.TEST_LAUNCH`（`LaunchReceipt` 活跃实证与有效时长锚点）、`4A/4B/4C` 三轨正交并行（非预期离线专项 `sys.boot_completed=1` 门禁、`power-cycle`/`aging-ddr`/`flash` 预期离线容忍与 4C 故障隔离）、`5A/5B/5C` 三分后置（8 类 `OBLIGATION_FAMILIES` 逐专项 6 值回读判定、5B 零欠账与分级 `force` 中止），以及 `UNKNOWN -> RUNNING` 围栏恢复握手。
+- `internal/priv/`：ADR-0075 D3 零 CGo 提权边界核心实现，100% 继承 ADR-0037 D1–D10 全部 22 个子命令与 4 项能力标记（严格 `allow_abbrev=False` 解析器与 `selftest` 契约双向自检、逐级 `O_NOFOLLOW | O_DIRECTORY` 路径遍历与 `fwalk` 防 symlink 提权、`apply-code` `ExtraFiles` `/proc/self/fd` 非 root 降权同步、`sync-env` 控制字符拦截与退役键、`ensure-udev-rule`/`usb-authorized`/`read-kernel-log`/`usb-power`/`xhci-rebind` 及 `usbnet-*` Ed25519 验签/三项撤销屏障/`flock` 原子台账/三层防火墙与 DHCP-only `dnsmasq` 零残留关闭）。
 - `cmd/stp-agent/`：零 CGo 静态单二进制 V2 Go Agent 守护进程（支持 `--version`、`--health-check`、`--readonly-topology`、`--supervise`、重启 Outbox 回放、`sync_packages` 拉包即刻刷新能力 KV、`AgentReleaseNotice` 原子切换优雅退出 75 及 `SIGINT`/`SIGTERM` 优雅停机）。
+- `cmd/stp-agent-priv/`：零 CGo 静态单二进制 V2 Go 提权边界入口（仅依赖 Go stdlib 与 `golang.org/x/sys/unix`，与存量 `backend/agent/stp_agent_priv.py` 并行共存，由 `root` 独立分发、不经 `stp-agent` 自更新）。
 
 ## 本地开发与验证
 
@@ -24,4 +26,5 @@ cd agent-go
 go vet ./...
 go test -race -count=1 ./...
 CGO_ENABLED=0 go build -ldflags="-s -w" -o /tmp/stp-agent ./cmd/stp-agent
+CGO_ENABLED=0 go build -ldflags="-s -w" -o /tmp/stp-agent-priv ./cmd/stp-agent-priv
 ```
