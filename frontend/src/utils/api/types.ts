@@ -1016,6 +1016,8 @@ export interface HandoffPreflightIn {
   platform?: string;
   /** ISO-8601；缺省由后端取当前 UTC。 */
   snapshot_cutoff?: string | null;
+  /** 可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次（默认 false 仍锁终态）。 */
+  allow_periodic_snapshot?: boolean;
 }
 
 /** `POST /jira/handoff/bundles` 请求体。 */
@@ -1030,6 +1032,8 @@ export interface HandoffRunCoverageOut {
   plan_name: string;
   status: string;
   partition_mode: string;
+  snapshot_source?: string;
+  snapshot_round_no?: number | null;
   started_at?: string | null;
   ended_at?: string | null;
   project_key?: string | null;
@@ -1079,6 +1083,7 @@ export interface HandoffGatesOut {
 export interface HandoffPreflightOut {
   platform: string;
   snapshot_cutoff: string;
+  allow_periodic_snapshot?: boolean;
   first_run_started_at?: string | null;
   runs: HandoffRunCoverageOut[];
   identity_gate: HandoffIdentityGateOut;
@@ -1171,6 +1176,7 @@ export interface HandoffBundleOut {
   created_by: string;
   plan_run_ids: number[];
   snapshot_cutoff: string;
+  allow_periodic_snapshot?: boolean;
   first_run_started_at?: string | null;
   target_folder_hint?: string | null;
   scan_tool_release?: Record<string, string> | null;

@@ -345,4 +345,51 @@ describe('HandoffWorkbench', () => {
     expect(api.jiraHandoff.preflight).not.toHaveBeenCalled();
     expect(api.jiraHandoff.createBundle).not.toHaveBeenCalled();
   });
+
+  it('显式勾选允许运行中快照时传递 allow_periodic_snapshot=true 并展示 PERIODIC 徽标', async () => {
+    (api.jiraHandoff.preflight as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makePreflight({
+        allow_periodic_snapshot: true,
+        gates: {
+          coverage_complete: true,
+          identity_degraded: false,
+          blocking_issues: [],
+          warnings: ['plan_run 1594 使用已关闭的 PERIODIC 轮次(#3)作为运行中快照（非终态 FINAL 交付）'],
+        },
+        unbound_rows: [],
+        runs: [
+          {
+            plan_run_id: 1594,
+            plan_name: 'Monkey',
+            status: 'RUNNING',
+            partition_mode: 'DEDUP_FIRST',
+            snapshot_source: 'periodic',
+            snapshot_round_no: 3,
+            hosts_expected: ['h1'],
+            hosts_with_reports: ['h1'],
+            missing_hosts: [],
+            unexpected_hosts: [],
+            mapping_status: 'complete',
+            jira_project_key: 'TINNO',
+          },
+        ],
+      }),
+    );
+
+    render(<HandoffWorkbench initialPlanRunIds={[1594]} />, { wrapper });
+    const checkbox = screen.getByTestId('handoff-allow-periodic-snapshot');
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+
+    fireEvent.click(screen.getByTestId('handoff-preflight-btn'));
+    await screen.findByTestId('handoff-coverage-gate');
+    expect(api.jiraHandoff.preflight).toHaveBeenCalledWith({
+      plan_run_ids: [1594],
+      platform: 'mtk',
+      snapshot_cutoff: null,
+      allow_periodic_snapshot: true,
+    });
+    expect(screen.getByTestId('handoff-periodic-badge-1594')).toHaveTextContent('PERIODIC #3');
+  });
 });
