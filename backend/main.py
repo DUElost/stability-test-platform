@@ -92,6 +92,11 @@ from backend.realtime.event_hub import (
     stop_event_hub,
 )
 from backend.services.admission_v2 import is_admission_v2_enabled
+from backend.services.log_funnel_v2 import (
+    is_log_funnel_v2_enabled,
+    start_log_funnel_consumer,
+    stop_log_funnel_consumer,
+)
 from backend.services.telemetry_kv import (
     is_telemetry_kv_enabled,
     start_presence_watcher,
@@ -303,7 +308,7 @@ async def lifespan(app: FastAPI):
                 if is_saq_ready():
                     mark_queue_pump_ready(True)
 
-                # ADR-0074 D1/D3 / ADR-0076 D1 / ADR-0078 D2: V2 NATS JetStream、TTL 离线监听、原生 WS EventHub 与 S3 对象存储（均默认关闭）
+                # ADR-0074 D1/D3 / ADR-0076 D1/D3 / ADR-0078 D2: V2 NATS JetStream、TTL 离线监听、原生 WS EventHub、S3 对象存储与实时日志漏斗（均默认关闭）
                 if is_nats_enabled():
                     await connect_nats_bus()
                     if is_telemetry_kv_enabled():
@@ -312,6 +317,8 @@ async def lifespan(app: FastAPI):
                     await start_event_hub()
                 if is_object_store_enabled():
                     await init_object_store()
+                if is_nats_enabled() and is_log_funnel_v2_enabled():
+                    await start_log_funnel_consumer()
 
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
@@ -397,6 +404,10 @@ async def _lifespan_cleanup(scheduler) -> None:
             logger.info("apscheduler_stopped")
         except Exception:
             logger.exception("apscheduler_stop_failed")
+    try:
+        await stop_log_funnel_consumer()
+    except Exception:
+        logger.exception("v2_log_funnel_consumer_stop_failed")
     try:
         await stop_event_hub()
     except Exception:

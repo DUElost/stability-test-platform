@@ -22,6 +22,7 @@ from backend.models.issue_fact import (
 )
 from backend.models.job import JobArtifact, JobInstance, StepTrace
 from backend.models.jira_run import JiraRun
+from backend.models.log_funnel_v2 import V2JobStreamState, V2LogOccurrence
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_migration_audit import PlanMigrationAudit
 from backend.models.plan_run import (
@@ -110,4 +111,6 @@ __all__ = [
     "TestProject",
     "ProjectModel",
     "User",
+    "V2JobStreamState",
+    "V2LogOccurrence",
 ]
