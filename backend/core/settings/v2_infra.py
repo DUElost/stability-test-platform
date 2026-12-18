@@ -95,6 +95,16 @@ class RealtimeV2Settings(DomainSettings):
     stp_v2_ws_subject_prefix: str = "stp.ui"
 
 
+class LogFunnelV2Settings(DomainSettings):
+    """V2 实时日志漏斗控制面消费器配置（ADR-0076 D3）。"""
+
+    stp_v2_log_funnel_enabled: bool = False
+    stp_v2_log_funnel_consumer_name: str = "v2-cp-log-funnel"
+    stp_v2_log_funnel_batch_size: int = Field(default=16, ge=1, le=256)
+    stp_v2_log_funnel_ack_wait_seconds: int = Field(default=60, ge=10, le=600)
+    stp_v2_log_funnel_grant_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+
+
 @lru_cache(maxsize=1)
 def get_nats_settings() -> NatsSettings:
     return NatsSettings()
@@ -115,8 +125,14 @@ def get_realtime_v2_settings() -> RealtimeV2Settings:
     return RealtimeV2Settings()
 
 
+@lru_cache(maxsize=1)
+def get_log_funnel_v2_settings() -> LogFunnelV2Settings:
+    return LogFunnelV2Settings()
+
+
 def reset_v2_infra_settings_cache() -> None:
     get_nats_settings.cache_clear()
     get_object_store_settings.cache_clear()
     get_telemetry_admission_v2_settings.cache_clear()
     get_realtime_v2_settings.cache_clear()
+    get_log_funnel_v2_settings.cache_clear()
