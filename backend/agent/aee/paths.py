@@ -332,13 +332,17 @@ def resolve_unisoc_event_root(
     serial: str,
     *,
     job_id: Optional[int] = None,
+    collection_folder: Optional[str] = None,
 ) -> Path:
-    """UNISOC 不可变单次事件目录根（ADR-0062 D2.5）。
+    """UNISOC 不可变单次事件目录根（ADR-0062 D2.5 / D9.6）。
 
-    布局：``{local_root}/uniview_events/{plan_run_id|job-<id>}/{serial}/``。
+    布局：``{local_root}/uniview_events/{plan_run_id|job-<id>}/[{collection_folder}/]{serial}/``。
     """
     scope = str(int(plan_run_id)) if plan_run_id is not None else f"job-{int(job_id or 0)}"
-    return Path(local_root) / "uniview_events" / scope / str(serial)
+    base = Path(local_root) / "uniview_events" / scope
+    if collection_folder:
+        return base / str(collection_folder) / str(serial)
+    return base / str(serial)
 
 
 def unisoc_collection_health_path(local_root: Path | str, plan_run_id: int) -> Path:

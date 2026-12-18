@@ -408,9 +408,15 @@ def test_unisoc_query_failure_is_visible_without_suppressing_report(campaign, mo
     monkeypatch.setattr("backend.agent.unisoc_scan_runner.detect_device_platform", lambda *args: "UNISOC")
     monkeypatch.setattr("backend.agent.aee.device_log_event_client.requests.get", MagicMock(side_effect=requests.Timeout()))
     monkeypatch.setattr(runner, "_run_log_scan_gt", lambda *args: True)
+    if fact_round_id is not None:
+        # ADR-0062 阶段 C：展锐离线 S4 扫描 uniview_events/{plan_run_id}/{folder}/{serial}/{occ}/
+        occ = hdd / "uniview_events" / "42" / "MLY-LX2_16_1218_MonkeyYloginfo" / "SER-A" / "Assert.110000001-2026-12-18-100001"
+        occ.mkdir(parents=True, exist_ok=True)
+        (occ / "unievent_info").write_text('{"kick_datetime":"2026-12-18_10:00:01.000"}\n', encoding="utf-8")
     def scanned(root, *args, **kwargs):
         report = Path(root) / "Result_test_org.xls"
-        write_report(report, sorted(Path(root).rglob("main.dbg")))
+        target_glob = "unievent_info" if fact_round_id is not None else "main.dbg"
+        write_report(report, sorted(Path(root).rglob(target_glob)))
         return str(report)
     monkeypatch.setattr(runner, "run_scan_result", scanned)
     caplog.set_level(logging.WARNING)

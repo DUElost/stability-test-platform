@@ -384,7 +384,15 @@ class EvidenceUploader:
                 temp, len(dbg_files),
             )
 
-    def _copy_to_destination(self, src: Path, dest: Path) -> tuple[str, int]:
+    @staticmethod
+    def _is_unisoc_task(task: dict) -> bool:
+        if str(task.get("platform") or "").strip().lower() == "unisoc":
+            return True
+        return "_MonkeyYloginfo/" in str(task.get("destination_rel_path") or "")
+
+    def _copy_to_destination(
+        self, src: Path, dest: Path, *, materialize_dec: bool = True,
+    ) -> tuple[str, int]:
         root = Path(self._nfs_root)
         temp = dest.parent / f".stp-evidence-tmp-{uuid.uuid4().hex}"
         try:
@@ -393,7 +401,8 @@ class EvidenceUploader:
             if dir_sha256_and_size(temp) != src_before:
                 raise EvidenceLayoutError("copy verification failed")
 
-            self._materialize_dec_in_temp(temp)
+            if materialize_dec:
+                self._materialize_dec_in_temp(temp)
 
             assert_no_symlinks(temp)
             published = dir_sha256_and_size(temp)
@@ -445,7 +454,9 @@ class EvidenceUploader:
             return
         dest = Path(self._nfs_root) / str(task["destination_rel_path"])
         try:
-            checksum, size = self._copy_to_destination(src, dest)
+            checksum, size = self._copy_to_destination(
+                src, dest, materialize_dec=not self._is_unisoc_task(task),
+            )
         except FileExistsError:
             self._report_failure(task, reason="destination_conflict", terminal=True, attempts=attempts + 1)
             return
@@ -478,8 +489,10 @@ class EvidenceUploader:
                 raise EvidenceLayoutError(f"not a directory: {current}")
         return current
 
-    def _published_identity_from_src(self, src: Path, *, scratch_parent: Path) -> tuple[str, int]:
-        """在隔离 scratch 中复现发布身份（含可选 ``*.DEC``），不改写 src / dest。"""
+    def _published_identity_from_src(
+        self, src: Path, *, scratch_parent: Path, materialize_dec: bool = True,
+    ) -> tuple[str, int]:
+        """在隔离 scratch 中复现发布身份（MTK 含可选 ``*.DEC``，UNISOC 跳过解包），不改写 src / dest。"""
         root = Path(self._nfs_root)
         scratch = scratch_parent / f".stp-evidence-recover-{uuid.uuid4().hex}"
         src_before = dir_sha256_and_size(src)
@@ -487,7 +500,8 @@ class EvidenceUploader:
             copytree_no_symlinks(src, scratch, dest_root=root)
             if dir_sha256_and_size(scratch) != src_before:
                 raise EvidenceLayoutError("copy verification failed")
-            self._materialize_dec_in_temp(scratch)
+            if materialize_dec:
+                self._materialize_dec_in_temp(scratch)
             assert_no_symlinks(scratch)
             published = dir_sha256_and_size(scratch)
             if dir_sha256_and_size(src) != src_before:
@@ -527,7 +541,9 @@ class EvidenceUploader:
             assert_no_symlinks(src)
             dest = self._existing_destination(str(task["destination_rel_path"]))
             assert_no_symlinks(dest)
-            published = self._published_identity_from_src(src, scratch_parent=dest.parent)
+            published = self._published_identity_from_src(
+                src, scratch_parent=dest.parent, materialize_dec=not self._is_unisoc_task(task),
+            )
             dest_identity = dir_sha256_and_size(dest)
             if dest_identity != published:
                 raise EvidenceLayoutError("destination hash mismatch")

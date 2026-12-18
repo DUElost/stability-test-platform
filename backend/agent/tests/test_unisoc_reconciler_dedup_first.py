@@ -197,7 +197,17 @@ def test_scenario_16_baseline_freeze_immune_to_1970_clock_and_incremental_pull(t
     assert rec.tick_once() == 0
     assert pulls == []
     assert dle.created == []
-    rom_ram = json.loads((tmp_path / "hdd" / "uniview_events" / "501" / "SN_U1" / "rom_ram.json").read_text())
+    rom_ram = json.loads(
+        (
+            tmp_path
+            / "hdd"
+            / "uniview_events"
+            / "501"
+            / "MLY-LX2_16_261126V361_1218_MonkeyYloginfo"
+            / "SN_U1"
+            / "rom_ram.json"
+        ).read_text()
+    )
     assert rom_ram["rom"] == 128 and rom_ram["ram"] == 8
     assert rom_ram["ro.internal.build.version"] == "P525AAN-HONOR-16-261126V361"
 
