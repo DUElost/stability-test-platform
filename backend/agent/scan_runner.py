@@ -137,6 +137,7 @@ class _ScanJob:
     run_date_stamps: tuple[str, ...] = ()
     fact_round_id: int | None = None
     spill_inputs: tuple[dict, ...] = ()
+    platform: str | None = None
 
 
 class ScanRunner:
@@ -235,10 +236,14 @@ class ScanRunner:
         run_date_stamps: Sequence[str] | None = None,
         fact_round_id: int | None = None,
         spill_inputs: Sequence[dict] | None = None,
+        platform: str | None = None,
     ) -> None:
         """Coalesce within one (run, fact round); legacy and shadow never replace each other."""
+        norm_platform = str(platform).strip().lower() if platform else None
+        if norm_platform not in (None, "mtk", "unisoc"):
+            norm_platform = None
         if fact_round_id is not None:
-            round_report_dir(".", plan_run_id, fact_round_id, "mtk")
+            round_report_dir(".", plan_run_id, fact_round_id, norm_platform or "mtk")
         try:
             from backend.agent.aee.scan_scope import normalize_str_list
         except ImportError:
@@ -251,6 +256,7 @@ class ScanRunner:
             run_date_stamps=tuple(normalize_str_list(run_date_stamps)),
             fact_round_id=fact_round_id,
             spill_inputs=tuple(dict(item) for item in (spill_inputs or ())) if fact_round_id is not None else (),
+            platform=norm_platform,
         )
         key = (plan_run_id, fact_round_id)
         with cls._queue_lock:
@@ -363,7 +369,8 @@ class ScanRunner:
             from backend.agent.unisoc_scan_runner import UnisocScanRunner
         except ImportError:
             from agent.unisoc_scan_runner import UnisocScanRunner
-        return UnisocScanRunner.instance().is_configured()
+        unisoc = UnisocScanRunner.instance()
+        return unisoc.is_configured() or unisoc.is_offline_s4_configured()
 
     @classmethod
     def _execute_job(cls, job: _ScanJob) -> None:
@@ -373,38 +380,59 @@ class ScanRunner:
             round_args = {}
             if job.fact_round_id is not None:
                 round_args = {"fact_round_id": job.fact_round_id, "spill_inputs": job.spill_inputs}
-            if runner.is_configured():
-                try:
-                    runner.run_scan_and_upload(
+            job_platform = getattr(job, "platform", None)
+            run_mtk = job_platform in (None, "mtk")
+            run_unisoc = job_platform in (None, "unisoc")
+            if run_mtk:
+                if runner.is_configured():
+                    try:
+                        runner.run_scan_and_upload(
+                            job.plan_run_id,
+                            job.host_id,
+                            is_final=job.is_final,
+                            device_serials=job.device_serials,
+                            run_date_stamps=job.run_date_stamps,
+                            **round_args,
+                        )
+                    except ScanReportMappingError as error:
+                        # #3879：映射拒绝只废掉本平台报表；同一 job 的 Unisoc
+                        # 扫描仍须执行，不能被 MTK 的拒绝连带跳过。
+                        cls._record_report_mapping_rejection(
+                            plan_run_id=job.plan_run_id, host_id=job.host_id,
+                            platform="mtk", error=error,
+                        )
+                else:
+                    logger.info(
+                        "control_scan_now_skip_mtk_not_configured plan_run=%d",
                         job.plan_run_id,
-                        job.host_id,
-                        is_final=job.is_final,
-                        device_serials=job.device_serials,
-                        run_date_stamps=job.run_date_stamps,
-                        **round_args,
                     )
-                except ScanReportMappingError as error:
-                    # #3879：映射拒绝只废掉本平台报表；同一 job 的 Unisoc
-                    # 扫描仍须执行，不能被 MTK 的拒绝连带跳过。
-                    cls._record_report_mapping_rejection(
-                        plan_run_id=job.plan_run_id, host_id=job.host_id,
-                        platform="mtk", error=error,
-                    )
-            else:
-                logger.info(
-                    "control_scan_now_skip_mtk_not_configured plan_run=%d",
-                    job.plan_run_id,
-                )
+            if not run_unisoc:
+                return
             try:
                 from backend.agent.unisoc_scan_runner import UnisocScanRunner
             except ImportError:
                 from agent.unisoc_scan_runner import UnisocScanRunner
             unisoc = UnisocScanRunner.instance()
-            unisoc_serials = tuple(
-                serial for serial in job.device_serials
-                if detect_device_platform(os.getenv("ADB_PATH", "adb"), serial) == "UNISOC"
-            ) if unisoc.is_configured() else ()
-            if unisoc.is_configured() and (not job.device_serials or unisoc_serials):
+            unisoc_ready = (
+                unisoc.is_offline_s4_configured()
+                if job.fact_round_id is not None
+                else unisoc.is_configured()
+            )
+            if not unisoc_ready:
+                logger.info(
+                    "control_scan_now_skip_unisoc_not_configured plan_run=%d",
+                    job.plan_run_id,
+                )
+                return
+            if job_platform == "unisoc" and job.fact_round_id is not None:
+                # ADR-0062 阶段 C：展锐离线 S4 轮次由控制面精确传入展锐设备列表，不触碰 ADB。
+                unisoc_serials = tuple(job.device_serials)
+            else:
+                unisoc_serials = tuple(
+                    serial for serial in job.device_serials
+                    if detect_device_platform(os.getenv("ADB_PATH", "adb"), serial) == "UNISOC"
+                )
+            if not job.device_serials or unisoc_serials:
                 try:
                     unisoc.run_scan_and_upload(
                         job.plan_run_id,
@@ -422,8 +450,7 @@ class ScanRunner:
                     )
             else:
                 logger.info(
-                    "control_scan_now_skip_unisoc_no_devices plan_run=%d" if unisoc.is_configured()
-                    else "control_scan_now_skip_unisoc_not_configured plan_run=%d",
+                    "control_scan_now_skip_unisoc_no_devices plan_run=%d",
                     job.plan_run_id,
                 )
         finally:

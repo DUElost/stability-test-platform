@@ -21,7 +21,7 @@ except ImportError:
 
 from .device_log_event_client import DeviceLogEventClient, DeviceLogEventListError
 from ..contracts.occurrence_key import compute_occurrence_key
-from ..contracts.evidence import event_evidence
+from ..contracts.evidence import platform_event_evidence
 from ..contracts.scan_device_id import (
     UNKNOWN_DEVICE_ID_VALUES as UNKNOWN_DEVICE_ID_VALUES,
     normalize_device_id,
@@ -161,6 +161,60 @@ def build_scoped_scan_root(
     return dest
 
 
+def build_unisoc_scoped_scan_root(
+    hdd_root: Path,
+    dest_root: Path,
+    plan_run_id: int,
+    serials: Sequence[str],
+) -> Path:
+    """Populate ``dest_root`` with hardlinked UNISOC `{collection_folder}/{serial}/` trees.
+
+    源布局（U1 产出）：``{hdd_root}/uniview_events/{plan_run_id}/{collection_folder}/{serial}/``
+    （含不可变事件目录、``rom_ram.json`` 与 ``ylog/``）。
+    目标布局对齐 ``Scan-Result-GT -d`` 三级扫描根：``{dest_root}/{collection_folder}/{serial}/``。
+    """
+    dest = Path(dest_root)
+    dest.mkdir(parents=True, exist_ok=True)
+    run_root = Path(hdd_root) / "uniview_events" / str(int(plan_run_id))
+    serial_set = [s for s in serials if is_safe_path_token(s)]
+    if run_root.is_symlink() or not run_root.is_dir():
+        return dest
+    try:
+        run_root_resolved = run_root.resolve()
+    except OSError:
+        return dest
+
+    copied = 0
+    try:
+        for folder in sorted(run_root.iterdir()):
+            if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
+                continue
+            target_serials = serial_set or [
+                p.name for p in sorted(folder.iterdir())
+                if p.is_dir() and not p.is_symlink() and is_safe_path_token(p.name)
+            ]
+            for serial in target_serials:
+                serial_dir = folder / serial
+                if serial_dir.is_symlink() or not serial_dir.is_dir():
+                    continue
+                try:
+                    resolved = serial_dir.resolve()
+                    resolved.relative_to(run_root_resolved)
+                except (OSError, ValueError):
+                    continue
+                if resolved.parent.name != folder.name or resolved.name != serial:
+                    continue
+                _hardlink_tree(serial_dir, dest / folder.name / serial)
+                copied += 1
+    except OSError:
+        logger.warning("build_unisoc_scoped_scan_root_failed root=%s", run_root, exc_info=True)
+    logger.info(
+        "unisoc_scoped_scan_root dest=%s plan_run=%d serials=%s dirs=%d",
+        dest, plan_run_id, list(serial_set), copied,
+    )
+    return dest
+
+
 def path_has_serial(path: str, serials: Iterable[str]) -> bool:
     """True if ``path`` contains any serial as a full path component."""
     if not path:
@@ -197,14 +251,32 @@ def load_scan_events(host_id: str, plan_run_id: int) -> list[dict] | None:
     return [ev for ev in events if ev.get("plan_run_id") == plan_run_id and ev.get("host_id") == host_id]
 
 
-def scan_sources(hdd: Path, scan_root: Path, events: Sequence[dict]) -> list[dict]:
+def scan_sources(
+    hdd: Path,
+    scan_root: Path,
+    events: Sequence[dict],
+    *,
+    platform: str = "mtk",
+    plan_run_id: int | None = None,
+) -> list[dict]:
     sources = []
+    norm = (platform or "mtk").strip().lower()
+    base_root = (
+        (hdd / "uniview_events" / str(int(plan_run_id))).resolve()
+        if norm == "unisoc" and plan_run_id is not None
+        else hdd.resolve()
+    )
     for ev in events:
         if not ev.get("local_path"):
             continue
+        ev_platform = str(ev.get("platform") or "").strip().lower()
+        if norm == "unisoc" and ev_platform and ev_platform != "unisoc":
+            continue
+        if norm == "mtk" and ev_platform and ev_platform != "mtk":
+            continue
         local = Path(ev["local_path"])
         try:
-            rel = local.resolve().relative_to(hdd.resolve())
+            rel = local.resolve().relative_to(base_root)
         except (OSError, ValueError):
             continue
         staged = scan_root / rel
@@ -217,12 +289,15 @@ def scan_sources(hdd: Path, scan_root: Path, events: Sequence[dict]) -> list[dic
 def stage_spill_inputs(
     hdd: Path, scan_root: Path, nfs_root: Path, plan_run_id: int,
     serials: Sequence[str], spill_inputs: Sequence[dict], events: Sequence[dict],
+    *, platform: str = "mtk",
 ) -> list[dict]:
     """Materialize verified copies without replacing a simultaneous local source.
 
     The DLE supplies the original local layout and serial; the payload supplies
     its verified remote location and occurrence key. Neither is inferred from xls.
     """
+    norm = (platform or "mtk").strip().lower()
+    expected_platform = "UNISOC" if norm == "unisoc" else "MTK"
     by_id = {str(ev["id"]): ev for ev in events}
     sources = []
     temporary_bytes = 0
@@ -231,7 +306,11 @@ def stage_spill_inputs(
         if not is_safe_path_token(dle_id):
             raise ValueError("unsafe spill dle_id")
         ev = by_id.get(dle_id)
-        if ev is None or ev.get("serial") not in serials or ev.get("platform") != "MTK":
+        if (
+            ev is None
+            or ev.get("serial") not in serials
+            or str(ev.get("platform") or "").strip().upper() != expected_platform
+        ):
             raise ValueError(f"spill observation unavailable or outside partition: {dle_id}")
         remote = Path(item["remote_path"])
         expected = nfs_root.resolve() / "devices" / str(plan_run_id) / dle_id
@@ -241,15 +320,35 @@ def stage_spill_inputs(
             raise ValueError(f"spill location differs from DLE: {dle_id}")
         if item.get("occurrence_key") != ev.get("occurrence_key"):
             raise ValueError(f"spill identity differs from DLE: {dle_id}")
-        rel = Path(ev["local_path"]).resolve().relative_to(hdd.resolve())
-        if len(rel.parts) < 3 or rel.parts[1] != ev["serial"]:
-            raise ValueError(f"spill local layout unavailable: {dle_id}")
-        dest = scan_root / "spill_inputs" / dle_id / rel
-        _hardlink_tree(remote, dest)
+        if norm == "unisoc":
+            run_root = (hdd / "uniview_events" / str(int(plan_run_id))).resolve()
+            rel = Path(ev["local_path"]).resolve().relative_to(run_root)
+            if len(rel.parts) < 3 or rel.parts[1] != ev["serial"]:
+                raise ValueError(f"spill local layout unavailable: {dle_id}")
+            folder, serial, occ_name = rel.parts[0], rel.parts[1], rel.parts[2]
+            # Scan-Result-GT 固定三级目录 {root}/{version}/{device}/{pkg}：
+            # 用 spill_{dle_id}_{folder} 作隔离版本层，绝不覆盖同在场的本地源目录（ADR-0062 I2）。
+            spill_serial_dir = scan_root / f"spill_{dle_id}_{folder}" / serial
+            dest = spill_serial_dir / occ_name
+            _hardlink_tree(remote, dest)
+            # 若本地仍存设备级 rom_ram.json 或 ylog/，一并硬链给 Scan-Result-GT 保持 Version/Rom_Ram 对等
+            local_serial_dir = run_root / folder / serial
+            local_rom_ram = local_serial_dir / "rom_ram.json"
+            if local_rom_ram.is_file() and not local_rom_ram.is_symlink():
+                _link_or_copy_file(local_rom_ram, spill_serial_dir / "rom_ram.json")
+            local_ylog = local_serial_dir / "ylog"
+            if local_ylog.is_dir() and not local_ylog.is_symlink():
+                _hardlink_tree(local_ylog, spill_serial_dir / "ylog")
+        else:
+            rel = Path(ev["local_path"]).resolve().relative_to(hdd.resolve())
+            if len(rel.parts) < 3 or rel.parts[1] != ev["serial"]:
+                raise ValueError(f"spill local layout unavailable: {dle_id}")
+            dest = scan_root / "spill_inputs" / dle_id / rel
+            _hardlink_tree(remote, dest)
         temporary_bytes += sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
         sources.append({**ev, "source": "spill", "scan_path": str(dest)})
-    logger.info("scan_spill_staging events=%d temporary_bytes=%d root=%s",
-                len(sources), temporary_bytes, scan_root)
+    logger.info("scan_spill_staging platform=%s events=%d temporary_bytes=%d root=%s",
+                norm, len(sources), temporary_bytes, scan_root)
     return sources
 
 
@@ -273,7 +372,7 @@ def report_mapping(
     ]
     root = Path(scan_root).resolve()
     allowed_serials = set(serials)
-    shadow_mtk = fact_round_id is not None and platform.lower() == "mtk"
+    shadow_round = fact_round_id is not None and platform.lower() in {"mtk", "unisoc"}
     book = xlrd.open_workbook(xls_path, on_demand=True)
     rows = []
     try:
@@ -295,7 +394,7 @@ def report_mapping(
                 match = matches[0] if len(matches) == 1 else None
                 duplicate_ids = []
                 duplicate_ambiguous = False
-                if shadow_mtk and len(matches) > 1:
+                if shadow_round and len(matches) > 1:
                     keys = {src.get("occurrence_key") for src in matches}
                     if len(keys) == 1 and all(src.get("occurrence_key") for src in matches):
                         def observation_order(src):
@@ -341,9 +440,11 @@ def report_mapping(
                         detail=f"scan report serial outside run at row {index + 1}",
                     )
                 extra = {}
-                if shadow_mtk:
+                if shadow_round:
                     if match:
-                        extra["evidence"] = event_evidence(match["scan_path"])
+                        extra["evidence"] = platform_event_evidence(
+                            match["scan_path"], platform=platform,
+                        )
                         extra["duplicate_dle_ids"] = duplicate_ids
                     else:
                         extra["unmapped_reason"] = "ambiguous_duplicate" if duplicate_ambiguous else "no_source"

@@ -54,6 +54,8 @@ from backend.services import shadow_delivery
 logger = logging.getLogger(__name__)
 
 PLATFORM_MTK = "mtk"
+SUPPORTED_PLATFORMS = frozenset({"mtk", "unisoc"})
+_SWEEP_PLATFORMS = ("mtk", "unisoc")
 MAX_ATTEMPTS = 5
 # 中心复制的任务租约：同一 publication 在租约内不会被第二个任务重复领取。
 _COPY_LEASE_SECONDS = 900
@@ -153,7 +155,7 @@ def _identity_fields(
         }
     try:
         folder, event_dir = collection_folder_from_event_path(
-            dle.local_path or "", serial=dle.serial,
+            dle.local_path or "", serial=dle.serial, platform=dle.platform,
         )
         rel_path = evidence_rel_path(
             root_plan_run_id=root_plan_run_id,
@@ -263,7 +265,7 @@ def ensure_partition_publications(
     db: Session, *, plan_run_id: int, platform: str,
 ) -> int:
     """为 DEDUP_FIRST 分区的已选代表登记发布记录；幂等，返回新增条数。"""
-    if platform.lower() != PLATFORM_MTK or not _is_dedup_first(
+    if platform.lower() not in SUPPORTED_PLATFORMS or not _is_dedup_first(
         db, plan_run_id=plan_run_id, platform=platform,
     ):
         return 0
@@ -310,6 +312,7 @@ def list_agent_tasks(
         tasks.append({
             "publication_id": row.id,
             "dle_id": str(row.dle_id),
+            "platform": row.platform,
             "local_path": dle.local_path,
             "destination_rel_path": row.destination_rel_path,
             "root_plan_run_id": row.root_plan_run_id,
@@ -615,6 +618,7 @@ def copy_spill_publication(publication_id: int) -> None:
             attempts, claim_token = _copy_stamp(row)
         db.commit()
         plan_run_id = row.plan_run_id
+        platform = str(row.platform or PLATFORM_MTK).lower()
         source_path = row.source_path or ""
         rel_path = row.destination_rel_path or ""
         root_plan_run_id = row.root_plan_run_id
@@ -651,7 +655,7 @@ def copy_spill_publication(publication_id: int) -> None:
             src_checksum, src_size = dir_sha256_and_size(src)
             if existing == (src_checksum, src_size):
                 if _finish_copy_verified(publication_id, src_checksum, src_size, attempt=attempts, claim_token=claim_token):
-                    refresh_delivery_and_archive(plan_run_id, PLATFORM_MTK)
+                    refresh_delivery_and_archive(plan_run_id, platform)
                 return
             _finish_copy_failure(publication_id, _REASON_DESTINATION_CONFLICT, terminal=True, attempt=attempts, claim_token=claim_token)
             return
@@ -678,7 +682,7 @@ def copy_spill_publication(publication_id: int) -> None:
                 existing = _destination_present(dest)
                 if existing == (src_checksum, src_size):
                     if _finish_copy_verified(publication_id, src_checksum, src_size, attempt=attempts, claim_token=claim_token):
-                        refresh_delivery_and_archive(plan_run_id, PLATFORM_MTK)
+                        refresh_delivery_and_archive(plan_run_id, platform)
                     return
                 _finish_copy_failure(publication_id, _REASON_DESTINATION_CONFLICT, terminal=True, attempt=attempts, claim_token=claim_token)
                 return
@@ -695,7 +699,7 @@ def copy_spill_publication(publication_id: int) -> None:
         return
 
     if _finish_copy_verified(publication_id, src_checksum, src_size, attempt=attempts, claim_token=claim_token):
-        refresh_delivery_and_archive(plan_run_id, PLATFORM_MTK)
+        refresh_delivery_and_archive(plan_run_id, platform)
 
 
 def archive_verified_representatives(
@@ -706,7 +710,7 @@ def archive_verified_representatives(
     PRUNED 是终态且已是已校验溢出的来源，保持原状；证据不全或发布失败对应
     的签名视为缺口，不归档其事件（D9 第 9 条）。
     """
-    if platform.lower() != PLATFORM_MTK or not _is_dedup_first(
+    if platform.lower() not in SUPPORTED_PLATFORMS or not _is_dedup_first(
         db, plan_run_id=plan_run_id, platform=platform,
     ):
         return 0
@@ -754,7 +758,7 @@ def refresh_delivery_and_archive(
     登记失败（None）时不归档：宁可留给下一轮补偿，也不在未登记新版本时
     提前写 ARCHIVED。异常只留专用日志，不影响已完成的回执。
     """
-    if platform.lower() != PLATFORM_MTK:
+    if platform.lower() not in SUPPORTED_PLATFORMS:
         return None
     try:
         version_no = shadow_delivery.try_register_delivery_version(
@@ -782,27 +786,32 @@ def refresh_delivery_and_archive(
 
 
 def sweep_evidence_publications(*, now: Optional[datetime] = None) -> None:
-    """周期补偿：中心复制重试、登记失败重试、已校验未归档补归档。
+    """周期补偿：中心复制重试、登记失败重试、已校验未归档补归档（MTK + UNISOC）。
 
-    只处理 MTK 的 DEDUP_FIRST 分区；与影子轮共用阶段开关。任何单分区失败
+    只处理 DEDUP_FIRST 分区；与影子轮共用阶段开关。任何单分区失败
     只记日志，不影响其他分区与本轮现行归档。
     """
     settings = get_scheduler_settings()
     if not settings.stp_scan_round_shadow_enabled:
         return
     now = now or _utcnow()
+    candidates_by_platform: dict[str, list[int]] = {}
     try:
         with SessionLocal() as db:
             due = facts.list_due_spill_publication_ids(db, now=now, limit=20)
-            delivery_runs = facts.list_evidence_publication_delivery_due_run_ids(
-                db, platform=PLATFORM_MTK,
-            )
-            dedup_first_delivery_runs = facts.list_dedup_first_delivery_due_run_ids(
-                db, platform=PLATFORM_MTK,
-            )
-            archive_runs = facts.list_evidence_publication_archive_due_run_ids(
-                db, platform=PLATFORM_MTK,
-            )
+            for platform in _SWEEP_PLATFORMS:
+                delivery_runs = facts.list_evidence_publication_delivery_due_run_ids(
+                    db, platform=platform,
+                )
+                dedup_first_delivery_runs = facts.list_dedup_first_delivery_due_run_ids(
+                    db, platform=platform,
+                )
+                archive_runs = facts.list_evidence_publication_archive_due_run_ids(
+                    db, platform=platform,
+                )
+                candidates_by_platform[platform] = sorted(
+                    set(delivery_runs) | set(dedup_first_delivery_runs) | set(archive_runs)
+                )[:_SWEEP_LIMIT]
     except Exception:
         logger.exception("evidence_sweep_discovery_failed")
         return
@@ -820,14 +829,14 @@ def sweep_evidence_publications(*, now: Optional[datetime] = None) -> None:
         except Exception:
             logger.exception("evidence_copy_enqueue_failed publication=%d", publication_id)
 
-    candidates = sorted(
-        set(delivery_runs) | set(dedup_first_delivery_runs) | set(archive_runs)
-    )[:_SWEEP_LIMIT]
-    for run_id in candidates:
-        try:
-            with SessionLocal() as db:
-                if not _is_dedup_first(db, plan_run_id=run_id, platform=PLATFORM_MTK):
-                    continue
-            refresh_delivery_and_archive(run_id, PLATFORM_MTK)
-        except Exception:
-            logger.exception("evidence_sweep_run_failed plan_run=%d", run_id)
+    for platform, candidates in candidates_by_platform.items():
+        for run_id in candidates:
+            try:
+                with SessionLocal() as db:
+                    if not _is_dedup_first(db, plan_run_id=run_id, platform=platform):
+                        continue
+                refresh_delivery_and_archive(run_id, platform)
+            except Exception:
+                logger.exception(
+                    "evidence_sweep_run_failed plan_run=%d platform=%s", run_id, platform,
+                )

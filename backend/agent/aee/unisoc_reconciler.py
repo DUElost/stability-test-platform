@@ -29,11 +29,13 @@ from .collector import CollectorError
 from .collectors.unisoc import UNIVIEW_ROOT, _device_timestamp, event_type_prefix
 from .emit_intent import MAX_REPLAY_ATTEMPTS, load_intents, save_intents
 from .extraction_slot import host_extraction_slot
+from .folder_name import get_unisoc_log_folder_name
 from .mobilelog import make_adb_pull_fn
 from .paths import (
     allocate_immutable_uniview_occurrence_dir,
     get_aee_local_root,
     resolve_unisoc_event_root,
+    shanghai_mmdd,
     unisoc_collection_health_path,
 )
 from .reconciler import (
@@ -294,6 +296,7 @@ class UnisocUniviewReconciler:
         self._emitted_occ_lines: Dict[str, List[str]] = {}
         self._device_meta_cache: Optional[Dict[str, Any]] = None
         self._device_meta_probed = False
+        self._collection_folder: Optional[str] = None
         self._listing_failures = 0
         self._pull_failures = 0
         self._ticks_succeeded = 0
@@ -405,9 +408,27 @@ class UnisocUniviewReconciler:
     def _job_baseline_state_key(self) -> str:
         return f"{_UNISOC_STATE_PREFIX}:{self._serial}:job:{self._job_id}:baseline"
 
+    def _collection_folder_name(self) -> str:
+        if self._collection_folder:
+            return self._collection_folder
+        stamp = self._run_date_stamp or shanghai_mmdd()
+        props = {
+            k: str(v)
+            for k, v in (self._device_meta_cache or {}).items()
+            if k in _DEVICE_PROP_KEYS and isinstance(v, str)
+        }
+        self._collection_folder = get_unisoc_log_folder_name(
+            props=props, run_date_stamp=stamp,
+        )
+        return self._collection_folder
+
     def _event_root(self) -> Path:
         return resolve_unisoc_event_root(
-            self._local_root, self._plan_run_id, self._serial, job_id=self._job_id,
+            self._local_root,
+            self._plan_run_id,
+            self._serial,
+            job_id=self._job_id,
+            collection_folder=self._collection_folder_name(),
         )
 
     def _load_processed_state(self) -> None:
@@ -520,6 +541,8 @@ class UnisocUniviewReconciler:
         if not info:
             return {}
         self._device_meta_cache = info
+        # 刷新固化目录名（使用采集期真实设备属性，符合 ADR-0062 D9.6）
+        self._collection_folder = None
         try:
             event_root = self._event_root()
             event_root.mkdir(parents=True, exist_ok=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -16,8 +16,9 @@ def get_aee_log_folder_name(
     *,
     getprop: GetpropFn,
     run_date_stamp: str,
+    suffix: str = "MonkeyAEEinfo",
 ) -> Optional[str]:
-    """Build `{product}_{version}_..._{MMDD}_MonkeyAEEinfo` folder name."""
+    """Build `{product}_{version}_..._{MMDD}_{suffix}` folder name."""
     try:
         product_name_prop = getprop("ro.product.name", 10).strip()
         display_id_prop = getprop("ro.build.display.id", 10).strip()
@@ -96,12 +97,29 @@ def get_aee_log_folder_name(
             timestamp_from_display,
             su_suffix,
             run_date_stamp,
-            "MonkeyAEEinfo",
+            suffix,
         ]
         return "_".join(filter(None, parts))
     except Exception as exc:
         logger.error("get_aee_log_folder_name_failed: %s", exc)
         return None
+
+
+def get_unisoc_log_folder_name(
+    *,
+    props: Mapping[str, str],
+    run_date_stamp: str,
+) -> str:
+    """Build `{product}_{version}_..._{MMDD}_MonkeyYloginfo` from captured device props (ADR-0062 D9.6)."""
+    stamp = (run_date_stamp or "").strip() or "0000"
+    derived = get_aee_log_folder_name(
+        getprop=lambda key, _timeout=10: str(props.get(key) or ""),
+        run_date_stamp=stamp,
+        suffix="MonkeyYloginfo",
+    )
+    if derived:
+        return derived
+    return f"UNISOC_{stamp}_MonkeyYloginfo"
 
 
 def make_getprop_from_shell(shell_fn: ShellFn) -> GetpropFn:

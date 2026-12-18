@@ -236,6 +236,7 @@ def build_scan_now_payload(
     is_final: bool = False,
     fact_round_id: int | None = None,
     spill_inputs: list[dict] | None = None,
+    platform: str | None = None,
 ) -> dict:
     """Same PlanRun-wide serial/stamp lists for every host.
 
@@ -253,9 +254,14 @@ def build_scan_now_payload(
     if fact_round_id is not None:
         if type(fact_round_id) is not int or fact_round_id <= 0:
             raise ValueError("fact_round_id must be a positive int")
-        payload["device_serials"] = load_plan_run_platform_serials(db, plan_run_id, "mtk")
+        target_platform = str(platform or "mtk").strip().lower()
+        payload["device_serials"] = load_plan_run_platform_serials(
+            db, plan_run_id, target_platform,
+        )
         payload["fact_round_id"] = fact_round_id
         payload["spill_inputs"] = list(spill_inputs or [])
+        if platform is not None and target_platform != "mtk":
+            payload["platform"] = target_platform
     elif spill_inputs is not None:
         raise ValueError("spill_inputs requires fact_round_id")
     return payload

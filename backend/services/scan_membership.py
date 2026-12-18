@@ -8,10 +8,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 import xlrd
+
+from backend.services.dedup.scan_result_gt_merge import resolve_unisoc_merge_tool
+
+_DETAIL_DEVICE_ID_RE = re.compile(r"Device_id\s*:\s*([^\s,;\r\n]+)")
 
 
 def _version_summary(meta: object) -> dict:
@@ -45,7 +50,19 @@ def read_report(ref: dict) -> dict:
             sheet = book.sheet_by_name('aeeexp')
             columns = {str(v).strip().lower(): i for i, v in enumerate(sheet.row_values(0))}
             paths = [str(sheet.cell_value(i, columns['path'])) for i in range(1, sheet.nrows)]
-            serials = [str(sheet.cell_value(i, columns['deviceid'])) for i in range(1, sheet.nrows)]
+            if 'deviceid' in columns:
+                serials = [str(sheet.cell_value(i, columns['deviceid'])) for i in range(1, sheet.nrows)]
+            elif 'devicecount' in columns:
+                # UNISOC Scan-Result-GT *_org.xls 的第 14 列是 DeviceCount（整数 1），不是串号；
+                # 串号从 Detail 的 Device_id 或 *_members.json 的 rows[i].device_id 提取。
+                detail_col = columns.get('detail')
+                serials = []
+                for i in range(1, sheet.nrows):
+                    detail = str(sheet.cell_value(i, detail_col)) if detail_col is not None else ''
+                    m = _DETAIL_DEVICE_ID_RE.search(detail)
+                    serials.append(m.group(1).strip() if m else '')
+            else:
+                raise KeyError('deviceid')
         finally:
             book.release_resources()
         mapping = json.loads(Path(ref['mapping_uri']).read_text(encoding='utf-8'))
@@ -87,6 +104,8 @@ def read_report(ref: dict) -> dict:
                 return result
             if m['branch'] not in {'filtered', 'singleton', 'similarity'}:
                 return result
+            if not result['rows'][i - 1].get('serial') and isinstance(m.get('device_id'), str):
+                result['rows'][i - 1]['serial'] = m['device_id'].strip()
         covered = set()
         groups = []
         for g in data['groups']:
@@ -123,14 +142,30 @@ def build_request(existing: list[dict], groups: list[dict]) -> dict:
                 for g in sorted(groups, key=lambda x: (x['host_id'], x['filename'], x['org_row']))]}
 
 
-def match_issues(request: dict) -> dict:
-    python = os.environ.get('STP_BACKEND_DEDUP_SCAN_PYTHON', '').strip()
-    script = os.environ.get('STP_BACKEND_DEDUP_SCAN_SCRIPT', '').strip()
-    if not python or not script:
-        raise RuntimeError('published matching tool not configured')
-    release = json.loads(Path(script).with_name('release.json').read_text(encoding='utf-8'))
-    if not release.get('version') or not release.get('git_commit'):
-        raise ValueError('matching tool has no release identity')
+def match_issues(request: dict, *, platform: str = 'mtk') -> dict:
+    norm_platform = str(platform or 'mtk').strip().lower()
+    if norm_platform == 'unisoc':
+        tool = resolve_unisoc_merge_tool()
+        if not tool:
+            raise RuntimeError('published UNISOC matching tool not configured')
+        python = tool['python']
+        script = tool['script']
+        release = json.loads(Path(script).with_name('release.json').read_text(encoding='utf-8'))
+        if (
+            release.get('tool') != 'scan-result-gt'
+            or not release.get('version')
+            or not release.get('git_commit')
+            or release.get('git_dirty') is not False
+        ):
+            raise ValueError('UNISOC matching tool has invalid release identity')
+    else:
+        python = os.environ.get('STP_BACKEND_DEDUP_SCAN_PYTHON', '').strip()
+        script = os.environ.get('STP_BACKEND_DEDUP_SCAN_SCRIPT', '').strip()
+        if not python or not script:
+            raise RuntimeError('published matching tool not configured')
+        release = json.loads(Path(script).with_name('release.json').read_text(encoding='utf-8'))
+        if not release.get('version') or not release.get('git_commit'):
+            raise ValueError('matching tool has no release identity')
     with tempfile.TemporaryDirectory(prefix='stp-issue-match-') as work:
         inp, out = Path(work) / 'request.json', Path(work) / 'result.json'
         inp.write_text(json.dumps(request), encoding='utf-8')

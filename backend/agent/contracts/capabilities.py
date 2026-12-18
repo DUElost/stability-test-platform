@@ -21,10 +21,13 @@ FORCE_ABORT = "force_abort"
 USB_NET = "usb_net"
 # ADR-0071 / B17：仅当运行期只读探针确认 flash 前置包、udev 规则与组权限全部就位时动态上报。
 FLASH = "flash"
+# ADR-0062 阶段 C / B21：仅当 Scan-Result-GT v2.0+（含有效 release.json）与中心存储可写就位时动态上报。
+UNISOC_DEDUP_FIRST_V1 = "unisoc_dedup_first_v1"
 
 HOST_CAPABILITIES: tuple[str, ...] = (
     USB_NET,
     FLASH,
+    UNISOC_DEDUP_FIRST_V1,
 )
 
 AGENT_CAPABILITIES: tuple[str, ...] = (
@@ -47,13 +50,16 @@ def capabilities_for_host(
     *,
     usb_net_enabled: bool = False,
     flash_ready: bool = False,
+    unisoc_dedup_first_ready: bool = False,
 ) -> tuple[str, ...]:
-    """Return Agent capability list including probed dynamic host capabilities (ADR-0071 §5.1)."""
+    """Return Agent capability list including probed dynamic host capabilities (ADR-0071 §5.1 / ADR-0062)."""
     caps = list(AGENT_CAPABILITIES)
     if usb_net_enabled:
         caps.append(USB_NET)
     if flash_ready:
         caps.append(FLASH)
+    if unisoc_dedup_first_ready:
+        caps.append(UNISOC_DEDUP_FIRST_V1)
     return tuple(caps)
 
 
