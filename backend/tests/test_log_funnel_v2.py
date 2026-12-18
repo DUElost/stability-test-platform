@@ -415,6 +415,32 @@ async def test_collector_health_fences_stale_epoch_and_emits_explicit_alert(
         assert r_stale_seq.accepted is False
         assert r_stale_seq.reason == "stale_stream_seq"
 
+        # 同 seq + 同 last_poll_ok 的旧 OK 重投不得熄灭告警（R3 / #3786）
+        r_equal_ok = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job_id,
+                host_id="h-health",
+                device_serial="SER-H",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_OK,
+                last_poll_ok_unix_ms=t0_ms,
+                execution_epoch=2,
+                lease_fencing_token=1,
+                stream_seq=5,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_equal_ok.accepted is False
+        assert r_equal_ok.reason == "stale_poll_timestamp"
+        async with async_db_factory() as session:
+            state_alert = (
+                await session.execute(
+                    select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+                )
+            ).scalar_one()
+            assert state_alert.collector_health_status == "PERMISSION_DENIED"
+            assert state_alert.health_alert_active is True
+
         # 真实恢复：同代次同 stream_seq 但更新的 last_poll_ok_unix_ms
         r_ok = await ingest_collector_health(
             agent_v2_pb2.CollectorHealthReport(
@@ -708,6 +734,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
                 sha256="a" * 64,
                 size_bytes=1024,
                 zstd_verified=True,
+                execution_epoch=1,
+                lease_fencing_token=1,
             ),
             session_factory=async_db_factory,
             bus=bus,
@@ -724,6 +752,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="a" * 64,
             size_bytes=1024,
             zstd_verified=True,
+            execution_epoch=1,
+            lease_fencing_token=1,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -778,6 +808,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="b" * 64,
             size_bytes=4096,
             zstd_verified=True,
+            execution_epoch=1,
+            lease_fencing_token=2,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -795,6 +827,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="b" * 64,
             size_bytes=4096,
             zstd_verified=True,
+            execution_epoch=1,
+            lease_fencing_token=2,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -1075,6 +1109,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
             sha256="c" * 64,
             size_bytes=512,
             zstd_verified=True,
+            execution_epoch=1,
+            lease_fencing_token=1,
         ),
     )
     transient_msg = _FakeJetStreamMsg(
@@ -1140,6 +1176,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
         grant_id=r_h1.grant_id,
         occurrence_key=occ_h1,
         error_message="spool_dir_missing",
+        execution_epoch=1,
+        lease_fencing_token=1,
     )
     with pytest.raises(RuntimeError, match="simulated transient NATS publish failure"):
         await ingest_upload_receipt(
@@ -1167,6 +1205,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
             grant_id=healed.failover_grant_id,
             occurrence_key=occ_h2,
             error_message="disk_io_error",
+            execution_epoch=1,
+            lease_fencing_token=2,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -1185,3 +1225,295 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
     assert out is None
     with pytest.raises(PoisonPayloadError):
         await dispatch_funnel_envelope_bytes(b"\xff\xff\xff\xff", session_factory=async_db_factory)
+
+
+# ── 8. 独立复核 R1–R4 回归（ADR-0074 D5.1/D5.2 / ADR-0076 D2.3/D3.4）──────────
+
+
+@pytest.mark.asyncio
+async def test_job_completion_rejects_unknown_without_explicit_resume(async_db_factory):
+    """R1：UNKNOWN 不得隐式 UNKNOWN→RUNNING→COMPLETED（ADR-0074 D5.2）。"""
+    bus = _FakeNatsBus()
+    host_id = f"h-unk-{uuid.uuid4().hex[:6]}"
+    pr_id, _dev_id, job_id = await _seed_job_graph(
+        async_db_factory,
+        host_id=host_id,
+        serial=f"SER-UNK-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.UNKNOWN.value,
+        lease_generation=5,
+    )
+
+    rejected = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-unknown-direct",
+            plan_run_id=pr_id,
+            root_plan_run_id=pr_id,
+            job_id=job_id,
+            host_id=host_id,
+            device_serial="SER-UNK",
+            execution_epoch=1,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="a" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert rejected.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    assert rejected.detail == "unknown_job_requires_resume"
+
+    async with async_db_factory() as session:
+        job = await session.get(JobInstance, job_id)
+        assert job is not None
+        assert job.status == JobStatus.UNKNOWN.value
+
+
+@pytest.mark.asyncio
+async def test_upload_receipt_rejects_stale_epoch_without_flipping_representative(
+    async_db_factory,
+):
+    """R2a：旧代次失败回执不得打翻当前活跃代表（ADR-0074 D5.1）。"""
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 960000 + int(uuid.uuid4().int % 10000)
+    occ_key = uuid.uuid4().hex + uuid.uuid4().hex
+
+    res = await ingest_log_occurrence(
+        agent_v2_pb2.LogOccurrenceSummary(
+            plan_run_id=root_id,
+            root_plan_run_id=root_id,
+            job_id=96001,
+            host_id="host-stale-receipt",
+            device_serial="SER-SR",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+            build_version="V-SR",
+            occurrence_key=occ_key,
+            issue_signature="mtk|KE|stale",
+            risk_level=agent_v2_pb2.RISK_LEVEL_S,
+            execution_epoch=2,
+            lease_fencing_token=10,
+            stream_seq=1,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert res.grant_id is not None
+
+    stale = await ingest_upload_receipt(
+        agent_v2_pb2.RepresentativeUploadReceipt(
+            grant_id=res.grant_id,
+            occurrence_key=occ_key,
+            error_message="stale_worker_error",
+            execution_epoch=1,
+            lease_fencing_token=5,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert stale.handled is False
+    assert stale.reason == "stale_epoch"
+
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ_key)
+            )
+        ).scalar_one()
+        assert row.upload_state == UPLOAD_STATE_GRANTED
+        assert row.is_representative is True
+        assert row.upload_grant_id == res.grant_id
+
+
+@pytest.mark.asyncio
+async def test_job_completion_stale_epoch_on_terminal_returns_stale_not_conflict(
+    async_db_factory,
+):
+    """R2b：已终态作业的旧代次冲突重投应回 STALE_EPOCH_OR_LEASE。"""
+    bus = _FakeNatsBus()
+    host_id = f"h-term-{uuid.uuid4().hex[:6]}"
+    pr_id, _dev_id, job_id = await _seed_job_graph(
+        async_db_factory,
+        host_id=host_id,
+        serial=f"SER-TERM-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.RUNNING.value,
+        lease_generation=3,
+    )
+
+    ok = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-term-ok",
+            plan_run_id=pr_id,
+            root_plan_run_id=pr_id,
+            job_id=job_id,
+            host_id=host_id,
+            device_serial="SER-TERM",
+            execution_epoch=2,
+            lease_fencing_token=3,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="b" * 64,
+            log_stream_complete=True,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert ok.ack_status == agent_v2_pb2.TERMINAL_ACK_ACCEPTED
+
+    stale_conflict = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-term-stale",
+            plan_run_id=pr_id,
+            root_plan_run_id=pr_id,
+            job_id=job_id,
+            host_id=host_id,
+            device_serial="SER-TERM",
+            execution_epoch=1,
+            lease_fencing_token=2,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_FAILED,
+            terminal_payload_digest="c" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert stale_conflict.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    assert stale_conflict.detail == "stale_epoch"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_continues_batch_when_one_grant_publish_fails(async_db_factory):
+    """R4：批量超期补偿中单条 NATS 失败不得遗弃同批其余已抢占候选。"""
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_a = 970000 + int(uuid.uuid4().int % 5000)
+    root_b = root_a + 1
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    # Group A：两主机候选
+    a1 = await ingest_log_occurrence(
+        agent_v2_pb2.LogOccurrenceSummary(
+            plan_run_id=root_a,
+            root_plan_run_id=root_a,
+            job_id=97001,
+            host_id="h-0-0",
+            device_serial="SER-A0",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+            build_version="VA",
+            occurrence_key=uuid.uuid4().hex + uuid.uuid4().hex,
+            issue_signature="mtk|KE|groupA",
+            risk_level=agent_v2_pb2.RISK_LEVEL_S,
+            occurred_at_unix_ms=now_ms,
+            execution_epoch=1,
+            lease_fencing_token=1,
+            stream_seq=1,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    await ingest_log_occurrence(
+        agent_v2_pb2.LogOccurrenceSummary(
+            plan_run_id=root_a,
+            root_plan_run_id=root_a,
+            job_id=97002,
+            host_id="h-0-1",
+            device_serial="SER-A1",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+            build_version="VA",
+            occurrence_key=uuid.uuid4().hex + uuid.uuid4().hex,
+            issue_signature="mtk|KE|groupA",
+            risk_level=agent_v2_pb2.RISK_LEVEL_S,
+            occurred_at_unix_ms=now_ms + 10,
+            execution_epoch=1,
+            lease_fencing_token=2,
+            stream_seq=1,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    # Group B：两主机候选
+    b1 = await ingest_log_occurrence(
+        agent_v2_pb2.LogOccurrenceSummary(
+            plan_run_id=root_b,
+            root_plan_run_id=root_b,
+            job_id=97011,
+            host_id="h-1-0",
+            device_serial="SER-B0",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+            build_version="VB",
+            occurrence_key=uuid.uuid4().hex + uuid.uuid4().hex,
+            issue_signature="mtk|KE|groupB",
+            risk_level=agent_v2_pb2.RISK_LEVEL_S,
+            occurred_at_unix_ms=now_ms + 20,
+            execution_epoch=1,
+            lease_fencing_token=1,
+            stream_seq=1,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    await ingest_log_occurrence(
+        agent_v2_pb2.LogOccurrenceSummary(
+            plan_run_id=root_b,
+            root_plan_run_id=root_b,
+            job_id=97012,
+            host_id="h-1-1",
+            device_serial="SER-B1",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+            build_version="VB",
+            occurrence_key=uuid.uuid4().hex + uuid.uuid4().hex,
+            issue_signature="mtk|KE|groupB",
+            risk_level=agent_v2_pb2.RISK_LEVEL_S,
+            occurred_at_unix_ms=now_ms + 30,
+            execution_epoch=1,
+            lease_fencing_token=2,
+            stream_seq=1,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert a1.grant_id is not None and b1.grant_id is not None
+    published_before = len(bus.published)
+
+    # 让两组首代表同时超期；首条顺位发布失败，第二条必须仍能发出
+    bus.fail_next_publish = True
+    future_now = datetime.now(timezone.utc) + timedelta(seconds=1200)
+    expired_n, failover_n = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=LogFunnelV2Settings(stp_v2_log_funnel_grant_ttl_seconds=900),
+        now=future_now,
+    )
+    assert expired_n == 2
+    assert failover_n == 1
+    assert len(bus.published) == published_before + 1
+
+    async with async_db_factory() as session:
+        rows = (
+            await session.execute(
+                select(V2LogOccurrence)
+                .where(V2LogOccurrence.root_plan_run_id.in_((root_a, root_b)))
+                .order_by(V2LogOccurrence.root_plan_run_id.asc(), V2LogOccurrence.id.asc())
+            )
+        ).scalars().all()
+        by_root: dict[int, list[V2LogOccurrence]] = {}
+        for row in rows:
+            by_root.setdefault(int(row.root_plan_run_id), []).append(row)
+
+        group_a = by_root[root_a]
+        group_b = by_root[root_b]
+        # 一组：旧代表 FAILED，顺位候选因发布失败回滚为 NONE
+        # 另一组：旧代表 FAILED，顺位候选保持 GRANTED 且已发 NATS
+        states_a = sorted(r.upload_state for r in group_a)
+        states_b = sorted(r.upload_state for r in group_b)
+        assert {tuple(states_a), tuple(states_b)} == {
+            (UPLOAD_STATE_FAILED, UPLOAD_STATE_NONE),
+            (UPLOAD_STATE_FAILED, UPLOAD_STATE_GRANTED),
+        }
+        granted = [r for r in rows if r.upload_state == UPLOAD_STATE_GRANTED]
+        assert len(granted) == 1
+        assert granted[0].is_representative is True

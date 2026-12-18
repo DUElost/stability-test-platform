@@ -788,9 +788,31 @@ async def ingest_collector_health(
         elif (
             stream_seq == state.collector_health_seq
             and status_str == "OK"
+            and (
+                # 告警态下同 seq 的 OK 必须携带严格更新的 last_poll_ok，否则旧 OK
+                # 重投/乱序会静默熄灭 PERMISSION_DENIED（#3786 / ADR-0076 D2.3）。
+                bool(state.health_alert_active)
+                or (
+                    state.collector_health_status is not None
+                    and state.collector_health_status not in ("OK", "UNSPECIFIED", "")
+                )
+            )
+            and (
+                last_poll_dt is None
+                or state.last_poll_ok_at is None
+                or last_poll_dt <= state.last_poll_ok_at
+            )
+        ):
+            await session.rollback()
+            return CollectorHealthIngestResult(
+                accepted=False, job_id=job_id, status=status_str, reason="stale_poll_timestamp",
+            )
+        elif (
+            stream_seq == state.collector_health_seq
+            and status_str == "OK"
             and state.last_poll_ok_at is not None
             and last_poll_dt is not None
-            and last_poll_dt < state.last_poll_ok_at
+            and last_poll_dt <= state.last_poll_ok_at
         ):
             await session.rollback()
             return CollectorHealthIngestResult(
@@ -1078,6 +1100,9 @@ async def ingest_upload_receipt(
     active_store = _resolve_optional_store(store)
     active_bus = _resolve_optional_nats(bus)
 
+    receipt_epoch = int(receipt.execution_epoch or 0)
+    receipt_lease = int(receipt.lease_fencing_token or 0)
+
     # Phase 1: 无锁快查（绝不在持有 PG 行锁期间发起网络 stat_object I/O）
     async with session_factory() as read_session:
         snapshot = (
@@ -1094,12 +1119,36 @@ async def ingest_upload_receipt(
                     V2LogOccurrence.issue_signature_id,
                     V2LogOccurrence.host_id,
                     V2LogOccurrence.device_serial,
+                    V2LogOccurrence.execution_epoch,
+                    V2LogOccurrence.lease_fencing_token,
                 ).where(V2LogOccurrence.upload_grant_id == grant_id)
             )
         ).first()
 
     if snapshot is None:
         return UploadReceiptResult(handled=False, grant_id=grant_id, reason="unknown_grant")
+
+    # ADR-0074 D5.1：回执必须携带并匹配授权代次/租约，旧代次失败回执不得打翻当前代表。
+    row_epoch = int(snapshot.execution_epoch or 0)
+    row_lease = int(snapshot.lease_fencing_token or 0)
+    if receipt_epoch <= 0:
+        return UploadReceiptResult(
+            handled=False, grant_id=grant_id, reason="invalid_epoch",
+        )
+    if row_epoch > 0 and receipt_epoch < row_epoch:
+        return UploadReceiptResult(
+            handled=False, grant_id=grant_id, reason="stale_epoch",
+        )
+    if (
+        row_epoch == receipt_epoch
+        and row_lease > 0
+        and receipt_lease > 0
+        and receipt_lease < row_lease
+    ):
+        return UploadReceiptResult(
+            handled=False, grant_id=grant_id, reason="stale_lease",
+        )
+
     if snapshot.upload_state == UPLOAD_STATE_VERIFIED:
         return UploadReceiptResult(
             handled=True, grant_id=grant_id, verified=True, idempotent=True,
@@ -1366,14 +1415,24 @@ async def reconcile_expired_representative_grants(
         for dispatch in sorted(
             pending_dispatches, key=lambda item: item.occurrence_row_id
         ):
-            await _publish_representative_grant_or_rollback(
-                dispatch,
-                store=active_store,
-                bus=active_bus,
-                session_factory=session_factory,
-                grant_ttl_seconds=cfg.stp_v2_log_funnel_grant_ttl_seconds,
-            )
-            failover_count += 1
+            try:
+                await _publish_representative_grant_or_rollback(
+                    dispatch,
+                    store=active_store,
+                    bus=active_bus,
+                    session_factory=session_factory,
+                    grant_ttl_seconds=cfg.stp_v2_log_funnel_grant_ttl_seconds,
+                )
+                failover_count += 1
+            except Exception:
+                # 单条发布失败已由 helper 回滚该行 GRANTED→NONE；继续发布同批其余
+                # 候选，避免其余已提交占位永久卡在「DB=GRANTED 但从未下发 NATS」。
+                logger.warning(
+                    "v2_reconcile_grant_publish_failed grant_id=%s row_id=%d; continuing batch",
+                    dispatch.grant_id,
+                    dispatch.occurrence_row_id,
+                    exc_info=True,
+                )
 
     return expired_count, failover_count
 
@@ -1486,19 +1545,27 @@ async def ingest_job_completion(
         if job is not None and plan_run_id <= 0:
             plan_run_id = int(job.plan_run_id)
 
-        # 1) 优先判幂等重放与载荷冲突（07-execution-protocol §1）
+        # 1) 优先判幂等重放与载荷冲突（07-execution-protocol §1）；
+        #    已终态但代次落后时优先返回 STALE_EPOCH_OR_LEASE（ADR-0074 D5.1），
+        #    避免把旧 worker 迟到重投污染为高严重度 PAYLOAD_CONFLICT。
         if state.terminal_status is not None:
             if state.terminal_payload_digest == digest:
                 ack_status = agent_v2_pb2.TERMINAL_ACK_IDEMPOTENT_DUPLICATE
                 lease_disposition = str(state.lease_disposition or "already_settled")
                 detail = "idempotent_duplicate"
             else:
-                ack_status = agent_v2_pb2.TERMINAL_ACK_PAYLOAD_CONFLICT
-                lease_disposition = str(state.lease_disposition or "already_settled")
-                detail = (
-                    f"payload_conflict:existing={state.terminal_payload_digest},"
-                    f"incoming={digest}"
-                )
+                stale_terminal = _is_stale_epoch_or_lease(state, epoch, lease_token)
+                if stale_terminal is not None:
+                    ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+                    lease_disposition = str(state.lease_disposition or "already_settled")
+                    detail = stale_terminal
+                else:
+                    ack_status = agent_v2_pb2.TERMINAL_ACK_PAYLOAD_CONFLICT
+                    lease_disposition = str(state.lease_disposition or "already_settled")
+                    detail = (
+                        f"payload_conflict:existing={state.terminal_payload_digest},"
+                        f"incoming={digest}"
+                    )
             await session.rollback()
         elif job is not None and job.status in _TERMINAL_JOB_STATUSES:
             if job.terminal_payload_digest and job.terminal_payload_digest == digest:
@@ -1506,13 +1573,23 @@ async def ingest_job_completion(
                 lease_disposition = "already_settled"
                 detail = "idempotent_duplicate_from_job"
             else:
-                ack_status = agent_v2_pb2.TERMINAL_ACK_PAYLOAD_CONFLICT
-                lease_disposition = "already_settled"
-                detail = f"job_already_terminal:{job.status}"
+                stale_terminal = _is_stale_epoch_or_lease(state, epoch, lease_token)
+                if stale_terminal is not None:
+                    ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+                    lease_disposition = "already_settled"
+                    detail = stale_terminal
+                else:
+                    ack_status = agent_v2_pb2.TERMINAL_ACK_PAYLOAD_CONFLICT
+                    lease_disposition = "already_settled"
+                    detail = f"job_already_terminal:{job.status}"
             await session.rollback()
         else:
             # 2) 代次与租约围栏校验（ADR-0019 / ADR-0074 D5）
             stale = _is_stale_epoch_or_lease(state, epoch, lease_token)
+            # ADR-0074 D5.2 / 07-execution-protocol §1：UNKNOWN 禁止直接 COMPLETED，
+            # 必须先经 JobResumeRequest/Response 恢复为 RUNNING 并推进代次。
+            if stale is None and job is not None and job.status == JobStatus.UNKNOWN.value:
+                stale = "unknown_job_requires_resume"
             if stale is None and job is not None:
                 active_lease = (
                     await session.execute(
@@ -1543,13 +1620,6 @@ async def ingest_job_completion(
                     ).scalar_one_or_none()
                     if prior_job_lease_id is not None:
                         stale = "lease_expired_or_released"
-                if stale is None and job.status == JobStatus.UNKNOWN.value:
-                    if (
-                        active_lease is None
-                        or lease_token <= 0
-                        or int(active_lease.lease_generation or 0) != lease_token
-                    ):
-                        stale = "unknown_job_unrecovered_lease"
 
             if stale is not None:
                 ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
@@ -1585,8 +1655,6 @@ async def ingest_job_completion(
                     try:
                         if job.status == JobStatus.PENDING.value and target_status == JobStatus.COMPLETED:
                             JobStateMachine.transition(job, JobStatus.RUNNING, reason="v2_complete_implicit_run")
-                        elif job.status == JobStatus.UNKNOWN.value:
-                            JobStateMachine.transition(job, JobStatus.RUNNING, reason="v2_late_completion_recovery")
                         JobStateMachine.transition(
                             job, target_status, reason=(report.termination_reason or "v2_complete"),
                         )
