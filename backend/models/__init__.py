@@ -1,6 +1,7 @@
 from backend.models.enums import DeviceStatus, EventState, HostStatus, JobStatus, LeaseStatus, LeaseType, PlanRunStatus
 from backend.models.ai_assistant import AiAssistantAction, AiAssistantConfig, AiChatMessage, AiChatSession
 from backend.models.audit import AuditLog
+from backend.models.delivery_v2 import V2DeliveryPackage
 from backend.models.device_lease import DeviceLease
 from backend.models.device_return_debt import DeviceReturnDebt
 from backend.models.finishing_guard_admission import FinishingGuardAdmission
@@ -111,6 +112,7 @@ __all__ = [
     "TestProject",
     "ProjectModel",
     "User",
+    "V2DeliveryPackage",
     "V2JobStreamState",
     "V2LogOccurrence",
 ]

@@ -5424,6 +5424,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/delivery/freeze-packages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Freeze Packages
+         * @description 列出近期冻结交付包摘要（可按根任务树过滤）。
+         */
+        get: operations["get_freeze_packages_api_v2_delivery_freeze_packages_get"];
+        put?: never;
+        /**
+         * Post Freeze Package
+         * @description 创建 A 段只读冻结预览包（强门禁 + 双平台按 Build 切片，恒标 PENDING_EXPORT）。
+         */
+        post: operations["post_freeze_package_api_v2_delivery_freeze_packages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/freeze-packages/{package_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Freeze Package
+         * @description 读取冻结交付包 manifest 详情（校验 manifest_sha256 完整性）。
+         */
+        get: operations["get_freeze_package_api_v2_delivery_freeze_packages__package_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/freeze-packages/{package_id}/files/{artifact_kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Freeze Package File
+         * @description 按白名单下载 A 段冻结产物（manifest / preview_xls / review_workbook）。
+         */
+        get: operations["download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/plan-runs/{plan_run_id}/projection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Delivery Projection
+         * @description 只读根任务树三维结束投影（执行态 x 日志收敛态 x 交付态）。
+         */
+        get: operations["get_delivery_projection_api_v2_delivery_plan_runs__plan_run_id__projection_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/events/stream": {
         parameters: {
             query?: never;
@@ -6379,6 +6463,16 @@ export interface components {
             data?: components["schemas"]["DedupStatusOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[DeliveryV2PackageOut] */
+        ApiResponse_DeliveryV2PackageOut_: {
+            data?: components["schemas"]["DeliveryV2PackageOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[DeliveryV2ProjectionOut] */
+        ApiResponse_DeliveryV2ProjectionOut_: {
+            data?: components["schemas"]["DeliveryV2ProjectionOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[DeviceFacetsOut] */
         ApiResponse_DeviceFacetsOut_: {
             data?: components["schemas"]["DeviceFacetsOut"] | null;
@@ -6541,6 +6635,12 @@ export interface components {
         ApiResponse_list_CompatRerunOut__: {
             /** Data */
             data?: components["schemas"]["CompatRerunOut"][] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[list[DeliveryV2PackageListItemOut]] */
+        ApiResponse_list_DeliveryV2PackageListItemOut__: {
+            /** Data */
+            data?: components["schemas"]["DeliveryV2PackageListItemOut"][] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[List[DeviceOut]] */
@@ -7967,6 +8067,425 @@ export interface components {
              * @default false
              */
             scan_failed: boolean;
+        };
+        /** DeliveryV2ArtifactMetaOut */
+        DeliveryV2ArtifactMetaOut: {
+            /** Filename */
+            filename: string;
+            /** Rel Path */
+            rel_path: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
+        /** DeliveryV2ArtifactsOut */
+        DeliveryV2ArtifactsOut: {
+            preview_xls: components["schemas"]["DeliveryV2ArtifactMetaOut"];
+            review_workbook: components["schemas"]["DeliveryV2ArtifactMetaOut"];
+        };
+        /** DeliveryV2ExecutionOut */
+        DeliveryV2ExecutionOut: {
+            /** Active Job Ids */
+            active_job_ids?: number[];
+            /** Jobs Active */
+            jobs_active: number;
+            /** Jobs Terminal */
+            jobs_terminal: number;
+            /** Jobs Total */
+            jobs_total: number;
+            /** Pending Effects Run Ids */
+            pending_effects_run_ids?: number[];
+            /** Runs */
+            runs?: components["schemas"]["DeliveryV2RunSummaryOut"][];
+            /** Runs Terminal */
+            runs_terminal: number;
+            /** Runs Total */
+            runs_total: number;
+        };
+        /** DeliveryV2FormFieldsOut */
+        DeliveryV2FormFieldsOut: {
+            /**
+             * Activity
+             * @default
+             */
+            Activity: string;
+            /**
+             * Causedby
+             * @default
+             */
+            CausedBy: string;
+            /**
+             * Curprocess
+             * @default
+             */
+            CurProcess: string;
+            /**
+             * Detail
+             * @default
+             */
+            Detail: string;
+            /**
+             * Expclass
+             * @default
+             */
+            ExpClass: string;
+            /**
+             * Exptime
+             * @default
+             */
+            ExpTime: string;
+            /**
+             * Exptype
+             * @default
+             */
+            ExpType: string;
+            /**
+             * Extratag
+             * @default
+             */
+            extraTag: string;
+            /**
+             * Package
+             * @default
+             */
+            Package: string;
+            /**
+             * Rom Ram
+             * @default
+             */
+            Rom_Ram: string;
+        };
+        /** DeliveryV2FreezePackageIn */
+        DeliveryV2FreezePackageIn: {
+            /**
+             * Confirm Known Gaps
+             * @description 显式确认携带已知缺口继续冻结 A 段预览（执行未定型/日志未收敛/存在缺口时必须为 true）
+             * @default false
+             */
+            confirm_known_gaps: boolean;
+            /**
+             * Plan Run Id
+             * @description 单个 PlanRun ID（自动解析所属根任务树；与 root_plan_run_id 二选一）
+             */
+            plan_run_id?: number | null;
+            /**
+             * Root Plan Run Id
+             * @description 根任务树 root PlanRun ID（与 plan_run_id 二选一）
+             */
+            root_plan_run_id?: number | null;
+        };
+        /** DeliveryV2GapOut */
+        DeliveryV2GapOut: {
+            /** Code */
+            code: string;
+            /** Detail */
+            detail: string;
+            /** Scope */
+            scope: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** DeliveryV2IssueOut */
+        DeliveryV2IssueOut: {
+            /** Baseline Class */
+            baseline_class: string;
+            /** Count */
+            count: number;
+            /** Device Count */
+            device_count: number;
+            /** Device Ids */
+            device_ids?: string[];
+            /**
+             * Event Subtype
+             * @default
+             */
+            event_subtype: string;
+            form_fields: components["schemas"]["DeliveryV2FormFieldsOut"];
+            /** Issue Index */
+            issue_index: number;
+            /** Issue Signature */
+            issue_signature: string;
+            /** Issue Signature Id */
+            issue_signature_id: number;
+            /** Member Occurrence Keys */
+            member_occurrence_keys?: string[];
+            /** Occurred First At */
+            occurred_first_at?: string | null;
+            /** Occurred Last At */
+            occurred_last_at?: string | null;
+            /** Preview Path */
+            preview_path: string;
+            /**
+             * Process Name
+             * @default
+             */
+            process_name: string;
+            representative: components["schemas"]["DeliveryV2RepresentativeOut"];
+            /** Risk Level */
+            risk_level: string;
+            /** Source Runs */
+            source_runs?: number[];
+        };
+        /** DeliveryV2LogConvergenceOut */
+        DeliveryV2LogConvergenceOut: {
+            /** Build Version Missing Occurrence Count */
+            build_version_missing_occurrence_count: number;
+            /** Expected Hosts */
+            expected_hosts?: string[];
+            /** Hosts With Log State */
+            hosts_with_log_state?: string[];
+            /** Issue Groups Total */
+            issue_groups_total: number;
+            /** Jobs Total */
+            jobs_total: number;
+            /** Jobs With Stream State */
+            jobs_with_stream_state: number;
+            /** Missing Hosts */
+            missing_hosts?: string[];
+            /** Occurrence Count */
+            occurrence_count: number;
+            /** Representative Groups Missing */
+            representative_groups_missing: number;
+            /** Representative Groups Pending */
+            representative_groups_pending: number;
+            /** Representative Groups Verified */
+            representative_groups_verified: number;
+            /** Slices */
+            slices?: components["schemas"]["DeliveryV2SliceSummaryOut"][];
+            /** Stream Converged Jobs */
+            stream_converged_jobs: number;
+        };
+        /** DeliveryV2PackageListItemOut */
+        DeliveryV2PackageListItemOut: {
+            /** Confirm Known Gaps */
+            confirm_known_gaps: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Execution State */
+            execution_state: string;
+            /** Exported At */
+            exported_at?: string | null;
+            /** Gap Count */
+            gap_count: number;
+            /** Issue Count Total */
+            issue_count_total: number;
+            /** Log Convergence State */
+            log_convergence_state: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Package Id */
+            package_id: string;
+            /** Plan Run Ids */
+            plan_run_ids?: number[];
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Slice Count */
+            slice_count: number;
+            /** Slices */
+            slices?: {
+                [key: string]: unknown;
+            }[];
+            /** Status */
+            status: string;
+        };
+        /** DeliveryV2PackageOut */
+        DeliveryV2PackageOut: {
+            /** Confirm Known Gaps */
+            confirm_known_gaps: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Delivery State */
+            delivery_state: string;
+            /** Execution State */
+            execution_state: string;
+            /** Exported At */
+            exported_at?: string | null;
+            /** Gaps */
+            gaps?: components["schemas"]["DeliveryV2GapOut"][];
+            /** Log Convergence State */
+            log_convergence_state: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Package Id */
+            package_id: string;
+            /** Plan Run Ids */
+            plan_run_ids?: number[];
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Schema */
+            schema: string;
+            /** Schema Version */
+            schema_version: string;
+            /** Slices */
+            slices?: components["schemas"]["DeliveryV2SliceOut"][];
+            /** Status */
+            status: string;
+        };
+        /** DeliveryV2PackageSummaryOut */
+        DeliveryV2PackageSummaryOut: {
+            /** Confirm Known Gaps */
+            confirm_known_gaps: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Execution State */
+            execution_state: string;
+            /** Exported At */
+            exported_at?: string | null;
+            /** Gap Count */
+            gap_count: number;
+            /** Issue Count Total */
+            issue_count_total: number;
+            /** Log Convergence State */
+            log_convergence_state: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Package Id */
+            package_id: string;
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Slice Count */
+            slice_count: number;
+            /** Status */
+            status: string;
+        };
+        /** DeliveryV2ProjectionOut */
+        DeliveryV2ProjectionOut: {
+            /** Delivery State */
+            delivery_state: string;
+            execution: components["schemas"]["DeliveryV2ExecutionOut"];
+            /** Execution State */
+            execution_state: string;
+            /** Gaps */
+            gaps?: components["schemas"]["DeliveryV2GapOut"][];
+            /** Generated At */
+            generated_at?: string | null;
+            latest_package?: components["schemas"]["DeliveryV2PackageSummaryOut"] | null;
+            log_convergence: components["schemas"]["DeliveryV2LogConvergenceOut"];
+            /** Log Convergence State */
+            log_convergence_state: string;
+            /** Plan Run Ids */
+            plan_run_ids: number[];
+            /** Requires Gap Confirmation */
+            requires_gap_confirmation: boolean;
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+        };
+        /** DeliveryV2RepresentativeOut */
+        DeliveryV2RepresentativeOut: {
+            /** Build Version */
+            build_version: string;
+            /** Entry */
+            entry: string;
+            /**
+             * Evidence Location
+             * @default
+             */
+            evidence_location: string;
+            /**
+             * Evidence Tier
+             * @default none
+             */
+            evidence_tier: string;
+            /** Is Representative */
+            is_representative: boolean;
+            /**
+             * Object Key
+             * @default
+             */
+            object_key: string;
+            /** Occurrence Key */
+            occurrence_key: string;
+            /** Platform */
+            platform: string;
+            /** Serial */
+            serial: string;
+            /**
+             * Sha256
+             * @default
+             */
+            sha256: string;
+            /**
+             * Size Bytes
+             * @default 0
+             */
+            size_bytes: number;
+            /** Upload State */
+            upload_state: string;
+            /** Zstd Verified */
+            zstd_verified: boolean;
+        };
+        /** DeliveryV2RunSummaryOut */
+        DeliveryV2RunSummaryOut: {
+            /** Chain Role */
+            chain_role: string;
+            /** Ended At */
+            ended_at?: string | null;
+            /** Parent Plan Run Id */
+            parent_plan_run_id?: number | null;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /** Status */
+            status: string;
+            /** Terminal Effects State */
+            terminal_effects_state?: string | null;
+        };
+        /** DeliveryV2SliceOut */
+        DeliveryV2SliceOut: {
+            artifacts: components["schemas"]["DeliveryV2ArtifactsOut"];
+            /** Baseline Distribution */
+            baseline_distribution?: {
+                [key: string]: number;
+            };
+            /** Build Slug */
+            build_slug: string;
+            /** Build Version */
+            build_version: string;
+            /**
+             * Build Version Missing
+             * @default false
+             */
+            build_version_missing: boolean;
+            /** Device Count */
+            device_count: number;
+            /** Issue Count */
+            issue_count: number;
+            /** Issues */
+            issues?: components["schemas"]["DeliveryV2IssueOut"][];
+            /** Occurrence Count */
+            occurrence_count: number;
+            /** Platform */
+            platform: string;
+            /** Risk Distribution */
+            risk_distribution?: {
+                [key: string]: number;
+            };
+            /** Slice Key */
+            slice_key: string;
+        };
+        /** DeliveryV2SliceSummaryOut */
+        DeliveryV2SliceSummaryOut: {
+            /** Build Version */
+            build_version: string;
+            /**
+             * Build Version Missing
+             * @default false
+             */
+            build_version_missing: boolean;
+            /** Device Count */
+            device_count: number;
+            /** Issue Count */
+            issue_count: number;
+            /** Occurrence Count */
+            occurrence_count: number;
+            /** Platform */
+            platform: string;
         };
         /** DeviceCreate */
         DeviceCreate: {
@@ -24775,6 +25294,167 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_PresignUploadOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_freeze_packages_api_v2_delivery_freeze_packages_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                root_plan_run_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_list_DeliveryV2PackageListItemOut__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_freeze_package_api_v2_delivery_freeze_packages_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2FreezePackageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2PackageOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_freeze_package_api_v2_delivery_freeze_packages__package_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                package_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2PackageOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get: {
+        parameters: {
+            query?: {
+                slice_key?: string | null;
+            };
+            header?: never;
+            path: {
+                artifact_kind: string;
+                package_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_delivery_projection_api_v2_delivery_plan_runs__plan_run_id__projection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ProjectionOut_"];
                 };
             };
             /** @description Validation Error */
