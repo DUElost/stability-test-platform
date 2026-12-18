@@ -148,6 +148,8 @@ def _should_preserve_manual_usbnet_on_init_check(engine: Any) -> tuple[bool, Any
     if lifecycle_steps is None:
         return False, None
     for step in lifecycle_steps:
+        if isinstance(step, dict) and step.get("enabled") is False:
+            continue
         name = _step_script_name(step)
         if name in _USBNET_MANUAL_PRESERVE_BLOCK_SCRIPTS or name.startswith("flash_"):
             return False, None
@@ -156,7 +158,10 @@ def _should_preserve_manual_usbnet_on_init_check(engine: Any) -> tuple[bool, Any
     if not serial:
         return False, None
     try:
-        rows = UsbNetLedger().get_by_serial(serial)
+        ledger = UsbNetLedger()
+        if not ledger.path.exists():
+            return False, None
+        rows = ledger.get_by_serial(serial)
     except Exception:
         return False, None
     if rows and all(

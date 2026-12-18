@@ -17,13 +17,13 @@ Class: bug-fix
 2. **修复 `init` 归还前检误拆复用/保活中的手动 `usb_net` 会话及向 `_return_check` 误注入新会话（阻断 A4a）**
    - 根因：`pipeline_engine._maybe_preserve_manual_usbnet` 虽跳过 `setup_network`/`teardown_network`，但 `init` 前的 [`backend/agent/device_return.py`](../../../backend/agent/device_return.py) `run_init_checks` 无条件对 `usb_net` 执行 `teardown_network(mode=probe/disarm)`，把兼容 Plan（`reused_manual=True`）及无网络步骤离线 Plan 正在保活的 `ACTIVE` 手动会话误判为遗留足迹并拆毁；此外 [`backend/agent/pipeline_engine.py`](../../../backend/agent/pipeline_engine.py) 在 `_run_script_action` 中未排除 `step["_return_check"]`，若新 job 自建 `source="job"` 会话遇到上一次残留足迹，`init_check` 会携带新 job 的 `STP_NETWORK_SESSION` 调用 `usbnet-detach` 提前撤销新会话自身。
    - 修复：
-     - `device_return.run_init_checks` 新增 `_should_preserve_manual_usbnet_on_init_check`，仅在（a）控制面显式下发 `network_session(source="manual", resource_type="usb_net", reused_manual=True)`，或（b）非刷机、非网络步骤 Plan（`network_session is None` 且生命周期不含刷机/网络脚本）且本机 `UsbNetLedger` 仅存 `ACTIVE` + `auto_heal_enabled=True` 的 `source="manual"` 记录时，跳过 `usb_net` 的 init 归还检查（写 `COMPLETED` trace `{"skipped": true, "reason": "preserve_manual_usb_net", ...}`，不调 `report_init_return_check`）；刷机 Plan、job 自建会话及非 ACTIVE/非 manual 残留仍一律执行 `probe`/`disarm`。
-     - `pipeline_engine._run_script_action` 仅在 `not bool(step.get("_return_check"))` 时注入 `STP_NETWORK_SESSION`，且 `execute()` 维护并在 `finally` 清理 `_current_lifecycle_steps`。
+     - `device_return.run_init_checks` 新增 `_should_preserve_manual_usbnet_on_init_check`，仅在（a）控制面显式下发 `network_session(source="manual", resource_type="usb_net", reused_manual=True)`，或（b）非刷机、非网络步骤 Plan（`network_session is None` 且启用的生命周期步骤不含刷机/网络脚本）且本机 `UsbNetLedger` 存在且仅存 `ACTIVE` + `auto_heal_enabled=True` 的 `source="manual"` 记录时，跳过 `usb_net` 的 init 归还检查（写 `COMPLETED` trace `{"skipped": true, "reason": "preserve_manual_usb_net", ...}`，不调 `report_init_return_check`）；刷机 Plan、job 自建会话及非 ACTIVE/非 manual 残留仍一律执行 `probe`/`disarm`。
+     - `pipeline_engine._run_script_action` 仅在 `not bool(step.get("_return_check"))` 时注入 `STP_NETWORK_SESSION`，且 `_execute_lifecycle()` 展平 `init`、`patrol.steps`（兼容 dict/list）与 `teardown` 维护 `_current_lifecycle_steps` 并在 `finally` 清理。
      - [`backend/agent/job_runner.py`](../../../backend/agent/job_runner.py) 终态本地台账清理显式排除 `source == "manual"`，并对带 `generation` 的 `source == "job"` 会话改用 `confirm_usbnet_session_settled` 按 `(session_id, generation)` 校验清账。
 
 3. **修复 `teardown_usbnet_device_side` 异步 USB 重枚举竞态（消除偶发 `pending_cleanup`）**
    - 根因：[`backend/agent/usb_net_manager.py`](../../../backend/agent/usb_net_manager.py) 中 `svc usb setFunctions` 异步拆除 RNDIS 复合设备，紧跟的首次 `adb get-state` 会在旧传输断开前立即返回 `"device"`，导致随后的 `svc wifi enable` / `getprop sys.usb.state` 踩到重枚举断连瞬态失败，迫使关闭流程退回 `pending_cleanup`。
-   - 修复：`teardown_usbnet_device_side` 在总 `timeout` 预算内轮询 `getprop sys.usb.state` 直到沉降至 `"adb"`（中途断连时重新 `_wait_for_adb_device`），待纯 `adb` 传输稳定后再执行带 3 次有界重试的 `svc wifi enable`；卡在 `rndis,adb` 或 WiFi 恢复耗尽重试仍严格 fail-closed 返回 `ok=False`。
+   - 修复：`teardown_usbnet_device_side` 在总 `timeout` 预算内轮询 `getprop sys.usb.state` 直到沉降至 `"adb"`（中途断连时重新 `_wait_for_adb_device`）；若设备在耗尽预算后仍失联（`unknown`）则直接跳过无意义的阻塞 WiFi 恢复并返回 `ok=False`；沉降为 `"adb"` 后在独立保底预算内执行带 3 次有界重试的 `svc wifi enable`，卡在 `rndis,adb` 或 WiFi 恢复耗尽重试仍严格 fail-closed 返回 `ok=False`。
 
 ## Alternatives
 
@@ -32,8 +32,8 @@ Class: bug-fix
 
 ## Verification
 
-- 隔离测试套件：`test_b17_u2_host_capabilities.py`、`test_b13_s2_control_and_engine.py`、`test_b13_usbnet_runtime_closure.py`、`test_b13_u4_usb_net.py`、`test_return_init_u4_3729.py` 全绿；
-- 负向变异核验：临时回退 `_EGRESS_CHAIN_SUFFIX["direct"] = "DIR"`、移除 `_should_preserve_manual_usbnet_on_init_check` 跳过或 `_return_check` 隔离、移除 `teardown_usbnet_device_side` 重枚举轮询后，对应新增用例均精准变红；
+- 隔离测试套件：`tests/test_agent_clock_stub_guard_3202.py`、`test_b17_u2_host_capabilities.py`、`test_b13_s2_control_and_engine.py`、`test_b13_usbnet_runtime_closure.py`、`test_b13_u4_usb_net.py`、`test_return_init_u4_3729.py`、`test_device_return_u1_3726.py`、`tests/test_agent_import_boundary.py` 全绿；
+- 负向变异核验：临时回退 `_EGRESS_CHAIN_SUFFIX["direct"] = "DIR"`、移除 `_should_preserve_manual_usbnet_on_init_check` 跳过 / `enabled=False` 过滤 / `_return_check` 隔离 / `_execute_lifecycle` 步骤收集与 `patrol.steps` 展平 / `job_runner` 手动排除与 `generation` 校验、移除 `teardown_usbnet_device_side` 重枚举轮询与失联跳过 WiFi 后，对应新增用例均精准变红；
 - 仓库门禁：`check:quick` 与 `check-internal-ip-leak.py` 全绿；不改脚本包文件与 `tool_manifest.json`（无需新脚本版本或迁移）。
 
 ## Revisit

@@ -3116,9 +3116,14 @@ class PipelineEngine:
             else time.time()
         )
 
+        patrol_steps = (
+            patrol_def.get("steps")
+            if isinstance(patrol_def, dict)
+            else patrol_def
+        )
         self._current_lifecycle_steps = [
             step
-            for phase_steps in (init_def, patrol_def, teardown_def)
+            for phase_steps in (init_def, patrol_steps, teardown_def)
             if isinstance(phase_steps, list)
             for step in phase_steps
             if isinstance(step, dict)

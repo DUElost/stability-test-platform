@@ -1395,6 +1395,7 @@ def test_script_docstrings_declare_agent_upgrade_prerequisite():
 
 def test_teardown_usbnet_device_side_survives_async_usb_reenumeration_and_wifi_glitch(monkeypatch):
     """Defect #3 regression: svc usb setFunctions re-enumerates USB asynchronously; must settle to adb and retry wifi restore."""
+    _patch_advancing_clock(monkeypatch)
     calls: list[list[str]] = []
     # Simulate real Android race:
     # 1st getprop sees old 'rndis,adb' before disconnect;
@@ -1424,7 +1425,6 @@ def test_teardown_usbnet_device_side_survives_async_usb_reenumeration_and_wifi_g
     wait_calls: list[int] = []
     monkeypatch.setattr(um, "_run_adb", fake_adb)
     monkeypatch.setattr(um, "_wait_for_adb_device", lambda _a, _s, t: (wait_calls.append(t), True)[1])
-    monkeypatch.setattr(um.time, "sleep", lambda _s: None)
 
     res = um.teardown_usbnet_device_side("adb", "SER-RACE", prior_wifi_on="1", timeout=8, settle_poll_interval=0.05)
     assert res["ok"] is True, res
@@ -1440,29 +1440,21 @@ def test_teardown_usbnet_device_side_survives_async_usb_reenumeration_and_wifi_g
 
 
 def test_teardown_usbnet_device_side_fails_closed_when_stuck_in_rndis_or_wifi_restore_exhausted(monkeypatch):
-    """Negative test: stuck rndis,adb or persistent svc wifi enable failure MUST fail closed (ok=False)."""
+    """Negative test: stuck rndis,adb, unreachable device past budget, or persistent svc wifi enable failure MUST fail closed."""
+    _patch_advancing_clock(monkeypatch, start=100.0)
     monkeypatch.setattr(um, "_wait_for_adb_device", lambda *_a: True)
-    monkeypatch.setattr(um.time, "sleep", lambda _s: None)
 
     # Case A: Stuck in rndis,adb past budget
-    clock = [100.0]
-
-    def fake_mono():
-        clock[0] += 1.0
-        return clock[0]
-
-    monkeypatch.setattr(um.time, "monotonic", fake_mono)
     monkeypatch.setattr(
         um,
         "_run_adb",
         lambda _a, _s, args, **_kw: (0, "rndis,adb", "") if "sys.usb.state" in " ".join(args) else (0, "", ""),
     )
-    res_stuck = um.teardown_usbnet_device_side("adb", "SER-STUCK", prior_wifi_on="0", timeout=3, settle_poll_interval=0.1)
+    res_stuck = um.teardown_usbnet_device_side("adb", "SER-STUCK", prior_wifi_on="0", timeout=2, settle_poll_interval=0.5)
     assert res_stuck["ok"] is False
     assert res_stuck["device_usb_state"] == "rndis,adb"
 
     # Case B: Settled to adb, but svc wifi enable fails all 3 attempts
-    clock[0] = 100.0
     wifi_attempts = [0]
 
     def fake_adb_wifi_fail(_a, _s, args, **_kw):
@@ -1479,3 +1471,21 @@ def test_teardown_usbnet_device_side_fails_closed_when_stuck_in_rndis_or_wifi_re
     assert wifi_attempts[0] == 3
     assert res_wf["wifi_restore_ok"] is False
     assert "wifi_service_dead" in (res_wf["wifi_restore_error"] or "")
+
+    # Case C: Device unreachable past budget (state=unknown) -> skips futile blocking svc wifi enable
+    wifi_called_when_offline = [0]
+
+    def fake_adb_offline(_a, _s, args, **_kw):
+        if args == ["shell", "svc", "wifi", "enable"]:
+            wifi_called_when_offline[0] += 1
+        if args == ["shell", "getprop", "sys.usb.state"]:
+            return 1, "", "error: device not found"
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_adb_offline)
+    res_off = um.teardown_usbnet_device_side("adb", "SER-OFFLINE", prior_wifi_on="1", timeout=2, settle_poll_interval=0.5)
+    assert res_off["ok"] is False
+    assert res_off["device_usb_state"] == "unknown"
+    assert wifi_called_when_offline[0] == 0
+    assert res_off["wifi_restore_ok"] is False
+    assert "unreachable" in (res_off["wifi_restore_error"] or "")

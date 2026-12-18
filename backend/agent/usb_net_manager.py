@@ -1401,34 +1401,39 @@ def teardown_usbnet_device_side(
     wifi_restore_ok = True
     wifi_restore_error: Optional[str] = None
     if wifi_restore_attempted:
-        wifi_restore_ok = False
-        for w_attempt in range(3):
-            rc_wifi, out_wifi, err_wifi = _run_adb(
-                adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
-            )
-            if rc_wifi == 0:
-                wifi_restore_ok = True
-                wifi_restore_error = None
-                break
-            wifi_restore_error = (
-                err_wifi or out_wifi or f"svc wifi enable failed rc={rc_wifi}"
-            ).strip()
-            remaining = deadline - time.monotonic()
-            if w_attempt + 1 >= 3 or remaining <= 0:
-                break
-            time.sleep(min(poll_step, remaining))
-            rem_after = deadline - time.monotonic()
-            if rem_after > 0:
-                _wait_for_adb_device(adb_path, serial, int(max(2, min(5, rem_after))))
+        if state_norm == "unknown" and time.monotonic() >= deadline:
+            wifi_restore_ok = False
+            wifi_restore_error = "skipped_device_unreachable_after_teardown_budget"
+        else:
+            wifi_restore_ok = False
+            wifi_deadline = max(deadline, time.monotonic() + 3.0)
+            for w_attempt in range(3):
+                rc_wifi, out_wifi, err_wifi = _run_adb(
+                    adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
+                )
+                if rc_wifi == 0:
+                    wifi_restore_ok = True
+                    wifi_restore_error = None
+                    break
+                wifi_restore_error = (
+                    err_wifi or out_wifi or f"svc wifi enable failed rc={rc_wifi}"
+                ).strip()
+                remaining = wifi_deadline - time.monotonic()
+                if w_attempt + 1 >= 3 or remaining <= 0:
+                    break
+                time.sleep(min(poll_step, remaining))
+                rem_after = wifi_deadline - time.monotonic()
+                if rem_after > 0:
+                    _wait_for_adb_device(adb_path, serial, int(max(2, min(5, rem_after))))
 
-        if state_norm != "adb":
-            rc2, state_out2, err2 = _run_adb(
-                adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6,
-            )
-            if rc2 == 0 and state_out2.strip():
-                rc = rc2
-                state_norm = state_out2.strip().lower()
-                err = err2
+            if state_norm != "adb":
+                rc2, state_out2, err2 = _run_adb(
+                    adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6,
+                )
+                if rc2 == 0 and state_out2.strip():
+                    rc = rc2
+                    state_norm = state_out2.strip().lower()
+                    err = err2
 
     return {
         "ok": rc == 0 and state_norm == "adb" and wifi_restore_ok,
