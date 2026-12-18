@@ -100,9 +100,10 @@ class DeviceLogEventClient:
         link_signal_seq_no: Optional[int] = None,
         size_bytes: Optional[int] = None,
         event_id: Optional[str] = None,
+        occurrence_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """组装 state=LOCAL 事件 payload（含预分配 id，不发送）。#1719 供意图重放。"""
-        return {
+        payload: Dict[str, Any] = {
             "id": event_id or str(uuid4()),
             "serial": serial,
             "platform": platform,
@@ -118,6 +119,9 @@ class DeviceLogEventClient:
             "size_bytes": size_bytes,
             "link_signal_seq_no": link_signal_seq_no,
         }
+        if occurrence_key:
+            payload["occurrence_key"] = occurrence_key
+        return payload
 
     def post_event_payload(self, payload: Dict[str, Any]) -> Optional[str]:
         """POST 已组装好的事件 payload；返回 event id。
@@ -168,6 +172,7 @@ class DeviceLogEventClient:
         link_signal_seq_no: Optional[int] = None,
         size_bytes: Optional[int] = None,
         event_id: Optional[str] = None,
+        occurrence_key: Optional[str] = None,
     ) -> Optional[str]:
         """POST 新事件 state=LOCAL；返回 event id 字符串。
 
@@ -187,6 +192,7 @@ class DeviceLogEventClient:
             link_signal_seq_no=link_signal_seq_no,
             size_bytes=size_bytes,
             event_id=event_id,
+            occurrence_key=occurrence_key,
         )
         return self.post_event_payload(payload)
 

@@ -487,6 +487,64 @@ async def test_collector_health_fences_stale_epoch_and_emits_explicit_alert(
             ).scalar_one()
             assert state.collector_health_status == "OK"
             assert state.health_alert_active is False
+
+        # R3 另一关键分支：FreezeBaseline 失败（last_poll_ok_at=None, seq=0）时，
+        # 空时间戳 OK(seq=0, last_poll_ok=0) 拒收，但首次健康轮询 OK(seq=0, last_poll_ok=t1) 必须允许恢复！
+        _pr2, _dev2, job2 = await _seed_job_graph(
+            async_db_factory,
+            host_id=f"h-health-b-{uuid.uuid4().hex[:6]}",
+            serial=f"SER-HB-{uuid.uuid4().hex[:6]}",
+            job_status=JobStatus.RUNNING.value,
+        )
+        r_base_err = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job2,
+                host_id="h-health-b",
+                device_serial="SER-HB",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_PERMISSION_DENIED,
+                detail="baseline EACCES",
+                last_poll_ok_unix_ms=0,
+                execution_epoch=1,
+                lease_fencing_token=1,
+                stream_seq=0,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_base_err.accepted is True and r_base_err.alert_emitted is True
+
+        r_base_null_ok = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job2,
+                host_id="h-health-b",
+                device_serial="SER-HB",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_OK,
+                last_poll_ok_unix_ms=0,
+                execution_epoch=1,
+                lease_fencing_token=1,
+                stream_seq=0,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_base_null_ok.accepted is False
+        assert r_base_null_ok.reason == "stale_poll_timestamp"
+
+        r_base_rec = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job2,
+                host_id="h-health-b",
+                device_serial="SER-HB",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_OK,
+                last_poll_ok_unix_ms=t0_ms + 20000,
+                execution_epoch=1,
+                lease_fencing_token=1,
+                stream_seq=0,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_base_rec.accepted is True and r_base_rec.alert_emitted is False
     finally:
         hub.unregister_subscriber(sub)
 

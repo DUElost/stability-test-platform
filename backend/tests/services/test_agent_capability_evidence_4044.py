@@ -188,13 +188,18 @@ class TestPartitionEvidenceForAdmission:
         add, run_id = run_with_hosts
         now = _now()
         add("p-mtk", now=now)
-        add("p-unisoc-only", platform="UNISOC", now=now)
+        add(
+            "p-unisoc-only",
+            platform="UNISOC",
+            capabilities=[caps.SCAN_ROUND_V1, caps.UNISOC_DEDUP_FIRST_V1],
+            now=now,
+        )
         mtk = caps.partition_capability_evidence(db_session, plan_run_id=run_id, platform="mtk")
         unisoc = caps.partition_capability_evidence(
             db_session, plan_run_id=run_id, platform="unisoc")
         assert [host.host_id for host in mtk.hosts] == ["p-mtk"]
         assert [host.host_id for host in unisoc.hosts] == ["p-unisoc-only"]
-        # 两台都上报了能力：分区口径只改变「谁在该分区的期望集里」，不改变判定。
+        # 两台都上报了各自平台所需能力：分区口径只改变「谁在该分区的期望集里」，不改变判定。
         assert mtk.admitted and unisoc.admitted
 
     def test_host_without_devices_is_not_expected(self, db_session, run_with_hosts):

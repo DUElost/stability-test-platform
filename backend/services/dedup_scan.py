@@ -29,7 +29,6 @@ from sqlalchemy.orm import Session
 from backend.core import metrics
 from backend.core.dedup_platform import (
     DEDUP_PLATFORMS,
-    DEDUP_PLATFORM_MTK,
     DEDUP_PLATFORM_UNISOC,
     artifact_uri_matches_platform,
     scan_artifact_uri_platform,
@@ -972,17 +971,15 @@ def _partition_targets(plan_run_id: int) -> tuple[list[str], list[str], list[str
     """
     from backend.core.database import SessionLocal
 
-    action = partition_mode_admission.partition_action_at_entry(
+    actions = partition_mode_admission.partition_actions_at_entry(
         plan_run_id, entrypoint=partition_mode_admission.ENTRY_MERGE,
     )
     with SessionLocal() as db:
         rows = partition_rows(db, plan_run_id=plan_run_id)
     if not rows:
         return list(DEDUP_PLATFORMS), [], []
-    # 只有 MTK 可以是被点名的候选（D13 第 3 条），且必须确实出现在本 run 的平台清单里。
-    held = [DEDUP_PLATFORM_MTK] if (
-        action.held and any(row["platform"] == DEDUP_PLATFORM_MTK for row in rows)
-    ) else []
+    present = {row["platform"] for row in rows}
+    held = sorted(plat for plat, act in actions.items() if act.held and plat in present)
     current = [row["platform"] for row in rows
                if row["mode"] == facts.PARTITION_MODE_CURRENT
                and row["platform"] not in held]

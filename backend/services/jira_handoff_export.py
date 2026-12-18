@@ -52,6 +52,7 @@ from backend.services.jira_handoff_builder import (
     compute_manifest_sha256,
     validate_handoff_id,
 )
+from backend.services.jira_handoff_identity import SUPPORTED_HANDOFF_PLATFORMS
 
 logger = logging.getLogger(__name__)
 
@@ -661,14 +662,53 @@ def _prepare_final_form_issues(
     folder_name: str,
     vendor_prefix: str,
     export_root: Path,
+    platform: str = "mtk",
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """核验代表 DEC/Path 可达，并构造可复用 A 段渲染器的 issue 列表（Path 写入 preview_path）。"""
+    """核验代表证据/Path 可达，并构造可复用 A 段渲染器的 issue 列表（Path 写入 preview_path）。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     prepared: list[dict[str, Any]] = []
     verified_local_paths: list[str] = []
     for item in issues:
         rep = item["representative"]
         serial = str(rep["serial"])
         entry = str(rep["entry"])
+        if norm_platform == "unisoc":
+            vendor_path = f"{vendor_prefix}/{folder_name}/{serial}/{entry}/"
+            local_mapped = map_vendor_path_to_local(
+                vendor_path.rstrip("/"), export_root=export_root, vendor_prefix=vendor_prefix
+            )
+            try:
+                st = os.lstat(local_mapped)
+            except OSError as exc:
+                raise JiraHandoffError(
+                    status_code=422,
+                    code="handoff_path_unreachable",
+                    detail=f"mapped local UNISOC Path is not reachable: {local_mapped}",
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or not os.path.isdir(local_mapped):
+                raise JiraHandoffError(
+                    status_code=422,
+                    code="handoff_path_unreachable",
+                    detail=f"mapped local UNISOC Path must be a non-symlink directory: {local_mapped}",
+                )
+            try:
+                has_content = any(local_mapped.iterdir())
+            except OSError as exc:
+                raise JiraHandoffError(
+                    status_code=422,
+                    code="handoff_path_unreachable",
+                    detail=f"mapped local UNISOC Path unreadable: {local_mapped}",
+                ) from exc
+            if not has_content:
+                raise JiraHandoffError(
+                    status_code=422,
+                    code="handoff_path_unreachable",
+                    detail=f"mapped local UNISOC Path directory is empty: {local_mapped}",
+                )
+            verified_local_paths.append(str(local_mapped))
+            prepared.append({**dict(item), "preview_path": vendor_path})
+            continue
+
         local_entry = export_root / folder_name / serial / "aee_exp" / entry
         exp_main = _find_dec_exp_main(local_entry)
         if exp_main is None:
@@ -721,12 +761,19 @@ def _publish_final_xls_with_backup(
     vendor_prefix: str,
     export_root: Path,
     ts_compact: str,
+    platform: str = "mtk",
 ) -> dict[str, Any]:
-    filename = f"Result_None_None_MonkeyAEE_SH_{ts_compact}.xls"
+    norm_platform = str(platform or "mtk").strip().lower()
+    xls_prefix = (
+        "Result_None_None_MonkeyAEE_SPRD_"
+        if norm_platform == "unisoc"
+        else "Result_None_None_MonkeyAEE_SH_"
+    )
+    filename = f"{xls_prefix}{ts_compact}.xls"
     final_path = folder_dir / filename
     # 备份同目录下既有终稿同名族（最新 Result_*.xls）
     backups: list[dict[str, str]] = []
-    existing = sorted(folder_dir.glob("Result_None_None_MonkeyAEE_SH_*.xls"))
+    existing = sorted(folder_dir.glob(f"{xls_prefix}*.xls"))
     for old in existing:
         if old.is_symlink() or not old.is_file():
             continue
@@ -752,6 +799,7 @@ def _publish_final_xls_with_backup(
         folder_name=folder_name,
         vendor_prefix=vendor_prefix,
         export_root=export_root,
+        platform=norm_platform,
     )
     digest = _render_preview_form_xls(
         final_path,
@@ -786,6 +834,13 @@ def export_handoff_bundle(
     clean_id = validate_handoff_id(handoff_id)
     bundle_dir, manifest = _load_manifest_strict(clean_id, storage_root=storage_root)
     digest = verify_frozen_manifest(manifest, manifest_sha256)
+    platform = str(manifest.get("platform") or "mtk").strip().lower()
+    if platform not in SUPPORTED_HANDOFF_PLATFORMS:
+        raise JiraHandoffError(
+            status_code=400,
+            code="handoff_unsupported_platform",
+            detail=f"frozen manifest platform {platform!r} is not supported for export",
+        )
 
     if str(manifest.get("status") or "") == HANDOFF_STATUS_EXPORTED or load_export_receipt(bundle_dir):
         # 已导出：仍要求 sha 匹配；直接返回既有回执（幂等）。
@@ -884,7 +939,11 @@ def export_handoff_bundle(
                     str(rep.get("evidence_location") or ""),
                     storage_root=center_root,
                 )
-                dest = folder_dir / serial / "aee_exp" / entry
+                dest = (
+                    folder_dir / serial / entry
+                    if platform == "unisoc"
+                    else folder_dir / serial / "aee_exp" / entry
+                )
                 action = _copy_representative_dir_safe(src, dest, export_root=root)
                 # 非 .DEC 一致性核对（复制后）
                 src_inv = _inventory_non_dec_files(src)
@@ -895,22 +954,33 @@ def export_handoff_bundle(
                         "handoff_export_integrity_failed",
                         f"post-copy non-.DEC inventory mismatch for {serial}/{entry}",
                     )
-                # 过渡期补解（仅缺失时）
-                if tool_path is None and _find_dec_exp_main(dest) is None and _EXTRACT_HOOK is None:
-                    tool_path = resolve_aee_extract_tool()
-                exp_main = ensure_dec_for_entry(
-                    dest,
-                    wait_for_lock=wait_for_dec_lock,
-                    aee_extract_tool=tool_path,
-                )
-                copy_actions.append(
-                    {
-                        "serial": serial,
-                        "entry": entry,
-                        "action": action,
-                        "dec_exp_main": str(exp_main),
-                    }
-                )
+                if platform == "unisoc":
+                    # UNISOC Yloginfo 布局无 .dbg/.DEC，绝不调用 aee_extract
+                    copy_actions.append(
+                        {
+                            "serial": serial,
+                            "entry": entry,
+                            "action": action,
+                            "dec_exp_main": None,
+                        }
+                    )
+                else:
+                    # MTK 过渡期补解（仅缺失时）
+                    if tool_path is None and _find_dec_exp_main(dest) is None and _EXTRACT_HOOK is None:
+                        tool_path = resolve_aee_extract_tool()
+                    exp_main = ensure_dec_for_entry(
+                        dest,
+                        wait_for_lock=wait_for_dec_lock,
+                        aee_extract_tool=tool_path,
+                    )
+                    copy_actions.append(
+                        {
+                            "serial": serial,
+                            "entry": entry,
+                            "action": action,
+                            "dec_exp_main": str(exp_main),
+                        }
+                    )
 
             prepared.append(
                 {
@@ -933,6 +1003,7 @@ def export_handoff_bundle(
                 vendor_prefix=vprefix,
                 export_root=root,
                 ts_compact=ts_compact,
+                platform=platform,
             )
             build_results.append(
                 {

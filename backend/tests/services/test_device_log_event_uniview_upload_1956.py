@@ -45,12 +45,17 @@ def test_all_ingest_sites_use_the_helper():
     """
     guard = (
         SourceGuard.of_module(agent_device_log_events)
-        .anchored("resolve_initial_upload_state(ev.event_type, ev.state)")
+        .anchored("resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload)")
     )
     # 创建两处：直接以归一值构造模型
-    guard.assert_count("state=resolve_initial_upload_state(ev.event_type, ev.state)", 2)
+    guard.assert_count(
+        "state=resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload)",
+        2,
+    )
     # 更新一处：先归一为 target_state，再做迁移校验与赋值（#2025）
-    guard.assert_present("target_state = resolve_initial_upload_state(ev.event_type, ev.state)")
+    guard.assert_present(
+        "target_state = resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload)"
+    )
     guard.assert_present("row.state = target_state")
     # 任何形态的裸赋值都不得回潮
     guard.assert_absent("state=ev.state", why="#2025 绕开归一的裸赋值不得回潮")

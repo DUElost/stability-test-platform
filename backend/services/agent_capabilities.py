@@ -34,12 +34,23 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.agent.contracts.capabilities import SCAN_ROUND_V1, normalize_capabilities
+from backend.agent.contracts.capabilities import (
+    SCAN_ROUND_V1,
+    UNISOC_DEDUP_FIRST_V1,
+    normalize_capabilities,
+)
 from backend.models.host import Host
 from backend.services.plan_run_scan_scope import (
     iter_plan_run_scan_hosts,
     load_expected_scan_platforms,
 )
+
+
+def required_capability_for_platform(platform: str) -> str:
+    """按分区平台返回准入与影子下发所需的心跳能力标签（ADR-0062 阶段 C）。"""
+    if str(platform or "").strip().lower() == "unisoc":
+        return UNISOC_DEDUP_FIRST_V1
+    return SCAN_ROUND_V1
 
 REASON_HOST_MISSING = "host_missing"
 REASON_HOST_OFFLINE = "host_offline"
@@ -186,7 +197,7 @@ def partition_capability_evidence(
     plan_run_id: int,
     platform: str,
     now: datetime | None = None,
-    required: str = SCAN_ROUND_V1,
+    required: str | None = None,
 ) -> PartitionCapabilityEvidence:
     """Return capability evidence for every expected host of this partition.
 
@@ -196,6 +207,7 @@ def partition_capability_evidence(
     are reported unverified (fail closed) rather than silently dropped.
     """
     now = now or datetime.now(timezone.utc)
+    effective_required = required if required is not None else required_capability_for_platform(platform)
     scope = {
         host_id: (status, retired)
         for host_id, status, retired in iter_plan_run_scan_hosts(db, plan_run_id)
@@ -224,7 +236,7 @@ def partition_capability_evidence(
             ))
             continue
         evidence.append(evaluate_host_capability(
-            host, now=now, required=required,
+            host, now=now, required=effective_required,
             retired=retired or host.retired_at is not None,
         ))
     return PartitionCapabilityEvidence(

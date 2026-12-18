@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 
 from backend.agent.contracts.aee_event_dirs import event_dir_basename_from_path
 from backend.core.dedup_platform import scan_artifact_uri_platform
-from backend.core.dedup_platform import DEDUP_PLATFORM_MTK
 from backend.models.plan_run_artifact import PlanRunArtifact
 from backend.services import issue_fact_store as facts
 from backend.services import partition_mode_admission
@@ -240,30 +239,28 @@ def run_extract_sync(plan_run_id: int) -> int:
         # ADR-0062 D3 第 1 条 / D14 第 1 条（#4043）：下面的平台范围就是 extract 的分流点
         # （先去重分区不提取，只由 D9 交付物出口交付），所以模式必须先于它独立提交，
         # 并且本函数必须**消费**那个结论。自动 extract_task 与手动 extract 路由共用本函数。
-        extract_action = partition_mode_admission.partition_action_at_entry(
+        extract_actions = partition_mode_admission.partition_actions_at_entry(
             plan_run_id, entrypoint=partition_mode_admission.ENTRY_EXTRACT,
         )
         recorded_modes = facts.list_partition_modes(db, plan_run_id=plan_run_id)
-        if extract_action.held:
-            # 规划裁决第 2 项：Owner 点名的候选在等能力证据、模式还没定时，不能按
-            # 「无记录=现行」把 MTK 事件提取进 jira/（那是旧链交付出口）。这里**不看**
-            # recorded_modes 是否为空：只要本分区处于等待态就把它排除，其余现行分区照常提取；
-            # 只剩候选自己时返回 -4（路由映射 409）。
+        held_platforms = {plat for plat, act in extract_actions.items() if act.held}
+        if held_platforms:
             others = [
                 row["platform"] for row in partition_rows(db, plan_run_id)
-                if row["platform"] != DEDUP_PLATFORM_MTK
+                if row["platform"] not in held_platforms
+                and row["mode"] == facts.PARTITION_MODE_CURRENT
             ]
             if not others:
                 logger.info(
-                    "dedup_extract_hold_candidate plan_run=%d reason=%s",
-                    plan_run_id, extract_action.reason,
+                    "dedup_extract_hold_candidate plan_run=%d held_platforms=%s",
+                    plan_run_id, ",".join(sorted(held_platforms)),
                 )
                 return -4
             extract_platforms = others
             logger.warning(
-                "dedup_extract_skip_candidate_partition plan_run=%d platform=%s reason=%s "
+                "dedup_extract_skip_candidate_partition plan_run=%d held_platforms=%s "
                 "extract_platforms=%s",
-                plan_run_id, DEDUP_PLATFORM_MTK, extract_action.reason, ",".join(others),
+                plan_run_id, ",".join(sorted(held_platforms)), ",".join(others),
             )
         elif not recorded_modes:
             # 没有模式记录的存量运行：不加平台过滤，行为与改动前逐字一致

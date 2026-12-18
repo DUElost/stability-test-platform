@@ -423,7 +423,7 @@ def request_compat_rerun_supply(
         event_dir = Path(dle.local_path or "").name
         try:
             collection_folder, event_dir = collection_folder_from_event_path(
-                dle.local_path or "", serial=dle.serial,
+                dle.local_path or "", serial=dle.serial, platform=dle.platform,
             )
             candidate_subdir = Path(dle.local_path).parts[-2]
             if candidate_subdir in ("aee_exp", "vendor_aee_exp"):

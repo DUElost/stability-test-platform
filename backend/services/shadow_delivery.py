@@ -37,6 +37,7 @@ from backend.services import issue_fact_store as facts
 logger = logging.getLogger(__name__)
 
 PLATFORM_MTK = "mtk"
+SUPPORTED_PLATFORMS = frozenset({"mtk", "unisoc"})
 _TERMINAL_MERGE_STATUSES = frozenset({"OK", "NO_INPUT", "FAILED_FINAL"})
 _FAILED_MERGE_STATUSES = frozenset({"FAILED", "FAILED_FINAL"})
 _BASIS_ROUND_KINDS = frozenset({
@@ -256,7 +257,7 @@ def build_delivery_snapshot(
     DEDUP_FIRST 分区使用真实发布台账。没有模式记录的存量分区按 CURRENT
     解释。调用方必须已持有 PlanRun 行锁（facts.list_scan_rounds 会锁轮次行）。
     """
-    if platform.lower() != PLATFORM_MTK:
+    if platform.lower() not in SUPPORTED_PLATFORMS:
         return None
     partition = facts.get_partition_mode(db, plan_run_id=plan_run_id, platform=platform)
     mode = partition.mode if partition is not None else facts.PARTITION_MODE_CURRENT
@@ -526,7 +527,7 @@ def register_delivery_version(
     下次覆盖的孤儿文件，不会出现有登记、无文件或哈希不一致。调用方负责
     提交事务；本函数已持有 PlanRun 行锁，登记与其他写入串行。
     """
-    if platform.lower() != PLATFORM_MTK:
+    if platform.lower() not in SUPPORTED_PLATFORMS:
         return None
     if not get_scheduler_settings().stp_scan_round_shadow_enabled:
         return None
@@ -587,7 +588,7 @@ def try_register_delivery_version(
 
     registered_at 由 register_delivery_version 现算，不使用 sweep 的起点时间。
     """
-    if platform.lower() != PLATFORM_MTK:
+    if platform.lower() not in SUPPORTED_PLATFORMS:
         return None
     if not get_scheduler_settings().stp_scan_round_shadow_enabled:
         return None

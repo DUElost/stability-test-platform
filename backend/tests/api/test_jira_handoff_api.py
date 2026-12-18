@@ -66,8 +66,8 @@ def test_jira_handoff_api_end_to_end_and_error_codes(tmp_path: Path, monkeypatch
 
     client = TestClient(_build_app(db, authed=True))
 
-    # 1) platform 非字面 "mtk"（含 "unisoc" 与 "MTK "）→ 400
-    for bad_plat in ("unisoc", "MTK ", "MTK"):
+    # 1) platform 非白名单字面（仅允许 'mtk' / 'unisoc'）→ 400
+    for bad_plat in ("qcom", "MTK ", "MTK", "UNISOC"):
         r_bad_plat = client.post(
             "/api/v1/jira/handoff/preflight",
             json={"plan_run_ids": [201], "platform": bad_plat},
@@ -308,13 +308,13 @@ def test_jira_handoff_api_root_plan_run_id_validation_and_tree_expansion(
         == 422
     )
 
-    # 2) root_plan_run_id + 非字面 'mtk'（如 'unisoc'）仍被 400 硬拦截，无绕过
-    r_unisoc = client.post(
+    # 2) root_plan_run_id + 非白名单平台（如 'qcom' / 'UNISOC'）仍被 400 硬拦截，无绕过
+    r_bad_platform = client.post(
         "/api/v1/jira/handoff/preflight",
-        json={"root_plan_run_id": 301, "platform": "unisoc"},
+        json={"root_plan_run_id": 301, "platform": "qcom"},
     )
-    assert r_unisoc.status_code == 400
-    assert r_unisoc.json()["detail"]["code"] == "handoff_unsupported_platform"
+    assert r_bad_platform.status_code == 400
+    assert r_bad_platform.json()["detail"]["code"] == "handoff_unsupported_platform"
 
     # 3) 不存在的 root_plan_run_id → 404；展开超过 20 节点 → 400 handoff_too_many_runs
     r_404 = client.post(

@@ -299,7 +299,7 @@ def test_another_platforms_round_does_not_admit_unobserved_mtk_terminal(shadow_e
     with factory() as db:
         db.get(shadow.PlanRun, run_id).status = "SUCCESS"
         facts.record_scan_round(
-            db, plan_run_id=run_id, platform="unisoc", round_no=1,
+            db, plan_run_id=run_id, platform="qcom", round_no=1,
             kind=facts.SCAN_ROUND_KIND_PERIODIC, expected_set=[],
             input_cutoff_at=datetime.now(timezone.utc) + timedelta(hours=2),
         )
