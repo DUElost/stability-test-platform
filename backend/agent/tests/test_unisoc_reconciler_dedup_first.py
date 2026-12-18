@@ -222,8 +222,8 @@ def test_scenario_16_baseline_freeze_immune_to_1970_clock_and_incremental_pull(t
     assert occ_dir.name == "ANR.103000005-1970-01-01-000500"
     assert (occ_dir / "002-1970-01-01_00-05-00.tar.gz").is_file()
     assert not (occ_dir / "001-1970-01-01_00-01-00.tar.gz").exists()
-    assert "com.new" in (occ_dir / "unievent_info").read_text(encoding="utf-8")
-    assert "com.old" not in (occ_dir / "unievent_info").read_text(encoding="utf-8")
+    info_lines = (occ_dir / "unievent_info").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["proc"] for line in info_lines[2:]] == ["com.new"]
     assert created["occurrence_key"] and len(created["occurrence_key"]) == 64
 
     meta = json.loads((occ_dir / UNISOC_EVENT_META_FILENAME).read_text(encoding="utf-8"))
