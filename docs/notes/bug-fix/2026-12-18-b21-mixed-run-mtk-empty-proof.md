@@ -15,7 +15,7 @@ Refs: #4529, ADR-0062 v2.2
 
 ## Verification
 
-- 现场在 `172-21-15-66` 真机混部 `#2337`（MTK `2679` 零故障 + 展锐 `3072` 2 条 `JE.103000004`）复现 `scan_runner_empty_result_unproven evidence=events_present`；
+- 现场在金丝雀主机（`172.21.x.x`）真机混部 `#2337`（MTK `2679` 零故障 + 展锐 `3072` 2 条 `JE.103000004`）复现 `scan_runner_empty_result_unproven evidence=events_present`；
 - 新增回归测试 `test_mtk_scan_runner_ignores_unisoc_events_for_empty_proof` 并运行 `test_b8_g3_round_scan.py`、`test_unisoc_offline_scan_dedup_first.py`、`ruff`、`compileall`、`check_governance_surface.py --base origin/main` 及仓库级静态守卫。
 
 ## Revisit

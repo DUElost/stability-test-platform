@@ -415,8 +415,8 @@ def test_mtk_scan_runner_ignores_unisoc_events_for_empty_proof(monkeypatch):
         scan_runner_mod,
         "load_scan_events",
         lambda host_id, plan_run_id: [
-            {"id": "dle-u1", "platform": "unisoc", "serial": "0008NX26C3000254"},
-            {"id": "dle-u2", "platform": "UNISOC", "serial": "0008NX26C3000254"},
+            {"id": "dle-u1", "platform": "unisoc", "serial": "UNISOC_SN_1"},
+            {"id": "dle-u2", "platform": "UNISOC", "serial": "UNISOC_SN_1"},
         ],
     )
     captured: dict = {}
@@ -438,11 +438,11 @@ def test_mtk_scan_runner_ignores_unisoc_events_for_empty_proof(monkeypatch):
 
     runner.run_scan_and_upload(
         2337,
-        "172-21-15-66",
+        "host-mixed-1",
         is_final=True,
-        device_serials=("ABBQNX6B27000081",),
+        device_serials=("MTK_SN_1",),
         fact_round_id=2296,
     )
     assert captured["empty_result_proof_blocked"] is None
     assert runner._scan_events == []
-    assert registered == [(2337, "172-21-15-66", 2296)]
+    assert registered == [(2337, "host-mixed-1", 2296)]
