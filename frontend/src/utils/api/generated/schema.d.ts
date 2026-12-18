@@ -9196,6 +9196,8 @@ export interface components {
              * @default
              */
             product: string;
+            /** Suggested Target Folder Name */
+            suggested_target_folder_name?: string | null;
             /** Unique Events */
             unique_events: number;
         };
@@ -9210,6 +9212,8 @@ export interface components {
              * @default
              */
             product: string;
+            /** Suggested Target Folder Name */
+            suggested_target_folder_name?: string | null;
             /** Unique Event Count */
             unique_event_count: number;
         };
@@ -9233,7 +9237,7 @@ export interface components {
             plan_run_ids?: number[] | null;
             /**
              * Platform
-             * @description 一期仅支持字面 'mtk'；非字面 'mtk' 返回 400
+             * @description 支持字面 'mtk' 或 'unisoc'；其他值返回 400
              * @default mtk
              */
             platform: string;
@@ -9462,7 +9466,7 @@ export interface components {
             plan_run_ids?: number[] | null;
             /**
              * Platform
-             * @description 一期仅支持字面 'mtk'；非字面 'mtk' 返回 400
+             * @description 支持字面 'mtk' 或 'unisoc'；其他值返回 400
              * @default mtk
              */
             platform: string;

@@ -13,6 +13,7 @@ vi.mock('@/utils/api', () => ({
       createBundle: vi.fn(),
       listBundles: vi.fn(),
       getBundle: vi.fn(),
+      exportBundle: vi.fn(),
       downloadArtifact: vi.fn(),
       artifactDownloadUrl: vi.fn(),
     },
@@ -335,15 +336,111 @@ describe('HandoffWorkbench', () => {
     );
   });
 
-  it('W3-U3: 切换至展锐（UNISOC）显式展示 #4299 平台指引且绝不调用 MTK 预检/导出端点', () => {
+  it('B21-U5: 切换至展锐（UNISOC）走统一双平台预检/生成并支持 B 段 15.4 一键导出弹窗', async () => {
+    (api.jiraHandoff.preflight as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makePreflight({
+        platform: 'unisoc',
+        gates: {
+          coverage_complete: true,
+          identity_degraded: false,
+          blocking_issues: [],
+          warnings: [],
+        },
+        unbound_rows: [],
+        builds: [
+          {
+            build: 'MLY-LX2-16-261126V361',
+            product: 'MLY-LX2',
+            device_count: 1,
+            unique_event_count: 3,
+            suggested_target_folder_name: 'MLY-LX2-16-261126V361_1218_MonkeyYloginfo',
+          },
+        ],
+      }),
+    );
+    (api.jiraHandoff.createBundle as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makeBundle({
+        handoff_id: 'hf_unisoc_1',
+        platform: 'unisoc',
+        builds: [
+          {
+            ...makeBundle().builds[0],
+            build: 'MLY-LX2-16-261126V361',
+            build_slug: 'MLY-LX2-16-261126V361_aabbccdd',
+            product: 'MLY-LX2',
+            suggested_target_folder_name: 'MLY-LX2-16-261126V361_1218_MonkeyYloginfo',
+          },
+        ],
+      }),
+    );
+    (api.jiraHandoff.exportBundle as ReturnType<typeof vi.fn>).mockResolvedValue({
+      schema: 'stp.jira_handoff_export_receipt',
+      schema_version: '1.0',
+      handoff_id: 'hf_unisoc_1',
+      status: 'EXPORTED',
+      exported_at: '2026-12-18T04:00:00Z',
+      exported_by: 'tester',
+      manifest_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      export_root: '/mnt/jxtinno-sonic',
+      vendor_path_prefix: '/home/jxtinno/sonic_tinno',
+      builds: [
+        {
+          build: 'MLY-LX2-16-261126V361',
+          target_folder_name: 'MLY-LX2-16-261126V361_1218_MonkeyYloginfo',
+          merge_strategy: 'merge_existing',
+          representatives: [],
+          final_xls: { filename: 'Result_None_None_MonkeyAEE_SPRD_20261218_040000.xls' },
+          verified_path_count: 1,
+        },
+      ],
+    });
+
     render(<HandoffWorkbench initialPlanRunIds={[1594]} />, { wrapper });
     fireEvent.click(screen.getByTestId('handoff-platform-unisoc'));
+    fireEvent.click(screen.getByTestId('handoff-preflight-btn'));
+    await screen.findByTestId('handoff-coverage-gate');
 
-    expect(screen.getByTestId('handoff-unisoc-guidance')).toHaveTextContent('#4299');
-    expect(screen.getByTestId('handoff-unisoc-guidance')).toHaveTextContent('unisoc-stability-result-collect');
-    expect(screen.queryByTestId('handoff-preflight-btn')).not.toBeInTheDocument();
-    expect(api.jiraHandoff.preflight).not.toHaveBeenCalled();
-    expect(api.jiraHandoff.createBundle).not.toHaveBeenCalled();
+    expect(api.jiraHandoff.preflight).toHaveBeenCalledWith({
+      plan_run_ids: [1594],
+      platform: 'unisoc',
+      snapshot_cutoff: null,
+    });
+
+    fireEvent.click(screen.getByTestId('handoff-generate-btn'));
+    await screen.findByTestId('handoff-status-pending-export');
+
+    // 打开 B 段 15.4 导出弹窗，验证自动预填建议目录名，切换 merge_existing 并提交
+    fireEvent.click(screen.getByTestId('handoff-open-export-modal'));
+    await screen.findByTestId('handoff-export-modal');
+    const folderInput = screen.getByTestId(
+      'handoff-export-folder-MLY-LX2-16-261126V361_aabbccdd',
+    );
+    expect(folderInput).toHaveValue('MLY-LX2-16-261126V361_1218_MonkeyYloginfo');
+
+    const strategySelect = screen.getByTestId(
+      'handoff-export-strategy-MLY-LX2-16-261126V361_aabbccdd',
+    );
+    fireEvent.change(strategySelect, { target: { value: 'merge_existing' } });
+    fireEvent.click(screen.getByTestId('handoff-export-confirm-btn'));
+
+    await waitFor(() =>
+      expect(api.jiraHandoff.exportBundle).toHaveBeenCalledWith('hf_unisoc_1', {
+        manifest_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        builds: [
+          {
+            build: 'MLY-LX2-16-261126V361',
+            target_folder_name: 'MLY-LX2-16-261126V361_1218_MonkeyYloginfo',
+            merge_strategy: 'merge_existing',
+          },
+        ],
+      }),
+    );
+
+    expect(await screen.findByTestId('handoff-status-exported')).toBeInTheDocument();
+    expect(screen.getByTestId('handoff-export-receipt')).toHaveTextContent(
+      'Result_None_None_MonkeyAEE_SPRD_20261218_040000.xls',
+    );
+    expect(screen.queryByTestId('handoff-open-export-modal')).toBeNull();
   });
 
   it('显式勾选允许运行中快照时传递 allow_periodic_snapshot=true 并展示 PERIODIC 徽标', async () => {

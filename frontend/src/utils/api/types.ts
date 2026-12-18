@@ -1012,8 +1012,8 @@ export interface HandoffPreflightIn {
   plan_run_ids?: number[];
   /** B20 W3-U3：按根专项任务自动展开全树拓扑序 `plan_run_ids`（与 `plan_run_ids` 二选一）。 */
   root_plan_run_id?: number;
-  /** 一期仅字面 `mtk`；非字面由后端 400。 */
-  platform?: string;
+  /** 支持字面 `mtk` 或 `unisoc`；非白名单值由后端 400。 */
+  platform?: 'mtk' | 'unisoc' | string;
   /** ISO-8601；缺省由后端取当前 UTC。 */
   snapshot_cutoff?: string | null;
   /** 可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次（默认 false 仍锁终态）。 */
@@ -1070,6 +1070,7 @@ export interface HandoffBuildPreviewOut {
   product: string;
   device_count: number;
   unique_event_count: number;
+  suggested_target_folder_name?: string | null;
 }
 
 export interface HandoffGatesOut {
@@ -1135,6 +1136,7 @@ export interface HandoffBuildBundleOut {
   build: string;
   build_slug: string;
   product: string;
+  suggested_target_folder_name?: string | null;
   device_count: number;
   unique_events: number;
   issue_count: number;
@@ -1186,6 +1188,49 @@ export interface HandoffBundleOut {
   unbound_rows: Record<string, unknown>[];
   builds: HandoffBuildBundleOut[];
   manifest_sha256: string;
+}
+
+export type HandoffExportMergeStrategy = 'create_new' | 'merge_existing';
+
+export interface HandoffExportBuildTargetIn {
+  build: string;
+  target_folder_name: string;
+  merge_strategy: HandoffExportMergeStrategy;
+}
+
+/** `POST /jira/handoff/bundles/{handoff_id}/export` 请求体（B 段 15.4 受控导出）。 */
+export interface HandoffExportIn {
+  manifest_sha256: string;
+  builds: HandoffExportBuildTargetIn[];
+}
+
+export interface HandoffExportBuildResultOut {
+  build: string;
+  target_folder_name: string;
+  merge_strategy: string;
+  representatives: Record<string, unknown>[];
+  final_xls: {
+    filename?: string;
+    sha256?: string;
+    size_bytes?: number;
+    backups?: Record<string, string>[];
+    [key: string]: unknown;
+  };
+  verified_path_count: number;
+}
+
+/** `POST /jira/handoff/bundles/{handoff_id}/export` 响应（导出回执）。 */
+export interface HandoffExportOut {
+  schema: string;
+  schema_version: string;
+  handoff_id: string;
+  status: HandoffBundleStatus;
+  exported_at: string;
+  exported_by: string;
+  manifest_sha256: string;
+  export_root: string;
+  vendor_path_prefix: string;
+  builds: HandoffExportBuildResultOut[];
 }
 
 export interface PipelineTemplatePlanDefaults {

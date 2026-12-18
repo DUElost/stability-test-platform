@@ -9993,6 +9993,17 @@
             "title": "Product",
             "type": "string"
           },
+          "suggested_target_folder_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Target Folder Name"
+          },
           "unique_events": {
             "title": "Unique Events",
             "type": "integer"
@@ -10030,6 +10041,17 @@
             "default": "",
             "title": "Product",
             "type": "string"
+          },
+          "suggested_target_folder_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Target Folder Name"
           },
           "unique_event_count": {
             "title": "Unique Event Count",
@@ -10087,7 +10109,7 @@
           },
           "platform": {
             "default": "mtk",
-            "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
+            "description": "支持字面 'mtk' 或 'unisoc'；其他值返回 400",
             "title": "Platform",
             "type": "string"
           },
@@ -10681,7 +10703,7 @@
           },
           "platform": {
             "default": "mtk",
-            "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
+            "description": "支持字面 'mtk' 或 'unisoc'；其他值返回 400",
             "title": "Platform",
             "type": "string"
           },
