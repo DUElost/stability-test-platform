@@ -58,7 +58,7 @@ from backend.services.plan_run_scan_scope import (
     load_plan_run_scan_host_ids,
 )
 
-SUPPORTED_HANDOFF_PLATFORMS = frozenset({"mtk"})
+SUPPORTED_HANDOFF_PLATFORMS = frozenset({"mtk", "unisoc"})
 HANDOFF_STATUS_PENDING_EXPORT = "PENDING_EXPORT"
 
 # 15 列厂商提单表头（逐字对齐 .claude/skills/monkey-aee-dedup-handoff/SKILL.md；
@@ -101,7 +101,7 @@ ORG_COLUMNS: tuple[str, ...] = (
 )
 
 # 读入 Agent 上送 *_org.xls 时必须存在的表头列（大小写不敏感、去首尾空白）。
-_REQUIRED_ORG_COLUMNS = frozenset(
+_REQUIRED_ORG_BASE_COLUMNS = frozenset(
     {
         "id",
         "path",
@@ -114,8 +114,19 @@ _REQUIRED_ORG_COLUMNS = frozenset(
         "detail",
         "causedby",
         "count",
-        "deviceid",
     }
+)
+_REQUIRED_ORG_COLUMNS = _REQUIRED_ORG_BASE_COLUMNS | frozenset({"deviceid"})
+_DETAIL_DEVICE_ID_RE = re.compile(r"(?im)^\s*Device_id\s*:\s*([^\s\r\n]+)")
+_UNISOC_TS_DIR_RE = re.compile(r"^.+[._-]\d{4}-\d{2}-\d{2}-\d{6}(?:_s\d+)?$")
+_SUGGEST_FOLDER_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SPECIALTY_FOLDER_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("powercycle", "power_cycle", "power-cycle", "开关机"), "PowerCycle"),
+    (("sleep", "休眠", "唤醒"), "Sleep"),
+    (("mtbf",), "MTBF"),
+    (("gpu",), "GPU"),
+    (("ddr", "aging"), "DDR"),
+    (("standby", "待机"), "Standby"),
 )
 
 _DEDUP_FIRST_COVERED_STATES = frozenset({"RECEIVED", "EMPTY"})
@@ -294,7 +305,70 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
             for part in reversed(parts):
                 if "db." in part and not part.endswith(".DEC") and not part.endswith(".dbg"):
                     return clean_device_id, part.strip()
+        # UNISOC 路径形态（无 aee_exp / .DEC）：
+        # 1) 不可变时间戳事件目录：.../{serial}/{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}][/...]
+        for idx in range(len(parts) - 1, 0, -1):
+            candidate = parts[idx].strip()
+            if _UNISOC_TS_DIR_RE.match(candidate) and not candidate.endswith("_temp"):
+                path_serial = parts[idx - 1].strip()
+                serial = (clean_device_id or path_serial).strip()
+                if serial:
+                    return serial, candidate
+        # 2) 已知串号定位紧随事件目录（兼容无时间戳后缀的存量展锐目录如 Reboot.103000002）
+        if clean_device_id:
+            for idx, part in enumerate(parts):
+                if part == clean_device_id and idx + 1 < len(parts):
+                    entry = parts[idx + 1].strip()
+                    if (
+                        entry
+                        and entry not in ("aee_exp", "vendor_aee_exp")
+                        and not entry.endswith("_temp")
+                    ):
+                        return clean_device_id, entry
     return clean_device_id, ""
+
+
+def suggest_target_folder_name(
+    *,
+    platform: str,
+    build: str,
+    product: str = "",
+    plan_names: Sequence[str] = (),
+    reference_dt: Optional[datetime] = None,
+) -> str:
+    """按现场 15.4 命名惯例生成建议目标目录名（仅作前端弹窗预填提示，仍需人工确认）。
+
+    格式：``{prefix}_{MMDD}_{Specialty}{AEEinfo|Yloginfo}``，如
+    ``X6851-OP_16.3.0.170_172825_SU_1216_PowerCycleAEEinfo`` 或
+    ``MLY-LX2_16_261126V361_1218_MonkeyYloginfo``。
+    """
+    norm_platform = str(platform or "mtk").strip().lower()
+    suffix_kind = "Yloginfo" if norm_platform == "unisoc" else "AEEinfo"
+    joined_plans = " ".join(str(name or "") for name in plan_names).lower()
+    specialty = "Monkey"
+    for keywords, label in _SPECIALTY_FOLDER_RULES:
+        if any(kw in joined_plans for kw in keywords):
+            specialty = label
+            break
+
+    ref_utc = ensure_utc(reference_dt) or datetime.now(timezone.utc)
+    mmdd = ref_utc.astimezone(_SHANGHAI).strftime("%m%d")
+
+    clean_build = str(build or "").strip()
+    clean_product = str(product or "").strip()
+    if clean_product and clean_build and not clean_build.lower().startswith(clean_product.lower()):
+        raw_prefix = f"{clean_product}_{clean_build}"
+    else:
+        raw_prefix = clean_build or clean_product or "STP"
+
+    safe_prefix = _SUGGEST_FOLDER_UNSAFE_RE.sub("_", raw_prefix)
+    safe_prefix = re.sub(r"_+", "_", safe_prefix).strip("._-") or "STP"
+    tail = f"_{mmdd}_{specialty}{suffix_kind}"
+    max_prefix_len = max(1, 128 - len(tail))
+    safe_prefix = safe_prefix[:max_prefix_len].rstrip("._-") or "STP"
+    if not safe_prefix[0].isalnum():
+        safe_prefix = "S" + safe_prefix[: max(0, max_prefix_len - 1)]
+    return f"{safe_prefix}{tail}"
 
 
 def _dle_entry_name(dle: DeviceLogEvent) -> str:
@@ -909,8 +983,9 @@ def _load_run_coverage(
     )
 
 
-def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
+def _read_org_xls_rows(report_path: Path, *, platform: str = "mtk") -> list[dict[str, str]]:
     """严格读取单份 ``*_org.xls`` 的 ``aeeexp`` 工作表（空表也必须校验表头与必需列）。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     book = xlrd.open_workbook(str(report_path), on_demand=True)
     try:
         if "aeeexp" not in book.sheet_names():
@@ -920,7 +995,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
             raise ValueError(f"empty 'aeeexp' sheet (missing header row) in {report_path.name}")
         headers = [str(v).strip() for v in sheet.row_values(0)]
         col_map = {h.lower(): idx for idx, h in enumerate(headers) if h}
-        missing_cols = sorted(_REQUIRED_ORG_COLUMNS - set(col_map))
+        if norm_platform == "unisoc":
+            missing_cols = sorted(_REQUIRED_ORG_BASE_COLUMNS - set(col_map))
+            if "deviceid" not in col_map and "devicecount" not in col_map:
+                missing_cols.append("deviceid|devicecount")
+        else:
+            missing_cols = sorted(_REQUIRED_ORG_COLUMNS - set(col_map))
         if missing_cols:
             raise ValueError(
                 f"missing required columns in {report_path.name}: {', '.join(missing_cols)}"
@@ -942,6 +1022,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
         for r_idx in range(1, sheet.nrows):
             vals = sheet.row_values(r_idx)
+            detail_text = _cell(vals, "Detail")
+            device_id_val = _cell(vals, "DeviceId")
+            if not device_id_val and norm_platform == "unisoc":
+                m = _DETAIL_DEVICE_ID_RE.search(detail_text)
+                if m:
+                    device_id_val = normalize_device_id(m.group(1)) or ""
             rows.append(
                 {
                     "Id": _cell(vals, "Id"),
@@ -952,12 +1038,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
                     "ExpType": _cell(vals, "ExpType"),
                     "CurProcess": _cell(vals, "CurProcess"),
                     "Package": _cell(vals, "Package"),
-                    "Detail": _cell(vals, "Detail"),
+                    "Detail": detail_text,
                     "CausedBy": _cell(vals, "CausedBy"),
                     "extraTag": _cell(vals, "extraTag"),
                     "Count": _cell(vals, "Count") or "1",
                     "Activity": _cell(vals, "Activity"),
-                    "DeviceId": _cell(vals, "DeviceId"),
+                    "DeviceId": device_id_val,
                     "Rom_Ram": _cell(vals, "Rom_Ram"),
                 }
             )
@@ -1154,7 +1240,7 @@ def collect_handoff_identity(
                 continue
 
             try:
-                org_rows = _read_org_xls_rows(validated_report)
+                org_rows = _read_org_xls_rows(validated_report, platform=platform)
             except (OSError, ValueError, KeyError, TypeError, IndexError, xlrd.XLRDError) as exc:
                 invalid_hosts.add(rep.host_id)
                 blocking_issues.append(
@@ -1599,4 +1685,5 @@ __all__ = [
     "neutralize_spreadsheet_cell_text",
     "parse_exp_time_utc",
     "safe_xls_cell",
+    "suggest_target_folder_name",
 ]

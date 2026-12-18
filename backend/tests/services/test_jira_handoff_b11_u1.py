@@ -1248,16 +1248,17 @@ def test_b11_u1_10_and_12_15col_pending_export_formula_neutralization_and_zero_a
     assert rwb.sheet_by_name("未绑定与口径说明").nrows == 2
 
 
-# ── 反例 11：平台字面契约（非字面 "mtk" 一律 400）──────────────────────────────
+# ── 反例 11：平台字面契约（非字面 "mtk"/"unisoc" 一律 400）───────────────────
 
 
-@pytest.mark.parametrize("bad_platform", ["unisoc", "MTK", "MTK ", " mtk", "", "qcom"])
+@pytest.mark.parametrize("bad_platform", ["UNISOC", "MTK", "MTK ", " mtk", " unisoc", "", "qcom"])
 def test_b11_u1_11_platform_literal_mtk_contract(bad_platform):
     with pytest.raises(JiraHandoffError) as exc_info:
         validate_platform(bad_platform)
     assert exc_info.value.status_code == 400
     assert exc_info.value.code == "handoff_unsupported_platform"
     assert validate_platform("mtk") == "mtk"
+    assert validate_platform("unisoc") == "unisoc"
 
 
 # ── 反例 13：受控根祖先 symlink、bundle 越根/非普通文件及输入分片归档根校验 ────

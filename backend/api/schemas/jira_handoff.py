@@ -22,7 +22,10 @@ class HandoffPreflightIn(BaseModel):
         ge=1,
         description="B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）",
     )
-    platform: str = Field(default="mtk", description="一期仅支持字面 'mtk'；非字面 'mtk' 返回 400")
+    platform: str = Field(
+        default="mtk",
+        description="支持字面 'mtk' 或 'unisoc'；其他值返回 400",
+    )
     snapshot_cutoff: Optional[datetime] = Field(
         default=None,
         description="冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）",
@@ -98,6 +101,7 @@ class HandoffBuildPreviewOut(BaseModel):
     product: str = ""
     device_count: int
     unique_event_count: int
+    suggested_target_folder_name: Optional[str] = None
 
 
 class HandoffGatesOut(BaseModel):
@@ -162,6 +166,7 @@ class HandoffBuildBundleOut(BaseModel):
     build: str
     build_slug: str
     product: str = ""
+    suggested_target_folder_name: Optional[str] = None
     device_count: int
     unique_events: int
     issue_count: int
