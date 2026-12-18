@@ -11,7 +11,7 @@ from .config import get_run_log_dir
 from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
 from .pipeline_runner import execute_pipeline_run
-from .usb_net_manager import UsbNetLedger
+from .usb_net_manager import UsbNetLedger, confirm_usbnet_session_settled
 from .watcher.enable import job_wants_watcher
 
 logger = logging.getLogger(__name__)
@@ -539,12 +539,25 @@ def run_task_wrapper(
             usbnet_disarm = (complete_payload.get("disarm_results") or {}).get("usb_net")
             if (
                 isinstance(net_sess, dict)
+                and net_sess.get("source") != "manual"
                 and net_sess.get("session_id") is not None
                 and isinstance(usbnet_disarm, dict)
                 and usbnet_disarm.get("result") == "confirmed"
             ):
                 try:
-                    UsbNetLedger().remove_entry(int(net_sess["session_id"]))
+                    ledger = UsbNetLedger()
+                    sid = int(net_sess["session_id"])
+                    gen = net_sess.get("generation")
+                    if gen is not None:
+                        confirm_usbnet_session_settled(
+                            ledger,
+                            session_id=sid,
+                            generation=int(gen),
+                            serial=device_serial,
+                            require_local_confirmed=False,
+                        )
+                    else:
+                        ledger.remove_entry(sid)
                 except Exception:
                     logger.debug("usbnet_ledger_cleanup_after_complete_failed", exc_info=True)
             logger.info("run_complete", extra={"job_id": job_id, "status": result["status"]})

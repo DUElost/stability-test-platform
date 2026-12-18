@@ -101,6 +101,80 @@ def _is_transient_readback_failure(entry: dict) -> bool:
     )
 
 
+_USBNET_MANUAL_PRESERVE_BLOCK_SCRIPTS = frozenset({
+    "flash_firmware",
+    "flash_firmware_unisoc",
+    "flash_preflight",
+    "setup_network",
+    "connect_wifi",
+    "teardown_network",
+})
+
+
+def _step_script_name(step: Any) -> str:
+    if not isinstance(step, dict):
+        return ""
+    action = str(step.get("action") or "").strip()
+    if action.startswith("script:"):
+        return action.split(":", 1)[1].strip()
+    return str(step.get("script_name") or "").strip()
+
+
+def _should_preserve_manual_usbnet_on_init_check(engine: Any) -> tuple[bool, Any]:
+    """Return ``(True, session_id)`` when ``init`` return-check must preserve an active manual ``usb_net`` session.
+
+    Preserves ONLY in two ADR-0066 D3.4/D4.4 scenarios:
+    1. Compatible Plan explicitly reusing an ``ACTIVE`` manual ``usb_net`` session
+       (control plane delivered ``network_session`` with ``resource_type='usb_net'``,
+       ``source='manual'``, ``reused_manual=True``).
+    2. Non-network, non-flash Plan (``network_session is None`` and lifecycle has zero
+       flash/network steps) admitted on a device whose local ``UsbNetLedger`` holds
+       exclusively ``ACTIVE`` ``source='manual'`` entry(ies) with ``auto_heal_enabled=True``.
+
+    Never skips for ``source='job'`` sessions, flash plans, wifi/network plans without
+    ``reused_manual=True``, or any non-ACTIVE / non-manual ledger residue.
+    """
+    net_sess = getattr(engine, "_network_session", None)
+    if isinstance(net_sess, dict):
+        if (
+            net_sess.get("resource_type") == "usb_net"
+            and net_sess.get("source") == "manual"
+            and bool(net_sess.get("reused_manual"))
+        ):
+            return True, net_sess.get("session_id")
+        return False, None
+
+    lifecycle_steps = getattr(engine, "_current_lifecycle_steps", None)
+    if lifecycle_steps is None:
+        return False, None
+    for step in lifecycle_steps:
+        if isinstance(step, dict) and step.get("enabled") is False:
+            continue
+        name = _step_script_name(step)
+        if name in _USBNET_MANUAL_PRESERVE_BLOCK_SCRIPTS or name.startswith("flash_"):
+            return False, None
+
+    serial = getattr(engine, "_serial", "") or ""
+    if not serial:
+        return False, None
+    try:
+        ledger = UsbNetLedger()
+        if not ledger.path.exists():
+            return False, None
+        rows = ledger.get_by_serial(serial)
+    except Exception:
+        return False, None
+    if rows and all(
+        isinstance(r, dict)
+        and r.get("source") == "manual"
+        and r.get("status") == "ACTIVE"
+        and r.get("auto_heal_enabled") is True
+        for r in rows
+    ):
+        return True, rows[0].get("session_id")
+    return False, None
+
+
 def run_init_checks(engine: Any, result_type: Callable):
     for family, spec in ONBOARDED.items():
         if isinstance(spec, dict) and spec.get("init_check_enabled") is False:
@@ -114,6 +188,19 @@ def run_init_checks(engine: Any, result_type: Callable):
         trace_output = None
         engine._report_step_trace_mq(step_id, "init", "STARTED", "RUNNING")
         try:
+            if family == "usb_net":
+                preserve_manual, manual_sid = _should_preserve_manual_usbnet_on_init_check(engine)
+                if preserve_manual:
+                    success = True
+                    exit_code = 0
+                    skip_payload: dict[str, Any] = {
+                        "skipped": True,
+                        "reason": "preserve_manual_usb_net",
+                    }
+                    if manual_sid is not None:
+                        skip_payload["session_id"] = manual_sid
+                    trace_output = json.dumps(skip_payload)
+                    continue
             try:
                 entry = execute_registered(engine, family, "probe")
                 executions.append({"mode": "probe", "entry": dict(entry)})

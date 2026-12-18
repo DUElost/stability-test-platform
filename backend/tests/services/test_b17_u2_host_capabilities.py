@@ -650,10 +650,10 @@ def test_playbook_usbnet_residual_check_subprocess_all_branches(tmp_path: Path):
         conf_content='{"usbnet_enabled": false}\n',
         priv_script=disabled_priv,
         priv_run_dir_mode="valid_empty",
-        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n",
+        iptables_filter_stdout="-N STP_USBNET_IN_DIRECT\n",
         simulate_root=True,
     )
-    assert r_dis_ipt.returncode == 2 and "orphan_iptables:filter:STP_USBNET_IN_DIR" in r_dis_ipt.stdout
+    assert r_dis_ipt.returncode == 2 and "orphan_iptables:filter:STP_USBNET_IN_DIRECT" in r_dis_ipt.stdout
 
     # 7) PR 2 core: Authorized enabled host with warm empty br-stpusb-dir + dnsmasq + iptables -> IDLE (convergible!)
     enabled_idle_priv = (
@@ -675,12 +675,25 @@ def test_playbook_usbnet_residual_check_subprocess_all_branches(tmp_path: Path):
         ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,BROADCAST,MULTICAST,UP> state DOWN\n",
         bridges={"br-stpusb-dir": []},
         dnsmasq_bridges=["br-stpusb-dir"],
-        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n-N STP_USBNET_FWD_DIR\n",
-        iptables_nat_stdout="-N STP_USBNET_NAT_DIR\n",
+        iptables_filter_stdout="-N STP_USBNET_IN_DIRECT\n-N STP_USBNET_FWD_DIRECT\n",
+        iptables_nat_stdout="-N STP_USBNET_NAT_DIRECT\n",
         simulate_root=True,
     )
     assert r_standby.returncode == 0, r_standby.stdout + r_standby.stderr
     assert "enabled_standby" in r_standby.stdout
+
+    # 7b) Unknown/bogus iptables chain suffix (e.g. legacy mistaken DIR) MUST fail-closed (rc=2)
+    r_bogus_ipt = _run_probe_subprocess(
+        tmp_path,
+        "enabled_bogus_iptables_suffix",
+        mode="precheck",
+        conf_content='{"usbnet_enabled": true, "allowed_egresses": ["direct"]}\n',
+        priv_script=enabled_idle_priv,
+        priv_run_dir_mode="valid_empty",
+        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n",
+        simulate_root=True,
+    )
+    assert r_bogus_ipt.returncode == 2 and "unauthorized_iptables:unknown:DIR" in r_bogus_ipt.stdout
 
     # 8) Real bridge member in brif -> MUST fail-closed (rc=2)
     r_br_member = _run_probe_subprocess(
@@ -992,7 +1005,7 @@ def test_usbnet_teardown_if_needed_and_verify_disabled_subprocesses(tmp_path: Pa
         ip_stdout="1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n",
         bridges={"br-stpusb-dir": []},
         dnsmasq_bridges=["br-stpusb-dir"],
-        iptables_filter_stdout="-N STP_USBNET_IN_DIR\n",
+        iptables_filter_stdout="-N STP_USBNET_IN_DIRECT\n",
         simulate_root=True,
         extra_cli_args=["--target-enabled", "false", "--desired-config-json", json.dumps({"allowed_egresses": ["direct"], "egress_profiles": {"direct": new_direct_profile}})],
     )
@@ -1123,7 +1136,7 @@ def test_usbnet_teardown_if_needed_and_verify_disabled_subprocesses(tmp_path: Pa
         ("vd_bridge", {"ip_stdout": "1: lo: <LOOPBACK,UP>\n14: br-stpusb-dir: <NO-CARRIER,UP> state DOWN\n", "bridges": {"br-stpusb-dir": []}}),
         ("vd_dnsmasq", {"dnsmasq_bridges": ["br-stpusb-dir"]}),
         ("vd_pidfile", {"priv_dnsmasq_files": ["dnsmasq-direct.leases"]}),
-        ("vd_iptables", {"iptables_nat_stdout": "-N STP_USBNET_NAT_DIR\n"}),
+        ("vd_iptables", {"iptables_nat_stdout": "-N STP_USBNET_NAT_DIRECT\n"}),
         ("vd_ipt_err", {"iptables_rc": 1}),
     ):
         kw = {
@@ -1312,3 +1325,21 @@ def test_rollback_snapshot_wraps_default_egress_profile_and_digest_reflects_defa
         verify_pubkey="PUBKEY",
     )
     assert d_default != d_old_dns
+
+
+def test_usbnet_host_probe_matches_stp_agent_priv_constants_and_chain_names():
+    """Contract parity: usbnet_host_probe bridge/chain constants MUST match stp_agent_priv.py exactly."""
+    from backend.agent import stp_agent_priv
+    from backend.services import usbnet_host_probe as probe
+
+    assert probe._EGRESS_DEFAULT_BRIDGE == stp_agent_priv.USBNET_EGRESS_BRIDGE_NAME
+    assert probe._EGRESS_CHAIN_SUFFIX == stp_agent_priv.USBNET_EGRESS_CHAIN_SUFFIX
+
+    for egress in stp_agent_priv.USBNET_ALLOWED_EGRESS_CHOICES:
+        chain_names = stp_agent_priv._usbnet_chain_names(egress)
+        assert len(chain_names) == 3
+        for cname in chain_names:
+            match = probe._IPTABLES_CHAIN_RE.search(f"-N {cname}")
+            assert match is not None, f"probe regex failed to match real chain {cname}"
+            assert match.group(1) == cname
+            assert probe._SUFFIX_TO_EGRESS.get(match.group(2)) == egress

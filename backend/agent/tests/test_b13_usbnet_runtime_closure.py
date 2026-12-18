@@ -1391,3 +1391,101 @@ def test_script_docstrings_declare_agent_upgrade_prerequisite():
     assert "Agent" in setup_src
     assert "teardown_network@1.0.2" in td_src and "teardown_usbnet_session" in td_src
     assert "Agent" in td_src
+
+
+def test_teardown_usbnet_device_side_survives_async_usb_reenumeration_and_wifi_glitch(monkeypatch):
+    """Defect #3 regression: svc usb setFunctions re-enumerates USB asynchronously; must settle to adb and retry wifi restore."""
+    _patch_advancing_clock(monkeypatch)
+    calls: list[list[str]] = []
+    # Simulate real Android race:
+    # 1st getprop sees old 'rndis,adb' before disconnect;
+    # 2nd getprop fails mid-disconnect (rc=1);
+    # 3rd getprop sees settled 'adb';
+    # 1st svc wifi enable hits transient rc=1; 2nd succeeds (rc=0).
+    state_replies = iter([
+        (0, "rndis,adb", ""),
+        (1, "", "error: device not found"),
+        (0, "adb", ""),
+    ])
+    wifi_replies = iter([
+        (1, "", "error: closed"),
+        (0, "", ""),
+    ])
+
+    def fake_adb(_adb, _serial, args, **_kw):
+        calls.append(list(args))
+        if args == ["shell", "svc", "usb", "setFunctions"]:
+            return 0, "", ""
+        if args == ["shell", "getprop", "sys.usb.state"]:
+            return next(state_replies)
+        if args == ["shell", "svc", "wifi", "enable"]:
+            return next(wifi_replies)
+        return 0, "", ""
+
+    wait_calls: list[int] = []
+    monkeypatch.setattr(um, "_run_adb", fake_adb)
+    monkeypatch.setattr(um, "_wait_for_adb_device", lambda _a, _s, t: (wait_calls.append(t), True)[1])
+
+    res = um.teardown_usbnet_device_side("adb", "SER-RACE", prior_wifi_on="1", timeout=8, settle_poll_interval=0.05)
+    assert res["ok"] is True, res
+    assert res["device_usb_state"] == "adb"
+    assert res["wifi_restore_attempted"] is True
+    assert res["wifi_restore_ok"] is True
+    assert res["wifi_restore_error"] is None
+    assert len(wait_calls) >= 3  # initial wait + disconnect wait + wifi retry wait
+    # WiFi restore only starts AFTER sys.usb.state settled to adb
+    first_wifi_idx = next(i for i, a in enumerate(calls) if a == ["shell", "svc", "wifi", "enable"])
+    last_state_idx = max(i for i, a in enumerate(calls) if a == ["shell", "getprop", "sys.usb.state"])
+    assert first_wifi_idx > last_state_idx
+
+
+def test_teardown_usbnet_device_side_fails_closed_when_stuck_in_rndis_or_wifi_restore_exhausted(monkeypatch):
+    """Negative test: stuck rndis,adb, unreachable device past budget, or persistent svc wifi enable failure MUST fail closed."""
+    _patch_advancing_clock(monkeypatch, start=100.0)
+    monkeypatch.setattr(um, "_wait_for_adb_device", lambda *_a: True)
+
+    # Case A: Stuck in rndis,adb past budget
+    monkeypatch.setattr(
+        um,
+        "_run_adb",
+        lambda _a, _s, args, **_kw: (0, "rndis,adb", "") if "sys.usb.state" in " ".join(args) else (0, "", ""),
+    )
+    res_stuck = um.teardown_usbnet_device_side("adb", "SER-STUCK", prior_wifi_on="0", timeout=2, settle_poll_interval=0.5)
+    assert res_stuck["ok"] is False
+    assert res_stuck["device_usb_state"] == "rndis,adb"
+
+    # Case B: Settled to adb, but svc wifi enable fails all 3 attempts
+    wifi_attempts = [0]
+
+    def fake_adb_wifi_fail(_a, _s, args, **_kw):
+        if args == ["shell", "getprop", "sys.usb.state"]:
+            return 0, "adb", ""
+        if args == ["shell", "svc", "wifi", "enable"]:
+            wifi_attempts[0] += 1
+            return 1, "", "wifi_service_dead"
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_adb_wifi_fail)
+    res_wf = um.teardown_usbnet_device_side("adb", "SER-WFAIL", prior_wifi_on="1", timeout=10, settle_poll_interval=0.1)
+    assert res_wf["ok"] is False
+    assert wifi_attempts[0] == 3
+    assert res_wf["wifi_restore_ok"] is False
+    assert "wifi_service_dead" in (res_wf["wifi_restore_error"] or "")
+
+    # Case C: Device unreachable past budget (state=unknown) -> skips futile blocking svc wifi enable
+    wifi_called_when_offline = [0]
+
+    def fake_adb_offline(_a, _s, args, **_kw):
+        if args == ["shell", "svc", "wifi", "enable"]:
+            wifi_called_when_offline[0] += 1
+        if args == ["shell", "getprop", "sys.usb.state"]:
+            return 1, "", "error: device not found"
+        return 0, "", ""
+
+    monkeypatch.setattr(um, "_run_adb", fake_adb_offline)
+    res_off = um.teardown_usbnet_device_side("adb", "SER-OFFLINE", prior_wifi_on="1", timeout=2, settle_poll_interval=0.5)
+    assert res_off["ok"] is False
+    assert res_off["device_usb_state"] == "unknown"
+    assert wifi_called_when_offline[0] == 0
+    assert res_off["wifi_restore_ok"] is False
+    assert "unreachable" in (res_off["wifi_restore_error"] or "")
