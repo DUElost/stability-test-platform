@@ -318,21 +318,20 @@ class JobSession:
     # ------------------------------------------------------------------
 
     def _maybe_apply_unisoc_inotifyd_paths(self) -> None:
-        """#1998 P2 实时性：展锐 watcher 唤醒层的探测/订阅面（ADR-0032 D8 增补）。
+        """#1998 / ADR-0062 D2.5：展锐 watcher 唤醒层的探测/订阅面。
 
-        opt-in 默认关（``STP_WATCHER_UNISOC_INOTIFYD=true``）。开启且平台判定为
-        UNISOC 时：把 uniview 根目录（collector 单一真源）作为 ``UNIVIEW`` 分类
-        注入 policy，``required_categories`` 同步换成 ``["UNIVIEW"]``——否则缺省的
-        MTK AEE 类在展锐上必败，watcher 恒 unavailable 连 DeviceLogWatcher 都
-        不创建（48h 生产实测 2639 job 100% unavailable 的根因）。
+        默认开启（``STP_WATCHER_UNISOC_INOTIFYD=true``，可显式设 ``false`` 关闭）。
+        开启且平台判定为 UNISOC 时：把 uniview 根目录（collector 单一真源）作为
+        ``UNIVIEW`` 分类注入 policy，``required_categories`` 同步换成 ``["UNIVIEW"]``；
+        若设备不支持 inotifyd，watcher 自动降级，周期 reconciler 兜底。
 
         只改探测/订阅面，**不改信号语义**：UNIVIEW inotifyd 事件由
         DeviceLogWatcher._route_unisoc_wake 消费为 reconciler.wake()，信号/DLE
-        仍由 reconciler 独占产出（无双写）。平台判定按 serial 缓存（心跳已付
-        adb 往返）；判定/注入失败走既有 MTK 默认行为（探测必败 → DEGRADED），
-        与本开关关闭时完全一致。
+        仍由 reconciler 独占产出（无双写）。
         """
-        if os.getenv("STP_WATCHER_UNISOC_INOTIFYD", "false").lower() != "true":
+        if os.getenv("STP_WATCHER_UNISOC_INOTIFYD", "true").strip().lower() in {
+            "0", "false", "no", "off",
+        }:
             return
         try:
             from .aee.collectors.unisoc import UNIVIEW_ROOT
@@ -503,21 +502,24 @@ class JobSession:
                 except (TypeError, ValueError):
                     plan_run_id = None
 
-            self._reconciler = reconciler_cls(
-                signal_emitter=emitter,
-                state_store=self._manager.get_dep("local_db"),
-                serial=self._serial,
-                job_id=self._job_id,
-                host_id=self._host_id,
-                adb_path=adb_path,
-                local_root=local_root,
-                run_date_stamp=run_date_stamp,
-                plan_run_id=plan_run_id,
-                platform=platform,
-                device_log_client=device_log_client,
-                platform_collector=get_collector_for_platform(platform),
-                on_self_shutdown=self._make_reconciler_self_shutdown_callback(),
-            )
+            reconciler_kwargs: Dict[str, Any] = {
+                "signal_emitter": emitter,
+                "state_store": self._manager.get_dep("local_db"),
+                "serial": self._serial,
+                "job_id": self._job_id,
+                "host_id": self._host_id,
+                "adb_path": adb_path,
+                "local_root": local_root,
+                "run_date_stamp": run_date_stamp,
+                "plan_run_id": plan_run_id,
+                "platform": platform,
+                "device_log_client": device_log_client,
+                "platform_collector": get_collector_for_platform(platform),
+                "on_self_shutdown": self._make_reconciler_self_shutdown_callback(),
+            }
+            if platform == PLATFORM_UNISOC:
+                reconciler_kwargs["baseline_freeze_on_start"] = True
+            self._reconciler = reconciler_cls(**reconciler_kwargs)
             if not self._reconciler.start():
                 self._reconciler = None
                 raise RuntimeError("platform_reconciler_preflight_failed")

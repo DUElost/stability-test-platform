@@ -117,53 +117,72 @@ def _is_normal_reboot_event(obj: dict[str, Any]) -> bool:
     return False
 
 
+def parse_unievent_occurrences(
+    text: str,
+    *,
+    include_normal_reboot: bool = False,
+) -> tuple[list[str], list[tuple[str, dict[str, Any]]]]:
+    """把 ``unievent_info``（JSONL）拆解为 ``(header_lines, occurrences)``。
+
+    - ``header_lines``: A 类设备头行与 B 类事件元数据行原文（无发生键）。
+    - ``occurrences``: 每条发生行的 ``(raw_line, folded_with_meta)``，按原文顺序保留。
+      默认过滤 normalboot / 正常重启；``include_normal_reboot=True`` 时保留全部发生行
+      （用于基线行偏移冻结）。
+    """
+    meta: dict[str, Any] = {}
+    header_lines: list[str] = []
+    raw_occurrences: list[tuple[str, dict[str, Any]]] = []
+
+    def _absorb(raw_line: str, obj: dict[str, Any]) -> None:
+        for key in _EVENT_META_KEYS:
+            if key in obj and obj[key] not in (None, ""):
+                meta[key] = obj[key]
+        if not any(k in obj for k in _OCCURRENCE_KEYS):
+            header_lines.append(raw_line)
+            return
+        if not include_normal_reboot and _is_normal_reboot_event(obj):
+            return
+        raw_occurrences.append((raw_line, obj))
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = _parse_uniview_json(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            _absorb(stripped, obj)
+
+    if not raw_occurrences:
+        try:
+            whole = _parse_uniview_json(text)
+        except ValueError:
+            whole = None
+        if isinstance(whole, dict) and any(k in whole for k in _OCCURRENCE_KEYS):
+            if include_normal_reboot or not _is_normal_reboot_event(whole):
+                compact = json.dumps(whole, ensure_ascii=False, separators=(",", ":"))
+                _absorb(compact, whole)
+
+    folded_list: list[tuple[str, dict[str, Any]]] = []
+    for raw_line, occ in raw_occurrences:
+        folded: dict[str, Any] = dict(meta)
+        folded.update({k: v for k, v in occ.items() if v not in (None, "")})
+        folded_list.append((raw_line, folded))
+    return header_lines, folded_list
+
+
 def fold_unievent_info(text: str) -> dict[str, Any]:
     """把 ``unievent_info``（JSONL）折叠成**一条事件**。
 
     返回 ``{}`` 表示"没有可上报的事件"：没有发生键行（设备头行 / 仅元数据行 /
     空文件 / 截断），或发生行**全部**是 normalboot / 正常重启。
     """
-    meta: dict[str, Any] = {}
-    occurrences: list[dict[str, Any]] = []
-
-    def _absorb(obj: dict[str, Any]) -> None:
-        for key in _EVENT_META_KEYS:
-            if key in obj and obj[key] not in (None, ""):
-                meta[key] = obj[key]
-        if not any(k in obj for k in _OCCURRENCE_KEYS):
-            return
-        if _is_normal_reboot_event(obj):
-            return
-        occurrences.append(obj)
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = _parse_uniview_json(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            _absorb(obj)
-
-    if not occurrences:
-        try:
-            whole = _parse_uniview_json(text)
-        except ValueError:
-            whole = None
-        if isinstance(whole, dict):
-            _absorb(whole)
-            if not occurrences:
-                whole = None
-
+    _, occurrences = parse_unievent_occurrences(text, include_normal_reboot=False)
     if not occurrences:
         return {}
-
-    last = occurrences[-1]
-    folded: dict[str, Any] = dict(meta)
-    folded.update({k: v for k, v in last.items() if v not in (None, "")})
-    return folded
+    return occurrences[-1][1]
 
 
 def normalize_uniview_subtype(raw_subtype: str, *, path_hint: str = "") -> str:
