@@ -712,7 +712,7 @@ def _execute_compat_rerun(
         aee_subdir = "aee_exp"
         try:
             collection_folder, _entry = collection_folder_from_event_path(
-                dle.local_path or "", serial=dle.serial,
+                dle.local_path or "", serial=dle.serial, platform=dle.platform,
             )
             candidate_subdir = Path(dle.local_path).parts[-2]
             # 白名单：仅允许证据布局约定的 aee 子目录名进入路径拼接。

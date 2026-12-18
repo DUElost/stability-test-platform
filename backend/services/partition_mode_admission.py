@@ -73,9 +73,18 @@ from backend.models.plan_run_artifact import PlanRunArtifact
 from backend.services import issue_fact_store as facts
 from backend.services.agent_capabilities import partition_capability_evidence
 from backend.services.plan_run_context import write_run_context_section
-from backend.services.partition_scope import current_platforms, normalize_platform
+from backend.services.partition_scope import (
+    current_platforms,
+    normalize_platform,
+    run_platforms,
+)
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_DEDUP_FIRST_PLATFORMS = frozenset({
+    DEDUP_PLATFORM_MTK,
+    DEDUP_PLATFORM_UNISOC,
+})
 
 # ── 入口标识（写进日志，供「哪个入口先固化了模式」可核对）──
 ENTRY_SHADOW_SWEEP = "shadow_scan_rounds._advance_run"
@@ -89,6 +98,7 @@ ENTRY_MERGE_ROUTE = "dedup.trigger_merge_route"
 # ── 决定原因码 ──
 REASON_ALREADY_RECORDED = "already_recorded"
 REASON_NON_MTK_PARTITION = "non_mtk_partition"
+REASON_UNSUPPORTED_PARTITION = "unsupported_partition"
 REASON_PLAN_RUN_MISSING = "plan_run_missing"
 REASON_SWITCH_DISABLED = "dedup_first_switch_disabled"
 REASON_NOT_WHITELISTED = "not_in_owner_whitelist"
@@ -158,8 +168,11 @@ class PartitionAction:
         return not self.held and self.mode != facts.PARTITION_MODE_DEDUP_FIRST
 
 
-def _mtk_report_artifact_count(db: Session, plan_run_id: int) -> int:
-    """本分区可确认或无法确认归属的旧链报表产物数（展锐分区不计入）。"""
+def _partition_report_artifact_count(
+    db: Session, plan_run_id: int, *, platform: str = DEDUP_PLATFORM_MTK,
+) -> int:
+    """本分区可确认或无法确认归属的旧链报表产物数（跨平台严格隔离）。"""
+    scope = normalize_platform(platform)
     rows = db.execute(
         select(PlanRunArtifact.storage_uri).where(
             PlanRunArtifact.plan_run_id == plan_run_id,
@@ -169,43 +182,65 @@ def _mtk_report_artifact_count(db: Session, plan_run_id: int) -> int:
     count = 0
     for uri in rows:
         norm = (uri or "").replace("\\", "/").lower()
-        if f"/{DEDUP_PLATFORM_UNISOC}/" in norm:
-            continue
-        count += 1
+        is_unisoc = f"/{DEDUP_PLATFORM_UNISOC}/" in norm
+        if scope == DEDUP_PLATFORM_UNISOC:
+            if is_unisoc:
+                count += 1
+        else:
+            if not is_unisoc:
+                count += 1
     return count
 
 
-def _old_chain_context_sections(db: Session, plan_run_id: int) -> list[str]:
-    """返回能**归因到本分区（MTK）**的旧链 run_context 痕迹段名。
+def _legacy_dispatch_matches_platform(section_value: Any, scope: str) -> bool:
+    if isinstance(section_value, dict):
+        by_plat = section_value.get("platforms")
+        if isinstance(by_plat, dict):
+            return scope in {normalize_platform(k) for k in by_plat}
+        recorded_plat = normalize_platform(section_value.get("platform"))
+        if recorded_plat:
+            return recorded_plat == scope
+    return scope == DEDUP_PLATFORM_MTK
 
-    归因规则：``merge_platforms`` 按其中的平台键判断，只有出现过 MTK（或平台名无法确认）才算；
-    纯展锐的 merge 记录不构成 MTK 分区失格——否则每个混合试点都会在第一次展锐上传后被打回旧链，
-    与裁决第 2 项「同一 Run 的现行展锐分区继续处理」直接冲突。专用痕迹段一旦出现即算，
-    它就是为本分区写的。
-    """
+
+def _old_chain_context_sections(
+    db: Session, plan_run_id: int, *, platform: str = DEDUP_PLATFORM_MTK,
+) -> list[str]:
+    """返回能**归因到本分区**的旧链 run_context 痕迹段名（跨平台隔离）。"""
+    scope = normalize_platform(platform)
     run = db.get(PlanRun, plan_run_id)
     context = getattr(run, "run_context", None) if run is not None else None
     if not isinstance(context, dict):
         return []
-    sections = [section for section in _OLD_CHAIN_RUN_LEVEL_SECTIONS if section in context]
+    sections: list[str] = []
+    for section in _OLD_CHAIN_RUN_LEVEL_SECTIONS:
+        if section in context and _legacy_dispatch_matches_platform(context.get(section), scope):
+            sections.append(section)
     for section in _OLD_CHAIN_PLATFORM_AWARE_SECTIONS:
         value = context.get(section)
         platforms = value.get("platforms") if isinstance(value, dict) else None
         if not isinstance(platforms, dict):
             continue
         names = {normalize_platform(key) for key in platforms}
-        if DEDUP_PLATFORM_MTK in names or not (names & set(DEDUP_PLATFORMS)):
+        if scope == DEDUP_PLATFORM_UNISOC:
+            if DEDUP_PLATFORM_UNISOC in names:
+                sections.append(section)
+        elif DEDUP_PLATFORM_MTK in names or not (names & set(DEDUP_PLATFORMS)):
             sections.append(section)
     return sections
 
 
-def old_chain_effects(db: Session, plan_run_id: int) -> dict[str, Any]:
+def old_chain_effects(
+    db: Session, plan_run_id: int, *, platform: str = DEDUP_PLATFORM_MTK,
+) -> dict[str, Any]:
     """旧链在本分区已留下的库内痕迹；空 dict 表示还没有任何副作用发生过。"""
-    artifacts = _mtk_report_artifact_count(db, plan_run_id)
-    sections = _old_chain_context_sections(db, plan_run_id)
+    scope = normalize_platform(platform)
+    artifacts = _partition_report_artifact_count(db, plan_run_id, platform=scope)
+    sections = _old_chain_context_sections(db, plan_run_id, platform=scope)
     effects: dict[str, Any] = {}
     if artifacts:
-        effects["mtk_report_artifacts"] = artifacts
+        key = "mtk_report_artifacts" if scope == DEDUP_PLATFORM_MTK else f"{scope}_report_artifacts"
+        effects[key] = artifacts
     if sections:
         effects["run_context_sections"] = sections
     if LEGACY_SCAN_DISPATCH_SECTION in sections:
@@ -217,17 +252,18 @@ def old_chain_effects(db: Session, plan_run_id: int) -> dict[str, Any]:
 
 def is_dedup_candidate(db: Session, plan_run_id: int, *, platform: str,
                        settings: Optional[SchedulerSettings] = None) -> bool:
-    """该分区是不是获批的准入候选（MTK + 阶段二开 + 命中白名单或全量切量下界）。
+    """该分区是不是获批的准入候选（受支持平台 + 对应平台开关开启 + 命中白名单或全量切量下界）。
 
     候选与非候选的区别决定「无模式记录」怎么解释：候选 = 等待能力证据，必须停住本分区动作；
     非候选 = 存量/未获批/开关关闭，继续按 D13 第 2 条读作现行。
     """
-    if normalize_platform(platform) != DEDUP_PLATFORM_MTK:
+    scope = normalize_platform(platform)
+    if scope not in SUPPORTED_DEDUP_FIRST_PLATFORMS:
         return False
     conf = settings or get_scheduler_settings()
-    if not conf.stp_dedup_first_enabled or not conf.stp_scan_round_shadow_enabled:
+    if not conf.is_dedup_first_enabled(scope) or not conf.stp_scan_round_shadow_enabled:
         return False
-    return conf.is_dedup_first_run_approved(int(plan_run_id))
+    return conf.is_dedup_first_run_approved(int(plan_run_id), platform=scope)
 
 
 def mark_legacy_scan_dispatched(
@@ -235,6 +271,7 @@ def mark_legacy_scan_dispatched(
     *,
     entrypoint: str,
     host_ids: Sequence[str] = (),
+    platform: str = DEDUP_PLATFORM_MTK,
     settings: Optional[SchedulerSettings] = None,
 ) -> bool:
     """在下发旧链扫描**之前**把「本候选分区的旧扫描已下发/在途」写成库内事实。
@@ -243,35 +280,61 @@ def mark_legacy_scan_dispatched(
     有这条痕迹，任何后续入场都必须按「已进入现行链」固化为 ``CURRENT``，即使报表还没登记
     （规划裁决第 1 项）。单独事务 + 立即提交，避免「先发扫描、后记痕迹」的窗口。
     """
-    scope = normalize_platform(DEDUP_PLATFORM_MTK)
+    scope = normalize_platform(platform)
     db = SessionLocal()
     try:
         if not is_dedup_candidate(db, plan_run_id, platform=scope, settings=settings):
             return False
         if _recorded_mode(db, plan_run_id, scope) is not None:
             return False
-        written = write_run_context_section(db, int(plan_run_id), LEGACY_SCAN_DISPATCH_SECTION, {
+        entry = {
             "platform": scope,
             "dispatched_at": datetime.now(timezone.utc).isoformat(),
             "entrypoint": entrypoint,
             "hosts": sorted({str(host) for host in host_ids if host}),
-        })
+        }
+        run = db.get(PlanRun, int(plan_run_id))
+        existing_ctx = getattr(run, "run_context", None) if run is not None else None
+        existing_sec = (
+            existing_ctx.get(LEGACY_SCAN_DISPATCH_SECTION)
+            if isinstance(existing_ctx, dict)
+            else None
+        )
+        payload: dict[str, Any] = dict(entry)
+        if isinstance(existing_sec, dict):
+            existing_platforms = existing_sec.get("platforms")
+            merged: dict[str, Any] = {}
+            if isinstance(existing_platforms, dict):
+                merged.update(existing_platforms)
+            elif existing_sec.get("platform"):
+                prev_plat = normalize_platform(existing_sec.get("platform"))
+                if prev_plat:
+                    merged[prev_plat] = dict(existing_sec)
+            if merged and set(merged) != {scope}:
+                merged[scope] = entry
+                payload = {"platform": scope, "platforms": merged, **entry}
+        written = write_run_context_section(
+            db, int(plan_run_id), LEGACY_SCAN_DISPATCH_SECTION, payload,
+        )
         return bool(written)
     finally:
         db.close()
 
 
-def other_current_partitions(plan_run_id: int) -> set[str]:
-    """除 MTK 之外、仍需旧链（现行）服务的平台集合。
-
-    入口用它区分「纯候选分区」与「混合运行」：空集说明没有别的现行分区依赖这次旧
-    ``scan_now`` / 标记，候选就整段跳过（裁决第 2、3 项）；非空则展锐现行侧必须照做，
-    候选分区随之按裁决第 1 项失格。与 ``partition_rows`` 同一派生口径（设备平台 ∪
-    DLE 平台 ∪ 模式记录，缺记录按现行解释），不另造一套平台推断。
-    """
+def other_current_partitions(
+    plan_run_id: int,
+    *,
+    exclude_platforms: Sequence[str] | frozenset[str] | set[str] | None = None,
+) -> set[str]:
+    """除指定平台外、仍需旧链（现行）服务的平台集合（默认排除 MTK 保持兼容）。"""
+    excluded = (
+        {normalize_platform(p) for p in exclude_platforms if p}
+        if exclude_platforms is not None
+        else {DEDUP_PLATFORM_MTK}
+    )
     db = SessionLocal()
     try:
-        return set(current_platforms(db, int(plan_run_id))) - {DEDUP_PLATFORM_MTK}
+        return set(current_platforms(db, int(plan_run_id))) - excluded
     finally:
         db.close()
 
@@ -299,39 +362,45 @@ def decide_partition_mode(
     recorded = _recorded_mode(db, plan_run_id, scope)
     if recorded is not None:
         return PartitionModeDecision(recorded.mode, REASON_ALREADY_RECORDED, {"platform": scope})
-    if scope != DEDUP_PLATFORM_MTK:
-        return PartitionModeDecision(None, REASON_NON_MTK_PARTITION, {"platform": scope})
+    if scope not in SUPPORTED_DEDUP_FIRST_PLATFORMS:
+        return PartitionModeDecision(None, REASON_UNSUPPORTED_PARTITION, {"platform": scope})
     if db.get(PlanRun, plan_run_id) is None:
         return PartitionModeDecision(None, REASON_PLAN_RUN_MISSING, {"platform": scope})
 
     conf = settings or get_scheduler_settings()
-    if not conf.stp_dedup_first_enabled:
+    if not conf.is_dedup_first_enabled(scope):
         return PartitionModeDecision(
             facts.PARTITION_MODE_CURRENT if record_current_fallback else None,
             REASON_SWITCH_DISABLED,
             {"platform": scope},
         )
-    in_whitelist = int(plan_run_id) in conf.dedup_first_plan_run_whitelist
-    in_rollout = (
-        conf.stp_dedup_first_mtk_all_runs
-        and conf.stp_dedup_first_min_plan_run_id > 0
-        and int(plan_run_id) >= conf.stp_dedup_first_min_plan_run_id
-    )
+    if scope == DEDUP_PLATFORM_UNISOC:
+        whitelist = conf.dedup_first_unisoc_plan_run_whitelist
+        all_runs = conf.stp_dedup_first_unisoc_all_runs
+        min_run_id = conf.stp_dedup_first_unisoc_min_plan_run_id
+        rollout_source = "unisoc_all_runs"
+    else:
+        whitelist = conf.dedup_first_plan_run_whitelist
+        all_runs = conf.stp_dedup_first_mtk_all_runs
+        min_run_id = conf.stp_dedup_first_min_plan_run_id
+        rollout_source = "mtk_all_runs"
+    in_whitelist = int(plan_run_id) in whitelist
+    in_rollout = bool(all_runs and min_run_id > 0 and int(plan_run_id) >= min_run_id)
     if not in_whitelist and not in_rollout:
-        if conf.stp_dedup_first_mtk_all_runs:
+        if all_runs:
             return PartitionModeDecision(
                 facts.PARTITION_MODE_CURRENT if record_current_fallback else None,
                 REASON_BELOW_ROLLOUT_FLOOR,
                 {
                     "platform": scope,
-                    "min_plan_run_id": conf.stp_dedup_first_min_plan_run_id,
-                    "whitelist": sorted(conf.dedup_first_plan_run_whitelist),
+                    "min_plan_run_id": min_run_id,
+                    "whitelist": sorted(whitelist),
                 },
             )
         return PartitionModeDecision(
             facts.PARTITION_MODE_CURRENT if record_current_fallback else None,
             REASON_NOT_WHITELISTED,
-            {"platform": scope, "whitelist": sorted(conf.dedup_first_plan_run_whitelist)},
+            {"platform": scope, "whitelist": sorted(whitelist)},
         )
     if not conf.stp_scan_round_shadow_enabled:
         # 获批分区在阶段一未开时也必须落库为 CURRENT：这是 Owner 点名 run 的拒绝记录。
@@ -339,26 +408,17 @@ def decide_partition_mode(
             facts.PARTITION_MODE_CURRENT, REASON_PHASE_ONE_DISABLED, {"platform": scope},
         )
 
-    # 顺序有意义：**先判旧链是否已经动手，再判能力**。规划裁决第 1 项把「已进入现行链」定为
-    # 失格条件，而失格是持久事实（旧扫描已下发/在途，痕迹已落库），不随这一刻心跳状态变化；
-    # 反过来若先判能力，候选在「已发旧扫描 + 能力仍未证实」的窗口里会被读成「等待」，于是既不
-    # 固化也不设防，下一个入口就可能在没有报表的情况下写进 DEDUP_FIRST——正是要封死的那条交错。
-    effects = old_chain_effects(db, plan_run_id)
+    # 顺序有意义：**先判旧链是否已经动手，再判能力**。
+    effects = old_chain_effects(db, plan_run_id, platform=scope)
     if effects:
         return PartitionModeDecision(
             facts.PARTITION_MODE_CURRENT, REASON_OLD_CHAIN_EFFECTS,
             {"platform": scope, **effects},
         )
 
-    # 能力证据只有一个来源：#4044 的 partition_capability_evidence。它与影子发送守卫共用
-    # evaluate_host_capability（同一谓词、同一原因码），期望 host 集合与
-    # shadow_scan_rounds._expected_units 同源（实际 JobInstance + prepare 快照，再按该 host
-    # 预期产出的分区过滤）。这里不重算、不派生，也不留任何 digest 过渡判据。
     evidence = partition_capability_evidence(db, plan_run_id=int(plan_run_id), platform=scope)
     hosts = sorted(item.host_id for item in evidence.hosts)
     if not hosts:
-        # fail-closed：该谓词对空期望集返回 admitted=True，但「没有一台可核验的 host」不等于
-        # 「能力已证实」——首次写入 DEDUP_FIRST 必须等到真实的能力证据出现（判据 5）。
         return PartitionModeDecision(
             None, REASON_NO_EXPECTED_HOSTS,
             {"platform": scope, "expected_hosts": [], "capability_evidence": evidence.as_dict()},
@@ -385,7 +445,7 @@ def decide_partition_mode(
         facts.PARTITION_MODE_DEDUP_FIRST, REASON_OWNER_ADMITTED,
         {
             "platform": scope, "expected_hosts": hosts,
-            "admission_source": "whitelist" if in_whitelist else "mtk_all_runs",
+            "admission_source": "whitelist" if in_whitelist else rollout_source,
             "capability_evidence": evidence.as_dict(),
         },
     )
@@ -520,6 +580,54 @@ def partition_action_at_entry(
         db.close()
 
 
+def partition_actions_at_entry(
+    plan_run_id: int,
+    *,
+    entrypoint: str,
+    platforms: Sequence[str] | None = None,
+    settings: Optional[SchedulerSettings] = None,
+    record_current_fallback: bool = False,
+) -> dict[str, PartitionAction]:
+    """一次短事务为本运行涉及的所有受支持平台独立完成准入判定与固化（双平台隔离）。"""
+    db = SessionLocal()
+    try:
+        if platforms is not None:
+            targets = sorted({
+                normalize_platform(p)
+                for p in platforms
+                if normalize_platform(p) in SUPPORTED_DEDUP_FIRST_PLATFORMS
+            })
+        else:
+            targets = sorted(
+                p for p in run_platforms(db, int(plan_run_id))
+                if p in SUPPORTED_DEDUP_FIRST_PLATFORMS
+            )
+            if not targets:
+                targets = [DEDUP_PLATFORM_MTK]
+        results = {
+            platform: partition_action(
+                db,
+                plan_run_id,
+                platform=platform,
+                entrypoint=entrypoint,
+                settings=settings,
+                record_current_fallback=record_current_fallback,
+            )
+            for platform in targets
+        }
+        db.commit()
+        return results
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "partition_mode_admission_batch_failed plan_run=%s entrypoint=%s",
+            plan_run_id, entrypoint,
+        )
+        raise
+    finally:
+        db.close()
+
+
 def _log_decision(
     plan_run_id: int,
     platform: str,
@@ -606,11 +714,14 @@ __all__ = [
     "REASON_PHASE_ONE_DISABLED",
     "REASON_PLAN_RUN_MISSING",
     "REASON_SWITCH_DISABLED",
+    "REASON_UNSUPPORTED_PARTITION",
+    "SUPPORTED_DEDUP_FIRST_PLATFORMS",
     "decide_partition_mode",
     "is_dedup_candidate",
     "mark_legacy_scan_dispatched",
     "partition_action",
     "partition_action_at_entry",
+    "partition_actions_at_entry",
     "fixate_partition_mode",
     "fixate_partition_mode_at_entry",
     "old_chain_effects",

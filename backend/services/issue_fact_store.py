@@ -875,12 +875,26 @@ def _pending_shadow_merge(now: datetime):
     ))
 
 
-def pending_shadow_merge_ids(db: Session, *, plan_run_id: int, now: Optional[datetime] = None) -> list[int]:
+_SHADOW_MERGE_PLATFORMS = ("mtk", "unisoc")
+
+
+def pending_shadow_merge_ids(
+    db: Session,
+    *,
+    plan_run_id: int,
+    platform: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> list[int]:
+    platform_clause = (
+        ScanRound.platform == platform.lower()
+        if platform is not None
+        else ScanRound.platform.in_(_SHADOW_MERGE_PLATFORMS)
+    )
     return list(db.execute(select(ScanRound.id).where(
-        ScanRound.plan_run_id == plan_run_id, ScanRound.platform == 'mtk',
+        ScanRound.plan_run_id == plan_run_id, platform_clause,
         ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
         _pending_shadow_merge(now or _utcnow()),
-    ).order_by(ScanRound.round_no)).scalars())
+    ).order_by(ScanRound.round_no, ScanRound.id)).scalars())
 
 
 def list_partition_merge_candidates(db: Session, *, plan_run_id: int, platform: str) -> list[dict]:
@@ -892,10 +906,20 @@ def list_partition_merge_candidates(db: Session, *, plan_run_id: int, platform: 
 
 
 
-def list_pending_shadow_merge_run_ids(db: Session, *, now: Optional[datetime] = None) -> list[int]:
+def list_pending_shadow_merge_run_ids(
+    db: Session,
+    *,
+    platform: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> list[int]:
     """G4 retries remain discoverable after #3875 removes settled scan candidates."""
+    platform_clause = (
+        ScanRound.platform == platform.lower()
+        if platform is not None
+        else ScanRound.platform.in_(_SHADOW_MERGE_PLATFORMS)
+    )
     return list(db.execute(select(ScanRound.plan_run_id).where(
-        ScanRound.platform == 'mtk', ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
+        platform_clause, ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
         _pending_shadow_merge(now or _utcnow()),
     ).distinct().order_by(ScanRound.plan_run_id)).scalars())
 

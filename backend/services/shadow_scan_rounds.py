@@ -23,9 +23,12 @@ from backend.models.host import Host
 from backend.services import issue_fact_store as facts
 from backend.services import shadow_delivery
 from backend.services import partition_mode_admission as admission
+from backend.core.dedup_platform import DEDUP_PLATFORMS
 from backend.services.agent_capabilities import (
     evaluate_host_capability,
     load_host_capability_evidence,
+    partition_capability_evidence,
+    required_capability_for_platform,
 )
 from backend.services.dedup_scan import _SCAN_TASK_SAQ_TIMEOUT
 from backend.services.plan_run_scan_scope import (
@@ -52,6 +55,7 @@ _TERMINAL = {
     PlanRunStatus.FAILED.value,
 }
 _PLATFORM = "mtk"
+_PLATFORMS = DEDUP_PLATFORMS
 # 补偿发现只做增量重试，最长等锁 2s：远小于 auto_archive_poll_interval_seconds
 # 默认 120s，delivery_version 上的强锁最多迟滞本轮现行归档 2s；超时按发现失败
 # 处理，下一周期再试。
@@ -89,6 +93,18 @@ def _expected_units(db, plan_run_id):
         {"host_id": host, "platform": _PLATFORM}
         for host, platforms in sorted(expected.items())
         if _PLATFORM in platforms
+    ]
+
+
+def _expected_units_for_platform(db, plan_run_id, platform: str):
+    if platform == _PLATFORM:
+        return _expected_units(db, plan_run_id)
+    hosts = iter_plan_run_scan_hosts(db, plan_run_id)
+    expected = load_expected_scan_platforms(db, plan_run_id, [host for host, _, _ in hosts])
+    return [
+        {"host_id": host, "platform": platform}
+        for host, platforms in sorted(expected.items())
+        if platform in platforms
     ]
 
 
@@ -132,7 +148,7 @@ def _late_inputs(rounds, root, *, strict=False):
     return list(pending.values())
 
 
-def _new_round(db, run_id, rounds, units, kind, now, wait, *, carried=()):
+def _new_round(db, run_id, rounds, units, kind, now, wait, *, platform: str = _PLATFORM, carried=()):
     coverage = [{"host_id": u["host_id"], "platform": u["platform"], "coverage": COVERAGE_MISSING} for u in units]
     by_host = {u["host_id"]: u for u in coverage}
     for report in carried:
@@ -141,7 +157,7 @@ def _new_round(db, run_id, rounds, units, kind, now, wait, *, carried=()):
             # 仅存输入引用的项不进入补充轮期望集，保留已覆盖 host 的迟到发生。
             unit = {
                 "host_id": host,
-                "platform": _PLATFORM,
+                "platform": platform,
                 "expected": False,
                 "coverage": COVERAGE_MISSING,
             }
@@ -158,7 +174,7 @@ def _new_round(db, run_id, rounds, units, kind, now, wait, *, carried=()):
     return facts.record_scan_round(
         db,
         plan_run_id=run_id,
-        platform=_PLATFORM,
+        platform=platform,
         round_no=max((r.round_no for r in rounds), default=0) + 1,
         kind=kind,
         expected_set=coverage,
@@ -169,10 +185,13 @@ def _new_round(db, run_id, rounds, units, kind, now, wait, *, carried=()):
 def _capability_recovered_units(db, latest_round, now):
     """Hosts whose latest closed round lost capability and whose current heartbeat proves it again."""
     recovered = []
+    required = required_capability_for_platform(latest_round.platform)
     for unit in latest_round.expected_set:
         if not unit.get("expected", True) or unit.get("reason") != "capability_unverified":
             continue
-        evidence = load_host_capability_evidence(db, unit["host_id"], now=now)
+        evidence = load_host_capability_evidence(
+            db, unit["host_id"], now=now, required=required,
+        )
         if evidence.verified:
             recovered.append({
                 "host_id": unit["host_id"],
@@ -180,19 +199,19 @@ def _capability_recovered_units(db, latest_round, now):
             })
             logger.info(
                 "shadow_scan_capability_recovered plan_run=%d fact_round_id=%d host=%s platform=%s",
-                latest_round.plan_run_id, latest_round.id, unit["host_id"], _PLATFORM,
+                latest_round.plan_run_id, latest_round.id, unit["host_id"], latest_round.platform,
             )
     return recovered
 
 
-def _advance_run(db, run_id, root, now, settings):
+def _advance_run(db, run_id, root, now, settings, *, platform: str = _PLATFORM):
     run = _locked_run(db, run_id)
     if run is None:
         return []
-    partition = facts.get_partition_mode(db, plan_run_id=run_id, platform=_PLATFORM)
+    partition = facts.get_partition_mode(db, plan_run_id=run_id, platform=platform)
     if partition is not None and partition.shadow_settled_at is not None:
         return []
-    rounds = facts.list_scan_rounds(db, plan_run_id=run_id, platform=_PLATFORM)
+    rounds = facts.list_scan_rounds(db, plan_run_id=run_id, platform=platform)
     is_dedup_first = (
         partition is not None and partition.mode == facts.PARTITION_MODE_DEDUP_FIRST
     )
@@ -200,32 +219,37 @@ def _advance_run(db, run_id, root, now, settings):
     # DEDUP_FIRST 分区（含 FAILED，ADR-0062 D15）即使尚无任何轮次，也必须补齐最后一轮。
     if run.status != PlanRunStatus.RUNNING.value and not rounds and not is_dedup_first:
         return []
-    units = _expected_units(db, run_id)
+    units = _expected_units_for_platform(db, run_id, platform)
     if not units and not rounds:
         return []
+    if (
+        platform == "unisoc"
+        and partition is None
+        and not rounds
+        and not admission.is_dedup_candidate(db, run_id, platform=platform, settings=settings)
+    ):
+        # 展锐阶段 C-1 影子观测只对已具备 unisoc_dedup_first_v1 能力的金丝雀主机触发，
+        # 避免未升级存量展锐主机在开关未开时产生噪声轮次与无效 CURRENT 行。
+        cap_ev = partition_capability_evidence(db, plan_run_id=run_id, platform=platform, now=now)
+        if not any(host.verified for host in cap_ev.hosts):
+            return []
     if partition is None:
-        # D3 第 1 条：轮次登记与随后的下发都是受模式影响的动作，模式必须先在同事务内固化。
-        # 主干此前无条件写 CURRENT；现在由 #4043 的准入决定（白名单 + 能力证据 + 旧链副作用），
-        # 已固化分区原样读回、不改写。影子入口保留「观察到的分区必有一行」的既有记账——
-        # #3875 的 settled 出口把终态写在模式行上，取消它会让已观察分区每轮重复处理。
         sweep_action = admission.partition_action(
             db,
             run_id,
-            platform=_PLATFORM,
+            platform=platform,
             entrypoint=admission.ENTRY_SHADOW_SWEEP,
             settings=settings,
             record_current_fallback=True,
         )
         if sweep_action.held:
-            # 规划裁决第 2 项：Owner 点名的候选在等能力证据期间，**登记轮次本身**也是受模式
-            # 影响的扫描动作（下一跳就是 prepare_shadow_scan 的真实下发）。这里既不能建轮次、
-            # 也不能入队，等能力证据到位后由下一次 sweep 正常固化并建轮。
             logger.info(
                 "shadow_scan_round_hold plan_run=%d platform=%s reason=%s unverified_hosts=%s",
-                run_id, _PLATFORM, sweep_action.reason,
+                run_id, platform, sweep_action.reason,
                 ",".join(sweep_action.detail.get("unverified_hosts", []) or []),
             )
             return []
+        is_dedup_first = sweep_action.mode == facts.PARTITION_MODE_DEDUP_FIRST
     for row in rounds:
         _refresh_round(db, row, root, now)
     new = None
@@ -241,6 +265,7 @@ def _advance_run(db, run_id, root, now, settings):
                 facts.SCAN_ROUND_KIND_PERIODIC,
                 now,
                 settings.stp_scan_round_report_wait_seconds,
+                platform=platform,
                 carried=_late_inputs(rounds, root),
             )
     elif run.status in _TERMINAL:
@@ -254,6 +279,7 @@ def _advance_run(db, run_id, root, now, settings):
                 facts.SCAN_ROUND_KIND_FINAL,
                 now,
                 settings.stp_scan_round_report_wait_seconds,
+                platform=platform,
                 carried=_late_inputs(rounds, root),
             )
         elif final.status == facts.SCAN_ROUND_STATUS_CLOSED and all(
@@ -289,11 +315,10 @@ def _advance_run(db, run_id, root, now, settings):
                     facts.SCAN_ROUND_KIND_SUPPLEMENT,
                     now,
                     settings.stp_scan_round_report_wait_seconds,
+                    platform=platform,
                     carried=late,
                 )
             elif recovered:
-                # DEDUP_FIRST 的终态最后一轮已关闭后能力才恢复：只补该轮
-                # 因 capability_unverified 缺失的 host，模式保持不回溯。
                 new = _new_round(
                     db,
                     run_id,
@@ -302,19 +327,18 @@ def _advance_run(db, run_id, root, now, settings):
                     facts.SCAN_ROUND_KIND_SUPPLEMENT,
                     now,
                     settings.stp_scan_round_report_wait_seconds,
+                    platform=platform,
                 )
             elif all(r.closed_at is not None for r in rounds) and now > max(
                 r.closed_at for r in rounds
             ) + timedelta(seconds=settings.stp_scan_round_report_wait_seconds):
-                # 6704918122：strict 仅用于准备 settled 时确认安静期。
-                # 读失败只推迟 settled，不回滚本次轮次推进；普通迟到输入读取仍告警跳过。
                 try:
                     quiet = not _late_inputs(rounds, root, strict=True)
                 except (OSError, ValueError):
                     logger.warning(
                         "shadow_scan_settle_deferred plan_run=%d fact_round_id=%d "
                         "platform=%s reason=manifest_unreadable",
-                        run_id, final.id, _PLATFORM, exc_info=True,
+                        run_id, final.id, platform, exc_info=True,
                     )
                 else:
                     if quiet:
@@ -324,19 +348,16 @@ def _advance_run(db, run_id, root, now, settings):
                             and unit["coverage"] not in _COVERED
                         )
                         if is_dedup_first and gaps:
-                            # Owner 裁定 6975368043：能力失效不回退模式，只登记缺口。
-                            # settled 后不再建立补充轮，因此缺口必须在终态留下可核验证据，
-                            # 由生产验收/补跑工作面按 host 追认，不能被静默吞掉。
                             logger.warning(
                                 "shadow_scan_settled_with_capability_gap plan_run=%d "
                                 "fact_round_id=%d platform=%s hosts=%s",
-                                run_id, latest_delivery.id, _PLATFORM, ",".join(gaps),
+                                run_id, latest_delivery.id, platform, ",".join(gaps),
                             )
                         facts.settle_shadow_partition(
-                            db, plan_run_id=run_id, platform=_PLATFORM, settled_at=now,
+                            db, plan_run_id=run_id, platform=platform, settled_at=now,
                             report_wait_seconds=settings.stp_scan_round_report_wait_seconds,
                         )
-                        logger.info("shadow_scan_partition_settled plan_run=%d platform=%s", run_id, _PLATFORM)
+                        logger.info("shadow_scan_partition_settled plan_run=%d platform=%s", run_id, platform)
     if new is not None:
         rounds.append(new)
         _refresh_round(db, new, root, now)
@@ -349,7 +370,7 @@ def _advance_run(db, run_id, root, now, settings):
 
 
 def sweep_shadow_scan_rounds(*, now=None):
-    """借现有检查周期推进影子轮；先提交轮次，再尝试入队，失败下周期恢复。"""
+    """借现有检查周期推进影子轮（MTK + UNISOC）；先提交轮次，再尝试入队，失败下周期恢复。"""
     settings = get_scheduler_settings()
     if not settings.stp_scan_round_shadow_enabled:
         return
@@ -358,30 +379,42 @@ def sweep_shadow_scan_rounds(*, now=None):
         logger.warning("shadow_scan_no_storage_root")
         return
     now = now or datetime.now(timezone.utc)
+    run_ids_by_platform: dict[str, set[int]] = {}
     with SessionLocal() as db:
-        run_ids = set(facts.list_shadow_scan_run_ids(db, platform=_PLATFORM))
-        merge_run_ids = facts.list_pending_shadow_merge_run_ids(db, now=now)
-    delivery_run_ids: set[int] = set()
-    try:
-        with SessionLocal() as db:
-            db.execute(
-                text("SELECT set_config('lock_timeout', :value, true)"),
-                {"value": f"{_DELIVERY_DISCOVERY_LOCK_TIMEOUT_MS}ms"},
+        for platform in _PLATFORMS:
+            run_ids_by_platform[platform] = set(
+                facts.list_shadow_scan_run_ids(db, platform=platform)
             )
-            discovered_run_ids = set(
-                facts.list_shadow_delivery_due_run_ids(db, platform=_PLATFORM)
-            )
-    except Exception:
-        # 补偿发现是增量重试：设置、SELECT、会话退出/回滚任一阶段失败都只跳过
-        # 本轮补偿，不拖累本轮的影子 scan/merge 入队与随后的现行归档；候选
-        # 只在会话正常退出后转正，失败时已取得的结果不得被消费。
-        logger.exception("shadow_delivery_discovery_failed platform=%s", _PLATFORM)
-    else:
-        delivery_run_ids = discovered_run_ids
-    for run_id in sorted(run_ids | set(merge_run_ids) | delivery_run_ids):
+        merge_run_ids = set(facts.list_pending_shadow_merge_run_ids(db, now=now))
+    delivery_run_ids_by_platform: dict[str, set[int]] = {p: set() for p in _PLATFORMS}
+    for platform in _PLATFORMS:
         try:
             with SessionLocal() as db:
-                pending = _advance_run(db, run_id, root, now, settings) if run_id in run_ids else []
+                db.execute(
+                    text("SELECT set_config('lock_timeout', :value, true)"),
+                    {"value": f"{_DELIVERY_DISCOVERY_LOCK_TIMEOUT_MS}ms"},
+                )
+                discovered_run_ids = set(
+                    facts.list_shadow_delivery_due_run_ids(db, platform=platform)
+                )
+        except Exception:
+            logger.exception("shadow_delivery_discovery_failed platform=%s", platform)
+        else:
+            delivery_run_ids_by_platform[platform] = discovered_run_ids
+    all_run_ids = set(merge_run_ids)
+    for ids in run_ids_by_platform.values():
+        all_run_ids |= ids
+    for ids in delivery_run_ids_by_platform.values():
+        all_run_ids |= ids
+    for run_id in sorted(all_run_ids):
+        try:
+            with SessionLocal() as db:
+                pending: list[tuple[int, bool]] = []
+                for platform in _PLATFORMS:
+                    if run_id in run_ids_by_platform[platform]:
+                        pending.extend(
+                            _advance_run(db, run_id, root, now, settings, platform=platform)
+                        )
                 merges = facts.pending_shadow_merge_ids(db, plan_run_id=run_id, now=now)
                 db.commit()
             for round_id in merges:
@@ -402,10 +435,11 @@ def sweep_shadow_scan_rounds(*, now=None):
                     fact_round_id=round_id,
                     is_final=is_final,
                 )
-            if run_id in delivery_run_ids:
-                shadow_delivery.try_register_delivery_version(
-                    run_id, platform=_PLATFORM,
-                )
+            for platform in _PLATFORMS:
+                if run_id in delivery_run_ids_by_platform[platform]:
+                    shadow_delivery.try_register_delivery_version(
+                        run_id, platform=platform,
+                    )
         except Exception:
             logger.exception("shadow_scan_sweep_failed plan_run=%d", run_id)
 
@@ -422,33 +456,31 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
     with SessionLocal() as db:
         if _locked_run(db, plan_run_id) is None:
             return []
-        partition = facts.get_partition_mode(db, plan_run_id=plan_run_id, platform=_PLATFORM)
-        if partition is not None and partition.shadow_settled_at is not None:
-            return []
         row = facts.get_scan_round(db, round_id=fact_round_id)
         if (
             row is None
             or row.plan_run_id != plan_run_id
-            or row.platform != _PLATFORM
+            or row.platform not in _PLATFORMS
             or row.status == facts.SCAN_ROUND_STATUS_CLOSED
         ):
             return []
+        platform = row.platform
+        partition = facts.get_partition_mode(db, plan_run_id=plan_run_id, platform=platform)
+        if partition is not None and partition.shadow_settled_at is not None:
+            return []
         if partition is None:
-            # 同上：本函数提交后立刻返回下发载荷，模式必须在同一事务、同一次提交里固化。
             prepare_action = admission.partition_action(
                 db,
                 plan_run_id,
-                platform=_PLATFORM,
+                platform=platform,
                 entrypoint=admission.ENTRY_SHADOW_PREPARE,
                 record_current_fallback=True,
             )
             if prepare_action.held:
-                # 候选在等能力证据：轮次已存在也不能下发扫描（裁决第 2 项）。轮次保持未执行，
-                # 由下一次 sweep 在模式固化后继续；此处不覆盖记账，避免把「等待」写成「缺失」。
                 logger.info(
                     "shadow_scan_dispatch_hold plan_run=%d fact_round_id=%d platform=%s "
                     "reason=%s",
-                    plan_run_id, fact_round_id, _PLATFORM, prepare_action.reason,
+                    plan_run_id, fact_round_id, platform, prepare_action.reason,
                 )
                 db.commit()
                 return []
@@ -466,6 +498,7 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
         host_states = {host.id: host for host in db.execute(
             select(Host).where(Host.id.in_(targets)),
         ).scalars()}
+        required_cap = required_capability_for_platform(platform)
         dispatches = []
         for host, status, retired in iter_plan_run_scan_hosts(db, plan_run_id):
             if host not in targets:
@@ -473,7 +506,7 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
             unit = next(u for u in coverage if u["host_id"] == host)
             host_row = host_states.get(host)
             evidence = evaluate_host_capability(
-                host_row, now=now,
+                host_row, now=now, required=required_cap,
                 retired=retired or bool(host_row is not None and host_row.retired_at is not None),
             )
             if not evidence.verified:
@@ -481,13 +514,13 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
                 logger.warning(
                     "shadow_scan_capability_unverified plan_run=%d fact_round_id=%d "
                     "host=%s platform=%s reason=%s",
-                    plan_run_id, row.id, host, _PLATFORM, evidence.reason,
+                    plan_run_id, row.id, host, platform, evidence.reason,
                 )
                 continue
             unit.pop("reason", None)
             if status == "ONLINE" and not retired:
                 spill = facts.list_partition_spill_inputs(
-                    db, plan_run_id=plan_run_id, platform=_PLATFORM, host_id=host
+                    db, plan_run_id=plan_run_id, platform=platform, host_id=host
                 )
                 payload = build_scan_now_payload(
                     db,
@@ -496,16 +529,18 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
                     is_final=row.kind != facts.SCAN_ROUND_KIND_PERIODIC,
                     fact_round_id=row.id,
                     spill_inputs=spill,
+                    platform=platform,
                 )
                 if payload["device_serials"]:
                     reserved_at = now.isoformat()
                     unit["last_dispatched_at"] = reserved_at
                     dispatches.append(ShadowScanDispatch(host, payload, reserved_at))
                 else:
-                    logger.warning("shadow_scan_no_partition_serials round=%d host=%s", row.id, host)
+                    logger.warning(
+                        "shadow_scan_no_partition_serials round=%d host=%s platform=%s",
+                        row.id, host, platform,
+                    )
         if coverage != row.expected_set:
-            # 行锁内先保留下发时间，再由 scan_task 发出命令；并行任务不能重复下发。
-            # 提交后若执行中断，超过现行 scan_task 超时后恢复。
             facts.record_scan_round_coverage(db, round_id=row.id, coverage=coverage)
         facts.set_scan_round_status(db, round_id=row.id, status=facts.SCAN_ROUND_STATUS_RUNNING)
         db.commit()
@@ -513,13 +548,7 @@ def prepare_shadow_scan(plan_run_id, fact_round_id) -> list[ShadowScanDispatch]:
 
 
 def verify_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScanDispatch) -> str | None:
-    """Re-check heartbeat evidence immediately before the actual send.
-
-    Returns the capability-bearing Agent instance id only while the same
-    reservation is still open and the current heartbeat still proves the
-    capability. A late heartbeat that withdrew capability, or a reconnect to a
-    different instance, makes this return ``None``.
-    """
+    """Re-check heartbeat evidence immediately before the actual send."""
     with SessionLocal() as db:
         if _locked_run(db, plan_run_id) is None:
             return None
@@ -527,7 +556,7 @@ def verify_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScan
         if (
             row is None
             or row.plan_run_id != plan_run_id
-            or row.platform != _PLATFORM
+            or row.platform not in _PLATFORMS
             or row.status == facts.SCAN_ROUND_STATUS_CLOSED
         ):
             return None
@@ -542,13 +571,16 @@ def verify_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScan
         ):
             return None
         evidence = load_host_capability_evidence(
-            db, dispatch.host_id, now=datetime.now(timezone.utc),
+            db,
+            dispatch.host_id,
+            now=datetime.now(timezone.utc),
+            required=required_capability_for_platform(row.platform),
         )
         if not evidence.verified:
             logger.warning(
                 "shadow_scan_capability_unverified_before_send plan_run=%d "
                 "fact_round_id=%d host=%s platform=%s reason=%s",
-                plan_run_id, fact_round_id, dispatch.host_id, _PLATFORM,
+                plan_run_id, fact_round_id, dispatch.host_id, row.platform,
                 evidence.reason,
             )
             return None
@@ -557,10 +589,6 @@ def verify_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScan
 
 def reject_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScanDispatch) -> None:
     """Record the rejection for this reservation and preserve its retry deadline."""
-    logger.warning(
-        "shadow_scan_capability_unverified_at_send plan_run=%d fact_round_id=%d host=%s platform=%s",
-        plan_run_id, fact_round_id, dispatch.host_id, _PLATFORM,
-    )
     with SessionLocal() as db:
         if _locked_run(db, plan_run_id) is None:
             return
@@ -568,10 +596,14 @@ def reject_shadow_scan_dispatch(plan_run_id, fact_round_id, dispatch: ShadowScan
         if (
             row is None
             or row.plan_run_id != plan_run_id
-            or row.platform != _PLATFORM
+            or row.platform not in _PLATFORMS
             or row.status == facts.SCAN_ROUND_STATUS_CLOSED
         ):
             return
+        logger.warning(
+            "shadow_scan_capability_unverified_at_send plan_run=%d fact_round_id=%d host=%s platform=%s",
+            plan_run_id, fact_round_id, dispatch.host_id, row.platform,
+        )
         coverage = [dict(unit) for unit in row.expected_set]
         for unit in coverage:
             if (
