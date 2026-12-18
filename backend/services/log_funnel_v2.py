@@ -31,10 +31,11 @@ import uuid
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
-from sqlalchemy import case, select
+from sqlalchemy import case, exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from backend.agent.contracts.device_return import (
     DEBT_STATE_OPEN,
@@ -305,6 +306,14 @@ def _resolve_optional_store(store: Optional[ObjectStoreClient]) -> Optional[Obje
     return None
 
 
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _is_stale_epoch_or_lease(
     state: V2JobStreamState,
     execution_epoch: int,
@@ -317,10 +326,25 @@ def _is_stale_epoch_or_lease(
     if (
         state.execution_epoch == execution_epoch
         and state.lease_fencing_token > 0
-        and lease_fencing_token > 0
         and lease_fencing_token < state.lease_fencing_token
     ):
         return "stale_lease"
+    return None
+
+
+def _upload_receipt_fence_error(
+    receipt: agent_v2_pb2.RepresentativeUploadReceipt,
+    *,
+    expected_epoch: int,
+    expected_lease: int,
+) -> Optional[str]:
+    """校验代表回执的 ``(execution_epoch, lease_fencing_token)`` 与授权发生代次一致（ADR-0074 D5.1）。"""
+    rec_epoch = int(receipt.execution_epoch or 0)
+    rec_lease = int(receipt.lease_fencing_token or 0)
+    if expected_epoch > 0 and rec_epoch != expected_epoch:
+        return "stale_epoch_or_lease"
+    if expected_lease > 0 and rec_lease != expected_lease:
+        return "stale_epoch_or_lease"
     return None
 
 
@@ -697,7 +721,12 @@ async def ingest_launch_receipt(
         state.launched_at = launched_dt
         state.updated_at = ts
 
-        job = await session.get(JobInstance, job_id)
+        # N3: 与 ingest_job_completion 统一锁序（先 V2JobStreamState 后 JobInstance FOR UPDATE）
+        job = (
+            await session.execute(
+                select(JobInstance).where(JobInstance.id == job_id).with_for_update()
+            )
+        ).scalar_one_or_none()
         if job is not None and job.status == JobStatus.PENDING.value:
             JobStateMachine.transition(job, JobStatus.RUNNING, reason="v2_launch_receipt")
             if job.started_at is None:
@@ -785,17 +814,33 @@ async def ingest_collector_health(
             return CollectorHealthIngestResult(
                 accepted=False, job_id=job_id, status=status_str, reason="stale_stream_seq",
             )
-        elif (
-            stream_seq == state.collector_health_seq
-            and status_str == "OK"
-            and state.last_poll_ok_at is not None
-            and last_poll_dt is not None
-            and last_poll_dt < state.last_poll_ok_at
-        ):
-            await session.rollback()
-            return CollectorHealthIngestResult(
-                accepted=False, job_id=job_id, status=status_str, reason="stale_poll_timestamp",
-            )
+        elif stream_seq == state.collector_health_seq and status_str == "OK":
+            # R3（#3786）：当前存在活跃告警时，同代次同 stream_seq 的 OK 必须携带严格晚于
+            # 已记录 last_poll_ok_at 的新轮询时间戳，防止乱序/重投旧 OK 静默熄灭告警。
+            if state.health_alert_active or state.collector_health_status not in ("OK", "UNSPECIFIED"):
+                if last_poll_dt is None or (
+                    state.last_poll_ok_at is not None
+                    and last_poll_dt <= state.last_poll_ok_at
+                ):
+                    await session.rollback()
+                    return CollectorHealthIngestResult(
+                        accepted=False,
+                        job_id=job_id,
+                        status=status_str,
+                        reason="stale_poll_timestamp",
+                    )
+            elif (
+                state.last_poll_ok_at is not None
+                and last_poll_dt is not None
+                and last_poll_dt < state.last_poll_ok_at
+            ):
+                await session.rollback()
+                return CollectorHealthIngestResult(
+                    accepted=False,
+                    job_id=job_id,
+                    status=status_str,
+                    reason="stale_poll_timestamp",
+                )
 
         if lease_token > state.lease_fencing_token:
             state.lease_fencing_token = lease_token
@@ -877,6 +922,10 @@ async def ingest_log_occurrence(
         raise PoisonPayloadError(
             f"LogOccurrenceSummary missing required fields "
             f"(job={job_id}, epoch={epoch}, occ_key={bool(occ_key)}, sig={bool(issue_sig)}, serial={bool(serial)})"
+        )
+    if len(occ_key) > 64:
+        raise PoisonPayloadError(
+            f"LogOccurrenceSummary occurrence_key exceeds 64 chars (len={len(occ_key)})"
         )
 
     ts = now or _utcnow()
@@ -1094,12 +1143,22 @@ async def ingest_upload_receipt(
                     V2LogOccurrence.issue_signature_id,
                     V2LogOccurrence.host_id,
                     V2LogOccurrence.device_serial,
+                    V2LogOccurrence.execution_epoch,
+                    V2LogOccurrence.lease_fencing_token,
                 ).where(V2LogOccurrence.upload_grant_id == grant_id)
             )
         ).first()
 
     if snapshot is None:
         return UploadReceiptResult(handled=False, grant_id=grant_id, reason="unknown_grant")
+    # R2.1（ADR-0074 D5.1）：校验代表回执的 (execution_epoch, lease_fencing_token) 围栏
+    fence_err = _upload_receipt_fence_error(
+        receipt,
+        expected_epoch=int(snapshot.execution_epoch or 0),
+        expected_lease=int(snapshot.lease_fencing_token or 0),
+    )
+    if fence_err is not None:
+        return UploadReceiptResult(handled=False, grant_id=grant_id, reason=fence_err)
     if snapshot.upload_state == UPLOAD_STATE_VERIFIED:
         return UploadReceiptResult(
             handled=True, grant_id=grant_id, verified=True, idempotent=True,
@@ -1202,6 +1261,14 @@ async def ingest_upload_receipt(
         if row is None or row.upload_grant_id != grant_id:
             await session.rollback()
             return UploadReceiptResult(handled=False, grant_id=grant_id, reason="unknown_grant")
+        row_fence_err = _upload_receipt_fence_error(
+            receipt,
+            expected_epoch=int(row.execution_epoch or 0),
+            expected_lease=int(row.lease_fencing_token or 0),
+        )
+        if row_fence_err is not None:
+            await session.rollback()
+            return UploadReceiptResult(handled=False, grant_id=grant_id, reason=row_fence_err)
         if row.upload_state == UPLOAD_STATE_VERIFIED:
             await session.rollback()
             return UploadReceiptResult(
@@ -1307,8 +1374,15 @@ async def reconcile_expired_representative_grants(
     settings: Optional[LogFunnelV2Settings] = None,
     now: Optional[datetime] = None,
     limit: int = 50,
+    root_plan_run_id: Optional[int] = None,
 ) -> tuple[int, int]:
-    """扫描已超期未回执的 ``GRANTED`` 代表，标记 ``FAILED`` 并自动顺位切换下一候选。
+    """扫描已超期未回执的 ``GRANTED`` 代表与无活跃代表的 ``NONE`` 遗留组并补发顺位授权。
+
+    R4 保障：
+    1. 逐条独立发布 NATS 并在异常时隔离捕获，单条失败仅回滚该条（``GRANTED → NONE``），
+       绝不中断循环把同批其余候选遗留为未发指令的孤儿 ``GRANTED``；
+    2. 同步扫查无 ``GRANTED``/``VERIFIED`` 活跃代表但仍存在 ``NONE`` 候选的问题组
+       （例如先前因 NATS 瞬态故障被回滚至 ``NONE`` 的组），确保下轮自动补选永不卡死。
 
     返回 ``(expired_count, failover_count)``。
     """
@@ -1322,15 +1396,19 @@ async def reconcile_expired_representative_grants(
     pending_dispatches: list[_PendingGrantDispatch] = []
 
     async with session_factory() as session:
+        expired_filters = [
+            V2LogOccurrence.upload_state == UPLOAD_STATE_GRANTED,
+            V2LogOccurrence.upload_granted_at.is_not(None),
+            V2LogOccurrence.upload_granted_at < cutoff,
+        ]
+        if root_plan_run_id is not None:
+            expired_filters.append(V2LogOccurrence.root_plan_run_id == int(root_plan_run_id))
+
         expired_rows = (
             await session.execute(
                 select(V2LogOccurrence)
-                .where(
-                    V2LogOccurrence.upload_state == UPLOAD_STATE_GRANTED,
-                    V2LogOccurrence.upload_granted_at.is_not(None),
-                    V2LogOccurrence.upload_granted_at < cutoff,
-                )
-                .order_by(V2LogOccurrence.upload_granted_at.asc())
+                .where(*expired_filters)
+                .order_by(V2LogOccurrence.upload_granted_at.asc(), V2LogOccurrence.id.asc())
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
@@ -1359,6 +1437,64 @@ async def reconcile_expired_representative_grants(
                 )
                 if dispatch is not None:
                     pending_dispatches.append(dispatch)
+
+        # R4 兜底：补选存在 NONE 候选但同组无活跃 GRANTED/VERIFIED 代表的问题组
+        # （例如上一轮 NATS 发布瞬态失败被回滚至 NONE 的组）。
+        if active_store is not None and active_bus is not None:
+            active_alias = aliased(V2LogOccurrence)
+            has_active_rep = exists(
+                select(active_alias.id).where(
+                    active_alias.root_plan_run_id == V2LogOccurrence.root_plan_run_id,
+                    active_alias.platform == V2LogOccurrence.platform,
+                    active_alias.build_version == V2LogOccurrence.build_version,
+                    active_alias.issue_signature_id == V2LogOccurrence.issue_signature_id,
+                    active_alias.is_representative.is_(True),
+                    active_alias.upload_state.in_(
+                        (UPLOAD_STATE_GRANTED, UPLOAD_STATE_VERIFIED)
+                    ),
+                )
+            )
+            group_filters = [
+                V2LogOccurrence.upload_state == UPLOAD_STATE_NONE,
+                ~has_active_rep,
+            ]
+            if root_plan_run_id is not None:
+                group_filters.append(
+                    V2LogOccurrence.root_plan_run_id == int(root_plan_run_id)
+                )
+            unrepresented_groups = (
+                await session.execute(
+                    select(
+                        V2LogOccurrence.root_plan_run_id,
+                        V2LogOccurrence.platform,
+                        V2LogOccurrence.build_version,
+                        V2LogOccurrence.issue_signature_id,
+                    )
+                    .where(*group_filters)
+                    .distinct()
+                    .order_by(
+                        V2LogOccurrence.root_plan_run_id.asc(),
+                        V2LogOccurrence.platform.asc(),
+                        V2LogOccurrence.build_version.asc(),
+                        V2LogOccurrence.issue_signature_id.asc(),
+                    )
+                    .limit(limit)
+                )
+            ).all()
+
+            for grp in unrepresented_groups:
+                dispatch = await _try_claim_representative_in_tx(
+                    session,
+                    root_plan_run_id=int(grp.root_plan_run_id),
+                    platform=str(grp.platform),
+                    build_version=str(grp.build_version),
+                    issue_signature_id=int(grp.issue_signature_id),
+                    bucket=active_store.bucket_for_role(ObjectRole.EVIDENCE),
+                    now=ts,
+                )
+                if dispatch is not None:
+                    pending_dispatches.append(dispatch)
+
         await session.commit()
 
     failover_count = 0
@@ -1366,14 +1502,22 @@ async def reconcile_expired_representative_grants(
         for dispatch in sorted(
             pending_dispatches, key=lambda item: item.occurrence_row_id
         ):
-            await _publish_representative_grant_or_rollback(
-                dispatch,
-                store=active_store,
-                bus=active_bus,
-                session_factory=session_factory,
-                grant_ttl_seconds=cfg.stp_v2_log_funnel_grant_ttl_seconds,
-            )
-            failover_count += 1
+            try:
+                await _publish_representative_grant_or_rollback(
+                    dispatch,
+                    store=active_store,
+                    bus=active_bus,
+                    session_factory=session_factory,
+                    grant_ttl_seconds=cfg.stp_v2_log_funnel_grant_ttl_seconds,
+                )
+                failover_count += 1
+            except Exception:
+                logger.warning(
+                    "v2_reconcile_grant_publish_failed_rolled_back grant_id=%s row_id=%d",
+                    dispatch.grant_id,
+                    dispatch.occurrence_row_id,
+                    exc_info=True,
+                )
 
     return expired_count, failover_count
 
@@ -1486,9 +1630,17 @@ async def ingest_job_completion(
         if job is not None and plan_run_id <= 0:
             plan_run_id = int(job.plan_run_id)
 
-        # 1) 优先判幂等重放与载荷冲突（07-execution-protocol §1）
+        # 1) 已终态分支：先校验旧代次/租约围栏（R2.2 / ADR-0074 D5.1），再判幂等重放与载荷冲突
         if state.terminal_status is not None:
-            if state.terminal_payload_digest == digest:
+            stale_settled = _is_stale_epoch_or_lease(state, epoch, lease_token)
+            if stale_settled is not None:
+                ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+                lease_disposition = str(state.lease_disposition or "already_settled")
+                detail = stale_settled
+            elif (
+                epoch == int(state.execution_epoch)
+                and state.terminal_payload_digest == digest
+            ):
                 ack_status = agent_v2_pb2.TERMINAL_ACK_IDEMPOTENT_DUPLICATE
                 lease_disposition = str(state.lease_disposition or "already_settled")
                 detail = "idempotent_duplicate"
@@ -1501,7 +1653,12 @@ async def ingest_job_completion(
                 )
             await session.rollback()
         elif job is not None and job.status in _TERMINAL_JOB_STATUSES:
-            if job.terminal_payload_digest and job.terminal_payload_digest == digest:
+            stale_settled = _is_stale_epoch_or_lease(state, epoch, lease_token)
+            if stale_settled is not None:
+                ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+                lease_disposition = "already_settled"
+                detail = stale_settled
+            elif job.terminal_payload_digest and job.terminal_payload_digest == digest:
                 ack_status = agent_v2_pb2.TERMINAL_ACK_IDEMPOTENT_DUPLICATE
                 lease_disposition = "already_settled"
                 detail = "idempotent_duplicate_from_job"
@@ -1511,45 +1668,46 @@ async def ingest_job_completion(
                 detail = f"job_already_terminal:{job.status}"
             await session.rollback()
         else:
-            # 2) 代次与租约围栏校验（ADR-0019 / ADR-0074 D5）
+            # 2) 代次与租约围栏校验（ADR-0019 / ADR-0074 D5.1 & D5.2 / 07-execution-protocol §1）
             stale = _is_stale_epoch_or_lease(state, epoch, lease_token)
             if stale is None and job is not None:
-                active_lease = (
-                    await session.execute(
-                        select(DeviceLease).where(
-                            DeviceLease.device_id == job.device_id,
-                            DeviceLease.status == LeaseStatus.ACTIVE.value,
-                        )
-                    )
-                ).scalars().first()
-                if active_lease is not None:
-                    if (
-                        active_lease.lease_type != LeaseType.JOB.value
-                        or active_lease.job_id != job.id
-                    ):
-                        stale = "lease_owned_by_other"
-                    elif (
-                        int(active_lease.lease_generation or 0) > 0
-                        and lease_token != int(active_lease.lease_generation)
-                    ):
-                        stale = "lease_fencing_token_mismatch"
+                if job.status == JobStatus.UNKNOWN.value:
+                    # R1（ADR-0074 D5.2）：围栏态 UNKNOWN 必须先经 JobResumeRequest/Response
+                    # 完成代次提升与租约续签恢复为 RUNNING，严禁隐式 UNKNOWN → RUNNING → 终态。
+                    stale = "unknown_job_requires_resume_handshake"
                 else:
-                    prior_job_lease_id = (
+                    active_lease = (
                         await session.execute(
-                            select(DeviceLease.id)
-                            .where(DeviceLease.job_id == job.id)
-                            .limit(1)
+                            select(DeviceLease).where(
+                                DeviceLease.device_id == job.device_id,
+                                DeviceLease.status == LeaseStatus.ACTIVE.value,
+                            )
                         )
-                    ).scalar_one_or_none()
-                    if prior_job_lease_id is not None:
-                        stale = "lease_expired_or_released"
-                if stale is None and job.status == JobStatus.UNKNOWN.value:
-                    if (
-                        active_lease is None
-                        or lease_token <= 0
-                        or int(active_lease.lease_generation or 0) != lease_token
-                    ):
-                        stale = "unknown_job_unrecovered_lease"
+                    ).scalars().first()
+                    if active_lease is not None:
+                        expires_at = _as_utc(active_lease.expires_at)
+                        if (
+                            active_lease.lease_type != LeaseType.JOB.value
+                            or active_lease.job_id != job.id
+                        ):
+                            stale = "lease_owned_by_other"
+                        elif (
+                            int(active_lease.lease_generation or 0) > 0
+                            and lease_token != int(active_lease.lease_generation)
+                        ):
+                            stale = "lease_fencing_token_mismatch"
+                        elif expires_at is None or expires_at <= ts:
+                            stale = "lease_expired"
+                    else:
+                        prior_job_lease_id = (
+                            await session.execute(
+                                select(DeviceLease.id)
+                                .where(DeviceLease.job_id == job.id)
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        if prior_job_lease_id is not None:
+                            stale = "lease_expired_or_released"
 
             if stale is not None:
                 ack_status = agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
@@ -1585,8 +1743,6 @@ async def ingest_job_completion(
                     try:
                         if job.status == JobStatus.PENDING.value and target_status == JobStatus.COMPLETED:
                             JobStateMachine.transition(job, JobStatus.RUNNING, reason="v2_complete_implicit_run")
-                        elif job.status == JobStatus.UNKNOWN.value:
-                            JobStateMachine.transition(job, JobStatus.RUNNING, reason="v2_late_completion_recovery")
                         JobStateMachine.transition(
                             job, target_status, reason=(report.termination_reason or "v2_complete"),
                         )
@@ -1788,11 +1944,26 @@ class V2LogFunnelConsumer:
         task = self._task
         self._task = None
         if task is not None and not task.done():
-            task.cancel()
+            # N2: 先给在途单条 _handle_message 有界排空窗口完成 commit + ack，超时再 cancel
+            drain_timeout = min(max(self._fetch_timeout + 1.5, 2.0), 5.0)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=drain_timeout)
+                return
+            except asyncio.TimeoutError:
+                task.cancel()
+            except asyncio.CancelledError:
+                return
             try:
                 await task
             except asyncio.CancelledError:
                 pass
+
+    @staticmethod
+    def _nak_backoff_seconds(msg: Any) -> float:
+        meta = getattr(msg, "metadata", None)
+        delivered = int(getattr(meta, "num_delivered", 1) or 1)
+        exp = max(0, min(delivered - 1, 5))
+        return float(min(2.0 * (2**exp), 60.0))
 
     async def _handle_message(self, msg: Any, bus: NatsBus) -> None:
         try:
@@ -1817,13 +1988,15 @@ class V2LogFunnelConsumer:
         except asyncio.CancelledError:
             raise
         except Exception:
+            delay = self._nak_backoff_seconds(msg)
             logger.warning(
-                "v2_log_funnel_transient_error_naking subject=%s",
+                "v2_log_funnel_transient_error_naking subject=%s delay=%.1fs",
                 getattr(msg, "subject", "?"),
+                delay,
                 exc_info=True,
             )
             try:
-                await msg.nak(delay=2.0)
+                await msg.nak(delay=delay)
             except Exception:
                 logger.debug("v2_log_funnel_nak_failed", exc_info=True)
 
@@ -1839,7 +2012,8 @@ class V2LogFunnelConsumer:
                     ack_policy=AckPolicy.EXPLICIT,
                     deliver_policy=DeliverPolicy.ALL,
                     ack_wait=float(self._settings.stp_v2_log_funnel_ack_wait_seconds),
-                    max_deliver=10,
+                    # N2: 瞬态存储/DB 抖动无限重试（配指数退避 nak 2s→60s），毒丸仍由 PoisonPayloadError 立即 term()
+                    max_deliver=-1,
                     filter_subjects=list(FUNNEL_FILTER_SUBJECTS),
                 )
                 sub = await bus.jetstream.pull_subscribe(

@@ -415,7 +415,53 @@ async def test_collector_health_fences_stale_epoch_and_emits_explicit_alert(
         assert r_stale_seq.accepted is False
         assert r_stale_seq.reason == "stale_stream_seq"
 
-        # 真实恢复：同代次同 stream_seq 但更新的 last_poll_ok_unix_ms
+        # R3（#3786）：同代次同 stream_seq 且同 last_poll_ok_unix_ms 的重投/乱序旧 OK
+        # 绝不得静默清除刚触发的 PERMISSION_DENIED 告警！
+        r_same_ts_ok = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job_id,
+                host_id="h-health",
+                device_serial="SER-H",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_OK,
+                last_poll_ok_unix_ms=t0_ms,
+                execution_epoch=2,
+                lease_fencing_token=1,
+                stream_seq=5,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_same_ts_ok.accepted is False
+        assert r_same_ts_ok.reason == "stale_poll_timestamp"
+
+        # R3 边界：last_poll_ok_unix_ms=0 的空时间戳 OK 同样不得清除活跃告警
+        r_zero_ts_ok = await ingest_collector_health(
+            agent_v2_pb2.CollectorHealthReport(
+                job_id=job_id,
+                host_id="h-health",
+                device_serial="SER-H",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+                status=agent_v2_pb2.COLLECTOR_HEALTH_OK,
+                last_poll_ok_unix_ms=0,
+                execution_epoch=2,
+                lease_fencing_token=1,
+                stream_seq=5,
+            ),
+            session_factory=async_db_factory,
+        )
+        assert r_zero_ts_ok.accepted is False
+        assert r_zero_ts_ok.reason == "stale_poll_timestamp"
+
+        async with async_db_factory() as session:
+            still_alert = (
+                await session.execute(
+                    select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+                )
+            ).scalar_one()
+            assert still_alert.collector_health_status == "PERMISSION_DENIED"
+            assert still_alert.health_alert_active is True
+
+        # 真实恢复：同代次同 stream_seq 但严格更新的 last_poll_ok_unix_ms
         r_ok = await ingest_collector_health(
             agent_v2_pb2.CollectorHealthReport(
                 job_id=job_id,
@@ -697,6 +743,25 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
     grant1 = env1.representative_upload_grant
     assert grant1.host_id == "host-1"
 
+    # (A0) R2.1 围栏：旧代次 / 旧租约 / 零值绕过失败回执不得打翻当前活跃 GRANTED 代表！
+    for bad_epoch, bad_lease in ((0, 0), (1, 0), (2, 1), (1, 99)):
+        stale_rec = await ingest_upload_receipt(
+            agent_v2_pb2.RepresentativeUploadReceipt(
+                grant_id=grant1.grant_id,
+                occurrence_key=occ_1,
+                object_key=grant1.object_key,
+                error_message="stale_worker_error",
+                execution_epoch=bad_epoch,
+                lease_fencing_token=bad_lease,
+            ),
+            session_factory=async_db_factory,
+            bus=bus,
+            store=store,
+        )
+        assert stale_rec.handled is False
+        assert stale_rec.reason == "stale_epoch_or_lease"
+    assert len(bus.published) == 1
+
     # (A) 对象存储瞬态故障必须上抛供 JetStream nak，绝不误判代表 FAILED！
     store.raise_on_stat = ObjectStoreError("transient S3 503")
     with pytest.raises(ObjectStoreError):
@@ -708,6 +773,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
                 sha256="a" * 64,
                 size_bytes=1024,
                 zstd_verified=True,
+                execution_epoch=grant1.execution_epoch,
+                lease_fencing_token=grant1.lease_fencing_token,
             ),
             session_factory=async_db_factory,
             bus=bus,
@@ -724,6 +791,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="a" * 64,
             size_bytes=1024,
             zstd_verified=True,
+            execution_epoch=grant1.execution_epoch,
+            lease_fencing_token=grant1.lease_fencing_token,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -778,6 +847,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="b" * 64,
             size_bytes=4096,
             zstd_verified=True,
+            execution_epoch=grant3.execution_epoch,
+            lease_fencing_token=grant3.lease_fencing_token,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -795,6 +866,8 @@ async def test_upload_receipt_stat_verification_failover_and_expiry_reconcile(as
             sha256="b" * 64,
             size_bytes=4096,
             zstd_verified=True,
+            execution_epoch=grant3.execution_epoch,
+            lease_fencing_token=grant3.lease_fencing_token,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -851,7 +924,7 @@ async def test_job_completion_settlement_debt_fencing_and_non_deduped_ack(async_
     )
     assert stale_res.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
 
-    # 合法完成：释放租约、持久化终态水印、发 ACCEPTED ACK
+    # 合法完成（epoch=2, lease=7）：释放租约、持久化终态水印、发 ACCEPTED ACK
     good_rep = agent_v2_pb2.JobCompletionReport(
         completion_id="cid-job1-ok",
         plan_run_id=pr1,
@@ -859,7 +932,7 @@ async def test_job_completion_settlement_debt_fencing_and_non_deduped_ack(async_
         job_id=job1,
         host_id=host_clean,
         device_serial="SER-C1",
-        execution_epoch=1,
+        execution_epoch=2,
         lease_fencing_token=7,
         terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
         terminal_payload_digest="e" * 64,
@@ -883,7 +956,27 @@ async def test_job_completion_settlement_debt_fencing_and_non_deduped_ack(async_
     assert len(ack_msg_ids) == 3
     assert ack_msg_ids[-1] != ack_msg_ids[-2]
 
-    # 不同 digest 冲突重放 → PAYLOAD_CONFLICT
+    # R2.2：已终态后收到旧 worker 的迟到报告（epoch=1 < 2, 不同 digest）→ 必须返回
+    # TERMINAL_ACK_STALE_EPOCH_OR_LEASE 而非 PAYLOAD_CONFLICT！
+    stale_after_settle = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-job1-old-worker",
+            plan_run_id=pr1,
+            root_plan_run_id=pr1,
+            job_id=job1,
+            host_id=host_clean,
+            device_serial="SER-C1",
+            execution_epoch=1,
+            lease_fencing_token=2,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_FAILED,
+            terminal_payload_digest="c" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert stale_after_settle.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+
+    # 同代次同租约不同 digest 冲突重放 → PAYLOAD_CONFLICT
     conflict_rep = agent_v2_pb2.JobCompletionReport(
         completion_id="cid-job1-conflict",
         plan_run_id=pr1,
@@ -891,7 +984,7 @@ async def test_job_completion_settlement_debt_fencing_and_non_deduped_ack(async_
         job_id=job1,
         host_id=host_clean,
         device_serial="SER-C1",
-        execution_epoch=1,
+        execution_epoch=2,
         lease_fencing_token=7,
         terminal_status=agent_v2_pb2.JOB_TERMINAL_FAILED,
         terminal_payload_digest="f" * 64,
@@ -915,7 +1008,7 @@ async def test_job_completion_settlement_debt_fencing_and_non_deduped_ack(async_
             issue_signature="mtk|NE|com.late",
             risk_level=agent_v2_pb2.RISK_LEVEL_B,
             event_dir_name="db.01.NE",
-            execution_epoch=1,
+            execution_epoch=2,
             lease_fencing_token=7,
             stream_seq=1,
         ),
@@ -1075,6 +1168,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
             sha256="c" * 64,
             size_bytes=512,
             zstd_verified=True,
+            execution_epoch=grant.execution_epoch,
+            lease_fencing_token=grant.lease_fencing_token,
         ),
     )
     transient_msg = _FakeJetStreamMsg(
@@ -1086,6 +1181,31 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
     assert transient_msg.nak_delay == 2.0
     assert transient_msg.acked is False
     assert transient_msg.termed is False
+
+    # N2: 指数退避 nak 延迟校验（2s → 4s → 8s → ... → 60s）
+    assert V2LogFunnelConsumer._nak_backoff_seconds(type("_M", (), {"metadata": type("_MD", (), {"num_delivered": 1})()})()) == 2.0
+    assert V2LogFunnelConsumer._nak_backoff_seconds(type("_M", (), {"metadata": type("_MD", (), {"num_delivered": 4})()})()) == 16.0
+    assert V2LogFunnelConsumer._nak_backoff_seconds(type("_M", (), {"metadata": type("_MD", (), {"num_delivered": 20})()})()) == 60.0
+
+    # N4: 超长 occurrence_key (>64) 必须显式按毒丸拒收，不得静默截断合并！
+    with pytest.raises(PoisonPayloadError, match="exceeds 64 chars"):
+        await ingest_log_occurrence(
+            agent_v2_pb2.LogOccurrenceSummary(
+                plan_run_id=930001,
+                root_plan_run_id=930001,
+                job_id=930011,
+                host_id="h-nak",
+                device_serial="SER-NAK",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+                build_version="V300",
+                occurrence_key="x" * 71,
+                issue_signature="mtk|ANR|com.nak",
+                execution_epoch=1,
+                lease_fencing_token=1,
+                stream_seq=2,
+            ),
+            session_factory=async_db_factory,
+        )
 
     # 3) 瞬态故障自愈测试：若顺位切换时 NATS 发布失败，重投失败回执必须自动补发下一候选授权
     #    且全部候选耗尽时返回 exhausted=True
@@ -1140,6 +1260,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
         grant_id=r_h1.grant_id,
         occurrence_key=occ_h1,
         error_message="spool_dir_missing",
+        execution_epoch=1,
+        lease_fencing_token=1,
     )
     with pytest.raises(RuntimeError, match="simulated transient NATS publish failure"):
         await ingest_upload_receipt(
@@ -1167,6 +1289,8 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
             grant_id=healed.failover_grant_id,
             occurrence_key=occ_h2,
             error_message="disk_io_error",
+            execution_epoch=1,
+            lease_fencing_token=2,
         ),
         session_factory=async_db_factory,
         bus=bus,
@@ -1185,3 +1309,188 @@ async def test_consumer_terms_poison_and_naks_transient_errors(async_db_factory)
     assert out is None
     with pytest.raises(PoisonPayloadError):
         await dispatch_funnel_envelope_bytes(b"\xff\xff\xff\xff", session_factory=async_db_factory)
+
+
+# ── 8. R1 专项：UNKNOWN 作业必须拒收直接终态，且过期租约不得结算 ─────────────
+
+
+@pytest.mark.asyncio
+async def test_job_completion_rejects_unknown_job_and_expired_lease(async_db_factory):
+    bus = _FakeNatsBus()
+
+    # (1) UNKNOWN 态作业即便持有未过期 ACTIVE 租约，也必须拒收直接 COMPLETED（ADR-0074 D5.2）
+    host_u = f"h-unk-{uuid.uuid4().hex[:6]}"
+    pr_u, _dev_u, job_u = await _seed_job_graph(
+        async_db_factory,
+        host_id=host_u,
+        serial=f"SER-U-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.UNKNOWN.value,
+        lease_generation=5,
+    )
+    unk_res = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-unk-bypass",
+            plan_run_id=pr_u,
+            root_plan_run_id=pr_u,
+            job_id=job_u,
+            host_id=host_u,
+            device_serial="SER-U",
+            execution_epoch=1,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="1" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert unk_res.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    assert unk_res.detail == "unknown_job_requires_resume_handshake"
+
+    async with async_db_factory() as session:
+        job_row = await session.get(JobInstance, job_u)
+        assert job_row is not None
+        assert job_row.status == JobStatus.UNKNOWN.value
+
+    # (2) RUNNING 作业若 ACTIVE 租约已过期（expires_at <= now）同样必须拒收终态
+    host_e = f"h-exp-{uuid.uuid4().hex[:6]}"
+    pr_e, dev_e, job_e = await _seed_job_graph(
+        async_db_factory,
+        host_id=host_e,
+        serial=f"SER-E-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.RUNNING.value,
+        lease_generation=6,
+    )
+    async with async_db_factory() as session:
+        lease_row = (
+            await session.execute(
+                select(DeviceLease).where(
+                    DeviceLease.device_id == dev_e,
+                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                )
+            )
+        ).scalar_one()
+        lease_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        await session.commit()
+
+    exp_res = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-exp-lease",
+            plan_run_id=pr_e,
+            root_plan_run_id=pr_e,
+            job_id=job_e,
+            host_id=host_e,
+            device_serial="SER-E",
+            execution_epoch=1,
+            lease_fencing_token=6,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="2" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+    )
+    assert exp_res.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    assert exp_res.detail == "lease_expired"
+
+    async with async_db_factory() as session:
+        job_e_row = await session.get(JobInstance, job_e)
+        assert job_e_row is not None
+        assert job_e_row.status == JobStatus.RUNNING.value
+
+
+# ── 9. R4 专项：批量超期切换发布失败隔离与全 NONE 遗留组自动补选 ─────────────
+
+
+@pytest.mark.asyncio
+async def test_reconcile_expired_grants_isolates_publish_failure_and_backfills_unrepresented_groups(
+    async_db_factory,
+):
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 950000 + int(uuid.uuid4().int % 10000)
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    # 构造两个独立问题组 Group A (JE) 与 Group B (NE)，每组各 2 个候选（首候选 GRANTED，次候选 NONE）
+    occ_a1, occ_a2 = uuid.uuid4().hex + uuid.uuid4().hex, uuid.uuid4().hex + uuid.uuid4().hex
+    occ_b1, occ_b2 = uuid.uuid4().hex + uuid.uuid4().hex, uuid.uuid4().hex + uuid.uuid4().hex
+    for idx, (occ_k, sig, hid, ser) in enumerate(
+        [
+            (occ_a1, "mtk|JE|com.group.a", "h-a-1", "SER-A1"),
+            (occ_a2, "mtk|JE|com.group.a", "h-a-2", "SER-A2"),
+            (occ_b1, "mtk|NE|com.group.b", "h-b-1", "SER-B1"),
+            (occ_b2, "mtk|NE|com.group.b", "h-b-2", "SER-B2"),
+        ],
+        start=1,
+    ):
+        await ingest_log_occurrence(
+            agent_v2_pb2.LogOccurrenceSummary(
+                plan_run_id=root_id,
+                root_plan_run_id=root_id,
+                job_id=950100 + idx,
+                host_id=hid,
+                device_serial=ser,
+                platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+                build_version="V400",
+                occurrence_key=occ_k,
+                issue_signature=sig,
+                risk_level=agent_v2_pb2.RISK_LEVEL_B,
+                execution_epoch=1,
+                lease_fencing_token=idx,
+                stream_seq=1,
+                occurred_at_unix_ms=now_ms + idx,
+            ),
+            session_factory=async_db_factory,
+            bus=bus,
+            store=store,
+            now=now,
+        )
+    assert len(bus.published) == 2
+
+    # 模拟第 1 组（occ_a2）顺位授权 NATS 发布失败，但第 2 组（occ_b2）必须正常发出且不中断！
+    bus.fail_next_publish = True
+    future_now = now + timedelta(seconds=1200)
+    expired_n, failover_n = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=LogFunnelV2Settings(stp_v2_log_funnel_grant_ttl_seconds=900),
+        now=future_now,
+        root_plan_run_id=root_id,
+    )
+    assert expired_n == 2
+    assert failover_n == 1
+    assert len(bus.published) == 3  # Group B 的 occ_b2 已成功发出 NATS 授权！
+
+    async with async_db_factory() as session:
+        rows = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.root_plan_run_id == root_id)
+            )
+        ).scalars().all()
+        state_map = {r.occurrence_key: r.upload_state for r in rows}
+        assert state_map[occ_a1] == UPLOAD_STATE_FAILED
+        assert state_map[occ_a2] == UPLOAD_STATE_NONE  # 失败自身干净回滚
+        assert state_map[occ_b1] == UPLOAD_STATE_FAILED
+        assert state_map[occ_b2] == UPLOAD_STATE_GRANTED  # 兄弟组未被中断、已发出指令
+
+    # 下轮 NATS 恢复后再跑 reconcile：自动兜底补选无活跃代表的 Group A (occ_a2)！
+    expired_n2, failover_n2 = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=LogFunnelV2Settings(stp_v2_log_funnel_grant_ttl_seconds=900),
+        now=future_now + timedelta(seconds=60),
+        root_plan_run_id=root_id,
+    )
+    assert expired_n2 == 0
+    assert failover_n2 == 1
+    assert len(bus.published) == 4
+
+    async with async_db_factory() as session:
+        row_a2 = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ_a2)
+            )
+        ).scalar_one()
+        assert row_a2.upload_state == UPLOAD_STATE_GRANTED
+        assert row_a2.is_representative is True
