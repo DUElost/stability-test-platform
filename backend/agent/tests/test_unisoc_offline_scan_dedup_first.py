@@ -403,3 +403,46 @@ def test_scan_runner_execute_job_respects_explicit_platform(monkeypatch):
         device_serials=("MTK_SN",), fact_round_id=11, platform="mtk",
     ))
     assert len(mtk_calls) == 1 and len(unisoc_calls) == 1
+
+
+def test_mtk_scan_runner_ignores_unisoc_events_for_empty_proof(monkeypatch):
+    """ADR-0062 场景 18：混部 PlanRun 中展锐 DLE 不得阻断 MTK 零故障空回执。"""
+    import backend.agent.scan_runner as scan_runner_mod
+
+    runner = ScanRunner.instance()
+    runner._configured = True
+    monkeypatch.setattr(
+        scan_runner_mod,
+        "load_scan_events",
+        lambda host_id, plan_run_id: [
+            {"id": "dle-u1", "platform": "unisoc", "serial": "0008NX26C3000254"},
+            {"id": "dle-u2", "platform": "UNISOC", "serial": "0008NX26C3000254"},
+        ],
+    )
+    captured: dict = {}
+
+    def _fake_local_scan(**kwargs):
+        captured.update(kwargs)
+        runner._last_empty_result_proof = "proven_empty"
+        return None
+
+    registered: list[tuple] = []
+    monkeypatch.setattr(runner, "run_local_scan", _fake_local_scan)
+    monkeypatch.setattr(
+        runner,
+        "_register_empty_receipt",
+        lambda plan_run_id, host_id, fact_round_id: registered.append(
+            (plan_run_id, host_id, fact_round_id)
+        ),
+    )
+
+    runner.run_scan_and_upload(
+        2337,
+        "172-21-15-66",
+        is_final=True,
+        device_serials=("ABBQNX6B27000081",),
+        fact_round_id=2296,
+    )
+    assert captured["empty_result_proof_blocked"] is None
+    assert runner._scan_events == []
+    assert registered == [(2337, "172-21-15-66", 2296)]

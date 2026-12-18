@@ -470,7 +470,15 @@ class ScanRunner:
         if not self.is_configured():
             logger.warning("control_scan_now_skip_runner_not_configured")
             return
-        events = load_scan_events(host_id, plan_run_id)
+        raw_events = load_scan_events(host_id, plan_run_id)
+        events = (
+            [
+                e for e in raw_events
+                if str(e.get("platform") or "mtk").strip().lower() == "mtk"
+            ]
+            if raw_events is not None
+            else None
+        )
         self._scan_events = events or []
         round_args = {}
         spill_unstaged = []
