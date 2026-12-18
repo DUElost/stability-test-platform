@@ -768,7 +768,11 @@ def build_control_handler(
                 logger.warning("control_scan_now_missing_plan_run_id")
                 return {"ok": False, "error": "missing plan_run_id"}
 
-            round_args = {key: payload[key] for key in ("fact_round_id", "spill_inputs") if key in payload}
+            round_args = {
+                key: payload[key]
+                for key in ("fact_round_id", "spill_inputs", "platform")
+                if key in payload
+            }
             ScanRunner.enqueue_scan_now(
                 int(plan_run_id),
                 host_id,

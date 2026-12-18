@@ -779,13 +779,11 @@ async def trigger_merge(
     # ADR-0062 D3 第 1 条（#4043）：下面这次 partition_rows 读取本身就是本请求的第一个
     # 分流点（决定要不要「先跑 scan」），所以模式必须在此之前提交；自动 merge_task 的分流点
     # 在 ``dedup_scan._partition_targets``，两处共用同一份准入决定，落库只有一条记录。
-    merge_action = partition_mode_admission.partition_action_at_entry(
+    merge_actions = partition_mode_admission.partition_actions_at_entry(
         run_id, entrypoint=partition_mode_admission.ENTRY_MERGE_ROUTE,
     )
     partitions = partition_rows(db, run_id)
-    # #4043 规划裁决第 2 项：候选在等能力证据时，MTK 既不是「现行可合并」也没有轮次可合，
-    # 不能拿旧链的「先跑 scan」前置去要求它——那会把等待状态读成一次可操作的合并请求。
-    held = [partition_mode_admission.DEDUP_PLATFORM_MTK] if merge_action.held else []
+    held = sorted(plat for plat, act in merge_actions.items() if act.held)
     current = [row["platform"] for row in partitions
                if row["mode"] == facts.PARTITION_MODE_CURRENT
                and row["platform"] not in held]

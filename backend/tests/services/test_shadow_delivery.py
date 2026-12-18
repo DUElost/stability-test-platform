@@ -389,11 +389,11 @@ def test_switch_off_periodic_and_non_mtk_do_not_register(
     assert _register(db_session, tmp_path) is None
     assert _versions(db_session) == []
 
-    unisoc = _round(db_session, 42, 2, "FINAL", [
-        {"host_id": sample_host.id, "platform": "unisoc", "coverage": "RECEIVED"},
-    ], platform="unisoc")
-    assert unisoc.kind == "FINAL"
-    assert _register(db_session, tmp_path, platform="unisoc") is None
+    unsupported = _round(db_session, 42, 2, "FINAL", [
+        {"host_id": sample_host.id, "platform": "qcom", "coverage": "RECEIVED"},
+    ], platform="qcom")
+    assert unsupported.kind == "FINAL"
+    assert _register(db_session, tmp_path, platform="qcom") is None
     assert _versions(db_session) == []
     assert periodic.merge_status == "OK"
 

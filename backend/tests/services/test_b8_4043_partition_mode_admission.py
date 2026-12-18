@@ -421,16 +421,22 @@ def test_switch_disabled_after_admission_keeps_fixed_mode(db_session):
 
 
 def test_only_mtk_partition_can_be_fixated(db_session):
-    """D13 第 3 条：展锐分区不写模式记录，即使该 run 在白名单里。"""
+    """D13 第 3 条 + B21 正交隔离：未开启展锐开关时展锐不写模式记录，不支持平台亦不写。"""
     run = _plan_run(db_session)
     _device_job(db_session, run, _host(db_session), platform="UNISOC")
     settings = _settings(stp_dedup_first_plan_run_ids=_whitelist(run.id))
 
     decision = _decide(db_session, run.id, settings=settings, platform="unisoc")
-    assert (decision.mode, decision.reason) == (None, admission.REASON_NON_MTK_PARTITION)
+    assert (decision.mode, decision.reason) == (None, admission.REASON_SWITCH_DISABLED)
+    qcom_decision = _decide(db_session, run.id, settings=settings, platform="qcom")
+    assert (qcom_decision.mode, qcom_decision.reason) == (None, admission.REASON_UNSUPPORTED_PARTITION)
+    assert admission.fixate_partition_mode(
+        db_session, run.id, platform="qcom", entrypoint=admission.ENTRY_MERGE,
+        settings=settings, record_current_fallback=True,
+    ) is None
     assert admission.fixate_partition_mode(
         db_session, run.id, platform="unisoc", entrypoint=admission.ENTRY_MERGE,
-        settings=settings, record_current_fallback=True,
+        settings=settings, record_current_fallback=False,
     ) is None
     db_session.commit()
     assert _mode_rows(db_session, run.id) == []
@@ -648,7 +654,10 @@ def test_mtk_all_runs_rollout_admits_at_or_above_floor_and_protects_historical_r
         db_session, new_run.id, entrypoint=admission.ENTRY_SHADOW_SWEEP, settings=settings,
     ) == facts.PARTITION_MODE_DEDUP_FIRST
     assert _decide(db_session, new_run.id, platform="unisoc", settings=settings).reason == (
-        admission.REASON_NON_MTK_PARTITION
+        admission.REASON_SWITCH_DISABLED
+    )
+    assert _decide(db_session, new_run.id, platform="qcom", settings=settings).reason == (
+        admission.REASON_UNSUPPORTED_PARTITION
     )
     db_session.commit()
     assert [(row.platform, row.mode) for row in _mode_rows(db_session, new_run.id)] == [

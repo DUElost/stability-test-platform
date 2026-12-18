@@ -175,7 +175,7 @@ def _select(db, row, candidates):
         if existing is not None and existing.selection_status == facts.SELECTION_SELECTED:
             continue
         choices.sort(key=lambda c: (datetime.fromisoformat(c['observed_at']), c['dle_id']))
-        complete = [c for c in choices if evidence_complete(c['evidence'])]
+        complete = [c for c in choices if evidence_complete(c['evidence'], platform=row.platform)]
         chosen = complete[0] if complete else (choices[0] if row.kind != facts.SCAN_ROUND_KIND_PERIODIC else None)
         facts.record_representative_selection(db, plan_run_id=row.plan_run_id, platform=row.platform,
             signature_id=signature_id, selection_status=facts.SELECTION_SELECTED if chosen else facts.SELECTION_PENDING,
@@ -241,7 +241,15 @@ def _ingest(db, row, matcher):
         return 'NO_INPUT', summary
     existing = facts.list_issue_signatures(db, platform=row.platform)
     request = build_request(existing, groups)
-    matches = validate_match(matcher(request), request) if groups else {}
+    if groups:
+        match_resp = (
+            matcher(request, platform=row.platform)
+            if matcher is match_issues
+            else matcher(request)
+        )
+        matches = validate_match(match_resp, request)
+    else:
+        matches = {}
     # Resolve each tool bucket over all its representatives before choosing an anchor.
     # A later keyed member has priority over an earlier fail-open member (v1.19).
     buckets, bucket_by_ref = {}, {}
@@ -373,9 +381,12 @@ def _failed_final(db, row, summary, *, attempts, limit, now):
     return row
 
 
+_SUPPORTED_PLATFORMS = frozenset({'mtk', 'unisoc'})
+
+
 def merge_round(db, round_id: int, *, matcher=match_issues):
     row = facts.get_scan_round(db, round_id=round_id)
-    if row is None or row.platform != 'mtk' or row.status != facts.SCAN_ROUND_STATUS_CLOSED:
+    if row is None or row.platform not in _SUPPORTED_PLATFORMS or row.status != facts.SCAN_ROUND_STATUS_CLOSED:
         return None
     if row.merge_status in {'OK', 'NO_INPUT', 'FAILED_FINAL'}:
         return row

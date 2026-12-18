@@ -33,6 +33,7 @@ from .config import BASE_DIR
 from .contracts.capabilities import capabilities_for_host, capabilities_with_usb_net
 from .flash_preflight import probe_flash_host_status
 from .settings import get_usb_net_settings
+from .unisoc_scan_runner import probe_unisoc_dedup_first_host_status
 
 logger = logging.getLogger(__name__)
 
@@ -491,8 +492,9 @@ def collect_host_capability_heartbeat_fields(
     *,
     usbnet_runner: Optional[Callable[..., Any]] = None,
     flash_probe: Optional[Callable[[], dict[str, Any]]] = None,
+    unisoc_dedup_first_probe: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Return combined dynamic host capability heartbeat fields (``usb_net`` + ``flash``)."""
+    """Return combined dynamic host capability heartbeat fields (``usb_net`` + ``flash`` + ``unisoc_dedup_first_v1``)."""
     usbnet_fields = collect_usbnet_heartbeat_fields(runner=usbnet_runner)
     flash_ready = False
     flash_status: dict[str, Any] = {}
@@ -503,11 +505,19 @@ def collect_host_capability_heartbeat_fields(
     except Exception as exc:
         logger.debug("flash_capability_probe_failed: %s", exc)
         flash_status = {"ready": False, "capability": False, "error": str(exc)}
+    unisoc_ready = False
+    unisoc_probe_fn = unisoc_dedup_first_probe or probe_unisoc_dedup_first_host_status
+    try:
+        unisoc_status = dict(unisoc_probe_fn() or {})
+        unisoc_ready = bool(unisoc_status.get("capability"))
+    except Exception as exc:
+        logger.debug("unisoc_dedup_first_capability_probe_failed: %s", exc)
     usbnet_ok = bool((usbnet_fields.get("status") or {}).get("capability"))
     return {
         "capabilities": capabilities_for_host(
             usb_net_enabled=usbnet_ok,
             flash_ready=flash_ready,
+            unisoc_dedup_first_ready=unisoc_ready,
         ),
         "usbnet_max_devices": usbnet_fields.get("usbnet_max_devices"),
         "usbnet_min_allowed_iat_by_egress": usbnet_fields.get("usbnet_min_allowed_iat_by_egress"),
