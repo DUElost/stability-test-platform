@@ -410,7 +410,7 @@ def sweep_shadow_scan_rounds(*, now=None):
         try:
             with SessionLocal() as db:
                 pending: list[tuple[int, bool]] = []
-                for platform in _PLATFORMS:
+                for platform in sorted(_PLATFORMS):
                     if run_id in run_ids_by_platform[platform]:
                         pending.extend(
                             _advance_run(db, run_id, root, now, settings, platform=platform)
