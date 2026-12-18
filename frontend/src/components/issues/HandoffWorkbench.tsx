@@ -161,7 +161,17 @@ function CoverageGatePanel({ preflight }: { preflight: HandoffPreflightOut }) {
                 <TableCell className="px-2 py-1.5 font-mono">
                   {run.jira_project_key || run.project_key || '—'}
                 </TableCell>
-                <TableCell className="px-2 py-1.5">{run.partition_mode}</TableCell>
+                <TableCell className="px-2 py-1.5">
+                  <span>{run.partition_mode}</span>
+                  {run.snapshot_source === 'periodic' && (
+                    <span
+                      className={cn('ml-1.5 rounded px-1.5 py-0.5 text-[10px]', STATUS_CHIP.warning)}
+                      data-testid={`handoff-periodic-badge-${run.plan_run_id}`}
+                    >
+                      PERIODIC{run.snapshot_round_no != null ? ` #${run.snapshot_round_no}` : ''}
+                    </span>
+                  )}
+                </TableCell>
                 <TableCell
                   className={cn('px-2 py-1.5', TEXT.destructive)}
                   data-testid={`handoff-missing-hosts-${run.plan_run_id}`}
@@ -375,6 +385,7 @@ export default function HandoffWorkbench({
     formatPlanRunIdsInput(initialPlanRunIds),
   );
   const [snapshotCutoff, setSnapshotCutoff] = useState('');
+  const [allowPeriodicSnapshot, setAllowPeriodicSnapshot] = useState(false);
   const [targetFolderHint, setTargetFolderHint] = useState('');
   const [preflight, setPreflight] = useState<HandoffPreflightOut | null>(null);
   const [activeBundle, setActiveBundle] = useState<HandoffBundleOut | null>(null);
@@ -458,17 +469,20 @@ export default function HandoffWorkbench({
 
   const buildPreflightScope = (): HandoffPreflightIn => {
     const cutoff = snapshotCutoff.trim() ? snapshotCutoff.trim() : null;
+    const periodicExtra = allowPeriodicSnapshot ? { allow_periodic_snapshot: true } : {};
     if (usingWholeRootTree && expandedTree) {
       return {
         root_plan_run_id: expandedTree.root_plan_run_id,
         platform: 'mtk',
         snapshot_cutoff: cutoff,
+        ...periodicExtra,
       };
     }
     return {
       plan_run_ids: planRunIds,
       platform: 'mtk',
       snapshot_cutoff: cutoff,
+      ...periodicExtra,
     };
   };
 
@@ -738,6 +752,21 @@ export default function HandoffWorkbench({
                 onChange={(e) => setTargetFolderHint(e.target.value)}
                 placeholder="不写 15.4，仅 Path 占位"
               />
+            </label>
+            <label className="flex items-center gap-2 text-xs sm:col-span-2">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 rounded border-border accent-primary"
+                data-testid="handoff-allow-periodic-snapshot"
+                checked={allowPeriodicSnapshot}
+                onChange={(e) => {
+                  setAllowPeriodicSnapshot(e.target.checked);
+                  setPreflight(null);
+                }}
+              />
+              <span className={TEXT.body}>
+                允许运行中快照（无已关闭 FINAL / 现行报表时读取最新已关闭 PERIODIC 轮次，默认仅终态）
+              </span>
             </label>
           </div>
 

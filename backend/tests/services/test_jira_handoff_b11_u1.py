@@ -41,7 +41,7 @@ import xlrd
 import xlwt
 
 from backend.models.device_log_event import DeviceLogEvent
-from backend.models.issue_fact import PartitionMode, ScanRound
+from backend.models.issue_fact import EvidencePublication, PartitionMode, ScanRound
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.models.plan_run_artifact import PlanRunArtifact
@@ -124,6 +124,7 @@ class FakeHandoffDB:
         self.pr_hosts: list[SimpleNamespace] = []
         self.artifacts: list[SimpleNamespace] = []
         self.dles: list[SimpleNamespace] = []
+        self.evidence_publications: list[SimpleNamespace] = []
         self.partition_modes: list[SimpleNamespace] = []
         self.scan_rounds: list[SimpleNamespace] = []
         self.audit_entries: list = []
@@ -214,6 +215,18 @@ class FakeHandoffDB:
                 and (not plats or d.platform.lower() in plats)
             ]
             rows.sort(key=lambda d: (d.detected_at, str(d.id)))
+            return _FakeResult(rows)
+
+        if "from evidence_publication" in sql or primary == EvidencePublication.__tablename__:
+            pr_ids = set(_param_values("plan_run_id"))
+            plats = {str(p).lower() for p in _param_values("lower") or _param_values("platform")}
+            states = {str(s).upper() for s in _param_values("state")}
+            rows = [
+                p for p in self.evidence_publications
+                if (not pr_ids or p.plan_run_id in pr_ids)
+                and (not plats or p.platform.lower() in plats)
+                and (not states or str(p.state).upper() in states)
+            ]
             return _FakeResult(rows)
 
         if "from job_instance" in sql:

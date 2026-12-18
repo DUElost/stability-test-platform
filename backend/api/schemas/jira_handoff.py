@@ -27,6 +27,10 @@ class HandoffPreflightIn(BaseModel):
         default=None,
         description="冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）",
     )
+    allow_periodic_snapshot: bool = Field(
+        default=False,
+        description="可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
+    )
 
     @model_validator(mode="after")
     def _validate_run_scope_xor(self) -> "HandoffPreflightIn":
@@ -56,6 +60,8 @@ class HandoffRunCoverageOut(BaseModel):
     plan_name: str
     status: str
     partition_mode: str
+    snapshot_source: str = Field(default="final")
+    snapshot_round_no: Optional[int] = None
     started_at: Optional[str] = None
     ended_at: Optional[str] = None
     project_key: Optional[str] = None
@@ -104,6 +110,7 @@ class HandoffGatesOut(BaseModel):
 class HandoffPreflightOut(BaseModel):
     platform: str
     snapshot_cutoff: str
+    allow_periodic_snapshot: bool = False
     first_run_started_at: Optional[str] = None
     runs: list[HandoffRunCoverageOut]
     identity_gate: HandoffIdentityGateOut
@@ -191,6 +198,7 @@ class HandoffBundleOut(BaseModel):
     created_by: str
     plan_run_ids: list[int]
     snapshot_cutoff: str
+    allow_periodic_snapshot: bool = False
     first_run_started_at: Optional[str] = None
     target_folder_hint: Optional[str] = None
     scan_tool_release: Optional[dict[str, str]] = None

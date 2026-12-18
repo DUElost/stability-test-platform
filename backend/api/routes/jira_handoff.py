@@ -104,6 +104,7 @@ def preflight_handoff(
             plan_run_ids=plan_run_ids,
             platform=body.platform,
             snapshot_cutoff=body.snapshot_cutoff,
+            allow_periodic_snapshot=body.allow_periodic_snapshot,
         )
     except JiraHandoffError as exc:
         _raise_http(exc)
@@ -125,6 +126,7 @@ def generate_handoff_bundle(
             plan_run_ids=plan_run_ids,
             platform=body.platform,
             snapshot_cutoff=body.snapshot_cutoff,
+            allow_periodic_snapshot=body.allow_periodic_snapshot,
             builds=body.builds,
             target_folder_hint=body.target_folder_hint,
             user_id=getattr(user, "id", None),

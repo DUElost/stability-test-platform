@@ -96,6 +96,8 @@
 | `STP_SCAN_ROUND_MERGE_MAX_ATTEMPTS` | 影子轮 merge 总尝试上限，默认 `3`，必须大于等于 1；失败后至少等待一个报表等待期，耗尽后进入 `FAILED_FINAL`，仅人工重置可恢复 |
 | `STP_DEDUP_FIRST_ENABLED` | B8 阶段二「先去重」入场开关（ADR-0062 D3 第 1 条 / D13 第 5 条），默认 `0`（关闭）。关闭只阻止**之后**的分区进入先去重，已固化 `DEDUP_FIRST` 的分区继续按既有模式处理回执、读取、下载与回收；必须与 `STP_SCAN_ROUND_SHADOW_ENABLED=1` 同开，否则 Settings 校验直接报错。开启时间由 Owner 按 #3800 §5 决定 |
 | `STP_DEDUP_FIRST_PLAN_RUN_IDS` | Owner 显式批准的**实际 PlanRun id** 白名单，逗号或空白分隔（例 `1257,1261`），默认空=没有任何 run 获批。作用域不按 Plan 扩展：同一 Plan 的兄弟 run 各自判定。非数字或越界取值在校验时即报错，避免试点 run 被静默漏掉 |
+| `STP_DEDUP_FIRST_MTK_ALL_RUNS` | B8 阶段二 MTK 全量放量开关（ADR-0062 §9.2 阶段 B），默认 `0`（关闭）。开启后，所有实际 `plan_run_id >= STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` 的 MTK 分区均进入 `DEDUP_FIRST` 准入候选（仍与白名单取并集，且维持全主机 `scan_round_v1` 能力校验与旧链副作用拦截）；必须同时开启 `STP_DEDUP_FIRST_ENABLED=1` 并设置正整数 `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID`，否则启动校验直接报错 |
+| `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` | MTK 全量放量切量水位下界（默认 `0`），仅当 `STP_DEDUP_FIRST_MTK_ALL_RUNS=1` 时生效且必须为正整数。小于该 ID 的存量/在途无记录分区绝不因全量开关被改写（遵守 ADR-0062 D13 第 2 条）；切量时设为当前生产库最大 `plan_run.id + 1` |
 | `STP_SCAN_POLL_PER_HOST_SECONDS` | 叠加预算：`MAX_WAIT + n_triggered * PER_HOST`（默认 `0`） |
 | `STP_SCAN_POLL_INTERVAL` | 轮询间隔秒（默认 `10`） |
 | `STP_SCAN_POLL_GRACE_SECONDS` | 高进度宽限秒数（默认 `120`；就绪率≥ratio 且缺口≤max_missing 时一次） |
@@ -446,6 +448,8 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_CSRF_ENABLED` | `1` | ✅ | 运行时 | `backend/api/middleware/csrf.py:37` |
 | `STP_DASHBOARD_SUMMARY_PUSH_INTERVAL_SECONDS` | `-` | ✅ | 运行时 | `backend/services/dashboard_summary_publisher.py:65` |
 | `STP_DEDUP_FIRST_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:82` |
+| `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` | `0` | ✅ | 运行时 | `backend/core/settings/scheduler.py:92` |
+| `STP_DEDUP_FIRST_MTK_ALL_RUNS` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:91` |
 | `STP_DEDUP_FIRST_PLAN_RUN_IDS` | `` | ✅ | 运行时 | `backend/core/settings/scheduler.py:86` |
 | `STP_DEDUP_LOG_ENCODING` | `utf-8` | — | 运行时 | `backend/main.py:258` |
 | `STP_DEDUP_PLACE` | `SH` | — | 运行时 | `backend/services/dedup_scan.py:84` |

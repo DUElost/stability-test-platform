@@ -42,6 +42,7 @@ from backend.core.storage_root import resolve_shared_storage_root
 from backend.services.audit_writer import record_audit
 from backend.services.dedup_scan import resolve_scan_tool
 from backend.services.jira_handoff_identity import (
+    EVIDENCE_TIER_RANK,
     FORM_COLUMNS,
     HANDOFF_STATUS_PENDING_EXPORT,
     ORG_COLUMNS,
@@ -571,6 +572,30 @@ def _is_strict_int(val: Any) -> bool:
     return type(val) is int
 
 
+def _select_group_representative(
+    member_events: Sequence[DedupedEvent],
+    *,
+    baseline_class: str,
+    tool_rep: DedupedEvent,
+) -> DedupedEvent:
+    """在问题分组内选择代表事件：mixed 优先本次发生，同池内优先中心已校验/已上传证据。"""
+    if baseline_class == "mixed":
+        current_members = [ev for ev in member_events if ev.baseline_class == "current"]
+        pool = current_members if current_members else list(member_events)
+        default_rep = current_members[0] if current_members else tool_rep
+    else:
+        pool = list(member_events)
+        default_rep = tool_rep
+
+    best_rank = max(EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) for ev in pool)
+    if EVIDENCE_TIER_RANK.get(default_rep.evidence_tier, 0) == best_rank:
+        return default_rep
+    for ev in pool:
+        if EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) == best_rank:
+            return ev
+    return default_rep
+
+
 def _validate_and_aggregate_groups(
     *,
     build: str,
@@ -791,11 +816,11 @@ def _validate_and_aggregate_groups(
 
         member_events = [events[n - 1] for n in member_nums]
         baseline_class = classify_issue_baseline([ev.baseline_class for ev in member_events])
-        if baseline_class == "mixed":
-            current_members = [ev for ev in member_events if ev.baseline_class == "current"]
-            rep_event = current_members[0] if current_members else events[rep_row - 1]
-        else:
-            rep_event = events[rep_row - 1]
+        rep_event = _select_group_representative(
+            member_events,
+            baseline_class=baseline_class,
+            tool_rep=events[rep_row - 1],
+        )
 
         device_ids = sorted({ev.serial for ev in member_events if ev.serial})
         source_runs = sorted({rid for ev in member_events for rid in ev.source_runs})
@@ -927,6 +952,7 @@ def _render_review_workbook_xls(
         ("字段", "值"),
         ("交付包 ID", handoff_id),
         ("交付状态", f"{HANDOFF_STATUS_PENDING_EXPORT}（待阶段 B 导出与厂商 Path 校验，不可直接提单）"),
+        ("快照模式", "允许运行中 PERIODIC 快照（非终态）" if collection.allow_periodic_snapshot else "仅终态（FINAL / 现行）"),
         ("Build", build),
         ("快照截止时间(UTC)", collection.snapshot_cutoff.isoformat()),
         ("首轮开始时间(UTC)", collection.first_run_started_at.isoformat() if collection.first_run_started_at else ""),
@@ -1077,6 +1103,7 @@ def run_handoff_preflight(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     storage_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """A 段只读双门禁预检：零写盘、零外部子进程调用，并暴露完整 ``unbound_rows`` 明细。"""
@@ -1090,6 +1117,7 @@ def run_handoff_preflight(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
@@ -1097,6 +1125,7 @@ def run_handoff_preflight(
     return {
         "platform": norm_platform,
         "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+        "allow_periodic_snapshot": col.allow_periodic_snapshot,
         "first_run_started_at": (
             col.first_run_started_at.isoformat() if col.first_run_started_at else None
         ),
@@ -1106,6 +1135,8 @@ def run_handoff_preflight(
                 "plan_name": r.plan_name,
                 "status": r.status,
                 "partition_mode": r.partition_mode,
+                "snapshot_source": r.snapshot_source,
+                "snapshot_round_no": r.snapshot_round_no,
                 "started_at": r.started_at.isoformat() if r.started_at else None,
                 "ended_at": r.ended_at.isoformat() if r.ended_at else None,
                 "project_key": r.project_key,
@@ -1136,6 +1167,7 @@ def create_handoff_bundle(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     builds: Optional[Sequence[str]] = None,
     target_folder_hint: Optional[str] = None,
     storage_root: Optional[str] = None,
@@ -1159,6 +1191,7 @@ def create_handoff_bundle(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
@@ -1335,6 +1368,7 @@ def create_handoff_bundle(
             "created_by": username or (str(user_id) if user_id is not None else "unknown"),
             "plan_run_ids": [r.plan_run_id for r in col.runs],
             "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "first_run_started_at": (
                 col.first_run_started_at.isoformat() if col.first_run_started_at else None
             ),
@@ -1353,6 +1387,8 @@ def create_handoff_bundle(
                     "plan_name": r.plan_name,
                     "status": r.status,
                     "partition_mode": r.partition_mode,
+                    "snapshot_source": r.snapshot_source,
+                    "snapshot_round_no": r.snapshot_round_no,
                     "project_key": r.project_key,
                     "jira_project_key": r.jira_project_key,
                     "hosts_expected": list(r.hosts_expected),
@@ -1385,6 +1421,7 @@ def create_handoff_bundle(
             "platform": norm_platform,
             "status": HANDOFF_STATUS_PENDING_EXPORT,
             "plan_run_ids": manifest_body["plan_run_ids"],
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "builds": [b["build"] for b in build_entries],
             "issue_count_total": sum(b["issue_count"] for b in build_entries),
             "coverage_complete": col.coverage_complete,

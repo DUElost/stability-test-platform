@@ -221,6 +221,65 @@ def test_flash_partitions_respects_flash_bootloader_false(mod, tmp_path, monkeyp
     assert flashed == ["boot_a"]
 
 
+def test_flash_partitions_flash_deltanv_overrides_preserve(mod, tmp_path, monkeypatch):
+    fw = tmp_path / "fw"
+    for name in ("boot.img", "deltanv.bin", "nv.bin"):
+        _write(fw / "images" / name)
+    entries = [
+        {"id": "BOOT", "file": "boot.img", "partitions": ["boot_a"]},
+        {
+            "id": "Modem_LTE_DELTANV",
+            "file": "deltanv.bin",
+            "partitions": ["l_deltanv_a"],
+            "preserve": True,
+        },
+        {
+            "id": "NV_LTE",
+            "file": "nv.bin",
+            "partitions": ["l_fixnv1_a"],
+            "preserve": True,
+        },
+    ]
+    flashed: list = []
+    monkeypatch.setattr(
+        mod,
+        "_flash_stream",
+        lambda part, path, serial, timeout, progress, idx, total, log: flashed.append(part),
+    )
+
+    mod.flash_partitions(str(fw), entries, "SERIAL", {}, mod.Progress(), [])
+    assert "l_deltanv_a" in flashed
+    assert "l_fixnv1_a" not in flashed
+    assert flashed == ["boot_a", "l_deltanv_a"]
+
+
+def test_flash_partitions_flash_deltanv_false_keeps_preserve(mod, tmp_path, monkeypatch):
+    fw = tmp_path / "fw"
+    for name in ("boot.img", "deltanv.bin"):
+        _write(fw / "images" / name)
+    entries = [
+        {"id": "BOOT", "file": "boot.img", "partitions": ["boot_a"]},
+        {
+            "id": "Modem_LTE_DELTANV",
+            "file": "deltanv.bin",
+            "partitions": ["l_deltanv_a"],
+            "preserve": True,
+        },
+    ]
+    flashed: list = []
+    monkeypatch.setattr(
+        mod,
+        "_flash_stream",
+        lambda part, path, serial, timeout, progress, idx, total, log: flashed.append(part),
+    )
+
+    mod.flash_partitions(
+        str(fw), entries, "SERIAL", {"flash_deltanv": False}, mod.Progress(), []
+    )
+    assert flashed == ["boot_a"]
+    assert "l_deltanv_a" not in flashed
+
+
 # ---------------------------------------------------------------------------
 # recovery mode: device parked in fastboot
 # ---------------------------------------------------------------------------
