@@ -2657,7 +2657,11 @@ class PipelineEngine:
         if api_url:
             env["STP_API_URL"] = str(api_url)
         network_session = getattr(self, "_network_session", None)
-        if network_session is not None and name in ("setup_network", "teardown_network"):
+        if (
+            network_session is not None
+            and not bool(step.get("_return_check"))
+            and name in ("setup_network", "teardown_network")
+        ):
             env["STP_NETWORK_SESSION"] = json.dumps(network_session, ensure_ascii=False)
         if self._local_db is not None:
             db_path = getattr(self._local_db, "_db_path", None)
@@ -3112,6 +3116,13 @@ class PipelineEngine:
             else time.time()
         )
 
+        self._current_lifecycle_steps = [
+            step
+            for phase_steps in (init_def, patrol_def, teardown_def)
+            if isinstance(phase_steps, list)
+            for step in phase_steps
+            if isinstance(step, dict)
+        ]
         try:
             # ── Phase 1: Init ──
             if teardown_resume is not None:
@@ -3343,6 +3354,7 @@ class PipelineEngine:
                             ]
                         teardown_result = self._execute_teardown_best_effort(teardown_def)
             finally:
+                self._current_lifecycle_steps = None
                 self._drop_patrol_cycle_checkpoint_row()
 
         # ── Unified exit: terminal MQ + artifact + StepResult ──

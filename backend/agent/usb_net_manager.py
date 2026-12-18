@@ -1362,24 +1362,74 @@ def teardown_usbnet_device_side(
     *,
     prior_wifi_on: Optional[str] = None,
     timeout: int = 15,
+    settle_poll_interval: float = 0.5,
 ) -> dict[str, Any]:
-    """Reset device USB gadget back to pure ``adb`` and read back ``sys.usb.state``."""
+    """Reset device USB gadget back to pure ``adb`` and read back ``sys.usb.state``.
+
+    ``svc usb setFunctions`` tears down the composite RNDIS gadget asynchronously,
+    so the old ADB transport can briefly reply ``get-state == "device"`` before
+    USB re-enumeration drops and reconnects. Poll ``sys.usb.state`` until it
+    settles to ``"adb"`` (re-waiting for ADB reconnect on transient drop) and
+    restore WiFi only once the pure-ADB transport is stable, with bounded retry.
+    """
     _run_adb(adb_path, serial, ["shell", "svc", "usb", "setFunctions"], timeout=10)
-    _wait_for_adb_device(adb_path, serial, timeout)
+    max_wait = max(2.0, float(timeout))
+    deadline = time.monotonic() + max_wait
+    _wait_for_adb_device(adb_path, serial, int(max(2, round(max_wait))))
+
+    poll_step = max(0.05, float(settle_poll_interval))
+    rc = 1
+    state_norm = "unknown"
+    err = ""
+    max_state_polls = max(2, int(max_wait / poll_step) + 2)
+    for attempt in range(max_state_polls):
+        rc, state_out, err = _run_adb(
+            adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6,
+        )
+        state_norm = state_out.strip().lower() if rc == 0 and state_out.strip() else "unknown"
+        if rc == 0 and state_norm == "adb":
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt + 1 >= max_state_polls:
+            break
+        time.sleep(min(poll_step, remaining))
+        rem_after = deadline - time.monotonic()
+        if rc != 0 and rem_after > 0:
+            _wait_for_adb_device(adb_path, serial, int(max(2, min(6, rem_after))))
+
     wifi_restore_attempted = prior_wifi_on == "1"
     wifi_restore_ok = True
     wifi_restore_error: Optional[str] = None
     if wifi_restore_attempted:
-        rc_wifi, out_wifi, err_wifi = _run_adb(
-            adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
-        )
-        if rc_wifi != 0:
-            wifi_restore_ok = False
+        wifi_restore_ok = False
+        for w_attempt in range(3):
+            rc_wifi, out_wifi, err_wifi = _run_adb(
+                adb_path, serial, ["shell", "svc", "wifi", "enable"], timeout=8,
+            )
+            if rc_wifi == 0:
+                wifi_restore_ok = True
+                wifi_restore_error = None
+                break
             wifi_restore_error = (
                 err_wifi or out_wifi or f"svc wifi enable failed rc={rc_wifi}"
             ).strip()
-    rc, state_out, err = _run_adb(adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6)
-    state_norm = state_out.strip().lower() if rc == 0 else "unknown"
+            remaining = deadline - time.monotonic()
+            if w_attempt + 1 >= 3 or remaining <= 0:
+                break
+            time.sleep(min(poll_step, remaining))
+            rem_after = deadline - time.monotonic()
+            if rem_after > 0:
+                _wait_for_adb_device(adb_path, serial, int(max(2, min(5, rem_after))))
+
+        if state_norm != "adb":
+            rc2, state_out2, err2 = _run_adb(
+                adb_path, serial, ["shell", "getprop", "sys.usb.state"], timeout=6,
+            )
+            if rc2 == 0 and state_out2.strip():
+                rc = rc2
+                state_norm = state_out2.strip().lower()
+                err = err2
+
     return {
         "ok": rc == 0 and state_norm == "adb" and wifi_restore_ok,
         "device_usb_state": state_norm,

@@ -52,7 +52,7 @@ _EGRESS_DEFAULT_BRIDGE = {
     "vpn": "br-stpusb-vpn",
 }
 _EGRESS_CHAIN_SUFFIX = {
-    "direct": "DIR",
+    "direct": "DIRECT",
     "vpn": "VPN",
 }
 _SUFFIX_TO_EGRESS = {v: k for k, v in _EGRESS_CHAIN_SUFFIX.items()}
