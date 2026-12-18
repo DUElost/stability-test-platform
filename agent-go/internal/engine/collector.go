@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -51,6 +52,38 @@ type LogCollector interface {
 	// FlushFinal drains trailing logs during Stage 5B (skipped under force=true)
 	// and returns the authoritative stream completion watermark.
 	FlushFinal(ctx context.Context, info JobInfo) (CollectorWatermark, error)
+}
+
+// CollectorEmitterAware is optionally implemented by LogCollector implementations
+// (such as V2-S3 native MTK/UNISOC collectors) that emit fenced health/occurrence
+// events during FreezeBaseline and Stage 5B FlushFinal in addition to Stage 4B Run.
+type CollectorEmitterAware interface {
+	SetEmitters(
+		emitHealth func(*agentv2.CollectorHealthReport),
+		emitOccurrence func(*agentv2.LogOccurrenceSummary),
+	)
+}
+
+// HealthStatusCarrier may be implemented by typed collector errors so engine.Manager
+// preserves explicit PERMISSION_DENIED / STORAGE_FULL / TOOL_MISSING health states
+// instead of downgrading FreezeBaseline failures to generic COLLECTOR_HEALTH_ERROR.
+type HealthStatusCarrier interface {
+	CollectorHealthStatus() agentv2.CollectorHealthStatus
+}
+
+// HealthStatusFromError extracts an explicit CollectorHealthStatus from err,
+// defaulting to COLLECTOR_HEALTH_ERROR for untyped errors.
+func HealthStatusFromError(err error) agentv2.CollectorHealthStatus {
+	if err == nil {
+		return agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_OK
+	}
+	var carrier HealthStatusCarrier
+	if errors.As(err, &carrier) {
+		if st := carrier.CollectorHealthStatus(); st != agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED {
+			return st
+		}
+	}
+	return agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_ERROR
 }
 
 // LogCollectorFactory instantiates a fresh LogCollector per dispatched job.

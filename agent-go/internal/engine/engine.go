@@ -513,9 +513,50 @@ func (m *Manager) runJob(
 		baselineFreezeFailed bool
 		trackedSeq           atomic.Uint64
 		trackedOccCount      atomic.Uint64
+		logPublishFailed     atomic.Bool
 		custom4CErrors       atomic.Uint64
 		custom4CTicks        atomic.Uint64
 	)
+
+	emitCollectorHealth := func(rep *agentv2.CollectorHealthReport) {
+		if rep == nil {
+			return
+		}
+		cp := proto.Clone(rep).(*agentv2.CollectorHealthReport)
+		cp.JobId = info.JobID
+		cp.HostId = info.HostID
+		cp.DeviceSerial = info.DeviceSerial
+		cp.ExecutionEpoch = handle.currentEpoch()
+		cp.LeaseFencingToken = info.LeaseFencingToken
+		m.publishCollectorHealth(cp)
+	}
+	emitCollectorOcc := func(occ *agentv2.LogOccurrenceSummary) {
+		if occ == nil {
+			return
+		}
+		cp := proto.Clone(occ).(*agentv2.LogOccurrenceSummary)
+		cp.PlanRunId = info.PlanRunID
+		cp.RootPlanRunId = info.RootPlanRunID
+		cp.JobId = info.JobID
+		cp.HostId = info.HostID
+		cp.DeviceSerial = info.DeviceSerial
+		cp.ExecutionEpoch = handle.currentEpoch()
+		cp.LeaseFencingToken = info.LeaseFencingToken
+		if cp.StreamSeq == 0 {
+			cp.StreamSeq = trackedSeq.Add(1)
+		} else {
+			atomicMaxUint64(&trackedSeq, cp.StreamSeq)
+		}
+		// N6: derive canonical EventId from the live fenced ExecutionEpoch whenever
+		// the collector leaves EventId unset (handles JobResumeResponse e1 -> e2 cleanly).
+		if cp.EventId == "" {
+			cp.EventId = fmt.Sprintf("job-%d-e%d-seq-%d", info.JobID, cp.ExecutionEpoch, cp.StreamSeq)
+		}
+		trackedOccCount.Add(1)
+		if err := m.publishLogOccurrence(cp); err != nil {
+			logPublishFailed.Store(true)
+		}
+	}
 
 	// ── STAGE 1: FLASH (ADR-0073 D2 — skips software init_return_check, uses K-Lane) ──
 	if len(parts.flash) > 0 {
@@ -594,6 +635,9 @@ func (m *Manager) runJob(
 	if mainFailedReason == "" && mainCtx.Err() == nil && entersActiveTest {
 		collector = m.collectorFactory(info)
 		if collector != nil {
+			if aware, ok := collector.(CollectorEmitterAware); ok {
+				aware.SetEmitters(emitCollectorHealth, emitCollectorOcc)
+			}
 			frozenAt, err := collector.FreezeBaseline(mainCtx, info)
 			if err != nil {
 				baselineFreezeFailed = true
@@ -602,7 +646,7 @@ func (m *Manager) runJob(
 					JobId:             info.JobID,
 					HostId:            info.HostID,
 					DeviceSerial:      info.DeviceSerial,
-					Status:            agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_ERROR,
+					Status:            HealthStatusFromError(err),
 					Detail:            "freeze_baseline_error:" + err.Error(),
 					ExecutionEpoch:    handle.currentEpoch(),
 					LeaseFencingToken: info.LeaseFencingToken,
@@ -706,43 +750,10 @@ func (m *Manager) runJob(
 			loopWG.Add(1)
 			go func() {
 				defer loopWG.Done()
-				emitHealth := func(rep *agentv2.CollectorHealthReport) {
-					if rep == nil {
-						return
-					}
-					cp := proto.Clone(rep).(*agentv2.CollectorHealthReport)
-					cp.JobId = info.JobID
-					cp.HostId = info.HostID
-					cp.DeviceSerial = info.DeviceSerial
-					cp.ExecutionEpoch = handle.currentEpoch()
-					cp.LeaseFencingToken = info.LeaseFencingToken
-					m.publishCollectorHealth(cp)
-				}
-				emitOcc := func(occ *agentv2.LogOccurrenceSummary) {
-					if occ == nil {
-						return
-					}
-					cp := proto.Clone(occ).(*agentv2.LogOccurrenceSummary)
-					cp.PlanRunId = info.PlanRunID
-					cp.RootPlanRunId = info.RootPlanRunID
-					cp.JobId = info.JobID
-					cp.HostId = info.HostID
-					cp.DeviceSerial = info.DeviceSerial
-					cp.ExecutionEpoch = handle.currentEpoch()
-					cp.LeaseFencingToken = info.LeaseFencingToken
-					seq := trackedSeq.Add(1)
-					if cp.StreamSeq == 0 {
-						cp.StreamSeq = seq
-					} else {
-						atomicMaxUint64(&trackedSeq, cp.StreamSeq)
-					}
-					trackedOccCount.Add(1)
-					m.publishLogOccurrence(cp)
-				}
-				if err := collector.Run(loopCtx, info, emitHealth, emitOcc); err != nil && loopCtx.Err() == nil {
+				if err := collector.Run(loopCtx, info, emitCollectorHealth, emitCollectorOcc); err != nil && loopCtx.Err() == nil {
 					m.reportErr(info.JobID, "loop_4b_collector", err)
-					emitHealth(&agentv2.CollectorHealthReport{
-						Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_ERROR,
+					emitCollectorHealth(&agentv2.CollectorHealthReport{
+						Status: HealthStatusFromError(err),
 						Detail: err.Error(),
 					})
 				}
@@ -973,6 +984,12 @@ func (m *Manager) runJob(
 		}
 		if collector != nil && collectorFrozen {
 			wm, err := collector.FlushFinal(collectCtx, info)
+			if curSeq := trackedSeq.Load(); curSeq > finalSeq {
+				finalSeq = curSeq
+			}
+			if curOcc := trackedOccCount.Load(); curOcc > finalOccCount {
+				finalOccCount = curOcc
+			}
 			if wm.FinalSeq > finalSeq {
 				finalSeq = wm.FinalSeq
 			}
@@ -986,6 +1003,12 @@ func (m *Manager) runJob(
 			} else {
 				logStreamComplete = wm.Complete
 			}
+		}
+		if logPublishFailed.Load() {
+			// Fail-closed watermark: never claim log_stream_complete=true when any
+			// LogOccurrenceSummary exhausted NATS JetStream publish retries.
+			collectDegraded = true
+			logStreamComplete = false
 		}
 	}
 
@@ -1337,9 +1360,7 @@ func (m *Manager) publishCollectorHealth(rep *agentv2.CollectorHealthReport) {
 	}
 }
 
-func (m *Manager) publishLogOccurrence(occ *agentv2.LogOccurrenceSummary) {
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func (m *Manager) publishLogOccurrence(occ *agentv2.LogOccurrenceSummary) error {
 	env := &agentv2.Envelope{
 		SchemaVersion:   2,
 		TraceId:         fmt.Sprintf("logocc:%d:%d", occ.GetJobId(), occ.GetStreamSeq()),
@@ -1352,9 +1373,35 @@ func (m *Manager) publishLogOccurrence(occ *agentv2.LogOccurrenceSummary) {
 	if occ.GetEventId() != "" {
 		msgID = "occ:" + occ.GetEventId()
 	}
-	if _, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(occ.GetJobId(), "log_occurrence"), msgID, env); err != nil {
-		m.reportErr(occ.GetJobId(), "publish_log_occurrence", err)
+
+	var lastErr error
+	backoffs := [...]time.Duration{0, 50 * time.Millisecond, 150 * time.Millisecond}
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-m.mainRootCtx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					m.reportErr(occ.GetJobId(), "publish_log_occurrence", lastErr)
+					return lastErr
+				}
+				return m.mainRootCtx.Err()
+			}
+		}
+		pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(occ.GetJobId(), "log_occurrence"), msgID, env)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == len(backoffs)-1 {
+			m.reportErr(occ.GetJobId(), "publish_log_occurrence", lastErr)
+		}
 	}
+	return lastErr
 }
 
 func (m *Manager) reportErr(jobID int64, stage string, err error) {

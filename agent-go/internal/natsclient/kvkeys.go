@@ -124,3 +124,9 @@ func JobEventSubject(jobID int64, event string) string {
 func HostReleaseEventSubject(hostID string) string {
 	return "stp.events.host.release." + EncodeKVSegment(hostID)
 }
+
+// UploadReceiptEventSubject returns the JetStream `STP_EVENTS` subject for
+// reporting RepresentativeUploadReceipt results after presigned PUT (ADR-0076 D3).
+func UploadReceiptEventSubject(hostID string) string {
+	return "stp.events.host.upload_receipt." + EncodeKVSegment(hostID)
+}
