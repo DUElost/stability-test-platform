@@ -1363,7 +1363,9 @@ async def reconcile_expired_representative_grants(
 
     failover_count = 0
     if active_store is not None and active_bus is not None:
-        for dispatch in pending_dispatches:
+        for dispatch in sorted(
+            pending_dispatches, key=lambda item: item.occurrence_row_id
+        ):
             await _publish_representative_grant_or_rollback(
                 dispatch,
                 store=active_store,
