@@ -1746,6 +1746,58 @@
         "title": "ApiResponse[DedupStatusOut]",
         "type": "object"
       },
+      "ApiResponse_DeliveryV2ExportClaimOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ExportClaimOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ExportClaimOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2ExportOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ExportOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ExportOut]",
+        "type": "object"
+      },
       "ApiResponse_DeliveryV2PackageOut_": {
         "properties": {
           "data": {
@@ -1796,6 +1848,32 @@
           }
         },
         "title": "ApiResponse[DeliveryV2ProjectionOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2RenderFinalXlsOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2RenderFinalXlsOut]",
         "type": "object"
       },
       "ApiResponse_DeviceFacetsOut_": {
@@ -4200,6 +4278,36 @@
           }
         },
         "title": "ApiResponse[list[CompatRerunOut]]",
+        "type": "object"
+      },
+      "ApiResponse_list_DeliveryV2ExportOut__": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryV2ExportOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[list[DeliveryV2ExportOut]]",
         "type": "object"
       },
       "ApiResponse_list_DeliveryV2PackageListItemOut__": {
@@ -6989,6 +7097,466 @@
         "title": "DeliveryV2ExecutionOut",
         "type": "object"
       },
+      "DeliveryV2ExportClaimIn": {
+        "additionalProperties": false,
+        "properties": {
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exporter_host_id"
+        ],
+        "title": "DeliveryV2ExportClaimIn",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimOut": {
+        "properties": {
+          "already_succeeded": {
+            "default": false,
+            "title": "Already Succeeded",
+            "type": "boolean"
+          },
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "claim_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Expires At"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ExportClaimSliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "target_folder_name": {
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "title": "Vendor Path Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "root_plan_run_id",
+          "manifest_sha256",
+          "target_folder_name",
+          "merge_strategy",
+          "vendor_path_prefix",
+          "attempt"
+        ],
+        "title": "DeliveryV2ExportClaimOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimRepresentativeOut": {
+        "properties": {
+          "entry": {
+            "title": "Entry",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "issue_index": {
+            "title": "Issue Index",
+            "type": "integer"
+          },
+          "object_key": {
+            "title": "Object Key",
+            "type": "string"
+          },
+          "occurrence_key": {
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "presigned_get_url": {
+            "title": "Presigned Get Url",
+            "type": "string"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "issue_index",
+          "occurrence_key",
+          "serial",
+          "entry",
+          "object_key",
+          "sha256",
+          "size_bytes",
+          "presigned_get_url"
+        ],
+        "title": "DeliveryV2ExportClaimRepresentativeOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimSliceOut": {
+        "properties": {
+          "build_slug": {
+            "title": "Build Slug",
+            "type": "string"
+          },
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "representatives": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ExportClaimRepresentativeOut"
+            },
+            "title": "Representatives",
+            "type": "array"
+          },
+          "slice_dir_name": {
+            "title": "Slice Dir Name",
+            "type": "string"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "platform",
+          "build_version",
+          "build_slug",
+          "slice_dir_name",
+          "issue_count"
+        ],
+        "title": "DeliveryV2ExportClaimSliceOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportCompleteIn": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 1.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_detail": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Detail"
+          },
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt"
+          },
+          "status": {
+            "maxLength": 24,
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "exporter_host_id",
+          "status",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2ExportCompleteIn",
+        "type": "object"
+      },
+      "DeliveryV2ExportOut": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "claim_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Expires At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Detail"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "exporter_host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exporter Host Id"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_folder_name": {
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "title": "Vendor Path Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "root_plan_run_id",
+          "manifest_sha256",
+          "target_folder_name",
+          "merge_strategy",
+          "vendor_path_prefix",
+          "status",
+          "attempt"
+        ],
+        "title": "DeliveryV2ExportOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportRequestIn": {
+        "additionalProperties": false,
+        "properties": {
+          "manifest_sha256": {
+            "description": "冻结包 manifest_sha256（三方强校验，防导出与人工复核版本错位）",
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "default": "create_new",
+            "description": "目录合并策略：create_new 或 merge_existing",
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "target_folder_name": {
+            "description": "15.4/8.31 目标共享根目录下的顶层目录名（严禁穿越/symlink/内网IP）",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "终稿 .xls Path 列厂商前缀（默认取 STP_V2_DELIVERY_EXPORT_VENDOR_PREFIX）",
+            "title": "Vendor Path Prefix"
+          }
+        },
+        "required": [
+          "manifest_sha256",
+          "target_folder_name"
+        ],
+        "title": "DeliveryV2ExportRequestIn",
+        "type": "object"
+      },
       "DeliveryV2FormFieldsOut": {
         "properties": {
           "Activity": {
@@ -7684,6 +8252,136 @@
         "title": "DeliveryV2ProjectionOut",
         "type": "object"
       },
+      "DeliveryV2RenderFinalXlsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 1.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsSliceIn"
+            },
+            "title": "Slices",
+            "type": "array"
+          }
+        },
+        "required": [
+          "attempt",
+          "exporter_host_id"
+        ],
+        "title": "DeliveryV2RenderFinalXlsIn",
+        "type": "object"
+      },
+      "DeliveryV2RenderFinalXlsOut": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RenderedFinalXlsSliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "ts_compact": {
+            "title": "Ts Compact",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "manifest_sha256",
+          "attempt",
+          "ts_compact"
+        ],
+        "title": "DeliveryV2RenderFinalXlsOut",
+        "type": "object"
+      },
+      "DeliveryV2RenderFinalXlsSliceIn": {
+        "additionalProperties": false,
+        "properties": {
+          "resolved_paths": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ResolvedPathIn"
+            },
+            "title": "Resolved Paths",
+            "type": "array"
+          },
+          "slice_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key"
+        ],
+        "title": "DeliveryV2RenderFinalXlsSliceIn",
+        "type": "object"
+      },
+      "DeliveryV2RenderedFinalXlsSliceOut": {
+        "properties": {
+          "content_b64": {
+            "title": "Content B64",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "slice_dir_name": {
+            "title": "Slice Dir Name",
+            "type": "string"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "slice_dir_name",
+          "filename",
+          "sha256",
+          "size_bytes",
+          "content_b64"
+        ],
+        "title": "DeliveryV2RenderedFinalXlsSliceOut",
+        "type": "object"
+      },
       "DeliveryV2RepresentativeOut": {
         "properties": {
           "build_version": {
@@ -7755,6 +8453,29 @@
           "zstd_verified"
         ],
         "title": "DeliveryV2RepresentativeOut",
+        "type": "object"
+      },
+      "DeliveryV2ResolvedPathIn": {
+        "additionalProperties": false,
+        "properties": {
+          "occurrence_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "vendor_path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Vendor Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "occurrence_key",
+          "vendor_path"
+        ],
+        "title": "DeliveryV2ResolvedPathIn",
         "type": "object"
       },
       "DeliveryV2RunSummaryOut": {
@@ -43481,6 +44202,261 @@
         ]
       }
     },
+    "/api/v2/delivery/exports/{export_id}": {
+      "get": {
+        "description": "查询单个 B 段受控导出任务状态与回执。",
+        "operationId": "get_delivery_export_status_api_v2_delivery_exports__export_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Delivery Export Status",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/claim": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 原子认领导出任务并获取新鲜预签名 GET URL。",
+        "operationId": "post_claim_delivery_export_api_v2_delivery_exports__export_id__claim_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportClaimIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportClaimOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Claim Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/complete": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 上报终态回执，原子推进冻结包至 EXPORTED（失败则保持 PENDING_EXPORT）。",
+        "operationId": "post_complete_delivery_export_api_v2_delivery_exports__export_id__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportCompleteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Complete Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/render-final-xls": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 回传已验证的本盘 Path，拉取控制面同源 xlwt 终稿 .xls。",
+        "operationId": "post_render_delivery_export_final_xls_api_v2_delivery_exports__export_id__render_final_xls_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2RenderFinalXlsOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Render Delivery Export Final Xls",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
     "/api/v2/delivery/freeze-packages": {
       "get": {
         "description": "列出近期冻结交付包摘要（可按根任务树过滤）。",
@@ -43642,9 +44618,125 @@
         ]
       }
     },
+    "/api/v2/delivery/freeze-packages/{package_id}/exports": {
+      "get": {
+        "description": "列出指定冻结包的 B 段受控导出历史。",
+        "operationId": "get_package_delivery_exports_api_v2_delivery_freeze_packages__package_id__exports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_DeliveryV2ExportOut__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Package Delivery Exports",
+        "tags": [
+          "delivery-v2"
+        ]
+      },
+      "post": {
+        "description": "人工触发 B 段受控导出（强校验 manifest_sha256 并派发至 15.4/8.31 stp-exporter）。",
+        "operationId": "post_delivery_export_api_v2_delivery_freeze_packages__package_id__exports_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportRequestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
     "/api/v2/delivery/freeze-packages/{package_id}/files/{artifact_kind}": {
       "get": {
-        "description": "按白名单下载 A 段冻结产物（manifest / preview_xls / review_workbook）。",
+        "description": "按白名单下载 A 段冻结产物（兼容 local 文件与零挂载 object_store 字节流）。",
         "operationId": "download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get",
         "parameters": [
           {

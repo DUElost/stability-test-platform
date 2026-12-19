@@ -5424,6 +5424,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/delivery/exports/{export_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Delivery Export Status
+         * @description 查询单个 B 段受控导出任务状态与回执。
+         */
+        get: operations["get_delivery_export_status_api_v2_delivery_exports__export_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/exports/{export_id}/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Claim Delivery Export
+         * @description 15.4/8.31 stp-exporter 原子认领导出任务并获取新鲜预签名 GET URL。
+         */
+        post: operations["post_claim_delivery_export_api_v2_delivery_exports__export_id__claim_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/exports/{export_id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Complete Delivery Export
+         * @description 15.4/8.31 stp-exporter 上报终态回执，原子推进冻结包至 EXPORTED（失败则保持 PENDING_EXPORT）。
+         */
+        post: operations["post_complete_delivery_export_api_v2_delivery_exports__export_id__complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/delivery/exports/{export_id}/render-final-xls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Render Delivery Export Final Xls
+         * @description 15.4/8.31 stp-exporter 回传已验证的本盘 Path，拉取控制面同源 xlwt 终稿 .xls。
+         */
+        post: operations["post_render_delivery_export_final_xls_api_v2_delivery_exports__export_id__render_final_xls_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/delivery/freeze-packages": {
         parameters: {
             query?: never;
@@ -5468,6 +5548,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/delivery/freeze-packages/{package_id}/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Package Delivery Exports
+         * @description 列出指定冻结包的 B 段受控导出历史。
+         */
+        get: operations["get_package_delivery_exports_api_v2_delivery_freeze_packages__package_id__exports_get"];
+        put?: never;
+        /**
+         * Post Delivery Export
+         * @description 人工触发 B 段受控导出（强校验 manifest_sha256 并派发至 15.4/8.31 stp-exporter）。
+         */
+        post: operations["post_delivery_export_api_v2_delivery_freeze_packages__package_id__exports_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/delivery/freeze-packages/{package_id}/files/{artifact_kind}": {
         parameters: {
             query?: never;
@@ -5477,7 +5581,7 @@ export interface paths {
         };
         /**
          * Download Freeze Package File
-         * @description 按白名单下载 A 段冻结产物（manifest / preview_xls / review_workbook）。
+         * @description 按白名单下载 A 段冻结产物（兼容 local 文件与零挂载 object_store 字节流）。
          */
         get: operations["download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get"];
         put?: never;
@@ -6463,6 +6567,16 @@ export interface components {
             data?: components["schemas"]["DedupStatusOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[DeliveryV2ExportClaimOut] */
+        ApiResponse_DeliveryV2ExportClaimOut_: {
+            data?: components["schemas"]["DeliveryV2ExportClaimOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[DeliveryV2ExportOut] */
+        ApiResponse_DeliveryV2ExportOut_: {
+            data?: components["schemas"]["DeliveryV2ExportOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[DeliveryV2PackageOut] */
         ApiResponse_DeliveryV2PackageOut_: {
             data?: components["schemas"]["DeliveryV2PackageOut"] | null;
@@ -6471,6 +6585,11 @@ export interface components {
         /** ApiResponse[DeliveryV2ProjectionOut] */
         ApiResponse_DeliveryV2ProjectionOut_: {
             data?: components["schemas"]["DeliveryV2ProjectionOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[DeliveryV2RenderFinalXlsOut] */
+        ApiResponse_DeliveryV2RenderFinalXlsOut_: {
+            data?: components["schemas"]["DeliveryV2RenderFinalXlsOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[DeviceFacetsOut] */
@@ -6635,6 +6754,12 @@ export interface components {
         ApiResponse_list_CompatRerunOut__: {
             /** Data */
             data?: components["schemas"]["CompatRerunOut"][] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[list[DeliveryV2ExportOut]] */
+        ApiResponse_list_DeliveryV2ExportOut__: {
+            /** Data */
+            data?: components["schemas"]["DeliveryV2ExportOut"][] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[list[DeliveryV2PackageListItemOut]] */
@@ -8103,6 +8228,161 @@ export interface components {
             /** Runs Total */
             runs_total: number;
         };
+        /** DeliveryV2ExportClaimIn */
+        DeliveryV2ExportClaimIn: {
+            /** Exporter Host Id */
+            exporter_host_id: string;
+        };
+        /** DeliveryV2ExportClaimOut */
+        DeliveryV2ExportClaimOut: {
+            /**
+             * Already Succeeded
+             * @default false
+             */
+            already_succeeded: boolean;
+            /** Attempt */
+            attempt: number;
+            /** Claim Expires At */
+            claim_expires_at?: string | null;
+            /** Export Id */
+            export_id: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Merge Strategy */
+            merge_strategy: string;
+            /** Package Id */
+            package_id: string;
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Slices */
+            slices?: components["schemas"]["DeliveryV2ExportClaimSliceOut"][];
+            /** Target Folder Name */
+            target_folder_name: string;
+            /** Vendor Path Prefix */
+            vendor_path_prefix: string;
+        };
+        /** DeliveryV2ExportClaimRepresentativeOut */
+        DeliveryV2ExportClaimRepresentativeOut: {
+            /** Entry */
+            entry: string;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Issue Index */
+            issue_index: number;
+            /** Object Key */
+            object_key: string;
+            /** Occurrence Key */
+            occurrence_key: string;
+            /** Presigned Get Url */
+            presigned_get_url: string;
+            /** Serial */
+            serial: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
+        /** DeliveryV2ExportClaimSliceOut */
+        DeliveryV2ExportClaimSliceOut: {
+            /** Build Slug */
+            build_slug: string;
+            /** Build Version */
+            build_version: string;
+            /** Issue Count */
+            issue_count: number;
+            /** Platform */
+            platform: string;
+            /** Representatives */
+            representatives?: components["schemas"]["DeliveryV2ExportClaimRepresentativeOut"][];
+            /** Slice Dir Name */
+            slice_dir_name: string;
+            /** Slice Key */
+            slice_key: string;
+        };
+        /** DeliveryV2ExportCompleteIn */
+        DeliveryV2ExportCompleteIn: {
+            /** Attempt */
+            attempt: number;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** Exporter Host Id */
+            exporter_host_id: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Receipt */
+            receipt?: {
+                [key: string]: unknown;
+            } | null;
+            /** Status */
+            status: string;
+        };
+        /** DeliveryV2ExportOut */
+        DeliveryV2ExportOut: {
+            /** Attempt */
+            attempt: number;
+            /** Claim Expires At */
+            claim_expires_at?: string | null;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** Export Id */
+            export_id: string;
+            /** Exporter Host Id */
+            exporter_host_id?: string | null;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Merge Strategy */
+            merge_strategy: string;
+            /** Package Id */
+            package_id: string;
+            /** Receipt */
+            receipt?: {
+                [key: string]: unknown;
+            } | null;
+            /** Requested By */
+            requested_by?: string | null;
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Target Folder Name */
+            target_folder_name: string;
+            /** Vendor Path Prefix */
+            vendor_path_prefix: string;
+        };
+        /** DeliveryV2ExportRequestIn */
+        DeliveryV2ExportRequestIn: {
+            /**
+             * Manifest Sha256
+             * @description 冻结包 manifest_sha256（三方强校验，防导出与人工复核版本错位）
+             */
+            manifest_sha256: string;
+            /**
+             * Merge Strategy
+             * @description 目录合并策略：create_new 或 merge_existing
+             * @default create_new
+             */
+            merge_strategy: string;
+            /**
+             * Target Folder Name
+             * @description 15.4/8.31 目标共享根目录下的顶层目录名（严禁穿越/symlink/内网IP）
+             */
+            target_folder_name: string;
+            /**
+             * Vendor Path Prefix
+             * @description 终稿 .xls Path 列厂商前缀（默认取 STP_V2_DELIVERY_EXPORT_VENDOR_PREFIX）
+             */
+            vendor_path_prefix?: string | null;
+        };
         /** DeliveryV2FormFieldsOut */
         DeliveryV2FormFieldsOut: {
             /**
@@ -8377,6 +8657,52 @@ export interface components {
             /** Root Plan Run Id */
             root_plan_run_id: number;
         };
+        /** DeliveryV2RenderedFinalXlsSliceOut */
+        DeliveryV2RenderedFinalXlsSliceOut: {
+            /** Content B64 */
+            content_b64: string;
+            /** Filename */
+            filename: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Slice Dir Name */
+            slice_dir_name: string;
+            /** Slice Key */
+            slice_key: string;
+        };
+        /** DeliveryV2RenderFinalXlsIn */
+        DeliveryV2RenderFinalXlsIn: {
+            /** Attempt */
+            attempt: number;
+            /** Exporter Host Id */
+            exporter_host_id: string;
+            /** Slices */
+            slices?: components["schemas"]["DeliveryV2RenderFinalXlsSliceIn"][];
+        };
+        /** DeliveryV2RenderFinalXlsOut */
+        DeliveryV2RenderFinalXlsOut: {
+            /** Attempt */
+            attempt: number;
+            /** Export Id */
+            export_id: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Package Id */
+            package_id: string;
+            /** Slices */
+            slices?: components["schemas"]["DeliveryV2RenderedFinalXlsSliceOut"][];
+            /** Ts Compact */
+            ts_compact: string;
+        };
+        /** DeliveryV2RenderFinalXlsSliceIn */
+        DeliveryV2RenderFinalXlsSliceIn: {
+            /** Resolved Paths */
+            resolved_paths?: components["schemas"]["DeliveryV2ResolvedPathIn"][];
+            /** Slice Key */
+            slice_key: string;
+        };
         /** DeliveryV2RepresentativeOut */
         DeliveryV2RepresentativeOut: {
             /** Build Version */
@@ -8420,6 +8746,13 @@ export interface components {
             upload_state: string;
             /** Zstd Verified */
             zstd_verified: boolean;
+        };
+        /** DeliveryV2ResolvedPathIn */
+        DeliveryV2ResolvedPathIn: {
+            /** Occurrence Key */
+            occurrence_key: string;
+            /** Vendor Path */
+            vendor_path: string;
         };
         /** DeliveryV2RunSummaryOut */
         DeliveryV2RunSummaryOut: {
@@ -25307,6 +25640,148 @@ export interface operations {
             };
         };
     };
+    get_delivery_export_status_api_v2_delivery_exports__export_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                export_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ExportOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_claim_delivery_export_api_v2_delivery_exports__export_id__claim_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-STP-Exporter-Token"?: string | null;
+            };
+            path: {
+                export_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2ExportClaimIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ExportClaimOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_complete_delivery_export_api_v2_delivery_exports__export_id__complete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-STP-Exporter-Token"?: string | null;
+            };
+            path: {
+                export_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2ExportCompleteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ExportOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_render_delivery_export_final_xls_api_v2_delivery_exports__export_id__render_final_xls_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-STP-Exporter-Token"?: string | null;
+            };
+            path: {
+                export_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2RenderFinalXlsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2RenderFinalXlsOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_freeze_packages_api_v2_delivery_freeze_packages_get: {
         parameters: {
             query?: {
@@ -25390,6 +25865,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_DeliveryV2PackageOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_package_delivery_exports_api_v2_delivery_freeze_packages__package_id__exports_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                package_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_list_DeliveryV2ExportOut__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_delivery_export_api_v2_delivery_freeze_packages__package_id__exports_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                package_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2ExportRequestIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ExportOut_"];
                 };
             };
             /** @description Validation Error */

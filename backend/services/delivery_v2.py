@@ -46,6 +46,14 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import xlwt
 
+from backend.core.object_store import (
+    ObjectRole,
+    ObjectStoreClient,
+    ObjectStoreError,
+    get_object_store,
+    is_object_store_enabled,
+    is_object_store_ready,
+)
 from backend.core.storage_root import resolve_shared_storage_root
 from backend.models.delivery_v2 import V2DeliveryPackage
 from backend.models.enums import JobStatus, PlanRunStatus
@@ -80,6 +88,9 @@ DELIVERY_STATE_EXPORTED = "EXPORTED"
 
 PACKAGE_STATUS_PENDING_EXPORT = "PENDING_EXPORT"
 PACKAGE_STATUS_EXPORTED = "EXPORTED"
+
+STORAGE_BACKEND_LOCAL = "local"
+STORAGE_BACKEND_OBJECT_STORE = "object_store"
 
 V2_DELIVERY_MANIFEST_SCHEMA = "stp.v2_delivery_manifest"
 V2_DELIVERY_MANIFEST_SCHEMA_VERSION = "1.0"
@@ -1189,21 +1200,34 @@ async def _get_package_row(session: AsyncSession, package_id: str) -> V2Delivery
     return row
 
 
-def _load_manifest_strict(
-    row: V2DeliveryPackage,
-    *,
-    storage_root: Optional[str] = None,
-) -> tuple[Path, dict[str, Any]]:
-    base_dir = _resolve_delivery_base_dir(storage_root)
-    bundle_dir = _bundle_dir_untainted(base_dir, row.package_id)
-    manifest_path = bundle_dir / "manifest.json"
-    raw_text = _read_regular_file_text_nofollow(manifest_path)
-    try:
-        data = json.loads(raw_text)
-    except ValueError as exc:
+def delivery_package_object_prefix(root_plan_run_id: int, package_id: str) -> str:
+    """零挂载模式下 A 段冻结包在 stp-evidence 桶内的受控对象前缀。"""
+    clean_id = _validate_package_id(package_id)
+    return f"runs/{int(root_plan_run_id)}/delivery/{clean_id}"
+
+
+def _resolve_object_store_for_read(
+    object_store: Optional[ObjectStoreClient],
+) -> ObjectStoreClient:
+    if object_store is not None:
+        return object_store
+    if not is_object_store_enabled() or not is_object_store_ready():
         raise DeliveryV2Error(
-            500, "delivery_manifest_corrupted", f"failed to parse manifest: {exc}",
+            503,
+            "delivery_object_store_unavailable",
+            "V2 object store is disabled or not initialised for object_store delivery package",
+        )
+    try:
+        return get_object_store()
+    except ObjectStoreError as exc:
+        raise DeliveryV2Error(
+            503,
+            "delivery_object_store_unavailable",
+            f"V2 object store unavailable: {exc}",
         ) from exc
+
+
+def _validate_manifest_dict(data: Any, row: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise DeliveryV2Error(
             500, "delivery_manifest_corrupted", "manifest root must be a JSON object",
@@ -1232,7 +1256,71 @@ def _load_manifest_strict(
             "delivery_manifest_corrupted",
             "manifest_sha256 mismatch (frozen manifest tampered or corrupted)",
         )
-    return bundle_dir, data
+    return data
+
+
+def _load_manifest_strict(
+    row: V2DeliveryPackage,
+    *,
+    storage_root: Optional[str] = None,
+) -> tuple[Path, dict[str, Any]]:
+    base_dir = _resolve_delivery_base_dir(storage_root)
+    bundle_dir = _bundle_dir_untainted(base_dir, row.package_id)
+    manifest_path = bundle_dir / "manifest.json"
+    raw_text = _read_regular_file_text_nofollow(manifest_path)
+    try:
+        data = json.loads(raw_text)
+    except ValueError as exc:
+        raise DeliveryV2Error(
+            500, "delivery_manifest_corrupted", f"failed to parse manifest: {exc}",
+        ) from exc
+    return bundle_dir, _validate_manifest_dict(data, row)
+
+
+async def _load_manifest_from_object_store_strict(
+    ref: Any,
+    *,
+    object_store: Optional[ObjectStoreClient] = None,
+) -> dict[str, Any]:
+    client = _resolve_object_store_for_read(object_store)
+    key = f"{delivery_package_object_prefix(ref.root_plan_run_id, ref.package_id)}/manifest.json"
+    try:
+        raw = await client.get_bytes(role=ObjectRole.EVIDENCE, object_key=key)
+    except ObjectStoreError as exc:
+        raise DeliveryV2Error(
+            503,
+            "delivery_object_store_unavailable",
+            f"failed to fetch delivery manifest from object store: {exc}",
+        ) from exc
+    if raw is None:
+        raise DeliveryV2Error(
+            404, "delivery_package_not_found", f"delivery manifest missing in object store: {ref.package_id}",
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DeliveryV2Error(
+            500, "delivery_manifest_corrupted", f"failed to parse object store manifest: {exc}",
+        ) from exc
+    return _validate_manifest_dict(data, ref)
+
+
+async def load_frozen_package_manifest(
+    row_or_ref: Any,
+    *,
+    storage_root: Optional[str] = None,
+    object_store: Optional[ObjectStoreClient] = None,
+) -> dict[str, Any]:
+    """按包登记的存储后端读取并强校验不可变 manifest.json（供详情与 B 段导出共享）。"""
+    backend = str(getattr(row_or_ref, "storage_backend", STORAGE_BACKEND_LOCAL) or STORAGE_BACKEND_LOCAL)
+    if backend == STORAGE_BACKEND_OBJECT_STORE:
+        return await _load_manifest_from_object_store_strict(
+            row_or_ref, object_store=object_store,
+        )
+    _, manifest = await asyncio.to_thread(
+        _load_manifest_strict, row_or_ref, storage_root=storage_root,
+    )
+    return manifest
 
 
 # ── XLS 渲染 ──────────────────────────────────────────────────────────────────
@@ -1250,13 +1338,12 @@ def _workbook_bytes(wb: xlwt.Workbook) -> bytes:
     return buf.getvalue()
 
 
-def _render_preview_form_xls(
-    dest: Path,
+def _render_form_xls_bytes(
     *,
     build_version: str,
     issues: Sequence[Mapping[str, Any]],
-) -> str:
-    """渲染标准 15 列 JIRA 待提单预览 .xls（Path 列恒为 PENDING_EXPORT:// 占位）。"""
+) -> bytes:
+    """渲染标准 15 列 JIRA 待提单 .xls 字节流（A 段预览与 B 段终稿共用同一渲染器）。"""
     wb = xlwt.Workbook(encoding="utf-8")
     ws = wb.add_sheet("aeeexp", cell_overwrite_ok=True)
     for col_idx, width in enumerate(_PREVIEW_WIDTHS):
@@ -1295,7 +1382,17 @@ def _render_preview_form_xls(
         for col_idx, value in enumerate(values):
             ws.write(row_idx, col_idx, _xls_cell(value), st_body)
 
-    return _atomic_write_bytes(dest, _workbook_bytes(wb))
+    return _workbook_bytes(wb)
+
+
+def render_final_form_xls_bytes(
+    *,
+    build_version: str,
+    issues: Sequence[Mapping[str, Any]],
+) -> tuple[bytes, str]:
+    """供 B 段受控导出复用 100% 同源 xlwt 渲染终稿 .xls 并返回 (bytes, sha256)。"""
+    raw = _render_form_xls_bytes(build_version=build_version, issues=issues)
+    return raw, hashlib.sha256(raw).hexdigest()
 
 
 def _add_paged_sheets(
@@ -1318,8 +1415,7 @@ def _add_paged_sheets(
                 ws.write(offset, c_idx, _xls_cell(value))
 
 
-def _render_review_workbook_xls(
-    dest: Path,
+def _render_review_workbook_xls_bytes(
     *,
     package_id: str,
     platform: str,
@@ -1330,8 +1426,8 @@ def _render_review_workbook_xls(
     issues: Sequence[Mapping[str, Any]],
     slice_rows: Sequence[_OccurrenceView],
     created_at: datetime,
-) -> str:
-    """渲染多页签人工复核工作簿（封面含缺口清单原样条目与口径说明）。"""
+) -> bytes:
+    """渲染多页签人工复核工作簿字节流（封面含缺口清单原样条目与口径说明）。"""
     wb = xlwt.Workbook(encoding="utf-8")
 
     # Sheet 1: 概览 + 缺口清单封面
@@ -1479,7 +1575,7 @@ def _render_review_workbook_xls(
         ws5.write(r_idx, 0, _xls_cell(k))
         ws5.write(r_idx, 1, _xls_cell(v))
 
-    return _atomic_write_bytes(dest, _workbook_bytes(wb))
+    return _workbook_bytes(wb)
 
 
 # ── A 段冻结预览包创建 ────────────────────────────────────────────────────────
@@ -1568,8 +1664,7 @@ def _representative_payload(
     }
 
 
-def _render_and_write_package(
-    package_dir: Path,
+def _build_package_artifacts(
     *,
     package_id: str,
     snapshot: _ProjectionSnapshot,
@@ -1578,8 +1673,8 @@ def _render_and_write_package(
     ts_compact: str,
     confirm_known_gaps: bool,
     username: str,
-) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-    """同步生成冻结包产物并原子落盘（由 create_freeze_package 放入工作线程执行）。"""
+) -> tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, bytes]]:
+    """纯内存渲染冻结包 manifest 与各切片 .xls 字节流（由工作线程执行，无关落地介质）。"""
     all_rows = list(snapshot.occurrences)
     started_candidates = [
         run.started_at for run in snapshot.runs if run.started_at is not None
@@ -1593,6 +1688,7 @@ def _render_and_write_package(
         slices_by_key.setdefault((platform_norm, build_version), []).append(row)
 
     slices_for_manifest: list[dict[str, Any]] = []
+    artifact_blobs: dict[str, bytes] = {}
     for (platform_norm, build_version) in sorted(slices_by_key):
         slice_rows = slices_by_key[(platform_norm, build_version)]
         build_slug = _build_release_slug(build_version)
@@ -1657,8 +1753,6 @@ def _render_and_write_package(
             item["issue_index"] = idx
             item.pop("_sort_last_ts", None)
 
-        slice_dir = package_dir / "builds" / slice_key
-        slice_dir.mkdir(parents=True, exist_ok=True)
         if platform_norm == "unisoc":
             platform_suffix = "SPRD"
         elif platform_norm == "mtk":
@@ -1672,13 +1766,12 @@ def _render_and_write_package(
         preview_rel = f"builds/{slice_key}/{preview_filename}"
         review_rel = f"builds/{slice_key}/{review_filename}"
 
-        preview_sha = _render_preview_form_xls(
-            package_dir / preview_rel,
+        preview_bytes = _render_form_xls_bytes(
             build_version=build_version,
             issues=issues,
         )
-        review_sha = _render_review_workbook_xls(
-            package_dir / review_rel,
+        preview_sha = hashlib.sha256(preview_bytes).hexdigest()
+        review_bytes = _render_review_workbook_xls_bytes(
             package_id=package_id,
             platform=platform_norm,
             build_version=build_version,
@@ -1689,6 +1782,9 @@ def _render_and_write_package(
             slice_rows=slice_rows,
             created_at=ts,
         )
+        review_sha = hashlib.sha256(review_bytes).hexdigest()
+        artifact_blobs[preview_rel] = preview_bytes
+        artifact_blobs[review_rel] = review_bytes
 
         risk_dist = Counter(str(item["risk_level"]) for item in issues)
         baseline_dist = Counter(str(item["baseline_class"]) for item in issues)
@@ -1708,13 +1804,13 @@ def _render_and_write_package(
                     "rel_path": preview_rel,
                     "filename": preview_filename,
                     "sha256": preview_sha,
-                    "size_bytes": (package_dir / preview_rel).stat().st_size,
+                    "size_bytes": len(preview_bytes),
                 },
                 "review_workbook": {
                     "rel_path": review_rel,
                     "filename": review_filename,
                     "sha256": review_sha,
-                    "size_bytes": (package_dir / review_rel).stat().st_size,
+                    "size_bytes": len(review_bytes),
                 },
             },
             "issues": issues,
@@ -1739,15 +1835,42 @@ def _render_and_write_package(
     }
     manifest_sha256 = compute_manifest_sha256(manifest_body)
     manifest_body["manifest_sha256"] = manifest_sha256
-    _atomic_write_bytes(
-        package_dir / "manifest.json",
-        _canonical_json_bytes(manifest_body),
-    )
+    artifact_blobs["manifest.json"] = _canonical_json_bytes(manifest_body)
     slice_summaries = [
         {k: v for k, v in entry.items() if k != "issues"}
         for entry in slices_for_manifest
     ]
-    return manifest_body, manifest_sha256, slice_summaries
+    return manifest_body, manifest_sha256, slice_summaries, artifact_blobs
+
+
+def _write_package_artifacts_local(
+    package_dir: Path,
+    artifact_blobs: Mapping[str, bytes],
+) -> None:
+    """将内存渲染好的冻结包产物原子写入本地受控目录（仅 local 后端调用）。"""
+    for rel_path, data in artifact_blobs.items():
+        _atomic_write_bytes(package_dir / rel_path, data)
+
+
+def _select_freeze_storage_backend(
+    *,
+    storage_root: Optional[str],
+    object_store: Optional[ObjectStoreClient],
+) -> tuple[str, Optional[ObjectStoreClient]]:
+    """选择 A 段冻结产物落地后端：显式 storage_root 走 local；否则对象存储启用时走零挂载 object_store。"""
+    if (storage_root or "").strip():
+        return STORAGE_BACKEND_LOCAL, None
+    if object_store is not None:
+        return STORAGE_BACKEND_OBJECT_STORE, object_store
+    if is_object_store_enabled():
+        if not is_object_store_ready():
+            raise DeliveryV2Error(
+                503,
+                "delivery_object_store_unavailable",
+                "V2 object store is enabled but not initialised",
+            )
+        return STORAGE_BACKEND_OBJECT_STORE, get_object_store()
+    return STORAGE_BACKEND_LOCAL, None
 
 
 async def create_freeze_package(
@@ -1757,6 +1880,7 @@ async def create_freeze_package(
     plan_run_id: Optional[int] = None,
     confirm_known_gaps: bool = False,
     storage_root: Optional[str] = None,
+    object_store: Optional[ObjectStoreClient] = None,
     user_id: Optional[int] = None,
     username: Optional[str] = None,
     request: Optional[Any] = None,
@@ -1805,36 +1929,73 @@ async def create_freeze_package(
             },
         )
 
-    base_dir = _resolve_delivery_base_dir(storage_root)
+    storage_backend, store_client = _select_freeze_storage_backend(
+        storage_root=storage_root,
+        object_store=object_store,
+    )
     ts_compact = _as_utc(ts).strftime("%Y%m%d_%H%M%S")  # type: ignore[union-attr]
     package_id = f"dlv_{ts_compact}_{uuid.uuid4().hex[:8]}"
-    package_dir = base_dir / package_id
-    try:
-        base_dir.mkdir(parents=True, exist_ok=True)
-        _assert_no_symlink_in_ancestors(base_dir, label="delivery root")
-        package_dir.mkdir(parents=False, exist_ok=False)
-    except DeliveryV2Error:
-        raise
-    except OSError as exc:
-        raise DeliveryV2Error(
-            500, "delivery_storage_io_error", f"failed to create package dir: {exc}",
-        ) from exc
 
-    try:
-        manifest_body, manifest_sha256, slice_summaries = await asyncio.to_thread(
-            _render_and_write_package,
-            package_dir,
-            package_id=package_id,
-            snapshot=snapshot,
-            projection=projection,
-            ts=ts,
-            ts_compact=ts_compact,
-            confirm_known_gaps=bool(confirm_known_gaps),
-            username=str(username or ""),
-        )
-    except BaseException:
-        shutil.rmtree(package_dir, ignore_errors=True)
-        raise
+    manifest_body, manifest_sha256, slice_summaries, artifact_blobs = await asyncio.to_thread(
+        _build_package_artifacts,
+        package_id=package_id,
+        snapshot=snapshot,
+        projection=projection,
+        ts=ts,
+        ts_compact=ts_compact,
+        confirm_known_gaps=bool(confirm_known_gaps),
+        username=str(username or ""),
+    )
+
+    package_dir: Optional[Path] = None
+    uploaded_keys: list[str] = []
+    if storage_backend == STORAGE_BACKEND_OBJECT_STORE:
+        assert store_client is not None
+        prefix = delivery_package_object_prefix(snapshot.root_id, package_id)
+        try:
+            for rel_path, blob in artifact_blobs.items():
+                key = f"{prefix}/{rel_path}"
+                ctype = "application/json" if rel_path.endswith(".json") else "application/vnd.ms-excel"
+                await store_client.put_bytes(
+                    role=ObjectRole.EVIDENCE,
+                    object_key=key,
+                    data=blob,
+                    content_type=ctype,
+                )
+                uploaded_keys.append(key)
+        except BaseException as exc:
+            for key in uploaded_keys:
+                try:
+                    await store_client.delete_object(role=ObjectRole.EVIDENCE, object_key=key)
+                except Exception:  # pragma: no cover - best-effort cleanup
+                    pass
+            if isinstance(exc, ObjectStoreError):
+                raise DeliveryV2Error(
+                    503,
+                    "delivery_object_store_unavailable",
+                    f"failed to persist freeze package to object store: {exc}",
+                ) from exc
+            raise
+    else:
+        base_dir = _resolve_delivery_base_dir(storage_root)
+        package_dir = base_dir / package_id
+        try:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            _assert_no_symlink_in_ancestors(base_dir, label="delivery root")
+            package_dir.mkdir(parents=False, exist_ok=False)
+            await asyncio.to_thread(_write_package_artifacts_local, package_dir, artifact_blobs)
+        except DeliveryV2Error:
+            if package_dir.exists():
+                shutil.rmtree(package_dir, ignore_errors=True)
+            raise
+        except BaseException as exc:
+            if package_dir.exists():
+                shutil.rmtree(package_dir, ignore_errors=True)
+            if isinstance(exc, OSError):
+                raise DeliveryV2Error(
+                    500, "delivery_storage_io_error", f"failed to write freeze package: {exc}",
+                ) from exc
+            raise
 
     try:
         row = V2DeliveryPackage(
@@ -1842,6 +2003,7 @@ async def create_freeze_package(
             root_plan_run_id=snapshot.root_id,
             plan_run_ids_json=[run.plan_run_id for run in snapshot.runs],
             manifest_sha256=manifest_sha256,
+            storage_backend=storage_backend,
             status=PACKAGE_STATUS_PENDING_EXPORT,
             execution_state=projection["execution_state"],
             log_convergence_state=projection["log_convergence_state"],
@@ -1864,6 +2026,7 @@ async def create_freeze_package(
             resource_id=package_id,
             details={
                 "root_plan_run_id": snapshot.root_id,
+                "storage_backend": storage_backend,
                 "status": PACKAGE_STATUS_PENDING_EXPORT,
                 "execution_state": projection["execution_state"],
                 "log_convergence_state": projection["log_convergence_state"],
@@ -1883,7 +2046,14 @@ async def create_freeze_package(
             await session.rollback()
         except Exception:  # pragma: no cover - defensive
             pass
-        shutil.rmtree(package_dir, ignore_errors=True)
+        if package_dir is not None:
+            shutil.rmtree(package_dir, ignore_errors=True)
+        if store_client is not None:
+            for key in uploaded_keys:
+                try:
+                    await store_client.delete_object(role=ObjectRole.EVIDENCE, object_key=key)
+                except Exception:  # pragma: no cover - best-effort cleanup
+                    pass
         raise
 
     return manifest_body
@@ -1897,6 +2067,7 @@ class _PackageRef:
     package_id: str
     root_plan_run_id: int
     manifest_sha256: str
+    storage_backend: str
     status: str
     exported_at: Optional[datetime]
 
@@ -1906,6 +2077,7 @@ def _snapshot_package_ref(row: V2DeliveryPackage) -> _PackageRef:
         package_id=str(row.package_id),
         root_plan_run_id=int(row.root_plan_run_id),
         manifest_sha256=str(row.manifest_sha256),
+        storage_backend=str(getattr(row, "storage_backend", STORAGE_BACKEND_LOCAL) or STORAGE_BACKEND_LOCAL),
         status=str(row.status),
         exported_at=_as_utc(row.exported_at),
     )
@@ -2049,15 +2221,16 @@ async def get_freeze_package_detail(
     package_id: str,
     *,
     storage_root: Optional[str] = None,
+    object_store: Optional[ObjectStoreClient] = None,
 ) -> dict[str, Any]:
-    """读取单个冻结交付包详情（严格校验 manifest_sha256 与冻结目录完整性）。"""
+    """读取单个冻结交付包详情（严格校验 manifest_sha256 与冻结介质完整性）。"""
     had_tx = session.in_transaction()
     row = await _get_package_row(session, package_id)
     ref = _snapshot_package_ref(row)
     if not had_tx and session.in_transaction():
         await session.rollback()
-    _, manifest = await asyncio.to_thread(
-        _load_manifest_strict, ref, storage_root=storage_root,  # type: ignore[arg-type]
+    manifest = await load_frozen_package_manifest(
+        ref, storage_root=storage_root, object_store=object_store,
     )
     detail = dict(manifest)
     detail["status"] = ref.status
@@ -2093,15 +2266,79 @@ async def list_freeze_packages(
     ]
 
 
-async def resolve_freeze_package_download_file(
+async def _resolve_and_verify_object_store_download(
+    ref: _PackageRef,
+    kind: str,
+    *,
+    slice_key: Optional[str],
+    object_store: Optional[ObjectStoreClient],
+) -> tuple[bytes, str, str]:
+    client = _resolve_object_store_for_read(object_store)
+    prefix = delivery_package_object_prefix(ref.root_plan_run_id, ref.package_id)
+    manifest = await _load_manifest_from_object_store_strict(ref, object_store=client)
+    if kind == "manifest":
+        return (
+            _canonical_json_bytes(manifest),
+            f"{ref.package_id}-manifest.json",
+            "application/json",
+        )
+    if not slice_key:
+        raise DeliveryV2Error(
+            400, "delivery_slice_required", "slice_key is required for slice artifacts",
+        )
+    target_slice = next(
+        (
+            s for s in (manifest.get("slices") or [])
+            if isinstance(s, dict) and s.get("slice_key") == slice_key
+        ),
+        None,
+    )
+    if target_slice is None:
+        raise DeliveryV2Error(
+            404, "delivery_slice_not_found", f"delivery slice not found: {slice_key}",
+        )
+    artifact = (target_slice.get("artifacts") or {}).get(kind)
+    if not isinstance(artifact, dict) or not str(artifact.get("rel_path") or "").strip():
+        raise DeliveryV2Error(
+            404, "delivery_artifact_not_found", f"artifact {kind} not found in slice",
+        )
+    rel_path = Path(str(artifact["rel_path"]))
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise DeliveryV2Error(
+            400, "delivery_manifest_corrupted", "artifact rel_path escapes package dir",
+        )
+    obj_key = f"{prefix}/{rel_path.as_posix()}"
+    try:
+        data = await client.get_bytes(role=ObjectRole.EVIDENCE, object_key=obj_key)
+    except ObjectStoreError as exc:
+        raise DeliveryV2Error(
+            503,
+            "delivery_object_store_unavailable",
+            f"failed to fetch artifact from object store: {exc}",
+        ) from exc
+    if data is None:
+        raise DeliveryV2Error(
+            404, "delivery_artifact_not_found", f"artifact object missing: {obj_key}",
+        )
+    expected_sha = str(artifact.get("sha256") or "")
+    if not expected_sha or hashlib.sha256(data).hexdigest() != expected_sha:
+        raise DeliveryV2Error(
+            500, "delivery_artifact_corrupted", f"artifact sha256 missing or mismatch: {rel_path}",
+        )
+    filename = str(artifact.get("filename") or rel_path.name)
+    return data, filename, "application/vnd.ms-excel"
+
+
+async def resolve_freeze_package_download_payload(
     session: AsyncSession,
     package_id: str,
     artifact_kind: str,
     *,
     slice_key: Optional[str] = None,
     storage_root: Optional[str] = None,
-) -> tuple[Path, str, str]:
-    """按白名单定位冻结包可下载产物（拒绝越根、symlink 与篡改）。"""
+    object_store: Optional[ObjectStoreClient] = None,
+) -> tuple[Optional[Path], Optional[bytes], str, str]:
+    """统一下载定位：local 返回 (Path, None, filename, media_type)，object_store 返回 (None, bytes, ...)。"""
     kind = _SUPPORTED_ARTIFACT_KINDS.get((artifact_kind or "").strip())
     if kind is None:
         raise DeliveryV2Error(
@@ -2114,10 +2351,41 @@ async def resolve_freeze_package_download_file(
     ref = _snapshot_package_ref(row)
     if not had_tx and session.in_transaction():
         await session.rollback()
-    return await asyncio.to_thread(
+    if ref.storage_backend == STORAGE_BACKEND_OBJECT_STORE:
+        data, filename, media_type = await _resolve_and_verify_object_store_download(
+            ref, kind, slice_key=slice_key, object_store=object_store,
+        )
+        return None, data, filename, media_type
+    path, filename, media_type = await asyncio.to_thread(
         _resolve_and_verify_download_sync,
         ref,
         kind,
         slice_key=slice_key,
         storage_root=storage_root,
     )
+    return path, None, filename, media_type
+
+
+async def resolve_freeze_package_download_file(
+    session: AsyncSession,
+    package_id: str,
+    artifact_kind: str,
+    *,
+    slice_key: Optional[str] = None,
+    storage_root: Optional[str] = None,
+) -> tuple[Path, str, str]:
+    """按白名单定位本地落盘冻结包可下载产物（拒绝越根、symlink 与篡改）。"""
+    path, _, filename, media_type = await resolve_freeze_package_download_payload(
+        session,
+        package_id,
+        artifact_kind,
+        slice_key=slice_key,
+        storage_root=storage_root,
+    )
+    if path is None:
+        raise DeliveryV2Error(
+            400,
+            "delivery_object_store_download_requires_payload",
+            "object_store package does not have a local filesystem path",
+        )
+    return path, filename, media_type
