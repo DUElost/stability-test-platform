@@ -965,6 +965,22 @@ def test_policy_put_rejects_invalid_egress_profiles_and_accepts_valid_profile(
         is None
     )
 
+    # Round 1 review blocking finding: target_state="enabled" + allowed_egresses containing "vpn"
+    # with egress_profiles omitted (None) MUST be rejected upfront with 422 INVALID_EGRESS_PROFILES
+    r_vpn_omitted = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct", "vpn"],
+            "usbnet_max_devices": 4,
+        },
+        headers=admin_headers,
+    )
+    assert r_vpn_omitted.status_code == 422, r_vpn_omitted.text
+    assert r_vpn_omitted.json()["detail"]["code"] == "INVALID_EGRESS_PROFILES"
+    assert "vpn" in r_vpn_omitted.json()["detail"]["message"]
+
     # Valid profile -> 200 with normalized fields
     r_good = client.put(
         f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
@@ -988,6 +1004,29 @@ def test_policy_put_rejects_invalid_egress_profiles_and_accepts_valid_profile(
     )
     assert r_good.status_code == 200, r_good.text
     assert r_good.json()["egress_profiles"]["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+
+    # M5 coverage: if existing DB row contains corrupted egress_profiles, PUT target_state="enabled"
+    # without sending egress_profiles MUST re-validate & reject the corrupted DB profile (422)
+    pol_existing = (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=sample_host.id, capability_id="usb_net")
+        .one()
+    )
+    pol_existing.egress_profiles = {"direct": {"dns_servers": ["223.5.5.5"]}}
+    db_session.commit()
+
+    r_existing_bad = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 4,
+        },
+        headers=admin_headers,
+    )
+    assert r_existing_bad.status_code == 422, r_existing_bad.text
+    assert r_existing_bad.json()["detail"]["code"] == "INVALID_EGRESS_PROFILES"
 
 
 def test_rollback_disabled_to_enabled_syncs_policy_target_state_and_reaches_ready_on_heartbeat(
@@ -1121,6 +1160,52 @@ def test_rollback_disabled_to_enabled_syncs_policy_target_state_and_reaches_read
         assert usb_row["target_state"] == "enabled"
         assert usb_row["convergence_stage"] == "ready"
         assert usb_row["ready"] is True
+
+        # Non-blocking #2 regression: legacy 3-key snapshot & snapshot missing egress_profiles
+        # must normalize via _resolve_effective_egress_profiles instead of leaking stale policy.egress_profiles
+        pol_ready.target_state = "disabled"
+        pol_ready.convergence_stage = "disabled_by_policy"
+        pol_ready.egress_profiles = {
+            "direct": {
+                "bridge": "br-stpusb-dir",
+                "subnet_cidr": "10.200.0.0/22",
+                "upstream_dns": ["1.1.1.1"],
+                "uplink_iface": None,
+                "local_dns_forward": False,
+                "vpn_gateway_ips": [],
+            }
+        }
+        pol_ready.rollback_snapshot = {
+            "capability_id": "usb_net",
+            "usbnet_enabled": True,
+            "allowed_usb_ports": ["1-1.1"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 8,
+            # Snapshot has NO egress_profiles -> must default to standard direct profile, NOT stale 1.1.1.1
+            "previous_version": "usbnet/grant-v1",
+            "wrapper_capabilities": pol_ready.rollback_snapshot["wrapper_capabilities"],
+        }
+        db_session.commit()
+
+        r_rb2 = client.post(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/rollback",
+            json={"reason": "rollback snapshot without egress_profiles"},
+            headers=admin_headers,
+        )
+        assert r_rb2.status_code == 200, r_rb2.text
+        run_id2 = r_rb2.json()["console_run_id"]
+        rc._runs[run_id2]._thread.join(timeout=5.0)
+
+        db_session.expire_all()
+        pol_rb2 = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_rb2.target_state == "enabled"
+        assert pol_rb2.egress_profiles["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+        assert pol_rb2.egress_profiles["direct"]["local_dns_forward"] is False
+        assert pol_rb2.egress_profiles["direct"]["vpn_gateway_ips"] == []
     finally:
         RunConsole._reset_for_tests()
 

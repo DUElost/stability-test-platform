@@ -1383,6 +1383,7 @@ def test_host_capabilities_egress_profile_schema_matches_stp_agent_priv():
         {"direct": {**valid["direct"], "uplink_iface": "br-bad"}},
         {"direct": {**valid["direct"], "local_dns_forward": "false"}},  # non-bool
         {"direct": {**valid["direct"], "vpn_gateway_ips": ["169.254.1.1"]}},  # link-local
+        {"direct": {**valid["direct"], 123: "non_string_key"}},  # non-string key must raise 422, not TypeError
     ]
     for bad in invalid_cases:
         with pytest.raises(CapabilityServiceError) as exc_info:
@@ -1398,9 +1399,21 @@ def test_host_capabilities_egress_profile_schema_matches_stp_agent_priv():
     assert exc_cov.value.status_code == 422
     assert exc_cov.value.code == "INVALID_EGRESS_PROFILES"
 
+    # Omitted/empty egress_profiles defaults ONLY to "direct", so allowed_egresses containing "vpn" MUST fail 422
+    for empty_raw in (None, {}):
+        with pytest.raises(CapabilityServiceError) as exc_vpn:
+            hc_mod._resolve_effective_egress_profiles(
+                empty_raw,
+                allowed_egresses=["direct", "vpn"],
+                require_allowed_coverage=True,
+            )
+        assert exc_vpn.value.status_code == 422
+        assert exc_vpn.value.code == "INVALID_EGRESS_PROFILES"
+        assert "vpn" in exc_vpn.value.message
+
 
 def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkeypatch):
-    """Defense-in-depth: pre-existing bad egress_profiles in DB or rollback snapshot cannot reach /etc/stp-usbnet.conf."""
+    """Defense-in-depth: bad or vpn-missing egress_profiles in DB or rollback snapshot cannot reach /etc/stp-usbnet.conf."""
     from backend.services import host_capabilities as hc_mod
 
     host = Host(
@@ -1413,14 +1426,16 @@ def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkey
         ssh_key_path="/tmp/fake.key",
         agent_capabilities=["usb_net"],
     )
-    bad_policy = SimpleNamespace(
-        capability_id="usb_net",
-        target_state="enabled",
-        allowed_usb_ports=["1-1.2"],
-        allowed_egresses=["direct"],
-        usbnet_max_devices=4,
-        egress_profiles={"direct": {"dns_servers": ["223.5.5.5"]}},
-    )
+    active_policies = [
+        SimpleNamespace(
+            capability_id="usb_net",
+            target_state="enabled",
+            allowed_usb_ports=["1-1.2"],
+            allowed_egresses=["direct"],
+            usbnet_max_devices=4,
+            egress_profiles={"direct": {"dns_servers": ["223.5.5.5"]}},
+        )
+    ]
 
     priv = Ed25519PrivateKey.generate()
     priv_pem = priv.private_bytes(
@@ -1436,7 +1451,7 @@ def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkey
             return host if hid == host.id else None
 
         def query(self, _model):
-            return SimpleNamespace(filter=lambda *_a, **_k: SimpleNamespace(all=lambda: [bad_policy]))
+            return SimpleNamespace(filter=lambda *_a, **_k: SimpleNamespace(all=lambda: list(active_policies)))
 
         def close(self):
             pass
@@ -1444,6 +1459,7 @@ def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkey
     monkeypatch.setattr(hc_mod._core_database, "SessionLocal", lambda: _FakeDB())
     monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
 
+    # Case 1: converge rejects corrupted DB egress_profiles (unknown key dns_servers)
     prep = prepare_capability_converge(host.id, capabilities=["usb_net"], action="converge")
     try:
         assert prep["ok"] is False
@@ -1452,3 +1468,65 @@ def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkey
     finally:
         if callable(prep.get("cleanup")):
             prep["cleanup"]()
+
+    # Case 2: converge rejects allowed_egresses=["direct", "vpn"] when egress_profiles is None or {}
+    for omitted in (None, {}):
+        active_policies[0] = SimpleNamespace(
+            capability_id="usb_net",
+            target_state="enabled",
+            allowed_usb_ports=["1-1.2"],
+            allowed_egresses=["direct", "vpn"],
+            usbnet_max_devices=4,
+            egress_profiles=omitted,
+        )
+        prep_vpn = prepare_capability_converge(host.id, capabilities=["usb_net"], action="converge")
+        try:
+            assert prep_vpn["ok"] is False
+            assert prep_vpn["code"] == "INVALID_EGRESS_PROFILES"
+            assert prep_vpn["http_status"] == 422
+            assert "vpn" in prep_vpn["message"]
+        finally:
+            if callable(prep_vpn.get("cleanup")):
+                prep_vpn["cleanup"]()
+
+    # Case 3 (M3 coverage): rollback rejects corrupted rollback_snapshot egress_profiles
+    bad_snap = {
+        "capability_id": "usb_net",
+        "usbnet_enabled": True,
+        "allowed_usb_ports": ["1-1.2"],
+        "allowed_egresses": ["direct"],
+        "usbnet_max_devices": 4,
+        "egress_profiles": {"direct": {"dns_servers": ["223.5.5.5"]}},
+    }
+    prep_rb_bad = prepare_capability_converge(
+        host.id, capabilities=["usb_net"], action="rollback", rollback_snapshot=bad_snap
+    )
+    try:
+        assert prep_rb_bad["ok"] is False
+        assert prep_rb_bad["code"] == "INVALID_EGRESS_PROFILES"
+        assert prep_rb_bad["http_status"] == 422
+    finally:
+        if callable(prep_rb_bad.get("cleanup")):
+            prep_rb_bad["cleanup"]()
+
+    # Case 4: rollback rejects enabled snapshot with allowed_egresses=["vpn"] and omitted/empty egress_profiles
+    for omitted in (None, {}):
+        vpn_snap = {
+            "capability_id": "usb_net",
+            "usbnet_enabled": True,
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["vpn"],
+            "usbnet_max_devices": 4,
+            "egress_profiles": omitted,
+        }
+        prep_rb_vpn = prepare_capability_converge(
+            host.id, capabilities=["usb_net"], action="rollback", rollback_snapshot=vpn_snap
+        )
+        try:
+            assert prep_rb_vpn["ok"] is False
+            assert prep_rb_vpn["code"] == "INVALID_EGRESS_PROFILES"
+            assert prep_rb_vpn["http_status"] == 422
+            assert "vpn" in prep_rb_vpn["message"]
+        finally:
+            if callable(prep_rb_vpn.get("cleanup")):
+                prep_rb_vpn["cleanup"]()

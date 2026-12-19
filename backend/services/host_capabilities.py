@@ -413,11 +413,12 @@ def _normalize_egress_profiles(
             )
         unknown = set(profile) - _USBNET_PROFILE_KEYS
         if unknown:
+            unknown_names = sorted(str(k) for k in unknown)
             raise CapabilityServiceError(
                 422,
                 "INVALID_EGRESS_PROFILES",
                 (
-                    f"egress_profiles[{egress}] has unknown keys: {','.join(sorted(unknown))}; "
+                    f"egress_profiles[{egress}] has unknown keys: {','.join(unknown_names)}; "
                     f"allowed={sorted(_USBNET_PROFILE_KEYS)}"
                 ),
             )
@@ -525,6 +526,40 @@ def _normalize_egress_profiles(
                 )
 
     return normalized
+
+
+def _resolve_effective_egress_profiles(
+    raw: Any,
+    *,
+    allowed_egresses: Iterable[str],
+    require_allowed_coverage: bool,
+    allow_legacy_direct_unwrap: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Resolve effective ``egress_profiles`` (defaulting missing/empty to ``direct``) and validate coverage.
+
+    Matches the exact map rendered into ``/etc/stp-usbnet.conf`` and parsed by
+    ``stp_agent_priv.parse_usbnet_conf()``: omitting ``egress_profiles`` falls back
+    only to the default ``direct`` profile, so any non-``direct`` allowed egress
+    (e.g. ``vpn``) without an explicit definition fails upfront with 422
+    ``INVALID_EGRESS_PROFILES``.
+    """
+    if raw is None or (isinstance(raw, dict) and not raw):
+        candidate: Any = {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)}
+    elif (
+        allow_legacy_direct_unwrap
+        and isinstance(raw, dict)
+        and "bridge" in raw
+        and "direct" not in raw
+    ):
+        # Defensively wrap legacy pre-PR2 unwrapped direct profile snapshots.
+        candidate = {"direct": dict(raw)}
+    else:
+        candidate = raw
+    return _normalize_egress_profiles(
+        candidate,
+        allowed_egresses=allowed_egresses,
+        require_allowed_coverage=require_allowed_coverage,
+    )
 
 
 def _policy_rows_by_cap(db: Session, host_id: str) -> dict[str, HostCapabilityPolicy]:
@@ -763,12 +798,22 @@ def upsert_host_capability_policy(
                 allowed_egresses=norm_egresses,
                 require_allowed_coverage=(target_state == "enabled"),
             )
-        elif target_state == "enabled" and norm_profiles is not None:
-            norm_profiles = _normalize_egress_profiles(
-                norm_profiles,
-                allowed_egresses=norm_egresses,
-                require_allowed_coverage=True,
-            )
+        elif target_state == "enabled":
+            if norm_profiles is not None:
+                norm_profiles = _resolve_effective_egress_profiles(
+                    norm_profiles,
+                    allowed_egresses=norm_egresses,
+                    require_allowed_coverage=True,
+                )
+            else:
+                # Validate that the implicit default {"direct": ...} covers all allowed_egresses
+                # (rejects e.g. allowed_egresses=["direct", "vpn"] when egress_profiles is omitted)
+                # while keeping stored norm_profiles=None for default direct-only policies.
+                _resolve_effective_egress_profiles(
+                    None,
+                    allowed_egresses=norm_egresses,
+                    require_allowed_coverage=True,
+                )
 
         if target_state == "enabled":
             if not norm_ports:
@@ -1421,19 +1466,17 @@ def prepare_capability_converge(
             if action == "rollback" and rollback_snapshot is not None:
                 usbnet_enabled = bool(rollback_snapshot.get("usbnet_enabled", False))
                 usbnet_ports = list(rollback_snapshot.get("allowed_usb_ports") or [])
-                usbnet_egresses = list(rollback_snapshot.get("allowed_egresses") or ["direct"])
+                usbnet_egresses = _normalize_egresses(
+                    rollback_snapshot.get("allowed_egresses") or ["direct"]
+                )
                 usbnet_max_dev = int(rollback_snapshot.get("usbnet_max_devices") or 8)
                 snap_profiles = rollback_snapshot.get("egress_profiles")
-                if isinstance(snap_profiles, dict) and snap_profiles:
-                    if "bridge" in snap_profiles and "direct" not in snap_profiles:
-                        # Defensively wrap legacy pre-PR2 unwrapped direct profile snapshots.
-                        wrapped_profiles: dict[str, Any] = {"direct": dict(snap_profiles)}
-                    else:
-                        wrapped_profiles = dict(snap_profiles)
-                    usbnet_profiles = _normalize_egress_profiles(
-                        wrapped_profiles,
+                if usbnet_enabled or (isinstance(snap_profiles, dict) and snap_profiles):
+                    usbnet_profiles = _resolve_effective_egress_profiles(
+                        snap_profiles,
                         allowed_egresses=usbnet_egresses,
                         require_allowed_coverage=usbnet_enabled,
+                        allow_legacy_direct_unwrap=True,
                     )
                 if usbnet_enabled:
                     usbnet_pubkey = resolve_control_plane_verify_pubkey(required=True) or ""
@@ -1452,14 +1495,15 @@ def prepare_capability_converge(
                             "message": f"usb_net missing required policy: {', '.join(missing)}",
                         }
                     usbnet_ports = list(usb_policy.allowed_usb_ports or [])
-                    usbnet_egresses = list(usb_policy.allowed_egresses or ["direct"])
+                    usbnet_egresses = _normalize_egresses(
+                        usb_policy.allowed_egresses or ["direct"]
+                    )
                     usbnet_max_dev = int(usb_policy.usbnet_max_devices or 8)
-                    if isinstance(usb_policy.egress_profiles, dict) and usb_policy.egress_profiles:
-                        usbnet_profiles = _normalize_egress_profiles(
-                            usb_policy.egress_profiles,
-                            allowed_egresses=usbnet_egresses,
-                            require_allowed_coverage=True,
-                        )
+                    usbnet_profiles = _resolve_effective_egress_profiles(
+                        usb_policy.egress_profiles,
+                        allowed_egresses=usbnet_egresses,
+                        require_allowed_coverage=True,
+                    )
     except CapabilityServiceError as exc:
         return {
             "ok": False,
@@ -1604,19 +1648,25 @@ def _persist_capability_run_outcome(
                                 )
                                 raw_snap_profiles = snap.get("egress_profiles")
                                 restored_profiles: Optional[dict[str, Any]] = None
-                                if isinstance(raw_snap_profiles, dict) and raw_snap_profiles:
-                                    if (
-                                        "bridge" in raw_snap_profiles
-                                        and "direct" not in raw_snap_profiles
-                                    ):
-                                        restored_profiles = {"direct": dict(raw_snap_profiles)}
+                                try:
+                                    restored_profiles = _resolve_effective_egress_profiles(
+                                        raw_snap_profiles,
+                                        allowed_egresses=restored_egresses,
+                                        require_allowed_coverage=True,
+                                        allow_legacy_direct_unwrap=True,
+                                    )
+                                except CapabilityServiceError:
+                                    if isinstance(raw_snap_profiles, dict) and raw_snap_profiles:
+                                        restored_profiles = (
+                                            {"direct": dict(raw_snap_profiles)}
+                                            if "bridge" in raw_snap_profiles
+                                            and "direct" not in raw_snap_profiles
+                                            else dict(raw_snap_profiles)
+                                        )
                                     else:
-                                        restored_profiles = dict(raw_snap_profiles)
-                                elif (
-                                    isinstance(policy.egress_profiles, dict)
-                                    and policy.egress_profiles
-                                ):
-                                    restored_profiles = dict(policy.egress_profiles)
+                                        restored_profiles = {
+                                            "direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)
+                                        }
 
                                 policy.target_state = "enabled"
                                 policy.allowed_usb_ports = restored_ports
