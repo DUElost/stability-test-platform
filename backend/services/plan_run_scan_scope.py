@@ -260,8 +260,7 @@ def build_scan_now_payload(
         )
         payload["fact_round_id"] = fact_round_id
         payload["spill_inputs"] = list(spill_inputs or [])
-        if platform is not None and target_platform != "mtk":
-            payload["platform"] = target_platform
+        payload["platform"] = target_platform
     elif spill_inputs is not None:
         raise ValueError("spill_inputs requires fact_round_id")
     return payload
