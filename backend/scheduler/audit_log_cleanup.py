@@ -125,6 +125,9 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "install_agent_request",
     "jira_handoff_bundle_created",  # B11-U1 #4199 / #4174 A 段提单表单冻结交付包生成；business 90d
     "jira_handoff_bundle_exported",  # B11-U3 #4199 / #4174 B 段受控导出 15.4 终稿；business 90d
+    "v2_delivery_export_failed",  # V2-S3-U4 ADR-0077 B 段受控导出失败审计；business 90d
+    "v2_delivery_export_requested",  # V2-S3-U4 ADR-0077 B 段受控导出触发审计；business 90d
+    "v2_delivery_export_succeeded",  # V2-S3-U4 ADR-0077 B 段受控导出完成终态审计；business 90d
     "v2_delivery_package_created",  # V2-S3-U3 ADR-0077 A 段冻结预览包生成；business 90d
     "jira_run_cancel",
     "job_batch_terminalized",

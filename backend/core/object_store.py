@@ -13,6 +13,7 @@ Apache-2.0 单二进制 SeaweedFS ``weed mini``，RustFS 保留为备选，兼�
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 from dataclasses import dataclass
@@ -22,8 +23,9 @@ from typing import Any, Optional
 
 from minio import Minio
 from minio.commonconfig import ENABLED, Filter
-from minio.error import S3Error
+from minio.error import MinioException, S3Error
 from minio.lifecycleconfig import Expiration, LifecycleConfig, Rule
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from backend.core.settings.v2_infra import ObjectStoreSettings, get_object_store_settings
 
@@ -238,6 +240,8 @@ class ObjectStoreClient:
             if exc.code in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
                 return None
             raise ObjectStoreError(f"MinIO stat_object failed ({exc.code}): {exc.message}") from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(f"ObjectStore stat_object transport failed: {exc}") from exc
         raw_meta = dict(stat.metadata or {})
         meta = {str(k).lower(): str(v) for k, v in raw_meta.items()}
         return StoredObjectMeta(
@@ -254,6 +258,127 @@ class ObjectStoreClient:
         safe_key = validate_object_key(object_key)
         bucket = self.bucket_for_role(role)
         return await asyncio.to_thread(self._stat_object_sync, bucket, safe_key)
+
+    def _put_bytes_sync(
+        self,
+        bucket: str,
+        safe_key: str,
+        data: bytes,
+        content_type: str,
+    ) -> StoredObjectMeta:
+        try:
+            res = self._admin_client.put_object(
+                bucket,
+                safe_key,
+                io.BytesIO(data),
+                length=len(data),
+                content_type=content_type,
+            )
+        except S3Error as exc:
+            raise ObjectStoreError(
+                f"ObjectStore put_object failed ({exc.code}): {exc.message}"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore put_object transport failed: {exc}"
+            ) from exc
+        return StoredObjectMeta(
+            bucket=bucket,
+            object_key=safe_key,
+            size_bytes=len(data),
+            etag=(getattr(res, "etag", "") or "").strip('"'),
+            content_type=content_type,
+            last_modified=datetime.now(timezone.utc),
+            metadata={},
+        )
+
+    async def put_bytes(
+        self,
+        *,
+        role: ObjectRole,
+        object_key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> StoredObjectMeta:
+        """向对象存储原子写入小型受控载荷（如 A 段不可变 manifest 与预览 .xls）。"""
+        safe_key = validate_object_key(object_key)
+        bucket = self.bucket_for_role(role)
+        return await asyncio.to_thread(
+            self._put_bytes_sync, bucket, safe_key, data, content_type,
+        )
+
+    def _get_bytes_sync(
+        self,
+        bucket: str,
+        safe_key: str,
+        max_bytes: int,
+    ) -> Optional[bytes]:
+        resp = None
+        try:
+            resp = self._admin_client.get_object(bucket, safe_key)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ObjectStoreError(
+                        f"ObjectStore get_object exceeded max_bytes={max_bytes}: {bucket}/{safe_key}"
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except S3Error as exc:
+            if exc.code in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
+                return None
+            raise ObjectStoreError(
+                f"ObjectStore get_object failed ({exc.code}): {exc.message}"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore get_object transport failed: {exc}"
+            ) from exc
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                finally:
+                    resp.release_conn()
+
+    async def get_bytes(
+        self,
+        *,
+        role: ObjectRole,
+        object_key: str,
+        max_bytes: int = 128 * 1024 * 1024,
+    ) -> Optional[bytes]:
+        """受限大小读取对象字节流（不存在返回 None；始终释放底层 HTTP 连接）。"""
+        safe_key = validate_object_key(object_key)
+        bucket = self.bucket_for_role(role)
+        return await asyncio.to_thread(
+            self._get_bytes_sync, bucket, safe_key, max(1, int(max_bytes)),
+        )
+
+    def _delete_object_sync(self, bucket: str, safe_key: str) -> None:
+        try:
+            self._admin_client.remove_object(bucket, safe_key)
+        except S3Error as exc:
+            if exc.code in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
+                return
+            raise ObjectStoreError(
+                f"ObjectStore remove_object failed ({exc.code}): {exc.message}"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore remove_object transport failed: {exc}"
+            ) from exc
+
+    async def delete_object(self, *, role: ObjectRole, object_key: str) -> None:
+        """幂等删除单个对象（用于事务失败回滚清理未提交产物）。"""
+        safe_key = validate_object_key(object_key)
+        bucket = self.bucket_for_role(role)
+        await asyncio.to_thread(self._delete_object_sync, bucket, safe_key)
 
     def _health_check_sync(self) -> dict[str, Any]:
         missing = [

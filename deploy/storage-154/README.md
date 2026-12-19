@@ -61,3 +61,12 @@
    ```
 5. 安装 `deploy/storage-154/systemd/stp-object-store.service` 并启用启动；核验 `127.0.0.1:9000`（S3）与 `127.0.0.1:9333/cluster/status`（Master）正常响应，Admin UI 仅绑定回环（`-admin.allowInsecureBind=false`）。
 6. 核验 `POST /api/v2/artifacts/presign-upload` → Agent 直传 500 MB `zstd` 归档 → `complete-upload` 核验落盘与 SHA256，确认 `/home/jxtinno` 零改动。
+
+## 5. B 段同机本盘受控导出执行器（`stp-exporter.service`，V2-S3-U4）
+
+1. 将零 CGo 静态编译产物 `stp-exporter`（`CGO_ENABLED=0 go build -trimpath -o stp-exporter ./cmd/stp-exporter`）安装至 `/usr/local/bin/stp-exporter`。
+2. 创建最小权限系统账号 `stp-exporter`（加入对目标共享根具备写权限的属组）与本地工作目录 `/var/lib/stp-exporter/work`（权限 `0750`）。
+3. 创建 `/etc/stp-exporter/exporter.env`（权限 `0600`，严禁入仓），配置 `STP_EXPORTER_HOST_ID`、`STP_EXPORT_ROOT`、`STP_CP_URL`、`STP_EXPORTER_TOKEN`（与控制面 `STP_V2_DELIVERY_EXPORTER_TOKEN` 一致）、`STP_NATS_URL`（及对应 NKey/mTLS/Token 凭据）与 `STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000`。
+   - **零 S3 长期凭据原则**：`stp-exporter` 不配置任何 S3 AccessKey/SecretKey；代表证据一律经控制面签发的短时效预签名 GET URL，并通过 `STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000` 保留 SigV4 `Host` 头走本机回环读取同机 SeaweedFS（零跨网拷贝）。
+   - **8.31 预演隔离**：在 8.31 预演场执行 `V2-S3-U5` 时，必须将 `STP_EXPORT_ROOT` 指向独立预演目录（如 `/var/lib/stp-staging-export`），不得指向 15.4 现网 `/home/jxtinno`。
+4. 安装并启用 `deploy/storage-154/systemd/stp-exporter.service`，启动前可运行 `/usr/local/bin/stp-exporter --healthcheck` 核验本地导出根与 NATS `STP_JOBS` 连通性。

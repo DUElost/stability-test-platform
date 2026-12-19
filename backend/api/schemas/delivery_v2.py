@@ -219,3 +219,147 @@ class DeliveryV2PackageOut(BaseModel):
     slices: list[DeliveryV2SliceOut] = Field(default_factory=list)
     manifest_sha256: str
     exported_at: Optional[str] = None
+
+
+# ── B 段 15.4/8.31 同机本盘受控导出 Schema（ADR-0076 D4 / ADR-0077 D3）──────────
+
+
+class DeliveryV2ExportRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    manifest_sha256: str = Field(
+        ...,
+        min_length=64,
+        max_length=64,
+        description="冻结包 manifest_sha256（三方强校验，防导出与人工复核版本错位）",
+    )
+    target_folder_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="15.4/8.31 目标共享根目录下的顶层目录名（严禁穿越/symlink/内网IP）",
+    )
+    merge_strategy: str = Field(
+        default="create_new",
+        description="目录合并策略：create_new 或 merge_existing",
+    )
+    vendor_path_prefix: Optional[str] = Field(
+        default=None,
+        max_length=512,
+        description="终稿 .xls Path 列厂商前缀（默认取 STP_V2_DELIVERY_EXPORT_VENDOR_PREFIX）",
+    )
+
+
+class DeliveryV2ExportOut(BaseModel):
+    export_id: str
+    package_id: str
+    root_plan_run_id: int
+    manifest_sha256: str
+    target_folder_name: str
+    merge_strategy: str
+    vendor_path_prefix: str
+    status: str
+    attempt: int
+    exporter_host_id: Optional[str] = None
+    claim_expires_at: Optional[str] = None
+    requested_by: Optional[str] = None
+    receipt: Optional[dict[str, Any]] = None
+    error_code: Optional[str] = None
+    error_detail: Optional[str] = None
+    created_at: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+
+
+class DeliveryV2ExportClaimIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    exporter_host_id: str = Field(..., min_length=1, max_length=128)
+
+
+class DeliveryV2ExportClaimRepresentativeOut(BaseModel):
+    issue_index: int
+    occurrence_key: str
+    serial: str
+    entry: str
+    object_key: str
+    sha256: str
+    size_bytes: int
+    presigned_get_url: str
+    expires_at: Optional[str] = None
+
+
+class DeliveryV2ExportClaimSliceOut(BaseModel):
+    slice_key: str
+    platform: str
+    build_version: str
+    build_slug: str
+    slice_dir_name: str
+    issue_count: int
+    representatives: list[DeliveryV2ExportClaimRepresentativeOut] = Field(default_factory=list)
+
+
+class DeliveryV2ExportClaimOut(BaseModel):
+    already_succeeded: bool = False
+    export_id: str
+    package_id: str
+    root_plan_run_id: int
+    manifest_sha256: str
+    target_folder_name: str
+    merge_strategy: str
+    vendor_path_prefix: str
+    attempt: int
+    claim_expires_at: Optional[str] = None
+    slices: list[DeliveryV2ExportClaimSliceOut] = Field(default_factory=list)
+
+
+class DeliveryV2ResolvedPathIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    occurrence_key: str = Field(..., min_length=1, max_length=256)
+    vendor_path: str = Field(..., min_length=1, max_length=1024)
+
+
+class DeliveryV2RenderFinalXlsSliceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slice_key: str = Field(..., min_length=1, max_length=256)
+    resolved_paths: list[DeliveryV2ResolvedPathIn] = Field(default_factory=list)
+
+
+class DeliveryV2RenderFinalXlsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt: int = Field(..., ge=1)
+    exporter_host_id: str = Field(..., min_length=1, max_length=128)
+    slices: list[DeliveryV2RenderFinalXlsSliceIn] = Field(default_factory=list)
+
+
+class DeliveryV2RenderedFinalXlsSliceOut(BaseModel):
+    slice_key: str
+    slice_dir_name: str
+    filename: str
+    sha256: str
+    size_bytes: int
+    content_b64: str
+
+
+class DeliveryV2RenderFinalXlsOut(BaseModel):
+    export_id: str
+    package_id: str
+    manifest_sha256: str
+    attempt: int
+    ts_compact: str
+    slices: list[DeliveryV2RenderedFinalXlsSliceOut] = Field(default_factory=list)
+
+
+class DeliveryV2ExportCompleteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt: int = Field(..., ge=1)
+    exporter_host_id: str = Field(..., min_length=1, max_length=128)
+    status: str = Field(..., min_length=1, max_length=24)
+    manifest_sha256: str = Field(..., min_length=64, max_length=64)
+    receipt: Optional[dict[str, Any]] = None
+    error_code: Optional[str] = Field(default=None, max_length=64)
+    error_detail: Optional[str] = Field(default=None, max_length=1024)
