@@ -1,6 +1,6 @@
 # 环境变量参考
 
-> **最后更新**：2026-11-02
+> **最后更新**：2026-12-19
 > **运维模板权威源**：`backend/.env.example`、`backend/agent/.env.example`、根目录 `.env.server.example`。  
 > **代码侧完整读取清单**：见文末[附录](#附录运行时读取清单自动生成勿手改)（自动生成；漂移门禁比的是**语义列**——变量 / 默认 / 示例登记 / 类别，**不含「首个读取点」那一列的行号**，#737 / #2999）。  
 > 本文其余章节只整理**常用/易踩坑**变量；模板未列的内部/开发变量以附录为准。
@@ -168,6 +168,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 |------|------|
 | `API_URL` | 控制平面地址 |
 | `HOST_ID` | 须与 DB `host.id` 对齐（不可为 `0`；推荐 `198.51.100.6` → `198-51-100-6`） |
+| `STP_AGENT_REPORT_IP` | Python Agent 可选的单机 IPv4。启动时读取，自动注册、版本检查和周期心跳共用此 `host.ip`。修改后需重启 Agent。 |
 | `AGENT_SECRET` | 与控制平面一致 |
 | `POLL_INTERVAL` | claim 轮询间隔（秒） |
 | `ADB_PATH` / `ANDROID_ADB_SERVER_PORT` | WSL 联调端口须 `5039` |
@@ -186,8 +187,16 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_CONTROL_PLANE_STORAGE_ROOT` | **控制面根（可选）**：与控制面同值；未设置时回落到 `STP_AEE_NFS_ROOT` |
 | `STP_LEGACY_LOG_STORAGE_ROOT` | 仅控制面下载校验读取，不下发 Agent；不参与写入或清理 |
 
+在无默认路由的 Compose 网络中，为每个容器分配唯一的固定 IPv4 和独立的 `HOST_ID`。
+例如，容器地址为 `198.51.100.6` 时，可设置 `HOST_ID=198-51-100-6` 和
+`STP_AGENT_REPORT_IP=198.51.100.6`。启动前由环境维护者核对地址与容器一致且没有重复。
+
+- 未设置 `STP_AGENT_REPORT_IP` 时沿用自动探测，探测失败仍回退到 `127.0.0.1`。要恢复自动探测，请移除该变量。
+- 显式设置时跳过选路探测。空值、格式错误、回环地址（`127.0.0.0/8`）、`0.0.0.0` 和组播地址都会让 Agent 在注册或发送心跳前以退出码 `2` 终止。
+- 进程环境优先于 Agent 自行加载的 `.env`。此项仅影响上报地址，保留 `HOST_ID` 与自动注册规则，不改变网卡、监听地址或 ADB 连接。`HOST_IP` 仍仅供测试脚本使用。
+
 热更新会附带控制面 `pipeline_schema.json` 与 Agent `VERSION`（code revision）。  
-热更新还会**行级合并**舰队级 `.env` 键（安装布局路径 + 控制面 `backend/.env` 中非空的 `STP_*` 等）；`HOST_ID`、`API_URL`、`ANDROID_ADB_SERVER_PORT` 等 per-host 键不同步。见 [`../operations/agent-version-and-hot-update.md`](../operations/agent-version-and-hot-update.md)。
+热更新还会**行级合并**舰队级 `.env` 键（安装布局路径 + 控制面 `backend/.env` 中非空的 `STP_*` 等）；`HOST_ID`、`STP_AGENT_REPORT_IP`、`API_URL`、`ANDROID_ADB_SERVER_PORT` 等 per-host 键不同步。见 [`../operations/agent-version-and-hot-update.md`](../operations/agent-version-and-hot-update.md)。
 
 ---
 
@@ -272,7 +281,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 
 <!-- env-inventory:begin（generated：python tools/dev/env_inventory.py --write） -->
 
-共 **363** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**316** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
+共 **364** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**317** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
 示例文件是**运维模板**（承载需要运维/机型调整的子集）；本表是**代码侧完整清单**。
 门禁：每个读取名必须「登记进示例」或「内部声明」二选一，二者之外即红。
 
@@ -344,7 +353,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `HOST_HEALTH_PROBE_STRIKE_NEED` | `2` | ✅ | 运行时 | `backend/core/settings/scheduler.py:114` |
 | `HOST_HEALTH_PROBE_TIMEOUT_SECONDS` | `10` | ✅ | 运行时 | `backend/core/settings/scheduler.py:113` |
 | `HOST_HEARTBEAT_TIMEOUT_SECONDS` | `300` | ✅ | 运行时 | `backend/core/job_timeout_config.py:102` |
-| `HOST_ID` | `` | ✅ | 运行时 | `backend/agent/host_registry.py:28` |
+| `HOST_ID` | `` | ✅ | 运行时 | `backend/agent/host_registry.py:41` |
 | `HOST_IP` | `-` | — | 测试 | `backend/agent/tests/test_agent.py:84` |
 | `HOT_UPDATE_ABORT_POLL_INTERVAL_SECONDS` | `1.0` | ✅ | 运行时 | `backend/services/host_upgrade_gate.py:65` |
 | `HOT_UPDATE_ABORT_POLL_TIMEOUT_SECONDS` | `45` | ✅ | 运行时 | `backend/services/host_upgrade_gate.py:62` |
@@ -359,7 +368,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `PATROL_STALL_MULTIPLIER` | `3` | ✅ | 运行时 | `backend/core/job_timeout_config.py:72` |
 | `PLAN_RUN_RETENTION_BATCH_SIZE` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:151` |
 | `PLAN_RUN_RETENTION_DAYS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:139` |
-| `POLL_INTERVAL` | `5` | ✅ | 运行时 | `backend/agent/startup_identity.py:143` |
+| `POLL_INTERVAL` | `5` | ✅ | 运行时 | `backend/agent/startup_identity.py:147` |
 | `POST_COMPLETION_GRACE_SECONDS` | `120` | ✅ | 运行时 | `backend/core/settings/scheduler.py:123` |
 | `POST_COMPLETION_MAX_DEFER_SECONDS` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:124` |
 | `PRECHECK_ACTIVE_STALE_SECONDS` | `180` | ✅ | 运行时 | `backend/core/job_timeout_config.py:88` |
@@ -421,6 +430,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_AGENT_PIP_INDEX_URL` | `` | ✅ | 运行时 | `backend/services/host_updater.py:638` |
 | `STP_AGENT_PRIV_CONF` | `-` | ✅ | 运行时 | `backend/agent/stp_agent_priv.py:559` |
 | `STP_AGENT_RATE_LIMIT_REQUESTS` | `2000` | ✅ | 运行时 | `backend/api/middleware/limiter.py:32` |
+| `STP_AGENT_REPORT_IP` | `-` | ✅ | 运行时 | `backend/agent/host_registry.py:16` |
 | `STP_AGENT_SID_REGISTRY` | `` | ✅ | 运行时 | `backend/realtime/agent_sid_registry.py:42` |
 | `STP_AGENT_SID_REGISTRY_TTL_SECONDS` | `-` | ✅ | 运行时 | `backend/realtime/agent_sid_registry.py:94` |
 | `STP_AGENT_STATE_DB` | `` | ✅ | 运行时 | `backend/agent/aee/state_store.py:15` |
