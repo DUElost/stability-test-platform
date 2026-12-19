@@ -22,12 +22,14 @@ USB_NET = "usb_net"
 # ADR-0071 / B17：仅当运行期只读探针确认 flash 前置包、udev 规则与组权限全部就位时动态上报。
 FLASH = "flash"
 # ADR-0062 阶段 C / B21：仅当 Scan-Result-GT v2.0+（含有效 release.json）与中心存储可写就位时动态上报。
+# 注意：此项属于 Agent 动态协议能力（由 agent_capabilities.py 消费），未在 B17 宿主声明式能力策略框架
+# （backend/services/host_capabilities.py）注册，不得加入 HOST_CAPABILITIES。
 UNISOC_DEDUP_FIRST_V1 = "unisoc_dedup_first_v1"
 
+# ADR-0071 / B17：仅包含控制面 host_capabilities.py 已注册策略与收敛器的声明式宿主能力。
 HOST_CAPABILITIES: tuple[str, ...] = (
     USB_NET,
     FLASH,
-    UNISOC_DEDUP_FIRST_V1,
 )
 
 AGENT_CAPABILITIES: tuple[str, ...] = (

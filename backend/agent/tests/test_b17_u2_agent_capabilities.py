@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from backend.agent.contracts.capabilities import (
     AGENT_CAPABILITIES,
     FLASH,
+    HOST_CAPABILITIES,
+    UNISOC_DEDUP_FIRST_V1,
     USB_NET,
     capabilities_for_host,
 )
@@ -192,3 +194,11 @@ def test_build_heartbeat_thread_wires_combined_capability_probe(monkeypatch):
     payload = hb._get_usbnet_heartbeat_fields()
     assert FLASH in payload["capabilities"]
     assert USB_NET not in payload["capabilities"]
+
+
+def test_host_capabilities_only_lists_declarative_policy_capabilities():
+    """HOST_CAPABILITIES 仅包含 B17 控制面宿主能力策略框架注册项，不得混入 unisoc_dedup_first_v1。"""
+    assert HOST_CAPABILITIES == (USB_NET, FLASH)
+    assert UNISOC_DEDUP_FIRST_V1 not in HOST_CAPABILITIES
+    assert UNISOC_DEDUP_FIRST_V1 in capabilities_for_host(unisoc_dedup_first_ready=True)
+
