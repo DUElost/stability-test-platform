@@ -11,10 +11,10 @@ Related: [ADR-0076](../../adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel
 
 - 真实 MTK 原厂 `aee_extract` 在完整解密并写出 14 MiB `*.DEC/`（含合法非空 UTF-8 `__exp_main.txt`）后仍会返回退出码 `255`（`-1`），导致 `agent-go/internal/exporter/extract.go::runAEEExtractTool` 仅按 `err != nil` 提前判失败。
 - 本次按 V1 已有契约 `backend/agent/contracts/evidence_layout.py::resolve_valid_aee_extract_exp_main`（`#4199 v1.2 B11-U5 / v1.3 B11-U6`）在 Go 侧补齐 1:1 等价的四重产出实证 `resolveValidAEEExtractDecDir`：
-  1. 优先校验 `<workDir>/<dbgName>.DEC` 为普通非符号链接目录，否则要求 `workDir` 下恰有唯一普通 `*.DEC` 目录且零 `*.DEC` 符号链接；
-  2. 遍历整个 `*.DEC` 树拒绝任何符号链接（`ErrSymlinkRejected`）；
-  3. 以 `O_NOFOLLOW` 读取 `__exp_main.txt`，要求为非空普通文件（`size > 0`）；
-  4. 校验 `__exp_main.txt` 为合法 UTF-8 且非纯空白文本。
+  1. 优先校验 `<workDir>/<dbgName>.DEC` 为普通非符号链接目录，仅在 `os.ErrNotExist` 时回退校验唯一普通 `*.DEC` 目录且零 `*.DEC` 符号链接（非 `ENOENT` 错误直接收口为 `ErrDecMissing`）；
+  2. 遍历整个 `*.DEC` 树拒绝任何符号链接（`ErrSymlinkRejected`），且将不可读/无权限（`chmod 000`）等非符号链接 I/O 错误统一收口为 `ErrDecMissing`（对齐 `#4199 v1.3 B11-U6`），配合不跟随符号链接的 `safeRemoveAllNoFollow` 恢复目录权限并彻底清理临时 `workDir`；
+  3. 以 `O_NOFOLLOW` 流式校验 `__exp_main.txt`（64 KiB 固定缓冲、无 16 MiB 体积上限，跨块处理多字节 UTF-8），要求 `size > 0`、合法 UTF-8 且非纯空白文本；
+  4. `runAEEExtractTool` 对 `runErr` 与 `verifyErr` 均以 `%w` 保留错误链确保 `rc=255` 与 `rc=0` 走同一 `classifyErrorCode` 分类；`rc != 0` 且四重实证通过时输出 `slog.Warn("aee_extract_nonzero_rc", ...)` 并按 UTF-8 rune 边界安全截断输出摘要。
 - 执行语义：进程取消（`ctx.Err() != nil`）、单次调用超时（`tCtx.Err() != nil`）或非 `*exec.ExitError`（如工具缺失/无执行权限）一律立即 fail-closed；对 `rc == 0` 及非零退出码（含 MTK 原厂 `rc=255`）均统一以四重产出实证裁决——既兼容原厂 `rc=255` 满产出，也杜绝 `rc=0` 但空/乱码/符号链接半成品蒙混过关。
 
 ## Alternatives
