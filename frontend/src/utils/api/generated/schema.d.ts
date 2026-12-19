@@ -21377,6 +21377,8 @@ export interface operations {
                 /** @description 可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。 */
                 host_ids?: string[] | null;
                 is_final?: boolean;
+                /** @description 可选：仅补齐中心扫描报表，跳过 upload_task 对 DLE 标记 UPLOAD_PENDING（#4495）。 */
+                skip_upload_mark?: boolean;
             };
             header?: never;
             path: {

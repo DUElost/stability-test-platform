@@ -518,6 +518,10 @@ async def trigger_scan(
         default=None,
         description="可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
     ),
+    skip_upload_mark: bool = Query(
+        default=False,
+        description="可选：仅补齐中心扫描报表，跳过 upload_task 对 DLE 标记 UPLOAD_PENDING（#4495）。",
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -594,17 +598,15 @@ async def trigger_scan(
     if not triggered:
         raise HTTPException(status_code=409, detail="no ONLINE hosts to scan")
 
+    enqueue_kwargs: dict[str, object] = {
+        "is_final": is_final,
+        "allow_retired": allow_retired,
+    }
     if requested_host_ids:
-        enqueued_ok = await enqueue_dedup_terminal_async(
-            run_id,
-            is_final=is_final,
-            allow_retired=allow_retired,
-            target_host_ids=requested_host_ids,
-        )
-    else:
-        enqueued_ok = await enqueue_dedup_terminal_async(
-            run_id, is_final=is_final, allow_retired=allow_retired,
-        )
+        enqueue_kwargs["target_host_ids"] = requested_host_ids
+    if skip_upload_mark:
+        enqueue_kwargs["skip_upload_mark"] = True
+    enqueued_ok = await enqueue_dedup_terminal_async(run_id, **enqueue_kwargs)
     if not enqueued_ok:
         # #1274: 入队失败必须显式暴露——否则 UI 收到 200 "enqueued" 但没有任何
         # scan 轮次在跑（SAQ 未运行 / Redis 故障）。
@@ -621,6 +623,8 @@ async def trigger_scan(
     }
     if requested_host_ids:
         audit_details["requested_host_ids"] = requested_host_ids
+    if skip_upload_mark:
+        audit_details["skip_upload_mark"] = True
     record_audit(
         db,
         action="plan_run_scan_trigger",
