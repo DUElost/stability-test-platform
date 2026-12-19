@@ -1449,7 +1449,120 @@ async def test_scan_task_targeted_hosts_skips_merge_when_non_terminal(monkeypatc
         )
 
     assert [job.function for job in enqueued] == ["upload_task"]
+    assert enqueued[0].kwargs["target_host_ids"] == ["host-2"]
     assert "saq_scan_targeted_skip_merge_non_terminal" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_scan_task_skip_upload_mark_skips_upload_job_and_writes_watermark(monkeypatch):
+    """#4495: skip_upload_mark=True 时跳过 upload_task 入队，并写入 skipped=True 水位线。"""
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(saq_tasks, "asyncio_sleep", AsyncMock())
+    monkeypatch.setattr(
+        saq_tasks,
+        "_query_hosts_for_scan",
+        lambda pid, is_final=False, allow_retired=False, target_host_ids=None: (
+            [("host-2", {"plan_run_id": pid})], [], [], {"host-2": {"mtk"}},
+        ),
+    )
+    monkeypatch.setattr(saq_tasks, "_is_plan_run_terminal_window_ready", lambda _pid: True)
+    written_sections = []
+    monkeypatch.setattr(
+        saq_tasks,
+        "_write_run_context_sync",
+        lambda pid, key, val: written_sections.append((pid, key, val)),
+    )
+
+    scan_sync = MagicMock(return_value="1")
+    completeness = MagicMock()
+
+    async def fake_to_thread(fn, *a, **kw):
+        if fn is scan_sync:
+            return "1"
+        if fn is completeness:
+            return _c(1, 1)
+        return fn(*a, **kw)
+
+    monkeypatch.setattr(saq_tasks, "asyncio_to_thread", AsyncMock(side_effect=fake_to_thread))
+
+    enqueued = []
+    queue = MagicMock()
+    queue.enqueue = AsyncMock(side_effect=lambda job: (enqueued.append(job) or job))
+
+    with patch("backend.realtime.socketio_server.call_agent_control", new=AsyncMock(return_value=True)), \
+         patch("backend.services.dedup_scan.run_scan_sync", scan_sync), \
+         patch("backend.services.dedup_scan.scan_completeness", completeness), \
+         patch("backend.core.task_queue.get_queue", return_value=queue):
+        await saq_tasks.scan_task(
+            {},
+            plan_run_id=91,
+            is_final=True,
+            target_host_ids=["host-2"],
+            skip_upload_mark=True,
+        )
+
+    assert [job.function for job in enqueued] == ["merge_task"]
+    upload_marks = [val for _pid, key, val in written_sections if key == "upload_mark"]
+    assert len(upload_marks) == 1
+    assert upload_marks[0]["marked"] == 0
+    assert upload_marks[0]["skipped"] is True
+
+
+@pytest.mark.asyncio
+async def test_upload_task_scopes_update_to_target_host_ids(monkeypatch):
+    """#4495: upload_task 收到 target_host_ids 时仅标记目标主机 DLE，不波及同 run 其余主机。"""
+    from backend.services import dedup_extract
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(
+        saq_tasks.partition_mode_admission,
+        "partition_actions_at_entry",
+        lambda *_a, **_kw: {},
+    )
+    collect_calls = []
+
+    def _fake_collect(db, pid, *, target_host_ids=None):
+        collect_calls.append((pid, target_host_ids))
+        return ["2026_1219_100001_001_db.01.JE"]
+
+    monkeypatch.setattr(dedup_extract, "collect_upload_event_dir_names", _fake_collect)
+
+    executed = []
+
+    class _FakeResult:
+        rowcount = 1
+
+    class _FakeDB:
+        def execute(self, stmt, params):
+            executed.append((str(stmt), dict(params)))
+            return _FakeResult()
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("backend.core.database.SessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(
+        "backend.services.plan_run_context.write_run_context_section",
+        MagicMock(),
+    )
+
+    await saq_tasks.upload_task(
+        {},
+        plan_run_id=92,
+        scan_round_id="r-92",
+        target_host_ids=["host-b", "host-a"],
+    )
+
+    assert collect_calls == [(92, ["host-a", "host-b"])]
+    assert len(executed) == 1
+    sql_text, params = executed[0]
+    assert "device_log_event.host_id IN (:h0, :h1)" in sql_text
+    assert params["h0"] == "host-a"
+    assert params["h1"] == "host-b"
 
 
 @pytest.mark.asyncio

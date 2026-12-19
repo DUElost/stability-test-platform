@@ -1909,6 +1909,7 @@ async def enqueue_dedup_terminal_async(
     is_final: bool = True,
     allow_retired: bool = False,
     target_host_ids: Collection[str] | None = None,
+    skip_upload_mark: bool = False,
 ) -> bool:
     """异步 enqueue scan_task（scan_task 完成后自行串行 enqueue upload + merge）。
 
@@ -1921,6 +1922,8 @@ async def enqueue_dedup_terminal_async(
 
     定向补扫：传入非空 ``target_host_ids`` 时按排序去重后的目标集哈希追加
     ``:h<8hex>`` 后缀，既避免与全池扫描互相去重，又保持同一子集重复触发幂等。
+    ``skip_upload_mark=True``（#4495）用于仅补齐中心报表/离线交付场景，跳过
+    ``upload_task`` 标记；SAQ 键追加 ``:noupload`` 后缀以与常规轮次隔离。
     """
     normalized_targets = sorted(
         {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
@@ -1931,6 +1934,8 @@ async def enqueue_dedup_terminal_async(
             ",".join(normalized_targets).encode("utf-8")
         ).hexdigest()[:8]
         suffix += f":h{target_digest}"
+    if skip_upload_mark:
+        suffix += ":noupload"
     key = f"scan:{plan_run_id}{suffix}"
     job_kwargs: dict[str, object] = {
         "plan_run_id": plan_run_id,
@@ -1939,6 +1944,8 @@ async def enqueue_dedup_terminal_async(
     }
     if normalized_targets:
         job_kwargs["target_host_ids"] = normalized_targets
+    if skip_upload_mark:
+        job_kwargs["skip_upload_mark"] = True
     try:
         from backend.core.task_queue import get_queue
         from saq import Job as SaqJob
