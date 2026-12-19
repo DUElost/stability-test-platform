@@ -46,6 +46,7 @@ from .reconciler import (
     _parse_iso_dt,
     is_reconciler_enabled,
 )
+from .unisoc_sidecar import capture_throttled_sidecars
 
 logger = logging.getLogger(__name__)
 
@@ -1288,6 +1289,15 @@ class UnisocUniviewReconciler:
         ylog_captured = self._capture_bounded_ylog(occ_dir)
         is_reboot_dir = orig_dir.lower().startswith("reboot")
         has_primary_tar = matched_archive is not None and (occ_dir / matched_archive.name).exists()
+        sidecar_captured = {"dropbox": False, "crash_logcat": False}
+        if not has_primary_tar:
+            sidecar_captured = capture_throttled_sidecars(
+                occ_dir=occ_dir,
+                orig_dir=orig_dir,
+                folded=folded,
+                shell_fn=self._shell_fn,
+                pull_fn=self._pull_fn,
+            )
         tar_expected = not (is_reboot_dir and not has_primary_tar and payload_skipped_kib is None)
 
         meta_doc = {
@@ -1308,6 +1318,8 @@ class UnisocUniviewReconciler:
             "payload_oversized_skipped": payload_skipped_kib is not None,
             "payload_remote_kib": payload_skipped_kib,
             "ylog_captured": ylog_captured,
+            "dropbox_sidecar_captured": sidecar_captured["dropbox"],
+            "crash_logcat_captured": sidecar_captured["crash_logcat"],
             "device_props": {
                 k: v for k, v in (self._device_meta_cache or {}).items()
                 if k in _DEVICE_PROP_KEYS
