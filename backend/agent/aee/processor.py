@@ -17,7 +17,10 @@ from ..contracts.aee_metadata import (
 )
 from ..contracts.aee_state_migration import WATCHER_AEE_STATE_PREFIX
 
-from .bugreport import export_bugreport_for_timestamp
+from .bugreport import (
+    export_bugreport_for_timestamp,
+    resolve_bugreport_max_event_age_seconds,
+)
 from .db_history import (
     load_processed_lines,
     parse_effective_db_history_line,
@@ -26,7 +29,7 @@ from .db_history import (
 )
 from .folder_name import get_aee_log_folder_name, make_getprop_from_shell
 from .mobilelog import export_correlated_mobilelogs, make_adb_pull_fn, make_adb_shell_fn
-from .extraction_slot import host_extraction_slot
+from .extraction_slot import host_bugreport_slot, host_extraction_slot
 from .paths import (
     get_aee_local_root,
     get_or_create_run_date_stamp,
@@ -57,6 +60,9 @@ class ProcessConfig:
     export_bugreport: bool = True
     bugreport_cooldown_seconds: int = 300
     bugreport_cooldown_event_types: Optional[set[str]] = None
+    bugreport_max_event_age_seconds: Optional[int] = field(
+        default_factory=resolve_bugreport_max_event_age_seconds,
+    )
     bugreport_timeout_seconds: int = 600
     state_key_prefix: str = WATCHER_AEE_STATE_PREFIX
     pull_timeout_seconds: int = 300
@@ -233,8 +239,7 @@ def process_device_logs(
             processed_key=processed_key,
             pending_tasks=pending_tasks,
             pending_key=pending_key,
-            stop_requested=stop_requested,
-        ) -> None:
+        ) -> bool:
             # #1719: 先落 emit 意图占位（仍在 processed 之前）——占位语义 =
             # 「已在本地 finalize，emit 必须发生」；崩溃后 sweep 据此重放，
             # 堵住 #803 折衷版（先 processed 再回调）的 emit 丢失窗口。
@@ -267,7 +272,7 @@ def process_device_logs(
                     result.errors.append(
                         f"emit_intent_placeholder_failed:{parsed.get('db_path')}"
                     )
-                    return
+                    return False
 
             pending_tasks.pop(line, None)
             result.pulled += 1
@@ -295,19 +300,7 @@ def process_device_logs(
                         serial, parsed.get("db_path"),
                     )
 
-            if stop_requested:
-                return
-
-            _run_side_exports_if_needed(
-                local_target_dir=local_target_dir,
-                parsed=parsed,
-                cfg=cfg,
-                serial=serial,
-                adb_path=adb_path,
-                shell_fn=shell_fn,
-                pull_fn=pull_fn,
-                stop_event=stop_event,
-            )
+            return True
 
         for line, task in _iter_pending_tasks_newest_first(pending_tasks):
             if stop_event is not None and stop_event.is_set():
@@ -356,7 +349,12 @@ def process_device_logs(
             )
             local_target_dir = output_subdir / dirname
 
-            # #740: host-level slot — pull + side exports share one HDD writer budget
+            finalized_for_side_exports = False
+            skip_pull = False
+            # #740 / #4521: host_extraction_slot 只包 .dbg pull + verify + finalize，
+            # 释放后再跑 side exports（先走独立 host_bugreport_slot 抓 bugreport，
+            # 再按需重进 host_extraction_slot 拉 300-450 MiB mobilelog），避免
+            # 60-120s 手机端 dumpstate 等待阻塞同主机其余设备的 .dbg 拉取。
             with host_extraction_slot(purpose=f"aee:{serial}"):
                 if local_target_dir.exists():
                     verify_ok, verify_msg, _ = _verify_pulled_aee_log_strict(
@@ -368,62 +366,80 @@ def process_device_logs(
                         parsed = _enrich_parsed_with_local_aee_metadata(
                             parsed, local_target_dir,
                         )
-                        _finalize_processed_entry(
+                        finalized_for_side_exports = _finalize_processed_entry(
                             line=line,
                             parsed=parsed,
                             local_target_dir=local_target_dir,
                         )
+                        skip_pull = True
+                    else:
+                        logger.info(
+                            "aee_pull_existing_dir_invalid serial=%s db=%s reason=%s",
+                            serial, parsed["db_path"], verify_msg,
+                        )
+                        _cleanup_dir(local_target_dir)
+
+                if not skip_pull:
+                    if not pull_fn(
+                        parsed["db_path"], str(local_target_dir), cfg.pull_timeout_seconds,
+                    ):
+                        task["retry_count"] = int(task.get("retry_count", 0)) + 1
+                        task["last_error"] = "adb_pull_failed"
+                        _cleanup_dir(local_target_dir)
+                        result.errors.append(f"pull_failed:{parsed['db_path']}")
+                        _notify_pull_failed(
+                            on_pull_failed,
+                            line=line,
+                            parsed=parsed,
+                            aee_type=aee_type,
+                            task=task,
+                            error="adb_pull_failed",
+                        )
                         continue
-                    logger.info(
-                        "aee_pull_existing_dir_invalid serial=%s db=%s reason=%s",
-                        serial, parsed["db_path"], verify_msg,
-                    )
-                    _cleanup_dir(local_target_dir)
 
-                if not pull_fn(
-                    parsed["db_path"], str(local_target_dir), cfg.pull_timeout_seconds,
-                ):
-                    task["retry_count"] = int(task.get("retry_count", 0)) + 1
-                    task["last_error"] = "adb_pull_failed"
-                    _cleanup_dir(local_target_dir)
-                    result.errors.append(f"pull_failed:{parsed['db_path']}")
-                    _notify_pull_failed(
-                        on_pull_failed,
+                    verify_ok, verify_msg, _ = _verify_pulled_aee_log_strict(
+                        local_target_dir,
+                        remote_path=parsed["db_path"],
+                        shell_fn=shell_fn,
+                    )
+                    if not verify_ok:
+                        task["retry_count"] = int(task.get("retry_count", 0)) + 1
+                        task["last_error"] = f"verify_failed: {verify_msg}"
+                        _cleanup_dir(local_target_dir)
+                        result.errors.append(
+                            f"pull_verify_failed:{parsed['db_path']}:{verify_msg}"
+                        )
+                        _notify_pull_failed(
+                            on_pull_failed,
+                            line=line,
+                            parsed=parsed,
+                            aee_type=aee_type,
+                            task=task,
+                            error=f"verify_failed: {verify_msg}",
+                        )
+                        continue
+
+                    parsed = _enrich_parsed_with_local_aee_metadata(parsed, local_target_dir)
+                    finalized_for_side_exports = _finalize_processed_entry(
                         line=line,
                         parsed=parsed,
-                        aee_type=aee_type,
-                        task=task,
-                        error="adb_pull_failed",
+                        local_target_dir=local_target_dir,
                     )
-                    continue
 
-                verify_ok, verify_msg, _ = _verify_pulled_aee_log_strict(
-                    local_target_dir,
-                    remote_path=parsed["db_path"],
-                    shell_fn=shell_fn,
-                )
-                if not verify_ok:
-                    task["retry_count"] = int(task.get("retry_count", 0)) + 1
-                    task["last_error"] = f"verify_failed: {verify_msg}"
-                    _cleanup_dir(local_target_dir)
-                    result.errors.append(
-                        f"pull_verify_failed:{parsed['db_path']}:{verify_msg}"
-                    )
-                    _notify_pull_failed(
-                        on_pull_failed,
-                        line=line,
-                        parsed=parsed,
-                        aee_type=aee_type,
-                        task=task,
-                        error=f"verify_failed: {verify_msg}",
-                    )
-                    continue
-
-                parsed = _enrich_parsed_with_local_aee_metadata(parsed, local_target_dir)
-                _finalize_processed_entry(
-                    line=line,
-                    parsed=parsed,
+            if (
+                finalized_for_side_exports
+                and not stop_requested
+                and (stop_event is None or not stop_event.is_set())
+            ):
+                _run_side_exports_if_needed(
                     local_target_dir=local_target_dir,
+                    parsed=parsed,
+                    cfg=cfg,
+                    serial=serial,
+                    adb_path=adb_path,
+                    shell_fn=shell_fn,
+                    pull_fn=pull_fn,
+                    stop_event=stop_event,
                 )
 
         _save_pending_tasks(state_store, pending_key, pending_tasks)
@@ -533,27 +549,41 @@ def _run_side_exports_if_needed(
     ):
         return
 
-    if cfg.export_mobilelog:
-        export_correlated_mobilelogs(
-            aee_ts_str=timestamp_str,
-            output_dir=local_target_dir,
-            remote_mobilelog_path=cfg.remote_mobilelog_path,
-            shell_fn=shell_fn,
-            pull_fn=pull_fn,
-        )
+    # #4521: 先抓 bugreport 再拉 300-450 MiB mobilelog，缩短崩溃到 dumpstate 延迟；
+    # 手机端 dumpstate 等待走独立 host_bugreport_slot，避免长时间占住 HDD pull 槽。
+    if cfg.export_bugreport and not _bugreport_already_exported(
+        local_target_dir, timestamp_str,
+    ):
+        with host_bugreport_slot(purpose=f"bugreport:{serial}"):
+            export_bugreport_for_timestamp(
+                serial=serial,
+                timestamp_str=timestamp_str,
+                output_dir=local_target_dir,
+                adb_path=adb_path,
+                event_type=parsed.get("event_type"),
+                event_subtype=parsed.get("event_subtype"),
+                pkg_name=parsed.get("pkg_name"),
+                cooldown_seconds=cfg.bugreport_cooldown_seconds,
+                cooldown_event_types=cfg.bugreport_cooldown_event_types,
+                max_event_age_seconds=cfg.bugreport_max_event_age_seconds,
+                timeout_seconds=cfg.bugreport_timeout_seconds,
+                stop_event=stop_event,
+            )
 
-    if cfg.export_bugreport:
-        export_bugreport_for_timestamp(
-            serial=serial,
-            timestamp_str=timestamp_str,
-            output_dir=local_target_dir,
-            adb_path=adb_path,
-            event_type=parsed.get("event_type"),
-            cooldown_seconds=cfg.bugreport_cooldown_seconds,
-            cooldown_event_types=cfg.bugreport_cooldown_event_types,
-            timeout_seconds=cfg.bugreport_timeout_seconds,
-            stop_event=stop_event,
-        )
+    if stop_event is not None and stop_event.is_set():
+        return
+
+    if cfg.export_mobilelog and not _subdir_has_nonempty_files(
+        local_target_dir / resolve_mobilelog_subdir(),
+    ):
+        with host_extraction_slot(purpose=f"mobilelog:{serial}"):
+            export_correlated_mobilelogs(
+                aee_ts_str=timestamp_str,
+                output_dir=local_target_dir,
+                remote_mobilelog_path=cfg.remote_mobilelog_path,
+                shell_fn=shell_fn,
+                pull_fn=pull_fn,
+            )
 
 
 def _dir_has_content(path: Path) -> bool:
