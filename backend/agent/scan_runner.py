@@ -258,19 +258,19 @@ class ScanRunner:
             spill_inputs=tuple(dict(item) for item in (spill_inputs or ())) if fact_round_id is not None else (),
             platform=norm_platform,
         )
-        key = (plan_run_id, fact_round_id)
+        key = (plan_run_id, fact_round_id, norm_platform)
         with cls._queue_lock:
             if key in cls._pending:
                 cls._pending[key] = job
                 logger.info(
-                    "control_scan_now_coalesced plan_run=%d final=%s queue_depth=%d",
-                    plan_run_id, is_final, len(cls._pending),
+                    "control_scan_now_coalesced plan_run=%d final=%s platform=%s queue_depth=%d",
+                    plan_run_id, is_final, norm_platform, len(cls._pending),
                 )
             else:
                 cls._pending[key] = job
                 logger.info(
-                    "control_scan_now_queued plan_run=%d final=%s queue_depth=%d",
-                    plan_run_id, is_final, len(cls._pending),
+                    "control_scan_now_queued plan_run=%d final=%s platform=%s queue_depth=%d",
+                    plan_run_id, is_final, norm_platform, len(cls._pending),
                 )
         cls._ensure_worker()
 
@@ -332,7 +332,7 @@ class ScanRunner:
                     # P2-2b / #1071：启动窗口内 scan_now 入队等待 configure；
                     # 仅当 MTK 与 UNISOC 都未配置时才 defer，避免「只配 UNISOC」饿死。
                     with cls._queue_lock:
-                        cls._pending[(job.plan_run_id, job.fact_round_id)] = job
+                        cls._pending[(job.plan_run_id, job.fact_round_id, job.platform)] = job
                     logger.warning(
                         "scan_queue_defer_not_configured plan_run=%d host=%s",
                         job.plan_run_id, job.host_id,
@@ -381,6 +381,10 @@ class ScanRunner:
             if job.fact_round_id is not None:
                 round_args = {"fact_round_id": job.fact_round_id, "spill_inputs": job.spill_inputs}
             job_platform = getattr(job, "platform", None)
+            if job.fact_round_id is not None and job_platform is None:
+                # 事实轮次按 ADR-0062 契约必属单一平台（缺省 platform 仅历史 MTK 轮次），
+                # 严禁穿透到另一平台执行无谓 ADB 平台探测或混扫。
+                job_platform = "mtk"
             run_mtk = job_platform in (None, "mtk")
             run_unisoc = job_platform in (None, "unisoc")
             if run_mtk:
