@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
@@ -694,7 +697,7 @@ func EnsureMTKDecExtracted(
 	if err != nil {
 		return "", "", false, err
 	}
-	defer func() { _ = os.RemoveAll(workDir) }()
+	defer func() { _ = safeRemoveAllNoFollow(workDir) }()
 
 	for idx, dbg := range dbgFiles {
 		// Isolate each .dbg extraction in its own subdirectory so multiple .dbg files never collide.
@@ -768,35 +771,266 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 	cmd := exec.CommandContext(tCtx, toolPath, localDbg)
 	cmd.Dir = workDir
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
-	outBytes, err := cmd.CombinedOutput()
-	if err != nil {
+	outBytes, runErr := cmd.CombinedOutput()
+	if runErr != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if tCtx.Err() != nil {
 			return "", fmt.Errorf("aee_extract timed out after %s: %s", DefaultDecExtractTimeout, strings.TrimSpace(string(outBytes)))
 		}
-		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(outBytes)))
-	}
-	expectedDec := localDbg + ".DEC"
-	if fi, serr := os.Lstat(expectedDec); serr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
-		return expectedDec, nil
-	}
-	// Fallback: locate single *.DEC created in workDir.
-	ents, err := os.ReadDir(workDir)
-	if err != nil {
-		return "", err
-	}
-	var decs []string
-	for _, ent := range ents {
-		if ent.IsDir() && strings.HasSuffix(ent.Name(), ".DEC") && ent.Type()&os.ModeSymlink == 0 {
-			decs = append(decs, filepath.Join(workDir, ent.Name()))
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) {
+			return "", fmt.Errorf("%w: %s", runErr, strings.TrimSpace(string(outBytes)))
 		}
 	}
-	if len(decs) != 1 {
-		return "", fmt.Errorf("expected 1 *.DEC dir from aee_extract, found %d", len(decs))
+
+	// Four-fold output verification (#4199 v1.2 B11-U5 / v1.3 B11-U6 parity):
+	// real MTK vendor aee_extract commonly exits 255 even after producing a complete
+	// decrypted *.DEC tree, while rc=0 alone must never bypass output integrity checks.
+	decDir, verifyErr := resolveValidAEEExtractDecDir(workDir, filepath.Base(dbgPath))
+	if verifyErr != nil {
+		snippet := truncateUTF8Runes(strings.TrimSpace(string(outBytes)), 400)
+		if runErr != nil {
+			return "", fmt.Errorf("%w (%w): %s", runErr, verifyErr, snippet)
+		}
+		return "", verifyErr
 	}
-	return decs[0], nil
+	if runErr != nil {
+		slog.Warn(
+			"aee_extract_nonzero_rc",
+			"dbg", filepath.Base(dbgPath),
+			"err", runErr,
+			"output_snippet", truncateUTF8Runes(strings.TrimSpace(string(outBytes)), 400),
+		)
+	}
+	return decDir, nil
+}
+
+// resolveValidAEEExtractDecDir mirrors backend/agent/contracts/evidence_layout.py::resolve_valid_aee_extract_exp_main:
+//  1. Prefer <workDir>/<dbgName>.DEC (plain dir, non-symlink), else (ONLY on ENOENT) require exactly one plain *.DEC dir (zero *.DEC symlinks);
+//  2. Zero symlinks anywhere inside the extracted *.DEC tree (all non-symlink I/O errors wrapped as ErrDecMissing);
+//  3. <decDir>/__exp_main.txt exists as a plain regular non-symlink file with size > 0;
+//  4. <decDir>/__exp_main.txt is valid UTF-8 and non-blank (verified via bounded-memory streaming).
+func resolveValidAEEExtractDecDir(workDir, dbgName string) (string, error) {
+	if strings.TrimSpace(dbgName) == "" {
+		return "", fmt.Errorf("%w: empty dbg filename", ErrDecMissing)
+	}
+	fiWork, err := os.Lstat(workDir)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid aee_extract workDir %q: %v", ErrDecMissing, workDir, err)
+	}
+	if fiWork.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: aee_extract workDir is a symlink: %s", ErrSymlinkRejected, workDir)
+	}
+	if !fiWork.IsDir() {
+		return "", fmt.Errorf("%w: aee_extract workDir is not a directory: %q", ErrDecMissing, workDir)
+	}
+
+	preferred := filepath.Join(workDir, dbgName+".DEC")
+	var decDir string
+	fi, lerr := os.Lstat(preferred)
+	switch {
+	case lerr == nil:
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: aee_extract .DEC is a symlink: %s", ErrSymlinkRejected, preferred)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("%w: aee_extract .DEC is not a directory: %s", ErrDecMissing, preferred)
+		}
+		decDir = preferred
+	case errors.Is(lerr, os.ErrNotExist):
+		ents, rerr := os.ReadDir(workDir)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: read aee_extract workDir %s: %v", ErrDecMissing, workDir, rerr)
+		}
+		var decs []string
+		for _, ent := range ents {
+			if !strings.HasSuffix(ent.Name(), ".DEC") {
+				continue
+			}
+			cand := filepath.Join(workDir, ent.Name())
+			cfi, cerr := os.Lstat(cand)
+			if cerr != nil {
+				return "", fmt.Errorf("%w: lstat %s: %v", ErrDecMissing, cand, cerr)
+			}
+			if cfi.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("%w: aee_extract .DEC must not be a symlink: %s", ErrSymlinkRejected, cand)
+			}
+			if cfi.IsDir() {
+				decs = append(decs, cand)
+			}
+		}
+		if len(decs) != 1 {
+			return "", fmt.Errorf("%w: expected 1 *.DEC dir from aee_extract, found %d", ErrDecMissing, len(decs))
+		}
+		decDir = decs[0]
+	default:
+		return "", fmt.Errorf("%w: lstat %s: %v", ErrDecMissing, preferred, lerr)
+	}
+
+	// Reject any symlink anywhere inside decDir; wrap unreadable/inaccessible tree I/O errors as ErrDecMissing (#4199 v1.3 B11-U6).
+	if werr := filepath.WalkDir(decDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("%w: inaccessible path inside extracted .DEC tree %s: %v", ErrDecMissing, p, walkErr)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink inside extracted .DEC tree: %s", ErrSymlinkRejected, p)
+		}
+		return nil
+	}); werr != nil {
+		return "", werr
+	}
+
+	expMain := filepath.Join(decDir, "__exp_main.txt")
+	if verr := verifyValidUTF8NonBlankFileNoFollow(expMain); verr != nil {
+		return "", verr
+	}
+	return decDir, nil
+}
+
+// verifyValidUTF8NonBlankFileNoFollow streams a plain non-symlink file in fixed 64 KiB
+// chunks and verifies size > 0, valid UTF-8 (handling multi-byte runes across chunk
+// boundaries), and at least one non-whitespace rune without an arbitrary size cap.
+func verifyValidUTF8NonBlankFileNoFollow(p string) error {
+	if err := AssertNoSymlinkInAncestors(p); err != nil {
+		return err
+	}
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return fmt.Errorf("%w: %s", ErrSymlinkRejected, p)
+		}
+		return fmt.Errorf("%w: missing or unreadable __exp_main.txt %s: %v", ErrDecMissing, p, err)
+	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: stat __exp_main.txt %s: %v", ErrDecMissing, p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: __exp_main.txt is not a regular file: %s", ErrDecMissing, p)
+	}
+	if fi.Size() <= 0 {
+		return fmt.Errorf("%w: __exp_main.txt is empty: %s", ErrDecMissing, p)
+	}
+
+	buf := make([]byte, 64*1024)
+	var pending []byte
+	var totalBytes int64
+	hasNonSpace := false
+
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			totalBytes += int64(n)
+			data := buf[:n]
+			if len(pending) > 0 {
+				combined := make([]byte, len(pending)+n)
+				copy(combined, pending)
+				copy(combined[len(pending):], data)
+				data = combined
+				pending = pending[:0]
+			}
+			for len(data) > 0 {
+				if data[0] < utf8.RuneSelf {
+					if !hasNonSpace && !unicode.IsSpace(rune(data[0])) {
+						hasNonSpace = true
+					}
+					data = data[1:]
+					continue
+				}
+				if !utf8.FullRune(data) {
+					if len(data) < utf8.UTFMax {
+						pending = append(pending[:0], data...)
+						break
+					}
+					return fmt.Errorf("%w: __exp_main.txt is not valid UTF-8: %s", ErrDecMissing, p)
+				}
+				r, sz := utf8.DecodeRune(data)
+				if r == utf8.RuneError && sz == 1 {
+					return fmt.Errorf("%w: __exp_main.txt is not valid UTF-8: %s", ErrDecMissing, p)
+				}
+				if !hasNonSpace && !unicode.IsSpace(r) {
+					hasNonSpace = true
+				}
+				data = data[sz:]
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return fmt.Errorf("%w: read __exp_main.txt %s: %v", ErrDecMissing, p, rerr)
+		}
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("%w: __exp_main.txt has truncated UTF-8 sequence: %s", ErrDecMissing, p)
+	}
+	if totalBytes == 0 || !hasNonSpace {
+		return fmt.Errorf("%w: __exp_main.txt is blank: %s", ErrDecMissing, p)
+	}
+	return nil
+}
+
+// safeRemoveAllNoFollow mirrors backend/agent/contracts/evidence_layout.py::safe_rmtree_no_follow:
+// restores u+rwx on unreadable/chmod-000 directories via O_NOFOLLOW fd + fchmod so
+// non-root cleanup never leaves orphaned /tmp/stp-aee-extract-* trees and never follows symlinks.
+func safeRemoveAllNoFollow(root string) error {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		err := os.Remove(root)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == nil {
+		_ = unix.Fchmod(fd, 0o700)
+		_ = unix.Close(fd)
+	} else {
+		// Directory may lack read permission (chmod 000): restore owner rwx only after Lstat verified plain dir.
+		_ = os.Chmod(root, 0o700)
+	}
+
+	ents, readErr := os.ReadDir(root)
+	var firstErr error
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		firstErr = readErr
+	}
+	for _, ent := range ents {
+		if cerr := safeRemoveAllNoFollow(filepath.Join(root, ent.Name())); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
+	}
+	if rerr := os.Remove(root); rerr != nil && !errors.Is(rerr, os.ErrNotExist) && firstErr == nil {
+		firstErr = rerr
+	}
+	return firstErr
+}
+
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
 }
 
 // AtomicWriteFile writes data atomically via temp file + fsync + os.Rename + parent dir fsync.
