@@ -1025,3 +1025,89 @@ func TestR2TransientRetryAndCreateNewResumeAndN4Flock(t *testing.T) {
 		}
 	})
 }
+
+func TestRunAEEExtractToolRC255AndFourFoldOutputVerification(t *testing.T) {
+	writeTool := func(name, body string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	makeEntryWithDbg := func() string {
+		d := filepath.Join(t.TempDir(), "db.00.JE")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "db.00.JE.dbg"), []byte("fake-dbg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	// 1. MTK vendor aee_extract exits 255 AFTER producing a valid non-empty *.DEC/__exp_main.txt -> MUST SUCCEED (#4199 B11-U5).
+	t.Run("RC255WithValidOutputSucceeds", func(t *testing.T) {
+		tool := writeTool("aee_rc255_ok", `
+mkdir -p "$1.DEC"
+printf "Exception Class: Java (JE)\nProcess: com.myos.camera\n" > "$1.DEC/__exp_main.txt"
+exit 255
+`)
+		entry := makeEntryWithDbg()
+		dec, expMain, extracted, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if err != nil {
+			t.Fatalf("expected rc=255 with valid .DEC/__exp_main.txt to succeed, got: %v", err)
+		}
+		if !extracted || dec != "db.00.JE.dbg.DEC" || !strings.HasSuffix(expMain, "__exp_main.txt") {
+			t.Fatalf("unexpected extraction result: dec=%q expMain=%q extracted=%v", dec, expMain, extracted)
+		}
+	})
+
+	// 2. rc=255 with NO .DEC or empty __exp_main.txt -> MUST FAIL CLOSED.
+	t.Run("RC255WithoutOutputFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc255_fail", `exit 255`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); err == nil {
+			t.Fatal("expected rc=255 without .DEC output to fail closed")
+		}
+	})
+
+	// 3. rc=0 with blank __exp_main.txt -> MUST FAIL CLOSED.
+	t.Run("RC0BlankExpMainFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_blank", `
+mkdir -p "$1.DEC"
+printf "   \n\t\n" > "$1.DEC/__exp_main.txt"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on blank __exp_main.txt, got: %v", err)
+		}
+	})
+
+	// 4. rc=0 with invalid UTF-8 __exp_main.txt -> MUST FAIL CLOSED.
+	t.Run("RC0InvalidUTF8ExpMainFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_badutf8", `
+mkdir -p "$1.DEC"
+printf '\377\376\000' > "$1.DEC/__exp_main.txt"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on non-UTF8 __exp_main.txt, got: %v", err)
+		}
+	})
+
+	// 5. rc=0 with symlink inside .DEC tree -> MUST FAIL CLOSED with ErrSymlinkRejected.
+	t.Run("RC0SymlinkInsideDecFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_symlink", `
+mkdir -p "$1.DEC"
+printf "ok\n" > "$1.DEC/__exp_main.txt"
+ln -s /etc/passwd "$1.DEC/evil_link"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on symlink inside .DEC, got: %v", err)
+		}
+	})
+}

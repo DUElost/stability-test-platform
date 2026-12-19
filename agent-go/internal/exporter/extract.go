@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
@@ -768,35 +769,114 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 	cmd := exec.CommandContext(tCtx, toolPath, localDbg)
 	cmd.Dir = workDir
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
-	outBytes, err := cmd.CombinedOutput()
-	if err != nil {
+	outBytes, runErr := cmd.CombinedOutput()
+	if runErr != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if tCtx.Err() != nil {
 			return "", fmt.Errorf("aee_extract timed out after %s: %s", DefaultDecExtractTimeout, strings.TrimSpace(string(outBytes)))
 		}
-		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(outBytes)))
-	}
-	expectedDec := localDbg + ".DEC"
-	if fi, serr := os.Lstat(expectedDec); serr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
-		return expectedDec, nil
-	}
-	// Fallback: locate single *.DEC created in workDir.
-	ents, err := os.ReadDir(workDir)
-	if err != nil {
-		return "", err
-	}
-	var decs []string
-	for _, ent := range ents {
-		if ent.IsDir() && strings.HasSuffix(ent.Name(), ".DEC") && ent.Type()&os.ModeSymlink == 0 {
-			decs = append(decs, filepath.Join(workDir, ent.Name()))
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) {
+			return "", fmt.Errorf("%w: %s", runErr, strings.TrimSpace(string(outBytes)))
 		}
 	}
-	if len(decs) != 1 {
-		return "", fmt.Errorf("expected 1 *.DEC dir from aee_extract, found %d", len(decs))
+
+	// Four-fold output verification (#4199 v1.2 B11-U5 / v1.3 B11-U6 parity):
+	// real MTK vendor aee_extract commonly exits 255 even after producing a complete
+	// decrypted *.DEC tree, while rc=0 alone must never bypass output integrity checks.
+	decDir, verifyErr := resolveValidAEEExtractDecDir(workDir, filepath.Base(dbgPath))
+	if verifyErr != nil {
+		snippet := strings.TrimSpace(string(outBytes))
+		if len(snippet) > 400 {
+			snippet = snippet[:400]
+		}
+		if runErr != nil {
+			return "", fmt.Errorf("%w (%v): %s", runErr, verifyErr, snippet)
+		}
+		return "", verifyErr
 	}
-	return decs[0], nil
+	return decDir, nil
+}
+
+// resolveValidAEEExtractDecDir mirrors backend/agent/contracts/evidence_layout.py::resolve_valid_aee_extract_exp_main:
+//  1. Prefer <workDir>/<dbgName>.DEC (plain dir, non-symlink), else require exactly one plain *.DEC dir (zero *.DEC symlinks);
+//  2. Zero symlinks anywhere inside the extracted *.DEC tree;
+//  3. <decDir>/__exp_main.txt exists as a plain regular non-symlink file with size > 0;
+//  4. <decDir>/__exp_main.txt is valid UTF-8 and non-blank.
+func resolveValidAEEExtractDecDir(workDir, dbgName string) (string, error) {
+	if strings.TrimSpace(dbgName) == "" {
+		return "", fmt.Errorf("%w: empty dbg filename", ErrDecMissing)
+	}
+	fiWork, err := os.Lstat(workDir)
+	if err != nil || fiWork.Mode()&os.ModeSymlink != 0 || !fiWork.IsDir() {
+		return "", fmt.Errorf("%w: invalid aee_extract workDir %q", ErrDecMissing, workDir)
+	}
+
+	preferred := filepath.Join(workDir, dbgName+".DEC")
+	var decDir string
+	if fi, lerr := os.Lstat(preferred); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: aee_extract .DEC is a symlink: %s", ErrSymlinkRejected, preferred)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("%w: aee_extract .DEC is not a directory: %s", ErrDecMissing, preferred)
+		}
+		decDir = preferred
+	} else {
+		ents, rerr := os.ReadDir(workDir)
+		if rerr != nil {
+			return "", rerr
+		}
+		var decs []string
+		for _, ent := range ents {
+			if !strings.HasSuffix(ent.Name(), ".DEC") {
+				continue
+			}
+			cand := filepath.Join(workDir, ent.Name())
+			cfi, cerr := os.Lstat(cand)
+			if cerr != nil {
+				return "", cerr
+			}
+			if cfi.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("%w: aee_extract .DEC must not be a symlink: %s", ErrSymlinkRejected, cand)
+			}
+			if cfi.IsDir() {
+				decs = append(decs, cand)
+			}
+		}
+		if len(decs) != 1 {
+			return "", fmt.Errorf("%w: expected 1 *.DEC dir from aee_extract, found %d", ErrDecMissing, len(decs))
+		}
+		decDir = decs[0]
+	}
+
+	// Reject any symlink anywhere inside decDir.
+	if werr := filepath.WalkDir(decDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink inside extracted .DEC tree: %s", ErrSymlinkRejected, p)
+		}
+		return nil
+	}); werr != nil {
+		return "", werr
+	}
+
+	expMain := filepath.Join(decDir, "__exp_main.txt")
+	raw, rerr := readRegularFileNoFollow(expMain, 16*1024*1024)
+	if rerr != nil {
+		if errors.Is(rerr, ErrSymlinkRejected) {
+			return "", rerr
+		}
+		return "", fmt.Errorf("%w: missing or unreadable __exp_main.txt: %v", ErrDecMissing, rerr)
+	}
+	if len(raw) == 0 || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
+		return "", fmt.Errorf("%w: __exp_main.txt is empty, blank, or non-UTF8 in %s", ErrDecMissing, decDir)
+	}
+	return decDir, nil
 }
 
 // AtomicWriteFile writes data atomically via temp file + fsync + os.Rename + parent dir fsync.
