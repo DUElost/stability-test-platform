@@ -464,6 +464,7 @@ async def scan_task(
     allow_retired: bool = False,
     fact_round_id: int | None = None,
     target_host_ids: list[str] | None = None,
+    skip_upload_mark: bool = False,
 ) -> None:
     """ADR-0025 Sprint 4: 归档-2 向各 ONLINE agent 下发 scan_now → 轮询 NFS → 注册 DB → enqueue upload_task → enqueue merge_task。
 
@@ -748,20 +749,43 @@ async def scan_task(
 
     try:
         queue = get_queue()
-        await _enqueue_or_raise(
-            queue,
-            SaqJob(
-                function="upload_task",
-                kwargs={"plan_run_id": plan_run_id, "scan_round_id": scan_round_id},
-                key=_saq_round_key("upload", plan_run_id, scan_round_id),
-                timeout=600,
-                retries=2,
-                retry_delay=10.0,
-                retry_backoff=True,
-            ),
-            plan_run_id=plan_run_id,
-            what="upload_task",
-        )
+        if skip_upload_mark:
+            logger.info(
+                "saq_scan_skip_upload_mark plan_run=%d targets=%s",
+                plan_run_id, ",".join(normalized_targets),
+            )
+            await asyncio_to_thread(
+                _write_run_context_sync,
+                plan_run_id,
+                "upload_mark",
+                {
+                    "scan_round_id": scan_round_id,
+                    "marked": 0,
+                    "skipped": True,
+                    "marked_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        else:
+            upload_kwargs: dict[str, object] = {
+                "plan_run_id": plan_run_id,
+                "scan_round_id": scan_round_id,
+            }
+            if normalized_targets:
+                upload_kwargs["target_host_ids"] = normalized_targets
+            await _enqueue_or_raise(
+                queue,
+                SaqJob(
+                    function="upload_task",
+                    kwargs=upload_kwargs,
+                    key=_saq_round_key("upload", plan_run_id, scan_round_id),
+                    timeout=600,
+                    retries=2,
+                    retry_delay=10.0,
+                    retry_backoff=True,
+                ),
+                plan_run_id=plan_run_id,
+                what="upload_task",
+            )
         should_enqueue_merge = True
         merge_kwargs: dict[str, object] = {
             "plan_run_id": plan_run_id,
@@ -803,7 +827,13 @@ async def scan_task(
     logger.info("saq_scan_done plan_run=%d", plan_run_id)
 
 
-async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None = None) -> None:
+async def upload_task(
+    ctx: dict,
+    *,
+    plan_run_id: int,
+    scan_round_id: str | None = None,
+    target_host_ids: list[str] | None = None,
+) -> None:
     """ADR-0028 方案 A：scan 后标记有效事件为 UPLOAD_PENDING，由 Agent EventUploader 上送。
 
     只上送 scan xls Path 列引用的有效事件（过滤模型——CIFS 只收精选子集）。
@@ -811,11 +841,19 @@ async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None 
 
     #381: 标记完成后写 ``run_context.upload_mark``（round 级水位线）——
     merge_task 据此区分「标记前 pending==0」（乱序假就绪）与「标记后真的传完」。
+    #4495: 定向补扫透传 ``target_host_ids`` 时，仅读取目标主机产物并只更新目标主机的 DLE，
+    避免补扫单机意外触发全池 24 台主机的 UPLOAD_PENDING 洪峰。
     """
     from backend.core.database import SessionLocal
     from backend.services.dedup_extract import collect_upload_event_dir_names
 
-    logger.info("saq_upload_start plan_run=%d", plan_run_id)
+    normalized_targets = sorted(
+        {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
+    )
+    logger.info(
+        "saq_upload_start plan_run=%d targets=%s",
+        plan_run_id, ",".join(normalized_targets),
+    )
 
     # 同上：标记 UPLOAD_PENDING 就是旧链上传的分流点（D8 第 6 条），先去重分区不得被标记。
     # upload_task 也会被单独重试/重放，所以这里再判一次，不等 scan_task 的结果；结论同样要
@@ -845,7 +883,12 @@ async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None 
         def _mark() -> int:
             db = SessionLocal()
             try:
-                event_dir_names = collect_upload_event_dir_names(db, plan_run_id)
+                if normalized_targets:
+                    event_dir_names = collect_upload_event_dir_names(
+                        db, plan_run_id, target_host_ids=normalized_targets,
+                    )
+                else:
+                    event_dir_names = collect_upload_event_dir_names(db, plan_run_id)
                 if not event_dir_names:
                     logger.info("saq_upload_no_event_dirs plan_run=%d", plan_run_id)
                     return 0
@@ -856,8 +899,17 @@ async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None 
                 clauses = " OR ".join(
                     ["device_log_event.local_path LIKE :p%d ESCAPE '\\'" % i for i in range(len(patterns))]
                 )
-                params = {"p%d" % i: p for i, p in enumerate(patterns)}
+                params: dict[str, object] = {"p%d" % i: p for i, p in enumerate(patterns)}
                 state_list = ", ".join(f"'{s}'" for s in _MARKABLE_EVENT_STATES)
+
+                host_clause = ""
+                if normalized_targets:
+                    host_placeholders = ", ".join(
+                        f":h{i}" for i in range(len(normalized_targets))
+                    )
+                    for i, host_id in enumerate(normalized_targets):
+                        params[f"h{i}"] = host_id
+                    host_clause = f"AND device_log_event.host_id IN ({host_placeholders}) "
 
                 hold_clause = ""
                 if held_platforms:
@@ -873,7 +925,7 @@ async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None 
                         f"UPDATE device_log_event SET state = 'UPLOAD_PENDING', "
                         f"updated_at = now() "
                         f"WHERE state IN ({state_list}) AND plan_run_id = :pid "
-                        f"{hold_clause}AND ({clauses}) "
+                        f"{host_clause}{hold_clause}AND ({clauses}) "
                         f"AND NOT EXISTS ("
                         f"SELECT 1 FROM partition_mode pm "
                         f"WHERE pm.plan_run_id = device_log_event.plan_run_id "
@@ -885,8 +937,9 @@ async def upload_task(ctx: dict, *, plan_run_id: int, scan_round_id: str | None 
                 db.commit()
                 marked = result.rowcount
                 logger.info(
-                    "saq_upload_marked plan_run=%d marked=%d dirs=%d held_platforms=%s",
-                    plan_run_id, marked, len(event_dir_names), ",".join(held_platforms),
+                    "saq_upload_marked plan_run=%d marked=%d dirs=%d targets=%s held_platforms=%s",
+                    plan_run_id, marked, len(event_dir_names),
+                    ",".join(normalized_targets), ",".join(held_platforms),
                 )
                 return marked
             finally:

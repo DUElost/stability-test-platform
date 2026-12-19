@@ -1022,3 +1022,96 @@ def test_adopt_unassigned_skips_inflight_states(
     db_session.expire_all()
     assert db_session.get(DeviceLogEvent, event_id).remote_path == str(src)
     assert src.exists()
+
+
+def _write_scan_xls(path, rows: list[tuple[str, str]]) -> None:
+    xlwt = pytest.importorskip("xlwt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("aeeexp")
+    sheet.write(0, 0, "Path")
+    sheet.write(0, 1, "Detail")
+    for idx, (event_path, detail) in enumerate(rows, start=1):
+        sheet.write(idx, 0, event_path)
+        sheet.write(idx, 1, detail)
+    book.save(str(path))
+
+
+def test_collect_upload_event_dir_names_prefers_dedup_org_over_raw_org_per_host(
+    db_session, sample_plan_run, sample_host, tmp_path, monkeypatch,
+):
+    """#4495: 同 (host, platform) 已有非空 *_dedup_org_*.xls 时，不得混入未去重 *_org.xls。"""
+    from backend.services.dedup_extract import collect_upload_event_dir_names
+
+    serial = "SN4495A"
+    monkeypatch.setattr(
+        "backend.services.plan_run_scan_scope.load_plan_run_device_serials",
+        lambda _db, _pid: [serial],
+    )
+
+    mtk_dir = tmp_path / "dedup" / str(sample_plan_run.id) / "mtk"
+    unisoc_dir = tmp_path / "dedup" / str(sample_plan_run.id) / "unisoc"
+
+    # Host A (MTK): has both raw _org.xls (3 events) and _dedup_org_*.xls (1 rep)
+    raw_a = mtk_dir / f"{sample_host.id}_Result_None_None_MonkeyAEE_SH_20261219_100000_org.xls"
+    dedup_a = mtk_dir / f"{sample_host.id}_Result_None_None_MonkeyAEE_SH_20261219_100000_org_dedup_org_20261219_100005.xls"
+    _write_scan_xls(raw_a, [
+        (f"/hdd/f/{serial}/aee_exp/2026_1219_100001_001_db.01.JE/__exp_main.txt", f"Device_id: {serial}"),
+        (f"/hdd/f/{serial}/aee_exp/2026_1219_100002_002_db.02.JE/__exp_main.txt", f"Device_id: {serial}"),
+        (f"/hdd/f/{serial}/aee_exp/2026_1219_100003_003_db.03.JE/__exp_main.txt", f"Device_id: {serial}"),
+    ])
+    _write_scan_xls(dedup_a, [
+        (f"/hdd/f/{serial}/aee_exp/2026_1219_100001_001_db.01.JE/__exp_main.txt", f"Device_id: {serial}"),
+    ])
+
+    # Host B (MTK): only has raw _org.xls (plus a 0-byte broken dedup_org) -> must fall back to raw _org.xls
+    raw_b = mtk_dir / "host-b_Result_None_None_MonkeyAEE_SH_20261219_100000_org.xls"
+    empty_dedup_b = mtk_dir / "host-b_Result_None_None_MonkeyAEE_SH_20261219_100000_org_dedup_org_20261219_100005.xls"
+    _write_scan_xls(raw_b, [
+        (f"/hdd/f/{serial}/aee_exp/2026_1219_100010_010_db.01.ANR/__exp_main.txt", f"Device_id: {serial}"),
+    ])
+    empty_dedup_b.write_bytes(b"")
+
+    # Host A (UNISOC): only emits _org.xls -> must keep UNISOC raw _org.xls independently of MTK dedup_org
+    raw_unisoc = unisoc_dir / f"{sample_host.id}_Result_None_None_MonkeyAEE_SPRD_20261219_100000_org.xls"
+    _write_scan_xls(raw_unisoc, [
+        (f"/hdd/f/{serial}/ylog/2026_1219_100020_020_db.01.JE/__exp_main.txt", f"Device_id: {serial}"),
+    ])
+
+    db_session.add_all([
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id=sample_host.id,
+            storage_uri=str(raw_a), artifact_type="scan_result_xls", size_bytes=raw_a.stat().st_size,
+        ),
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id=sample_host.id,
+            storage_uri=str(dedup_a), artifact_type="scan_result_xls", size_bytes=dedup_a.stat().st_size,
+        ),
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id="host-b",
+            storage_uri=str(raw_b), artifact_type="scan_result_xls", size_bytes=raw_b.stat().st_size,
+        ),
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id="host-b",
+            storage_uri=str(empty_dedup_b), artifact_type="scan_result_xls", size_bytes=0,
+        ),
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id=sample_host.id,
+            storage_uri=str(raw_unisoc), artifact_type="scan_result_xls", size_bytes=raw_unisoc.stat().st_size,
+        ),
+    ])
+    db_session.commit()
+
+    # Full run: Host A MTK uses ONLY dedup_a (excludes db.02/db.03), Host B falls back to raw_b, Host A UNISOC keeps raw_unisoc
+    full_names = collect_upload_event_dir_names(db_session, sample_plan_run.id)
+    assert full_names == [
+        "2026_1219_100001_001_db.01.JE",
+        "2026_1219_100010_010_db.01.ANR",
+        "2026_1219_100020_020_db.01.JE",
+    ]
+
+    # Targeted host_ids filter: only scans host-b artifacts
+    targeted_names = collect_upload_event_dir_names(
+        db_session, sample_plan_run.id, target_host_ids=["host-b"],
+    )
+    assert targeted_names == ["2026_1219_100010_010_db.01.ANR"]
