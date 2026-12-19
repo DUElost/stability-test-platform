@@ -14,22 +14,28 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
+from types import SimpleNamespace
 from typing import Any, Optional
 import uuid
 
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 import xlrd
 
+from backend.api.routes.auth import get_current_active_user
+from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.api.schemas.delivery_v2 import (
     DeliveryV2PackageListItemOut,
     DeliveryV2PackageOut,
     DeliveryV2ProjectionOut,
 )
-from backend.core.database import normalize_async_database_url
+from backend.core.database import get_async_db, get_db, normalize_async_database_url
 from backend.models.delivery_v2 import V2DeliveryPackage
 from backend.models.enums import JobStatus, PlanRunStatus
 from backend.models.host import Device, Host
@@ -38,6 +44,7 @@ from backend.models.job import JobInstance
 from backend.models.log_funnel_v2 import V2JobStreamState, V2LogOccurrence
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
+from backend.services import delivery_v2 as delivery_v2_module
 from backend.services.delivery_v2 import (
     DELIVERY_STATE_EXPORTED,
     DELIVERY_STATE_NOT_READY,
@@ -60,6 +67,7 @@ from backend.services.delivery_v2 import (
     list_freeze_packages,
     resolve_freeze_package_download_file,
 )
+from backend.services.jira_handoff_builder import list_handoff_bundles
 from backend.services.jira_handoff_identity import FORM_COLUMNS
 
 
@@ -192,7 +200,8 @@ async def _add_job(
             ))
 
         for seq, spec in enumerate(occ_specs, start=1):
-            platform = str(spec.get("platform", "MTK")).upper()
+            platform_raw = str(spec.get("platform", "MTK"))
+            platform = platform_raw.strip().upper() or "UNSPECIFIED"
             build_version = str(spec.get("build_version", "MLD-NX2-16-V150"))
             build_missing = bool(spec.get("build_version_missing", not build_version.strip()))
             issue_sig = str(spec.get("issue_signature", "mtk|JE|com.demo.app|detail"))
@@ -241,7 +250,7 @@ async def _add_job(
                 job_id=int(job.id),
                 host_id=host_id,
                 device_serial=occ_serial,
-                platform=platform,
+                platform=platform_raw,
                 build_version=build_version if not build_missing else "",
                 build_version_missing=build_missing,
                 issue_signature_id=int(sig.id),
@@ -820,3 +829,608 @@ async def test_clean_tree_without_occurrences_rejects_freeze_422(async_db_factor
             )
     assert exc_info.value.status_code == 422
     assert exc_info.value.code == "delivery_no_occurrences"
+
+
+async def _build_api_app(async_db_factory, *, authed: bool = True) -> FastAPI:
+    app = FastAPI()
+    app.include_router(delivery_v2_router)
+
+    async def _override_async_db():
+        async with async_db_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_async_db] = _override_async_db
+    if authed:
+        app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+            id=None, username="qa_owner", role="admin", is_active=True,
+        )
+    else:
+        def _dummy_sync_db():
+            yield None
+
+        app.dependency_overrides[get_db] = _dummy_sync_db
+    return app
+
+
+def _api_client(app: FastAPI) -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://testserver",
+    )
+
+
+# ── 6. 第 1 轮独立复核回归（R1–R5 + N1–N4）─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_r1_detached_child_occurrences_do_not_pollute_root(async_db_factory, tmp_path):
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(async_db_factory, plan_id=plan_id, chain_role="root")
+    child_id = await _create_run(
+        async_db_factory, plan_id=plan_id, root_plan_run_id=root_id,
+        parent_plan_run_id=root_id, chain_role="catchup", chain_index=1,
+    )
+    await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-r1-root-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-R1A-{uuid.uuid4().hex[:6]}",
+        stream={}, occurrences=[_verified_spec(build_version="MLD-NX2-16-V150")],
+    )
+    await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=child_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-r1-child-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-R1B-{uuid.uuid4().hex[:6]}",
+        stream={},
+        occurrences=[_verified_spec(
+            build_version="", build_version_missing=True,
+            is_representative=False, upload_state="NONE",
+            zstd_verified=False, upload_bucket=None, upload_object_key=None,
+            upload_sha256=None, upload_size_bytes=None, upload_verified_at=None,
+            issue_signature="mtk|JE|com.child|detail",
+        )],
+    )
+    # 按 ADR-0070 D3.3 detach：只改 PlanRun 指针与角色，历史发生 anchor 保持 root_id
+    async with async_db_factory() as session:
+        child = await session.get(PlanRun, child_id)
+        child.parent_plan_run_id = None
+        child.root_plan_run_id = child_id
+        child.chain_role = "root"
+        await session.commit()
+
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert proj["plan_run_ids"] == [root_id]
+    assert proj["log_convergence"]["occurrence_count"] == 1
+    assert proj["log_convergence"]["slices"][0]["build_version"] == "MLD-NX2-16-V150"
+    assert proj["gaps"] == []
+    assert proj["requires_gap_confirmation"] is False
+
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    assert manifest["plan_run_ids"] == [root_id]
+    assert len(manifest["slices"]) == 1
+    issue = manifest["slices"][0]["issues"][0]
+    assert issue["source_runs"] == [root_id]
+    assert issue["count"] == 1
+    assert manifest["gaps"] == []
+
+
+@pytest.mark.asyncio
+async def test_r2_freeze_snapshot_is_consistent_under_concurrent_insert(
+    async_db_factory, tmp_path, monkeypatch,
+):
+    plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+    original_loader = delivery_v2_module._load_projection_snapshot
+    injected = {"done": False}
+
+    async def _wrapped_loader(session, root, runs):
+        snapshot = await original_loader(session, root, runs)
+        if not injected["done"]:
+            injected["done"] = True
+            async with async_db_factory() as other:
+                occ = (
+                    await other.execute(select(V2LogOccurrence).limit(1))
+                ).scalar_one()
+                now = datetime.now(timezone.utc)
+                bad_occ_key = f"occ-bad-{uuid.uuid4().hex[:16]}"
+                bad_issue_occ = IssueOccurrence(
+                    signature_id=int(occ.issue_signature_id),
+                    occurrence_key=bad_occ_key,
+                    serial="SER-BAD",
+                    build_version=None,
+                    risk_level="B",
+                    observed_at=now,
+                    first_seen_source="local",
+                    first_seen_plan_run_id=int(occ.plan_run_id),
+                )
+                other.add(bad_issue_occ)
+                await other.flush()
+                other.add(V2LogOccurrence(
+                    occurrence_key=bad_occ_key,
+                    plan_run_id=int(occ.plan_run_id),
+                    root_plan_run_id=int(occ.root_plan_run_id),
+                    job_id=int(occ.job_id),
+                    host_id=str(occ.host_id),
+                    device_serial="SER-BAD",
+                    platform=str(occ.platform),
+                    build_version="",
+                    build_version_missing=True,
+                    issue_signature_id=int(occ.issue_signature_id),
+                    issue_occurrence_id=int(bad_issue_occ.id),
+                    issue_signature=str(occ.issue_signature),
+                    event_subtype=str(occ.event_subtype),
+                    process_name=str(occ.process_name),
+                    risk_level="B",
+                    event_dir_name="JE.BAD",
+                    summary_excerpt="concurrent bad row",
+                    occurred_at=now,
+                    collector_health="OK",
+                    execution_epoch=1,
+                    lease_fencing_token=1,
+                    stream_seq=2,
+                    is_representative=False,
+                    upload_state="NONE",
+                    zstd_verified=False,
+                ))
+                await other.commit()
+        return snapshot
+
+    monkeypatch.setattr(delivery_v2_module, "_load_projection_snapshot", _wrapped_loader)
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    assert injected["done"] is True
+    # 门禁与切片共享同一快照：新提交的坏发生不进入冻结包，manifest 自洽
+    assert manifest["log_convergence_state"] == LOG_STATE_CONVERGED
+    assert manifest["confirm_known_gaps"] is False
+    assert manifest["gaps"] == []
+    assert len(manifest["slices"]) == 1
+    sl = manifest["slices"][0]
+    assert sl["build_version"] == "MLD-NX2-16-V150"
+    assert sl["build_version_missing"] is False
+    assert sl["occurrence_count"] == 1
+    assert all(
+        issue["representative"]["upload_state"] == "VERIFIED"
+        for issue in sl["issues"]
+    )
+    assert all("occ-bad-" not in key for issue in sl["issues"] for key in issue["member_occurrence_keys"])
+
+
+@pytest.mark.asyncio
+async def test_r3_active_job_collector_health_blindness_reported_and_persisted(
+    async_db_factory, tmp_path,
+):
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(
+        async_db_factory, plan_id=plan_id, status=PlanRunStatus.RUNNING.value,
+        terminal_effects_state=None,
+    )
+    blind_job = await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-r3a-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-R3A-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.RUNNING.value,
+        stream={
+            "collector_health_status": "PERMISSION_DENIED",
+            "health_alert_active": True,
+            "log_stream_final_seq": None,
+            "log_occurrence_count": None,
+        },
+        occurrences=[_verified_spec()],
+    )
+    fresh_job = await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-r3b-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-R3B-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.RUNNING.value,
+        stream={
+            "collector_health_status": "UNSPECIFIED",
+            "health_alert_active": False,
+            "log_stream_final_seq": None,
+            "log_occurrence_count": None,
+        },
+        occurrences=[],
+    )
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, plan_run_id=root_id)
+    assert proj["log_convergence_state"] == LOG_STATE_COLLECTING
+    health_gaps = [
+        g for g in proj["gaps"] if g["code"] == "collector_health_unresolved"
+    ]
+    assert [int(g["job_id"]) for g in health_gaps] == [blind_job]
+    assert all(int(g["job_id"]) != fresh_job for g in health_gaps)
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_info:
+            await create_freeze_package(
+                session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+            )
+    assert exc_info.value.status_code == 409
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, confirm_known_gaps=True,
+            storage_root=str(tmp_path),
+        )
+    assert any(
+        g["code"] == "collector_health_unresolved" and int(g["job_id"]) == blind_job
+        for g in manifest["gaps"]
+    )
+    async with async_db_factory() as session:
+        path, _, _ = await resolve_freeze_package_download_file(
+            session, manifest["package_id"], "review_workbook",
+            slice_key=manifest["slices"][0]["slice_key"], storage_root=str(tmp_path),
+        )
+    wb = xlrd.open_workbook(str(path))
+    cover = wb.sheet_by_name("概览")
+    text = " | ".join(
+        str(cover.cell_value(r, c)) for r in range(cover.nrows) for c in range(cover.ncols)
+    )
+    assert "collector_health_unresolved" in text
+
+
+@pytest.mark.asyncio
+async def test_r4_mixed_case_platform_merges_slices_and_verified_representative(
+    async_db_factory, tmp_path,
+):
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(async_db_factory, plan_id=plan_id)
+    serial = f"SER-R4-{uuid.uuid4().hex[:6]}"
+    sig = "mtk|JE|com.r4|detail"
+    await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-r4-{uuid.uuid4().hex[:6]}", serial=serial,
+        stream={},
+        occurrences=[
+            _verified_spec(platform="MTK", issue_signature=sig, serial=serial),
+            _verified_spec(
+                platform="mtk", issue_signature=sig, serial=serial,
+                is_representative=False, upload_state="NONE",
+                zstd_verified=False, upload_bucket=None, upload_object_key=None,
+                upload_sha256=None, upload_size_bytes=None, upload_verified_at=None,
+            ),
+        ],
+    )
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert len(proj["log_convergence"]["slices"]) == 1
+    assert proj["log_convergence"]["slices"][0]["platform"] == "mtk"
+    assert proj["log_convergence"]["slices"][0]["issue_count"] == 1
+    assert proj["log_convergence"]["slices"][0]["occurrence_count"] == 2
+    assert proj["log_convergence"]["representative_groups_verified"] == 1
+    assert proj["log_convergence"]["representative_groups_missing"] == 0
+    assert proj["log_convergence_state"] == LOG_STATE_CONVERGED
+    assert proj["gaps"] == []
+    assert proj["requires_gap_confirmation"] is False
+
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    assert len(manifest["slices"]) == 1
+    sl = manifest["slices"][0]
+    assert sl["platform"] == "mtk"
+    assert sl["issue_count"] == 1
+    assert sl["issues"][0]["count"] == 2
+    assert sl["issues"][0]["representative"]["upload_state"] == "VERIFIED"
+
+
+@pytest.mark.asyncio
+async def test_r5_count_overrun_is_gap_not_stuck_and_none_count_is_explicit(
+    async_db_factory, tmp_path,
+):
+    # Case A: received > expected（不可逆超限）→ CONVERGED_WITH_GAPS，非永久 CONVERGING
+    plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+    async with async_db_factory() as session:
+        st = (
+            await session.execute(select(V2JobStreamState))
+        ).scalars().one()
+        st.log_stream_final_seq = 1
+        st.log_occurrence_count = 1
+        st.max_received_seq = 3
+        st.received_occurrence_count = 3
+        st.log_stream_complete = True
+        await session.commit()
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert proj["log_convergence_state"] == LOG_STATE_CONVERGED_WITH_GAPS
+    assert proj["delivery_state"] == DELIVERY_STATE_READY
+    assert any(g["code"] == "stream_count_mismatch" for g in proj["gaps"])
+    assert proj["requires_gap_confirmation"] is True
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_info:
+            await create_freeze_package(
+                session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+            )
+    assert exc_info.value.status_code == 409
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, confirm_known_gaps=True,
+            storage_root=str(tmp_path),
+        )
+    assert any(g["code"] == "stream_count_mismatch" for g in manifest["gaps"])
+
+    # Case B: log_occurrence_count=None 必须显式成缺口，不可静默按 0
+    plan2 = await _create_plan(async_db_factory)
+    root2 = await _create_run(async_db_factory, plan_id=plan2)
+    await _add_job(
+        async_db_factory, plan_id=plan2, plan_run_id=root2,
+        root_plan_run_id=root2,
+        host_id=f"h-r5b-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-R5B-{uuid.uuid4().hex[:6]}",
+        stream={
+            "log_stream_final_seq": 1,
+            "log_occurrence_count": None,
+            "log_stream_complete": True,
+            "max_received_seq": 1,
+            "received_occurrence_count": 0,
+        },
+        occurrences=[_verified_spec()],
+    )
+    async with async_db_factory() as session:
+        proj2 = await build_root_tree_projection(session, root_plan_run_id=root2)
+    assert proj2["log_convergence_state"] == LOG_STATE_CONVERGED_WITH_GAPS
+    assert any(g["code"] == "log_occurrence_count_missing" for g in proj2["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_n1_review_workbook_overflows_sheets_without_biff8_crash(
+    async_db_factory, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(delivery_v2_module, "_XLWT_MAX_DATA_ROWS", 2)
+    serial = f"SER-N1-{uuid.uuid4().hex[:6]}"
+    sig = "mtk|JE|com.n1|detail"
+    occs = [
+        _verified_spec(issue_signature=sig, serial=serial, event_dir_name=f"JE.{3000 + idx}")
+        for idx in range(4)
+    ]
+    for idx in range(1, len(occs)):
+        occs[idx] = {
+            **occs[idx],
+            "is_representative": False,
+            "upload_state": "NONE",
+            "zstd_verified": False,
+            "upload_bucket": None,
+            "upload_object_key": None,
+            "upload_sha256": None,
+            "upload_size_bytes": None,
+            "upload_verified_at": None,
+        }
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(async_db_factory, plan_id=plan_id)
+    await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-n1-{uuid.uuid4().hex[:6]}", serial=serial,
+        stream={}, occurrences=occs,
+    )
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    async with async_db_factory() as session:
+        path, _, _ = await resolve_freeze_package_download_file(
+            session, manifest["package_id"], "review_workbook",
+            slice_key=manifest["slices"][0]["slice_key"], storage_root=str(tmp_path),
+        )
+    wb = xlrd.open_workbook(str(path))
+    names = set(wb.sheet_names())
+    assert "全部发生" in names
+    assert "全部发生_2" in names
+
+
+@pytest.mark.asyncio
+async def test_n2_v1_list_skips_v2_manifests_silently(
+    async_db_factory, tmp_path, caplog,
+):
+    plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+    async with async_db_factory() as session:
+        await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    with caplog.at_level(logging.WARNING, logger="backend.services.jira_handoff_builder"):
+        bundles = list_handoff_bundles(storage_root=str(tmp_path))
+    assert bundles == []
+    assert not any(
+        "skipping unreadable or corrupted handoff manifest" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_n4_unsupported_platform_filename_and_bad_clock_baseline(
+    async_db_factory, tmp_path,
+):
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(async_db_factory, plan_id=plan_id)
+    await _add_job(
+        async_db_factory, plan_id=plan_id, plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-n4-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-N4-{uuid.uuid4().hex[:6]}",
+        stream={},
+        occurrences=[_verified_spec(
+            platform="OTHER", build_version="V1",
+            occurred_at=datetime(1970, 1, 1, tzinfo=timezone.utc),
+        )],
+    )
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert proj["log_convergence_state"] == LOG_STATE_CONVERGED_WITH_GAPS
+    assert any(g["code"] == "unsupported_platform" for g in proj["gaps"])
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, confirm_known_gaps=True,
+            storage_root=str(tmp_path),
+        )
+    sl = manifest["slices"][0]
+    assert sl["platform"] == "other"
+    assert "_OTHER_" in sl["artifacts"]["preview_xls"]["filename"]
+    assert sl["issues"][0]["baseline_class"] == "current_only"
+    assert any(g["code"] == "unsupported_platform" for g in manifest["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_n4_download_fails_closed_when_artifact_sha_missing(
+    async_db_factory, tmp_path,
+):
+    plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    bundle_dir = tmp_path / "_meta" / "handoff" / manifest["package_id"]
+    manifest_path = bundle_dir / "manifest.json"
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw["slices"][0]["artifacts"]["preview_xls"]["sha256"] = ""
+    new_sha = compute_manifest_sha256(raw)
+    raw["manifest_sha256"] = new_sha
+    manifest_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2DeliveryPackage).where(
+                    V2DeliveryPackage.package_id == manifest["package_id"]
+                )
+            )
+        ).scalar_one()
+        row.manifest_sha256 = new_sha
+        await session.commit()
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_info:
+            await resolve_freeze_package_download_file(
+                session, manifest["package_id"], "preview_xls",
+                slice_key=manifest["slices"][0]["slice_key"],
+                storage_root=str(tmp_path),
+            )
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.code == "delivery_artifact_corrupted"
+
+
+@pytest.mark.asyncio
+async def test_http_delivery_v2_routes_end_to_end(async_db_factory, tmp_path, monkeypatch):
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(tmp_path))
+    plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+
+    # 未认证 → 401
+    unauth_app = await _build_api_app(async_db_factory, authed=False)
+    async with _api_client(unauth_app) as client:
+        r_unauth = await client.get(f"/api/v2/delivery/plan-runs/{root_id}/projection")
+    assert r_unauth.status_code == 401
+
+    app = await _build_api_app(async_db_factory, authed=True)
+    async with _api_client(app) as client:
+        # 404：不存在的 PlanRun
+        r_404 = await client.get("/api/v2/delivery/plan-runs/99999999/projection")
+        assert r_404.status_code == 404
+        assert r_404.json()["detail"]["code"] == "delivery_plan_run_not_found"
+
+        # 200：投影
+        r_proj = await client.get(f"/api/v2/delivery/plan-runs/{root_id}/projection")
+        assert r_proj.status_code == 200
+        body = r_proj.json()["data"]
+        assert body["root_plan_run_id"] == root_id
+        assert body["execution_state"] == EXECUTION_STATE_SETTLED
+        assert body["delivery_state"] == DELIVERY_STATE_READY
+
+        # 422：Pydantic XOR 校验（同时给 root_plan_run_id 与 plan_run_id）
+        r_422 = await client.post(
+            "/api/v2/delivery/freeze-packages",
+            json={"root_plan_run_id": root_id, "plan_run_id": root_id},
+        )
+        assert r_422.status_code == 422
+
+        # 409：未确认缺口拒绝（空树事实 → 先测 422；再构造非收敛树测 409）
+        r_empty = await client.post(
+            "/api/v2/delivery/freeze-packages",
+            json={"root_plan_run_id": root_id, "confirm_known_gaps": False},
+        )
+        assert r_empty.status_code == 200
+        pkg = r_empty.json()["data"]
+        package_id = pkg["package_id"]
+        slice_key = pkg["slices"][0]["slice_key"]
+
+        # 400：非法 package_id 与非法 artifact_kind / 缺 slice_key
+        r_bad_id = await client.get("/api/v2/delivery/freeze-packages/bad")
+        assert r_bad_id.status_code == 400
+        r_bad_kind = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/secret",
+            params={"slice_key": slice_key},
+        )
+        assert r_bad_kind.status_code == 400
+        r_missing_slice = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/preview_xls"
+        )
+        assert r_missing_slice.status_code == 400
+        r_unknown_slice = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/preview_xls",
+            params={"slice_key": "mtk__nope"},
+        )
+        assert r_unknown_slice.status_code == 404
+
+        # 200：列表 / 详情 / 产物下载
+        r_list = await client.get(
+            "/api/v2/delivery/freeze-packages", params={"root_plan_run_id": root_id}
+        )
+        assert r_list.status_code == 200
+        assert r_list.json()["data"][0]["package_id"] == package_id
+        r_detail = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}"
+        )
+        assert r_detail.status_code == 200
+        assert r_detail.json()["data"]["manifest_sha256"] == pkg["manifest_sha256"]
+        r_manifest = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/manifest"
+        )
+        assert r_manifest.status_code == 200
+        assert "application/json" in r_manifest.headers["content-type"]
+        r_preview = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/preview_xls",
+            params={"slice_key": slice_key},
+        )
+        assert r_preview.status_code == 200
+        assert "ms-excel" in r_preview.headers["content-type"]
+        r_review = await client.get(
+            f"/api/v2/delivery/freeze-packages/{package_id}/files/review_workbook",
+            params={"slice_key": slice_key},
+        )
+        assert r_review.status_code == 200
+
+        # 409：非收敛树未确认缺口冻结
+        plan2 = await _create_plan(async_db_factory)
+        root2 = await _create_run(
+            async_db_factory, plan_id=plan2, status=PlanRunStatus.RUNNING.value,
+            terminal_effects_state=None,
+        )
+        await _add_job(
+            async_db_factory, plan_id=plan2, plan_run_id=root2,
+            root_plan_run_id=root2,
+            host_id=f"h-http409-{uuid.uuid4().hex[:6]}",
+            serial=f"SER-HTTP409-{uuid.uuid4().hex[:6]}",
+            job_status=JobStatus.RUNNING.value,
+            stream={"log_stream_final_seq": None, "log_occurrence_count": None},
+            occurrences=[_verified_spec()],
+        )
+        r_409 = await client.post(
+            "/api/v2/delivery/freeze-packages",
+            json={"root_plan_run_id": root2, "confirm_known_gaps": False},
+        )
+        assert r_409.status_code == 409
+        assert r_409.json()["detail"]["code"] == "delivery_freeze_requires_gap_confirmation"
+
+        # 422：空事实树（已收敛但 0 occurrence）
+        plan3 = await _create_plan(async_db_factory)
+        root3 = await _create_run(async_db_factory, plan_id=plan3)
+        r_no_occ = await client.post(
+            "/api/v2/delivery/freeze-packages",
+            json={"root_plan_run_id": root3},
+        )
+        assert r_no_occ.status_code == 422
+        assert r_no_occ.json()["detail"]["code"] == "delivery_no_occurrences"

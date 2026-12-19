@@ -1816,7 +1816,12 @@ def list_handoff_bundles(
                 not_found_code="handoff_bundle_not_found",
                 not_found_msg="manifest missing",
             )
-            data = _validate_manifest_shape(json.loads(raw_text))
+            parsed = json.loads(raw_text)
+            # V2-S3-U3：V2 交付包与 V1 共用 _meta/handoff/ 受控根，按 schema 静默跳过
+            # 而非按损坏 manifest 告警（V1/V2 互不污染，ADR-0077 过渡期口径）。
+            if isinstance(parsed, dict) and parsed.get("schema") == "stp.v2_delivery_manifest":
+                continue
+            data = _validate_manifest_shape(parsed)
         except (JiraHandoffError, ValueError):
             logger.warning("skipping unreadable or corrupted handoff manifest: %s", child.name)
             continue

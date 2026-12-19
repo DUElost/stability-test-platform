@@ -12,6 +12,9 @@
   plan_run_id 自动解析所属根树），取消手工 plan_run_ids <= 20 限制（#4299）；
   直接读取 PostgreSQL 实时去重事实表 v2_log_occurrence 与长期事实表，按
   平台 x software build_version 拆分交付切片，不跨 Build 混并统计；
+- 一致性快照：投影门禁与冻结切片共享同一份一次加载的只读事实快照，避免
+  READ COMMITTED 下两次查询之间并发提交击穿强门禁；读快照结束后释放数据库事务，
+  渲染与落盘在后台线程完成，再用短事务写入 v2_delivery_package 与审计；
 - A 段冻结预览包恒标 PENDING_EXPORT，落盘受控目录 _meta/handoff/<package_id>/：
   不可变 manifest.json（含 manifest_sha256）、标准 15 列预览 .xls（Path 列写显式
   PENDING_EXPORT:// 占位）与多页签人工复核工作簿；
@@ -21,9 +24,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import logging
 import os
@@ -35,7 +41,7 @@ import tempfile
 from typing import Any, Mapping, Optional, Sequence
 import uuid
 
-from sqlalchemy import case, distinct, func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 import xlwt
 
@@ -82,6 +88,8 @@ _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PENDING_EXPORT_PATH_PREFIX = "PENDING_EXPORT://"
 _FILE_READ_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 _MAX_XLS_TEXT_LEN = 32000
+#: xlwt BIFF8 单表硬上限：总行数 65536（第 0 行为表头，数据行最多 65535）。
+_XLWT_MAX_DATA_ROWS = 65535
 
 _TERMINAL_JOB_STATUSES = frozenset({
     JobStatus.COMPLETED.value,
@@ -96,19 +104,17 @@ _TERMINAL_RUN_STATUSES = frozenset({
 _SUPPORTED_DELIVERY_PLATFORMS = frozenset({"mtk", "unisoc"})
 _UPLOAD_STATE_GRANTED = "GRANTED"
 _UPLOAD_STATE_VERIFIED = "VERIFIED"
+_HEALTHY_TERMINAL_STATUSES = frozenset({"OK"})
+_HEALTHY_ACTIVE_STATUSES = frozenset({"", "OK", "UNSPECIFIED"})
 
 _RISK_LABEL_TO_RANK = {"S": 3, "A": 2, "B": 1, "UNKNOWN": 0}
-_IN_PROGRESS_GAP_CODES = frozenset({
-    "stream_watermark_behind",
-    "stream_count_mismatch",
-    "representative_upload_pending",
-})
 _SUPPORTED_ARTIFACT_KINDS = {
     "manifest": "manifest",
     "preview_xls": "preview_xls",
     "review_workbook": "review_workbook",
 }
 _MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+_BAD_CLOCK_FLOOR_UTC = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
 class DeliveryV2Error(Exception):
@@ -243,6 +249,154 @@ def _atomic_write_bytes(path: Path, data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# ── 只读事实快照（投影与冻结共享同一份一致性快照）──────────────────────────
+
+
+@dataclass(frozen=True)
+class _RunView:
+    plan_run_id: int
+    status: str
+    chain_role: str
+    parent_plan_run_id: Optional[int]
+    terminal_effects_state: Optional[str]
+    ended_at: Optional[datetime]
+    started_at: Optional[datetime]
+
+
+@dataclass(frozen=True)
+class _JobView:
+    job_id: int
+    plan_run_id: int
+    host_id: str
+    status: str
+    device_serial: str
+
+
+@dataclass(frozen=True)
+class _StreamView:
+    job_id: int
+    plan_run_id: int
+    host_id: str
+    device_serial: str
+    collector_health_status: str
+    health_alert_active: bool
+    log_stream_final_seq: Optional[int]
+    log_occurrence_count: Optional[int]
+    log_stream_complete: Optional[bool]
+    max_received_seq: int
+    received_occurrence_count: int
+
+
+@dataclass(frozen=True)
+class _OccurrenceView:
+    id: int
+    occurrence_key: str
+    plan_run_id: int
+    host_id: str
+    device_serial: str
+    platform: str
+    build_version: str
+    build_version_missing: bool
+    issue_signature_id: int
+    issue_signature: str
+    event_subtype: str
+    process_name: str
+    risk_level: str
+    event_dir_name: str
+    summary_excerpt: str
+    collector_health: str
+    occurred_at: datetime
+    created_at: Optional[datetime]
+    stream_seq: int
+    is_representative: bool
+    upload_state: str
+    upload_bucket: Optional[str]
+    upload_object_key: Optional[str]
+    upload_sha256: Optional[str]
+    upload_size_bytes: Optional[int]
+    zstd_verified: bool
+    upload_verified_at: Optional[datetime]
+
+
+@dataclass(frozen=True)
+class _ProjectionSnapshot:
+    root_id: int
+    runs: tuple[_RunView, ...]
+    jobs: tuple[_JobView, ...]
+    expected_hosts: tuple[str, ...]
+    states_by_job: dict[int, _StreamView]
+    occurrences: tuple[_OccurrenceView, ...]
+    latest_package: Optional[dict[str, Any]]
+
+
+def _snapshot_run(run: PlanRun) -> _RunView:
+    return _RunView(
+        plan_run_id=int(run.id),
+        status=_status_value(run.status),
+        chain_role=str(run.chain_role or "root"),
+        parent_plan_run_id=run.parent_plan_run_id,
+        terminal_effects_state=run.terminal_effects_state,
+        ended_at=_as_utc(run.ended_at),
+        started_at=_as_utc(run.started_at),
+    )
+
+
+def _snapshot_stream(st: V2JobStreamState) -> _StreamView:
+    return _StreamView(
+        job_id=int(st.job_id),
+        plan_run_id=int(st.plan_run_id),
+        host_id=str(st.host_id or "").strip(),
+        device_serial=str(st.device_serial or ""),
+        collector_health_status=str(st.collector_health_status or ""),
+        health_alert_active=bool(st.health_alert_active),
+        log_stream_final_seq=(
+            int(st.log_stream_final_seq) if st.log_stream_final_seq is not None else None
+        ),
+        log_occurrence_count=(
+            int(st.log_occurrence_count) if st.log_occurrence_count is not None else None
+        ),
+        log_stream_complete=(
+            bool(st.log_stream_complete) if st.log_stream_complete is not None else None
+        ),
+        max_received_seq=int(st.max_received_seq or 0),
+        received_occurrence_count=int(st.received_occurrence_count or 0),
+    )
+
+
+def _snapshot_occurrence(row: V2LogOccurrence) -> _OccurrenceView:
+    return _OccurrenceView(
+        id=int(row.id),
+        occurrence_key=str(row.occurrence_key or ""),
+        plan_run_id=int(row.plan_run_id),
+        host_id=str(row.host_id or ""),
+        device_serial=str(row.device_serial or ""),
+        platform=str(row.platform or ""),
+        build_version=str(row.build_version or ""),
+        build_version_missing=bool(row.build_version_missing),
+        issue_signature_id=int(row.issue_signature_id),
+        issue_signature=str(row.issue_signature or ""),
+        event_subtype=str(row.event_subtype or ""),
+        process_name=str(row.process_name or ""),
+        risk_level=str(row.risk_level or "UNKNOWN"),
+        event_dir_name=str(row.event_dir_name or ""),
+        summary_excerpt=str(row.summary_excerpt or ""),
+        collector_health=str(row.collector_health or "OK"),
+        occurred_at=_as_utc(row.occurred_at) or _MIN_UTC,
+        created_at=_as_utc(row.created_at),
+        stream_seq=int(row.stream_seq or 0),
+        is_representative=bool(row.is_representative),
+        upload_state=str(row.upload_state or "NONE"),
+        upload_bucket=row.upload_bucket,
+        upload_object_key=row.upload_object_key,
+        upload_sha256=row.upload_sha256,
+        upload_size_bytes=(
+            int(row.upload_size_bytes) if row.upload_size_bytes is not None else None
+        ),
+        zstd_verified=bool(row.zstd_verified),
+        upload_verified_at=_as_utc(row.upload_verified_at),
+    )
+
+
 # ── 根任务树解析 ──────────────────────────────────────────────────────────────
 
 
@@ -315,9 +469,6 @@ async def _load_root_and_tree(
     return root, ordered
 
 
-# ── 只读三维投影 ──────────────────────────────────────────────────────────────
-
-
 def _package_summary(row: V2DeliveryPackage) -> dict[str, Any]:
     return {
         "package_id": row.package_id,
@@ -336,24 +487,21 @@ def _package_summary(row: V2DeliveryPackage) -> dict[str, Any]:
     }
 
 
-async def _collect_projection(
+async def _load_projection_snapshot(
     session: AsyncSession,
     root: PlanRun,
     runs: Sequence[PlanRun],
-    *,
-    now: datetime,
-) -> dict[str, Any]:
+) -> _ProjectionSnapshot:
     root_id = int(root.id)
-    run_ids = [int(r.id) for r in runs]
+    run_views = tuple(_snapshot_run(run) for run in runs)
+    run_ids = [run.plan_run_id for run in run_views]
 
-    # 1) 作业事实（含设备串号与所属主机）
     job_res = await session.execute(
         select(
             JobInstance.id,
             JobInstance.plan_run_id,
             JobInstance.host_id,
             JobInstance.status,
-            JobInstance.device_id,
             Device.serial.label("serial"),
             Device.host_id.label("device_host_id"),
         )
@@ -361,19 +509,22 @@ async def _collect_projection(
         .where(JobInstance.plan_run_id.in_(run_ids))
         .order_by(JobInstance.id.asc())
     )
-    job_rows = [dict(r) for r in job_res.mappings().all()]
-    job_ids = [int(r["id"]) for r in job_rows]
-    job_by_id = {int(r["id"]): r for r in job_rows}
-
-    def _job_host(row: Mapping[str, Any]) -> str:
-        return str(row.get("host_id") or row.get("device_host_id") or "").strip()
-
-    # 2) 期望主机（PlanRunHost 派发快照 + 实际 Job 主机）
+    job_views: list[_JobView] = []
     expected_hosts: set[str] = set()
-    for row in job_rows:
-        host = _job_host(row)
+    for row in job_res.mappings().all():
+        host = str(row["host_id"] or row["device_host_id"] or "").strip()
         if host:
             expected_hosts.add(host)
+        job_views.append(_JobView(
+            job_id=int(row["id"]),
+            plan_run_id=int(row["plan_run_id"]),
+            host_id=host,
+            status=_status_value(row["status"]),
+            device_serial=str(row["serial"] or ""),
+        ))
+    job_ids = [job.job_id for job in job_views]
+    job_id_set = set(job_ids)
+
     if run_ids:
         host_res = await session.execute(
             select(PlanRunHost.host_id).where(PlanRunHost.plan_run_id.in_(run_ids))
@@ -383,88 +534,105 @@ async def _collect_projection(
             if cleaned:
                 expected_hosts.add(cleaned)
 
-    # 3) V2 日志流状态行
     state_conditions = [V2JobStreamState.plan_run_id.in_(run_ids)]
     if job_ids:
         state_conditions.append(V2JobStreamState.job_id.in_(job_ids))
     state_res = await session.execute(
         select(V2JobStreamState).where(or_(*state_conditions))
     )
-    states = list(state_res.scalars().all())
-    states_by_job: dict[int, V2JobStreamState] = {}
-    job_id_set = set(job_ids)
-    for st in states:
+    states_by_job: dict[int, _StreamView] = {}
+    for st in state_res.scalars().all():
         jid = int(st.job_id)
         if jid in job_id_set:
-            states_by_job[jid] = st
+            states_by_job[jid] = _snapshot_stream(st)
 
-    # 4) 实时去重事实聚合（平台 x Build x 问题签名）
-    occ_scope = or_(
-        V2LogOccurrence.root_plan_run_id == root_id,
-        V2LogOccurrence.plan_run_id.in_(run_ids),
+    # R1：严格按当前树节点集合过滤发生事实，避免 detach 后历史锚点残留污染
+    occ_res = await session.execute(
+        select(V2LogOccurrence)
+        .where(V2LogOccurrence.plan_run_id.in_(run_ids))
+        .order_by(V2LogOccurrence.id.asc())
     )
-    risk_case = case(
-        (func.upper(V2LogOccurrence.risk_level) == "S", 3),
-        (func.upper(V2LogOccurrence.risk_level) == "A", 2),
-        (func.upper(V2LogOccurrence.risk_level) == "B", 1),
-        else_=0,
-    )
-    verified_flag = case(
-        (V2LogOccurrence.upload_state == _UPLOAD_STATE_VERIFIED, 1),
-        else_=0,
-    )
-    granted_rep_flag = case(
-        (
-            (V2LogOccurrence.is_representative.is_(True))
-            & (V2LogOccurrence.upload_state == _UPLOAD_STATE_GRANTED),
-            1,
-        ),
-        else_=0,
-    )
-    missing_build_flag = case(
-        (
-            or_(
-                V2LogOccurrence.build_version_missing.is_(True),
-                func.coalesce(V2LogOccurrence.build_version, "") == "",
-            ),
-            1,
-        ),
-        else_=0,
-    )
-    group_res = await session.execute(
-        select(
-            V2LogOccurrence.platform.label("platform"),
-            V2LogOccurrence.build_version.label("build_version"),
-            V2LogOccurrence.issue_signature_id.label("issue_signature_id"),
-            func.count().label("occurrence_count"),
-            func.count(distinct(V2LogOccurrence.device_serial)).label("device_count"),
-            func.max(risk_case).label("max_risk_rank"),
-            func.sum(verified_flag).label("verified_count"),
-            func.sum(granted_rep_flag).label("granted_rep_count"),
-            func.max(missing_build_flag).label("build_missing_flag"),
-        )
-        .where(occ_scope)
-        .group_by(
-            V2LogOccurrence.platform,
-            V2LogOccurrence.build_version,
-            V2LogOccurrence.issue_signature_id,
-        )
-    )
-    group_rows = [dict(r) for r in group_res.mappings().all()]
+    occurrences = tuple(_snapshot_occurrence(row) for row in occ_res.scalars().all())
 
-    slice_res = await session.execute(
-        select(
-            V2LogOccurrence.platform.label("platform"),
-            V2LogOccurrence.build_version.label("build_version"),
-            func.count().label("occurrence_count"),
-            func.count(distinct(V2LogOccurrence.device_serial)).label("device_count"),
-            func.count(distinct(V2LogOccurrence.issue_signature_id)).label("issue_count"),
-            func.max(missing_build_flag).label("build_missing_flag"),
+    pkg_res = await session.execute(
+        select(V2DeliveryPackage)
+        .where(V2DeliveryPackage.root_plan_run_id == root_id)
+        .order_by(
+            V2DeliveryPackage.created_at.desc(),
+            V2DeliveryPackage.id.desc(),
         )
-        .where(occ_scope)
-        .group_by(V2LogOccurrence.platform, V2LogOccurrence.build_version)
+        .limit(1)
     )
-    slice_rows = [dict(r) for r in slice_res.mappings().all()]
+    latest_row = pkg_res.scalar_one_or_none()
+    latest_package = _package_summary(latest_row) if latest_row is not None else None
+
+    return _ProjectionSnapshot(
+        root_id=root_id,
+        runs=run_views,
+        jobs=tuple(job_views),
+        expected_hosts=tuple(sorted(expected_hosts)),
+        states_by_job=states_by_job,
+        occurrences=occurrences,
+        latest_package=latest_package,
+    )
+
+
+def _collect_projection_from_snapshot(
+    snapshot: _ProjectionSnapshot,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    root_id = snapshot.root_id
+    runs = snapshot.runs
+    jobs = snapshot.jobs
+    job_by_id = {job.job_id: job for job in jobs}
+
+    # ── 发生事实聚合（统一平台规范化，R4）────────────────────────────────────
+    group_map: dict[tuple[str, str, int], dict[str, Any]] = {}
+    slice_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for occ in snapshot.occurrences:
+        platform_norm = _normalize_platform(occ.platform)
+        build = str(occ.build_version or "")
+        missing_build = bool(occ.build_version_missing or not build.strip())
+        group_key = (platform_norm, build, int(occ.issue_signature_id))
+        group = group_map.setdefault(
+            group_key,
+            {
+                "occurrence_count": 0,
+                "device_ids": set(),
+                "max_rank": 0,
+                "verified_count": 0,
+                "granted_rep_count": 0,
+                "build_missing": False,
+            },
+        )
+        group["occurrence_count"] += 1
+        if occ.device_serial:
+            group["device_ids"].add(occ.device_serial)
+        group["max_rank"] = max(group["max_rank"], _risk_label_to_rank(occ.risk_level))
+        if occ.upload_state == _UPLOAD_STATE_VERIFIED:
+            group["verified_count"] += 1
+        if occ.is_representative and occ.upload_state == _UPLOAD_STATE_GRANTED:
+            group["granted_rep_count"] += 1
+        if missing_build:
+            group["build_missing"] = True
+
+        slice_key = (platform_norm, build)
+        sl = slice_map.setdefault(
+            slice_key,
+            {
+                "occurrence_count": 0,
+                "device_ids": set(),
+                "signature_ids": set(),
+                "build_missing": False,
+            },
+        )
+        sl["occurrence_count"] += 1
+        if occ.device_serial:
+            sl["device_ids"].add(occ.device_serial)
+        sl["signature_ids"].add(int(occ.issue_signature_id))
+        if missing_build:
+            sl["build_missing"] = True
 
     # ── 执行态与执行缺口 ───────────────────────────────────────────────────────
     execution_gaps: list[dict[str, Any]] = []
@@ -472,33 +640,33 @@ async def _collect_projection(
     pending_effect_run_ids: list[int] = []
     runs_terminal = 0
     for run in runs:
-        run_status = _status_value(run.status)
-        if run_status in _TERMINAL_RUN_STATUSES:
+        if run.status in _TERMINAL_RUN_STATUSES:
             runs_terminal += 1
             if run.terminal_effects_state == "pending":
-                pending_effect_run_ids.append(int(run.id))
+                pending_effect_run_ids.append(run.plan_run_id)
                 execution_gaps.append(_gap(
                     "terminal_effects_pending",
-                    f"plan_run:{int(run.id)}",
+                    f"plan_run:{run.plan_run_id}",
                     "terminal effects state is pending",
-                    plan_run_id=int(run.id),
+                    plan_run_id=run.plan_run_id,
                 ))
         else:
             execution_gaps.append(_gap(
                 "run_not_terminal",
-                f"plan_run:{int(run.id)}",
-                f"status={run_status}",
-                plan_run_id=int(run.id),
-                status=run_status,
+                f"plan_run:{run.plan_run_id}",
+                f"status={run.status}",
+                plan_run_id=run.plan_run_id,
+                status=run.status,
             ))
 
-    terminal_job_rows: list[dict[str, Any]] = []
-    for row in job_rows:
-        status = _status_value(row["status"])
-        if status in _TERMINAL_JOB_STATUSES:
-            terminal_job_rows.append(row)
+    terminal_jobs: list[_JobView] = []
+    active_jobs: list[_JobView] = []
+    for job in jobs:
+        if job.status in _TERMINAL_JOB_STATUSES:
+            terminal_jobs.append(job)
         else:
-            active_job_ids.append(int(row["id"]))
+            active_jobs.append(job)
+            active_job_ids.append(job.job_id)
     if active_job_ids:
         sample = active_job_ids[:50]
         execution_gaps.append(_gap(
@@ -511,9 +679,7 @@ async def _collect_projection(
             job_ids_truncated=len(active_job_ids) > 50,
         ))
 
-    has_active_runs = any(
-        _status_value(run.status) not in _TERMINAL_RUN_STATUSES for run in runs
-    )
+    has_active_runs = any(run.status not in _TERMINAL_RUN_STATUSES for run in runs)
     has_active_jobs = bool(active_job_ids)
     if has_active_runs or has_active_jobs:
         execution_state = EXECUTION_STATE_RUNNING
@@ -527,14 +693,14 @@ async def _collect_projection(
     in_progress_log = False
 
     hosts_with_state: set[str] = set()
-    for jid, st in states_by_job.items():
-        host = str(st.host_id or "").strip()
+    for jid, st in snapshot.states_by_job.items():
+        host = st.host_id.strip()
         if not host:
-            job_row = job_by_id.get(jid)
-            host = _job_host(job_row) if job_row else ""
+            job = job_by_id.get(jid)
+            host = job.host_id if job is not None else ""
         if host:
             hosts_with_state.add(host)
-    missing_hosts = sorted(h for h in expected_hosts if h not in hosts_with_state)
+    missing_hosts = sorted(h for h in snapshot.expected_hosts if h not in hosts_with_state)
     for host in missing_hosts:
         log_gaps.append(_gap(
             "host_not_collected",
@@ -545,71 +711,77 @@ async def _collect_projection(
 
     jobs_with_stream_state = 0
     stream_converged_jobs = 0
-    for row in terminal_job_rows:
-        jid = int(row["id"])
-        host = _job_host(row)
-        serial = str(row.get("serial") or "").strip()
-        st = states_by_job.get(jid)
+    for job in terminal_jobs:
+        st = snapshot.states_by_job.get(job.job_id)
         if st is None:
             log_gaps.append(_gap(
                 "stream_state_missing",
-                f"job:{jid}",
-                f"host={host} serial={serial}",
-                job_id=jid,
-                host_id=host,
-                device_serial=serial,
+                f"job:{job.job_id}",
+                f"host={job.host_id} serial={job.device_serial}",
+                job_id=job.job_id,
+                host_id=job.host_id,
+                device_serial=job.device_serial,
             ))
             continue
         jobs_with_stream_state += 1
         aligned = True
-        final_seq = st.log_stream_final_seq
-        if final_seq is None:
+        if st.log_stream_final_seq is None:
             log_gaps.append(_gap(
                 "log_stream_final_seq_missing",
-                f"job:{jid}",
+                f"job:{job.job_id}",
                 "terminal job has not declared log_stream_final_seq",
-                job_id=jid,
+                job_id=job.job_id,
             ))
             aligned = False
         else:
             if st.log_stream_complete is not True:
                 log_gaps.append(_gap(
                     "log_stream_incomplete",
-                    f"job:{jid}",
+                    f"job:{job.job_id}",
                     "log_stream_complete is not true at terminal boundary",
-                    job_id=jid,
+                    job_id=job.job_id,
                 ))
                 aligned = False
-            max_seq = int(st.max_received_seq or 0)
-            final_seq_int = int(final_seq)
-            if max_seq < final_seq_int:
+            if st.max_received_seq < st.log_stream_final_seq:
                 log_gaps.append(_gap(
                     "stream_watermark_behind",
-                    f"job:{jid}",
-                    f"max_received_seq={max_seq} < log_stream_final_seq={final_seq_int}",
-                    job_id=jid,
+                    f"job:{job.job_id}",
+                    f"max_received_seq={st.max_received_seq} < log_stream_final_seq={st.log_stream_final_seq}",
+                    job_id=job.job_id,
                 ))
                 in_progress_log = True
                 aligned = False
-            received_count = int(st.received_occurrence_count or 0)
-            expected_count = int(st.log_occurrence_count or 0)
+        if st.log_occurrence_count is None:
+            log_gaps.append(_gap(
+                "log_occurrence_count_missing",
+                f"job:{job.job_id}",
+                "terminal job has not declared log_occurrence_count",
+                job_id=job.job_id,
+            ))
+            aligned = False
+        else:
+            received_count = st.received_occurrence_count
+            expected_count = st.log_occurrence_count
             if received_count != expected_count:
                 log_gaps.append(_gap(
                     "stream_count_mismatch",
-                    f"job:{jid}",
+                    f"job:{job.job_id}",
                     f"received_occurrence_count={received_count} != log_occurrence_count={expected_count}",
-                    job_id=jid,
+                    job_id=job.job_id,
                 ))
-                in_progress_log = True
+                # R5：仅 received < expected 仍可追平时为 in-progress；
+                # received > expected 不可逆，归为终态缺口而非永久 CONVERGING。
+                if received_count < expected_count:
+                    in_progress_log = True
                 aligned = False
-        health_status = str(st.collector_health_status or "").strip().upper()
+        health_status = st.collector_health_status.strip().upper()
         alert_active = bool(st.health_alert_active)
-        if alert_active or health_status != "OK":
+        if alert_active or health_status not in _HEALTHY_TERMINAL_STATUSES:
             log_gaps.append(_gap(
                 "collector_health_unresolved",
-                f"job:{jid}",
+                f"job:{job.job_id}",
                 f"collector_health_status={health_status or 'UNSPECIFIED'} alert_active={alert_active}",
-                job_id=jid,
+                job_id=job.job_id,
                 status=health_status or "UNSPECIFIED",
                 alert_active=alert_active,
             ))
@@ -617,24 +789,32 @@ async def _collect_projection(
         if aligned:
             stream_converged_jobs += 1
 
-    group_total = len(group_rows)
+    # R3：非终态作业已上报的显性健康盲态同样纳入缺口（未首次轮询 UNSPECIFIED 不误报）
+    for job in active_jobs:
+        st = snapshot.states_by_job.get(job.job_id)
+        if st is None:
+            continue
+        health_status = st.collector_health_status.strip().upper()
+        alert_active = bool(st.health_alert_active)
+        if alert_active or health_status not in _HEALTHY_ACTIVE_STATUSES:
+            log_gaps.append(_gap(
+                "collector_health_unresolved",
+                f"job:{job.job_id}",
+                f"active job collector_health_status={health_status or 'UNSPECIFIED'} alert_active={alert_active}",
+                job_id=job.job_id,
+                status=health_status or "UNSPECIFIED",
+                alert_active=alert_active,
+                active=True,
+            ))
+
+    group_total = len(group_map)
     verified_groups = 0
     pending_groups = 0
     missing_groups = 0
-    sorted_groups = sorted(
-        group_rows,
-        key=lambda r: (
-            _normalize_platform(r.get("platform")),
-            str(r.get("build_version") or ""),
-            int(r.get("issue_signature_id") or 0),
-        ),
-    )
-    for row in sorted_groups:
-        platform_norm = _normalize_platform(row.get("platform"))
-        build = str(row.get("build_version") or "")
-        sig_id = int(row.get("issue_signature_id") or 0)
-        verified_count = int(row.get("verified_count") or 0)
-        granted_count = int(row.get("granted_rep_count") or 0)
+    for (platform_norm, build, sig_id) in sorted(group_map):
+        group = group_map[(platform_norm, build, sig_id)]
+        verified_count = int(group["verified_count"])
+        granted_count = int(group["granted_rep_count"])
         if verified_count > 0:
             verified_groups += 1
             continue
@@ -661,22 +841,14 @@ async def _collect_projection(
                 issue_signature_id=sig_id,
             ))
 
-    sorted_slices = sorted(
-        slice_rows,
-        key=lambda r: (
-            _normalize_platform(r.get("platform")),
-            str(r.get("build_version") or ""),
-        ),
-    )
     total_occurrences = 0
     build_missing_occurrences = 0
     slices_summary: list[dict[str, Any]] = []
-    for row in sorted_slices:
-        platform_norm = _normalize_platform(row.get("platform"))
-        build = str(row.get("build_version") or "")
-        occ_count = int(row.get("occurrence_count") or 0)
+    for (platform_norm, build) in sorted(slice_map):
+        sl = slice_map[(platform_norm, build)]
+        occ_count = int(sl["occurrence_count"])
         total_occurrences += occ_count
-        missing_flag = int(row.get("build_missing_flag") or 0) > 0
+        missing_flag = bool(sl["build_missing"])
         if missing_flag:
             build_missing_occurrences += occ_count
             log_gaps.append(_gap(
@@ -699,9 +871,9 @@ async def _collect_projection(
             "platform": platform_norm,
             "build_version": build,
             "build_version_missing": missing_flag,
-            "issue_count": int(row.get("issue_count") or 0),
+            "issue_count": len(sl["signature_ids"]),
             "occurrence_count": occ_count,
-            "device_count": int(row.get("device_count") or 0),
+            "device_count": len(sl["device_ids"]),
         })
 
     if has_active_runs or has_active_jobs:
@@ -718,34 +890,17 @@ async def _collect_projection(
         key=lambda g: (str(g.get("code", "")), str(g.get("scope", "")), str(g.get("detail", ""))),
     )
 
-    # ── 交付态（最近冻结包优先）────────────────────────────────────────────────
-    pkg_res = await session.execute(
-        select(V2DeliveryPackage)
-        .where(V2DeliveryPackage.root_plan_run_id == root_id)
-        .order_by(V2DeliveryPackage.id.desc())
-        .limit(1)
-    )
-    latest_row = pkg_res.scalar_one_or_none()
-    if latest_row is not None:
-        latest_package = _package_summary(latest_row)
-        if latest_row.status == PACKAGE_STATUS_EXPORTED:
-            delivery_state = DELIVERY_STATE_EXPORTED
-        elif latest_row.status == PACKAGE_STATUS_PENDING_EXPORT:
-            delivery_state = DELIVERY_STATE_PENDING_EXPORT
-        elif execution_state == EXECUTION_STATE_SETTLED and log_convergence_state in (
-            LOG_STATE_CONVERGED, LOG_STATE_CONVERGED_WITH_GAPS,
-        ):
-            delivery_state = DELIVERY_STATE_READY
-        else:
-            delivery_state = DELIVERY_STATE_NOT_READY
+    latest_package = snapshot.latest_package
+    if latest_package is not None and latest_package.get("status") == PACKAGE_STATUS_EXPORTED:
+        delivery_state = DELIVERY_STATE_EXPORTED
+    elif latest_package is not None and latest_package.get("status") == PACKAGE_STATUS_PENDING_EXPORT:
+        delivery_state = DELIVERY_STATE_PENDING_EXPORT
+    elif execution_state == EXECUTION_STATE_SETTLED and log_convergence_state in (
+        LOG_STATE_CONVERGED, LOG_STATE_CONVERGED_WITH_GAPS,
+    ):
+        delivery_state = DELIVERY_STATE_READY
     else:
-        latest_package = None
-        if execution_state == EXECUTION_STATE_SETTLED and log_convergence_state in (
-            LOG_STATE_CONVERGED, LOG_STATE_CONVERGED_WITH_GAPS,
-        ):
-            delivery_state = DELIVERY_STATE_READY
-        else:
-            delivery_state = DELIVERY_STATE_NOT_READY
+        delivery_state = DELIVERY_STATE_NOT_READY
 
     requires_gap_confirmation = bool(
         all_gaps
@@ -755,7 +910,7 @@ async def _collect_projection(
 
     return {
         "root_plan_run_id": root_id,
-        "plan_run_ids": [int(r.id) for r in runs],
+        "plan_run_ids": [run.plan_run_id for run in runs],
         "generated_at": _iso(now),
         "execution_state": execution_state,
         "log_convergence_state": log_convergence_state,
@@ -768,25 +923,25 @@ async def _collect_projection(
             "pending_effects_run_ids": sorted(pending_effect_run_ids),
             "runs": [
                 {
-                    "plan_run_id": int(r.id),
-                    "status": _status_value(r.status),
-                    "chain_role": str(r.chain_role or "root"),
-                    "parent_plan_run_id": r.parent_plan_run_id,
-                    "terminal_effects_state": r.terminal_effects_state,
-                    "ended_at": _iso(r.ended_at),
+                    "plan_run_id": run.plan_run_id,
+                    "status": run.status,
+                    "chain_role": run.chain_role,
+                    "parent_plan_run_id": run.parent_plan_run_id,
+                    "terminal_effects_state": run.terminal_effects_state,
+                    "ended_at": _iso(run.ended_at),
                 }
-                for r in runs
+                for run in runs
             ],
-            "jobs_total": len(job_rows),
-            "jobs_terminal": len(terminal_job_rows),
-            "jobs_active": len(active_job_ids),
+            "jobs_total": len(jobs),
+            "jobs_terminal": len(terminal_jobs),
+            "jobs_active": len(active_jobs),
             "active_job_ids": active_job_ids,
         },
         "log_convergence": {
-            "expected_hosts": sorted(expected_hosts),
+            "expected_hosts": list(snapshot.expected_hosts),
             "hosts_with_log_state": sorted(hosts_with_state),
             "missing_hosts": missing_hosts,
-            "jobs_total": len(job_rows),
+            "jobs_total": len(jobs),
             "jobs_with_stream_state": jobs_with_stream_state,
             "stream_converged_jobs": stream_converged_jobs,
             "issue_groups_total": group_total,
@@ -799,6 +954,17 @@ async def _collect_projection(
         },
         "latest_package": latest_package,
     }
+
+
+async def _collect_projection(
+    session: AsyncSession,
+    root: PlanRun,
+    runs: Sequence[PlanRun],
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    snapshot = await _load_projection_snapshot(session, root, runs)
+    return _collect_projection_from_snapshot(snapshot, now=now)
 
 
 async def build_root_tree_projection(
@@ -1054,6 +1220,12 @@ _PREVIEW_WIDTHS = (
 )
 
 
+def _workbook_bytes(wb: xlwt.Workbook) -> bytes:
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def _render_preview_form_xls(
     dest: Path,
     *,
@@ -1072,6 +1244,12 @@ def _render_preview_form_xls(
         ws.write(0, col_idx, col_name, st_hdr)
 
     for row_idx, item in enumerate(issues, start=1):
+        if row_idx > _XLWT_MAX_DATA_ROWS:
+            raise DeliveryV2Error(
+                413,
+                "delivery_preview_row_limit_exceeded",
+                f"preview sheet exceeds {_XLWT_MAX_DATA_ROWS} data rows; split slice before freeze",
+            )
         ff = item["form_fields"]
         values: list[Any] = [
             row_idx - 1,
@@ -1093,14 +1271,27 @@ def _render_preview_form_xls(
         for col_idx, value in enumerate(values):
             ws.write(row_idx, col_idx, _xls_cell(value), st_body)
 
-    with tempfile.NamedTemporaryFile(dir=str(dest.parent), suffix=".xls", delete=False) as fh:
-        tmp_path = Path(fh.name)
-    try:
-        wb.save(str(tmp_path))
-        data = tmp_path.read_bytes()
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return _atomic_write_bytes(dest, data)
+    return _atomic_write_bytes(dest, _workbook_bytes(wb))
+
+
+def _add_paged_sheets(
+    wb: xlwt.Workbook,
+    base_name: str,
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+) -> None:
+    """写入按 BIFF8 单表行上限自动续页的工作表（首表沿用 base_name）。"""
+    max_rows = max(1, int(_XLWT_MAX_DATA_ROWS))
+    page_count = max(1, (len(rows) + max_rows - 1) // max_rows)
+    for page_idx in range(page_count):
+        name = base_name if page_idx == 0 else f"{base_name}_{page_idx + 1}"
+        ws = wb.add_sheet(name, cell_overwrite_ok=True)
+        for c_idx, header in enumerate(headers):
+            ws.write(0, c_idx, _xls_cell(header))
+        start = page_idx * max_rows
+        for offset, row_vals in enumerate(rows[start:start + max_rows], start=1):
+            for c_idx, value in enumerate(row_vals):
+                ws.write(offset, c_idx, _xls_cell(value))
 
 
 def _render_review_workbook_xls(
@@ -1113,7 +1304,7 @@ def _render_review_workbook_xls(
     confirm_known_gaps: bool,
     projection: Mapping[str, Any],
     issues: Sequence[Mapping[str, Any]],
-    slice_rows: Sequence[V2LogOccurrence],
+    slice_rows: Sequence[_OccurrenceView],
     created_at: datetime,
 ) -> str:
     """渲染多页签人工复核工作簿（封面含缺口清单原样条目与口径说明）。"""
@@ -1165,17 +1356,11 @@ def _render_review_workbook_xls(
             ws1.write(cursor, c_idx, _xls_cell(v))
         cursor += 1
 
-    # Sheet 2: 问题汇总
-    ws2 = wb.add_sheet("问题汇总", cell_overwrite_ok=True)
-    s2_headers = [
-        "序号", "风险", "本次/基线", "Count", "DeviceCount", "问题签名",
-        "代表串号", "代表证据状态", "预览Path(待导出)",
-    ]
-    for c_idx, h in enumerate(s2_headers):
-        ws2.write(0, c_idx, _xls_cell(h))
-    for r_idx, item in enumerate(issues, start=1):
+    # Sheet 2: 问题汇总（超限自动续页）
+    issue_summary_rows: list[list[Any]] = []
+    for item in issues:
         rep = item["representative"]
-        vals = [
+        issue_summary_rows.append([
             int(item["issue_index"]),
             item["risk_level"],
             item["baseline_class"],
@@ -1185,21 +1370,22 @@ def _render_review_workbook_xls(
             rep.get("serial", ""),
             rep.get("upload_state", ""),
             item["preview_path"],
-        ]
-        for c_idx, v in enumerate(vals):
-            ws2.write(r_idx, c_idx, _xls_cell(v))
+        ])
+    _add_paged_sheets(
+        wb,
+        "问题汇总",
+        [
+            "序号", "风险", "本次/基线", "Count", "DeviceCount", "问题签名",
+            "代表串号", "代表证据状态", "预览Path(待导出)",
+        ],
+        issue_summary_rows,
+    )
 
-    # Sheet 3: 代表证据清单
-    ws3 = wb.add_sheet("代表证据清单", cell_overwrite_ok=True)
-    s3_headers = [
-        "问题序号", "代表串号", "事件目录名", "occurrence_key",
-        "上传状态", "证据层", "对象键", "SHA256", "大小",
-    ]
-    for c_idx, h in enumerate(s3_headers):
-        ws3.write(0, c_idx, _xls_cell(h))
-    for r_idx, item in enumerate(issues, start=1):
+    # Sheet 3: 代表证据清单（超限自动续页）
+    representative_rows: list[list[Any]] = []
+    for item in issues:
         rep = item["representative"]
-        vals = [
+        representative_rows.append([
             int(item["issue_index"]),
             rep.get("serial", ""),
             rep.get("entry", ""),
@@ -1209,20 +1395,21 @@ def _render_review_workbook_xls(
             rep.get("object_key", ""),
             rep.get("sha256", ""),
             int(rep.get("size_bytes") or 0),
-        ]
-        for c_idx, v in enumerate(vals):
-            ws3.write(r_idx, c_idx, _xls_cell(v))
+        ])
+    _add_paged_sheets(
+        wb,
+        "代表证据清单",
+        [
+            "问题序号", "代表串号", "事件目录名", "occurrence_key",
+            "上传状态", "证据层", "对象键", "SHA256", "大小",
+        ],
+        representative_rows,
+    )
 
-    # Sheet 4: 全部发生
-    ws4 = wb.add_sheet("全部发生", cell_overwrite_ok=True)
-    s4_headers = [
-        "occurrence_key", "串号", "事件目录名", "发生时间(UTC)", "风险",
-        "收集健康", "上传状态", "代表标识", "来源PlanRun", "stream_seq",
-    ]
-    for c_idx, h in enumerate(s4_headers):
-        ws4.write(0, c_idx, _xls_cell(h))
-    for r_idx, occ in enumerate(slice_rows, start=1):
-        vals = [
+    # Sheet 4: 全部发生（超限自动续页，避免 BIFF8 65536 行硬上限崩溃）
+    occurrence_rows: list[list[Any]] = []
+    for occ in slice_rows:
+        occurrence_rows.append([
             occ.occurrence_key,
             occ.device_serial,
             occ.event_dir_name,
@@ -1233,9 +1420,16 @@ def _render_review_workbook_xls(
             "是" if occ.is_representative else "否",
             int(occ.plan_run_id),
             int(occ.stream_seq or 0),
-        ]
-        for c_idx, v in enumerate(vals):
-            ws4.write(r_idx, c_idx, _xls_cell(v))
+        ])
+    _add_paged_sheets(
+        wb,
+        "全部发生",
+        [
+            "occurrence_key", "串号", "事件目录名", "发生时间(UTC)", "风险",
+            "收集健康", "上传状态", "代表标识", "来源PlanRun", "stream_seq",
+        ],
+        occurrence_rows,
+    )
 
     # Sheet 5: 口径说明
     ws5 = wb.add_sheet("口径说明", cell_overwrite_ok=True)
@@ -1245,7 +1439,7 @@ def _render_review_workbook_xls(
         ("Count/DeviceCount", "按 occurrence_key 幂等去重后的真实发生次数与不同设备串号数，非逐 Run 简单相加。"),
         ("Build 隔离", "按平台 x build_version 拆分交付切片，不跨 Build 混并统计；缺失 build_version 显式登记缺口，不以 unknown 伪造。"),
         ("Path 占位", "A 段 Path 列恒为 PENDING_EXPORT://... 占位，B 段导出校验后才替换为真实共享路径。"),
-        ("基线口径", "单条发生按 occurred_at 与根树最早 PlanRun.started_at 比较归属 current/baseline；基线首见仅标注，不自动剔除。"),
+        ("基线口径", "单条发生按 occurred_at 与根树最早 PlanRun.started_at 比较归属 current/baseline；坏钟（<2020-01-01）回退 ingest created_at；基线首见仅标注，不自动剔除。"),
         ("缺口诚实", "执行未定型 / 日志未收敛 / 存在缺口时，必须显式确认携带已知缺口冻结，缺口清单原样写入 manifest 与本封面。"),
     ]
     if build_version_missing:
@@ -1254,14 +1448,7 @@ def _render_review_workbook_xls(
         ws5.write(r_idx, 0, _xls_cell(k))
         ws5.write(r_idx, 1, _xls_cell(v))
 
-    with tempfile.NamedTemporaryFile(dir=str(dest.parent), suffix=".xls", delete=False) as fh:
-        tmp_path = Path(fh.name)
-    try:
-        wb.save(str(tmp_path))
-        data = tmp_path.read_bytes()
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return _atomic_write_bytes(dest, data)
+    return _atomic_write_bytes(dest, _workbook_bytes(wb))
 
 
 # ── A 段冻结预览包创建 ────────────────────────────────────────────────────────
@@ -1269,17 +1456,24 @@ def _render_review_workbook_xls(
 
 def _baseline_class_for(
     occurred_at: datetime,
+    ingested_at: Optional[datetime],
     first_started_at: datetime,
 ) -> str:
-    occurred = _as_utc(occurred_at) or _MIN_UTC
+    """按坏钟回退规则归类单条发生的本次/基线（对齐 V1 classify_event_baseline）。"""
+    occurred = _as_utc(occurred_at)
     boundary = _as_utc(first_started_at) or _MIN_UTC
-    return "current" if occurred >= boundary else "baseline"
+    effective = occurred
+    if effective is None or effective < _BAD_CLOCK_FLOOR_UTC:
+        effective = _as_utc(ingested_at)
+    if effective is None:
+        return "current"
+    return "current" if effective >= boundary else "baseline"
 
 
 def _preview_path_for(
     platform: str,
     build_slug: str,
-    rep: V2LogOccurrence,
+    rep: _OccurrenceView,
 ) -> str:
     serial_seg = _safe_segment(rep.device_serial, "serial", max_len=80)
     entry = rep.event_dir_name or rep.occurrence_key or f"occ-{rep.id}"
@@ -1287,7 +1481,7 @@ def _preview_path_for(
     return f"{_PENDING_EXPORT_PATH_PREFIX}{platform}/{build_slug}/{serial_seg}/{entry_seg}"
 
 
-def _form_fields_for(rep: V2LogOccurrence, risk_label: str) -> dict[str, str]:
+def _form_fields_for(rep: _OccurrenceView, risk_label: str) -> dict[str, str]:
     event_subtype = str(rep.event_subtype or "")
     process_name = str(rep.process_name or "")
     summary_excerpt = str(rep.summary_excerpt or "")
@@ -1306,7 +1500,7 @@ def _form_fields_for(rep: V2LogOccurrence, risk_label: str) -> dict[str, str]:
     }
 
 
-def _pick_representative(rows: Sequence[V2LogOccurrence]) -> V2LogOccurrence:
+def _pick_representative(rows: Sequence[_OccurrenceView]) -> _OccurrenceView:
     ordered = sorted(
         rows,
         key=lambda r: (_as_utc(r.occurred_at) or _MIN_UTC, int(r.id)),
@@ -1320,7 +1514,9 @@ def _pick_representative(rows: Sequence[V2LogOccurrence]) -> V2LogOccurrence:
     return ordered[0]
 
 
-def _representative_payload(rep: V2LogOccurrence, platform: str, build_version: str) -> dict[str, Any]:
+def _representative_payload(
+    rep: _OccurrenceView, platform: str, build_version: str,
+) -> dict[str, Any]:
     verified = rep.upload_state == _UPLOAD_STATE_VERIFIED
     object_key = str(rep.upload_object_key or "")
     bucket = str(rep.upload_bucket or "")
@@ -1341,6 +1537,188 @@ def _representative_payload(rep: V2LogOccurrence, platform: str, build_version: 
     }
 
 
+def _render_and_write_package(
+    package_dir: Path,
+    *,
+    package_id: str,
+    snapshot: _ProjectionSnapshot,
+    projection: Mapping[str, Any],
+    ts: datetime,
+    ts_compact: str,
+    confirm_known_gaps: bool,
+    username: str,
+) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    """同步生成冻结包产物并原子落盘（由 create_freeze_package 放入工作线程执行）。"""
+    all_rows = list(snapshot.occurrences)
+    started_candidates = [
+        run.started_at for run in snapshot.runs if run.started_at is not None
+    ]
+    first_run_started_at = min(started_candidates) if started_candidates else ts
+
+    slices_by_key: dict[tuple[str, str], list[_OccurrenceView]] = {}
+    for row in all_rows:
+        platform_norm = _normalize_platform(row.platform)
+        build_version = str(row.build_version or "")
+        slices_by_key.setdefault((platform_norm, build_version), []).append(row)
+
+    slices_for_manifest: list[dict[str, Any]] = []
+    for (platform_norm, build_version) in sorted(slices_by_key):
+        slice_rows = slices_by_key[(platform_norm, build_version)]
+        build_slug = _build_release_slug(build_version)
+        slice_key = f"{platform_norm}__{build_slug}"
+        build_missing = any(
+            bool(r.build_version_missing) or not str(r.build_version or "").strip()
+            for r in slice_rows
+        )
+        grouped: dict[int, list[_OccurrenceView]] = {}
+        for row in slice_rows:
+            grouped.setdefault(int(row.issue_signature_id), []).append(row)
+
+        issues: list[dict[str, Any]] = []
+        for sig_id, sig_rows in grouped.items():
+            rep = _pick_representative(sig_rows)
+            baseline_classes = [
+                _baseline_class_for(r.occurred_at, r.created_at, first_run_started_at)
+                for r in sig_rows
+            ]
+            baseline_class = classify_issue_baseline(baseline_classes)
+            max_rank = max(_risk_label_to_rank(r.risk_level) for r in sig_rows)
+            risk_label = _rank_to_risk_label(max_rank)
+            device_ids = sorted({str(r.device_serial) for r in sig_rows if r.device_serial})
+            source_runs = sorted({int(r.plan_run_id) for r in sig_rows})
+            occurred_times = [_as_utc(r.occurred_at) or _MIN_UTC for r in sig_rows]
+            last_ts = max(occurred_times)
+            first_ts = min(occurred_times)
+            preview_path = _preview_path_for(platform_norm, build_slug, rep)
+            issue_entry = {
+                "issue_index": 0,
+                "issue_signature_id": int(sig_id),
+                "issue_signature": str(rep.issue_signature or ""),
+                "event_subtype": str(rep.event_subtype or ""),
+                "process_name": str(rep.process_name or ""),
+                "risk_level": risk_label,
+                "baseline_class": baseline_class,
+                "count": len(sig_rows),
+                "device_count": len(device_ids),
+                "device_ids": device_ids,
+                "source_runs": source_runs,
+                "occurred_first_at": _iso(first_ts),
+                "occurred_last_at": _iso(last_ts),
+                "preview_path": preview_path,
+                "form_fields": _form_fields_for(rep, risk_label),
+                "representative": _representative_payload(
+                    rep, platform_norm, build_version,
+                ),
+                "member_occurrence_keys": [str(r.occurrence_key) for r in sig_rows],
+                "_sort_last_ts": last_ts.timestamp(),
+            }
+            issues.append(issue_entry)
+
+        issues.sort(
+            key=lambda item: (
+                -_risk_label_to_rank(item["risk_level"]),
+                -int(item["count"]),
+                -float(item["_sort_last_ts"]),
+                int(item["issue_signature_id"]),
+            )
+        )
+        for idx, item in enumerate(issues, start=1):
+            item["issue_index"] = idx
+            item.pop("_sort_last_ts", None)
+
+        slice_dir = package_dir / "builds" / slice_key
+        slice_dir.mkdir(parents=True, exist_ok=True)
+        if platform_norm == "unisoc":
+            platform_suffix = "SPRD"
+        elif platform_norm == "mtk":
+            platform_suffix = "SH"
+        else:
+            platform_suffix = "OTHER"
+        preview_filename = (
+            f"preview_Result_None_None_MonkeyAEE_{platform_suffix}_{build_slug}_{ts_compact}.xls"
+        )
+        review_filename = f"review_workbook_{platform_norm}_{build_slug}.xls"
+        preview_rel = f"builds/{slice_key}/{preview_filename}"
+        review_rel = f"builds/{slice_key}/{review_filename}"
+
+        preview_sha = _render_preview_form_xls(
+            package_dir / preview_rel,
+            build_version=build_version,
+            issues=issues,
+        )
+        review_sha = _render_review_workbook_xls(
+            package_dir / review_rel,
+            package_id=package_id,
+            platform=platform_norm,
+            build_version=build_version,
+            build_version_missing=build_missing,
+            confirm_known_gaps=bool(confirm_known_gaps),
+            projection=projection,
+            issues=issues,
+            slice_rows=slice_rows,
+            created_at=ts,
+        )
+
+        risk_dist = Counter(str(item["risk_level"]) for item in issues)
+        baseline_dist = Counter(str(item["baseline_class"]) for item in issues)
+        slice_entry = {
+            "slice_key": slice_key,
+            "platform": platform_norm,
+            "build_version": build_version,
+            "build_version_missing": build_missing,
+            "build_slug": build_slug,
+            "issue_count": len(issues),
+            "device_count": len({str(r.device_serial) for r in slice_rows if r.device_serial}),
+            "occurrence_count": len(slice_rows),
+            "risk_distribution": dict(sorted(risk_dist.items())),
+            "baseline_distribution": dict(sorted(baseline_dist.items())),
+            "artifacts": {
+                "preview_xls": {
+                    "rel_path": preview_rel,
+                    "filename": preview_filename,
+                    "sha256": preview_sha,
+                    "size_bytes": (package_dir / preview_rel).stat().st_size,
+                },
+                "review_workbook": {
+                    "rel_path": review_rel,
+                    "filename": review_filename,
+                    "sha256": review_sha,
+                    "size_bytes": (package_dir / review_rel).stat().st_size,
+                },
+            },
+            "issues": issues,
+        }
+        slices_for_manifest.append(slice_entry)
+
+    manifest_body: dict[str, Any] = {
+        "schema": V2_DELIVERY_MANIFEST_SCHEMA,
+        "schema_version": V2_DELIVERY_MANIFEST_SCHEMA_VERSION,
+        "package_id": package_id,
+        "status": PACKAGE_STATUS_PENDING_EXPORT,
+        "delivery_state": PACKAGE_STATUS_PENDING_EXPORT,
+        "root_plan_run_id": snapshot.root_id,
+        "plan_run_ids": [run.plan_run_id for run in snapshot.runs],
+        "created_at": _iso(ts),
+        "created_by": str(username or ""),
+        "execution_state": projection["execution_state"],
+        "log_convergence_state": projection["log_convergence_state"],
+        "confirm_known_gaps": bool(confirm_known_gaps),
+        "gaps": projection["gaps"],
+        "slices": slices_for_manifest,
+    }
+    manifest_sha256 = compute_manifest_sha256(manifest_body)
+    manifest_body["manifest_sha256"] = manifest_sha256
+    _atomic_write_bytes(
+        package_dir / "manifest.json",
+        _canonical_json_bytes(manifest_body),
+    )
+    slice_summaries = [
+        {k: v for k, v in entry.items() if k != "issues"}
+        for entry in slices_for_manifest
+    ]
+    return manifest_body, manifest_sha256, slice_summaries
+
+
 async def create_freeze_package(
     session: AsyncSession,
     *,
@@ -1358,15 +1736,19 @@ async def create_freeze_package(
     root, runs = await _load_root_and_tree(
         session, root_plan_run_id=root_plan_run_id, plan_run_id=plan_run_id,
     )
-    root_id = int(root.id)
-    projection = await _collect_projection(session, root, runs, now=ts)
+    # R2：一次加载全量只读快照，门禁判定与切片明细共用同一份 occurrence 集合
+    snapshot = await _load_projection_snapshot(session, root, runs)
+    # N3：读取快照后立即结束数据库事务，不持连接跨 xlwt 渲染与 fsync
+    if session.in_transaction():
+        await session.rollback()
+    projection = _collect_projection_from_snapshot(snapshot, now=ts)
     if projection["requires_gap_confirmation"] and not confirm_known_gaps:
         raise DeliveryV2Error(
             409,
             "delivery_freeze_requires_gap_confirmation",
             "root tree is not cleanly converged; explicit confirm_known_gaps=true is required",
             payload={
-                "root_plan_run_id": root_id,
+                "root_plan_run_id": snapshot.root_id,
                 "execution_state": projection["execution_state"],
                 "log_convergence_state": projection["log_convergence_state"],
                 "delivery_state": projection["delivery_state"],
@@ -1374,42 +1756,20 @@ async def create_freeze_package(
                 "projection": projection,
             },
         )
-
-    base_dir = _resolve_delivery_base_dir(storage_root)
-    run_ids = [int(r.id) for r in runs]
-    occ_res = await session.execute(
-        select(V2LogOccurrence)
-        .where(or_(
-            V2LogOccurrence.root_plan_run_id == root_id,
-            V2LogOccurrence.plan_run_id.in_(run_ids),
-        ))
-        .order_by(
-            V2LogOccurrence.platform.asc(),
-            V2LogOccurrence.build_version.asc(),
-            V2LogOccurrence.issue_signature_id.asc(),
-            V2LogOccurrence.occurred_at.asc(),
-            V2LogOccurrence.id.asc(),
-        )
-    )
-    all_rows = list(occ_res.scalars().all())
-    if not all_rows:
+    if not snapshot.occurrences:
         raise DeliveryV2Error(
             422,
             "delivery_no_occurrences",
             "no V2 log occurrences available for this root plan run tree",
             payload={
-                "root_plan_run_id": root_id,
+                "root_plan_run_id": snapshot.root_id,
                 "execution_state": projection["execution_state"],
                 "log_convergence_state": projection["log_convergence_state"],
                 "gaps": projection["gaps"],
             },
         )
 
-    started_candidates = [
-        _as_utc(r.started_at) for r in runs if _as_utc(r.started_at) is not None
-    ]
-    first_run_started_at = min(started_candidates) if started_candidates else ts
-
+    base_dir = _resolve_delivery_base_dir(storage_root)
     ts_compact = _as_utc(ts).strftime("%Y%m%d_%H%M%S")  # type: ignore[union-attr]
     package_id = f"dlv_{ts_compact}_{uuid.uuid4().hex[:8]}"
     package_dir = base_dir / package_id
@@ -1424,179 +1784,34 @@ async def create_freeze_package(
             500, "delivery_storage_io_error", f"failed to create package dir: {exc}",
         ) from exc
 
-    slices_by_key: dict[tuple[str, str], list[V2LogOccurrence]] = {}
-    for row in all_rows:
-        platform_norm = _normalize_platform(row.platform)
-        build_version = str(row.build_version or "")
-        slices_by_key.setdefault((platform_norm, build_version), []).append(row)
-
-    manifest_written = False
-    manifest_body: dict[str, Any] = {}
-    manifest_sha256 = ""
-    slices_for_manifest: list[dict[str, Any]] = []
     try:
-        for (platform_norm, build_version) in sorted(slices_by_key):
-            slice_rows = slices_by_key[(platform_norm, build_version)]
-            build_slug = _build_release_slug(build_version)
-            slice_key = f"{platform_norm}__{build_slug}"
-            build_missing = any(
-                bool(r.build_version_missing) or not str(r.build_version or "").strip()
-                for r in slice_rows
-            )
-            grouped: dict[int, list[V2LogOccurrence]] = {}
-            for row in slice_rows:
-                grouped.setdefault(int(row.issue_signature_id), []).append(row)
-
-            issues: list[dict[str, Any]] = []
-            for sig_id, sig_rows in grouped.items():
-                rep = _pick_representative(sig_rows)
-                baseline_classes = [
-                    _baseline_class_for(r.occurred_at, first_run_started_at)
-                    for r in sig_rows
-                ]
-                baseline_class = classify_issue_baseline(baseline_classes)
-                max_rank = max(_risk_label_to_rank(r.risk_level) for r in sig_rows)
-                risk_label = _rank_to_risk_label(max_rank)
-                device_ids = sorted({str(r.device_serial) for r in sig_rows if r.device_serial})
-                source_runs = sorted({int(r.plan_run_id) for r in sig_rows})
-                occurred_times = [_as_utc(r.occurred_at) or _MIN_UTC for r in sig_rows]
-                last_ts = max(occurred_times)
-                first_ts = min(occurred_times)
-                preview_path = _preview_path_for(platform_norm, build_slug, rep)
-                issue_entry = {
-                    "issue_index": 0,
-                    "issue_signature_id": int(sig_id),
-                    "issue_signature": str(rep.issue_signature or ""),
-                    "event_subtype": str(rep.event_subtype or ""),
-                    "process_name": str(rep.process_name or ""),
-                    "risk_level": risk_label,
-                    "baseline_class": baseline_class,
-                    "count": len(sig_rows),
-                    "device_count": len(device_ids),
-                    "device_ids": device_ids,
-                    "source_runs": source_runs,
-                    "occurred_first_at": _iso(first_ts),
-                    "occurred_last_at": _iso(last_ts),
-                    "preview_path": preview_path,
-                    "form_fields": _form_fields_for(rep, risk_label),
-                    "representative": _representative_payload(
-                        rep, platform_norm, build_version,
-                    ),
-                    "member_occurrence_keys": [str(r.occurrence_key) for r in sig_rows],
-                    "_sort_last_ts": last_ts.timestamp(),
-                }
-                issues.append(issue_entry)
-
-            issues.sort(
-                key=lambda item: (
-                    -_risk_label_to_rank(item["risk_level"]),
-                    -int(item["count"]),
-                    -float(item["_sort_last_ts"]),
-                    int(item["issue_signature_id"]),
-                )
-            )
-            for idx, item in enumerate(issues, start=1):
-                item["issue_index"] = idx
-                item.pop("_sort_last_ts", None)
-
-            slice_dir = package_dir / "builds" / slice_key
-            slice_dir.mkdir(parents=True, exist_ok=True)
-            platform_suffix = "SPRD" if platform_norm == "unisoc" else "SH"
-            preview_filename = (
-                f"preview_Result_None_None_MonkeyAEE_{platform_suffix}_{build_slug}_{ts_compact}.xls"
-            )
-            review_filename = f"review_workbook_{platform_norm}_{build_slug}.xls"
-            preview_rel = f"builds/{slice_key}/{preview_filename}"
-            review_rel = f"builds/{slice_key}/{review_filename}"
-
-            preview_sha = _render_preview_form_xls(
-                package_dir / preview_rel,
-                build_version=build_version,
-                issues=issues,
-            )
-            review_sha = _render_review_workbook_xls(
-                package_dir / review_rel,
-                package_id=package_id,
-                platform=platform_norm,
-                build_version=build_version,
-                build_version_missing=build_missing,
-                confirm_known_gaps=bool(confirm_known_gaps),
-                projection=projection,
-                issues=issues,
-                slice_rows=slice_rows,
-                created_at=ts,
-            )
-
-            risk_dist = Counter(str(item["risk_level"]) for item in issues)
-            baseline_dist = Counter(str(item["baseline_class"]) for item in issues)
-            slice_entry = {
-                "slice_key": slice_key,
-                "platform": platform_norm,
-                "build_version": build_version,
-                "build_version_missing": build_missing,
-                "build_slug": build_slug,
-                "issue_count": len(issues),
-                "device_count": len({str(r.device_serial) for r in slice_rows if r.device_serial}),
-                "occurrence_count": len(slice_rows),
-                "risk_distribution": dict(sorted(risk_dist.items())),
-                "baseline_distribution": dict(sorted(baseline_dist.items())),
-                "artifacts": {
-                    "preview_xls": {
-                        "rel_path": preview_rel,
-                        "filename": preview_filename,
-                        "sha256": preview_sha,
-                        "size_bytes": (package_dir / preview_rel).stat().st_size,
-                    },
-                    "review_workbook": {
-                        "rel_path": review_rel,
-                        "filename": review_filename,
-                        "sha256": review_sha,
-                        "size_bytes": (package_dir / review_rel).stat().st_size,
-                    },
-                },
-                "issues": issues,
-            }
-            slices_for_manifest.append(slice_entry)
-
-        manifest_body = {
-            "schema": V2_DELIVERY_MANIFEST_SCHEMA,
-            "schema_version": V2_DELIVERY_MANIFEST_SCHEMA_VERSION,
-            "package_id": package_id,
-            "status": PACKAGE_STATUS_PENDING_EXPORT,
-            "delivery_state": PACKAGE_STATUS_PENDING_EXPORT,
-            "root_plan_run_id": root_id,
-            "plan_run_ids": [int(r.id) for r in runs],
-            "created_at": _iso(ts),
-            "created_by": str(username or ""),
-            "execution_state": projection["execution_state"],
-            "log_convergence_state": projection["log_convergence_state"],
-            "confirm_known_gaps": bool(confirm_known_gaps),
-            "gaps": projection["gaps"],
-            "slices": slices_for_manifest,
-        }
-        manifest_sha256 = compute_manifest_sha256(manifest_body)
-        manifest_body["manifest_sha256"] = manifest_sha256
-        _atomic_write_bytes(
-            package_dir / "manifest.json",
-            _canonical_json_bytes(manifest_body),
+        manifest_body, manifest_sha256, slice_summaries = await asyncio.to_thread(
+            _render_and_write_package,
+            package_dir,
+            package_id=package_id,
+            snapshot=snapshot,
+            projection=projection,
+            ts=ts,
+            ts_compact=ts_compact,
+            confirm_known_gaps=bool(confirm_known_gaps),
+            username=str(username or ""),
         )
-        manifest_written = True
+    except BaseException:
+        shutil.rmtree(package_dir, ignore_errors=True)
+        raise
 
-        slice_summaries = [
-            {k: v for k, v in entry.items() if k != "issues"}
-            for entry in slices_for_manifest
-        ]
+    try:
         row = V2DeliveryPackage(
             package_id=package_id,
-            root_plan_run_id=root_id,
-            plan_run_ids_json=[int(r.id) for r in runs],
+            root_plan_run_id=snapshot.root_id,
+            plan_run_ids_json=[run.plan_run_id for run in snapshot.runs],
             manifest_sha256=manifest_sha256,
             status=PACKAGE_STATUS_PENDING_EXPORT,
             execution_state=projection["execution_state"],
             log_convergence_state=projection["log_convergence_state"],
             confirm_known_gaps=bool(confirm_known_gaps),
             gaps_json=projection["gaps"],
-            slice_count=len(slices_for_manifest),
+            slice_count=len(slice_summaries),
             issue_count_total=sum(int(s["issue_count"]) for s in slice_summaries),
             slices_json=slice_summaries,
             created_by_id=user_id,
@@ -1612,7 +1827,7 @@ async def create_freeze_package(
             resource_type="v2_delivery_package",
             resource_id=package_id,
             details={
-                "root_plan_run_id": root_id,
+                "root_plan_run_id": snapshot.root_id,
                 "status": PACKAGE_STATUS_PENDING_EXPORT,
                 "execution_state": projection["execution_state"],
                 "log_convergence_state": projection["log_convergence_state"],
@@ -1632,8 +1847,7 @@ async def create_freeze_package(
             await session.rollback()
         except Exception:  # pragma: no cover - defensive
             pass
-        if not manifest_written or package_dir.exists():
-            shutil.rmtree(package_dir, ignore_errors=True)
+        shutil.rmtree(package_dir, ignore_errors=True)
         raise
 
     return manifest_body
@@ -1783,9 +1997,9 @@ async def resolve_freeze_package_download_file(
             500, "delivery_storage_io_error", f"cannot read artifact: {exc}",
         ) from exc
     expected_sha = str(artifact.get("sha256") or "")
-    if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+    if not expected_sha or hashlib.sha256(data).hexdigest() != expected_sha:
         raise DeliveryV2Error(
-            500, "delivery_artifact_corrupted", f"artifact sha256 mismatch: {rel_path}",
+            500, "delivery_artifact_corrupted", f"artifact sha256 missing or mismatch: {rel_path}",
         )
     filename = str(artifact.get("filename") or resolved_target.name)
     return resolved_target, filename, "application/vnd.ms-excel"
