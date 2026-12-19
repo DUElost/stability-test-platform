@@ -336,7 +336,8 @@ def test_first_tick_runs_baseline_snapshot_and_marks_runtime_processed(monkeypat
     )
     assert rec.tick_once() == 1
     assert calls[:2] == [
-        "watcher_baseline:904|ml=True|br=True",
+        # #4521: baseline 历史积压禁用 bugreport，避免对陈旧事件执行 60-120s dumpstate
+        "watcher_baseline:904|ml=True|br=False",
         "watcher:aee|ml=True|br=True",
     ]
     assert rec.stats.baseline_entries_total == 1
