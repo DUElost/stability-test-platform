@@ -86,6 +86,7 @@ from backend.api.routes.suites import router as test_suites_router
 from backend.api.routes.artifacts_v2 import router as artifacts_v2_router
 from backend.api.routes.telemetry_v2 import router as telemetry_v2_router
 from backend.api.routes.ws_v2 import router as ws_v2_router
+from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.realtime.event_hub import (
     is_ws_v2_enabled,
     start_event_hub,
@@ -608,6 +609,7 @@ _fastapi_app.include_router(test_suites_router)
 _fastapi_app.include_router(artifacts_v2_router)
 _fastapi_app.include_router(telemetry_v2_router)
 _fastapi_app.include_router(ws_v2_router)
+_fastapi_app.include_router(delivery_v2_router)
 
 
 @_fastapi_app.get("/")

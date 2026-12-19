@@ -1746,6 +1746,58 @@
         "title": "ApiResponse[DedupStatusOut]",
         "type": "object"
       },
+      "ApiResponse_DeliveryV2PackageOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2PackageOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2PackageOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2ProjectionOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ProjectionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ProjectionOut]",
+        "type": "object"
+      },
       "ApiResponse_DeviceFacetsOut_": {
         "properties": {
           "data": {
@@ -4148,6 +4200,36 @@
           }
         },
         "title": "ApiResponse[list[CompatRerunOut]]",
+        "type": "object"
+      },
+      "ApiResponse_list_DeliveryV2PackageListItemOut__": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryV2PackageListItemOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[list[DeliveryV2PackageListItemOut]]",
         "type": "object"
       },
       "ApiResponse_list_HandoffBundleSummaryOut__": {
@@ -6807,6 +6889,1039 @@
           "artifacts"
         ],
         "title": "DedupStatusOut",
+        "type": "object"
+      },
+      "DeliveryV2ArtifactMetaOut": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "rel_path": {
+            "title": "Rel Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rel_path",
+          "filename",
+          "sha256",
+          "size_bytes"
+        ],
+        "title": "DeliveryV2ArtifactMetaOut",
+        "type": "object"
+      },
+      "DeliveryV2ArtifactsOut": {
+        "properties": {
+          "preview_xls": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactMetaOut"
+          },
+          "review_workbook": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactMetaOut"
+          }
+        },
+        "required": [
+          "preview_xls",
+          "review_workbook"
+        ],
+        "title": "DeliveryV2ArtifactsOut",
+        "type": "object"
+      },
+      "DeliveryV2ExecutionOut": {
+        "properties": {
+          "active_job_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Active Job Ids",
+            "type": "array"
+          },
+          "jobs_active": {
+            "title": "Jobs Active",
+            "type": "integer"
+          },
+          "jobs_terminal": {
+            "title": "Jobs Terminal",
+            "type": "integer"
+          },
+          "jobs_total": {
+            "title": "Jobs Total",
+            "type": "integer"
+          },
+          "pending_effects_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Pending Effects Run Ids",
+            "type": "array"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RunSummaryOut"
+            },
+            "title": "Runs",
+            "type": "array"
+          },
+          "runs_terminal": {
+            "title": "Runs Terminal",
+            "type": "integer"
+          },
+          "runs_total": {
+            "title": "Runs Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs_total",
+          "runs_terminal",
+          "jobs_total",
+          "jobs_terminal",
+          "jobs_active"
+        ],
+        "title": "DeliveryV2ExecutionOut",
+        "type": "object"
+      },
+      "DeliveryV2FormFieldsOut": {
+        "properties": {
+          "Activity": {
+            "default": "",
+            "title": "Activity",
+            "type": "string"
+          },
+          "CausedBy": {
+            "default": "",
+            "title": "Causedby",
+            "type": "string"
+          },
+          "CurProcess": {
+            "default": "",
+            "title": "Curprocess",
+            "type": "string"
+          },
+          "Detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "ExpClass": {
+            "default": "",
+            "title": "Expclass",
+            "type": "string"
+          },
+          "ExpTime": {
+            "default": "",
+            "title": "Exptime",
+            "type": "string"
+          },
+          "ExpType": {
+            "default": "",
+            "title": "Exptype",
+            "type": "string"
+          },
+          "Package": {
+            "default": "",
+            "title": "Package",
+            "type": "string"
+          },
+          "Rom_Ram": {
+            "default": "",
+            "title": "Rom Ram",
+            "type": "string"
+          },
+          "extraTag": {
+            "default": "",
+            "title": "Extratag",
+            "type": "string"
+          }
+        },
+        "title": "DeliveryV2FormFieldsOut",
+        "type": "object"
+      },
+      "DeliveryV2FreezePackageIn": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_known_gaps": {
+            "default": false,
+            "description": "显式确认携带已知缺口继续冻结 A 段预览（执行未定型/日志未收敛/存在缺口时必须为 true）",
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "单个 PlanRun ID（自动解析所属根任务树；与 root_plan_run_id 二选一）",
+            "title": "Plan Run Id"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "根任务树 root PlanRun ID（与 plan_run_id 二选一）",
+            "title": "Root Plan Run Id"
+          }
+        },
+        "title": "DeliveryV2FreezePackageIn",
+        "type": "object"
+      },
+      "DeliveryV2GapOut": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "scope",
+          "detail"
+        ],
+        "title": "DeliveryV2GapOut",
+        "type": "object"
+      },
+      "DeliveryV2IssueOut": {
+        "properties": {
+          "baseline_class": {
+            "title": "Baseline Class",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "device_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Device Ids",
+            "type": "array"
+          },
+          "event_subtype": {
+            "default": "",
+            "title": "Event Subtype",
+            "type": "string"
+          },
+          "form_fields": {
+            "$ref": "#/components/schemas/DeliveryV2FormFieldsOut"
+          },
+          "issue_index": {
+            "title": "Issue Index",
+            "type": "integer"
+          },
+          "issue_signature": {
+            "title": "Issue Signature",
+            "type": "string"
+          },
+          "issue_signature_id": {
+            "title": "Issue Signature Id",
+            "type": "integer"
+          },
+          "member_occurrence_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Member Occurrence Keys",
+            "type": "array"
+          },
+          "occurred_first_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred First At"
+          },
+          "occurred_last_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred Last At"
+          },
+          "preview_path": {
+            "title": "Preview Path",
+            "type": "string"
+          },
+          "process_name": {
+            "default": "",
+            "title": "Process Name",
+            "type": "string"
+          },
+          "representative": {
+            "$ref": "#/components/schemas/DeliveryV2RepresentativeOut"
+          },
+          "risk_level": {
+            "title": "Risk Level",
+            "type": "string"
+          },
+          "source_runs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Source Runs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "issue_index",
+          "issue_signature_id",
+          "issue_signature",
+          "risk_level",
+          "baseline_class",
+          "count",
+          "device_count",
+          "preview_path",
+          "form_fields",
+          "representative"
+        ],
+        "title": "DeliveryV2IssueOut",
+        "type": "object"
+      },
+      "DeliveryV2LogConvergenceOut": {
+        "properties": {
+          "build_version_missing_occurrence_count": {
+            "title": "Build Version Missing Occurrence Count",
+            "type": "integer"
+          },
+          "expected_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Expected Hosts",
+            "type": "array"
+          },
+          "hosts_with_log_state": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hosts With Log State",
+            "type": "array"
+          },
+          "issue_groups_total": {
+            "title": "Issue Groups Total",
+            "type": "integer"
+          },
+          "jobs_total": {
+            "title": "Jobs Total",
+            "type": "integer"
+          },
+          "jobs_with_stream_state": {
+            "title": "Jobs With Stream State",
+            "type": "integer"
+          },
+          "missing_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Hosts",
+            "type": "array"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "representative_groups_missing": {
+            "title": "Representative Groups Missing",
+            "type": "integer"
+          },
+          "representative_groups_pending": {
+            "title": "Representative Groups Pending",
+            "type": "integer"
+          },
+          "representative_groups_verified": {
+            "title": "Representative Groups Verified",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2SliceSummaryOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "stream_converged_jobs": {
+            "title": "Stream Converged Jobs",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "jobs_total",
+          "jobs_with_stream_state",
+          "stream_converged_jobs",
+          "issue_groups_total",
+          "representative_groups_verified",
+          "representative_groups_pending",
+          "representative_groups_missing",
+          "occurrence_count",
+          "build_version_missing_occurrence_count"
+        ],
+        "title": "DeliveryV2LogConvergenceOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageListItemOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gap_count": {
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "issue_count_total": {
+            "title": "Issue Count Total",
+            "type": "integer"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slice_count": {
+            "title": "Slice Count",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_id",
+          "root_plan_run_id",
+          "status",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "gap_count",
+          "slice_count",
+          "issue_count_total",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageListItemOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "delivery_state": {
+            "title": "Delivery State",
+            "type": "string"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2GapOut"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "schema": {
+            "title": "Schema",
+            "type": "string"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2SliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "schema_version",
+          "package_id",
+          "status",
+          "delivery_state",
+          "root_plan_run_id",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageSummaryOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gap_count": {
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "issue_count_total": {
+            "title": "Issue Count Total",
+            "type": "integer"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slice_count": {
+            "title": "Slice Count",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_id",
+          "root_plan_run_id",
+          "status",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "gap_count",
+          "slice_count",
+          "issue_count_total",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageSummaryOut",
+        "type": "object"
+      },
+      "DeliveryV2ProjectionOut": {
+        "properties": {
+          "delivery_state": {
+            "title": "Delivery State",
+            "type": "string"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/DeliveryV2ExecutionOut"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2GapOut"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "latest_package": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2PackageSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "log_convergence": {
+            "$ref": "#/components/schemas/DeliveryV2LogConvergenceOut"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "requires_gap_confirmation": {
+            "title": "Requires Gap Confirmation",
+            "type": "boolean"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "root_plan_run_id",
+          "plan_run_ids",
+          "execution_state",
+          "log_convergence_state",
+          "delivery_state",
+          "requires_gap_confirmation",
+          "execution",
+          "log_convergence"
+        ],
+        "title": "DeliveryV2ProjectionOut",
+        "type": "object"
+      },
+      "DeliveryV2RepresentativeOut": {
+        "properties": {
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "entry": {
+            "title": "Entry",
+            "type": "string"
+          },
+          "evidence_location": {
+            "default": "",
+            "title": "Evidence Location",
+            "type": "string"
+          },
+          "evidence_tier": {
+            "default": "none",
+            "title": "Evidence Tier",
+            "type": "string"
+          },
+          "is_representative": {
+            "title": "Is Representative",
+            "type": "boolean"
+          },
+          "object_key": {
+            "default": "",
+            "title": "Object Key",
+            "type": "string"
+          },
+          "occurrence_key": {
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          },
+          "sha256": {
+            "default": "",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "upload_state": {
+            "title": "Upload State",
+            "type": "string"
+          },
+          "zstd_verified": {
+            "title": "Zstd Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "occurrence_key",
+          "serial",
+          "entry",
+          "platform",
+          "build_version",
+          "upload_state",
+          "is_representative",
+          "zstd_verified"
+        ],
+        "title": "DeliveryV2RepresentativeOut",
+        "type": "object"
+      },
+      "DeliveryV2RunSummaryOut": {
+        "properties": {
+          "chain_role": {
+            "title": "Chain Role",
+            "type": "string"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "parent_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Plan Run Id"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "terminal_effects_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal Effects State"
+          }
+        },
+        "required": [
+          "plan_run_id",
+          "status",
+          "chain_role"
+        ],
+        "title": "DeliveryV2RunSummaryOut",
+        "type": "object"
+      },
+      "DeliveryV2SliceOut": {
+        "properties": {
+          "artifacts": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactsOut"
+          },
+          "baseline_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Baseline Distribution",
+            "type": "object"
+          },
+          "build_slug": {
+            "title": "Build Slug",
+            "type": "string"
+          },
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "build_version_missing": {
+            "default": false,
+            "title": "Build Version Missing",
+            "type": "boolean"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2IssueOut"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "risk_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Risk Distribution",
+            "type": "object"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "platform",
+          "build_version",
+          "build_slug",
+          "issue_count",
+          "device_count",
+          "occurrence_count",
+          "artifacts"
+        ],
+        "title": "DeliveryV2SliceOut",
+        "type": "object"
+      },
+      "DeliveryV2SliceSummaryOut": {
+        "properties": {
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "build_version_missing": {
+            "default": false,
+            "title": "Build Version Missing",
+            "type": "boolean"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "build_version",
+          "issue_count",
+          "occurrence_count",
+          "device_count"
+        ],
+        "title": "DeliveryV2SliceSummaryOut",
         "type": "object"
       },
       "DeviceCreate": {
@@ -42363,6 +43478,286 @@
         "summary": "Presign Upload Endpoint",
         "tags": [
           "artifacts-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages": {
+      "get": {
+        "description": "列出近期冻结交付包摘要（可按根任务树过滤）。",
+        "operationId": "get_freeze_packages_api_v2_delivery_freeze_packages_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "root_plan_run_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Root Plan Run Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_DeliveryV2PackageListItemOut__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Freeze Packages",
+        "tags": [
+          "delivery-v2"
+        ]
+      },
+      "post": {
+        "description": "创建 A 段只读冻结预览包（强门禁 + 双平台按 Build 切片，恒标 PENDING_EXPORT）。",
+        "operationId": "post_freeze_package_api_v2_delivery_freeze_packages_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2FreezePackageIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2PackageOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Freeze Package",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages/{package_id}": {
+      "get": {
+        "description": "读取冻结交付包 manifest 详情（校验 manifest_sha256 完整性）。",
+        "operationId": "get_freeze_package_api_v2_delivery_freeze_packages__package_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2PackageOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Freeze Package",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages/{package_id}/files/{artifact_kind}": {
+      "get": {
+        "description": "按白名单下载 A 段冻结产物（manifest / preview_xls / review_workbook）。",
+        "operationId": "download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact_kind",
+            "required": true,
+            "schema": {
+              "title": "Artifact Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "slice_key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Slice Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Download Freeze Package File",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/plan-runs/{plan_run_id}/projection": {
+      "get": {
+        "description": "只读根任务树三维结束投影（执行态 x 日志收敛态 x 交付态）。",
+        "operationId": "get_delivery_projection_api_v2_delivery_plan_runs__plan_run_id__projection_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ProjectionOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Delivery Projection",
+        "tags": [
+          "delivery-v2"
         ]
       }
     },
