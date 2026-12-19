@@ -373,6 +373,57 @@ class TestScanEndpoint:
         assert target_job_1.key == target_job_2.key
         assert target_job_1.kwargs["target_host_ids"] == ["host-a", "host-b"]
 
+    @pytest.mark.asyncio
+    async def test_enqueue_dedup_terminal_async_skip_upload_mark_key_and_kwarg(self):
+        """#4495: skip_upload_mark=True 使用独立 SAQ key 并透传给 scan_task。"""
+        from backend.services.dedup_scan import enqueue_dedup_terminal_async
+
+        enqueued_jobs = []
+        queue = MagicMock()
+        queue.enqueue = AsyncMock(side_effect=lambda job: (enqueued_jobs.append(job) or job))
+        with patch("backend.core.task_queue.get_queue", return_value=queue):
+            assert await enqueue_dedup_terminal_async(
+                78, is_final=True, target_host_ids=["host-a"], skip_upload_mark=True,
+            ) is True
+
+        assert len(enqueued_jobs) == 1
+        job = enqueued_jobs[0]
+        assert job.key.endswith(":noupload")
+        assert job.kwargs["skip_upload_mark"] is True
+        assert job.kwargs["target_host_ids"] == ["host-a"]
+
+    def test_scan_endpoint_forwards_skip_upload_mark(
+        self, client, auth_headers, db_session,
+        sample_plan_run, sample_plan, sample_device, sample_host,
+    ):
+        """#4495: POST /{run_id}/dedup/scan?skip_upload_mark=true 透传给 enqueue_dedup_terminal_async。"""
+        from backend.models.enums import JobStatus
+        from backend.models.job import JobInstance
+
+        db_session.add(JobInstance(
+            plan_run_id=sample_plan_run.id,
+            plan_id=sample_plan.id,
+            device_id=sample_device.id,
+            host_id=sample_host.id,
+            status=JobStatus.COMPLETED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+        ))
+        db_session.commit()
+
+        with patch(
+            "backend.services.dedup_scan.enqueue_dedup_terminal_async",
+            new=AsyncMock(return_value=True),
+        ) as mock_enqueue:
+            resp = client.post(
+                f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/scan",
+                params={"is_final": "true", "skip_upload_mark": "true"},
+                headers=auth_headers,
+            )
+
+        assert resp.status_code == 200, resp.text
+        mock_enqueue.assert_awaited_once()
+        assert mock_enqueue.await_args.kwargs["skip_upload_mark"] is True
+
 
 class TestDedupStatusEndpoint:
     """GET /api/v1/plan-runs/{run_id}/dedup/status"""
