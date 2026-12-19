@@ -139,15 +139,19 @@ func DownloadAndVerifyArchive(
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("exporter: download archive: %w", err)
+		return &TransientError{Err: fmt.Errorf("exporter: download archive: %w", err)}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("exporter: presigned GET returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		httpErr := fmt.Errorf("exporter: presigned GET returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+			return &TransientError{Err: httpErr}
+		}
+		return httpErr
 	}
 
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("exporter: open archive temp file: %w", err)
 	}
@@ -163,7 +167,7 @@ func DownloadAndVerifyArchive(
 	limited := io.LimitReader(resp.Body, expectedSize+1)
 	n, err := io.Copy(io.MultiWriter(out, hasher), limited)
 	if err != nil {
-		return fmt.Errorf("exporter: stream archive body: %w", err)
+		return &TransientError{Err: fmt.Errorf("exporter: stream archive body: %w", err)}
 	}
 	if n != expectedSize {
 		return fmt.Errorf("%w: downloaded %d bytes, expected %d", ErrDigestMismatch, n, expectedSize)
@@ -189,6 +193,15 @@ func validateArchiveRelPath(rawName string) (string, error) {
 	if strings.HasPrefix(rawName, "/") {
 		return "", fmt.Errorf("%w: absolute tar path %q", ErrUnsafeArchiveEntry, rawName)
 	}
+	// Reject any raw ".." path segment (including intermediate "a/b/../c") BEFORE filepath.Clean.
+	if strings.Contains(rawName, "..") {
+		return "", fmt.Errorf("%w: path traversal tar entry %q", ErrUnsafeArchiveEntry, rawName)
+	}
+	for _, seg := range strings.Split(rawName, "/") {
+		if seg == ".." || hasControlChars(seg) {
+			return "", fmt.Errorf("%w: unsafe segment in tar entry %q", ErrUnsafeArchiveEntry, rawName)
+		}
+	}
 	cleaned := filepath.Clean(filepath.FromSlash(rawName))
 	if cleaned == "." {
 		return "", nil
@@ -205,7 +218,8 @@ func validateArchiveRelPath(rawName string) (string, error) {
 }
 
 // ExtractTarZstdSafe streams a verified .tar.zst archive into dstDir while rejecting
-// traversal, symlinks, hardlinks, special files, and zip-bomb overflows.
+// traversal, symlinks, hardlinks, special files, and zip-bomb overflows. All writes
+// are confined beneath dstDir via os.OpenRoot and unix.O_NOFOLLOW.
 func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits ExtractLimits) (int, error) {
 	limits = limits.withDefaults()
 	if err := AssertNoSymlinkInAncestors(dstDir); err != nil {
@@ -218,6 +232,14 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 	if err != nil {
 		return 0, fmt.Errorf("exporter: abs extract dir: %w", err)
 	}
+	absDst = filepath.Clean(absDst)
+	dstPrefix := absDst + string(filepath.Separator)
+
+	dstRoot, err := os.OpenRoot(absDst)
+	if err != nil {
+		return 0, fmt.Errorf("exporter: open extract root: %w", err)
+	}
+	defer dstRoot.Close()
 
 	in, err := os.Open(archivePath)
 	if err != nil {
@@ -253,6 +275,11 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 			continue
 		}
 
+		// Explicit CodeQL-visible ZipSlip guards before any path join or filesystem call.
+		if strings.Contains(hdr.Name, "..") || strings.HasPrefix(hdr.Name, "/") || strings.Contains(hdr.Name, `\`) {
+			return fileCount, fmt.Errorf("%w: unsafe tar entry %q", ErrUnsafeArchiveEntry, hdr.Name)
+		}
+
 		rel, err := validateArchiveRelPath(hdr.Name)
 		if err != nil {
 			return fileCount, err
@@ -261,18 +288,17 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 			continue
 		}
 
-		target := filepath.Join(absDst, rel)
-		relCheck, err := filepath.Rel(absDst, target)
-		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		cleanTarget := filepath.Clean(filepath.Join(absDst, rel))
+		if !strings.HasPrefix(cleanTarget, dstPrefix) {
+			return fileCount, fmt.Errorf("%w: target escapes extract dir %q", ErrUnsafeArchiveEntry, hdr.Name)
+		}
+		if relCheck, relErr := filepath.Rel(absDst, cleanTarget); relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return fileCount, fmt.Errorf("%w: target escapes extract dir %q", ErrUnsafeArchiveEntry, hdr.Name)
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := AssertNoSymlinkInAncestors(target); err != nil {
-				return fileCount, err
-			}
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := dstRoot.MkdirAll(rel, 0o755); err != nil {
 				return fileCount, fmt.Errorf("exporter: mkdir %s: %w", rel, err)
 			}
 		case tar.TypeReg, tar.TypeRegA:
@@ -286,20 +312,21 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 			if totalBytes+hdr.Size > limits.MaxExtractedBytes {
 				return fileCount, fmt.Errorf("%w: total extracted size exceeds %d", ErrArchiveLimitExceeded, limits.MaxExtractedBytes)
 			}
-			parent := filepath.Dir(target)
-			if err := AssertNoSymlinkInAncestors(parent); err != nil {
-				return fileCount, err
-			}
-			if err := os.MkdirAll(parent, 0o755); err != nil {
-				return fileCount, fmt.Errorf("exporter: mkdir parent for %s: %w", rel, err)
-			}
-			if fi, lerr := os.Lstat(target); lerr == nil {
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return fileCount, fmt.Errorf("%w: existing symlink at %s", ErrSymlinkRejected, target)
+			if parent := filepath.Dir(rel); parent != "." && parent != "" {
+				if err := dstRoot.MkdirAll(parent, 0o755); err != nil {
+					return fileCount, fmt.Errorf("exporter: mkdir parent for %s: %w", rel, err)
 				}
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if fi, lerr := dstRoot.Lstat(rel); lerr == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return fileCount, fmt.Errorf("%w: existing symlink at %s", ErrSymlinkRejected, rel)
+				}
+			}
+			f, err := dstRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o644)
 			if err != nil {
+				if errors.Is(err, unix.ELOOP) {
+					return fileCount, fmt.Errorf("%w: symlink refused at %s", ErrSymlinkRejected, rel)
+				}
 				return fileCount, fmt.Errorf("exporter: create %s: %w", rel, err)
 			}
 			written, copyErr := io.CopyBuffer(f, io.LimitReader(tr, limits.MaxSingleFileBytes+1), buf)
@@ -406,6 +433,36 @@ func sha256RegularFileNoFollow(p string) (int64, string, error) {
 		return 0, "", err
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func readRegularFileNoFollow(p string, maxBytes int64) ([]byte, error) {
+	if err := AssertNoSymlinkInAncestors(p); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: %s", ErrSymlinkRejected, p)
+		}
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("exporter: not a regular file: %s", p)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("exporter: file %s exceeds max read size %d", p, maxBytes)
+	}
+	return data, nil
 }
 
 func copyTreeNoSymlinks(srcDir, dstDir string) error {
@@ -618,12 +675,12 @@ func EnsureMTKDecExtracted(
 	if err := os.MkdirAll(lockDir, 0o755); err != nil {
 		return "", "", false, err
 	}
-	lockFile, err := os.OpenFile(filepath.Join(lockDir, "global.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	lockFile, err := os.OpenFile(filepath.Join(lockDir, "global.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return "", "", false, fmt.Errorf("exporter: open dec lock: %w", err)
 	}
 	defer lockFile.Close()
-	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); err != nil {
+	if err := acquireFlockContext(ctx, int(lockFile.Fd())); err != nil {
 		return "", "", false, fmt.Errorf("exporter: acquire global dec flock: %w", err)
 	}
 	defer func() { _ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN) }()
@@ -639,12 +696,17 @@ func EnsureMTKDecExtracted(
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
-	for _, dbg := range dbgFiles {
+	for idx, dbg := range dbgFiles {
+		// Isolate each .dbg extraction in its own subdirectory so multiple .dbg files never collide.
+		dbgWorkDir := filepath.Join(workDir, fmt.Sprintf("dbg_%d", idx))
+		if err := os.MkdirAll(dbgWorkDir, 0o700); err != nil {
+			return "", "", false, fmt.Errorf("exporter: mkdir dbg workdir: %w", err)
+		}
 		var producedDec string
 		if hook != nil {
-			producedDec, err = hook(ctx, dbg, workDir)
+			producedDec, err = hook(ctx, dbg, dbgWorkDir)
 		} else {
-			producedDec, err = runAEEExtractTool(ctx, aeeExtractTool, dbg, workDir)
+			producedDec, err = runAEEExtractTool(ctx, aeeExtractTool, dbg, dbgWorkDir)
 		}
 		if err != nil {
 			return "", "", false, fmt.Errorf("exporter: aee_extract failed for %s: %w", filepath.Base(dbg), err)
@@ -664,6 +726,23 @@ func EnsureMTKDecExtracted(
 		return "", "", false, ferr
 	}
 	return dec, exp, true, nil
+}
+
+func acquireFlockContext(ctx context.Context, fd int) error {
+	for {
+		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (string, error) {
@@ -691,6 +770,12 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
 	outBytes, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if tCtx.Err() != nil {
+			return "", fmt.Errorf("aee_extract timed out after %s: %s", DefaultDecExtractTimeout, strings.TrimSpace(string(outBytes)))
+		}
 		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(outBytes)))
 	}
 	expectedDec := localDbg + ".DEC"

@@ -226,29 +226,23 @@ func handleOneExportMsg(
 
 	var apiErr *ControlPlaneAPIError
 	if errors.As(err, &apiErr) {
-		switch {
-		case apiErr.StatusCode == 404 || apiErr.Code == "delivery_export_terminal":
+		if apiErr.StatusCode == 404 ||
+			apiErr.Code == "delivery_export_terminal" ||
+			apiErr.Code == "delivery_package_already_exported" {
 			// Non-retryable terminal or missing export: ACK so stream does not poison-loop.
 			cfg.Logger.Warn("exporter_job_terminal_ack", "export_id", dispatch.ExportID, "code", apiErr.Code, "status", apiErr.StatusCode)
 			_ = msg.Ack()
 			return
-		case apiErr.StatusCode == 409 && apiErr.Code == "delivery_export_claimed_by_other":
-			cfg.Logger.Info("exporter_job_claimed_by_other_nak", "export_id", dispatch.ExportID)
-			_ = msg.NakWithDelay(cfg.NakDelay)
-			return
-		case apiErr.StatusCode >= 500 || apiErr.StatusCode == 429:
-			cfg.Logger.Warn("exporter_job_cp_transient_nak", "export_id", dispatch.ExportID, "status", apiErr.StatusCode, "code", apiErr.Code)
-			_ = msg.NakWithDelay(cfg.NakDelay)
-			return
 		}
 	}
 
-	if ctx.Err() != nil {
+	if IsRetryableError(ctx, err) {
+		cfg.Logger.Warn("exporter_job_transient_nak", "export_id", dispatch.ExportID, "err", err)
 		_ = msg.NakWithDelay(cfg.NakDelay)
 		return
 	}
 
-	// Runner already reported FAILED to CP on local validation/IO/digest failures; ACK so we don't infinite-loop.
+	// Runner already reported FAILED to CP on deterministic validation/IO/digest failures; ACK so we don't infinite-loop.
 	cfg.Logger.Error("exporter_job_failed", "export_id", dispatch.ExportID, "err", err)
 	_ = msg.Ack()
 }

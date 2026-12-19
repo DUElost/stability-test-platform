@@ -84,13 +84,13 @@ func (c *ControlPlaneClient) doJSON(
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("exporter: call %s: %w", endpointPath, err)
+		return &TransientError{Err: fmt.Errorf("exporter: call %s: %w", endpointPath, err)}
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024*1024))
 	if err != nil {
-		return fmt.Errorf("exporter: read response %s: %w", endpointPath, err)
+		return &TransientError{Err: fmt.Errorf("exporter: read response %s: %w", endpointPath, err)}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -14,6 +14,7 @@ Environment=GOMEMLIMIT=768MiB
 #   STP_EXPORTER_HOST_ID=storage-exporter-154
 #   STP_EXPORT_ROOT=/home/jxtinno
 #   STP_EXPORTER_WORK_DIR=/var/lib/stp-exporter/work
+#   STP_EXPORTER_DEC_LOCK_DIR=/var/lib/stp-exporter/locks
 #   STP_CP_URL=http://<control-plane-host>:8000
 #   STP_EXPORTER_TOKEN=<strong-random-shared-secret>
 #   STP_NATS_URL=nats://<control-plane-host>:4222

@@ -1,11 +1,16 @@
 package exporter
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -28,6 +33,71 @@ var (
 	ErrPathUnreachable      = errors.New("exporter: mapped local Path is unreachable or invalid")
 	ErrTargetConflict       = errors.New("exporter: target folder conflicts with merge_strategy")
 )
+
+// TransientError wraps retryable transport, HTTP 5xx/429/408, or broker outages so
+// Runner skips marking FAILED and Daemon issues NakWithDelay for JetStream redelivery.
+type TransientError struct {
+	Err error
+}
+
+func (e *TransientError) Error() string {
+	if e == nil || e.Err == nil {
+		return "exporter: transient error"
+	}
+	return e.Err.Error()
+}
+
+func (e *TransientError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsRetryableError classifies transient outages and graceful shutdown cancellation
+// separately from deterministic business/integrity failures.
+func IsRetryableError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var te *TransientError
+	if errors.As(err, &te) {
+		return true
+	}
+	var apiErr *ControlPlaneAPIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode >= 500 ||
+			apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode == http.StatusRequestTimeout {
+			return true
+		}
+		if apiErr.StatusCode == http.StatusConflict && apiErr.Code == "delivery_export_claimed_by_other" {
+			return true
+		}
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	return false
+}
 
 var (
 	safeFolderRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

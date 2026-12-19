@@ -94,7 +94,16 @@ func (r *Runner) Execute(ctx context.Context, exportID string) (*ExecuteResult, 
 
 	receipt, runErr := r.executeClaimed(ctx, claim)
 	if runErr != nil {
-		r.reportFailure(claim, runErr)
+		if IsRetryableError(ctx, runErr) {
+			// Transient upstream/transport error or graceful shutdown (SIGTERM):
+			// never mark FAILED in CP so daemon.go can NakWithDelay for clean retry.
+			return nil, runErr
+		}
+		if repErr := r.reportFailure(claim, runErr); repErr != nil && IsRetryableError(ctx, repErr) {
+			// Could not reach CP to persist FAILED; surface transient error so daemon NAKs
+			// instead of Ack-dropping an unsettled RUNNING export row.
+			return nil, repErr
+		}
 		return nil, runErr
 	}
 
@@ -111,14 +120,14 @@ func (r *Runner) Execute(ctx context.Context, exportID string) (*ExecuteResult, 
 	return &ExecuteResult{Receipt: receipt}, nil
 }
 
-func (r *Runner) reportFailure(claim *ClaimResponse, runErr error) {
+func (r *Runner) reportFailure(claim *ClaimResponse, runErr error) error {
 	failCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	detail := runErr.Error()
 	if len(detail) > 1000 {
 		detail = detail[:1000]
 	}
-	_, _ = r.cp.CompleteExport(failCtx, claim.ExportID, CompleteRequest{
+	_, err := r.cp.CompleteExport(failCtx, claim.ExportID, CompleteRequest{
 		Attempt:        claim.Attempt,
 		ExporterHostID: r.cfg.HostID,
 		Status:         "FAILED",
@@ -126,6 +135,7 @@ func (r *Runner) reportFailure(claim *ClaimResponse, runErr error) {
 		ErrorCode:      classifyErrorCode(runErr),
 		ErrorDetail:    detail,
 	})
+	return err
 }
 
 func classifyErrorCode(err error) string {
@@ -204,11 +214,17 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("%w: target folder %s is a symlink", ErrSymlinkRejected, targetDir)
 		}
-		if mergeStrategy == "create_new" {
-			return nil, fmt.Errorf("%w: create_new refused because %s already exists", ErrTargetConflict, targetFolder)
-		}
 		if !fi.IsDir() {
-			return nil, fmt.Errorf("%w: merge_existing target %s is not a directory", ErrTargetConflict, targetFolder)
+			return nil, fmt.Errorf("%w: target %s is not a directory", ErrTargetConflict, targetFolder)
+		}
+		if mergeStrategy == "create_new" {
+			// Idempotent resume when a previous attempt of THIS exact export_id already
+			// completed disk publish (all final .xls + export_receipt_<export_id>.json verified)
+			// and only CompleteExport(SUCCEEDED) failed transiently (e.g. HTTP 503).
+			if resumed, ok := r.tryResumeCompletedCreateNew(claim, targetDir, targetFolder, vendorPrefix, resolvedExportRoot); ok {
+				return resumed, nil
+			}
+			return nil, fmt.Errorf("%w: create_new refused because %s already exists", ErrTargetConflict, targetFolder)
 		}
 	} else if errors.Is(lerr, os.ErrNotExist) {
 		if mergeStrategy == "merge_existing" {
@@ -528,6 +544,153 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		return nil, fmt.Errorf("exporter: write target receipt: %w", err)
 	}
 	return receipt, nil
+}
+
+// tryResumeCompletedCreateNew verifies whether targetDir already holds a complete,
+// cryptographically intact publication written by an earlier attempt of THIS exact
+// export_id (e.g. CompleteExport(SUCCEEDED) returned 503 after disk publish finished).
+// Any mismatch, missing artifact, or foreign/human-created folder returns (nil, false)
+// so create_new fails closed with ErrTargetConflict.
+func (r *Runner) tryResumeCompletedCreateNew(
+	claim *ClaimResponse,
+	targetDir string,
+	targetFolder string,
+	vendorPrefix string,
+	resolvedExportRoot string,
+) (*ExportReceipt, bool) {
+	receiptPath := filepath.Join(targetDir, fmt.Sprintf("export_receipt_%s.json", claim.ExportID))
+	raw, err := readRegularFileNoFollow(receiptPath, 16*1024*1024)
+	if err != nil {
+		return nil, false
+	}
+	var existing ExportReceipt
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return nil, false
+	}
+	if existing.Schema != ExportReceiptSchema ||
+		existing.Status != "EXPORTED" ||
+		existing.ExportID != claim.ExportID ||
+		existing.PackageID != claim.PackageID ||
+		existing.RootPlanRunID != claim.RootPlanRunID ||
+		!strings.EqualFold(strings.TrimSpace(existing.ManifestSHA256), strings.TrimSpace(claim.ManifestSHA256)) ||
+		existing.TargetFolderName != targetFolder ||
+		existing.MergeStrategy != "create_new" ||
+		existing.VendorPathPrefix != vendorPrefix ||
+		len(existing.Slices) != len(claim.Slices) {
+		return nil, false
+	}
+
+	claimedByKey := make(map[string]ClaimSlice, len(claim.Slices))
+	for _, cs := range claim.Slices {
+		claimedByKey[cs.SliceKey] = cs
+	}
+
+	seenSlices := make(map[string]struct{}, len(existing.Slices))
+	sliceDirs := make([]string, 0, len(existing.Slices))
+	for _, es := range existing.Slices {
+		cs, ok := claimedByKey[es.SliceKey]
+		if !ok {
+			return nil, false
+		}
+		if _, dup := seenSlices[es.SliceKey]; dup {
+			return nil, false
+		}
+		seenSlices[es.SliceKey] = struct{}{}
+
+		platform := strings.ToLower(strings.TrimSpace(cs.Platform))
+		if platform != "mtk" && platform != "unisoc" {
+			return nil, false
+		}
+		if _, err := ValidateSafeSegment(es.SliceDirName, "slice_dir_name"); err != nil {
+			return nil, false
+		}
+		if strings.ToLower(strings.TrimSpace(es.Platform)) != platform ||
+			es.SliceDirName != cs.SliceDirName ||
+			es.VerifiedPathCount != len(cs.Representatives) ||
+			len(es.Representatives) != len(cs.Representatives) {
+			return nil, false
+		}
+		if es.FinalXlsFilename == "" ||
+			strings.Contains(es.FinalXlsFilename, "/") ||
+			strings.Contains(es.FinalXlsFilename, `\`) ||
+			strings.Contains(es.FinalXlsFilename, "..") ||
+			!strings.HasSuffix(es.FinalXlsFilename, ".xls") {
+			return nil, false
+		}
+		wantXlsSHA, err := ValidateSHA256Hex(es.FinalXlsSHA256)
+		if err != nil {
+			return nil, false
+		}
+
+		sliceDirPath := filepath.Join(targetDir, es.SliceDirName)
+		if err := AssertNoSymlinkInAncestors(sliceDirPath); err != nil {
+			return nil, false
+		}
+		resolvedSliceDir, err := filepath.EvalSymlinks(sliceDirPath)
+		if err != nil || !isSubpath(resolvedExportRoot, resolvedSliceDir) {
+			return nil, false
+		}
+		finalXlsPath := filepath.Join(sliceDirPath, es.FinalXlsFilename)
+		if err := verifyLocalRegularFile(finalXlsPath, resolvedExportRoot); err != nil {
+			return nil, false
+		}
+		sz, actualSHA, err := sha256RegularFileNoFollow(finalXlsPath)
+		if err != nil || sz != es.FinalXlsSizeBytes || actualSHA != wantXlsSHA {
+			return nil, false
+		}
+		if err := verifyLocalRegularFile(filepath.Join(sliceDirPath, "export_receipt.json"), resolvedExportRoot); err != nil {
+			return nil, false
+		}
+
+		expectedOccs := make(map[string]struct{}, len(cs.Representatives))
+		for _, rep := range cs.Representatives {
+			expectedOccs[rep.OccurrenceKey] = struct{}{}
+		}
+		seenOccs := make(map[string]struct{}, len(es.Representatives))
+		for _, rep := range es.Representatives {
+			if _, ok := expectedOccs[rep.OccurrenceKey]; !ok {
+				return nil, false
+			}
+			if _, dup := seenOccs[rep.OccurrenceKey]; dup {
+				return nil, false
+			}
+			seenOccs[rep.OccurrenceKey] = struct{}{}
+
+			if platform == "unisoc" {
+				mappedLocal, err := mapVendorPathToLocal(strings.TrimRight(rep.VendorPath, "/"), r.cfg.ExportRoot, vendorPrefix)
+				if err != nil {
+					return nil, false
+				}
+				if err := verifyLocalUNISOCDir(mappedLocal, resolvedExportRoot); err != nil {
+					return nil, false
+				}
+			} else {
+				mappedLocal, err := mapVendorPathToLocal(rep.VendorPath, r.cfg.ExportRoot, vendorPrefix)
+				if err != nil {
+					return nil, false
+				}
+				if err := verifyLocalRegularFile(mappedLocal, resolvedExportRoot); err != nil {
+					return nil, false
+				}
+			}
+		}
+		if len(seenOccs) != len(expectedOccs) {
+			return nil, false
+		}
+		sliceDirs = append(sliceDirs, sliceDirPath)
+	}
+
+	existing.Attempt = claim.Attempt
+	existing.ExporterHostID = r.cfg.HostID
+	updatedBytes, err := json.MarshalIndent(&existing, "", "  ")
+	if err == nil {
+		updatedBytes = append(updatedBytes, '\n')
+		for _, dir := range sliceDirs {
+			_, _ = AtomicWriteFile(filepath.Join(dir, "export_receipt.json"), updatedBytes, 0o644)
+		}
+		_, _ = AtomicWriteFile(receiptPath, updatedBytes, 0o644)
+	}
+	return &existing, true
 }
 
 func backupExistingFinalXls(sliceDir, xlsPrefix, tsCompact string) ([]ExportReceiptBackup, error) {

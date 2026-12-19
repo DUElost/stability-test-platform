@@ -23,8 +23,9 @@ from typing import Any, Optional
 
 from minio import Minio
 from minio.commonconfig import ENABLED, Filter
-from minio.error import S3Error
+from minio.error import MinioException, S3Error
 from minio.lifecycleconfig import Expiration, LifecycleConfig, Rule
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from backend.core.settings.v2_infra import ObjectStoreSettings, get_object_store_settings
 
@@ -239,6 +240,8 @@ class ObjectStoreClient:
             if exc.code in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
                 return None
             raise ObjectStoreError(f"MinIO stat_object failed ({exc.code}): {exc.message}") from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(f"ObjectStore stat_object transport failed: {exc}") from exc
         raw_meta = dict(stat.metadata or {})
         meta = {str(k).lower(): str(v) for k, v in raw_meta.items()}
         return StoredObjectMeta(
@@ -274,6 +277,10 @@ class ObjectStoreClient:
         except S3Error as exc:
             raise ObjectStoreError(
                 f"ObjectStore put_object failed ({exc.code}): {exc.message}"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore put_object transport failed: {exc}"
             ) from exc
         return StoredObjectMeta(
             bucket=bucket,
@@ -328,6 +335,10 @@ class ObjectStoreClient:
             raise ObjectStoreError(
                 f"ObjectStore get_object failed ({exc.code}): {exc.message}"
             ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore get_object transport failed: {exc}"
+            ) from exc
         finally:
             if resp is not None:
                 try:
@@ -357,6 +368,10 @@ class ObjectStoreClient:
                 return
             raise ObjectStoreError(
                 f"ObjectStore remove_object failed ({exc.code}): {exc.message}"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError(
+                f"ObjectStore remove_object transport failed: {exc}"
             ) from exc
 
     async def delete_object(self, *, role: ObjectRole, object_key: str) -> None:

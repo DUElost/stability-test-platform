@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import socket
 from types import SimpleNamespace
 from typing import Any, Optional
 import uuid
@@ -26,12 +27,13 @@ import backend.core.object_store as obj_store_mod
 from backend.core.database import get_async_db, get_db, normalize_async_database_url
 from backend.core.object_store import (
     ObjectRole,
+    ObjectStoreClient,
     ObjectStoreError,
     PresignedUrlGrant,
     StoredObjectMeta,
     validate_object_key,
 )
-from backend.core.settings.v2_infra import reset_v2_infra_settings_cache
+from backend.core.settings.v2_infra import ObjectStoreSettings, reset_v2_infra_settings_cache
 from backend.models.delivery_v2 import V2DeliveryExport, V2DeliveryPackage
 from backend.models.enums import JobStatus, PlanRunStatus
 from backend.models.host import Device, Host
@@ -55,6 +57,7 @@ from backend.services.delivery_export_v2 import (
     render_delivery_export_final_xls,
     request_delivery_export,
     validate_target_folder_name,
+    validate_vendor_path_prefix,
 )
 from backend.services.delivery_v2 import (
     DELIVERY_STATE_EXPORTED,
@@ -558,6 +561,8 @@ async def test_stage_b_export_full_lifecycle_fencing_final_xls_and_exported_proj
         "status": "EXPORTED",
         "export_id": export_id,
         "package_id": package_id,
+        "target_folder_name": "Release_R1",
+        "merge_strategy": "create_new",
         "manifest_sha256": msha,
         "slices": receipt_slices,
     }
@@ -825,6 +830,8 @@ async def test_http_stage_b_routes_zero_mount_download_and_exporter_token_auth(
                         "status": "EXPORTED",
                         "export_id": export_id,
                         "package_id": package_id,
+                        "target_folder_name": "HTTP_Release_1",
+                        "merge_strategy": "create_new",
                         "manifest_sha256": msha,
                         "slices": [
                             {
@@ -847,3 +854,308 @@ async def test_http_stage_b_routes_zero_mount_download_and_exporter_token_auth(
             assert r_list.json()["data"][0]["status"] == EXPORT_STATUS_SUCCEEDED
     finally:
         reset_v2_infra_settings_cache()
+
+
+@pytest.mark.asyncio
+async def test_r3_toctou_exported_blocks_duplicate_dispatch_and_foreign_receipt(
+    async_db_factory, monkeypatch,
+):
+    """R3 + N1 + N2 + N3 回归：并发 TOCTOU 禁二次派发、已 EXPORTED 参数冲突 409、回执身份与类型强校验、claim 无损 503。"""
+    fake_store = FakeObjectStore()
+    fake_nats = FakeNatsBus()
+    _, root_id = await _seed_dual_platform_multi_build_tree(async_db_factory)
+
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, object_store=fake_store, username="qa",
+        )
+    package_id = manifest["package_id"]
+    msha = manifest["manifest_sha256"]
+
+    # 1. 发起 E1；验证 N3 ①：claim 期间对象存储不可达时不得消耗 attempt 或置 RUNNING
+    async with async_db_factory() as session:
+        exp1 = await request_delivery_export(
+            session,
+            package_id,
+            manifest_sha256=msha,
+            target_folder_name="Race_Target_1",
+            merge_strategy="create_new",
+            vendor_path_prefix="/home/jxtinno",
+            object_store=fake_store,
+            nats_bus=fake_nats,
+        )
+    exp1_id = exp1["export_id"]
+    assert len(fake_nats.published) == 1
+
+    class _OutageStore(FakeObjectStore):
+        async def get_bytes(self, **kwargs):  # noqa: ARG002
+            raise ObjectStoreError("simulated s3 outage during claim")
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_outage:
+            await claim_delivery_export(
+                session, exp1_id, exporter_host_id="storage-831", object_store=_OutageStore(),
+            )
+        assert exc_outage.value.status_code == 503
+        row_after_outage = (
+            await session.execute(
+                select(V2DeliveryExport).where(V2DeliveryExport.export_id == exp1_id)
+            )
+        ).scalar_one()
+        assert row_after_outage.status == EXPORT_STATUS_PENDING
+        assert int(row_after_outage.attempt) == 0
+
+    # 2. 正常认领 E1 并渲染终稿，测试 R3-3 + N1：错配回执身份 / 非法 verified_path_count 必须 400（绝不 500 或 200）
+    async with async_db_factory() as session:
+        claim1 = await claim_delivery_export(
+            session, exp1_id, exporter_host_id="storage-831", object_store=fake_store,
+        )
+    render_slices = []
+    for sl in claim1["slices"]:
+        rpaths = []
+        for rep in sl["representatives"]:
+            if sl["platform"] == "unisoc":
+                vp = f"/home/jxtinno/Race_Target_1/{sl['slice_dir_name']}/{rep['serial']}/{rep['entry']}/"
+            else:
+                vp = f"/home/jxtinno/Race_Target_1/{sl['slice_dir_name']}/{rep['serial']}/aee_exp/{rep['entry']}/{rep['entry']}.dbg.DEC/__exp_main.txt"
+            rpaths.append({"occurrence_key": rep["occurrence_key"], "vendor_path": vp})
+        render_slices.append({"slice_key": sl["slice_key"], "resolved_paths": rpaths})
+
+    async with async_db_factory() as session:
+        rendered = await render_delivery_export_final_xls(
+            session, exp1_id, attempt=1, exporter_host_id="storage-831",
+            slices=render_slices, object_store=fake_store,
+        )
+    good_receipt_slices = [
+        {
+            "slice_key": s["slice_key"],
+            "final_xls_filename": s["filename"],
+            "final_xls_sha256": s["sha256"],
+            "final_xls_size_bytes": s["size_bytes"],
+            "verified_path_count": 1,
+        }
+        for s in rendered["slices"]
+    ]
+    good_receipt = {
+        "schema": EXPORT_RECEIPT_SCHEMA,
+        "schema_version": "1.0",
+        "status": "EXPORTED",
+        "export_id": exp1_id,
+        "package_id": package_id,
+        "target_folder_name": "Race_Target_1",
+        "merge_strategy": "create_new",
+        "manifest_sha256": msha,
+        "slices": good_receipt_slices,
+    }
+
+    bad_receipts = [
+        {**good_receipt, "export_id": "exp_foreign_999999"},
+        {**good_receipt, "package_id": "dlv_foreign_999999"},
+        {**good_receipt, "target_folder_name": "Wrong_Folder"},
+        {**good_receipt, "merge_strategy": "merge_existing"},
+        {
+            **good_receipt,
+            "slices": [{**good_receipt_slices[0], "verified_path_count": "not-an-int"}, *good_receipt_slices[1:]],
+        },
+        {
+            **good_receipt,
+            "slices": [{**good_receipt_slices[0], "verified_path_count": True}, *good_receipt_slices[1:]],
+        },
+    ]
+    for bad_rcpt in bad_receipts:
+        async with async_db_factory() as session:
+            with pytest.raises(DeliveryV2Error) as exc_bad:
+                await complete_delivery_export(
+                    session, exp1_id, attempt=1, exporter_host_id="storage-831",
+                    status=EXPORT_STATUS_SUCCEEDED, manifest_sha256=msha, receipt=bad_rcpt,
+                )
+            assert exc_bad.value.status_code == 400
+            assert exc_bad.value.code == "delivery_export_receipt_invalid"
+
+    # 3. 精确复现 R3 TOCTOU 窗口：R2 读到 PENDING_EXPORT 并 rollback 后，在加载 manifest 期间 E1 并发结算为 EXPORTED
+    orig_load = export_v2_mod.load_frozen_package_manifest
+    raced = {"done": False}
+
+    async def _racing_load_manifest(ref, **kwargs):
+        res = await orig_load(ref, **kwargs)
+        if not raced["done"]:
+            raced["done"] = True
+            async with async_db_factory() as s_complete:
+                await complete_delivery_export(
+                    s_complete, exp1_id, attempt=1, exporter_host_id="storage-831",
+                    status=EXPORT_STATUS_SUCCEEDED, manifest_sha256=msha, receipt=good_receipt,
+                )
+        return res
+
+    monkeypatch.setattr(export_v2_mod, "load_frozen_package_manifest", _racing_load_manifest)
+    async with async_db_factory() as session:
+        r2_same = await request_delivery_export(
+            session,
+            package_id,
+            manifest_sha256=msha,
+            target_folder_name="Race_Target_1",
+            merge_strategy="create_new",
+            vendor_path_prefix="/home/jxtinno",
+            object_store=fake_store,
+            nats_bus=fake_nats,
+        )
+    monkeypatch.setattr(export_v2_mod, "load_frozen_package_manifest", orig_load)
+
+    assert raced["done"] is True
+    assert r2_same["export_id"] == exp1_id
+    assert r2_same["status"] == EXPORT_STATUS_SUCCEEDED
+    assert len(fake_nats.published) == 1  # 严禁派发第 2 条 NATS 消息
+    async with async_db_factory() as session:
+        all_rows = (
+            await session.execute(
+                select(V2DeliveryExport).where(V2DeliveryExport.package_id == package_id)
+            )
+        ).scalars().all()
+    assert len(all_rows) == 1
+
+    # 4. N2：已 EXPORTED 包若换用不同 target_folder_name 或 merge_strategy，必须明确 409 并附带既有导出详情
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_diff:
+            await request_delivery_export(
+                session,
+                package_id,
+                manifest_sha256=msha,
+                target_folder_name="Different_Folder_2",
+                merge_strategy="create_new",
+                vendor_path_prefix="/home/jxtinno",
+                object_store=fake_store,
+                nats_bus=fake_nats,
+            )
+    assert exc_diff.value.status_code == 409
+    assert exc_diff.value.code == "delivery_package_already_exported"
+    assert exc_diff.value.payload["existing_export"]["export_id"] == exp1_id
+
+    # 5. R3-2：即便历史/异常场景存在第 2 条未终态导出行，包已 EXPORTED 后 claim 与 complete 也必须 409 拒收
+    orphan_id = f"exp_orphan_{uuid.uuid4().hex[:8]}"
+    async with async_db_factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(V2DeliveryExport(
+            export_id=orphan_id,
+            package_id=package_id,
+            root_plan_run_id=root_id,
+            manifest_sha256=msha,
+            target_folder_name="Orphan_Target",
+            merge_strategy="create_new",
+            vendor_path_prefix="/home/jxtinno",
+            status=EXPORT_STATUS_PENDING,
+            attempt=1,
+            exporter_host_id="storage-831",
+            created_at=now,
+            updated_at=now,
+        ))
+        await session.commit()
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_claim_exp:
+            await claim_delivery_export(
+                session, orphan_id, exporter_host_id="storage-831", object_store=fake_store,
+            )
+    assert exc_claim_exp.value.status_code == 409
+    assert exc_claim_exp.value.code == "delivery_package_already_exported"
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_comp_exp:
+            await complete_delivery_export(
+                session, orphan_id, attempt=1, exporter_host_id="storage-831",
+                status=EXPORT_STATUS_SUCCEEDED, manifest_sha256=msha,
+                receipt={**good_receipt, "export_id": orphan_id, "target_folder_name": "Orphan_Target"},
+            )
+    assert exc_comp_exp.value.status_code == 409
+    assert exc_comp_exp.value.code == "delivery_package_already_exported"
+
+
+@pytest.mark.asyncio
+async def test_r4_object_store_transport_error_maps_to_503(async_db_factory, monkeypatch):
+    """R4 回归：对象存储端口不可达时必须包装为 ObjectStoreError 并对外返回 503，绝不穿透为 urllib3/500。"""
+    monkeypatch.delenv("STP_AEE_NFS_ROOT", raising=False)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    closed_port = sock.getsockname()[1]
+    sock.close()
+
+    settings = ObjectStoreSettings(
+        stp_v2_object_store_enabled=True,
+        stp_v2_object_store_endpoint=f"127.0.0.1:{closed_port}",
+        stp_v2_object_store_public_endpoint=f"127.0.0.1:{closed_port}",
+        stp_v2_object_store_secure=False,
+        stp_v2_object_store_access_key="test-ak",
+        stp_v2_object_store_secret_key="test-sk",
+        stp_v2_object_store_connect_timeout_seconds=1,
+        stp_v2_object_store_read_timeout_seconds=1,
+    )
+    client = ObjectStoreClient(settings)
+
+    with pytest.raises(ObjectStoreError):
+        await client.put_bytes(role=ObjectRole.EVIDENCE, object_key="runs/1/probe.txt", data=b"x")
+    with pytest.raises(ObjectStoreError):
+        await client.get_bytes(role=ObjectRole.EVIDENCE, object_key="runs/1/probe.txt")
+    with pytest.raises(ObjectStoreError):
+        await client.delete_object(role=ObjectRole.EVIDENCE, object_key="runs/1/probe.txt")
+    with pytest.raises(ObjectStoreError):
+        await client.stat_object(role=ObjectRole.EVIDENCE, object_key="runs/1/probe.txt")
+
+    _, root_id = await _seed_dual_platform_multi_build_tree(async_db_factory)
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_503:
+            await create_freeze_package(
+                session, root_plan_run_id=root_id, object_store=client, username="qa",
+            )
+    assert exc_503.value.status_code == 503
+    assert exc_503.value.code == "delivery_object_store_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_r5_vendor_path_prefix_canonical_normalization_parity(async_db_factory):
+    """R5 回归：Python 与 Go 对 vendor_path_prefix 规范化口径一致，重复斜杠/点段入库后不触发 render-final-xls 400。"""
+    for raw in ("/home//jxtinno", "//home//jxtinno/", "/home/./jxtinno/", "/home/jxtinno/"):
+        assert validate_vendor_path_prefix(raw) == "/home/jxtinno"
+    for bad in ("", "/", "//", "/.", "relative/path", "/home/../etc", r"/home\jxtinno"):
+        with pytest.raises(DeliveryV2Error) as exc:
+            validate_vendor_path_prefix(bad)
+        assert exc.value.status_code == 400
+
+    fake_store = FakeObjectStore()
+    fake_nats = FakeNatsBus()
+    _, root_id = await _seed_dual_platform_multi_build_tree(async_db_factory)
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, object_store=fake_store, username="qa",
+        )
+        exp = await request_delivery_export(
+            session,
+            manifest["package_id"],
+            manifest_sha256=manifest["manifest_sha256"],
+            target_folder_name="Norm_Prefix_Run",
+            merge_strategy="create_new",
+            vendor_path_prefix="/home//jxtinno/",
+            object_store=fake_store,
+            nats_bus=fake_nats,
+        )
+        claim = await claim_delivery_export(
+            session, exp["export_id"], exporter_host_id="storage-831", object_store=fake_store,
+        )
+    assert exp["vendor_path_prefix"] == "/home/jxtinno"
+    assert claim["vendor_path_prefix"] == "/home/jxtinno"
+
+    render_slices = []
+    for sl in claim["slices"]:
+        rpaths = []
+        for rep in sl["representatives"]:
+            if sl["platform"] == "unisoc":
+                vp = f"/home/jxtinno/Norm_Prefix_Run/{sl['slice_dir_name']}/{rep['serial']}/{rep['entry']}/"
+            else:
+                vp = f"/home/jxtinno/Norm_Prefix_Run/{sl['slice_dir_name']}/{rep['serial']}/aee_exp/{rep['entry']}/{rep['entry']}.dbg.DEC/__exp_main.txt"
+            rpaths.append({"occurrence_key": rep["occurrence_key"], "vendor_path": vp})
+        render_slices.append({"slice_key": sl["slice_key"], "resolved_paths": rpaths})
+
+    async with async_db_factory() as session:
+        rendered = await render_delivery_export_final_xls(
+            session, exp["export_id"], attempt=1, exporter_host_id="storage-831",
+            slices=render_slices, object_store=fake_store,
+        )
+    assert len(rendered["slices"]) == 3

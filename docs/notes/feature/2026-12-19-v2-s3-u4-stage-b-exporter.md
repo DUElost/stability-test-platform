@@ -30,12 +30,12 @@ Related: [ADR-0076](../../adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel
 
 ## Verification
 
-- Go 零 CGo 构建与测试（`agent-go`）：`go vet ./...`、`go test -race -count=1 ./...`（含 `internal/exporter` 安全解压/SigV4 loopback/双平台多 Build 物理隔离/不覆盖/备份/嵌入式 NATS 重启续连全套单测）、`CGO_ENABLED=0 go build ./cmd/stp-exporter` 及生产依赖图零 `nats-server` 核验；
-- Python 保护 pytest（独立 testcontainers PostgreSQL）：`backend/tests/test_delivery_export_v2.py`、`backend/tests/test_delivery_v2.py`、`tests/test_excel_dependency_inventory.py`、`tests/test_lock_order_collection_total_order.py`；
-- 空库迁移门禁：`tools/dev/check_pr_migrate.py`（`h20261219a3u4` 线性衔接 `g20261218a3u3`，ORM 与 PG schema 零新增漂移）；
+- Go 零 CGo 构建与测试（`agent-go`）：`go vet ./...`、`go test -race -count=5 ./internal/exporter ./cmd/stp-exporter`、`go test -race -count=1 ./...`（涵盖 R1 `os.OpenRoot` + `unix.O_NOFOLLOW` + 中间 `..` 拒收、R2-A/B/C 传输层 `connection refused` NAK、瞬态 503/SIGTERM 禁抢先打 `FAILED`、`create_new` 同 `export_id` 验签回执幂等续传、N4 `ctx` 感知 `flock` 与多 `.dbg` 隔离、SigV4 loopback、双平台多 Build 物理隔离/不覆盖/备份、嵌入式 NATS 重启续连）、`CGO_ENABLED=0 go build ./cmd/stp-exporter` 及生产依赖图零 `nats-server`/`testing` 核验；
+- Python 保护 pytest（独立 testcontainers PostgreSQL）：`backend/tests/test_delivery_export_v2.py`（涵盖 R3 并发 TOCTOU 禁二次派发 + N2 已 `EXPORTED` 换参 409 + 回执身份与 `verified_path_count` 类型防 500 + N3 无损 503 claim、R4 真实闭口 TCP 端口 `ObjectStoreClient` 传输异常映射 503、R5 `vendor_path_prefix` 双端规范化一致）、`backend/tests/test_delivery_v2.py`、`backend/tests/test_object_store_v2.py`、`backend/tests/test_artifacts_v2_api.py`、`backend/tests/test_log_funnel_v2.py`、`tests/test_excel_dependency_inventory.py`、`tests/test_lock_order_collection_total_order.py`、`backend/tests/test_audit_action_retention_guard_3017.py`、`backend/tests/test_audit_resource_type_guard.py`；
+- 空库迁移门禁：`alembic upgrade head` + `backend.scripts.check_schema_sync`（`h20261219a3u4` 线性衔接 `g20261218a3u3`，ORM 与 PG schema 零新增漂移）；
 - 仓内静态/治理/OpenAPI 门禁：`ruff`、`compileall`、`import-linter`、`orphan-models`、`env-inventory`、`sync-db-ratchet`（77/77）、`gov-surface`、`transitions`、`proto-drift`、`inner-imports`、`god-files`、`alembic-immutability`、`invariant-diff`、`ip-leak`、`export_openapi --check --require-live --require-ts`（275 路径 / 559 Schemas）。
 
 ## Revisit
 
 - 竖切 3 收官单元 **V2-S3-U5** 将在 8.31 预演场以 2 台真机（MTK + UNISOC）串联运行 `V2-S3-U1..U4` 全链路（含 `stp-exporter` 在 8.31 本机直读 SeaweedFS 导出至 `/var/lib/stp-staging-export`），验收通过后再安排生产 15.4 窗口部署。
-- 后续若 15.4 需要面向大规模导出增加多实例高并发 `stp-exporter`，`claim_delivery_export` 的 `attempt` 围栏与局部唯一索引已支持多 worker 竞争消费。
+- 单机 `stp-exporter` 在瞬态 503 / SIGTERM 触发 `NakWithDelay` 后需在 1800s 租期内以同一 `exporter_host_id` 重试认领并推进 `attempt`，故 `claim_delivery_export` 保留同 `host` 重认领通道；`V2-S3-U5`/`V2-S4` 计划补齐针对 `PENDING`/`RUNNING` 耗尽 `MaxDeliver` 孤儿导出的管理员手动中止与超时收割逃生通道，以及未来启用 HTTPS S3 预签名时的 TLS SNI 与禁用跨主机重定向护栏。

@@ -25,6 +25,7 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import posixpath
 import re
 from typing import Any, Mapping, Optional, Sequence
 import uuid
@@ -181,15 +182,17 @@ def validate_vendor_path_prefix(prefix: Optional[str]) -> str:
         or not cleaned.startswith("/")
         or "\\" in cleaned
         or _CONTROL_CHAR_RE.search(cleaned)
-        or ".." in Path(cleaned).parts
+        or ".." in cleaned.split("/")
     ):
         raise DeliveryV2Error(
             400,
             "delivery_invalid_vendor_prefix",
             "vendor_path_prefix must be a normalized absolute POSIX path",
         )
-    normalized = cleaned.rstrip("/")
-    if not normalized:
+    # 折叠连续斜杠并做 posixpath.normpath，与 Go 侧 path.Clean 保持 100% 一致
+    collapsed = re.sub(r"/+", "/", cleaned)
+    normalized = posixpath.normpath(collapsed).rstrip("/")
+    if not normalized or not normalized.startswith("/"):
         raise DeliveryV2Error(
             400,
             "delivery_invalid_vendor_prefix",
@@ -381,6 +384,52 @@ def _validate_manifest_exportable(manifest: Mapping[str, Any]) -> list[dict[str,
 # ── B 段导出发起、查询、认领、终稿渲染与回执收敛 ──────────────────────────────
 
 
+async def _resolve_exported_package_request(
+    session: AsyncSession,
+    *,
+    pkg_id: str,
+    target_folder_name: str,
+    merge_strategy: str,
+    vendor_path_prefix: str,
+) -> dict[str, Any]:
+    """已 EXPORTED 冻结包的幂等分流：目标目录/策略/前缀完全一致才幂等返回，否则明确 409。"""
+    existing_done = (
+        await session.execute(
+            select(V2DeliveryExport)
+            .where(
+                V2DeliveryExport.package_id == pkg_id,
+                V2DeliveryExport.status == EXPORT_STATUS_SUCCEEDED,
+            )
+            .order_by(V2DeliveryExport.completed_at.desc(), V2DeliveryExport.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing_done is None:
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pkg_id} is already EXPORTED",
+        )
+    summary = _export_summary(existing_done)
+    existing_prefix = validate_vendor_path_prefix(existing_done.vendor_path_prefix)
+    if (
+        str(existing_done.target_folder_name) == target_folder_name
+        and str(existing_done.merge_strategy) == merge_strategy
+        and existing_prefix == vendor_path_prefix
+    ):
+        return summary
+    raise DeliveryV2Error(
+        409,
+        "delivery_package_already_exported",
+        (
+            f"delivery package {pkg_id} is already EXPORTED to "
+            f"target_folder_name={existing_done.target_folder_name!r} "
+            f"with merge_strategy={existing_done.merge_strategy!r}"
+        ),
+        payload={"existing_export": summary},
+    )
+
+
 async def request_delivery_export(
     session: AsyncSession,
     package_id: str,
@@ -453,32 +502,56 @@ async def request_delivery_export(
             "recomputed manifest_sha256 does not match requested digest",
         )
 
-    # 已 EXPORTED 且 sha 匹配 → 幂等返回最近一次 SUCCEEDED 导出回执
+    # 已 EXPORTED 快速路径：参数一致才幂等返回，否则明确 409
     if pkg_status == PACKAGE_STATUS_EXPORTED:
-        existing_done = (
-            await session.execute(
-                select(V2DeliveryExport)
-                .where(
-                    V2DeliveryExport.package_id == pkg_id,
-                    V2DeliveryExport.status == EXPORT_STATUS_SUCCEEDED,
-                )
-                .order_by(V2DeliveryExport.completed_at.desc(), V2DeliveryExport.id.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if existing_done is not None:
-            return _export_summary(existing_done)
-        raise DeliveryV2Error(
-            409,
-            "delivery_package_already_exported",
-            f"delivery package {pkg_id} is already EXPORTED",
+        return await _resolve_exported_package_request(
+            session,
+            pkg_id=pkg_id,
+            target_folder_name=clean_folder,
+            merge_strategy=clean_strategy,
+            vendor_path_prefix=clean_prefix,
         )
 
     _validate_manifest_exportable(manifest)
 
-    # 确保 NATS 与对象存储均已就绪再入库，尽量前置 fail-fast
+    # 确保 NATS 与对象存储均已就绪再持锁入库，尽量前置 fail-fast
     _require_object_store_client(object_store)
     bus = _require_nats_bus(nats_bus)
+
+    # 固定锁序（先 V2DeliveryPackage 后 V2DeliveryExport），消除读 manifest 后与并发 complete 之间的 TOCTOU 窗口
+    pkg_locked = (
+        await session.execute(
+            select(V2DeliveryPackage)
+            .where(V2DeliveryPackage.package_id == pkg_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pkg_locked is None:
+        await session.rollback()
+        raise DeliveryV2Error(
+            404, "delivery_package_not_found", f"delivery package not found: {pkg_id}",
+        )
+    if pkg_locked.manifest_sha256.strip().lower() != want_sha:
+        expected_sha = str(pkg_locked.manifest_sha256)
+        await session.rollback()
+        raise DeliveryV2Error(
+            409,
+            "delivery_manifest_sha256_mismatch",
+            "request manifest_sha256 does not match frozen package manifest_sha256",
+            payload={"expected": expected_sha, "actual": want_sha},
+        )
+    if pkg_locked.status == PACKAGE_STATUS_EXPORTED:
+        try:
+            return await _resolve_exported_package_request(
+                session,
+                pkg_id=pkg_id,
+                target_folder_name=clean_folder,
+                merge_strategy=clean_strategy,
+                vendor_path_prefix=clean_prefix,
+            )
+        finally:
+            if session.in_transaction():
+                await session.rollback()
 
     active = (
         await session.execute(
@@ -487,15 +560,19 @@ async def request_delivery_export(
                 V2DeliveryExport.package_id == pkg_id,
                 V2DeliveryExport.status.in_((EXPORT_STATUS_PENDING, EXPORT_STATUS_RUNNING)),
             )
+            .with_for_update()
             .limit(1)
         )
     ).scalar_one_or_none()
     if active is not None:
+        active_export_id = str(active.export_id)
+        active_status = str(active.status)
+        await session.rollback()
         raise DeliveryV2Error(
             409,
             "delivery_export_in_progress",
-            f"an active Stage B export already exists for package {pkg_id}: {active.export_id}",
-            payload={"export_id": active.export_id, "status": active.status},
+            f"an active Stage B export already exists for package {pkg_id}: {active_export_id}",
+            payload={"export_id": active_export_id, "status": active_status},
         )
 
     ts_compact = _as_utc(ts).strftime("%Y%m%d_%H%M%S")  # type: ignore[union-attr]
@@ -648,85 +725,80 @@ async def claim_delivery_export(
     settings = get_delivery_v2_export_settings()
     claim_ttl = timedelta(seconds=int(settings.stp_v2_delivery_export_claim_ttl_seconds))
 
-    row = (
+    # 阶段 1（无锁只读预检）：在加载 manifest 与签发预签名 URL 前尽早拦截终态/他机持租，且不在对象存储不可达时误烧 attempt
+    pre_row = (
         await session.execute(
-            select(V2DeliveryExport)
-            .where(V2DeliveryExport.export_id == clean_id)
-            .with_for_update()
+            select(V2DeliveryExport).where(V2DeliveryExport.export_id == clean_id)
         )
     ).scalar_one_or_none()
-    if row is None:
+    if pre_row is None:
         raise DeliveryV2Error(
             404, "delivery_export_not_found", f"delivery export not found: {clean_id}",
         )
-    if row.status == EXPORT_STATUS_SUCCEEDED:
+    if pre_row.status == EXPORT_STATUS_SUCCEEDED:
         return {
             "already_succeeded": True,
-            "export_id": row.export_id,
-            "package_id": row.package_id,
-            "root_plan_run_id": int(row.root_plan_run_id),
-            "manifest_sha256": row.manifest_sha256,
-            "target_folder_name": row.target_folder_name,
-            "merge_strategy": row.merge_strategy,
-            "vendor_path_prefix": row.vendor_path_prefix,
-            "attempt": int(row.attempt or 0),
-            "claim_expires_at": _iso(row.claim_expires_at),
+            "export_id": pre_row.export_id,
+            "package_id": pre_row.package_id,
+            "root_plan_run_id": int(pre_row.root_plan_run_id),
+            "manifest_sha256": pre_row.manifest_sha256,
+            "target_folder_name": pre_row.target_folder_name,
+            "merge_strategy": pre_row.merge_strategy,
+            "vendor_path_prefix": validate_vendor_path_prefix(pre_row.vendor_path_prefix),
+            "attempt": int(pre_row.attempt or 0),
+            "claim_expires_at": _iso(pre_row.claim_expires_at),
             "slices": [],
         }
-    if row.status == EXPORT_STATUS_FAILED:
+    if pre_row.status == EXPORT_STATUS_FAILED:
         raise DeliveryV2Error(
             409,
             "delivery_export_terminal",
             f"delivery export {clean_id} is already FAILED and cannot be claimed",
         )
-    if row.status == EXPORT_STATUS_RUNNING:
-        exp = _as_utc(row.claim_expires_at)
-        if exp is not None and exp > ts and str(row.exporter_host_id or "") != host:
+    if pre_row.status == EXPORT_STATUS_RUNNING:
+        pre_exp = _as_utc(pre_row.claim_expires_at)
+        if pre_exp is not None and pre_exp > ts and str(pre_row.exporter_host_id or "") != host:
             raise DeliveryV2Error(
                 409,
                 "delivery_export_claimed_by_other",
-                f"delivery export {clean_id} is actively claimed by {row.exporter_host_id!r}",
+                f"delivery export {clean_id} is actively claimed by {pre_row.exporter_host_id!r}",
             )
 
-    pkg = (
+    pre_pkg = (
         await session.execute(
-            select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == row.package_id)
+            select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == pre_row.package_id)
         )
     ).scalar_one_or_none()
-    if pkg is None:
+    if pre_pkg is None:
         raise DeliveryV2Error(
-            404, "delivery_package_not_found", f"delivery package not found: {row.package_id}",
+            404, "delivery_package_not_found", f"delivery package not found: {pre_row.package_id}",
+        )
+    if pre_pkg.status == PACKAGE_STATUS_EXPORTED:
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pre_pkg.package_id} is already EXPORTED",
         )
 
-    row.status = EXPORT_STATUS_RUNNING
-    row.attempt = int(row.attempt or 0) + 1
-    row.exporter_host_id = host
-    if row.started_at is None:
-        row.started_at = ts
-    row.claim_expires_at = ts + claim_ttl
-    row.updated_at = ts
-    claimed_attempt = int(row.attempt)
-    claim_expires_at = row.claim_expires_at
-    pkg_id = str(pkg.package_id)
-    root_id = int(pkg.root_plan_run_id)
-    pkg_sha = str(pkg.manifest_sha256)
-    pkg_backend = str(pkg.storage_backend or "local")
-    target_folder = str(row.target_folder_name)
-    merge_strategy = str(row.merge_strategy)
-    vendor_prefix = str(row.vendor_path_prefix)
-    await session.commit()
+    pkg_id = str(pre_pkg.package_id)
+    root_id = int(pre_pkg.root_plan_run_id)
+    pkg_sha = str(pre_pkg.manifest_sha256)
+    pkg_backend = str(pre_pkg.storage_backend or "local")
+    if session.in_transaction():
+        await session.rollback()
 
+    # 阶段 2（无 DB 锁外置 I/O）：先拉取并核验 manifest 与签发离线预签名 GET，失败时不推进 attempt 也不占用 1800s 租约
     class _Ref:
         package_id = pkg_id
         root_plan_run_id = root_id
         manifest_sha256 = pkg_sha
         storage_backend = pkg_backend
 
+    store = _require_object_store_client(object_store)
     manifest = await load_frozen_package_manifest(
         _Ref(), storage_root=storage_root, object_store=object_store,
     )
     validated_slices = _validate_manifest_exportable(manifest)
-    store = _require_object_store_client(object_store)
     presign_ttl = int(settings.stp_v2_delivery_export_presign_ttl_seconds)
 
     claim_slices: list[dict[str, Any]] = []
@@ -763,6 +835,86 @@ async def claim_delivery_export(
             "issue_count": len(sl["issues"]),
             "representatives": rep_items,
         })
+
+    # 阶段 3（短事务固定锁序：先 V2DeliveryPackage 再 V2DeliveryExport）：二次核验状态后原子递增 attempt 并续租
+    pkg = (
+        await session.execute(
+            select(V2DeliveryPackage)
+            .where(V2DeliveryPackage.package_id == pkg_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pkg is None:
+        await session.rollback()
+        raise DeliveryV2Error(
+            404, "delivery_package_not_found", f"delivery package not found: {pkg_id}",
+        )
+    row = (
+        await session.execute(
+            select(V2DeliveryExport)
+            .where(V2DeliveryExport.export_id == clean_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        await session.rollback()
+        raise DeliveryV2Error(
+            404, "delivery_export_not_found", f"delivery export not found: {clean_id}",
+        )
+    if row.status == EXPORT_STATUS_SUCCEEDED:
+        summary_out = {
+            "already_succeeded": True,
+            "export_id": row.export_id,
+            "package_id": row.package_id,
+            "root_plan_run_id": int(row.root_plan_run_id),
+            "manifest_sha256": row.manifest_sha256,
+            "target_folder_name": row.target_folder_name,
+            "merge_strategy": row.merge_strategy,
+            "vendor_path_prefix": validate_vendor_path_prefix(row.vendor_path_prefix),
+            "attempt": int(row.attempt or 0),
+            "claim_expires_at": _iso(row.claim_expires_at),
+            "slices": [],
+        }
+        await session.rollback()
+        return summary_out
+    if row.status == EXPORT_STATUS_FAILED:
+        await session.rollback()
+        raise DeliveryV2Error(
+            409,
+            "delivery_export_terminal",
+            f"delivery export {clean_id} is already FAILED and cannot be claimed",
+        )
+    if pkg.status == PACKAGE_STATUS_EXPORTED:
+        await session.rollback()
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pkg_id} is already EXPORTED",
+        )
+    if row.status == EXPORT_STATUS_RUNNING:
+        exp = _as_utc(row.claim_expires_at)
+        holder = str(row.exporter_host_id or "")
+        if exp is not None and exp > ts and holder != host:
+            await session.rollback()
+            raise DeliveryV2Error(
+                409,
+                "delivery_export_claimed_by_other",
+                f"delivery export {clean_id} is actively claimed by {holder!r}",
+            )
+
+    row.status = EXPORT_STATUS_RUNNING
+    row.attempt = int(row.attempt or 0) + 1
+    row.exporter_host_id = host
+    if row.started_at is None:
+        row.started_at = ts
+    row.claim_expires_at = ts + claim_ttl
+    row.updated_at = ts
+    claimed_attempt = int(row.attempt)
+    claim_expires_at = row.claim_expires_at
+    target_folder = str(row.target_folder_name)
+    merge_strategy = str(row.merge_strategy)
+    vendor_prefix = validate_vendor_path_prefix(row.vendor_path_prefix)
+    await session.commit()
 
     return {
         "already_succeeded": False,
@@ -878,6 +1030,12 @@ async def render_delivery_export_final_xls(
         raise DeliveryV2Error(
             404, "delivery_package_not_found", f"delivery package not found: {row.package_id}",
         )
+    if pkg.status == PACKAGE_STATUS_EXPORTED:
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pkg.package_id} is already EXPORTED",
+        )
 
     # 续租后立即释放 DB 事务再做 xlwt 渲染
     row.claim_expires_at = ts + claim_ttl
@@ -887,7 +1045,7 @@ async def render_delivery_export_final_xls(
     pkg_sha = str(pkg.manifest_sha256)
     pkg_backend = str(pkg.storage_backend or "local")
     target_folder = str(row.target_folder_name)
-    vendor_prefix = str(row.vendor_path_prefix)
+    vendor_prefix = validate_vendor_path_prefix(row.vendor_path_prefix)
     await session.commit()
 
     class _Ref:
@@ -1070,6 +1228,12 @@ async def complete_delivery_export(
             "delivery_export_terminal",
             f"delivery export {clean_id} already settled as {row.status}",
         )
+    if pkg.status == PACKAGE_STATUS_EXPORTED:
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pkg.package_id} is already EXPORTED by another export",
+        )
 
     want_sha = str(manifest_sha256 or "").strip().lower()
     if want_sha != row.manifest_sha256.strip().lower() or want_sha != pkg.manifest_sha256.strip().lower():
@@ -1104,7 +1268,7 @@ async def complete_delivery_export(
         await session.commit()
         return _export_summary(row)
 
-    # SUCCEEDED：严格校验回执覆盖全部切片且产物摘要齐全
+    # SUCCEEDED：严格校验回执身份与全部切片产物摘要，防止错配/复用回执与非法类型引发 500
     if not isinstance(receipt, Mapping):
         raise DeliveryV2Error(
             400, "delivery_export_receipt_required", "receipt payload is required for SUCCEEDED",
@@ -1113,11 +1277,33 @@ async def complete_delivery_export(
         raise DeliveryV2Error(
             400, "delivery_export_receipt_invalid", "invalid export receipt schema",
         )
+    if str(receipt.get("export_id") or "").strip() != clean_id:
+        raise DeliveryV2Error(
+            400, "delivery_export_receipt_invalid", "receipt export_id mismatch",
+        )
+    if str(receipt.get("package_id") or "").strip() != str(pkg.package_id):
+        raise DeliveryV2Error(
+            400, "delivery_export_receipt_invalid", "receipt package_id mismatch",
+        )
+    if str(receipt.get("target_folder_name") or "").strip() != str(row.target_folder_name):
+        raise DeliveryV2Error(
+            400, "delivery_export_receipt_invalid", "receipt target_folder_name mismatch",
+        )
+    raw_receipt_strategy = receipt.get("merge_strategy")
+    if raw_receipt_strategy not in (None, "") and str(raw_receipt_strategy).strip() != str(row.merge_strategy):
+        raise DeliveryV2Error(
+            400, "delivery_export_receipt_invalid", "receipt merge_strategy mismatch",
+        )
     if str(receipt.get("manifest_sha256") or "").strip().lower() != want_sha:
         raise DeliveryV2Error(
             400, "delivery_export_receipt_invalid", "receipt manifest_sha256 mismatch",
         )
-    receipt_slices = list(receipt.get("slices") or [])
+    raw_receipt_slices = receipt.get("slices")
+    if not isinstance(raw_receipt_slices, list):
+        raise DeliveryV2Error(
+            400, "delivery_export_receipt_invalid", "receipt slices must be a list",
+        )
+    receipt_slices = raw_receipt_slices
     expected_slices = {
         str(s.get("slice_key") or ""): int(s.get("issue_count") or 0)
         for s in (pkg.slices_json or [])
@@ -1132,7 +1318,21 @@ async def complete_delivery_export(
         sk = str(rs.get("slice_key") or "").strip()
         xls_sha = str(rs.get("final_xls_sha256") or "").strip().lower()
         xls_name = str(rs.get("final_xls_filename") or "").strip()
-        verified_count = int(rs.get("verified_path_count") or 0)
+        raw_verified = rs.get("verified_path_count")
+        if isinstance(raw_verified, bool) or raw_verified is None:
+            raise DeliveryV2Error(
+                400,
+                "delivery_export_receipt_invalid",
+                f"invalid verified_path_count in receipt slice {sk!r}",
+            )
+        try:
+            verified_count = int(raw_verified)
+        except (TypeError, ValueError) as exc:
+            raise DeliveryV2Error(
+                400,
+                "delivery_export_receipt_invalid",
+                f"non-integer verified_path_count in receipt slice {sk!r}",
+            ) from exc
         if not sk or sk in seen_receipt_slices or not xls_name or not _SHA256_HEX_RE.match(xls_sha):
             raise DeliveryV2Error(
                 400,
