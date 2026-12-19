@@ -24,7 +24,7 @@ Related: [ADR-0077](../../adr/ADR-0077-v2-root-tree-finalization-and-jira-delive
    - 投影仍有任何缺口、执行未 SETTLED 或日志收敛态非 CONVERGED 时，无显式 confirm_known_gaps=true 一律 409 delivery_freeze_requires_gap_confirmation 硬拒绝（根治 #4395）；
    - 显式确认后允许冻结，但缺口清单原样写入不可变 manifest.json 的 gaps 字段与复核工作簿「概览」封面（逐条 code/scope/detail + 附加字段 JSON，根治 #3316）；
    - 空事实树（0 条 v2_log_occurrence）拒绝冻结 422 delivery_no_occurrences，不产出空表；
-   - 一致性快照与事务拆分：门禁与冻结切片共享同一份一次加载的只读事实快照（含全部 v2_log_occurrence 视图），避免 READ COMMITTED 下两次独立查询之间并发提交新发生击穿强门禁；读快照完成后立即结束数据库事务，xlwt 渲染与原子落盘在 asyncio.to_thread 工作线程执行，最后用短事务写 v2_delivery_package 与审计，不持 PG 连接跨磁盘 I/O。
+   - 一致性快照与事务拆分：投影与冻结均在 PostgreSQL REPEATABLE READ READ ONLY 单一 MVCC 快照内一次加载全量事实（覆盖 PlanRun / JobInstance / PlanRunHost / V2JobStreamState / V2LogOccurrence / V2DeliveryPackage），彻底杜绝 READ COMMITTED 下跨表撕裂读击穿强门禁；读快照结束后立即结束数据库事务，xlwt 渲染、原子落盘及详情/下载路径的 manifest/artifact 流式 O_NOFOLLOW sha256 校验均在 asyncio.to_thread 工作线程执行，最后用短事务写 v2_delivery_package 与审计，不持 PG 连接跨磁盘 I/O。
 4. **双平台统一 A 段冻结预览（直接读 PG 实时去重事实）**：
    - 按 (platform, build_version) 拆分交付切片，不跨 Build 混并统计；Count 为组内 occurrence_key 幂等发生行数，DeviceCount 为组内 distinct device_serial，跨主/子 PlanRun 直接聚合而非逐 Run 相加；
    - 缺失/空 build_version 显式登记 build_version_missing 缺口且保持空分隔，不伪造 unknown（根治 #4417）；
@@ -46,7 +46,7 @@ Related: [ADR-0077](../../adr/ADR-0077-v2-root-tree-finalization-and-jira-delive
 
 ## Verification
 
-- cgroup 内存保护 pytest（独立 testcontainers PostgreSQL）：backend/tests/test_delivery_v2.py 16 passed —— 覆盖三维状态机（RUNNING/COLLECTING、FINISHING、SETTLED/CONVERGED/READY、CONVERGING 水位落后、CONVERGED_WITH_GAPS、EXPORTED）、强门禁 409 与确认后缺口原样落 manifest/封面、双平台 x Build 切片（mtk V150/V151、unisoc、缺失 build）与跨 Run Count/DeviceCount 去重、15 列预览表与 PENDING_EXPORT 占位、多页签复核工作簿与 BIFF8 续页、manifest/artifact 篡改与缺 sha fail-closed、单 plan_run_id 兼容与 21 节点树不再受 20 限制、空事实树 422；第 1 轮独立复核回归 R1–R5（detach 隔离、单快照并发一致性、活跃作业健康盲态、平台大小写归并、计数超限/None 缺口）与 N1–N4（续页、V1 列表静默跳过、OTHER 后缀、坏钟基线回退、HTTP 5 端点含 401/404/409/422/400/200）；
+- cgroup 内存保护 pytest（独立 testcontainers PostgreSQL）：backend/tests/test_delivery_v2.py 17 passed —— 覆盖三维状态机（RUNNING/COLLECTING、FINISHING、SETTLED/CONVERGED/READY、CONVERGING 水位落后、CONVERGED_WITH_GAPS、EXPORTED）、强门禁 409 与确认后缺口原样落 manifest/封面、双平台 x Build 切片（mtk V150/V151、unisoc、缺失 build）与跨 Run Count/DeviceCount 去重、15 列预览表与 PENDING_EXPORT 占位、多页签复核工作簿与 BIFF8 续页、manifest/artifact 篡改与缺 sha fail-closed、单 plan_run_id 兼容与 21 节点树不再受 20 限制、空事实树 422；第 1 轮独立复核回归 R1–R5（detach 隔离、单快照并发一致性、REPEATABLE READ 跨表防撕裂读、活跃作业健康盲态、平台大小写归并、计数超限/None 缺口）与 N1–N4（续页、V1 列表静默跳过、非阻塞下载校验、OTHER 后缀、坏钟基线回退、HTTP 5 端点含 401/404/409/422/400/200）；
 - scripts/run_gates.py check:quick（19 gates）全绿：ruff、layering、orphan-models、gov-surface、god-files、inner-imports、sync-db-ratchet（77/77 零新增回流）、openapi-drift（live backend + ts codegen 零漂移）等；
 - tools/dev/check_pr_migrate.py：空库 alembic upgrade head + ORM schema 比对（基线 5 / 新增 0）+ seed 身份对拍通过（postgres:16 一次性容器）；
 - 独立复核状态：Draft PR 待独立复核（遵守 ADR-0058 待复核单元保持 Draft，未手动合并/操作 auto-merge）。

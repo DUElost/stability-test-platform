@@ -1002,6 +1002,113 @@ async def test_r2_freeze_snapshot_is_consistent_under_concurrent_insert(
 
 
 @pytest.mark.asyncio
+async def test_r2_cross_table_repeatable_read_blocks_mid_snapshot_torn_read(
+    async_db_factory, tmp_path,
+):
+    """并发事务在 SELECT V2JobStreamState 与 SELECT V2LogOccurrence 之间提交时，
+    PostgreSQL REPEATABLE READ READ ONLY 快照必须钉住跨表一致性，杜绝读到旧
+    V2JobStreamState(received=1/OK) + 新 V2LogOccurrence(2 条) 导致的门禁穿透。
+    """
+    plan_id, root_id, job_id = await _seed_clean_single_job_tree(async_db_factory)
+    injected = {"done": False}
+
+    async with async_db_factory() as session:
+        original_execute = session.execute
+
+        async def _intercept_execute(statement, *args, **kwargs):
+            res = await original_execute(statement, *args, **kwargs)
+            sql_text = str(statement)
+            if not injected["done"] and "v2_job_stream_state" in sql_text:
+                injected["done"] = True
+                async with async_db_factory() as other:
+                    st = (
+                        await other.execute(
+                            select(V2JobStreamState).where(
+                                V2JobStreamState.job_id == job_id
+                            )
+                        )
+                    ).scalar_one()
+                    occ = (
+                        await other.execute(
+                            select(V2LogOccurrence).where(
+                                V2LogOccurrence.job_id == job_id
+                            )
+                        )
+                    ).scalar_one()
+                    # 同签名、合法 build 的第 2 条非代表发生 + 流计数超限与健康降级；
+                    # 若未开启 REPEATABLE READ，随后的 SELECT V2LogOccurrence 会读到 2 条
+                    # 但沿用旧 V2JobStreamState（received=1 == expected=1, OK），击穿 409 门禁。
+                    st.received_occurrence_count = 2
+                    st.max_received_seq = 2
+                    st.collector_health_status = "PERMISSION_DENIED"
+                    st.health_alert_active = True
+                    now = datetime.now(timezone.utc)
+                    occ_key2 = f"occ-torn-{uuid.uuid4().hex[:16]}"
+                    issue_occ2 = IssueOccurrence(
+                        signature_id=int(occ.issue_signature_id),
+                        occurrence_key=occ_key2,
+                        serial=str(occ.device_serial),
+                        build_version=str(occ.build_version),
+                        risk_level="A",
+                        observed_at=now,
+                        first_seen_source="local",
+                        first_seen_plan_run_id=int(occ.plan_run_id),
+                    )
+                    other.add(issue_occ2)
+                    await other.flush()
+                    other.add(V2LogOccurrence(
+                        occurrence_key=occ_key2,
+                        plan_run_id=int(occ.plan_run_id),
+                        root_plan_run_id=int(occ.root_plan_run_id),
+                        job_id=int(occ.job_id),
+                        host_id=str(occ.host_id),
+                        device_serial=str(occ.device_serial),
+                        platform=str(occ.platform),
+                        build_version=str(occ.build_version),
+                        build_version_missing=False,
+                        issue_signature_id=int(occ.issue_signature_id),
+                        issue_occurrence_id=int(issue_occ2.id),
+                        issue_signature=str(occ.issue_signature),
+                        event_subtype=str(occ.event_subtype),
+                        process_name=str(occ.process_name),
+                        risk_level="A",
+                        event_dir_name="JE.TORN",
+                        summary_excerpt="mid-snapshot concurrent occurrence",
+                        occurred_at=now,
+                        collector_health="OK",
+                        execution_epoch=1,
+                        lease_fencing_token=1,
+                        stream_seq=2,
+                        is_representative=False,
+                        upload_state="NONE",
+                        zstd_verified=False,
+                    ))
+                    await other.commit()
+            return res
+
+        session.execute = _intercept_execute  # type: ignore[method-assign]
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+
+    assert injected["done"] is True
+    # T1 单一 MVCC 快照自洽：未撕裂读到 T2 的第 2 条发生
+    assert manifest["gaps"] == []
+    assert manifest["log_convergence_state"] == LOG_STATE_CONVERGED
+    assert manifest["slices"][0]["occurrence_count"] == 1
+    assert manifest["slices"][0]["issues"][0]["count"] == 1
+
+    # 冻结后的下一次投影（T2）完整可见新提交的 2 条发生与两项缺口
+    async with async_db_factory() as session:
+        proj_after = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert proj_after["log_convergence"]["occurrence_count"] == 2
+    assert proj_after["log_convergence_state"] == LOG_STATE_CONVERGED_WITH_GAPS
+    gap_codes = {g["code"] for g in proj_after["gaps"]}
+    assert "stream_count_mismatch" in gap_codes
+    assert "collector_health_unresolved" in gap_codes
+
+
+@pytest.mark.asyncio
 async def test_r3_active_job_collector_health_blindness_reported_and_persisted(
     async_db_factory, tmp_path,
 ):
@@ -1041,6 +1148,7 @@ async def test_r3_active_job_collector_health_blindness_reported_and_persisted(
     async with async_db_factory() as session:
         proj = await build_root_tree_projection(session, plan_run_id=root_id)
     assert proj["log_convergence_state"] == LOG_STATE_COLLECTING
+    assert proj["log_convergence"]["jobs_with_stream_state"] == 2
     health_gaps = [
         g for g in proj["gaps"] if g["code"] == "collector_health_unresolved"
     ]
@@ -1347,13 +1455,13 @@ async def test_http_delivery_v2_routes_end_to_end(async_db_factory, tmp_path, mo
         )
         assert r_422.status_code == 422
 
-        # 409：未确认缺口拒绝（空树事实 → 先测 422；再构造非收敛树测 409）
-        r_empty = await client.post(
+        # 200：干净已收敛树正常冻结
+        r_freeze = await client.post(
             "/api/v2/delivery/freeze-packages",
             json={"root_plan_run_id": root_id, "confirm_known_gaps": False},
         )
-        assert r_empty.status_code == 200
-        pkg = r_empty.json()["data"]
+        assert r_freeze.status_code == 200
+        pkg = r_freeze.json()["data"]
         package_id = pkg["package_id"]
         slice_key = pkg["slices"][0]["slice_key"]
 

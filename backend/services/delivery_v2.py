@@ -12,9 +12,10 @@
   plan_run_id 自动解析所属根树），取消手工 plan_run_ids <= 20 限制（#4299）；
   直接读取 PostgreSQL 实时去重事实表 v2_log_occurrence 与长期事实表，按
   平台 x software build_version 拆分交付切片，不跨 Build 混并统计；
-- 一致性快照：投影门禁与冻结切片共享同一份一次加载的只读事实快照，避免
-  READ COMMITTED 下两次查询之间并发提交击穿强门禁；读快照结束后释放数据库事务，
-  渲染与落盘在后台线程完成，再用短事务写入 v2_delivery_package 与审计；
+- 一致性快照：投影与冻结均在 PostgreSQL REPEATABLE READ READ ONLY 单一 MVCC
+  快照内一次加载全量事实，消除跨表撕裂读击穿强门禁的窗口；读快照结束后立即释放
+  数据库事务，渲染、manifest 核验与流式 sha256 校验均在工作线程完成，再用短事务
+  写入 v2_delivery_package 与审计；
 - A 段冻结预览包恒标 PENDING_EXPORT，落盘受控目录 _meta/handoff/<package_id>/：
   不可变 manifest.json（含 manifest_sha256）、标准 15 列预览 .xls（Path 列写显式
   PENDING_EXPORT:// 占位）与多页签人工复核工作簿；
@@ -41,7 +42,7 @@ import tempfile
 from typing import Any, Mapping, Optional, Sequence
 import uuid
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import xlwt
 
@@ -400,6 +401,30 @@ def _snapshot_occurrence(row: V2LogOccurrence) -> _OccurrenceView:
 # ── 根任务树解析 ──────────────────────────────────────────────────────────────
 
 
+def _is_postgresql_session(session: AsyncSession) -> bool:
+    bind = getattr(session, "bind", None)
+    if bind is None:
+        sync_session = getattr(session, "sync_session", None)
+        bind = getattr(sync_session, "bind", None)
+    dialect = getattr(bind, "dialect", None)
+    return getattr(dialect, "name", "") == "postgresql"
+
+
+async def _begin_repeatable_read_ro(session: AsyncSession) -> bool:
+    """在空闲 PostgreSQL 会话上开启 REPEATABLE READ READ ONLY 只读快照事务。
+
+    保证跨越 PlanRun / JobInstance / PlanRunHost / V2JobStreamState /
+    V2LogOccurrence / V2DeliveryPackage 的多条查询共享同一 PostgreSQL MVCC
+    快照，消除 READ COMMITTED 下跨表撕裂读击穿强门禁的窗口（R2）。
+    """
+    if session.in_transaction() or not _is_postgresql_session(session):
+        return False
+    await session.execute(
+        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    )
+    return True
+
+
 async def _load_root_and_tree(
     session: AsyncSession,
     *,
@@ -625,6 +650,7 @@ def _collect_projection_from_snapshot(
                 "device_ids": set(),
                 "signature_ids": set(),
                 "build_missing": False,
+                "build_missing_count": 0,
             },
         )
         sl["occurrence_count"] += 1
@@ -633,6 +659,7 @@ def _collect_projection_from_snapshot(
         sl["signature_ids"].add(int(occ.issue_signature_id))
         if missing_build:
             sl["build_missing"] = True
+            sl["build_missing_count"] += 1
 
     # ── 执行态与执行缺口 ───────────────────────────────────────────────────────
     execution_gaps: list[dict[str, Any]] = []
@@ -794,6 +821,7 @@ def _collect_projection_from_snapshot(
         st = snapshot.states_by_job.get(job.job_id)
         if st is None:
             continue
+        jobs_with_stream_state += 1
         health_status = st.collector_health_status.strip().upper()
         alert_active = bool(st.health_alert_active)
         if alert_active or health_status not in _HEALTHY_ACTIVE_STATUSES:
@@ -849,15 +877,16 @@ def _collect_projection_from_snapshot(
         occ_count = int(sl["occurrence_count"])
         total_occurrences += occ_count
         missing_flag = bool(sl["build_missing"])
+        missing_count = int(sl["build_missing_count"])
         if missing_flag:
-            build_missing_occurrences += occ_count
+            build_missing_occurrences += missing_count
             log_gaps.append(_gap(
                 "build_version_missing",
                 f"slice:{platform_norm}:{build or '<missing>'}",
-                f"{occ_count} occurrence(s) lack a validated build_version",
+                f"{missing_count} occurrence(s) lack a validated build_version",
                 platform=platform_norm,
                 build_version="",
-                occurrence_count=occ_count,
+                occurrence_count=missing_count,
             ))
         if platform_norm not in _SUPPORTED_DELIVERY_PLATFORMS:
             log_gaps.append(_gap(
@@ -956,17 +985,6 @@ def _collect_projection_from_snapshot(
     }
 
 
-async def _collect_projection(
-    session: AsyncSession,
-    root: PlanRun,
-    runs: Sequence[PlanRun],
-    *,
-    now: datetime,
-) -> dict[str, Any]:
-    snapshot = await _load_projection_snapshot(session, root, runs)
-    return _collect_projection_from_snapshot(snapshot, now=now)
-
-
 async def build_root_tree_projection(
     session: AsyncSession,
     *,
@@ -975,10 +993,16 @@ async def build_root_tree_projection(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """只读构建 root_plan_run_id 根任务树三维结束投影（零写副作用）。"""
-    root, runs = await _load_root_and_tree(
-        session, root_plan_run_id=root_plan_run_id, plan_run_id=plan_run_id,
-    )
-    return await _collect_projection(session, root, runs, now=now or _utcnow())
+    opened_ro = await _begin_repeatable_read_ro(session)
+    try:
+        root, runs = await _load_root_and_tree(
+            session, root_plan_run_id=root_plan_run_id, plan_run_id=plan_run_id,
+        )
+        snapshot = await _load_projection_snapshot(session, root, runs)
+    finally:
+        if opened_ro and session.in_transaction():
+            await session.rollback()
+    return _collect_projection_from_snapshot(snapshot, now=now or _utcnow())
 
 
 # ── 受控存储根与安全文件读写 ──────────────────────────────────────────────────
@@ -1344,6 +1368,13 @@ def _render_review_workbook_xls(
         ws1.write(cursor, c_idx, _xls_cell(h))
     cursor += 1
     for gap in projection.get("gaps") or []:
+        if cursor >= _XLWT_MAX_DATA_ROWS:
+            ws1.write(
+                cursor,
+                0,
+                _xls_cell("...(缺口条目超过 BIFF8 单表行上限，完整清单以 manifest.json 为准)"),
+            )
+            break
         extra = {
             k: v for k, v in gap.items()
             if k not in ("code", "scope", "detail")
@@ -1733,14 +1764,19 @@ async def create_freeze_package(
 ) -> dict[str, Any]:
     """创建 A 段只读冻结预览包（PENDING_EXPORT），强门禁 + 双平台按 Build 切片。"""
     ts = now or _utcnow()
-    root, runs = await _load_root_and_tree(
-        session, root_plan_run_id=root_plan_run_id, plan_run_id=plan_run_id,
-    )
-    # R2：一次加载全量只读快照，门禁判定与切片明细共用同一份 occurrence 集合
-    snapshot = await _load_projection_snapshot(session, root, runs)
-    # N3：读取快照后立即结束数据库事务，不持连接跨 xlwt 渲染与 fsync
-    if session.in_transaction():
-        await session.rollback()
+    # R2：在 PostgreSQL REPEATABLE READ READ ONLY 单一 MVCC 快照内一次加载全量事实，
+    # 消除跨表（PlanRun/JobInstance/V2JobStreamState/V2LogOccurrence）撕裂读击穿强门禁。
+    await _begin_repeatable_read_ro(session)
+    try:
+        root, runs = await _load_root_and_tree(
+            session, root_plan_run_id=root_plan_run_id, plan_run_id=plan_run_id,
+        )
+        snapshot = await _load_projection_snapshot(session, root, runs)
+    finally:
+        # N3：读取快照后立即结束只读事务，不持 DB 连接跨 xlwt 渲染与 fsync，
+        # 同时确保后续落库在全新的可写短事务中执行。
+        if session.in_transaction():
+            await session.rollback()
     projection = _collect_projection_from_snapshot(snapshot, now=ts)
     if projection["requires_gap_confirmation"] and not confirm_known_gaps:
         raise DeliveryV2Error(
@@ -1856,67 +1892,70 @@ async def create_freeze_package(
 # ── 交付包查询与产物下载 ──────────────────────────────────────────────────────
 
 
-async def get_freeze_package_detail(
-    session: AsyncSession,
-    package_id: str,
-    *,
-    storage_root: Optional[str] = None,
-) -> dict[str, Any]:
-    """读取单个冻结交付包详情（严格校验 manifest_sha256 与冻结目录完整性）。"""
-    row = await _get_package_row(session, package_id)
-    _, manifest = _load_manifest_strict(row, storage_root=storage_root)
-    detail = dict(manifest)
-    detail["status"] = row.status
-    detail["delivery_state"] = row.status
-    detail["exported_at"] = _iso(row.exported_at)
-    return detail
+@dataclass(frozen=True)
+class _PackageRef:
+    package_id: str
+    root_plan_run_id: int
+    manifest_sha256: str
+    status: str
+    exported_at: Optional[datetime]
 
 
-async def list_freeze_packages(
-    session: AsyncSession,
-    *,
-    root_plan_run_id: Optional[int] = None,
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    """列出冻结交付包摘要（按创建时间倒序，最多 100 条）。"""
-    bounded = max(1, min(int(limit), 100))
-    stmt = select(V2DeliveryPackage)
-    if root_plan_run_id is not None:
-        stmt = stmt.where(V2DeliveryPackage.root_plan_run_id == int(root_plan_run_id))
-    stmt = stmt.order_by(
-        V2DeliveryPackage.created_at.desc(),
-        V2DeliveryPackage.id.desc(),
-    ).limit(bounded)
-    res = await session.execute(stmt)
-    rows = list(res.scalars().all())
-    return [
-        {
-            **_package_summary(row),
-            "plan_run_ids": list(row.plan_run_ids_json or []),
-            "slices": list(row.slices_json or []),
-        }
-        for row in rows
-    ]
+def _snapshot_package_ref(row: V2DeliveryPackage) -> _PackageRef:
+    return _PackageRef(
+        package_id=str(row.package_id),
+        root_plan_run_id=int(row.root_plan_run_id),
+        manifest_sha256=str(row.manifest_sha256),
+        status=str(row.status),
+        exported_at=_as_utc(row.exported_at),
+    )
 
 
-async def resolve_freeze_package_download_file(
-    session: AsyncSession,
-    package_id: str,
-    artifact_kind: str,
-    *,
-    slice_key: Optional[str] = None,
-    storage_root: Optional[str] = None,
-) -> tuple[Path, str, str]:
-    """按白名单定位冻结包可下载产物（拒绝越根、symlink 与篡改）。"""
-    kind = _SUPPORTED_ARTIFACT_KINDS.get((artifact_kind or "").strip())
-    if kind is None:
+def _sha256_regular_file_nofollow(path: Path) -> str:
+    try:
+        fd = os.open(str(path), _FILE_READ_NOFOLLOW_FLAGS)
+    except FileNotFoundError as exc:
         raise DeliveryV2Error(
-            400,
-            "delivery_invalid_artifact_kind",
-            f"unsupported artifact_kind: {artifact_kind!r}",
-        )
-    row = await _get_package_row(session, package_id)
-    bundle_dir, manifest = _load_manifest_strict(row, storage_root=storage_root)
+            404, "delivery_artifact_not_found", f"artifact file missing: {path.name}",
+        ) from exc
+    except OSError as exc:
+        raise DeliveryV2Error(
+            500, "delivery_storage_io_error", f"cannot open artifact: {exc}",
+        ) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise DeliveryV2Error(
+                400, "delivery_not_regular_file", "artifact file must be a regular file",
+            )
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except DeliveryV2Error:
+        raise
+    except OSError as exc:
+        raise DeliveryV2Error(
+            500, "delivery_storage_io_error", f"cannot read artifact: {exc}",
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _resolve_and_verify_download_sync(
+    ref: _PackageRef,
+    kind: str,
+    *,
+    slice_key: Optional[str],
+    storage_root: Optional[str],
+) -> tuple[Path, str, str]:
+    bundle_dir, manifest = _load_manifest_strict(ref, storage_root=storage_root)  # type: ignore[arg-type]
     try:
         resolved_bundle = bundle_dir.resolve(strict=True)
     except OSError as exc:
@@ -1936,7 +1975,7 @@ async def resolve_freeze_package_download_file(
             raise DeliveryV2Error(
                 400, "delivery_symlink_rejected", "manifest path resolved away from package dir",
             )
-        return resolved_target, f"{row.package_id}-manifest.json", "application/json"
+        return resolved_target, f"{ref.package_id}-manifest.json", "application/json"
 
     if not slice_key:
         raise DeliveryV2Error(
@@ -1989,17 +2028,96 @@ async def resolve_freeze_package_download_file(
             raise DeliveryV2Error(
                 400, "delivery_symlink_rejected", "artifact path escaped package dir",
             )
-        data = resolved_target.read_bytes()
     except DeliveryV2Error:
         raise
     except OSError as exc:
         raise DeliveryV2Error(
-            500, "delivery_storage_io_error", f"cannot read artifact: {exc}",
+            500, "delivery_storage_io_error", f"cannot resolve artifact: {exc}",
         ) from exc
+    actual_sha = _sha256_regular_file_nofollow(resolved_target)
     expected_sha = str(artifact.get("sha256") or "")
-    if not expected_sha or hashlib.sha256(data).hexdigest() != expected_sha:
+    if not expected_sha or actual_sha != expected_sha:
         raise DeliveryV2Error(
             500, "delivery_artifact_corrupted", f"artifact sha256 missing or mismatch: {rel_path}",
         )
     filename = str(artifact.get("filename") or resolved_target.name)
     return resolved_target, filename, "application/vnd.ms-excel"
+
+
+async def get_freeze_package_detail(
+    session: AsyncSession,
+    package_id: str,
+    *,
+    storage_root: Optional[str] = None,
+) -> dict[str, Any]:
+    """读取单个冻结交付包详情（严格校验 manifest_sha256 与冻结目录完整性）。"""
+    had_tx = session.in_transaction()
+    row = await _get_package_row(session, package_id)
+    ref = _snapshot_package_ref(row)
+    if not had_tx and session.in_transaction():
+        await session.rollback()
+    _, manifest = await asyncio.to_thread(
+        _load_manifest_strict, ref, storage_root=storage_root,  # type: ignore[arg-type]
+    )
+    detail = dict(manifest)
+    detail["status"] = ref.status
+    detail["delivery_state"] = ref.status
+    detail["exported_at"] = _iso(ref.exported_at)
+    return detail
+
+
+async def list_freeze_packages(
+    session: AsyncSession,
+    *,
+    root_plan_run_id: Optional[int] = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """列出冻结交付包摘要（按创建时间倒序，最多 100 条）。"""
+    bounded = max(1, min(int(limit), 100))
+    stmt = select(V2DeliveryPackage)
+    if root_plan_run_id is not None:
+        stmt = stmt.where(V2DeliveryPackage.root_plan_run_id == int(root_plan_run_id))
+    stmt = stmt.order_by(
+        V2DeliveryPackage.created_at.desc(),
+        V2DeliveryPackage.id.desc(),
+    ).limit(bounded)
+    res = await session.execute(stmt)
+    rows = list(res.scalars().all())
+    return [
+        {
+            **_package_summary(row),
+            "plan_run_ids": list(row.plan_run_ids_json or []),
+            "slices": list(row.slices_json or []),
+        }
+        for row in rows
+    ]
+
+
+async def resolve_freeze_package_download_file(
+    session: AsyncSession,
+    package_id: str,
+    artifact_kind: str,
+    *,
+    slice_key: Optional[str] = None,
+    storage_root: Optional[str] = None,
+) -> tuple[Path, str, str]:
+    """按白名单定位冻结包可下载产物（拒绝越根、symlink 与篡改）。"""
+    kind = _SUPPORTED_ARTIFACT_KINDS.get((artifact_kind or "").strip())
+    if kind is None:
+        raise DeliveryV2Error(
+            400,
+            "delivery_invalid_artifact_kind",
+            f"unsupported artifact_kind: {artifact_kind!r}",
+        )
+    had_tx = session.in_transaction()
+    row = await _get_package_row(session, package_id)
+    ref = _snapshot_package_ref(row)
+    if not had_tx and session.in_transaction():
+        await session.rollback()
+    return await asyncio.to_thread(
+        _resolve_and_verify_download_sync,
+        ref,
+        kind,
+        slice_key=slice_key,
+        storage_root=storage_root,
+    )
