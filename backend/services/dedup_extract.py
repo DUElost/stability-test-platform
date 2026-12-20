@@ -523,23 +523,115 @@ def _register_extract_bundle(
     db.commit()
 
 
-def collect_upload_event_dir_names(db: Session, plan_run_id: int) -> list[str]:
+def _is_dedup_org_scan_xls(storage_uri: str) -> bool:
+    """True when *storage_uri* is a per-host deduplicated ``*_dedup_org_*.xls`` artifact."""
+    name = Path(storage_uri).name.lower()
+    return name.endswith(".xls") and "_dedup_org_" in name
+
+
+def _is_raw_org_scan_xls(storage_uri: str) -> bool:
+    """True when *storage_uri* is an undeduplicated raw ``*_org.xls`` artifact."""
+    name = Path(storage_uri).name.lower()
+    return name.endswith("_org.xls") and "_dedup_org_" not in name
+
+
+def _scan_artifact_partition_key(row: PlanRunArtifact) -> tuple[str, str]:
+    """Group scan_result_xls artifacts by ``(host_id_or_dir_bucket, platform)``."""
+    uri = row.storage_uri or ""
+    host_key = (row.host_id or "").strip()
+    if not host_key:
+        # Legacy rows without host_id: infer leading host token before `_Result_` if present
+        name = Path(uri).name
+        if "_Result_" in name:
+            host_key = name.split("_Result_", 1)[0]
+        else:
+            host_key = str(Path(uri).parent)
+    platform = scan_artifact_uri_platform(uri)
+    return host_key, platform
+
+
+def _select_upload_scan_artifacts(
+    scan_rows: list[PlanRunArtifact],
+) -> list[PlanRunArtifact]:
+    """Prefer per-host ``*_dedup_org_*.xls`` over raw ``*_org.xls`` (#4495).
+
+    MTK agents register both the raw event list (``*_org.xls``) and the
+    deduplicated representative table (``*_org_dedup_org_*.xls``) under
+    ``artifact_type='scan_result_xls'``. Unioning raw ``*_org.xls`` cancels
+    out per-host deduplication and can inflate ``UPLOAD_PENDING`` by ~80x.
+
+    For each ``(host, platform)`` partition:
+    - If one or more usable (existing, non-empty) ``*_dedup_org_*.xls`` files
+      exist, consume only those deduplicated artifacts (plus any non-raw
+      artifacts) and exclude raw ``*_org.xls`` for that partition.
+    - Otherwise (e.g. UNISOC ``Scan-Result-GT`` or legacy hosts that only emit
+      ``*_org.xls``), fall back to the partition's existing rows unchanged.
+    """
+    grouped: dict[tuple[str, str], list[PlanRunArtifact]] = defaultdict(list)
+    for row in scan_rows:
+        if not row.storage_uri:
+            continue
+        grouped[_scan_artifact_partition_key(row)].append(row)
+
+    selected: list[PlanRunArtifact] = []
+    skipped_raw = 0
+    for rows in grouped.values():
+        usable_dedup = []
+        for row in rows:
+            if not _is_dedup_org_scan_xls(row.storage_uri):
+                continue
+            path = Path(row.storage_uri)
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    usable_dedup.append(row)
+            except OSError:
+                continue
+        if usable_dedup:
+            for row in rows:
+                if _is_raw_org_scan_xls(row.storage_uri):
+                    skipped_raw += 1
+                    continue
+                selected.append(row)
+        else:
+            selected.extend(rows)
+
+    if skipped_raw:
+        logger.info(
+            "dedup_upload_prefer_dedup_org selected=%d skipped_raw_org=%d",
+            len(selected), skipped_raw,
+        )
+    return selected
+
+
+def collect_upload_event_dir_names(
+    db: Session,
+    plan_run_id: int,
+    *,
+    target_host_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[str]:
     """ADR-0028 方案 A：从 scan xls Path 列提取事件目录名（过滤模型——只上送 scan 引用的有效事件）。
 
     不再 union JobLogSignal 路径（#213 Track B 已废弃 basename union）。
+    #4495：同 ``(host, platform)`` 已产出非空 ``*_dedup_org_*.xls`` 时，仅消费去重代表表，
+    不再把未去重 ``*_org.xls`` 并入上送集；可选 ``target_host_ids`` 仅扫描指定主机产物。
     """
     from backend.services.plan_run_scan_scope import load_plan_run_device_serials
 
     serials = load_plan_run_device_serials(db, plan_run_id)
     names: set[str] = set()
 
-    scan_rows = db.execute(
-        select(PlanRunArtifact).where(
-            PlanRunArtifact.plan_run_id == plan_run_id,
-            PlanRunArtifact.artifact_type == "scan_result_xls",
-        )
-    ).scalars().all()
-    for row in scan_rows:
+    stmt = select(PlanRunArtifact).where(
+        PlanRunArtifact.plan_run_id == plan_run_id,
+        PlanRunArtifact.artifact_type == "scan_result_xls",
+    )
+    normalized_hosts = sorted(
+        {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
+    )
+    if normalized_hosts:
+        stmt = stmt.where(PlanRunArtifact.host_id.in_(normalized_hosts))
+
+    scan_rows = list(db.execute(stmt).scalars().all())
+    for row in _select_upload_scan_artifacts(scan_rows):
         if not row.storage_uri:
             continue
         names |= parse_event_dir_names_from_xls(

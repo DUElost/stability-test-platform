@@ -8,7 +8,9 @@ import time
 import pytest
 
 from backend.agent.aee.extraction_slot import (
+    get_bugreport_limit,
     get_extraction_limit,
+    host_bugreport_slot,
     host_extraction_slot,
     reset_extraction_slot_for_tests,
 )
@@ -17,6 +19,7 @@ from backend.agent.aee.extraction_slot import (
 @pytest.fixture(autouse=True)
 def _reset_slot(monkeypatch):
     monkeypatch.delenv("STP_AEE_MAX_CONCURRENT_PULLS", raising=False)
+    monkeypatch.delenv("STP_AEE_MAX_CONCURRENT_BUGREPORTS", raising=False)
     reset_extraction_slot_for_tests()
     yield
     reset_extraction_slot_for_tests()
@@ -68,3 +71,44 @@ def test_concurrent_pulls_queue_beyond_limit(monkeypatch):
     for th in threads:
         th.join(timeout=2.0)
     assert sorted(done) == ["a", "b", "c"]
+
+
+def test_bugreport_slot_defaults_and_env_override(monkeypatch):
+    assert get_bugreport_limit() == 2
+
+    monkeypatch.setenv("STP_AEE_MAX_CONCURRENT_BUGREPORTS", "3")
+    reset_extraction_slot_for_tests()
+    assert get_bugreport_limit() == 3
+
+    monkeypatch.setenv("STP_AEE_MAX_CONCURRENT_BUGREPORTS", "0")
+    reset_extraction_slot_for_tests()
+    assert get_bugreport_limit() == 2
+
+
+def test_bugreport_slot_is_independent_from_extraction_slot(monkeypatch):
+    """#4521: 占满 bugreport 槽不得阻塞 HDD pull 槽，反之亦然。"""
+    monkeypatch.setenv("STP_AEE_MAX_CONCURRENT_PULLS", "1")
+    monkeypatch.setenv("STP_AEE_MAX_CONCURRENT_BUGREPORTS", "1")
+    reset_extraction_slot_for_tests()
+
+    pull_entered = threading.Event()
+    release_bugreport = threading.Event()
+
+    def _hold_bugreport():
+        with host_bugreport_slot(purpose="hold"):
+            release_bugreport.wait(timeout=2.0)
+
+    def _try_pull():
+        with host_extraction_slot(purpose="fast-dbg"):
+            pull_entered.set()
+
+    t_br = threading.Thread(target=_hold_bugreport)
+    t_br.start()
+    time.sleep(0.05)
+
+    t_pull = threading.Thread(target=_try_pull)
+    t_pull.start()
+    assert pull_entered.wait(timeout=1.0), "bugreport 槽占满时 .dbg pull 槽必须可立即进入"
+    release_bugreport.set()
+    t_pull.join(timeout=2.0)
+    t_br.join(timeout=2.0)
