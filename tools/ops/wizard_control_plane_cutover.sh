@@ -128,11 +128,14 @@ _extract_js_entry() {
 
 _poll_health() {
   local deadline=$((SECONDS + HEALTH_TIMEOUT))
-  while (( SECONDS <= deadline )); do
-    if curl -sf "$HEALTH_URL" >/dev/null 2>&1; then
+  while (( SECONDS < deadline )); do
+    local rem=$((deadline - SECONDS))
+    local req_timeout=$((rem < 3 ? rem : 3))
+    local conn_timeout=$((req_timeout < 2 ? req_timeout : 2))
+    if curl -sf --connect-timeout "$conn_timeout" --max-time "$req_timeout" "$HEALTH_URL" >/dev/null 2>&1; then
       return 0
     fi
-    sleep 1
+    (( SECONDS < deadline )) && sleep 1
   done
   return 1
 }
@@ -140,7 +143,7 @@ _poll_health() {
 _check_frontend_entry() {
   local expected="$1"
   local actual
-  actual=$(curl -sf "$FRONTEND_URL" | _extract_js_entry)
+  actual=$(curl -sf --connect-timeout 2 --max-time 5 "$FRONTEND_URL" | _extract_js_entry)
   if [[ -n "$actual" && "$actual" == "$expected" ]]; then
     wizard_note "线上前端入口与构建一致：${actual}"
     return 0
@@ -189,16 +192,29 @@ run_cutover() {
     cat "${target_dir}/DO-NOT-SWITCH.txt" >&2
     exit 1
   fi
+  if [[ ! -f "${RELEASES_ROOT}/env.backend" ]]; then
+    wizard_fail "站点 env 真身缺失（ADR-0051 D6）：${RELEASES_ROOT}/env.backend"
+    exit 1
+  fi
+  if [[ ! -L "${target_dir}/.env.backend" ]]; then
+    wizard_fail "目标 .env.backend 必须是指向站点 ../env.backend 的符号链接（违反 ADR-0051 D6，不得为普通文件或缺失）：${target_dir}/.env.backend"
+    exit 1
+  fi
   if [[ ! -e "${target_dir}/.env.backend" ]]; then
-    wizard_fail "目标目录缺少 .env.backend（须为指向站点 ../env.backend 的链接）：${target_dir}/.env.backend"
+    wizard_fail "目标 .env.backend 符号链接悬空（指向不存在的目标）：${target_dir}/.env.backend"
     exit 1
   fi
 
-  local env_real repo_env_real
+  local env_real site_env_real repo_env_real
   env_real=$(readlink -f "${target_dir}/.env.backend")
+  site_env_real=$(readlink -f "${RELEASES_ROOT}/env.backend")
   repo_env_real=$(readlink -f "${REPO_ROOT}/.env.backend" 2>/dev/null || true)
   if [[ -n "$repo_env_real" && "$env_real" == "$repo_env_real" ]]; then
     wizard_fail "目标 .env.backend 指向开发仓根文件（违反 ADR-0051 D6）：${env_real}"
+    exit 1
+  fi
+  if [[ "$env_real" != "$site_env_real" ]]; then
+    wizard_fail "目标 .env.backend 未指向站点 env 真身（违反 ADR-0051 D6）：actual=${env_real} expected=${site_env_real}"
     exit 1
   fi
 
@@ -243,8 +259,16 @@ run_cutover() {
     exit 1
   fi
 
-  wizard_run ln -sfn "$target_dir" "$current_tmp"
-  wizard_run mv -Tf "$current_tmp" "$current_link"
+  if ! wizard_run ln -sfn "$target_dir" "$current_tmp"; then
+    wizard_fail "创建临时链接 ${current_tmp} 失败，硬停。"
+    wizard_print_rollback
+    exit 1
+  fi
+  if ! wizard_run mv -Tf "$current_tmp" "$current_link"; then
+    wizard_fail "原子切换 ${current_link} 失败，硬停。"
+    wizard_print_rollback
+    exit 1
+  fi
 
   if ! wizard_run bash -c "$SERVICE_RESTART_CMD"; then
     wizard_fail "后端重启失败，硬停（不得继续换前端）。"
@@ -279,14 +303,41 @@ run_cutover() {
       exit 1
     fi
 
-    wizard_run mkdir -p "$fe_dir"
-    wizard_run rm -rf "$dist_new"
-    wizard_run cp -a "$FRONTEND_DIST" "$dist_new"
+    if ! wizard_run mkdir -p "$fe_dir" \
+      || ! wizard_run rm -rf "$dist_new" \
+      || ! wizard_run cp -a "$FRONTEND_DIST" "$dist_new"; then
+      wizard_fail "准备同盘前端目录失败（原 dist-prod 未改动），硬停。"
+      wizard_print_rollback
+      exit 1
+    fi
+
+    local had_dist_prod=0
     if [[ -e "$dist_prod" ]]; then
-      wizard_run mv "$dist_prod" "$dist_bak"
+      had_dist_prod=1
+      if ! wizard_run mv "$dist_prod" "$dist_bak"; then
+        wizard_fail "备份原 dist-prod 失败，硬停。"
+        wizard_print_rollback
+        exit 1
+      fi
+    fi
+
+    if ! wizard_run mv "$dist_new" "$dist_prod"; then
+      wizard_fail "落位新 dist-prod 失败，尝试自动复原旧 dist-prod。"
+      if [[ "$had_dist_prod" == "1" && "$WIZARD_DRY_RUN" != "1" && -e "$dist_bak" && ! -e "$dist_prod" ]]; then
+        if mv "$dist_bak" "$dist_prod"; then
+          wizard_warn "已自动将 ${dist_bak} 复原为 ${dist_prod}，线上前端目录未留空窗。"
+        else
+          wizard_fail "自动复原失败！请立即手动恢复：mv '${dist_bak}' '${dist_prod}'"
+          wizard_add_rollback "mv '${dist_bak}' '${dist_prod}' && ${NGINX_RELOAD_CMD}"
+        fi
+      fi
+      wizard_print_rollback
+      exit 1
+    fi
+
+    if [[ "$had_dist_prod" == "1" ]]; then
       wizard_add_rollback "cd '${fe_dir}' && mv dist-prod dist-prod.rollback-\$(date +%Y%m%d-%H%M) && mv '${bak_name}' dist-prod && ${NGINX_RELOAD_CMD}"
     fi
-    wizard_run mv "$dist_new" "$dist_prod"
 
     if [[ "$WIZARD_DRY_RUN" == "1" ]]; then
       wizard_note "[dry-run] 清理多余备份：仅保留最近 2 个 ${fe_dir}/dist-prod.bak-*"
@@ -301,7 +352,11 @@ run_cutover() {
       fi
     fi
 
-    wizard_run bash -c "$NGINX_RELOAD_CMD"
+    if ! wizard_run bash -c "$NGINX_RELOAD_CMD"; then
+      wizard_fail "nginx reload 失败，请按下方回滚命令恢复。"
+      wizard_print_rollback
+      exit 1
+    fi
     if ! wizard_expect "线上前端入口 JS 匹配 ${expected_js}" _check_frontend_entry "$expected_js"; then
       wizard_fail "前端入口校验失败，请按下方回滚命令恢复前端。"
       wizard_print_rollback
