@@ -104,7 +104,7 @@ def test_plan_create_current_contract_and_missing_specialty(payload):
     # Isolate import-time settings without connecting to a database or loading any site configuration.
     subprocess.run(
         [
-            str(ROOT / "scripts/project_python.sh"),
+            sys.executable,
             "-c",
             """
 import sys,json
