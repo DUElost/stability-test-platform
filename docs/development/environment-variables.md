@@ -46,8 +46,8 @@
 | `STP_HEARTBEAT_INTERVAL_BASE` / `_MIN` / `_MAX` | 控制面建议 Agent 心跳周期（随在线设备数缓增）。**同一批键名在两个进程里是两套默认值，必须分别读**：控制面 `backend/services/agent_host_heartbeat.py` 的模块级 `HEARTBEAT_INTERVAL_BASE/_MIN/_MAX` 用 `20 / 15 / 60` 算建议值（缓增后钳进该区间）；Agent 侧 `backend/agent/settings.py` 的 `stp_heartbeat_interval_min/_max` 另用 `10 / 120` 钳住**收到的**建议值。`backend/.env.example` 示例登记的是控制面那一组 |
 | `STP_LOG_RATE_LIMIT_BASE` / `_MIN` | 控制面建议每 host `step_log` 行速率（随设备数收紧；ADR-0026 P2-2） |
 | `STP_DASHBOARD_SUMMARY_PUSH_INTERVAL_SECONDS` | Dashboard 摘要 WS 合流推送间隔（默认 `1.0`；#2324） |
-| `STP_UI_RATE_LIMIT_REQUESTS` | UI HTTP 限流桶（默认 `300` /60s；#2324） |
-| `STP_AGENT_RATE_LIMIT_REQUESTS` | Agent HTTP 限流桶（`/api/v1/agent/`，默认 `2000` /60s；#2324） |
+| `STP_UI_RATE_LIMIT_REQUESTS` | UI HTTP 限流桶（默认 `3000` /60s，`<= 0` 关闭；#2324 兜底保险丝） |
+| `STP_AGENT_RATE_LIMIT_REQUESTS` | Agent HTTP 限流桶（`/api/v1/agent/`，默认 `2000` /60s，`<= 0` 关闭；#2324） |
 | `STP_COUNTER_RECONCILE_INTERVAL_SECONDS` | O(1) 计数器对账 sweep 周期（默认 300） |
 | `STP_LOG_LEVEL` | `backend.**` 应用日志级别（默认 `INFO`）；uvicorn 访问/错误日志不受此键影响 |
 | `STP_ACCESS_LOG_FULL` | `1`=access log 逐条全记（排查「请求到底到没到」用）；默认关闭=只丢 7 条 agent 内部轮询路径的 **2xx**，非 2xx 恒保留（#3020）。聚合视图见 `stability_api_requests_total` |
@@ -464,9 +464,9 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_DEDUP_FIRST_UNISOC_PLAN_RUN_IDS` | `` | ✅ | 运行时 | `backend/core/settings/scheduler.py:96` |
 | `STP_DEDUP_LOG_ENCODING` | `utf-8` | — | 运行时 | `backend/main.py:264` |
 | `STP_DEDUP_PLACE` | `SH` | — | 运行时 | `backend/services/dedup_scan.py:83` |
-| `STP_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:587` |
+| `STP_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:591` |
 | `STP_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/evidence_uploader.py:284` |
-| `STP_DEDUP_SCAN_TAG` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:602` |
+| `STP_DEDUP_SCAN_TAG` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:606` |
 | `STP_DEDUP_WORK_DIR` | `logs/dedup_uploads` | ✅ | 运行时 | `backend/api/routes/dedup.py:107` |
 | `STP_DEVICE_DISK_SAMPLE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/agent/settings.py:228` |
 | `STP_DEVICE_INFO_SAMPLE_INTERVAL_SECONDS` | `1800` | ✅ | 运行时 | `backend/agent/settings.py:236` |
@@ -569,7 +569,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_TIMEZONE` | `Asia/Shanghai` | ✅ | 运行时 | `backend/api/routes/settings.py:20` |
 | `STP_TOOL_MANIFEST` | `-` | ✅ | 运行时 | `backend/api/routes/scripts.py:224` |
 | `STP_TRUSTED_PROXIES` | `-` | ✅ | 运行时 | `backend/core/limiter.py:57` |
-| `STP_UI_RATE_LIMIT_REQUESTS` | `300` | ✅ | 运行时 | `backend/api/middleware/limiter.py:31` |
+| `STP_UI_RATE_LIMIT_REQUESTS` | `3000` | ✅ | 运行时 | `backend/api/middleware/limiter.py:31` |
 | `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:430` |
 | `STP_USBNET_GRANT_SIGNING_KEY` | `` | ✅ | 运行时 | `backend/core/settings/network_supply.py:19` |
 | `STP_USBNET_GRANT_TTL_SECONDS` | `900` | ✅ | 运行时 | `backend/core/settings/network_supply.py:20` |

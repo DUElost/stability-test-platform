@@ -2268,6 +2268,32 @@
         "title": "ApiResponse[HostFacetsOut]",
         "type": "object"
       },
+      "ApiResponse_HostHotUpdatePrecheckOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostHotUpdatePrecheckOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[HostHotUpdatePrecheckOut]",
+        "type": "object"
+      },
       "ApiResponse_HostPresenceOut_": {
         "properties": {
           "data": {
@@ -14005,6 +14031,107 @@
           "days"
         ],
         "title": "HostFailureRateResponse",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckEligibleItem": {
+        "description": "可进入安全批量热更新队列的主机条目。",
+        "properties": {
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "label"
+        ],
+        "title": "HostHotUpdatePrecheckEligibleItem",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckIn": {
+        "description": "``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检请求体。",
+        "properties": {
+          "host_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Host Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "host_ids"
+        ],
+        "title": "HostHotUpdatePrecheckIn",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckOut": {
+        "description": "``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检响应体。",
+        "properties": {
+          "eligible": {
+            "items": {
+              "$ref": "#/components/schemas/HostHotUpdatePrecheckEligibleItem"
+            },
+            "title": "Eligible",
+            "type": "array"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/HostHotUpdatePrecheckSkippedItem"
+            },
+            "title": "Skipped",
+            "type": "array"
+          }
+        },
+        "title": "HostHotUpdatePrecheckOut",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckSkippedItem": {
+        "description": "被安全批量热更新预检跳过的主机条目。",
+        "properties": {
+          "active_job_count": {
+            "default": 0,
+            "title": "Active Job Count",
+            "type": "integer"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "manual_session_count": {
+            "default": 0,
+            "title": "Manual Session Count",
+            "type": "integer"
+          },
+          "reason": {
+            "enum": [
+              "retired",
+              "offline",
+              "not_installed",
+              "active_jobs",
+              "manual_network_session",
+              "precheck_failed"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "label",
+          "reason"
+        ],
+        "title": "HostHotUpdatePrecheckSkippedItem",
         "type": "object"
       },
       "HostInstallIn": {
@@ -32096,6 +32223,53 @@
           }
         ],
         "summary": "Get Host Facets",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/hosts/hot-update-precheck": {
+      "post": {
+        "description": "安全批量热更新预检（只读）：单请求判定多台主机的可热更新与跳过原因，消除前端 2N 扇出。",
+        "operationId": "precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostHotUpdatePrecheckIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_HostHotUpdatePrecheckOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Precheck Host Hot Update Batch",
         "tags": [
           "hosts"
         ]

@@ -56,6 +56,8 @@ export interface HostOpTerminalEvent {
   ok: boolean;
   status: string;
   error?: string;
+  /** 本次批次目标总数（单机为 1；多机批量 > 1，调用方可据此避免逐台全表重拉）。 */
+  batchSize?: number;
 }
 
 export interface HotUpdateSkippedSeed {
@@ -91,23 +93,85 @@ export interface HotUpdateBatchResult {
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_POLL_MS = 2000;
 const DEFAULT_TIMEOUT_MS = 900_000;
+const DEFAULT_RATE_LIMIT_MAX_RETRIES = 2;
+const DEFAULT_RATE_LIMIT_FALLBACK_SECONDS = 5;
+const MAX_RATE_LIMIT_WAIT_SECONDS = 65;
+
+interface ErrorLike {
+  status?: number;
+  message?: string;
+  details?: Record<string, unknown>;
+  responseData?: { detail?: unknown; error?: unknown };
+  originalError?: {
+    response?: {
+      status?: number;
+      headers?: Record<string, unknown>;
+      data?: { detail?: unknown };
+    };
+  };
+  response?: {
+    status?: number;
+    headers?: Record<string, unknown>;
+    data?: { detail?: unknown };
+  };
+}
+
+function extractRawDetail(err: unknown): unknown {
+  const e = err as ErrorLike | undefined;
+  return (
+    e?.response?.data?.detail ??
+    e?.originalError?.response?.data?.detail ??
+    e?.responseData?.detail ??
+    e?.details
+  );
+}
 
 function extractErrorMessage(err: unknown): string {
-  const ax = err as {
-    response?: { status?: number; data?: { detail?: unknown } };
-    message?: string;
-  };
-  const detail = ax?.response?.data?.detail;
+  const e = err as ErrorLike | undefined;
+  const detail = extractRawDetail(err);
   if (typeof detail === 'string') return detail;
   if (detail && typeof detail === 'object' && 'message' in detail) {
     return String((detail as { message?: string }).message);
   }
-  return ax?.message ?? '未知错误';
+  return e?.message ?? '未知错误';
 }
 
 function extractHttpStatus(err: unknown): number | undefined {
-  const ax = err as { response?: { status?: number } };
-  return typeof ax?.response?.status === 'number' ? ax.response.status : undefined;
+  const e = err as ErrorLike | undefined;
+  if (typeof e?.status === 'number') return e.status;
+  if (typeof e?.response?.status === 'number') return e.response.status;
+  if (typeof e?.originalError?.response?.status === 'number') {
+    return e.originalError.response.status;
+  }
+  return undefined;
+}
+
+function extractRetryAfterSeconds(err: unknown): number | null {
+  if (extractHttpStatus(err) !== 429) return null;
+  const e = err as ErrorLike | undefined;
+  const headers = e?.response?.headers ?? e?.originalError?.response?.headers;
+  let parsed: number | null = null;
+  if (headers && typeof headers === 'object') {
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === 'retry-after' && val != null) {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) {
+          parsed = Math.ceil(n);
+          break;
+        }
+      }
+    }
+  }
+  if (parsed === null) {
+    const msg = extractErrorMessage(err);
+    const match = /try again in\s+(\d+)\s*seconds?/i.exec(msg);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > 0) parsed = Math.ceil(n);
+    }
+  }
+  const resolved = parsed ?? DEFAULT_RATE_LIMIT_FALLBACK_SECONDS;
+  return Math.min(MAX_RATE_LIMIT_WAIT_SECONDS, Math.max(1, resolved));
 }
 
 function extractHotUpdateConflict(err: unknown): {
@@ -116,8 +180,7 @@ function extractHotUpdateConflict(err: unknown): {
   activeJobCount?: number;
 } | null {
   if (extractHttpStatus(err) !== 409) return null;
-  const ax = err as { response?: { data?: { detail?: unknown } } };
-  const detail = ax?.response?.data?.detail;
+  const detail = extractRawDetail(err);
   if (typeof detail === 'string') {
     return { message: extractErrorMessage(err) };
   }
@@ -138,9 +201,8 @@ function extractHotUpdateConflict(err: unknown): {
 }
 
 function extract409ConsoleId(err: unknown): string | null {
-  const ax = err as { response?: { status?: number; data?: { detail?: unknown } } };
-  if (ax?.response?.status !== 409) return null;
-  const detail = ax.response.data?.detail;
+  if (extractHttpStatus(err) !== 409) return null;
+  const detail = extractRawDetail(err);
   if (
     detail &&
     typeof detail === 'object' &&
@@ -340,7 +402,13 @@ export function useHostOperations(opts?: {
   }, []);
 
   const emitTerminal = useCallback(
-    (item: HostOpItem, ok: boolean, status: string, error?: string) => {
+    (
+      item: HostOpItem,
+      ok: boolean,
+      status: string,
+      error?: string,
+      batchSize?: number,
+    ) => {
       const key = `${item.hostId}:${status}`;
       if (terminalNotifiedRef.current.has(key)) return;
       terminalNotifiedRef.current.add(key);
@@ -351,6 +419,7 @@ export function useHostOperations(opts?: {
         ok,
         status,
         error,
+        batchSize,
       });
     },
     [],
@@ -494,6 +563,8 @@ export function useHostOperations(opts?: {
       opts?: {
         skipped?: HotUpdateSkippedSeed[];
         onProgress?: (completed: number, total: number) => void;
+        rateLimitMaxRetries?: number;
+        rateLimitWaitFn?: (waitMs: number) => Promise<void>;
       },
     ): Promise<HotUpdateBatchResult | null> => {
       if (runningRef.current) return null;
@@ -532,6 +603,45 @@ export function useHostOperations(opts?: {
         error: s.error ?? '',
       }));
       let completed = 0;
+      const batchSize = targets.length;
+      const maxRateLimitRetries = Math.max(
+        0,
+        opts?.rateLimitMaxRetries ?? DEFAULT_RATE_LIMIT_MAX_RETRIES,
+      );
+      const waitRateLimit = opts?.rateLimitWaitFn ?? sleep;
+      let rateLimitGate: Promise<void> | null = null;
+
+      const scheduleRateLimitWait = (waitMs: number): Promise<void> => {
+        if (!rateLimitGate) {
+          const p = waitRateLimit(waitMs).finally(() => {
+            if (rateLimitGate === p) rateLimitGate = null;
+          });
+          rateLimitGate = p;
+        }
+        return rateLimitGate;
+      };
+
+      const triggerWithRateLimitBackoff = async (
+        target: HostOpTarget,
+      ): Promise<HotUpdateResult> => {
+        for (let attempt = 0; ; attempt += 1) {
+          if (rateLimitGate) {
+            await rateLimitGate;
+          }
+          try {
+            return await api.hotUpdate.trigger(target.hostId, {
+              abortRunningJobs: Boolean(target.abortRunningJobs),
+            });
+          } catch (err) {
+            const retryAfterSec = extractRetryAfterSeconds(err);
+            if (retryAfterSec !== null && attempt < maxRateLimitRetries) {
+              await scheduleRateLimitWait(retryAfterSec * 1000);
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
 
       try {
         if (targets.length === 0) {
@@ -548,9 +658,7 @@ export function useHostOperations(opts?: {
           };
           updateOp(hostId, { status: 'running' });
           try {
-            const result = await api.hotUpdate.trigger(target.hostId, {
-              abortRunningJobs: Boolean(target.abortRunningJobs),
-            });
+            const result = await triggerWithRateLimitBackoff(target);
             const classified = classifyImmediateHotUpdateResult(result);
 
             if (classified.bucket === 'wait_console' && result.capability_console_run_id) {
@@ -602,7 +710,7 @@ export function useHostOperations(opts?: {
                   capabilityOutcomes: outcomes,
                   result: finalResult,
                 });
-                emitTerminal({ ...item, status: 'canceled' }, false, 'CANCELED', note);
+                emitTerminal({ ...item, status: 'canceled' }, false, 'CANCELED', note, batchSize);
               } else if (
                 !terminal.ok ||
                 capStatus === 'partial_failed' ||
@@ -627,7 +735,13 @@ export function useHostOperations(opts?: {
                   capabilityOutcomes: outcomes,
                   result: finalResult,
                 });
-                emitTerminal({ ...item, status: 'partial_failed' }, false, 'PARTIAL_FAILED', errText);
+                emitTerminal(
+                  { ...item, status: 'partial_failed' },
+                  false,
+                  'PARTIAL_FAILED',
+                  errText,
+                  batchSize,
+                );
               } else if (capStatus === 'pending_verify') {
                 const pvText = formatHotUpdateCapabilityAlert(capStatus, outcomes, result.message);
                 updateOp(hostId, {
@@ -645,7 +759,13 @@ export function useHostOperations(opts?: {
                   capabilityOutcomes: outcomes,
                   result: finalResult,
                 });
-                emitTerminal({ ...item, status: 'pending_verify' }, true, 'PENDING_VERIFY', pvText);
+                emitTerminal(
+                  { ...item, status: 'pending_verify' },
+                  true,
+                  'PENDING_VERIFY',
+                  pvText,
+                  batchSize,
+                );
               } else {
                 updateOp(hostId, {
                   status: 'success',
@@ -654,7 +774,7 @@ export function useHostOperations(opts?: {
                   capabilityOutcomes: outcomes,
                 });
                 succeeded.push({ hostId, label: target.label, result: finalResult });
-                emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS');
+                emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS', undefined, batchSize);
               }
             } else if (classified.bucket === 'partial_failed') {
               const errText = classified.detailMessage || '代码已对齐，主机能力未就绪';
@@ -672,7 +792,13 @@ export function useHostOperations(opts?: {
                 capabilityOutcomes: classified.outcomes,
                 result,
               });
-              emitTerminal({ ...item, status: 'partial_failed' }, false, 'PARTIAL_FAILED', errText);
+              emitTerminal(
+                { ...item, status: 'partial_failed' },
+                false,
+                'PARTIAL_FAILED',
+                errText,
+                batchSize,
+              );
             } else if (classified.bucket === 'pending_verify') {
               const pvText = classified.detailMessage || '代码已对齐，主机能力待心跳核验';
               updateOp(hostId, {
@@ -689,7 +815,13 @@ export function useHostOperations(opts?: {
                 capabilityOutcomes: classified.outcomes,
                 result,
               });
-              emitTerminal({ ...item, status: 'pending_verify' }, true, 'PENDING_VERIFY', pvText);
+              emitTerminal(
+                { ...item, status: 'pending_verify' },
+                true,
+                'PENDING_VERIFY',
+                pvText,
+                batchSize,
+              );
             } else {
               updateOp(hostId, {
                 status: 'success',
@@ -697,7 +829,7 @@ export function useHostOperations(opts?: {
                 capabilityOutcomes: classified.outcomes,
               });
               succeeded.push({ hostId, label: target.label, result });
-              emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS');
+              emitTerminal({ ...item, status: 'success' }, true, 'SUCCESS', undefined, batchSize);
             }
           } catch (err) {
             const conflict = extractHotUpdateConflict(err);
@@ -711,7 +843,13 @@ export function useHostOperations(opts?: {
                 retryAfterSeconds: conflict.retryAfterSeconds,
                 activeJobCount: conflict.activeJobCount,
               });
-              emitTerminal({ ...item, status: 'skipped' }, false, 'SKIPPED', conflict.message);
+              emitTerminal(
+                { ...item, status: 'skipped' },
+                false,
+                'SKIPPED',
+                conflict.message,
+                batchSize,
+              );
             } else {
               const message = extractErrorMessage(err);
               updateOp(hostId, { status: 'failed', error: message });
@@ -721,7 +859,7 @@ export function useHostOperations(opts?: {
                 error: message,
                 httpStatus: extractHttpStatus(err),
               });
-              emitTerminal({ ...item, status: 'failed' }, false, 'FAILED', message);
+              emitTerminal({ ...item, status: 'failed' }, false, 'FAILED', message, batchSize);
             }
           } finally {
             completed += 1;
