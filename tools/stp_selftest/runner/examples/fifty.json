@@ -1,0 +1,10 @@
+{
+  "candidate": "d7afff5cd28e45aaf99962c90fd083e1cef09f1e",
+  "stage": "5x10",
+  "case": "normal",
+  "rounds": 1,
+  "poll_s": 2,
+  "interval_s": 150,
+  "settle_s": 230,
+  "max_stall_s": 170
+}
