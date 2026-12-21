@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,6 +51,7 @@ from backend.core.settings.v2_infra import (
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import LeaseStatus, LeaseType
 from backend.models.host import Device, Host
+from backend.realtime.event_hub import ROOM_FLEET_DEVICES, is_ws_v2_enabled, publish_ui_event
 from backend.services.agent_host_heartbeat import _suggested_heartbeat_interval
 from backend.services.device_return import is_debt_lease
 from backend.services.errors import ServiceUnavailable
@@ -73,6 +74,22 @@ _PROTO_TO_PLATFORM: dict[int, str] = {
     agent_v2_pb2.DEVICE_PLATFORM_UNISOC: "UNISOC",
     agent_v2_pb2.DEVICE_PLATFORM_OTHER: "OTHER",
 }
+
+
+async def _emit_fleet_ui_event_best_effort(
+    room: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """轻量 EventHub 推送机队边沿事件（best-effort，绝不拖垮心跳/离线状态机）。"""
+    if not is_ws_v2_enabled():
+        return
+    try:
+        await publish_ui_event(room, event_type, payload)
+    except Exception:
+        logger.debug(
+            "v2_fleet_ui_emit_failed room=%s type=%s", room, event_type, exc_info=True,
+        )
 
 
 def encode_kv_segment(raw: str) -> str:
@@ -914,6 +931,24 @@ async def ingest_host_telemetry_v2(
             f"stp.events.presence.host.{encode_kv_segment(req.host_id)}",
             host_proto.SerializeToString(),
         )
+        if is_ws_v2_enabled():
+            await _emit_fleet_ui_event_best_effort(
+                ROOM_FLEET_DEVICES,
+                "v2.host.telemetry_edge",
+                {
+                    "host_id": req.host_id,
+                    "status": req.status,
+                    "agent_instance_id": req.agent_instance_id,
+                    "edges": list(edges),
+                    "device_count": len(req.devices),
+                    "online_device_count": sum(
+                        1
+                        for d in req.devices
+                        if d.adb_connected and d.adb_state not in ("offline", "unknown", "")
+                    ),
+                    "observed_at_unix_ms": now_ms,
+                },
+            )
     elif prev is not None:
         # 冷缓存从 pgsync 检查点命中且本拍无边沿：回温进程缓存，保留真实 last_pg_sync_unix_ms
         edge_cache.put(prev)
@@ -978,6 +1013,126 @@ async def read_host_presence(
         devices=devices,
         capabilities=caps,
     )
+
+
+def _device_presence_view_from_proto(
+    d: Any,
+    *,
+    default_host_id: str = "",
+) -> DevicePresenceView:
+    return DevicePresenceView(
+        serial=str(d.serial or ""),
+        host_id=str(d.host_id or default_host_id),
+        adb_state=str(d.adb_state or ""),
+        boot_completed=bool(d.boot_completed),
+        product=str(d.product or ""),
+        model=str(d.model or ""),
+        build_version=str(d.build_version or ""),
+        platform=_proto_to_platform_str(d.platform),
+        battery_level=int(d.battery_level),
+        temperature_c=round(float(d.temperature_c), 2),
+        data_free_mb=int(d.data_free_mb),
+        usb_path=str(d.usb_path or ""),
+        observed_at_unix_ms=int(d.observed_at_unix_ms),
+    )
+
+
+async def read_fleet_live_telemetry_bounded(
+    *,
+    host_ids: Sequence[str] = (),
+    serials: Sequence[str] = (),
+    bus: Optional[NatsBus] = None,
+    presence_bucket: str = KV_DEVICE_PRESENCE,
+    max_items: int = 200,
+) -> dict[str, Any]:
+    """有界定点读取机队实时 KV 遥测（仅按显式 host_id/serial 读单键，绝不整桶扫描）。
+
+    过滤集为空或总数超过 ``max_items`` 时抛出 ``ValueError``，由路由层转为 4xx。
+    """
+    unique_hosts = list(dict.fromkeys(str(h).strip() for h in host_ids if str(h).strip()))
+    unique_serials = list(dict.fromkeys(str(s).strip() for s in serials if str(s).strip()))
+    if not unique_hosts and not unique_serials:
+        raise ValueError("at least one host_id or serial filter is required")
+    if len(unique_hosts) + len(unique_serials) > int(max_items):
+        raise ValueError(
+            f"filter selector count {len(unique_hosts) + len(unique_serials)} exceeds hard limit {max_items}"
+        )
+    active_bus = _require_nats_bus(bus)
+
+    async def _read_host(host_id: str) -> Optional[HostPresenceOut]:
+        try:
+            raw = await active_bus.kv_get(presence_bucket, host_presence_key(host_id))
+        except Exception:
+            logger.debug("v2_fleet_kv_read_host_failed host_id=%s", host_id, exc_info=True)
+            return None
+        if not raw:
+            return None
+        try:
+            proto = agent_v2_pb2.HostTelemetrySnapshot()
+            proto.ParseFromString(raw)
+        except Exception:
+            logger.debug("v2_fleet_kv_parse_host_failed host_id=%s", host_id, exc_info=True)
+            return None
+        devices = [
+            _device_presence_view_from_proto(d, default_host_id=str(proto.host_id or host_id))
+            for d in proto.devices
+        ]
+        return HostPresenceOut(
+            host_id=str(proto.host_id or host_id),
+            present=True,
+            agent_instance_id=str(proto.agent_instance_id or ""),
+            cpu_percent=round(float(proto.cpu_percent), 2),
+            memory_percent=round(float(proto.memory_percent), 2),
+            hdd_free_gb=int(proto.hdd_free_gb),
+            active_jobs=int(proto.active_jobs),
+            observed_at_unix_ms=int(proto.observed_at_unix_ms),
+            devices=devices,
+            capabilities=None,
+        )
+
+    async def _read_serial(serial: str) -> Optional[DevicePresenceView]:
+        try:
+            raw = await active_bus.kv_get(presence_bucket, device_presence_key(serial))
+        except Exception:
+            logger.debug("v2_fleet_kv_read_serial_failed serial=%s", serial, exc_info=True)
+            return None
+        if not raw:
+            return None
+        try:
+            proto = agent_v2_pb2.DeviceTelemetryDelta()
+            proto.ParseFromString(raw)
+        except Exception:
+            logger.debug("v2_fleet_kv_parse_serial_failed serial=%s", serial, exc_info=True)
+            return None
+        view = _device_presence_view_from_proto(proto)
+        if not view.serial:
+            view.serial = serial
+        return view
+
+    host_results, serial_results = await asyncio.gather(
+        asyncio.gather(*(_read_host(h) for h in unique_hosts)),
+        asyncio.gather(*(_read_serial(s) for s in unique_serials)),
+    )
+    hosts: list[HostPresenceOut] = []
+    missing_hosts: list[str] = []
+    for host_id, item in zip(unique_hosts, host_results, strict=True):
+        if item is None:
+            missing_hosts.append(host_id)
+        else:
+            hosts.append(item)
+    devices: list[DevicePresenceView] = []
+    missing_serials: list[str] = []
+    for serial, item in zip(unique_serials, serial_results, strict=True):
+        if item is None:
+            missing_serials.append(serial)
+        else:
+            devices.append(item)
+    return {
+        "hosts": hosts,
+        "devices": devices,
+        "missing_host_ids": missing_hosts,
+        "missing_serials": missing_serials,
+    }
 
 
 async def mark_device_offline_on_kv_expiry(
@@ -1049,6 +1204,17 @@ async def mark_device_offline_on_kv_expiry(
             await bus.publish_core(
                 f"stp.events.presence.device_offline.{encode_kv_segment(serial)}",
                 serial.encode("utf-8"),
+            )
+        if is_ws_v2_enabled():
+            await _emit_fleet_ui_event_best_effort(
+                ROOM_FLEET_DEVICES,
+                "v2.device.offline_edge",
+                {
+                    "serial": serial,
+                    "host_id": affected_host_id or "",
+                    "reason": "kv_ttl_expired",
+                    "expired_revision": int(expired_revision) if expired_revision is not None else 0,
+                },
             )
     return flipped
 
@@ -1217,3 +1383,16 @@ async def stop_presence_watcher() -> None:
     _presence_watcher = None
     if watcher is not None:
         await watcher.stop()
+
+
+def get_presence_watcher() -> Optional[DevicePresenceWatcher]:
+    """只读返回模块级 DevicePresenceWatcher 单例（供监控健康聚合）。"""
+    return _presence_watcher
+
+
+def get_presence_watcher_status() -> dict[str, Any]:
+    watcher = _presence_watcher
+    return {
+        "enabled": bool(is_telemetry_kv_enabled()),
+        "running": bool(watcher is not None and watcher.is_running),
+    }

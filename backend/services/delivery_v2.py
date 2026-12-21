@@ -61,6 +61,8 @@ from backend.models.host import Device
 from backend.models.job import JobInstance
 from backend.models.log_funnel_v2 import V2JobStreamState, V2LogOccurrence
 from backend.models.plan_run import PlanRun, PlanRunHost
+from backend.realtime.event_hub import is_ws_v2_enabled, publish_ui_event
+from backend.services.admission_v2 import classify_plan_run_engine
 from backend.services.audit_writer import record_audit_async
 from backend.services.jira_handoff_identity import (
     FORM_COLUMNS,
@@ -339,6 +341,7 @@ class _ProjectionSnapshot:
     states_by_job: dict[int, _StreamView]
     occurrences: tuple[_OccurrenceView, ...]
     latest_package: Optional[dict[str, Any]]
+    execution_engine: str = "v1"
 
 
 def _snapshot_run(run: PlanRun) -> _RunView:
@@ -601,6 +604,9 @@ async def _load_projection_snapshot(
     )
     latest_row = pkg_res.scalar_one_or_none()
     latest_package = _package_summary(latest_row) if latest_row is not None else None
+    execution_engine = await classify_plan_run_engine(
+        session, root_plan_run_id=root_id,
+    )
 
     return _ProjectionSnapshot(
         root_id=root_id,
@@ -610,6 +616,7 @@ async def _load_projection_snapshot(
         states_by_job=states_by_job,
         occurrences=occurrences,
         latest_package=latest_package,
+        execution_engine=execution_engine,
     )
 
 
@@ -738,7 +745,11 @@ def _collect_projection_from_snapshot(
             host = job.host_id if job is not None else ""
         if host:
             hosts_with_state.add(host)
-    missing_hosts = sorted(h for h in snapshot.expected_hosts if h not in hosts_with_state)
+    # I2：纯 V1 根树不存在 V2 日志流事实，不得误报 host_not_collected / stream_state_missing。
+    if snapshot.execution_engine == "v1":
+        missing_hosts = []
+    else:
+        missing_hosts = sorted(h for h in snapshot.expected_hosts if h not in hosts_with_state)
     for host in missing_hosts:
         log_gaps.append(_gap(
             "host_not_collected",
@@ -752,6 +763,8 @@ def _collect_projection_from_snapshot(
     for job in terminal_jobs:
         st = snapshot.states_by_job.get(job.job_id)
         if st is None:
+            if snapshot.execution_engine == "v1":
+                continue
             log_gaps.append(_gap(
                 "stream_state_missing",
                 f"job:{job.job_id}",
@@ -951,6 +964,7 @@ def _collect_projection_from_snapshot(
     return {
         "root_plan_run_id": root_id,
         "plan_run_ids": [run.plan_run_id for run in runs],
+        "execution_engine": snapshot.execution_engine,
         "generated_at": _iso(now),
         "execution_state": execution_state,
         "log_convergence_state": log_convergence_state,
@@ -994,6 +1008,22 @@ def _collect_projection_from_snapshot(
         },
         "latest_package": latest_package,
     }
+
+
+async def _emit_delivery_ui_event_best_effort(
+    room: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """轻量 EventHub 推送：WS 未启用静默跳过，异常不拖垮主流程（I1）。"""
+    if not is_ws_v2_enabled():
+        return
+    try:
+        await publish_ui_event(room, event_type, payload)
+    except Exception:
+        logger.debug(
+            "v2_delivery_ui_emit_failed room=%s type=%s", room, event_type, exc_info=True,
+        )
 
 
 async def build_root_tree_projection(
@@ -2056,6 +2086,23 @@ async def create_freeze_package(
                     pass
         raise
 
+    await _emit_delivery_ui_event_best_effort(
+        f"plan_run:{snapshot.root_id}",
+        "v2.delivery.package_frozen",
+        {
+            "package_id": manifest_body.get("package_id"),
+            "root_plan_run_id": snapshot.root_id,
+            "plan_run_ids": list(manifest_body.get("plan_run_ids") or []),
+            "status": manifest_body.get("status"),
+            "manifest_sha256": manifest_body.get("manifest_sha256"),
+            "execution_state": manifest_body.get("execution_state"),
+            "log_convergence_state": manifest_body.get("log_convergence_state"),
+            "confirm_known_gaps": bool(manifest_body.get("confirm_known_gaps")),
+            "gap_count": len(manifest_body.get("gaps") or []),
+            "slice_count": len(slice_summaries),
+            "created_by": manifest_body.get("created_by"),
+        },
+    )
     return manifest_body
 
 

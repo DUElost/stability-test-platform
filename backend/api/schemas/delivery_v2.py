@@ -113,6 +113,7 @@ class DeliveryV2PackageListItemOut(DeliveryV2PackageSummaryOut):
 class DeliveryV2ProjectionOut(BaseModel):
     root_plan_run_id: int
     plan_run_ids: list[int]
+    execution_engine: str = "v1"
     generated_at: Optional[str] = None
     execution_state: str
     log_convergence_state: str
@@ -269,6 +270,16 @@ class DeliveryV2ExportOut(BaseModel):
     created_at: Optional[str] = None
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
+
+
+class DeliveryV2ExportCancelIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = Field(
+        default=False,
+        description="仅 admin 可用：显式强撤尚未过期的 RUNNING 导出任务",
+    )
+    reason: Optional[str] = Field(default=None, max_length=512)
 
 
 class DeliveryV2ExportClaimIn(BaseModel):

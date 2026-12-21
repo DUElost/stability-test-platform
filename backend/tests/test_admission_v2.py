@@ -27,12 +27,14 @@ from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus, PlanRunStatus
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance
+from backend.models.log_funnel_v2 import V2JobStreamState
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 import backend.services.admission_v2 as admission_v2_mod
 from backend.services.admission_v2 import (
     admit_plan_run_v2,
+    classify_plan_run_engine,
     evaluate_hosts_from_kv,
     evaluate_plan_run_readiness_v2,
     flush_pending_dispatches_v2,
@@ -250,12 +252,26 @@ async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(
         assert pr is not None
         assert pr.status == PlanRunStatus.RUNNING.value
         assert pr.total_job_count == 1
+        assert pr.run_context["execution_engine"] == "v2"
         job = (await session.execute(select(JobInstance).where(JobInstance.plan_run_id == run_id))).scalar_one()
         assert job.status == JobStatus.PENDING.value
         assert job.device_id == dev_id
         lease = (await session.execute(select(DeviceLease).where(DeviceLease.device_id == dev_id))).scalar_one()
         assert lease.status == LeaseStatus.ACTIVE.value
         assert lease.lease_generation == 1
+        st = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job.id)
+            )
+        ).scalar_one()
+        assert st.plan_run_id == run_id
+        assert st.root_plan_run_id == (pr.root_plan_run_id or pr.id)
+        assert st.execution_epoch == 1
+        assert st.lease_fencing_token == 1
+        assert st.device_serial
+        assert st.host_id == "host-ready"
+        assert await classify_plan_run_engine(session, plan_run_id=run_id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=run_id) == "v2"
 
     # 校验发往 NATS STP_COMMANDS 的 Protobuf StageDispatchCommand 携带完整步骤、专项、有效时长与代次（R5）
     dispatch_msgs = [m for m in bus.js_events if ".dispatch" in m[0]]
@@ -281,6 +297,74 @@ async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(
     assert step0.interval_seconds == 60
     assert len(step0.required_packages) == 1
     assert step0.required_packages[0].sha256 == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_classify_plan_run_engine_handles_explicit_v1_mixed_and_legacy_rows(async_db_factory):
+    """I2：统一引擎判据兼容显式 v1/v2 标记、混合根树与无标记的存量 V2 事实行。"""
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    async with async_db_factory() as session:
+        plan = Plan(name=f"engine-{uuid.uuid4().hex[:6]}", timeout_seconds=3600)
+        session.add(plan)
+        await session.flush()
+        v1_run = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v1"},
+            started_at=now,
+        )
+        session.add(v1_run)
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=v1_run.id) == "v1"
+
+        v2_child = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=v1_run.id,
+            parent_plan_run_id=v1_run.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=1,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v2"},
+            started_at=now,
+        )
+        session.add(v2_child)
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=v2_child.id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=v1_run.id) == "mixed"
+
+        # 存量数据：无 execution_engine 键，但存在 v2_job_stream_state 行 → v2
+        legacy_run = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.RUNNING.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+        )
+        session.add(legacy_run)
+        await session.flush()
+        session.add(V2JobStreamState(
+            job_id=990001,
+            plan_run_id=legacy_run.id,
+            root_plan_run_id=legacy_run.id,
+            host_id="host-legacy",
+            device_serial="SER-LEGACY",
+            platform="MTK",
+            execution_epoch=1,
+            lease_fencing_token=1,
+        ))
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=legacy_run.id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=legacy_run.id) == "v2"
+        await session.rollback()
 
 
 @pytest.mark.asyncio

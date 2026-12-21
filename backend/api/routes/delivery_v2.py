@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.response import ApiResponse, ok
 from backend.api.routes.auth import User, get_current_active_user
 from backend.api.schemas.delivery_v2 import (
+    DeliveryV2ExportCancelIn,
     DeliveryV2ExportClaimIn,
     DeliveryV2ExportClaimOut,
     DeliveryV2ExportCompleteIn,
@@ -34,6 +35,7 @@ from backend.api.schemas.delivery_v2 import (
 )
 from backend.core.database import get_async_db
 from backend.services.delivery_export_v2 import (
+    cancel_delivery_export,
     claim_delivery_export,
     complete_delivery_export,
     get_delivery_export,
@@ -230,6 +232,34 @@ async def get_delivery_export_status(
     """查询单个 B 段受控导出任务状态与回执。"""
     try:
         result = await get_delivery_export(db, export_id)
+    except DeliveryV2Error as exc:
+        _raise_http(exc)
+    return ok(DeliveryV2ExportOut.model_validate(result))
+
+
+@router.post(
+    "/exports/{export_id}/cancel",
+    response_model=ApiResponse[DeliveryV2ExportOut],
+)
+async def post_cancel_delivery_export(
+    export_id: str,
+    request: Request,
+    body: Optional[DeliveryV2ExportCancelIn] = None,
+    db: AsyncSession = Depends(get_async_db),
+    user: User = Depends(get_current_active_user),
+):
+    """取消僵死导出任务释放局部唯一索引锁（保持冻结包 PENDING_EXPORT 可立即重发）。"""
+    try:
+        result = await cancel_delivery_export(
+            db,
+            export_id,
+            force=bool(body.force) if body is not None else False,
+            reason=body.reason if body is not None else None,
+            is_admin=(getattr(user, "role", None) == "admin"),
+            user_id=getattr(user, "id", None),
+            username=getattr(user, "username", None),
+            request=request,
+        )
     except DeliveryV2Error as exc:
         _raise_http(exc)
     return ok(DeliveryV2ExportOut.model_validate(result))
