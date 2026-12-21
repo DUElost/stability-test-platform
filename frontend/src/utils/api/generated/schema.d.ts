@@ -7914,7 +7914,7 @@ export interface components {
         };
         /**
          * ControlPlanePanel
-         * @description Health page left column: the control plane machine (8.202).
+         * @description Health page left column: the control plane machine (15.200).
          */
         ControlPlanePanel: {
             client_mount: components["schemas"]["ClientMount"];
@@ -15117,7 +15117,7 @@ export interface components {
          *
          *     During the co-located transition (share still on the control plane) this
          *     reuses the control plane's exporter and ``same_source`` is True. After the
-         *     share migrates off 8.202 it must scrape its own Prometheus job.
+         *     share migrates off the control plane it must scrape its own Prometheus job.
          */
         StorageServerPanel: {
             disk: components["schemas"]["FileServerStorage"];

@@ -1,6 +1,6 @@
 # 存储与部署角色：统一语义（别称对照）
 
-- **状态**：Living（2026-11-22：同步 ADR-0064 Accepted v1.0，登记 Agent host `firmware_cache/` 与 §4.4 hard mount 复议记录；B8 G0-b 已完成，见 2026-11-04 部署计划）
+- **状态**：Living（2026-12-21：控制面现 15.200；中心存储现网 15.4。2026-11-22：同步 ADR-0064 Accepted v1.0，登记 Agent host `firmware_cache/` 与 §4.4 hard mount 复议记录；B8 G0-b 已完成，见 2026-11-04 部署计划）
 - **目的**：角色、别称、env、IP 一一对应；冲突时以本文 + 代码为准
 - **关联**：ADR-0025、[方案 C 存储](./2026-plan-c-storage-and-access.md)、[#205](https://github.com/DUElost/stability-test-platform/issues/205)（健康页双目标，切盘前冻结）
 
@@ -14,7 +14,7 @@
 |---|--------|--------|
 | 1 | **设备** | Android 被测机 |
 | 2 | **Agent host** | 跑 Agent 的 Linux 机（约 20 台） |
-| 3 | **控制面** | FastAPI / Dashboard / SAQ，生产 **永远** `192.0.2.202` |
+| 3 | **控制面** | FastAPI / Dashboard / SAQ，生产现 **15.200** |
 | 4 | **中心存储（CIFS / NFS）** | 日志分享盘：`devices/`、`dedup/`、`jira/`、`_meta/`，以及 G6 登记的 `evidence/`；分发内容与 `jobs/` 属于控制面根 |
 | 5 | **PG** | 业务库（元数据，不是日志文件） |
 | 6 | **Redis** | 仅 SAQ broker（+ 可选 SocketIO adapter） |
@@ -68,7 +68,7 @@ G6 登记 `evidence/` 时沿用日志根。
 
 | 推荐名 | 类型 | 例子（当前过渡） | 谁用 |
 |--------|------|------------------|------|
-| **分享身份（UNC）** | 网络身份 | `//192.0.2.202/jxtinno/sonic_tinno` | fstab / `mount`；程序**不读** |
+| **分享身份（UNC）** | 网络身份 | `//192.0.2.4/jxtinno/sonic_tinno/stp` | fstab / `mount`；程序**不读** |
 | **共享根（挂载点）** | 本机路径 | `/mnt/nfs/aee_events`、`/home/android/aee-nfs` | `STP_AEE_NFS_ROOT` |
 
 20 台 Agent + 控制面的挂载路径字符串可以不同，必须指向**同一个 UNC**。  
@@ -101,7 +101,7 @@ G0-b 按切盘方案创建日志新挂载点；控制面根与旧日志保持原
 
 | 推荐名 | 合法别称 | 不要当成 |
 |--------|----------|----------|
-| 控制面 | 控制平面、backend、FastAPI、**8.202**（不迁） | CIFS（仅过渡期同机） |
+| 控制面 | 控制平面、backend、FastAPI、**15.200**（旧称 8.202） | CIFS / 中心存储 |
 | Dashboard | React、前端 | 整台控制面机 / CIFS |
 | `.env.backend` | 生产唯一 env 源 | `backend/.env`（本地开发覆盖） |
 | `logs/console` | `STP_RUN_CONSOLE_LOG_ROOT`、RunConsole | `/tmp`、CIFS |
@@ -126,7 +126,7 @@ G0-b 按切盘方案创建日志新挂载点；控制面根与旧日志保持原
 | 推荐名 | 合法别称 | 不要当成 |
 |--------|----------|----------|
 | 中心存储 | **CIFS**、**NFS**、中心日志服务器、L2、归档盘、sonic_tinno、`jxtinno` | 控制面、健康页 |
-| 15.4 / 15.4 CIFS | 角色外号 / ADR 目标态 | 「现网 UNC 已在 15.4」 |
+| 15.4 / 15.4 CIFS | 中心存储现网主机 | 控制面 |
 | `STP_AEE_NFS_ROOT` | 共享根主键（键名带 NFS，指向的就是中心存储挂载点） | `STP_FILE_SERVER_ADDRESS` |
 | `STP_NFS_ROOT` | Agent 上 hot-update 与 PipelineEngine 镜像控制面根（旧脚本 env）；控制面根未设置时回落日志根。控制面本机同名值不下发；脚本扫描用 `STP_SCRIPT_ROOT` | 独立脚本盘 |
 | `STP_AGENT_NFS_ROOT` | **已停用**（不再映射） | 第三块盘 |
@@ -178,9 +178,9 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 |--------|----------|------|
 | 共享存储健康页 | 文件服务器、File Server、`/storage`、`FileServerPage`、`GET /api/v1/stats/file-server` | 控制面 admin UI，**盯** CIFS + 控制面负载 |
 | `STP_FILE_SERVER_ADDRESS` | 健康页上**控制面**展示 IP | **不是** UNC，不是挂载点，不是 CIFS |
-| Prometheus | `/metrics`、`STP_PROMETHEUS_URL`、`job=file-server` | 现刮 8.202 |
+| Prometheus | `/metrics`、`STP_PROMETHEUS_URL`、`job=file-server` | 现刮控制面；中心存储另刮 15.4 |
 
-切盘后健康页应变为**双目标**（保留 8.202 + 增加 CIFS 机），见 [#205](https://github.com/DUElost/stability-test-platform/issues/205)。**当前冻结**，CIFS 仍在 8.202 时不要做。
+健康页已按 [#205](https://github.com/DUElost/stability-test-platform/issues/205) 分源：左栏控制面 15.200，右栏中心存储 15.4。
 
 ---
 
@@ -188,8 +188,9 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 
 | 别称 | 常被当成 | 实际 |
 |------|----------|------|
-| 8.202 | CIFS 或控制面（含糊） | **控制面**；过渡期 CIFS 同机 |
-| 15.4 | 现网 CIFS | 中心存储**外号/目标** |
+| 8.202 | 旧控制面地址 | 现网控制面 15.200 |
+| 15.200 | 控制面 | 中心存储 |
+| 15.4 | 现网中心存储 | 控制面 |
 | 9.4 | Agent 网段 | CIFS **候选机** |
 | NFS / CIFS | 两种协议、两台机器 | **都是中心存储（同一角色、同一台分享）** |
 | `STP_NFS_ROOT` | 独立脚本盘 | 镜像控制面根（未设置时回落日志根）；CP 拿它拼 `/scripts` 是误用 |
@@ -205,7 +206,7 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 | 键 | 角色 | 类型 |
 |----|------|------|
 | `API_URL` | Agent → 控制面 | URL |
-| `STP_FILE_SERVER_ADDRESS` | 健康页 → 控制面展示 IP | IP（现 8.202，切盘**不改**） |
+| `STP_FILE_SERVER_ADDRESS` | 健康页 → 控制面展示 IP | IP（现 15.200） |
 | `STP_AEE_LOCAL_ROOT` | Agent HDD | 本机路径 |
 | `STP_AEE_NFS_ROOT` | **中心存储** 挂载点（主键） | 本机路径；控制面与 Agent 指向同一 UNC |
 | `STP_AEE_CIFS_ROOT` / `STP_WATCHER_NFS_BASE_DIR` | 已删除（#289）——只认 `STP_AEE_NFS_ROOT` | 同盘路径或留空 |
@@ -214,7 +215,7 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 | `STP_LEGACY_LOG_STORAGE_ROOT` | 只读旧日志根；未设置不增加下载候选 | 本机路径，写入与清理不使用 |
 | `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | 扫描工具（本角色路径） | 控制面 = merge；Agent = scan |
 | `STP_AGENT_DEDUP_SCAN_*` | 控制面持有的 **Agent 侧**扫描工具路径 | hot-update 源键 |
-| `STP_AEE_SHARE_ADDRESS` / `_UNC` | **尚未落地**；#205 切盘时给健康页 B 栏 | CIFS 机 IP / UNC |
+| `STP_AEE_SHARE_ADDRESS` / `_UNC` | 健康页 B 栏中心存储机；现网已设 | CIFS 机 IP / UNC |
 
 `batch_hot_update` 只推 env，**不会**改 fstab。迁 CIFS 必须 remount。
 
@@ -222,12 +223,12 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 
 ## 7. 共享存储健康页（切盘后，#205）
 
-页永远挂在控制面。CIFS 迁离 8.202 后拆成：
+页永远挂在控制面。CIFS 迁离控制面后拆成：
 
 | 栏 | 盯谁 | 要点 |
 |----|------|------|
-| A | 控制面 8.202 | CPU/内存/本机是否已 **客户端挂载** CIFS；`STP_FILE_SERVER_ADDRESS` 不变 |
-| B | 中心存储（CIFS）9.4 或 15.4 | 容量 + **服务端** nfsd/export；须刮存储机 Prometheus |
+| A | 控制面 15.200 | CPU/内存/本机是否已 **客户端挂载** CIFS；`STP_FILE_SERVER_ADDRESS` 跟随控制面 IP |
+| B | 中心存储（CIFS）15.4 | 容量 + **服务端**分享；须刮存储机 Prometheus |
 | C | Agent 挂载合规 | 心跳 `mount_status`，挂在 B 下 |
 | D | 各 host 设备日志盘（#273） | 心跳 `extra.disk_usage_aee`（`STP_AEE_LOCAL_ROOT` 所在文件系统）；`device_log_disks` 汇总 + ≥90% warning / ≥95% critical 告警，与 HddSpill 触发口径一致 |
 
@@ -244,6 +245,7 @@ PRUNE_LOCAL 可用余量；后者是 Linux 系统盘。两处数据分别来自�
 
 | 日期 | 变更 |
 |------|------|
+| 2026-12-21 | 控制面现网地址改为 15.200；中心存储现网 UNC 在 15.4 |
 | 2026-11-22 | 同步 ADR-0064（Accepted v1.0，经 U0 六轮复核通过与 Owner 裁决）：§4.2 登记 Agent 固件缓存角色（兼容 SSD/HDD 任意本地盘）；§4.4 记录 #4054 命中 hard mount 复议触发器与心跳非阻塞隔离裁决；同步顶栏 G0-b 已完成状态 |
 | 2026-11-02 | B8 G0-a：日志根与控制面根分离；旧日志只读下载；`STP_NFS_ROOT` 镜像控制面根。合入不等于 G0-b 切盘 |
 | 2026-09-25 | 同步 ADR-0053 v0.2 Accepted：内容对象、观察引用、派生工作区职责分离；实施尚未开始 |

@@ -10,7 +10,7 @@
 - 归属域：semantic-ownership center-storage-model（存储内容身份与引用边界已由 ADR-0053 接管；本 ADR 保留三阶段归档职责）
 - 版本记录：2026-09-25：同步 ADR-0053 v0.2 Accepted；D4 物理存储约束局部由新 ADR 取代，实施待开始。
 
-> **Living 部署注记（2026-08-09）**：文中「15.4 / 15.4 CIFS」= **中心存储角色**（目标态 / 上一代盘）。口头 **CIFS = NFS = 中心存储**（同一台分享）。STP 生产中心存储 **过渡**挂在控制面同机 `192.0.2.202`；控制面 IP 不迁。目标独立盘 15.4 或 9.4。侧栏「文件服务器」是控制面健康页，不是中心存储。`STP_NFS_ROOT` 与 `STP_AEE_NFS_ROOT` 同角色。别称对照：[2026-storage-roles-and-aliases.md](../design/2026-storage-roles-and-aliases.md)；切盘后健康页双目标 [#205](https://github.com/DUElost/stability-test-platform/issues/205)（当前冻结）。
+> **Living 部署注记（2026-12-21）**：文中「15.4 / 15.4 CIFS」= **中心存储角色**。口头 **CIFS = NFS = 中心存储**（同一台分享）。STP 生产中心存储现网在 15.4；控制面现 15.200。侧栏「文件服务器」是控制面健康页，不是中心存储。`STP_NFS_ROOT` 与 `STP_AEE_NFS_ROOT` 同角色。别称对照：[2026-storage-roles-and-aliases.md](../design/2026-storage-roles-and-aliases.md)；健康页双目标 [#205](https://github.com/DUElost/stability-test-platform/issues/205)。
 
 ## 背景
 

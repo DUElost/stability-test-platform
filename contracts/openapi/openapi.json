@@ -6388,7 +6388,7 @@
         "type": "object"
       },
       "ControlPlanePanel": {
-        "description": "Health page left column: the control plane machine (8.202).",
+        "description": "Health page left column: the control plane machine (15.200).",
         "properties": {
           "client_mount": {
             "$ref": "#/components/schemas/ClientMount"
@@ -23987,7 +23987,7 @@
         "type": "object"
       },
       "StorageServerPanel": {
-        "description": "Health page right column: the central storage machine.\n\nDuring the co-located transition (share still on the control plane) this\nreuses the control plane's exporter and ``same_source`` is True. After the\nshare migrates off 8.202 it must scrape its own Prometheus job.",
+        "description": "Health page right column: the central storage machine.\n\nDuring the co-located transition (share still on the control plane) this\nreuses the control plane's exporter and ``same_source`` is True. After the\nshare migrates off the control plane it must scrape its own Prometheus job.",
         "properties": {
           "disk": {
             "$ref": "#/components/schemas/FileServerStorage"

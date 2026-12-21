@@ -95,7 +95,7 @@ class HostProcessMemoryPanel(BaseModel):
 
 
 class ControlPlanePanel(BaseModel):
-    """Health page left column: the control plane machine (8.202)."""
+    """Health page left column: the control plane machine (15.200)."""
 
     node: NodeIdentity
     system: NodeSystem
@@ -113,7 +113,7 @@ class StorageServerPanel(BaseModel):
 
     During the co-located transition (share still on the control plane) this
     reuses the control plane's exporter and ``same_source`` is True. After the
-    share migrates off 8.202 it must scrape its own Prometheus job.
+    share migrates off the control plane it must scrape its own Prometheus job.
     """
 
     node: NodeIdentity
