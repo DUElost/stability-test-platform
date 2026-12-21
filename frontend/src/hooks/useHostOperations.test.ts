@@ -606,4 +606,111 @@ describe('useHostOperations', () => {
       }),
     );
   });
+
+  it('backs off and retries hot-update when hitting HTTP 429 (ApiError shape)', async () => {
+    const rateLimitErr = Object.assign(
+      new Error('Rate limit exceeded. Try again in 7 seconds.'),
+      {
+        status: 429,
+        originalError: {
+          response: {
+            status: 429,
+            headers: { 'retry-after': '7' },
+            data: { detail: 'Rate limit exceeded. Try again in 7 seconds.' },
+          },
+        },
+      },
+    );
+    vi.mocked(api.hotUpdate.trigger)
+      .mockRejectedValueOnce(rateLimitErr)
+      .mockResolvedValueOnce({
+        ok: true,
+        host_id: 'h1',
+        message: 'ok',
+      });
+
+    const waitCalls: number[] = [];
+    const onTerminal = vi.fn();
+    const { result } = renderHook(() => useHostOperations({ concurrency: 1, onTerminal }));
+
+    const captured: { batch: HotUpdateBatchResult | null } = { batch: null };
+    await act(async () => {
+      captured.batch = await result.current.startHotUpdateBatch(
+        [{ hostId: 'h1', label: 'host-1' }],
+        {
+          rateLimitWaitFn: async (ms) => {
+            waitCalls.push(ms);
+          },
+        },
+      );
+    });
+
+    expect(waitCalls).toEqual([7000]);
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(2);
+    expect(captured.batch?.succeeded).toHaveLength(1);
+    expect(captured.batch?.failed).toHaveLength(0);
+    expect(onTerminal).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: 'h1', ok: true, batchSize: 1 }),
+    );
+  });
+
+  it('fails cleanly with httpStatus=429 when rate-limit retries are exhausted and handles ApiError 409', async () => {
+    const rateLimitErr = Object.assign(
+      new Error('Rate limit exceeded. Try again in 3 seconds.'),
+      { status: 429 },
+    );
+    const conflictApiErr = Object.assign(new Error('Host has active jobs'), {
+      status: 409,
+      details: {
+        message: 'Host has active jobs',
+        active_jobs: [{ id: 1 }],
+        retry_after_seconds: 9,
+      },
+    });
+    vi.mocked(api.hotUpdate.trigger)
+      .mockRejectedValueOnce(rateLimitErr)
+      .mockRejectedValueOnce(rateLimitErr)
+      .mockRejectedValueOnce(conflictApiErr);
+
+    const waitCalls: number[] = [];
+    const onTerminal = vi.fn();
+    const { result } = renderHook(() => useHostOperations({ concurrency: 1, onTerminal }));
+
+    const captured: { batch: HotUpdateBatchResult | null } = { batch: null };
+    await act(async () => {
+      captured.batch = await result.current.startHotUpdateBatch(
+        [
+          { hostId: 'h1', label: 'host-1' },
+          { hostId: 'h2', label: 'host-2' },
+        ],
+        {
+          rateLimitMaxRetries: 1,
+          rateLimitWaitFn: async (ms) => {
+            waitCalls.push(ms);
+          },
+        },
+      );
+    });
+
+    expect(waitCalls.length).toBeGreaterThanOrEqual(1);
+    expect(waitCalls[0]).toBe(3000);
+    expect(captured.batch?.failed).toEqual([
+      expect.objectContaining({
+        hostId: 'h1',
+        httpStatus: 429,
+        error: 'Rate limit exceeded. Try again in 3 seconds.',
+      }),
+    ]);
+    expect(captured.batch?.skipped).toEqual([
+      expect.objectContaining({
+        hostId: 'h2',
+        httpStatus: 409,
+        activeJobCount: 1,
+        retryAfterSeconds: 9,
+      }),
+    ]);
+    expect(onTerminal).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: 'h1', batchSize: 2 }),
+    );
+  });
 });

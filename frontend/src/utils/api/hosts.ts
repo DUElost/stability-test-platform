@@ -1,4 +1,5 @@
 import apiClient, { unwrapApiResponse } from './client';
+import type { components } from './generated/schema';
 import { fetchAllPages } from './paginate';
 import type {
   ApiResponseEnvelope,
@@ -33,6 +34,16 @@ function compactHostFilterParams(
   if (params.q && params.q.trim()) out.q = params.q.trim();
   return out;
 }
+
+type GeneratedSchemas = components['schemas'];
+
+/** ADR-0078 D1：安全批量热更新预检请求/响应类型直接从 OpenAPI 生成物派生。 */
+export type HostHotUpdatePrecheckRequest = GeneratedSchemas['HostHotUpdatePrecheckIn'];
+export type HostHotUpdatePrecheckEligibleItem =
+  GeneratedSchemas['HostHotUpdatePrecheckEligibleItem'];
+export type HostHotUpdatePrecheckSkippedItem =
+  GeneratedSchemas['HostHotUpdatePrecheckSkippedItem'];
+export type HostHotUpdatePrecheckResponse = GeneratedSchemas['HostHotUpdatePrecheckOut'];
 
 export interface HostMutationInput {
   name: string;
@@ -105,6 +116,14 @@ export const hosts = {
       apiClient.post<ApiResponseEnvelope<HostSelectionPreview>>(
         '/hosts/selection-preview',
         body,
+      ),
+    ),
+  /** 安全批量热更新单请求预检（替代前端逐台 2N GET 扇出）。 */
+  hotUpdatePrecheck: (hostIds: Array<string | number>) =>
+    unwrapApiResponse(
+      apiClient.post<ApiResponseEnvelope<HostHotUpdatePrecheckResponse>>(
+        '/hosts/hot-update-precheck',
+        { host_ids: hostIds.map((id) => String(id)) },
       ),
     ),
 };
