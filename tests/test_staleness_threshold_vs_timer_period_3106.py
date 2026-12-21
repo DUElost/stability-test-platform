@@ -177,9 +177,9 @@ def test_every_staleness_expression_has_a_derivable_period() -> None:
         period_seconds(metric)  # 内部断言即判据
 
 
-def test_predicate_and_parsers_have_teeth() -> None:
+def test_predicate_and_parsers_have_teeth(tmp_path: Path) -> None:
     """变异自证：本判据必须能判红 #3106 的那个形状（172800 配周级），
-    同时放行三条现行正确配置——否则「出口形同虚设」或「恒红被忽略」。"""
+    同时放行现行正确配置——否则「出口形同虚设」或「恒红被忽略」。"""
     week = 7 * DAY
     assert not _ratio_ok(172800, week), "0.29× 的 #3106 形状被放行了"
     assert _ratio_ok(1209600, week), "2× 周级被误杀"
@@ -187,8 +187,10 @@ def test_predicate_and_parsers_have_teeth() -> None:
     assert _ratio_ok(3600, 300), "现行 stp-pg-guard（5min 配 1h）被误杀"
     assert not _ratio_ok(86400, DAY), "1× 周期被放行了（一次抖动即 page）"
 
-    # 解析器对着真实单元取值，而不是对着本文件的假设。
-    assert timer_period_seconds(TIMER_DIR / "stp-skill-usage.timer") == week
+    # 解析器对着真实单元取值；周级 OnCalendar 另用合成 timer 守住解析分支（stp-skill-usage.timer 已退役）。
+    weekly_timer = tmp_path / "synthetic-weekly.timer"
+    weekly_timer.write_text("[Timer]\nOnCalendar=Mon *-*-* 09:30:00\n", encoding="utf-8")
+    assert timer_period_seconds(weekly_timer) == week
     assert timer_period_seconds(TIMER_DIR / "stp-script-guard.timer") == DAY
     assert timer_period_seconds(TIMER_DIR / "stp-pg-guard.timer") == 300
     assert cron_period_seconds("30 9 * * *") == DAY
