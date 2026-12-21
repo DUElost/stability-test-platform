@@ -2112,6 +2112,32 @@
         "title": "ApiResponse[ExportResultOut]",
         "type": "object"
       },
+      "ApiResponse_FleetLiveTelemetryOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FleetLiveTelemetryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[FleetLiveTelemetryOut]",
+        "type": "object"
+      },
       "ApiResponse_HandoffBundleOut_": {
         "properties": {
           "data": {
@@ -3244,6 +3270,32 @@
         "title": "ApiResponse[PlanRunListPageOut]",
         "type": "object"
       },
+      "ApiResponse_PlanRunLiveStateOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanRunLiveStateOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[PlanRunLiveStateOut]",
+        "type": "object"
+      },
       "ApiResponse_PlanRunLogEventsOut_": {
         "properties": {
           "data": {
@@ -3268,6 +3320,32 @@
           }
         },
         "title": "ApiResponse[PlanRunLogEventsOut]",
+        "type": "object"
+      },
+      "ApiResponse_PlanRunLogMonitorOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanRunLogMonitorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[PlanRunLogMonitorOut]",
         "type": "object"
       },
       "ApiResponse_PlanRunSummaryOut_": {
@@ -3996,6 +4074,32 @@
           }
         },
         "title": "ApiResponse[V2InfraHealthOut]",
+        "type": "object"
+      },
+      "ApiResponse_V2SystemHealthOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/V2SystemHealthOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[V2SystemHealthOut]",
         "type": "object"
       },
       "ApiResponse_ValidateOut_": {
@@ -5904,6 +6008,60 @@
         "title": "ClientMount",
         "type": "object"
       },
+      "CollectorHealthOut": {
+        "properties": {
+          "alert_active": {
+            "default": false,
+            "title": "Alert Active",
+            "type": "boolean"
+          },
+          "baseline_frozen_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Frozen At"
+          },
+          "blind": {
+            "default": false,
+            "title": "Blind",
+            "type": "boolean"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "last_poll_ok_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Poll Ok At"
+          },
+          "status": {
+            "default": "UNSPECIFIED",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "title": "CollectorHealthOut",
+        "type": "object"
+      },
       "CompatRerunOut": {
         "description": "``GET /plan-runs/{id}/dedup/compat-reruns`` 单条兼容补跑登记。",
         "properties": {
@@ -7025,6 +7183,32 @@
         "title": "DedupStatusOut",
         "type": "object"
       },
+      "DeliveryExportMonitorCountsOut": {
+        "properties": {
+          "in_flight": {
+            "default": 0,
+            "title": "In Flight",
+            "type": "integer"
+          },
+          "pending": {
+            "default": 0,
+            "title": "Pending",
+            "type": "integer"
+          },
+          "running": {
+            "default": 0,
+            "title": "Running",
+            "type": "integer"
+          },
+          "stale": {
+            "default": 0,
+            "title": "Stale",
+            "type": "integer"
+          }
+        },
+        "title": "DeliveryExportMonitorCountsOut",
+        "type": "object"
+      },
       "DeliveryV2ArtifactMetaOut": {
         "properties": {
           "filename": {
@@ -7121,6 +7305,31 @@
           "jobs_active"
         ],
         "title": "DeliveryV2ExecutionOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportCancelIn": {
+        "additionalProperties": false,
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "仅 admin 可用：显式强撤尚未过期的 RUNNING 导出任务",
+            "title": "Force",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "DeliveryV2ExportCancelIn",
         "type": "object"
       },
       "DeliveryV2ExportClaimIn": {
@@ -8209,6 +8418,11 @@
           },
           "execution": {
             "$ref": "#/components/schemas/DeliveryV2ExecutionOut"
+          },
+          "execution_engine": {
+            "default": "v1",
+            "title": "Execution Engine",
+            "type": "string"
           },
           "execution_state": {
             "title": "Execution State",
@@ -11680,6 +11894,78 @@
           "inode_used_pct"
         ],
         "title": "FileServerStorage",
+        "type": "object"
+      },
+      "FleetLiveTelemetryOut": {
+        "description": "``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应（降级恒 HTTP 200）。",
+        "properties": {
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "degraded_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Code"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/DevicePresenceView"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/HostPresenceOut"
+            },
+            "title": "Hosts",
+            "type": "array"
+          },
+          "kv_available": {
+            "default": false,
+            "title": "Kv Available",
+            "type": "boolean"
+          },
+          "missing_host_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Host Ids",
+            "type": "array"
+          },
+          "missing_serials": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Serials",
+            "type": "array"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "FleetLiveTelemetryOut",
         "type": "object"
       },
       "GuardHeartbeatIn": {
@@ -15553,6 +15839,83 @@
         "title": "JobInstanceOut",
         "type": "object"
       },
+      "JobLiveStateOut": {
+        "properties": {
+          "collector_health": {
+            "$ref": "#/components/schemas/CollectorHealthOut"
+          },
+          "current_stage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StageProgressOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device_serial": {
+            "default": "",
+            "title": "Device Serial",
+            "type": "string"
+          },
+          "effective_timing_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Timing Start"
+          },
+          "execution_epoch": {
+            "default": 0,
+            "title": "Execution Epoch",
+            "type": "integer"
+          },
+          "host_id": {
+            "default": "",
+            "title": "Host Id",
+            "type": "string"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "launch_receipt": {
+            "$ref": "#/components/schemas/LaunchReceiptOut"
+          },
+          "lease_fencing_token": {
+            "default": 0,
+            "title": "Lease Fencing Token",
+            "type": "integer"
+          },
+          "six_stage_progress": {
+            "items": {
+              "$ref": "#/components/schemas/StageProgressOut"
+            },
+            "title": "Six Stage Progress",
+            "type": "array"
+          },
+          "status": {
+            "default": "",
+            "title": "Status",
+            "type": "string"
+          },
+          "stream_state": {
+            "additionalProperties": true,
+            "title": "Stream State",
+            "type": "object"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "JobLiveStateOut",
+        "type": "object"
+      },
       "JobManualActionIn": {
         "properties": {
           "reason": {
@@ -15799,6 +16162,77 @@
         "title": "JobStatusUpdate",
         "type": "object"
       },
+      "LaunchReceiptOut": {
+        "properties": {
+          "active_pid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Pid"
+          },
+          "launched_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Launched At"
+          },
+          "present": {
+            "default": false,
+            "title": "Present",
+            "type": "boolean"
+          },
+          "probe_evidence": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probe Evidence"
+          },
+          "segment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Id"
+          },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
+          "verified": {
+            "default": false,
+            "title": "Verified",
+            "type": "boolean"
+          }
+        },
+        "title": "LaunchReceiptOut",
+        "type": "object"
+      },
       "LogArtifactOut": {
         "properties": {
           "artifact_type": {
@@ -15830,6 +16264,276 @@
           "created_at"
         ],
         "title": "LogArtifactOut",
+        "type": "object"
+      },
+      "LogMonitorHostAlertOut": {
+        "properties": {
+          "alert_active": {
+            "default": false,
+            "title": "Alert Active",
+            "type": "boolean"
+          },
+          "blind": {
+            "default": false,
+            "title": "Blind",
+            "type": "boolean"
+          },
+          "collector_health_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collector Health Detail"
+          },
+          "collector_health_status": {
+            "default": "",
+            "title": "Collector Health Status",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "job_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Job Ids",
+            "type": "array"
+          },
+          "jobs_total": {
+            "default": 0,
+            "title": "Jobs Total",
+            "type": "integer"
+          },
+          "jobs_with_state": {
+            "default": 0,
+            "title": "Jobs With State",
+            "type": "integer"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "state": {
+            "default": "NO_STATE",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id"
+        ],
+        "title": "LogMonitorHostAlertOut",
+        "type": "object"
+      },
+      "LogMonitorIssueGroupOut": {
+        "properties": {
+          "build_version": {
+            "default": "",
+            "title": "Build Version",
+            "type": "string"
+          },
+          "build_version_missing": {
+            "default": false,
+            "title": "Build Version Missing",
+            "type": "boolean"
+          },
+          "count": {
+            "default": 0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "device_count": {
+            "default": 0,
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "device_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Device Ids",
+            "type": "array"
+          },
+          "event_subtype": {
+            "default": "",
+            "title": "Event Subtype",
+            "type": "string"
+          },
+          "host_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Host Ids",
+            "type": "array"
+          },
+          "issue_signature": {
+            "default": "",
+            "title": "Issue Signature",
+            "type": "string"
+          },
+          "issue_signature_id": {
+            "title": "Issue Signature Id",
+            "type": "integer"
+          },
+          "occurred_first_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred First At"
+          },
+          "occurred_last_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred Last At"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "process_name": {
+            "default": "",
+            "title": "Process Name",
+            "type": "string"
+          },
+          "representative": {
+            "additionalProperties": true,
+            "title": "Representative",
+            "type": "object"
+          },
+          "risk_level": {
+            "default": "UNKNOWN",
+            "title": "Risk Level",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "issue_signature_id"
+        ],
+        "title": "LogMonitorIssueGroupOut",
+        "type": "object"
+      },
+      "LogMonitorStreamOut": {
+        "properties": {
+          "ack_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ack Status"
+          },
+          "alert_active": {
+            "default": false,
+            "title": "Alert Active",
+            "type": "boolean"
+          },
+          "blind": {
+            "default": false,
+            "title": "Blind",
+            "type": "boolean"
+          },
+          "collector_health_status": {
+            "default": "UNSPECIFIED",
+            "title": "Collector Health Status",
+            "type": "string"
+          },
+          "device_serial": {
+            "default": "",
+            "title": "Device Serial",
+            "type": "string"
+          },
+          "host_id": {
+            "default": "",
+            "title": "Host Id",
+            "type": "string"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "log_occurrence_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Occurrence Count"
+          },
+          "log_stream_complete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Stream Complete"
+          },
+          "log_stream_final_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Stream Final Seq"
+          },
+          "max_received_seq": {
+            "default": 0,
+            "title": "Max Received Seq",
+            "type": "integer"
+          },
+          "received_occurrence_count": {
+            "default": 0,
+            "title": "Received Occurrence Count",
+            "type": "integer"
+          },
+          "terminal_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal Status"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "LogMonitorStreamOut",
         "type": "object"
       },
       "LogSignalBatchIn": {
@@ -16070,6 +16774,27 @@
           }
         },
         "title": "MarkReadIn",
+        "type": "object"
+      },
+      "MonitoringComponentStateOut": {
+        "properties": {
+          "detail": {
+            "additionalProperties": true,
+            "title": "Detail",
+            "type": "object"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "running": {
+            "default": false,
+            "title": "Running",
+            "type": "boolean"
+          }
+        },
+        "title": "MonitoringComponentStateOut",
         "type": "object"
       },
       "NetworkSessionAuditOverrideIn": {
@@ -19264,6 +19989,106 @@
         "title": "PlanRunListStatsOut",
         "type": "object"
       },
+      "PlanRunLiveStateOut": {
+        "description": "``GET /api/v2/plan-runs/{plan_run_id}/live-state`` 响应。",
+        "properties": {
+          "blind_job_count": {
+            "default": 0,
+            "title": "Blind Job Count",
+            "type": "integer"
+          },
+          "collector_health_blind": {
+            "default": false,
+            "title": "Collector Health Blind",
+            "type": "boolean"
+          },
+          "effective_timing_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Timing Start"
+          },
+          "execution_engine": {
+            "default": "v1",
+            "title": "Execution Engine",
+            "type": "string"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/JobLiveStateOut"
+            },
+            "title": "Jobs",
+            "type": "array"
+          },
+          "kv_available": {
+            "default": false,
+            "title": "Kv Available",
+            "type": "boolean"
+          },
+          "launch_receipt_count": {
+            "default": 0,
+            "title": "Launch Receipt Count",
+            "type": "integer"
+          },
+          "plan_run_id": {
+            "default": 0,
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Plan Run Id"
+          },
+          "stages": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Stages",
+            "type": "object"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "PlanRunLiveStateOut",
+        "type": "object"
+      },
       "PlanRunLogEventOut": {
         "description": "Single device log event row — archive authority (#529).",
         "properties": {
@@ -19465,6 +20290,100 @@
           "items"
         ],
         "title": "PlanRunLogEventsOut",
+        "type": "object"
+      },
+      "PlanRunLogMonitorOut": {
+        "description": "``GET /api/v2/plan-runs/{plan_run_id}/log-monitor`` 响应。",
+        "properties": {
+          "blind_host_count": {
+            "default": 0,
+            "title": "Blind Host Count",
+            "type": "integer"
+          },
+          "device_count": {
+            "default": 0,
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "execution_engine": {
+            "default": "v1",
+            "title": "Execution Engine",
+            "type": "string"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "host_alerts": {
+            "items": {
+              "$ref": "#/components/schemas/LogMonitorHostAlertOut"
+            },
+            "title": "Host Alerts",
+            "type": "array"
+          },
+          "issue_groups": {
+            "items": {
+              "$ref": "#/components/schemas/LogMonitorIssueGroupOut"
+            },
+            "title": "Issue Groups",
+            "type": "array"
+          },
+          "occurrence_count": {
+            "default": 0,
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "plan_run_id": {
+            "default": 0,
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "representative_upload_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Representative Upload Counts",
+            "type": "object"
+          },
+          "risk_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Risk Counts",
+            "type": "object"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Plan Run Id"
+          },
+          "streams": {
+            "items": {
+              "$ref": "#/components/schemas/LogMonitorStreamOut"
+            },
+            "title": "Streams",
+            "type": "array"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "PlanRunLogMonitorOut",
         "type": "object"
       },
       "PlanRunMinimapDeviceOut": {
@@ -23601,6 +24520,69 @@
         "title": "StageOut",
         "type": "object"
       },
+      "StageProgressOut": {
+        "properties": {
+          "emitted_at_unix_ms": {
+            "default": 0,
+            "title": "Emitted At Unix Ms",
+            "type": "integer"
+          },
+          "execution_epoch": {
+            "default": 0,
+            "title": "Execution Epoch",
+            "type": "integer"
+          },
+          "lease_fencing_token": {
+            "default": 0,
+            "title": "Lease Fencing Token",
+            "type": "integer"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "observed": {
+            "default": false,
+            "title": "Observed",
+            "type": "boolean"
+          },
+          "outcome": {
+            "default": "",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "proto_stage": {
+            "default": "",
+            "title": "Proto Stage",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "status": {
+            "default": "PENDING",
+            "title": "Status",
+            "type": "string"
+          },
+          "step_id": {
+            "default": "",
+            "title": "Step Id",
+            "type": "string"
+          },
+          "track": {
+            "default": "",
+            "title": "Track",
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage"
+        ],
+        "title": "StageProgressOut",
+        "type": "object"
+      },
       "StageStepOut": {
         "properties": {
           "device_failed": {
@@ -25631,6 +26613,49 @@
           "object_store_ready"
         ],
         "title": "V2InfraHealthOut",
+        "type": "object"
+      },
+      "V2SystemHealthOut": {
+        "description": "``GET /api/v2/system/health`` 响应（非 admin 已由服务端脱敏）。",
+        "properties": {
+          "components": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MonitoringComponentStateOut"
+            },
+            "title": "Components",
+            "type": "object"
+          },
+          "delivery_exports": {
+            "$ref": "#/components/schemas/DeliveryExportMonitorCountsOut"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "infrastructure": {
+            "additionalProperties": true,
+            "title": "Infrastructure",
+            "type": "object"
+          },
+          "sanitized": {
+            "default": false,
+            "title": "Sanitized",
+            "type": "boolean"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "V2SystemHealthOut",
         "type": "object"
       },
       "ValidateOut": {
@@ -44436,6 +45461,71 @@
         ]
       }
     },
+    "/api/v2/delivery/exports/{export_id}/cancel": {
+      "post": {
+        "description": "取消僵死导出任务释放局部唯一索引锁（保持冻结包 PENDING_EXPORT 可立即重发）。",
+        "operationId": "post_cancel_delivery_export_api_v2_delivery_exports__export_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryV2ExportCancelIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Cancel Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
     "/api/v2/delivery/exports/{export_id}/claim": {
       "post": {
         "description": "15.4/8.31 stp-exporter 原子认领导出任务并获取新鲜预签名 GET URL。",
@@ -45080,6 +46170,206 @@
         "summary": "V2 Events Sse Stream",
         "tags": [
           "realtime-v2"
+        ]
+      }
+    },
+    "/api/v2/fleet/live-telemetry": {
+      "get": {
+        "description": "有界读取机队实时 KV 遥测（强制显式过滤且单次 ≤ 200 选择器）。",
+        "operationId": "get_v2_fleet_live_telemetry_api_v2_fleet_live_telemetry_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "host_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Ids"
+            }
+          },
+          {
+            "in": "query",
+            "name": "serials",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Serials"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_FleetLiveTelemetryOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 Fleet Live Telemetry",
+        "tags": [
+          "monitoring-v2"
+        ]
+      }
+    },
+    "/api/v2/plan-runs/{plan_run_id}/live-state": {
+      "get": {
+        "description": "聚合 KV job_progress + v2_job_stream_state 的六阶段进度、LaunchReceipt 与盲态。",
+        "operationId": "get_v2_plan_run_live_state_api_v2_plan_runs__plan_run_id__live_state_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_PlanRunLiveStateOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 Plan Run Live State",
+        "tags": [
+          "monitoring-v2"
+        ]
+      }
+    },
+    "/api/v2/plan-runs/{plan_run_id}/log-monitor": {
+      "get": {
+        "description": "聚合主机盲态告警、实时去重 Count/DeviceCount、风险分级与代表证据直传状态。",
+        "operationId": "get_v2_plan_run_log_monitor_api_v2_plan_runs__plan_run_id__log_monitor_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_PlanRunLogMonitorOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 Plan Run Log Monitor",
+        "tags": [
+          "monitoring-v2"
+        ]
+      }
+    },
+    "/api/v2/system/health": {
+      "get": {
+        "description": "聚合 V2 全消费器健康与导出计数；非 admin 服务端剔除 URL/endpoint/原始错误。",
+        "operationId": "get_v2_system_health_api_v2_system_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_V2SystemHealthOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 System Health",
+        "tags": [
+          "monitoring-v2"
         ]
       }
     },

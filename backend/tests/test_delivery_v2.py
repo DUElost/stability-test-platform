@@ -1542,3 +1542,67 @@ async def test_http_delivery_v2_routes_end_to_end(async_db_factory, tmp_path, mo
         )
         assert r_no_occ.status_code == 422
         assert r_no_occ.json()["detail"]["code"] == "delivery_no_occurrences"
+
+
+# ── I2：纯 V1 根树零误报 + 包冻结事件推送 ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_pure_v1_root_tree_projection_returns_execution_engine_v1_without_false_v2_gaps(
+    async_db_factory,
+):
+    plan_id = await _create_plan(async_db_factory)
+    root_id = await _create_run(async_db_factory, plan_id=plan_id, chain_role="root")
+    async with async_db_factory() as session:
+        run = await session.get(PlanRun, root_id)
+        assert run is not None
+        run.run_context = {"execution_engine": "v1"}
+        await session.commit()
+    await _add_job(
+        async_db_factory,
+        plan_id=plan_id,
+        plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        host_id=f"h-v1-{uuid.uuid4().hex[:6]}",
+        serial=f"SER-V1-{uuid.uuid4().hex[:6]}",
+        job_status=JobStatus.COMPLETED.value,
+        stream=None,
+        occurrences=None,
+    )
+
+    async with async_db_factory() as session:
+        proj = await build_root_tree_projection(session, root_plan_run_id=root_id)
+    assert proj["execution_engine"] == "v1"
+    assert proj["gaps"] == []
+    assert proj["log_convergence"]["missing_hosts"] == []
+    assert proj["log_convergence_state"] == LOG_STATE_CONVERGED
+    assert proj["delivery_state"] == DELIVERY_STATE_READY
+    assert proj["requires_gap_confirmation"] is False
+    DeliveryV2ProjectionOut.model_validate(proj)
+
+
+@pytest.mark.asyncio
+async def test_freeze_package_emits_event_hub_package_frozen_best_effort(
+    async_db_factory, tmp_path, monkeypatch,
+):
+    _plan_id, root_id, _job_id = await _seed_clean_single_job_tree(async_db_factory)
+    events: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _record(room: str, event_type: str, payload: dict[str, Any]):
+        events.append((room, event_type, dict(payload)))
+        return None
+
+    monkeypatch.setattr(delivery_v2_module, "is_ws_v2_enabled", lambda: True)
+    monkeypatch.setattr(delivery_v2_module, "publish_ui_event", _record)
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, storage_root=str(tmp_path),
+        )
+    frozen = [e for e in events if e[1] == "v2.delivery.package_frozen"]
+    assert len(frozen) == 1
+    room, _event_type, payload = frozen[0]
+    assert room == f"plan_run:{root_id}"
+    assert payload["package_id"] == manifest["package_id"]
+    assert payload["status"] == PACKAGE_STATUS_PENDING_EXPORT
+    assert payload["manifest_sha256"] == manifest["manifest_sha256"]
+    assert payload["slice_count"] == 1

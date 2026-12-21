@@ -47,6 +47,7 @@ from backend.core.object_store import (
 )
 from backend.core.settings.v2_infra import get_delivery_v2_export_settings
 from backend.models.delivery_v2 import V2DeliveryExport, V2DeliveryPackage
+from backend.realtime.event_hub import is_ws_v2_enabled, publish_ui_event
 from backend.services.audit_writer import record_audit_async
 from backend.services.delivery_v2 import (
     PACKAGE_STATUS_EXPORTED,
@@ -62,6 +63,8 @@ EXPORT_STATUS_PENDING = "PENDING"
 EXPORT_STATUS_RUNNING = "RUNNING"
 EXPORT_STATUS_SUCCEEDED = "SUCCEEDED"
 EXPORT_STATUS_FAILED = "FAILED"
+
+EXPORT_ERROR_CANCELLED_BY_OPERATOR = "cancelled_by_operator"
 
 EXPORT_DISPATCH_SCHEMA = "stp.v2_delivery_export_dispatch"
 EXPORT_DISPATCH_SCHEMA_VERSION = "1.0"
@@ -275,6 +278,42 @@ def _slice_dir_name(platform: str, build_slug: str) -> str:
     norm_platform = _validate_safe_segment(platform.strip().lower(), field_name="platform")
     safe_slug = _validate_safe_segment(build_slug, field_name="build_slug")
     return f"{norm_platform}_{safe_slug}"
+
+
+async def _emit_export_status_best_effort(
+    row: V2DeliveryExport,
+    *,
+    event_reason: str,
+) -> None:
+    """轻量 EventHub 推送导出状态边沿（best-effort，异常不拖垮主事务）。"""
+    if not is_ws_v2_enabled():
+        return
+    try:
+        await publish_ui_event(
+            f"plan_run:{int(row.root_plan_run_id)}",
+            "v2.delivery.export_status",
+            {
+                "export_id": str(row.export_id),
+                "package_id": str(row.package_id),
+                "root_plan_run_id": int(row.root_plan_run_id),
+                "status": str(row.status),
+                "attempt": int(row.attempt or 0),
+                "exporter_host_id": row.exporter_host_id,
+                "error_code": row.error_code,
+                "manifest_sha256": str(row.manifest_sha256 or ""),
+                "target_folder_name": str(row.target_folder_name or ""),
+                "merge_strategy": str(row.merge_strategy or ""),
+                "claim_expires_at": _iso(row.claim_expires_at),
+                "completed_at": _iso(row.completed_at),
+                "event_reason": event_reason,
+            },
+        )
+    except Exception:
+        logger.debug(
+            "v2_delivery_export_ui_emit_failed export_id=%s",
+            getattr(row, "export_id", "?"),
+            exc_info=True,
+        )
 
 
 def _export_summary(row: V2DeliveryExport) -> dict[str, Any]:
@@ -665,12 +704,14 @@ async def request_delivery_export(
             row_reload.completed_at = failed_at
             row_reload.updated_at = failed_at
             await session.commit()
+            await _emit_export_status_best_effort(row_reload, event_reason="dispatch_failed")
         raise DeliveryV2Error(
             503,
             "delivery_export_dispatch_failed",
             f"failed to publish Stage B export job to NATS JetStream: {exc}",
         ) from exc
 
+    await _emit_export_status_best_effort(row, event_reason="requested")
     return _export_summary(row)
 
 
@@ -915,6 +956,7 @@ async def claim_delivery_export(
     merge_strategy = str(row.merge_strategy)
     vendor_prefix = validate_vendor_path_prefix(row.vendor_path_prefix)
     await session.commit()
+    await _emit_export_status_best_effort(row, event_reason="claimed")
 
     return {
         "already_succeeded": False,
@@ -929,6 +971,144 @@ async def claim_delivery_export(
         "claim_expires_at": _iso(claim_expires_at),
         "slices": claim_slices,
     }
+
+
+async def cancel_delivery_export(
+    session: AsyncSession,
+    export_id: str,
+    *,
+    force: bool = False,
+    reason: Optional[str] = None,
+    is_admin: bool = False,
+    user_id: Optional[int] = None,
+    username: Optional[str] = None,
+    request: Optional[Any] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """I5：僵死导出取消/回收逃生门。
+
+    仅允许 PENDING、已过 ``claim_expires_at`` 的 RUNNING 或 admin 显式 ``force`` 强撤；
+    将行置 ``FAILED(error_code="cancelled_by_operator")`` 释放局部唯一索引锁，保持冻结包
+    ``PENDING_EXPORT`` 不变并可立即重发导出。
+    """
+    ts = now or _utcnow()
+    clean_id = validate_export_id(export_id)
+    if force and not bool(is_admin):
+        raise DeliveryV2Error(
+            403,
+            "delivery_export_force_forbidden",
+            "force cancellation of a running export requires admin privileges",
+        )
+
+    # 固定锁序：先 V2DeliveryPackage 后 V2DeliveryExport（与 request/claim/complete 一致）
+    meta = (
+        await session.execute(
+            select(V2DeliveryExport.package_id).where(V2DeliveryExport.export_id == clean_id)
+        )
+    ).scalar_one_or_none()
+    if meta is None:
+        raise DeliveryV2Error(
+            404, "delivery_export_not_found", f"delivery export not found: {clean_id}",
+        )
+
+    pkg = (
+        await session.execute(
+            select(V2DeliveryPackage)
+            .where(V2DeliveryPackage.package_id == str(meta))
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pkg is None:
+        await session.rollback()
+        raise DeliveryV2Error(
+            404, "delivery_package_not_found", f"delivery package not found: {meta}",
+        )
+    row = (
+        await session.execute(
+            select(V2DeliveryExport)
+            .where(V2DeliveryExport.export_id == clean_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        await session.rollback()
+        raise DeliveryV2Error(
+            404, "delivery_export_not_found", f"delivery export not found: {clean_id}",
+        )
+
+    current_status = str(row.status)
+    pkg_status = str(pkg.status)
+    pkg_id_value = str(pkg.package_id)
+    pkg_root_run_id = int(pkg.root_plan_run_id)
+    claim_expires_at_raw = row.claim_expires_at
+    exporter_host_value = row.exporter_host_id
+    row_attempt_value = int(row.attempt or 0)
+
+    if current_status in (EXPORT_STATUS_SUCCEEDED, EXPORT_STATUS_FAILED):
+        await session.rollback()
+        raise DeliveryV2Error(
+            409,
+            "delivery_export_terminal",
+            f"delivery export {clean_id} already settled as {current_status}",
+        )
+    if pkg_status == PACKAGE_STATUS_EXPORTED:
+        await session.rollback()
+        raise DeliveryV2Error(
+            409,
+            "delivery_package_already_exported",
+            f"delivery package {pkg_id_value} is already EXPORTED",
+        )
+
+    if current_status != EXPORT_STATUS_PENDING:
+        if current_status != EXPORT_STATUS_RUNNING:
+            await session.rollback()
+            raise DeliveryV2Error(
+                409,
+                "delivery_export_not_cancellable",
+                f"delivery export {clean_id} status {current_status} cannot be cancelled",
+            )
+        expires_at = _as_utc(claim_expires_at_raw)
+        claim_expired = expires_at is None or expires_at <= ts
+        if not claim_expired and not (force and is_admin):
+            await session.rollback()
+            raise DeliveryV2Error(
+                409,
+                "delivery_export_claim_active",
+                (
+                    f"delivery export {clean_id} is actively claimed by "
+                    f"{exporter_host_value!r} until {_iso(claim_expires_at_raw)}; "
+                    "only admin force cancellation is allowed before expiry"
+                ),
+            )
+
+    previous_status = current_status
+    clean_reason = str(reason or "").strip()
+    row.status = EXPORT_STATUS_FAILED
+    row.error_code = EXPORT_ERROR_CANCELLED_BY_OPERATOR
+    row.error_detail = (clean_reason or "export cancelled by operator")[:1024]
+    row.completed_at = ts
+    row.updated_at = ts
+    await record_audit_async(
+        session,
+        action="v2_delivery_export_cancelled",
+        resource_type="v2_delivery_export",
+        resource_id=clean_id,
+        details={
+            "package_id": pkg_id_value,
+            "root_plan_run_id": pkg_root_run_id,
+            "previous_status": previous_status,
+            "attempt": row_attempt_value,
+            "exporter_host_id": exporter_host_value,
+            "force": bool(force),
+            "reason": clean_reason or "export cancelled by operator",
+        },
+        user_id=user_id,
+        username=username,
+        request=request,
+    )
+    await session.commit()
+    await _emit_export_status_best_effort(row, event_reason="cancelled")
+    return _export_summary(row)
 
 
 def _validate_resolved_vendor_path(
@@ -1266,6 +1446,7 @@ async def complete_delivery_export(
             username=row.requested_by,
         )
         await session.commit()
+        await _emit_export_status_best_effort(row, event_reason="completed")
         return _export_summary(row)
 
     # SUCCEEDED：严格校验回执身份与全部切片产物摘要，防止错配/复用回执与非法类型引发 500
@@ -1383,4 +1564,5 @@ async def complete_delivery_export(
         username=row.requested_by,
     )
     await session.commit()
+    await _emit_export_status_best_effort(row, event_reason="completed")
     return _export_summary(row)
