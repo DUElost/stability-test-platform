@@ -621,10 +621,11 @@ flowchart TB
    - **全网 78–150 台 Agent Host 彻底零 NFS / CIFS 挂载**，根除内核 hard mount D 态不可杀挂死、挂载漂移（`#4109`）与权限冲突（`#4396`）。
    - **轻量对象存储（单节点 MinIO / HTTP Store）直接部署在 15.4 存储机本机本地物理盘**（独立数据目录，与外部 SMB 共享目录隔离；不占用控制面 `15.200` 磁盘与网卡带宽）。
    - **无挂载端到端日志流**：全量原始日志留在 Agent HDD（`N` 天后自动回收）→ Agent 经 NATS 仅推 ~2 KB 发生摘要到控制面实时入 PG 去重 → 控制面选定每问题 1 份代表并签发预签名 URL → Agent 边打包边 `zstd` 压缩 + SHA256 经 **HTTP PUT** 直传 15.4 本机对象存储 → 结束时控制面亚秒级读 PG 产出 A 段只读预览（`PENDING_EXPORT`）→ 工程师复核确认后点击 B 段导出，由 15.4 本机执行**同机本盘解压/硬链落盘（零跨网拷贝）**，发布终稿 **JIRA 待提单 `.xls` 报表** 与代表目录至 15.4 共享目录（`EXPORTED`），下游 QA 与厂商 JIRA 工具零改动兼容。
-4. **前端（保留现代底座 + 消除手写类型与轮询债）**：
-   - 保留 **React 19 + TypeScript + Vite + Tailwind + Radix UI + TanStack Query/Virtual**；
-   - 引入 **FastAPI OpenAPI 自动生成 TypeScript 类型与客户端**（退役 3,941 行手写 `types.ts`）；
-   - 控制面 ↔ 前端改用 **FastAPI 原生 WebSocket / SSE 增量推送**（退役 `python-socketio` 与 30s 194 KB 全量轮询），围绕六阶段积木式工作台与根树交付页重构交互体验。
+4. **前端（保留现代底座 + 高频实时掌控面，ADR-0078 v1.1）**：
+   - 前端必须保留 **React 19 + TypeScript + Vite + Tailwind + Radix UI + TanStack Query/Virtual**；
+   - 前端必须对所有新增 V2 端点使用 **FastAPI OpenAPI 自动生成 TypeScript 类型与客户端**（存量 3,941 行手写 `types.ts` 保持现网 V1 兼容，待整套 V2 开发完成并完成生产 V1→V2 切换后独立退役）；
+   - 控制面与前端在 V2 路径必须使用 **FastAPI 原生 WebSocket / SSE 增量推送**（`python-socketio`、`socket.io-client` 与 `socketio.ASGIApp` 保持过渡并存，待生产 V1→V2 切换后独立退役）；
+   - 前端在 `V2-S4` 阶段必须收缩重型六阶段编排/执行 UI 构建（完整保留 ADR-0073 六阶段后端与 Agent 模型，原生六阶段写面触发交由 `V2-S5` 无前端 Agent API 与 Skill 承接，4C 自定义脚本循环保留为 V2 独立一等切片），聚焦**高频实时掌控面**（测试运行六阶段反馈/日志盲态/分级强停、主机/设备/控制平面实时健康、测试结束根树三维投影与零挂载双段交付），并以独立子组件挂载既有入口壳（含 `FileServerPage` §5.2 窄只读插槽授权）。
 
 ### 10.3 五大「100× 提速 + 大幅降复杂」架构收益预期
 
@@ -651,9 +652,11 @@ flowchart TB
 
 ### 10.5 绞杀者模式（Strangler-Fig）平滑切换与真机验证门槛
 
-为防止「全面重写停摆半年」风险，V2 必须采用**不推倒业务库、按 4 个独立竖切逐步替换旧核、主机按灰度切换**的绞杀者策略：
+为防止「全面重写停摆半年」风险，平台必须采用**不推倒业务库、按独立竖切渐进演进、在 `15.201`（原 `8.31`）预演场地验证通过后再切量现网**的绞杀者策略（切量前对现网 V1 零影响）：
 
 1. **竖切 1（通信与数据底座先上线）**：部署 `NATS JetStream` + 15.4 本机轻量对象存储；控制面迁单异步 `asyncpg` 池并将实时遥测迁入 NATS KV，前端切原生 WS/SSE 与 OpenAPI 自动类型生成（立即消除 503 与准入停摆）。
 2. **竖切 2（Go Agent 核心 + 真机三阶验证 + 灰度放量）**：交付 `agent_v2.proto`、单二进制 Go Agent（原生 ADB TCP + 六阶段执行器 + 外置脚本托管 + 原子自更新）与 Go `stp-agent-priv`；必须通过三阶真机验证——① 单机全机型矩阵冒烟（MTK NX2/NX3/LX3 + UNISOC P525/P532 + Android 16，验证 `track-devices` / `shell,v2` / 大文件 `sync` / 中途拔线）；② 单机 25+ 台 24h 满载压测（与现网 Python Agent 对比 CPU/内存/p99）；③ 3–5 台生产金丝雀主机 72h–7D 长稳灰度后滚动放量。
 3. **竖切 3（单轨实时日志漏斗 + 亚秒级 JIRA 交付引擎）**：上线端侧单 Reconciler 实时摘要上报 + DB 原生去重 + 15.4 本机对象存储代表直传 + 15.4 同机本盘 B 段导出终稿 `.xls`；完成 MTK + UNISOC 双平台切量后，物理下线 `CURRENT`、`extract_task` 与全网 Agent 的 NFS/CIFS 挂载。
-4. **竖切 4（六阶段极简工作台 + V1 遗留大扫除）**：上线六阶段积木式编排与根任务树三维进度投影；物理删除旧双轨代码、冗余脚本副本、`python-socketio`、SAQ/APScheduler 轮询代码与过期环境变量，并将 73 份历史 ADR 收束为 6 份清晰的 V2 宪章文档。
+4. **竖切 4（`V2-S4`：前端高频实时掌控面、分级强停与零挂载双段交付，ADR-0078 v1.1）**：前端必须在既有入口壳（零新路由/页面/菜单、含 `FileServerPage` §5.2 窄只读插槽授权）挂载独立 V2 子组件，交付测试运行六阶段反馈与日志盲态/实时去重、分级 `force` 强停、主机/设备/控制平面实时健康，以及根任务树三维投影与 A/B 零挂载双段交付闭环；实施者必须在 `15.201`（原 `8.31`）预演场地执行全部验证，不得开启现网 V1 的 `STP_V2_*` 开关，也不得在 `V2-S4` 阶段物理退役 V1 路径。
+5. **竖切 5（`V2-S5`：无前端 Agent 触发 API + Skill）与 `4C` 独立切片**：平台必须交付原生六阶段无前端 Agent 触发 REST API（`preview` + 不可变确认指纹 + `dispatch` 409 防漂移）与外部 Agent Skill（`#4541`），并将 `4C` 自定义脚本循环（`#4523`）作为独立一等切片解耦推进。
+6. **生产 V1→V2 切换后独立退役里程碑**：待整套 V2 开发验收完成并完成生产 V1→V2 切换后，平台必须在独立退役里程碑中物理移除 `python-socketio`、`socket.io-client`、`socketio.ASGIApp` 包装层、存量手写 `frontend/src/utils/api/types.ts`、Redis/SAQ/APScheduler 轮询代码与过期环境变量，并收束历史过渡文档。

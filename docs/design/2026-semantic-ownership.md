@@ -193,7 +193,7 @@
 | `schema-alembic-only` | concept | Schema 迁移唯一路径 | `docs/adr/ADR-0008-schema-migration-governance-alembic-only.md :: ## 决策` | 旁路迁移 |
 | `audit-log` | concept | 审计日志数据模型 | `docs/adr/ADR-0015-audit-log-system.md :: ### 数据模型` | 与 Y2 词表冲突时复核 |
 | `site-delivery` | concept | 独立站点交付与隔离边界 | `docs/adr/ADR-0041-independent-site-delivery-and-management.md :: ### D1. 以独立站点作为运行与故障隔离边界` | 多站倒逼工具入仓 |
-| `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流及六阶段工作台 | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架或绕过 ADR-0024 鉴权 |
+| `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流、高频实时掌控面及零挂载双段交付（ADR-0078 v1.1：收缩重型六阶段前端编排 UI，写面交由 V2-S5 无前端 Agent 触发，V1 物理退役后移至生产切量后） | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架、绕过 ADR-0024 鉴权、回流重型前端编排 UI 或提前破坏现网 V1 实时/类型路径 |
 | `frontend-specialty-views` | concept | 前端专项结果展示架构（统一平台底座 + 按 `specialty_key` 装配的 3 个标准插槽 + 4 类数据形态原语复用；契约驱动、不以标签替代安全门禁） | `docs/adr/ADR-0079-frontend-specialty-view-slots.md :: ## 2. 决策` | 为单专项复制整套 `PlanRun` 页面壳子、在前端正则解析自由日志替代结构化 Schema，或四类原语无法覆盖新专项度量 |
 
 ---
@@ -286,6 +286,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-21 | **ADR-0078 升至 Accepted v1.1（`frontend-feature-expansion`，`#4576` U0 / `#4571`）**：依 Owner 2026-12-21 裁定（`#4541#issuecomment-7903519608`、`#4523#issuecomment-7903520320`）保留 ADR-0073 六阶段编排模型，收缩重型六阶段前端编排/执行 UI 构建（原生六阶段写面触发交由 `V2-S5` 无前端 Agent API + Skill，4C 保留为 V2 独立一等切片），明确前端聚焦测试运行/分级强停/日志盲态、主机/设备/控制平面实时健康与测试结束零挂载双段交付三大高频实时掌控面，登记 `FileServerPage` §5.2 窄只读插槽授权与 `15.201`（原 `8.31`）预演边界（现网 V1 零影响），并将 `python-socketio` / `socket.io-client` / `socketio.ASGIApp` 与存量手写 `types.ts` 物理退役后移至生产 V1→V2 切换后的独立退役里程碑；`frontend-feature-expansion` 行实锚不变 |
 | 2026-12-17 | **ADR-0071 v1.1 联合收敛裁决（`network-supply` / 协同 `host-privilege-wrapper`，#4392 `issuecomment-7730484069` / #4212 `issuecomment-7730505045`）**：增补 §3.6 与 §4.2「主机待用设施与设备占用分离」契约——控制面（`host_capabilities.py`、`host_maintenance.py`、`host_upgrade_gate.py`）与管理部署端（`converge_host_capabilities.yml`、`update_agent.yml`）共用统一受管状态探针 `usbnet_host_probe.py`，联合核对全源未释放会话（含终态 `JobInstance` 遗留 `source="job"` 会话）、Agent 本地义务、特权绑定与真实网桥成员（`/sys/class/net/br-stpusb-*/brif`）；已授权启用主机上零义务零绑定零成员的待用空桥可判为可收敛空闲，禁用/回退/移除出口/变更出口配置前须在维护窗口内先调用非 `--force` `stp-agent-priv usbnet-teardown` 再改写禁用配置并回读验证零残留；`network-supply` 与 `host-privilege-wrapper` 行锚点不变 |
 | 2026-12-15 | **ADR-0066 v2.2 联合收敛裁决（`network-supply`，#4392 `issuecomment-7730484069` / #4212 `issuecomment-7730505045`）**：增补 D4.2 受控自动 root（MTK + `ro.debuggable=1` 有界执行 `adb root`、重连身份与物理口复核及真实 `id -u == 0` 回读，仅由本会话提权且安全时条件 `unroot`）、D4.3 结构化真实出口探针（兼容缺失 `getent`/`curl`，纯 TCP `nc -z` 不得标记 HTTP 成功）、D5.2 控制面确认后清账双路径（快路径 `usbnet_settlement_confirm` + 心跳幂等对账，保护历史 `RELEASING` 零误触 USB 与更新活跃会话隔离）及 D6.1 共享上游 DNS 默认契约 `backend/agent/contracts/usb_net.py`；`network-supply` 行锚点不变 |
 | 2026-12-10 | **ADR-0076 v1.1（`V2-S1` 对象存储服务端泛化与双候选实测拍板）**：实测确认 MinIO 社区版 `dl.min.io` 返回 `410 Gone` 且 Docker Hub / Quay 公开镜像下架，经 8.31 机械盘对照压测（8 路并发 PUT 110.3 vs 34.4 MiB/s）与 `kill -9` 混沌校验后，D1 修订为标准 S3 SigV4 单节点对象存储（首选 Apache-2.0 单二进制 SeaweedFS `4.57+` `weed mini`，RustFS 保留为备选，8.31 独立预演先行后切 15.4）；`center-storage-model` 实锚不变 |
