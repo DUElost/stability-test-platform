@@ -1,6 +1,6 @@
 # 环境变量参考
 
-> **最后更新**：2026-11-02
+> **最后更新**：2026-12-21
 > **运维模板权威源**：`backend/.env.example`、`backend/agent/.env.example`、根目录 `.env.server.example`。  
 > **代码侧完整读取清单**：见文末[附录](#附录运行时读取清单自动生成勿手改)（自动生成；漂移门禁比的是**语义列**——变量 / 默认 / 示例登记 / 类别，**不含「首个读取点」那一列的行号**，#737 / #2999）。  
 > 本文其余章节只整理**常用/易踩坑**变量；模板未列的内部/开发变量以附录为准。
@@ -61,8 +61,8 @@
 | `STP_CONTROL_PLANE_STORAGE_ROOT` | **控制面根（可选，控制面 + Agent）**：分发内容、`mtbf/` 与 `jobs/`；空或未设置时回落到 `STP_AEE_NFS_ROOT`。hot-update 按 fleet 同值下发，并验证路径存在 |
 | `STP_LEGACY_LOG_STORAGE_ROOT` | **只读旧日志根（可选，仅控制面下载使用）**：下载路径校验兼容旧 run；空或未设置时不增加候选，下载仍使用当前日志根。写入、上传目标与 retention 不使用此键 |
 | ~~`STP_AEE_CIFS_ROOT` / `STP_WATCHER_NFS_BASE_DIR`~~ | 已删除（#289）：唯一主键是 `STP_AEE_NFS_ROOT`，未设即视为未配置（调用方按契约报错/503） |
-| `STP_FILE_SERVER_ADDRESS` | 共享存储健康页**左栏控制面**展示 IP（现 8.202）。**不是** CIFS 根 / UNC |
-| `STP_AEE_SHARE_ADDRESS` | 健康页**右栏中心存储机**展示 IP。未设 = 与控制面同源（过渡期同机）；迁离 8.202 后必设（#205） |
+| `STP_FILE_SERVER_ADDRESS` | 共享存储健康页**左栏控制面**展示 IP（现 15.200）。**不是** CIFS 根 / UNC |
+| `STP_AEE_SHARE_ADDRESS` | 健康页**右栏中心存储机**展示 IP。未设 = 与控制面同源（过渡期同机）；分源后必设（#205；现网 15.4） |
 | `STP_CONTROL_PLANE_NODE_JOB` | 左栏控制面 node exporter 的 Prometheus job（默认 `file-server`；旧名 `STP_FILE_SERVER_NODE_JOB` 已删除，#289） |
 | `STP_STORAGE_NODE_JOB` | 右栏中心存储机 node exporter 的 Prometheus job。同源未设时复用控制面 job；分源后：已配则刮该 job，未配则降级为「外部共享存储未接入采集器」（不误报 `STORAGE_METRICS_UNAVAILABLE`） |
 | `STP_SHARED_LOG_CAPACITY_WARNING_AVAIL_GIB` | 共享日志根容量 **warning** 绝对可用阈值（GiB）。未设且盘 `<2 TiB` 时回退 `used_pct≥80`；盘 `≥2 TiB` 时自动 800（对齐 G0-c / #3860） |
