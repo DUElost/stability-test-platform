@@ -37,6 +37,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 import xlrd
 
+from backend.agent.contracts.scan_device_id import normalize_device_id
 from backend.core.artifact_paths import (
     ArtifactPathError,
     coerce_local_artifact_path,
@@ -45,6 +46,7 @@ from backend.core.artifact_paths import (
 from backend.core.dedup_platform import scan_artifact_uri_platform
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.host import Device
+from backend.models.issue_fact import EvidencePublication
 from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunTargetDevice
@@ -56,7 +58,7 @@ from backend.services.plan_run_scan_scope import (
     load_plan_run_scan_host_ids,
 )
 
-SUPPORTED_HANDOFF_PLATFORMS = frozenset({"mtk"})
+SUPPORTED_HANDOFF_PLATFORMS = frozenset({"mtk", "unisoc"})
 HANDOFF_STATUS_PENDING_EXPORT = "PENDING_EXPORT"
 
 # 15 列厂商提单表头（逐字对齐 .claude/skills/monkey-aee-dedup-handoff/SKILL.md；
@@ -99,7 +101,7 @@ ORG_COLUMNS: tuple[str, ...] = (
 )
 
 # 读入 Agent 上送 *_org.xls 时必须存在的表头列（大小写不敏感、去首尾空白）。
-_REQUIRED_ORG_COLUMNS = frozenset(
+_REQUIRED_ORG_BASE_COLUMNS = frozenset(
     {
         "id",
         "path",
@@ -112,8 +114,19 @@ _REQUIRED_ORG_COLUMNS = frozenset(
         "detail",
         "causedby",
         "count",
-        "deviceid",
     }
+)
+_REQUIRED_ORG_COLUMNS = _REQUIRED_ORG_BASE_COLUMNS | frozenset({"deviceid"})
+_DETAIL_DEVICE_ID_RE = re.compile(r"(?im)^\s*Device_id\s*:\s*([^\s\r\n]+)")
+_UNISOC_TS_DIR_RE = re.compile(r"^.+[._-]\d{4}-\d{2}-\d{2}-\d{6}(?:_s\d+)?$")
+_SUGGEST_FOLDER_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SPECIALTY_FOLDER_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("powercycle", "power_cycle", "power-cycle", "开关机"), "PowerCycle"),
+    (("sleep", "休眠", "唤醒"), "Sleep"),
+    (("mtbf",), "MTBF"),
+    (("gpu",), "GPU"),
+    (("ddr", "aging"), "DDR"),
+    (("standby", "待机"), "Standby"),
 )
 
 _DEDUP_FIRST_COVERED_STATES = frozenset({"RECEIVED", "EMPTY"})
@@ -149,7 +162,7 @@ _VENDOR_PLACEHOLDER_VALUES = frozenset(
     }
 )
 
-_AEE_EXP_ENTRY_RE = re.compile(r"/([^/]+)/aee_exp/([^/]+)(?:/|$)")
+_AEE_EXP_ENTRY_RE = re.compile(r"/([^/]+)/(?:vendor_)?aee_exp/([^/]+)(?:/|$)")
 _EXP_TIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y/%m/%d %H:%M:%S",
@@ -269,6 +282,7 @@ def is_placeholder_org_row(row_fields: Mapping[str, Any]) -> Optional[str]:
 
 def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, str]:
     """从报表 Path 或 DLE 路径提取 ``(serial, event_entry)``；失败返回空串对。"""
+    clean_device_id = normalize_device_id(device_id) or ""
     normalized = str(raw_path or "").replace("\\", "/").strip()
     if normalized:
         match = _AEE_EXP_ENTRY_RE.search(normalized)
@@ -281,14 +295,80 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
         for idx, part in enumerate(parts):
             if part.endswith(".DEC") and idx >= 2:
                 entry = parts[idx - 1].strip()
-                serial = (device_id or parts[idx - 2]).strip()
+                path_serial = parts[idx - 2].strip()
+                if path_serial in ("aee_exp", "vendor_aee_exp"):
+                    path_serial = parts[idx - 3].strip() if idx >= 3 else ""
+                serial = (clean_device_id or path_serial).strip()
                 if serial and entry and not entry.endswith("_temp"):
                     return serial, entry
-        if len(parts) >= 2 and device_id:
+        if len(parts) >= 2 and clean_device_id:
             for part in reversed(parts):
                 if "db." in part and not part.endswith(".DEC") and not part.endswith(".dbg"):
-                    return device_id.strip(), part.strip()
-    return device_id.strip(), ""
+                    return clean_device_id, part.strip()
+        # UNISOC 路径形态（无 aee_exp / .DEC）：
+        # 1) 不可变时间戳事件目录：.../{serial}/{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}][/...]
+        for idx in range(len(parts) - 1, 0, -1):
+            candidate = parts[idx].strip()
+            if _UNISOC_TS_DIR_RE.match(candidate) and not candidate.endswith("_temp"):
+                path_serial = parts[idx - 1].strip()
+                serial = (clean_device_id or path_serial).strip()
+                if serial:
+                    return serial, candidate
+        # 2) 已知串号定位紧随事件目录（兼容无时间戳后缀的存量展锐目录如 Reboot.103000002）
+        if clean_device_id:
+            for idx, part in enumerate(parts):
+                if part == clean_device_id and idx + 1 < len(parts):
+                    entry = parts[idx + 1].strip()
+                    if (
+                        entry
+                        and entry not in ("aee_exp", "vendor_aee_exp")
+                        and not entry.endswith("_temp")
+                    ):
+                        return clean_device_id, entry
+    return clean_device_id, ""
+
+
+def suggest_target_folder_name(
+    *,
+    platform: str,
+    build: str,
+    product: str = "",
+    plan_names: Sequence[str] = (),
+    reference_dt: Optional[datetime] = None,
+) -> str:
+    """按现场 15.4 命名惯例生成建议目标目录名（仅作前端弹窗预填提示，仍需人工确认）。
+
+    格式：``{prefix}_{MMDD}_{Specialty}{AEEinfo|Yloginfo}``，如
+    ``X6851-OP_16.3.0.170_172825_SU_1216_PowerCycleAEEinfo`` 或
+    ``MLY-LX2_16_261126V361_1218_MonkeyYloginfo``。
+    """
+    norm_platform = str(platform or "mtk").strip().lower()
+    suffix_kind = "Yloginfo" if norm_platform == "unisoc" else "AEEinfo"
+    joined_plans = " ".join(str(name or "") for name in plan_names).lower()
+    specialty = "Monkey"
+    for keywords, label in _SPECIALTY_FOLDER_RULES:
+        if any(kw in joined_plans for kw in keywords):
+            specialty = label
+            break
+
+    ref_utc = ensure_utc(reference_dt) or datetime.now(timezone.utc)
+    mmdd = ref_utc.astimezone(_SHANGHAI).strftime("%m%d")
+
+    clean_build = str(build or "").strip()
+    clean_product = str(product or "").strip()
+    if clean_product and clean_build and not clean_build.lower().startswith(clean_product.lower()):
+        raw_prefix = f"{clean_product}_{clean_build}"
+    else:
+        raw_prefix = clean_build or clean_product or "STP"
+
+    safe_prefix = _SUGGEST_FOLDER_UNSAFE_RE.sub("_", raw_prefix)
+    safe_prefix = re.sub(r"_+", "_", safe_prefix).strip("._-") or "STP"
+    tail = f"_{mmdd}_{specialty}{suffix_kind}"
+    max_prefix_len = max(1, 128 - len(tail))
+    safe_prefix = safe_prefix[:max_prefix_len].rstrip("._-") or "STP"
+    if not safe_prefix[0].isalnum():
+        safe_prefix = "S" + safe_prefix[: max(0, max_prefix_len - 1)]
+    return f"{safe_prefix}{tail}"
 
 
 def _dle_entry_name(dle: DeviceLogEvent) -> str:
@@ -442,6 +522,9 @@ class RunCoverageSummary:
     unexpected_hosts: list[str] = field(default_factory=list)
     reports: list[ReportSourceRef] = field(default_factory=list)
     run_blocking_issues: list[str] = field(default_factory=list)
+    snapshot_source: str = "final"  # "final" | "periodic" | "legacy" | "none"
+    snapshot_round_no: Optional[int] = None
+    run_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -527,9 +610,17 @@ class IdentityCollectionResult:
     identity_degraded: bool
     blocking_issues: list[str]
     warnings: list[str]
+    allow_periodic_snapshot: bool = False
 
 
-def _pick_evidence_location(dle: Optional[DeviceLogEvent]) -> tuple[str, str]:
+def _pick_evidence_location(
+    dle: Optional[DeviceLogEvent],
+    *,
+    verified_evidence_rel_path: Optional[str] = None,
+) -> tuple[str, str]:
+    pub_rel = (verified_evidence_rel_path or "").strip()
+    if pub_rel:
+        return pub_rel, "evidence"
     if dle is None:
         return "", "none"
     remote = (dle.remote_path or "").strip()
@@ -544,7 +635,8 @@ def _pick_evidence_location(dle: Optional[DeviceLogEvent]) -> tuple[str, str]:
     return "", "none"
 
 
-_EVIDENCE_TIER_RANK = {"evidence": 3, "devices": 2, "local": 1, "none": 0}
+EVIDENCE_TIER_RANK: dict[str, int] = {"evidence": 3, "devices": 2, "local": 1, "none": 0}
+_EVIDENCE_TIER_RANK = EVIDENCE_TIER_RANK
 
 
 def _load_device_build_and_product(
@@ -614,12 +706,118 @@ def _load_device_build_and_product(
     return run_serial_build, serial_product, serial_fallback_build, build_devices
 
 
+def _collect_reports_from_rounds(
+    eligible_rounds: Sequence[Any],
+    *,
+    plan_run_id: int,
+    platform: str,
+    base_expected_hosts: set[str],
+) -> tuple[list[str], list[ReportSourceRef], set[str]]:
+    """从已筛选的已关闭轮次集合收集去重后的期望主机、分片引用与非期望主机集合。"""
+    round_expected_hosts: set[str] = set(base_expected_hosts)
+    for rnd in eligible_rounds:
+        for unit in (rnd.expected_set or []):
+            if not isinstance(unit, dict):
+                continue
+            unit_plat = str(unit.get("platform") or platform).lower()
+            if unit_plat != platform:
+                continue
+            hid = str(unit.get("host_id") or "").strip()
+            if not hid:
+                continue
+            if unit.get("expected", True):
+                round_expected_hosts.add(hid)
+
+    reports: list[ReportSourceRef] = []
+    unexpected_hosts: set[str] = set()
+    seen_report_keys: set[tuple[str, str]] = set()
+    seen_empty_hosts: set[str] = set()
+    for rnd in eligible_rounds:
+        for unit in (rnd.expected_set or []):
+            if not isinstance(unit, dict):
+                continue
+            unit_plat = str(unit.get("platform") or platform).lower()
+            if unit_plat != platform:
+                continue
+            hid = str(unit.get("host_id") or "").strip()
+            if not hid:
+                continue
+            unit_expected = bool(unit.get("expected", True))
+            unit_coverage = unit.get("coverage")
+            coverage_allowed = (
+                unit_coverage is None
+                or str(unit_coverage).upper() in _DEDUP_FIRST_COVERED_STATES
+            )
+            unit_reports = unit.get("reports") or []
+            if not unit_expected and hid not in round_expected_hosts:
+                if unit_reports:
+                    unexpected_hosts.add(hid)
+                continue
+            if not coverage_allowed:
+                continue
+            for rep in unit_reports:
+                if not isinstance(rep, dict):
+                    continue
+                if rep.get("empty_receipt"):
+                    if hid not in seen_empty_hosts:
+                        seen_empty_hosts.add(hid)
+                        reports.append(
+                            ReportSourceRef(
+                                plan_run_id=plan_run_id,
+                                host_id=hid,
+                                storage_uri="",
+                                mapping_uri=None,
+                                empty_receipt=True,
+                                round_id=getattr(rnd, "id", None),
+                            )
+                        )
+                    continue
+                uri = str(rep.get("storage_uri") or "").strip()
+                if not uri or not uri.endswith("_org.xls"):
+                    continue
+                dedup_rep_key = (hid, uri)
+                if dedup_rep_key in seen_report_keys:
+                    continue
+                seen_report_keys.add(dedup_rep_key)
+                mapping_uri = str(rep.get("mapping_uri") or "").strip() or None
+                reports.append(
+                    ReportSourceRef(
+                        plan_run_id=plan_run_id,
+                        host_id=hid,
+                        storage_uri=uri,
+                        mapping_uri=mapping_uri,
+                        empty_receipt=False,
+                        round_id=getattr(rnd, "id", None),
+                    )
+                )
+    return sorted(round_expected_hosts), reports, unexpected_hosts
+
+
+def _closed_periodic_rounds_before_cutoff(
+    rounds: Sequence[Any],
+    *,
+    cutoff: datetime,
+) -> list[Any]:
+    out = []
+    for rnd in rounds:
+        if rnd.kind != facts.SCAN_ROUND_KIND_PERIODIC:
+            continue
+        if rnd.status != facts.SCAN_ROUND_STATUS_CLOSED:
+            continue
+        closed_utc = ensure_utc(getattr(rnd, "closed_at", None))
+        if closed_utc is None or closed_utc > cutoff:
+            continue
+        out.append(rnd)
+    return out
+
+
 def _load_run_coverage(
     db: Session,
     run: PlanRun,
     *,
     platform: str,
     cutoff: datetime,
+    allow_periodic_snapshot: bool = False,
 ) -> RunCoverageSummary:
     """按 ``snapshot_cutoff`` 冻结加载单轮次报表分片候选集与期望主机集。
 
@@ -648,11 +846,14 @@ def _load_run_coverage(
     reports: list[ReportSourceRef] = []
     unexpected_hosts: set[str] = set()
     run_blocking_issues: list[str] = []
+    run_warnings: list[str] = []
+    snapshot_source = "none"
+    snapshot_round_no: Optional[int] = None
 
     if partition_mode == facts.PARTITION_MODE_DEDUP_FIRST:
         rounds = facts.list_scan_rounds_for_read(db, plan_run_id=run.id, platform=platform)
-        # 严格只纳入截止时间前已关闭的 FINAL + SUPPLEMENT 轮次（未关闭与 PERIODIC 轮次不得纳入）
-        eligible_rounds = []
+        # 默认严格只纳入截止时间前已关闭的 FINAL + SUPPLEMENT 轮次
+        final_supp_rounds = []
         for rnd in rounds:
             if rnd.kind not in (facts.SCAN_ROUND_KIND_FINAL, facts.SCAN_ROUND_KIND_SUPPLEMENT):
                 continue
@@ -661,89 +862,39 @@ def _load_run_coverage(
             closed_utc = ensure_utc(getattr(rnd, "closed_at", None))
             if closed_utc is None or closed_utc > cutoff:
                 continue
-            eligible_rounds.append(rnd)
+            final_supp_rounds.append(rnd)
 
-        has_closed_final = any(r.kind == facts.SCAN_ROUND_KIND_FINAL for r in eligible_rounds)
-        if not has_closed_final:
+        has_closed_final = any(r.kind == facts.SCAN_ROUND_KIND_FINAL for r in final_supp_rounds)
+        if has_closed_final:
+            eligible_rounds = final_supp_rounds
+            snapshot_source = "final"
+        elif allow_periodic_snapshot:
+            closed_periodics = _closed_periodic_rounds_before_cutoff(rounds, cutoff=cutoff)
+            if closed_periodics:
+                latest_periodic = closed_periodics[-1]
+                eligible_rounds = [latest_periodic]
+                snapshot_source = "periodic"
+                snapshot_round_no = getattr(latest_periodic, "round_no", None)
+                run_warnings.append(
+                    f"plan_run {run.id} 使用已关闭的 PERIODIC 轮次(#{snapshot_round_no})作为运行中快照（非终态 FINAL 交付）"
+                )
+            else:
+                eligible_rounds = []
+                run_blocking_issues.append(
+                    f"plan_run {run.id} 在快照截止时间前无已关闭的 FINAL 或 PERIODIC 轮次"
+                )
+        else:
+            eligible_rounds = final_supp_rounds
             run_blocking_issues.append(
                 f"plan_run {run.id} 在快照截止时间前无已关闭的 FINAL 轮次"
             )
 
-        round_expected_hosts: set[str] = set(base_expected_hosts)
-        for rnd in eligible_rounds:
-            for unit in (rnd.expected_set or []):
-                if not isinstance(unit, dict):
-                    continue
-                unit_plat = str(unit.get("platform") or platform).lower()
-                if unit_plat != platform:
-                    continue
-                hid = str(unit.get("host_id") or "").strip()
-                if not hid:
-                    continue
-                if unit.get("expected", True):
-                    round_expected_hosts.add(hid)
-
-        seen_report_keys: set[tuple[str, str]] = set()
-        seen_empty_hosts: set[str] = set()
-        for rnd in eligible_rounds:
-            for unit in (rnd.expected_set or []):
-                if not isinstance(unit, dict):
-                    continue
-                unit_plat = str(unit.get("platform") or platform).lower()
-                if unit_plat != platform:
-                    continue
-                hid = str(unit.get("host_id") or "").strip()
-                if not hid:
-                    continue
-                unit_expected = bool(unit.get("expected", True))
-                unit_coverage = unit.get("coverage")
-                coverage_allowed = (
-                    unit_coverage is None
-                    or str(unit_coverage).upper() in _DEDUP_FIRST_COVERED_STATES
-                )
-                unit_reports = unit.get("reports") or []
-                if not unit_expected and hid not in round_expected_hosts:
-                    if unit_reports:
-                        unexpected_hosts.add(hid)
-                    continue
-                if not coverage_allowed:
-                    continue
-                for rep in unit_reports:
-                    if not isinstance(rep, dict):
-                        continue
-                    if rep.get("empty_receipt"):
-                        if hid not in seen_empty_hosts:
-                            seen_empty_hosts.add(hid)
-                            reports.append(
-                                ReportSourceRef(
-                                    plan_run_id=run.id,
-                                    host_id=hid,
-                                    storage_uri="",
-                                    mapping_uri=None,
-                                    empty_receipt=True,
-                                    round_id=getattr(rnd, "id", None),
-                                )
-                            )
-                        continue
-                    uri = str(rep.get("storage_uri") or "").strip()
-                    if not uri or not uri.endswith("_org.xls"):
-                        continue
-                    dedup_rep_key = (hid, uri)
-                    if dedup_rep_key in seen_report_keys:
-                        continue
-                    seen_report_keys.add(dedup_rep_key)
-                    mapping_uri = str(rep.get("mapping_uri") or "").strip() or None
-                    reports.append(
-                        ReportSourceRef(
-                            plan_run_id=run.id,
-                            host_id=hid,
-                            storage_uri=uri,
-                            mapping_uri=mapping_uri,
-                            empty_receipt=False,
-                            round_id=getattr(rnd, "id", None),
-                        )
-                    )
-        expected_hosts = sorted(round_expected_hosts)
+        expected_hosts, reports, unexpected_hosts = _collect_reports_from_rounds(
+            eligible_rounds,
+            plan_run_id=run.id,
+            platform=platform,
+            base_expected_hosts=base_expected_hosts,
+        )
     else:
         # CURRENT 模式：按 snapshot_cutoff 冻结，取每个期望 host 截止时刻前最新已登记的 *_org.xls
         artifacts = db.execute(
@@ -782,6 +933,25 @@ def _load_run_coverage(
             )
         expected_hosts = sorted(base_expected_hosts)
         reports = [by_host[h] for h in sorted(by_host)]
+        if reports:
+            snapshot_source = "legacy"
+        elif allow_periodic_snapshot:
+            rounds = facts.list_scan_rounds_for_read(db, plan_run_id=run.id, platform=platform)
+            closed_periodics = _closed_periodic_rounds_before_cutoff(rounds, cutoff=cutoff)
+            if closed_periodics:
+                latest_periodic = closed_periodics[-1]
+                expected_hosts, reports, round_unexpected = _collect_reports_from_rounds(
+                    [latest_periodic],
+                    plan_run_id=run.id,
+                    platform=platform,
+                    base_expected_hosts=base_expected_hosts,
+                )
+                unexpected_hosts.update(round_unexpected)
+                snapshot_source = "periodic"
+                snapshot_round_no = getattr(latest_periodic, "round_no", None)
+                run_warnings.append(
+                    f"plan_run {run.id}（CURRENT）无现行扫描产物，已回退读取已关闭的影子 PERIODIC 轮次(#{snapshot_round_no})作为运行中快照；B 段导出仍要求代表证据位于中心存储"
+                )
 
     if not expected_hosts:
         run_blocking_issues.append(f"plan_run {run.id} 无期望 {platform} 主机")
@@ -807,11 +977,15 @@ def _load_run_coverage(
         unexpected_hosts=sorted(unexpected_hosts),
         reports=reports,
         run_blocking_issues=run_blocking_issues,
+        snapshot_source=snapshot_source,
+        snapshot_round_no=snapshot_round_no,
+        run_warnings=run_warnings,
     )
 
 
-def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
+def _read_org_xls_rows(report_path: Path, *, platform: str = "mtk") -> list[dict[str, str]]:
     """严格读取单份 ``*_org.xls`` 的 ``aeeexp`` 工作表（空表也必须校验表头与必需列）。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     book = xlrd.open_workbook(str(report_path), on_demand=True)
     try:
         if "aeeexp" not in book.sheet_names():
@@ -821,7 +995,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
             raise ValueError(f"empty 'aeeexp' sheet (missing header row) in {report_path.name}")
         headers = [str(v).strip() for v in sheet.row_values(0)]
         col_map = {h.lower(): idx for idx, h in enumerate(headers) if h}
-        missing_cols = sorted(_REQUIRED_ORG_COLUMNS - set(col_map))
+        if norm_platform == "unisoc":
+            missing_cols = sorted(_REQUIRED_ORG_BASE_COLUMNS - set(col_map))
+            if "deviceid" not in col_map and "devicecount" not in col_map:
+                missing_cols.append("deviceid|devicecount")
+        else:
+            missing_cols = sorted(_REQUIRED_ORG_COLUMNS - set(col_map))
         if missing_cols:
             raise ValueError(
                 f"missing required columns in {report_path.name}: {', '.join(missing_cols)}"
@@ -843,6 +1022,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
         for r_idx in range(1, sheet.nrows):
             vals = sheet.row_values(r_idx)
+            detail_text = _cell(vals, "Detail")
+            device_id_val = _cell(vals, "DeviceId")
+            if not device_id_val and norm_platform == "unisoc":
+                m = _DETAIL_DEVICE_ID_RE.search(detail_text)
+                if m:
+                    device_id_val = normalize_device_id(m.group(1)) or ""
             rows.append(
                 {
                     "Id": _cell(vals, "Id"),
@@ -853,12 +1038,12 @@ def _read_org_xls_rows(report_path: Path) -> list[dict[str, str]]:
                     "ExpType": _cell(vals, "ExpType"),
                     "CurProcess": _cell(vals, "CurProcess"),
                     "Package": _cell(vals, "Package"),
-                    "Detail": _cell(vals, "Detail"),
+                    "Detail": detail_text,
                     "CausedBy": _cell(vals, "CausedBy"),
                     "extraTag": _cell(vals, "extraTag"),
                     "Count": _cell(vals, "Count") or "1",
                     "Activity": _cell(vals, "Activity"),
-                    "DeviceId": _cell(vals, "DeviceId"),
+                    "DeviceId": device_id_val,
                     "Rom_Ram": _cell(vals, "Rom_Ram"),
                 }
             )
@@ -916,6 +1101,7 @@ def collect_handoff_identity(
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
     storage_root: Optional[str] = None,
+    allow_periodic_snapshot: bool = False,
 ) -> IdentityCollectionResult:
     """执行双门禁检查 + 跨 run 发生身份归并（纯只读，零外部写盘、零 ``aee_extract``）。"""
     cutoff = ensure_utc(snapshot_cutoff) or datetime.now(timezone.utc)
@@ -932,7 +1118,13 @@ def collect_handoff_identity(
 
     runs_ordered = [by_id[rid] for rid in ordered_ids]
     run_summaries = [
-        _load_run_coverage(db, run, platform=platform, cutoff=cutoff)
+        _load_run_coverage(
+            db,
+            run,
+            platform=platform,
+            cutoff=cutoff,
+            allow_periodic_snapshot=allow_periodic_snapshot,
+        )
         for run in runs_ordered
     ]
     start_times = [s.started_at for s in run_summaries if s.started_at is not None]
@@ -972,6 +1164,22 @@ def collect_handoff_identity(
                 (int(dle.plan_run_id), dle_host, dle_serial, entry_name), []
             ).append(dle)
 
+    # 一次性拉取选中 run 集合的已校验 S8 代表证据发布台账（ADR-0062 D8/D9）：
+    # DEDUP_FIRST 下 Agent 只回执 evidence_publication.destination_rel_path，不回写 DLE.remote_path。
+    pub_rows = db.execute(
+        select(EvidencePublication).where(
+            EvidencePublication.plan_run_id.in_(ordered_ids),
+            func.lower(EvidencePublication.platform) == platform.lower(),
+            EvidencePublication.state == facts.PUBLICATION_STATE_VERIFIED,
+        )
+    ).scalars().all()
+    verified_evidence_by_dle_id: dict[str, str] = {}
+    for pub in pub_rows:
+        rel = str(getattr(pub, "destination_rel_path", "") or "").strip()
+        pub_dle_id = getattr(pub, "dle_id", None)
+        if rel and pub_dle_id is not None:
+            verified_evidence_by_dle_id[str(pub_dle_id)] = rel
+
     unbound_rows: list[UnboundRowRecord] = []
     unbound_counter: Counter[str] = Counter()
     deduped_by_key: dict[str, DedupedEvent] = {}
@@ -1008,6 +1216,7 @@ def collect_handoff_identity(
 
     for rs in run_summaries:
         blocking_issues.extend(rs.run_blocking_issues)
+        warnings.extend(rs.run_warnings)
         valid_covered_hosts: set[str] = set()
         invalid_hosts: set[str] = set()
         non_empty_valid_reports = 0
@@ -1031,7 +1240,7 @@ def collect_handoff_identity(
                 continue
 
             try:
-                org_rows = _read_org_xls_rows(validated_report)
+                org_rows = _read_org_xls_rows(validated_report, platform=platform)
             except (OSError, ValueError, KeyError, TypeError, IndexError, xlrd.XLRDError) as exc:
                 invalid_hosts.add(rep.host_id)
                 blocking_issues.append(
@@ -1063,7 +1272,7 @@ def collect_handoff_identity(
                 total_org_rows += 1
                 row_no = idx + 2  # Excel 1-based，表头为第 1 行
                 raw_path = row.get("Path", "")
-                serial_hint = row.get("DeviceId", "").strip()
+                serial_hint = normalize_device_id(row.get("DeviceId", "")) or ""
                 parsed_serial, parsed_entry = extract_serial_and_entry(raw_path, serial_hint)
                 serial = serial_hint or parsed_serial
 
@@ -1313,8 +1522,13 @@ def collect_handoff_identity(
                     detected_utc,
                     first_run_started_at,
                 )
-                ev_loc, ev_tier = _pick_evidence_location(matched_dle)
                 dle_id_str = str(matched_dle.id) if matched_dle is not None else None
+                ev_loc, ev_tier = _pick_evidence_location(
+                    matched_dle,
+                    verified_evidence_rel_path=(
+                        verified_evidence_by_dle_id.get(dle_id_str) if dle_id_str else None
+                    ),
+                )
                 cur_run_started = run_started_map.get(rs.plan_run_id)
 
                 existing = deduped_by_key.get(dedup_key)
@@ -1447,10 +1661,12 @@ def collect_handoff_identity(
         identity_degraded=identity_degraded,
         blocking_issues=blocking_issues,
         warnings=warnings,
+        allow_periodic_snapshot=bool(allow_periodic_snapshot),
     )
 
 
 __all__ = [
+    "EVIDENCE_TIER_RANK",
     "FORM_COLUMNS",
     "HANDOFF_STATUS_PENDING_EXPORT",
     "ORG_COLUMNS",
@@ -1469,4 +1685,5 @@ __all__ = [
     "neutralize_spreadsheet_cell_text",
     "parse_exp_time_utc",
     "safe_xls_cell",
+    "suggest_target_folder_name",
 ]

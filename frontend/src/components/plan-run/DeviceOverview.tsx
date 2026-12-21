@@ -43,6 +43,8 @@ import { useQuery } from '@tanstack/react-query';
 import { fetchAllHosts } from '@/utils/api';
 import { hostKeys } from '@/utils/api/queryKeys';
 import { hostLabel } from '@/utils/hostDisplay';
+import { MinBatteryBadge } from '@/components/device/UsbPowerBadge';
+import { isLowMinBattery } from '@/components/device/usbPower';
 import {
   DEVICE_TABLE_OVERSCAN,
   DEVICE_TABLE_ROW_PX,
@@ -50,6 +52,7 @@ import {
   deviceTableSpacers,
   shouldVirtualizeDeviceTable,
 } from './deviceTableVirtual';
+import type { SpecialtyTableColumn } from './specialty-views';
 
 const DEFAULT_PAGE_SIZE_OPTIONS = [50, 100, 200] as const;
 
@@ -92,6 +95,9 @@ interface Props {
   pageSizeOptions?: readonly number[];
   onPageChange?: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
+  /** ADR-0079 插槽 2：按 specialty_key 注入的设备表专项扩展列（2–4 列）。 */
+  specialtyColumns?: readonly SpecialtyTableColumn[];
+  specialtyContext?: unknown;
 }
 
 // ── Grid cell color map ──────────────────────────────────────────────────
@@ -293,11 +299,15 @@ function DeviceTable({
   onSelect,
   highlightJobId,
   hostLabelFor,
+  specialtyColumns = [],
+  specialtyContext,
 }: {
   devices: DeviceMatrixItem[];
   onSelect?: (d: DeviceMatrixItem) => void;
   highlightJobId?: number | null;
   hostLabelFor: (hostId: string | null | undefined) => string;
+  specialtyColumns?: readonly SpecialtyTableColumn[];
+  specialtyContext?: unknown;
 }) {
   // 渲染期时间戳仅用于卡死高亮派生，无副作用（#260 待统一 tick 状态）。
   // 注：原先这里挂着 `eslint-disable react-hooks/purity`；虚拟化接线落地后该规则
@@ -388,6 +398,18 @@ function DeviceTable({
             <TableHead className="h-auto px-2 py-2 text-right">连击</TableHead>
             <TableHead className="h-auto px-2 py-2 text-right">下次重试</TableHead>
             <TableHead className="h-auto px-2 py-2 text-right">异常</TableHead>
+            {specialtyColumns.map((col, idx) => (
+              <TableHead
+                key={col.id}
+                className={cn(
+                  'h-auto whitespace-nowrap px-2 py-2',
+                  idx === specialtyColumns.length - 1 && 'pr-3',
+                  col.align === 'right' ? 'text-right' : 'text-left',
+                )}
+              >
+                {col.header}
+              </TableHead>
+            ))}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -501,12 +523,34 @@ function DeviceTable({
                     : '—'}
                 </TableCell>
                 <TableCell className={cn('px-2 py-2 text-right text-xs', TEXT.body)}>
-                  {d.log_signal_count > 0 ? (
-                    <span className="font-mono tabular-nums text-warning-text">⚠ {d.log_signal_count}</span>
-                  ) : (
-                    '—'
-                  )}
+                  <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                    {d.log_signal_count > 0 ? (
+                      <span className="font-mono tabular-nums text-warning-text">⚠ {d.log_signal_count}</span>
+                    ) : !isLowMinBattery(d.min_battery_level) ? (
+                      '—'
+                    ) : null}
+                    {isLowMinBattery(d.min_battery_level) && (
+                      <MinBatteryBadge
+                        minBatteryLevel={d.min_battery_level}
+                        minBatteryAt={d.min_battery_at}
+                        compact
+                        testId={`device-row-min-battery-${d.job_id}`}
+                      />
+                    )}
+                  </div>
                 </TableCell>
+                {specialtyColumns.map((col, idx) => (
+                  <TableCell
+                    key={col.id}
+                    className={cn(
+                      'whitespace-nowrap px-2 py-2 text-xs',
+                      idx === specialtyColumns.length - 1 && 'pr-3',
+                      col.align === 'right' && 'text-right',
+                    )}
+                  >
+                    {col.renderCell(d, specialtyContext)}
+                  </TableCell>
+                ))}
               </ClickableRow>
             );
           })}
@@ -559,6 +603,8 @@ export default function DeviceOverview({
   pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
   onPageChange,
   onPageSizeChange,
+  specialtyColumns = [],
+  specialtyContext,
 }: Props) {
   const [internalViewMode, setInternalViewMode] = useState<'grid' | 'table'>('grid');
   const viewMode = controlledViewMode ?? internalViewMode;
@@ -788,6 +834,8 @@ export default function DeviceOverview({
               onSelect={handleTableSelectDevice}
               highlightJobId={selectedJobId}
               hostLabelFor={hostLabelFor}
+              specialtyColumns={specialtyColumns}
+              specialtyContext={specialtyContext}
             />
             {onPageChange && (
               <div

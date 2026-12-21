@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Optional
 
 from pydantic import Field, field_validator
 
@@ -22,11 +23,19 @@ class JiraHandoffExportSettings(DomainSettings):
     stp_jira_handoff_dec_extract_lock_dir: str = Field(
         default="/tmp/stp-jira-handoff-dec-extract"
     )
+    # 过渡期 .DEC 补解临时工作目录：建议指向与根盘/PG 物理隔离的独立盘（如 /mnt/stp-aee/tmp-handoff-dec）；
+    # 未设置时回落系统临时目录。
+    stp_jira_handoff_dec_extract_work_dir: Optional[str] = Field(default=None)
+    # 补解子进程 CPU nice 值（0 表示不包 nice；默认 15，与 ionice -c 3 联用；NVMe 调度器为 none 时 ionice 不生效）。
+    stp_jira_handoff_dec_extract_nice: int = Field(default=15, ge=0, le=19)
+    # 补解前对工作目录所在文件系统的可用空间硬底线（MiB；0 表示关闭检查；默认 512 MiB）。
+    stp_jira_handoff_dec_extract_min_free_mb: int = Field(default=512, ge=0)
 
     @field_validator(
         "stp_jira_handoff_export_root",
         "stp_jira_handoff_vendor_path_prefix",
         "stp_jira_handoff_dec_extract_lock_dir",
+        "stp_jira_handoff_dec_extract_work_dir",
         mode="before",
     )
     @classmethod

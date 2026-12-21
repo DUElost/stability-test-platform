@@ -44,9 +44,14 @@ NAMING_RULE_VERSION = "aee-folder-name/v1"
 
 # 产品名允许点号（如 MLD.NX3，历史命名）；禁止空名、路径分隔符与 ..。
 _FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*_MonkeyAEEinfo$")
+_UNISOC_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*_MonkeyYloginfo$")
+_UNISOC_EVENT_DIR_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*-\d{4}-\d{2}-\d{2}-\d{6}(?:_s\d+)?$"
+)
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _EVENT_SUBDIRS = frozenset({"aee_exp", "vendor_aee_exp"})
+_UNISOC_EVENTS_ROOT_DIR = "uniview_events"
 
 #: 稳态代表证据中解析产物叶子名（#4199 B11-U4 / #4174 §5.3）。
 EXP_MAIN_NAME = "__exp_main.txt"
@@ -251,19 +256,48 @@ def _require_component(value: str, field: str) -> str:
     return value
 
 
-def validate_collection_folder(name: str) -> str:
-    """校验采集时固化的目录名（get_aee_log_folder_name 的输出）。"""
-    if not name or not _FOLDER_RE.match(name):
+def is_unisoc_event_dir_basename(name: str) -> bool:
+    """展锐不可变单次发生目录名（形如 ``{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}]``）。"""
+    return bool(name) and bool(_UNISOC_EVENT_DIR_RE.match(name))
+
+
+def validate_collection_folder(name: str, *, platform: Optional[str] = None) -> str:
+    """校验采集时固化的目录名（MTK ``*_MonkeyAEEinfo`` 或展锐 ``*_MonkeyYloginfo``）。"""
+    norm = (platform or "").strip().lower()
+    if norm == "mtk":
+        if not name or not _FOLDER_RE.match(name):
+            raise EvidenceLayoutError(
+                f"collection folder is not an AEE folder name: {name!r}"
+            )
+        return name
+    if norm == "unisoc":
+        if not name or not _UNISOC_FOLDER_RE.match(name):
+            raise EvidenceLayoutError(
+                f"collection folder is not a UNISOC Yloginfo folder name: {name!r}"
+            )
+        return name
+    if not name or not (_FOLDER_RE.match(name) or _UNISOC_FOLDER_RE.match(name)):
         raise EvidenceLayoutError(
-            f"collection folder is not an AEE folder name: {name!r}"
+            f"collection folder is not a valid evidence folder name: {name!r}"
         )
     return name
 
 
-def validate_event_dir(name: str) -> str:
-    """校验事件目录名（设备上的原名，形如 {时间戳}_db.{XX}）。"""
-    if not name or not is_event_dir_basename(name):
-        raise EvidenceLayoutError(f"event dir name is not an AEE event dir: {name!r}")
+def validate_event_dir(name: str, *, platform: Optional[str] = None) -> str:
+    """校验事件目录名（MTK ``{ts}_db.{XX}`` 或展锐 ``{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}]``）。"""
+    norm = (platform or "").strip().lower()
+    if norm == "mtk":
+        if not name or not is_event_dir_basename(name):
+            raise EvidenceLayoutError(f"event dir name is not an AEE event dir: {name!r}")
+        return name
+    if norm == "unisoc":
+        if not name or not is_unisoc_event_dir_basename(name):
+            raise EvidenceLayoutError(
+                f"event dir name is not a UNISOC immutable event dir: {name!r}"
+            )
+        return name
+    if not name or not (is_event_dir_basename(name) or is_unisoc_event_dir_basename(name)):
+        raise EvidenceLayoutError(f"event dir name is not a valid event dir: {name!r}")
     return name
 
 
@@ -272,15 +306,12 @@ def collection_folder_from_event_path(
     *,
     serial: str,
     event_dir: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> tuple[str, str]:
     """从采集时固化的 DLE.local_path 取 (采集目录名, 事件目录名)。
 
-    布局必须是 {local_root}/{采集目录名}/{serial}/{aee_exp|vendor_aee_exp}/{事件目录名}。
-    这证明命名输入来自该事件采集时的设备属性：目录名是采集器当时用 getprop
-    推导并落盘的结果，之后设备刷机、离线或 Agent 重启都不改变它。
-
-    属性来源缺失（watcher 的 jobs/ 布局、历史异形路径、serial 不符）一律抛出，
-    由发布服务记为显式终态失败。
+    - MTK 布局：``{local_root}/{采集目录名_MonkeyAEEinfo}/{serial}/{aee_exp|vendor_aee_exp}/{事件目录名}``
+    - UNISOC 布局：``{local_root}/uniview_events/{scope}/{采集目录名_MonkeyYloginfo}/{serial}/{不可变发生目录名}``
     """
     _require_component(serial, "serial")
     raw = str(local_path or "")
@@ -288,12 +319,31 @@ def collection_folder_from_event_path(
         raise EvidenceLayoutError(f"local_path must be absolute: {raw!r}")
     parts = Path(raw).parts
     if len(parts) < 5:
-        raise EvidenceLayoutError(f"local_path has no AEE collection layout: {raw!r}")
+        raise EvidenceLayoutError(f"local_path has no valid collection layout: {raw!r}")
     leaf = parts[-1]
-    event_dir = validate_event_dir(event_dir or leaf)
-    if leaf != event_dir:
+    norm = (platform or "").strip().lower()
+
+    # 优先识别 UNISOC 不可变事件路径：.../uniview_events/{scope}/{folder_MonkeyYloginfo}/{serial}/{event_dir}
+    is_unisoc_layout = (
+        len(parts) >= 6
+        and parts[-5] == _UNISOC_EVENTS_ROOT_DIR
+        and parts[-2] == serial
+        and bool(_UNISOC_FOLDER_RE.match(parts[-3]))
+    )
+    if norm == "unisoc" or (not norm and is_unisoc_layout):
+        if not is_unisoc_layout:
+            raise EvidenceLayoutError(f"local_path has no UNISOC uniview_events layout: {raw!r}")
+        validated_event = validate_event_dir(event_dir or leaf, platform="unisoc")
+        if leaf != validated_event:
+            raise EvidenceLayoutError(
+                f"local_path event dir mismatch: {leaf!r} != {validated_event!r}"
+            )
+        return validate_collection_folder(parts[-3], platform="unisoc"), validated_event
+
+    validated_event = validate_event_dir(event_dir or leaf, platform="mtk")
+    if leaf != validated_event:
         raise EvidenceLayoutError(
-            f"local_path event dir mismatch: {leaf!r} != {event_dir!r}"
+            f"local_path event dir mismatch: {leaf!r} != {validated_event!r}"
         )
     if parts[-2] not in _EVENT_SUBDIRS:
         raise EvidenceLayoutError(
@@ -303,7 +353,7 @@ def collection_folder_from_event_path(
         raise EvidenceLayoutError(
             f"local_path serial mismatch: {parts[-3]!r} != {serial!r}"
         )
-    return validate_collection_folder(parts[-4]), event_dir
+    return validate_collection_folder(parts[-4], platform="mtk"), validated_event
 
 
 def primary_folder_name(root_plan_run_id: int, collection_folder: str) -> str:
@@ -316,6 +366,12 @@ def primary_folder_name(root_plan_run_id: int, collection_folder: str) -> str:
     return folder
 
 
+def _folder_platform(collection_folder: str) -> str:
+    if _UNISOC_FOLDER_RE.match(collection_folder):
+        return "unisoc"
+    return "mtk"
+
+
 def evidence_rel_path(
     *,
     root_plan_run_id: int,
@@ -326,7 +382,7 @@ def evidence_rel_path(
     """构造相对日志根的完整证据路径（POSIX 分隔符，用于持久化与回执）。"""
     primary = primary_folder_name(root_plan_run_id, collection_folder)
     _require_component(serial, "serial")
-    validate_event_dir(event_dir)
+    validate_event_dir(event_dir, platform=_folder_platform(collection_folder))
     return "/".join((EVIDENCE_ROOT, primary, serial, event_dir))
 
 
@@ -341,10 +397,6 @@ def parse_evidence_rel_path(
 
     返回 (evidence, 主文件夹, SN, 事件目录名)。越根、缺段、多段、反斜杠、
     绝对路径、错误的链根前缀、错误 SN 与错误事件目录都在这里拒绝。
-
-    ``root_plan_run_id`` 若传入，必须是发布期冻结的物理锚点
-    （``EvidencePublication.root_plan_run_id``），不得假定它等于当前
-    ``PlanRun.root_plan_run_id``（ADR-0070 D3.4：事后挂载不搬迁物理目录）。
     """
     raw = str(rel_path or "")
     if not raw or "\\" in raw or raw.startswith("/"):
@@ -364,7 +416,7 @@ def parse_evidence_rel_path(
     _require_component(sn, "serial")
     if serial is not None and sn != serial:
         raise EvidenceLayoutError(f"evidence serial mismatch: {sn!r} != {serial!r}")
-    validate_event_dir(name)
+    validate_event_dir(name, platform=_folder_platform(folder))
     if event_dir is not None and name != event_dir:
         raise EvidenceLayoutError(f"evidence event dir mismatch: {name!r} != {event_dir!r}")
     return (parts[0], primary, sn, name)

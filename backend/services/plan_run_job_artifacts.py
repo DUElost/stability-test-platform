@@ -17,20 +17,16 @@ from backend.services.plan_run_read_common import iso
 
 _LEADING_TS_PREFIX_RE = re.compile(r"^(?:\d+_)+")
 _AEE_ARTIFACT_TYPES = frozenset({"aee_crash", "vendor_aee_crash"})
-_NON_ISSUE_AEE_EXACT_NAMES = frozenset(
-    {
-        "aee.lck",
-        "db_history",
-        "file_tree.txt",
-        "swt_jbt_traces",
-        "temp",
-    }
-)
-_NON_ISSUE_AEE_SUFFIXES = (".lck", ".lock", ".tmp", ".temp")
+_VALID_AEE_ARTIFACT_PREFIXES = ("db.", "bugreport")
 
 
 def is_non_issue_aee_artifact_filename(filename: str | None) -> bool:
-    """判断 AEE 目录下伴生的锁/索引/树形元数据文件（并非实际崩溃日志）。"""
+    """判断 AEE 产物文件名是否非真实崩溃条目（历史遗留的伴生/日志噪声文件）。
+
+    真实 AEE 崩溃条目（剥离前导时间戳前缀后）统一以 ``db.`` 开头，同时放行
+    ``bugreport*``；其余伴生文件（如 ``slog``、``slog_bak``、``aee.lck``、
+    ``db_history``、``file_tree.txt``、``SWT_JBT_TRACES`` 等）一律过滤。
+    """
     if not filename:
         return False
     base = filename.rsplit("/", 1)[-1].strip()
@@ -39,13 +35,7 @@ def is_non_issue_aee_artifact_filename(filename: str | None) -> bool:
     normalized = _LEADING_TS_PREFIX_RE.sub("", base).lower()
     if not normalized:
         return False
-    if normalized in _NON_ISSUE_AEE_EXACT_NAMES:
-        return True
-    if normalized.endswith(_NON_ISSUE_AEE_SUFFIXES):
-        return True
-    if normalized.startswith(("db_history.", "swt_jbt_traces")):
-        return True
-    return False
+    return not normalized.startswith(_VALID_AEE_ARTIFACT_PREFIXES)
 
 
 def list_plan_run_job_artifacts(

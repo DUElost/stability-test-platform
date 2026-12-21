@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from backend.agent.contracts.flash_prereqs import (
     MODEMMANAGER_IGNORE_RULE_PATH,
     MTK_TTYACM_UDEV_RULE_PATH,
 )
+from backend.agent.contracts.usb_net import default_direct_egress_profile
 from backend.core import database as _core_database
 from backend.core.ssh_security import (
     SshSecurityConfigError,
@@ -69,6 +71,10 @@ from backend.services.network_grant import (
     load_ed25519_private_key,
 )
 from backend.services.run_console import RunConsole, RunConsoleError, RunKeyBusyError
+from backend.services.usbnet_host_probe import (
+    build_remote_usbnet_probe_cmd,
+    get_remote_usbnet_probe_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,15 +84,21 @@ _ACTIVE_CONSOLE_BY_HOST: dict[str, str] = {}
 _USB_PORT_RE = re.compile(r"^\d+-\d+(?:\.\d+)*$")
 _VALID_EGRESSES = frozenset({"direct", "vpn"})
 _VALID_TARGET_STATES = frozenset({"enabled", "disabled", "unconfigured"})
-
-_DEFAULT_DIRECT_EGRESS_PROFILE: dict[str, Any] = {
-    "bridge": "br-stpusb-dir",
-    "subnet_cidr": "10.200.0.0/22",
-    "upstream_dns": ["223.5.5.5", "114.114.114.114"],
-    "uplink_iface": None,
-    "local_dns_forward": False,
-    "vpn_gateway_ips": [],
+_USBNET_EGRESS_BRIDGE_NAME: dict[str, str] = {
+    "direct": "br-stpusb-dir",
+    "vpn": "br-stpusb-vpn",
 }
+_USBNET_PROFILE_KEYS = frozenset({
+    "bridge",
+    "subnet_cidr",
+    "upstream_dns",
+    "uplink_iface",
+    "local_dns_forward",
+    "vpn_gateway_ips",
+})
+_USBNET_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}\Z")
+
+_DEFAULT_DIRECT_EGRESS_PROFILE: dict[str, Any] = default_direct_egress_profile()
 
 _MIGRATION_BACKFILL_ACTOR = "migration:b17u1a2b3c4d"
 
@@ -240,13 +252,22 @@ def compute_capability_target_digest(
             "contract_digest": FLASH_PREREQS_CONTRACT_DIGEST,
         }
     elif cap_id == USB_NET:
+        effective_profiles = (
+            dict(egress_profiles)
+            if isinstance(egress_profiles, dict) and egress_profiles
+            else (
+                {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)}
+                if target_state == "enabled"
+                else {}
+            )
+        )
         payload = {
             "capability_id": USB_NET,
             "target_state": target_state,
             "allowed_usb_ports": list(allowed_usb_ports or []),
             "allowed_egresses": list(allowed_egresses or ["direct"]),
             "usbnet_max_devices": usbnet_max_devices,
-            "egress_profiles": egress_profiles or {},
+            "egress_profiles": effective_profiles,
             "verify_pubkey_fp": _pubkey_fingerprint(verify_pubkey),
         }
     else:
@@ -311,6 +332,234 @@ def _normalize_egresses(raw: Optional[Iterable[str]]) -> list[str]:
             "allowed_egresses must not be empty",
         )
     return out
+
+
+def _validate_ipv4_unicast(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            f"{label} must be a non-empty IPv4 string",
+        )
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError as exc:
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            f"{label} is not a valid IPv4 address: {exc}",
+        ) from exc
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local:
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            f"{label} must be a routable IPv4 unicast address, got {addr}",
+        )
+    return str(addr)
+
+
+def _normalize_egress_profiles(
+    raw: Any,
+    *,
+    allowed_egresses: Optional[Iterable[str]] = None,
+    require_allowed_coverage: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Strictly validate and normalize ``usb_net`` ``egress_profiles`` against ``stp_agent_priv`` schema.
+
+    Prevents invalid keys (e.g. ``dns_servers`` instead of ``upstream_dns``), bad
+    bridge names, non-private CIDRs, or invalid DNS/gateway IPs from being persisted
+    into ``host_capability_policy`` and rendered into ``/etc/stp-usbnet.conf``
+    where ``stp-agent-priv`` would reject them with ``rc=2``.
+    """
+    if not isinstance(raw, dict):
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            "egress_profiles must be a JSON object keyed by egress name",
+        )
+    if not raw:
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            "egress_profiles must not be empty when explicitly provided",
+        )
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for egress_raw, profile in raw.items():
+        if not isinstance(egress_raw, str):
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles keys must be strings, got {type(egress_raw).__name__}",
+            )
+        egress = egress_raw.strip().lower()
+        if egress not in _VALID_EGRESSES:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles contains unsupported egress key: {egress_raw!r}; allowed={sorted(_VALID_EGRESSES)}",
+            )
+        if egress in normalized:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles contains duplicate egress key: {egress!r}",
+            )
+        if not isinstance(profile, dict):
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}] must be an object",
+            )
+        unknown = set(profile) - _USBNET_PROFILE_KEYS
+        if unknown:
+            unknown_names = sorted(str(k) for k in unknown)
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                (
+                    f"egress_profiles[{egress}] has unknown keys: {','.join(unknown_names)}; "
+                    f"allowed={sorted(_USBNET_PROFILE_KEYS)}"
+                ),
+            )
+
+        expected_bridge = _USBNET_EGRESS_BRIDGE_NAME[egress]
+        bridge = profile.get("bridge")
+        if not isinstance(bridge, str) or bridge != expected_bridge:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].bridge must be {expected_bridge!r}, got {bridge!r}",
+            )
+
+        cidr_raw = profile.get("subnet_cidr")
+        if not isinstance(cidr_raw, str):
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].subnet_cidr must be a string",
+            )
+        try:
+            net = ipaddress.IPv4Network(cidr_raw.strip(), strict=True)
+        except ValueError as exc:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].subnet_cidr invalid: {exc}",
+            ) from exc
+        if not net.is_private or net.is_loopback or net.is_link_local or net.is_multicast:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].subnet_cidr must be a private IPv4 subnet",
+            )
+        if net.prefixlen > 29 or net.prefixlen < 16:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].subnet_cidr prefixlen must be in 16..29",
+            )
+
+        dns_list = profile.get("upstream_dns")
+        if not isinstance(dns_list, list) or not (1 <= len(dns_list) <= 8):
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].upstream_dns must be a list of 1..8 IPv4 addresses",
+            )
+        validated_dns: list[str] = []
+        for idx, dns_item in enumerate(dns_list):
+            ip_str = _validate_ipv4_unicast(dns_item, f"egress_profiles[{egress}].upstream_dns[{idx}]")
+            if ip_str not in validated_dns:
+                validated_dns.append(ip_str)
+
+        uplink = profile.get("uplink_iface")
+        if uplink is not None:
+            if (
+                not isinstance(uplink, str)
+                or not _USBNET_IFACE_RE.match(uplink)
+                or uplink in ("lo", "docker0")
+                or uplink.startswith("br-")
+            ):
+                raise CapabilityServiceError(
+                    422,
+                    "INVALID_EGRESS_PROFILES",
+                    f"egress_profiles[{egress}].uplink_iface invalid: {uplink!r}",
+                )
+
+        local_dns_forward = profile.get("local_dns_forward", False)
+        if type(local_dns_forward) is not bool:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].local_dns_forward must be a boolean",
+            )
+
+        vpn_gateways_raw = profile.get("vpn_gateway_ips", [])
+        if not isinstance(vpn_gateways_raw, list) or len(vpn_gateways_raw) > 8:
+            raise CapabilityServiceError(
+                422,
+                "INVALID_EGRESS_PROFILES",
+                f"egress_profiles[{egress}].vpn_gateway_ips must be a list of <= 8 IPv4 addresses",
+            )
+        vpn_gateways = [
+            _validate_ipv4_unicast(item, f"egress_profiles[{egress}].vpn_gateway_ips[{idx}]")
+            for idx, item in enumerate(vpn_gateways_raw)
+        ]
+
+        normalized[egress] = {
+            "bridge": bridge,
+            "subnet_cidr": str(net),
+            "upstream_dns": validated_dns,
+            "uplink_iface": uplink,
+            "local_dns_forward": local_dns_forward,
+            "vpn_gateway_ips": vpn_gateways,
+        }
+
+    if require_allowed_coverage and allowed_egresses is not None:
+        for egress in allowed_egresses:
+            if egress not in normalized:
+                raise CapabilityServiceError(
+                    422,
+                    "INVALID_EGRESS_PROFILES",
+                    f"egress_profiles missing definition for allowed egress {egress!r}",
+                )
+
+    return normalized
+
+
+def _resolve_effective_egress_profiles(
+    raw: Any,
+    *,
+    allowed_egresses: Iterable[str],
+    require_allowed_coverage: bool,
+    allow_legacy_direct_unwrap: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Resolve effective ``egress_profiles`` (defaulting missing/empty to ``direct``) and validate coverage.
+
+    Matches the exact map rendered into ``/etc/stp-usbnet.conf`` and parsed by
+    ``stp_agent_priv.parse_usbnet_conf()``: omitting ``egress_profiles`` falls back
+    only to the default ``direct`` profile, so any non-``direct`` allowed egress
+    (e.g. ``vpn``) without an explicit definition fails upfront with 422
+    ``INVALID_EGRESS_PROFILES``.
+    """
+    if raw is None or (isinstance(raw, dict) and not raw):
+        candidate: Any = {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)}
+    elif (
+        allow_legacy_direct_unwrap
+        and isinstance(raw, dict)
+        and "bridge" in raw
+        and "direct" not in raw
+    ):
+        # Defensively wrap legacy pre-PR2 unwrapped direct profile snapshots.
+        candidate = {"direct": dict(raw)}
+    else:
+        candidate = raw
+    return _normalize_egress_profiles(
+        candidate,
+        allowed_egresses=allowed_egresses,
+        require_allowed_coverage=require_allowed_coverage,
+    )
 
 
 def _policy_rows_by_cap(db: Session, host_id: str) -> dict[str, HostCapabilityPolicy]:
@@ -544,7 +793,27 @@ def upsert_host_capability_policy(
                 )
             norm_max_devices = int(usbnet_max_devices)
         if egress_profiles is not None:
-            norm_profiles = dict(egress_profiles)
+            norm_profiles = _normalize_egress_profiles(
+                egress_profiles,
+                allowed_egresses=norm_egresses,
+                require_allowed_coverage=(target_state == "enabled"),
+            )
+        elif target_state == "enabled":
+            if norm_profiles is not None:
+                norm_profiles = _resolve_effective_egress_profiles(
+                    norm_profiles,
+                    allowed_egresses=norm_egresses,
+                    require_allowed_coverage=True,
+                )
+            else:
+                # Validate that the implicit default {"direct": ...} covers all allowed_egresses
+                # (rejects e.g. allowed_egresses=["direct", "vpn"] when egress_profiles is omitted)
+                # while keeping stored norm_profiles=None for default direct-only policies.
+                _resolve_effective_egress_profiles(
+                    None,
+                    allowed_egresses=norm_egresses,
+                    require_allowed_coverage=True,
+                )
 
         if target_state == "enabled":
             if not norm_ports:
@@ -923,117 +1192,7 @@ def check_management_credentials(
     return True, [], 200, "ok"
 
 
-_REMOTE_USBNET_IDLE_STRUCTURED_PROBE = """
-import json, os, subprocess, sys
-from pathlib import Path
-
-ACTIVE_STATUSES = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
-
-def _read_dotenv(env_file: Path) -> dict:
-    out = {}
-    if not env_file.is_file():
-        return out
-    try:
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
-    except OSError:
-        return {}
-    return out
-
-def _candidate_ledgers() -> list[Path]:
-    env = os.environ
-    explicit = (env.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    if explicit:
-        return [Path(explicit)]
-    state_db = (env.get("STP_AGENT_STATE_DB") or "").strip()
-    if state_db:
-        return [Path(state_db).resolve().parent / "usbnet-sessions.json"]
-    install_dir = (env.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
-    dotenv = _read_dotenv(Path(install_dir) / ".env")
-    d_explicit = (dotenv.get("STP_USB_NET_LEDGER_PATH") or "").strip()
-    d_state_db = (dotenv.get("STP_AGENT_STATE_DB") or "").strip()
-    if d_explicit:
-        return [Path(d_explicit)]
-    if d_state_db:
-        return [Path(d_state_db).resolve().parent / "usbnet-sessions.json"]
-    candidates = [
-        Path(install_dir) / "usbnet-sessions.json",
-        Path("/opt/stability-test-agent/usbnet-sessions.json"),
-        Path("/run/stp-agent/usbnet-sessions.json"),
-    ]
-    seen = set()
-    uniq = []
-    for p in candidates:
-        s = str(p)
-        if s not in seen:
-            seen.add(s)
-            uniq.append(p)
-    return uniq
-
-residuals = []
-for ledger in _candidate_ledgers():
-    if not ledger.exists():
-        continue
-    try:
-        data = json.loads(ledger.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(json.dumps({"status": "probe_failed", "reason": f"ledger_unreadable:{exc}"}))
-        sys.exit(0)
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        print(json.dumps({"status": "probe_failed", "reason": "ledger_malformed"}))
-        sys.exit(0)
-    for sid, val in data["sessions"].items():
-        if isinstance(val, dict) and val.get("status") in ACTIVE_STATUSES:
-            residuals.append(f"ledger_session:{sid}:{val.get('status')}")
-
-ip_proc = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False)
-if ip_proc.returncode != 0:
-    print(json.dumps({"status": "probe_failed", "reason": f"ip_link_failed:rc={ip_proc.returncode}"}))
-    sys.exit(0)
-for line in ip_proc.stdout.splitlines():
-    if "br-stpusb-" in line:
-        residuals.append(f"kernel_bridge:{line.strip()[:120]}")
-
-install_for_priv = (os.environ.get("AGENT_INSTALL_DIR") or "/opt/stability-test-agent").strip()
-dotenv_priv = _read_dotenv(Path(install_for_priv) / ".env")
-priv_bin = (
-    (os.environ.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or (dotenv_priv.get("STP_USB_NET_PRIV_BIN") or "").strip()
-    or "/usr/local/sbin/stp-agent-priv"
-)
-if os.path.isfile(priv_bin) and os.access(priv_bin, os.X_OK):
-    argv = [priv_bin, "usbnet-status"] if os.geteuid() == 0 else ["sudo", "-n", priv_bin, "usbnet-status"]
-    st_proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-    if st_proc.returncode == 0:
-        try:
-            payload = json.loads(st_proc.stdout or "")
-        except Exception as exc:
-            print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_json_error:{exc}"}))
-            sys.exit(0)
-        if not isinstance(payload, dict):
-            print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_not_dict"}))
-            sys.exit(0)
-        bindings = payload.get("active_bindings")
-        if not isinstance(bindings, list):
-            print(json.dumps({"status": "probe_failed", "reason": "usbnet_status_missing_bindings_field"}))
-            sys.exit(0)
-        if bindings:
-            residuals.append(f"priv_active_bindings:{len(bindings)}")
-    else:
-        combined = f"{st_proc.stdout or ''} {st_proc.stderr or ''}"
-        if "STP_USBNET_DISABLED" not in combined:
-            print(json.dumps({"status": "probe_failed", "reason": f"usbnet_status_rc={st_proc.returncode}"}))
-            sys.exit(0)
-
-if residuals:
-    print(json.dumps({"status": "residual_detected", "reason": "residual_usbnet_state", "residuals": residuals}))
-else:
-    print(json.dumps({"status": "idle", "reason": "verified_idle", "residuals": []}))
-""".strip()
+_REMOTE_USBNET_IDLE_STRUCTURED_PROBE = get_remote_usbnet_probe_source()
 
 
 def verify_usbnet_host_idle_readonly(
@@ -1041,10 +1200,11 @@ def verify_usbnet_host_idle_readonly(
     *,
     ssh_client_factory: Callable[..., Any] = create_ssh_client,
 ) -> dict[str, Any]:
-    """Three-branch fail-closed readonly check (ADR-0071 §4.2 bullet 3).
+    """Three-branch fail-closed readonly check (ADR-0071 v1.1 §4.2 bullet 3).
 
     Returns a dict with ``status`` in ``{"idle", "residual_detected", "probe_failed"}``,
-    ``reason`` and ``residuals``. Never interprets a probe error as idle.
+    ``reason``, ``residuals``, ``facility_state``, ``standby_bridges`` and
+    ``standby_egresses``. Never interprets a probe error as idle.
     """
     if not host.ip:
         return {"status": "probe_failed", "reason": "missing_host_ip", "residuals": []}
@@ -1061,7 +1221,7 @@ def verify_usbnet_host_idle_readonly(
     if not creds.password and not creds.key_path:
         return {"status": "probe_failed", "reason": "missing_ssh_credentials", "residuals": []}
 
-    cmd = f"python3 -c {shlex.quote(_REMOTE_USBNET_IDLE_STRUCTURED_PROBE)}"
+    cmd = build_remote_usbnet_probe_cmd(mode="structured")
     client = None
     try:
         client = ssh_client_factory(
@@ -1093,11 +1253,18 @@ def verify_usbnet_host_idle_readonly(
                 "reason": "remote_probe_malformed_output",
                 "residuals": [],
             }
-        return {
+        out: dict[str, Any] = {
             "status": str(parsed["status"]),
             "reason": str(parsed.get("reason") or ""),
             "residuals": list(parsed.get("residuals") or []),
         }
+        if "facility_state" in parsed:
+            out["facility_state"] = str(parsed["facility_state"])
+        if "standby_bridges" in parsed:
+            out["standby_bridges"] = list(parsed.get("standby_bridges") or [])
+        if "standby_egresses" in parsed:
+            out["standby_egresses"] = list(parsed.get("standby_egresses") or [])
+        return out
     except Exception as exc:
         return {
             "status": "probe_failed",
@@ -1159,8 +1326,8 @@ def capture_rollback_snapshot(
             "allowed_egresses": list(policy.allowed_egresses or ["direct"]),
             "usbnet_max_devices": policy.usbnet_max_devices or 8,
             "egress_profiles": dict(policy.egress_profiles)
-            if isinstance(policy.egress_profiles, dict)
-            else dict(_DEFAULT_DIRECT_EGRESS_PROFILE),
+            if isinstance(policy.egress_profiles, dict) and policy.egress_profiles
+            else {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)},
             "previous_digest": policy.current_digest,
             "previous_version": policy.current_version,
             "wrapper_capabilities": sorted(
@@ -1211,23 +1378,38 @@ def _build_ansible_inventory_file(
     port: int,
     creds: Any,
 ) -> str:
+    """Build a 0600 JSON inventory so numeric or special-char passwords stay strings.
+
+    Ansible 2.19's INI inventory parser coerces pure-digit values (even single-quoted)
+    to ``_AnsibleTaggedInt``, which breaks ``| length`` filters and can misparse spaces
+    or ``#`` in passwords. JSON inventory preserves exact string types while still
+    loading ``group_vars/linux_hosts.yml``.
+    """
+    host_vars: dict[str, Any] = {
+        "ansible_host": str(ip),
+        "ansible_port": int(port),
+        "ansible_user": str(creds.user),
+    }
+    if creds.password:
+        pw = str(creds.password)
+        host_vars["ansible_password"] = pw
+        host_vars["ansible_become_password"] = pw
+    if creds.key_path:
+        host_vars["ansible_ssh_private_key_file"] = str(creds.key_path)
+
+    inventory_doc = {
+        "linux_hosts": {
+            "hosts": {
+                str(ip): host_vars,
+            }
+        }
+    }
     inv_fd, inv_path = tempfile.mkstemp(
-        prefix=".stp-cap-inv-", suffix=".ini", dir=str(ansible_dir), text=True
+        prefix=".stp-cap-inv-", suffix=".json", dir=str(ansible_dir), text=True
     )
     with os.fdopen(inv_fd, "w", encoding="utf-8") as fh:
-        fh.write("[linux_hosts]\n")
-        parts = [
-            ip,
-            f"ansible_host={ip}",
-            f"ansible_port={port}",
-            f"ansible_user={creds.user}",
-        ]
-        if creds.password:
-            parts.append(f"ansible_password={creds.password}")
-            parts.append(f"ansible_become_password={creds.password}")
-        if creds.key_path:
-            parts.append(f"ansible_ssh_private_key_file={creds.key_path}")
-        fh.write(" ".join(parts) + "\n")
+        json.dump(inventory_doc, fh, ensure_ascii=False)
+        fh.write("\n")
     return inv_path
 
 
@@ -1284,11 +1466,18 @@ def prepare_capability_converge(
             if action == "rollback" and rollback_snapshot is not None:
                 usbnet_enabled = bool(rollback_snapshot.get("usbnet_enabled", False))
                 usbnet_ports = list(rollback_snapshot.get("allowed_usb_ports") or [])
-                usbnet_egresses = list(rollback_snapshot.get("allowed_egresses") or ["direct"])
+                usbnet_egresses = _normalize_egresses(
+                    rollback_snapshot.get("allowed_egresses") or ["direct"]
+                )
                 usbnet_max_dev = int(rollback_snapshot.get("usbnet_max_devices") or 8)
                 snap_profiles = rollback_snapshot.get("egress_profiles")
-                if isinstance(snap_profiles, dict) and snap_profiles:
-                    usbnet_profiles = dict(snap_profiles)
+                if usbnet_enabled or (isinstance(snap_profiles, dict) and snap_profiles):
+                    usbnet_profiles = _resolve_effective_egress_profiles(
+                        snap_profiles,
+                        allowed_egresses=usbnet_egresses,
+                        require_allowed_coverage=usbnet_enabled,
+                        allow_legacy_direct_unwrap=True,
+                    )
                 if usbnet_enabled:
                     usbnet_pubkey = resolve_control_plane_verify_pubkey(required=True) or ""
             else:
@@ -1306,10 +1495,15 @@ def prepare_capability_converge(
                             "message": f"usb_net missing required policy: {', '.join(missing)}",
                         }
                     usbnet_ports = list(usb_policy.allowed_usb_ports or [])
-                    usbnet_egresses = list(usb_policy.allowed_egresses or ["direct"])
+                    usbnet_egresses = _normalize_egresses(
+                        usb_policy.allowed_egresses or ["direct"]
+                    )
                     usbnet_max_dev = int(usb_policy.usbnet_max_devices or 8)
-                    if isinstance(usb_policy.egress_profiles, dict) and usb_policy.egress_profiles:
-                        usbnet_profiles = dict(usb_policy.egress_profiles)
+                    usbnet_profiles = _resolve_effective_egress_profiles(
+                        usb_policy.egress_profiles,
+                        allowed_egresses=usbnet_egresses,
+                        require_allowed_coverage=True,
+                    )
     except CapabilityServiceError as exc:
         return {
             "ok": False,
@@ -1431,8 +1625,70 @@ def _persist_capability_run_outcome(
                         policy.last_converged_at = now
                         policy.last_error = None
                         policy.missing_items = []
-                        if cap_id == USB_NET and not snap.get("usbnet_enabled", False):
-                            if policy.target_state == "disabled":
+                        if cap_id == USB_NET:
+                            snap_enabled = bool(snap.get("usbnet_enabled", False))
+                            if snap_enabled:
+                                # Restoring an enabled snapshot (e.g. disabled -> enabled rollback):
+                                # sync DB policy fields & target_state="enabled" so heartbeat
+                                # confirms straight to "ready" instead of flagging "conflict".
+                                restored_ports = list(
+                                    snap.get("allowed_usb_ports")
+                                    or policy.allowed_usb_ports
+                                    or []
+                                )
+                                restored_egresses = list(
+                                    snap.get("allowed_egresses")
+                                    or policy.allowed_egresses
+                                    or ["direct"]
+                                )
+                                restored_max = int(
+                                    snap.get("usbnet_max_devices")
+                                    or policy.usbnet_max_devices
+                                    or 8
+                                )
+                                raw_snap_profiles = snap.get("egress_profiles")
+                                restored_profiles: Optional[dict[str, Any]] = None
+                                try:
+                                    restored_profiles = _resolve_effective_egress_profiles(
+                                        raw_snap_profiles,
+                                        allowed_egresses=restored_egresses,
+                                        require_allowed_coverage=True,
+                                        allow_legacy_direct_unwrap=True,
+                                    )
+                                except CapabilityServiceError:
+                                    if isinstance(raw_snap_profiles, dict) and raw_snap_profiles:
+                                        restored_profiles = (
+                                            {"direct": dict(raw_snap_profiles)}
+                                            if "bridge" in raw_snap_profiles
+                                            and "direct" not in raw_snap_profiles
+                                            else dict(raw_snap_profiles)
+                                        )
+                                    else:
+                                        restored_profiles = {
+                                            "direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)
+                                        }
+
+                                policy.target_state = "enabled"
+                                policy.allowed_usb_ports = restored_ports
+                                policy.allowed_egresses = restored_egresses
+                                policy.usbnet_max_devices = restored_max
+                                policy.egress_profiles = restored_profiles
+                                verify_pubkey = resolve_control_plane_verify_pubkey(required=False)
+                                policy.target_digest = compute_capability_target_digest(
+                                    USB_NET,
+                                    target_state="enabled",
+                                    allowed_usb_ports=restored_ports,
+                                    allowed_egresses=restored_egresses,
+                                    usbnet_max_devices=restored_max,
+                                    egress_profiles=restored_profiles,
+                                    verify_pubkey=verify_pubkey,
+                                )
+                                policy.target_version = CAPABILITY_REGISTRY[USB_NET].target_version
+                                policy.policy_version = int(policy.policy_version or 0) + 1
+                                policy.updated_by = initiated_by
+                                policy.missing_items = ["heartbeat_verify"]
+                                policy.convergence_stage = "pending_verify"
+                            elif policy.target_state == "disabled":
                                 policy.convergence_stage = "pending_verify"
                             else:
                                 policy.convergence_stage = "rolled_back"

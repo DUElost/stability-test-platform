@@ -302,10 +302,26 @@ export const planRuns = {
       apiClient.get(`/plan-runs/${runId}/dedup/status`),
     ),
 
-  triggerScan: (runId: number, isFinal: boolean = false) =>
-    unwrapApiResponse<DedupScanTriggerPayload>(
-      apiClient.post(`/plan-runs/${runId}/dedup/scan`, null, { params: { is_final: isFinal } }),
-    ),
+  triggerScan: (runId: number, isFinal: boolean = false, hostIds?: string[]) => {
+    const normalizedHostIds = (hostIds ?? [])
+      .map((h) => h.trim())
+      .filter((h) => h.length > 0);
+    if (normalizedHostIds.length === 0) {
+      return unwrapApiResponse<DedupScanTriggerPayload>(
+        apiClient.post(`/plan-runs/${runId}/dedup/scan`, null, {
+          params: { is_final: isFinal },
+        }),
+      );
+    }
+    const sp = new URLSearchParams();
+    sp.set('is_final', String(isFinal));
+    for (const hostId of normalizedHostIds) {
+      sp.append('host_ids', hostId);
+    }
+    return unwrapApiResponse<DedupScanTriggerPayload>(
+      apiClient.post(`/plan-runs/${runId}/dedup/scan?${sp.toString()}`, null),
+    );
+  },
 
   triggerMerge: (runId: number) =>
     unwrapApiResponse<DedupMergeTriggerPayload>(

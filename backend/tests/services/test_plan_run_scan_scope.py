@@ -31,7 +31,11 @@ def test_only_shadow_payload_adds_fact_keys():
         })
         spill = [{"dle_id": "event", "remote_path": "/center/devices/8/event", "occurrence_key": "a" * 64}]
         shadow = build_scan_now_payload(None, 8, "host", is_final=True, fact_round_id=12, spill_inputs=spill)
-        assert shadow == {**current, "fact_round_id": 12, "spill_inputs": spill}
+        assert shadow == {**current, "fact_round_id": 12, "spill_inputs": spill, "platform": "mtk"}
+        unisoc_shadow = build_scan_now_payload(
+            None, 8, "host", is_final=True, fact_round_id=14, spill_inputs=[], platform="unisoc",
+        )
+        assert unisoc_shadow["platform"] == "unisoc"
         assert build_scan_now_payload(None, 8, "host", fact_round_id=13)["spill_inputs"] == []
         with pytest.raises(ValueError):
             build_scan_now_payload(None, 8, "host", spill_inputs=[])

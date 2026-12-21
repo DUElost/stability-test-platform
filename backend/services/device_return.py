@@ -347,12 +347,25 @@ def _footprint_families_from_traces(
     return families
 
 
-def _footprint_families_for_job_sync(db: Session, job: JobInstance) -> set[str]:
-    traces = list(
-        db.execute(select(StepTrace).where(StepTrace.job_id == job.id)).scalars().all()
+def _footprint_families_for_job_sync(
+    db: Session,
+    job: JobInstance,
+    *,
+    usbnet_decision: tuple[bool, bool] | None = None,
+) -> set[str]:
+    pipeline_def = getattr(job, "pipeline_def", None)
+    if _pipeline_step_id_to_script(pipeline_def):
+        traces = list(
+            db.execute(select(StepTrace).where(StepTrace.job_id == job.id)).scalars().all()
+        )
+        families = _footprint_families_from_traces(pipeline_def, traces)
+    else:
+        families = set()
+    force_usbnet, allow_usbnet = (
+        usbnet_decision
+        if usbnet_decision is not None
+        else job_usbnet_footprint_decision_sync(db, job)
     )
-    families = _footprint_families_from_traces(getattr(job, "pipeline_def", None), traces)
-    force_usbnet, allow_usbnet = job_usbnet_footprint_decision_sync(db, job)
     if force_usbnet:
         families.add("usb_net")
     elif not allow_usbnet:
@@ -361,15 +374,26 @@ def _footprint_families_for_job_sync(db: Session, job: JobInstance) -> set[str]:
 
 
 async def _footprint_families_for_job_async(
-    db: AsyncSession, job: JobInstance
+    db: AsyncSession,
+    job: JobInstance,
+    *,
+    usbnet_decision: tuple[bool, bool] | None = None,
 ) -> set[str]:
-    traces = list(
-        (
-            await db.execute(select(StepTrace).where(StepTrace.job_id == job.id))
-        ).scalars().all()
+    pipeline_def = getattr(job, "pipeline_def", None)
+    if _pipeline_step_id_to_script(pipeline_def):
+        traces = list(
+            (
+                await db.execute(select(StepTrace).where(StepTrace.job_id == job.id))
+            ).scalars().all()
+        )
+        families = _footprint_families_from_traces(pipeline_def, traces)
+    else:
+        families = set()
+    force_usbnet, allow_usbnet = (
+        usbnet_decision
+        if usbnet_decision is not None
+        else await job_usbnet_footprint_decision_async(db, job)
     )
-    families = _footprint_families_from_traces(getattr(job, "pipeline_def", None), traces)
-    force_usbnet, allow_usbnet = await job_usbnet_footprint_decision_async(db, job)
     if force_usbnet:
         families.add("usb_net")
     elif not allow_usbnet:
@@ -572,39 +596,49 @@ def _apply_job_disarm_to_debt_sync(
 ) -> tuple[int, dict[str, dict[str, Any]]]:
     """Write/close debt rows from this job's disarm_results. Returns (open_count, results)."""
     results = _normalize_disarm_results(getattr(job, "disarm_results", None))
-    footprints = _footprint_families_for_job_sync(db, job)
-    _, allow_usbnet = job_usbnet_footprint_decision_sync(db, job)
+    usbnet_decision = job_usbnet_footprint_decision_sync(db, job)
+    footprints = _footprint_families_for_job_sync(
+        db, job, usbnet_decision=usbnet_decision
+    )
+    _, allow_usbnet = usbnet_decision
     if not allow_usbnet:
         results.pop("usb_net", None)
     results = _supplement_incomplete_for_footprints(results, footprints)
-    for family, entry in results.items():
-        result = str(entry.get("result") or "")
-        family_state = _resolve_job_family_return_state(
-            family,
-            result,
-            job=job,
-            entry=entry,
-        )
-        _set_family_return_state(
-            device,
-            family,
-            state=family_state,
-            source=RETURN_SOURCE_JOB,
-            now=now,
-            extra={"job_id": job.id, "disarm_result": result},
-        )
-        if family_state == FAMILY_RETURN_DEBT:
-            _upsert_open_debt_sync(
-                db,
-                device_id=device.id,
-                family=family,
-                source_kind=_SOURCE_KIND_JOB,
-                source_job_id=job.id,
-                source_fencing_token=fencing_token,
-                cause=result or DISARM_RESULT_NOT_EXECUTED,
-                evidence=entry,
-                now=now,
-            )
+    if results:
+        # Nested savepoint only when writing disarm/debt rows so a unique-index
+        # race does not poison the outer txn while empty jobs skip SAVEPOINT roundtrips.
+        try:
+            with db.begin_nested():
+                for family, entry in results.items():
+                    result = str(entry.get("result") or "")
+                    family_state = _resolve_job_family_return_state(
+                        family,
+                        result,
+                        job=job,
+                        entry=entry,
+                    )
+                    _set_family_return_state(
+                        device,
+                        family,
+                        state=family_state,
+                        source=RETURN_SOURCE_JOB,
+                        now=now,
+                        extra={"job_id": job.id, "disarm_result": result},
+                    )
+                    if family_state == FAMILY_RETURN_DEBT:
+                        _upsert_open_debt_sync(
+                            db,
+                            device_id=device.id,
+                            family=family,
+                            source_kind=_SOURCE_KIND_JOB,
+                            source_job_id=job.id,
+                            source_fencing_token=fencing_token,
+                            cause=result or DISARM_RESULT_NOT_EXECUTED,
+                            evidence=entry,
+                            now=now,
+                        )
+        except IntegrityError:
+            results = _normalize_disarm_results(getattr(job, "disarm_results", None))
     open_rows = _open_debts_sync(db, device.id)
     _recompute_return_state_from_open_debts(device, open_rows, now=now)
     return len(open_rows), results
@@ -729,20 +763,14 @@ def handle_job_lease_release_sync(
     open_count = 0
     job_disarm_results: dict[str, dict[str, Any]] = {}
     if job is not None:
-        # Nested savepoint so a unique-index race does not poison the outer txn.
-        try:
-            with db.begin_nested():
-                open_count, job_disarm_results = _apply_job_disarm_to_debt_sync(
-                    db, device, job, fencing_token=fencing, now=now
-                )
-        except IntegrityError:
-            open_count = len(_open_debts_sync(db, device_id))
-            job_disarm_results = _normalize_disarm_results(getattr(job, "disarm_results", None))
+        open_count, job_disarm_results = _apply_job_disarm_to_debt_sync(
+            db, device, job, fencing_token=fencing, now=now
+        )
     else:
         open_count = len(_open_debts_sync(db, device_id))
 
     # ADR-0066 D4.4 / B13 U2: settle job device_network_session in the same txn
-    # before deciding lease release vs debt-lease conversion.
+    # before deciding lease release vs debt-lease conversion (does not modify device_return_debt).
     settle_job_network_session_sync(
         db,
         device_id=device_id,
@@ -750,9 +778,6 @@ def handle_job_lease_release_sync(
         results=job_disarm_results,
         now=now,
     )
-
-    # Also count pre-existing open debts (other jobs / stock).
-    open_count = len(_open_debts_sync(db, device_id))
 
     if open_count > 0:
         if lease is not None and lease.lease_type == LeaseType.JOB.value and lease.job_id == job_id:
@@ -886,44 +911,52 @@ async def _apply_job_disarm_to_debt_async(
     *,
     fencing_token: str | None,
     now: datetime,
-) -> dict[str, dict[str, Any]]:
+) -> tuple[int, dict[str, dict[str, Any]]]:
     results = _normalize_disarm_results(getattr(job, "disarm_results", None))
-    footprints = await _footprint_families_for_job_async(db, job)
-    _, allow_usbnet = await job_usbnet_footprint_decision_async(db, job)
+    usbnet_decision = await job_usbnet_footprint_decision_async(db, job)
+    footprints = await _footprint_families_for_job_async(
+        db, job, usbnet_decision=usbnet_decision
+    )
+    _, allow_usbnet = usbnet_decision
     if not allow_usbnet:
         results.pop("usb_net", None)
     results = _supplement_incomplete_for_footprints(results, footprints)
-    for family, entry in results.items():
-        result = str(entry.get("result") or "")
-        family_state = _resolve_job_family_return_state(
-            family,
-            result,
-            job=job,
-            entry=entry,
-        )
-        _set_family_return_state(
-            device,
-            family,
-            state=family_state,
-            source=RETURN_SOURCE_JOB,
-            now=now,
-            extra={"job_id": job.id, "disarm_result": result},
-        )
-        if family_state == FAMILY_RETURN_DEBT:
-            await _upsert_open_debt_async(
-                db,
-                device_id=device.id,
-                family=family,
-                source_kind=_SOURCE_KIND_JOB,
-                source_job_id=job.id,
-                source_fencing_token=fencing_token,
-                cause=result or DISARM_RESULT_NOT_EXECUTED,
-                evidence=entry,
-                now=now,
-            )
+    if results:
+        try:
+            async with db.begin_nested():
+                for family, entry in results.items():
+                    result = str(entry.get("result") or "")
+                    family_state = _resolve_job_family_return_state(
+                        family,
+                        result,
+                        job=job,
+                        entry=entry,
+                    )
+                    _set_family_return_state(
+                        device,
+                        family,
+                        state=family_state,
+                        source=RETURN_SOURCE_JOB,
+                        now=now,
+                        extra={"job_id": job.id, "disarm_result": result},
+                    )
+                    if family_state == FAMILY_RETURN_DEBT:
+                        await _upsert_open_debt_async(
+                            db,
+                            device_id=device.id,
+                            family=family,
+                            source_kind=_SOURCE_KIND_JOB,
+                            source_job_id=job.id,
+                            source_fencing_token=fencing_token,
+                            cause=result or DISARM_RESULT_NOT_EXECUTED,
+                            evidence=entry,
+                            now=now,
+                        )
+        except IntegrityError:
+            results = _normalize_disarm_results(getattr(job, "disarm_results", None))
     open_rows = await _open_debts_async(db, device.id)
     _recompute_return_state_from_open_debts(device, open_rows, now=now)
-    return results
+    return len(open_rows), results
 
 
 async def _bump_generation_async(db: AsyncSession, device: Device) -> int:
@@ -1035,15 +1068,14 @@ async def handle_job_lease_release(
     lease = await _active_lease_async(db, device_id)
     fencing = lease.fencing_token if lease is not None else None
 
+    open_count = 0
     job_disarm_results: dict[str, dict[str, Any]] = {}
     if job is not None:
-        try:
-            async with db.begin_nested():
-                job_disarm_results = await _apply_job_disarm_to_debt_async(
-                    db, device, job, fencing_token=fencing, now=now
-                )
-        except IntegrityError:
-            job_disarm_results = _normalize_disarm_results(getattr(job, "disarm_results", None))
+        open_count, job_disarm_results = await _apply_job_disarm_to_debt_async(
+            db, device, job, fencing_token=fencing, now=now
+        )
+    else:
+        open_count = len(await _open_debts_async(db, device_id))
 
     await settle_job_network_session_async(
         db,
@@ -1052,8 +1084,6 @@ async def handle_job_lease_release(
         results=job_disarm_results,
         now=now,
     )
-
-    open_count = len(await _open_debts_async(db, device_id))
 
     if open_count > 0:
         if lease is not None and lease.lease_type == LeaseType.JOB.value and lease.job_id == job_id:
@@ -2499,9 +2529,11 @@ def verify_job_results(
     derived: Mapping[str, Mapping[str, Any]], *, token_valid: bool,
 ) -> dict[str, dict]:
 
+    results = {f: dict(e) for f, e in derived.items()}
+    if not reported:
+        return results
     device = db.execute(select(Device).where(Device.id == job.device_id)
                         .execution_options(populate_existing=True)).scalars().one()
-    results = {f: dict(e) for f, e in derived.items()}
     for family, entry in reported.items():
         if family not in FAMILY_STEPS:
             continue

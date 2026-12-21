@@ -504,6 +504,9 @@ export interface Device {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -696,6 +699,9 @@ export interface DeviceListItem {
   battery_level?: number | null;
   battery_temp?: number | null;
   temperature?: number | null;
+  /** #4468 / ADR-0079 D4：设备 USB 供电限流（mA）与供电类型 */
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
   wifi_rssi?: number | null;
   wifi_ssid?: string | null;
   network_latency?: number | null;
@@ -1006,10 +1012,12 @@ export interface HandoffPreflightIn {
   plan_run_ids?: number[];
   /** B20 W3-U3：按根专项任务自动展开全树拓扑序 `plan_run_ids`（与 `plan_run_ids` 二选一）。 */
   root_plan_run_id?: number;
-  /** 一期仅字面 `mtk`；非字面由后端 400。 */
-  platform?: string;
+  /** 支持字面 `mtk` 或 `unisoc`；非白名单值由后端 400。 */
+  platform?: 'mtk' | 'unisoc' | string;
   /** ISO-8601；缺省由后端取当前 UTC。 */
   snapshot_cutoff?: string | null;
+  /** 可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次（默认 false 仍锁终态）。 */
+  allow_periodic_snapshot?: boolean;
 }
 
 /** `POST /jira/handoff/bundles` 请求体。 */
@@ -1024,6 +1032,8 @@ export interface HandoffRunCoverageOut {
   plan_name: string;
   status: string;
   partition_mode: string;
+  snapshot_source?: string;
+  snapshot_round_no?: number | null;
   started_at?: string | null;
   ended_at?: string | null;
   project_key?: string | null;
@@ -1060,6 +1070,7 @@ export interface HandoffBuildPreviewOut {
   product: string;
   device_count: number;
   unique_event_count: number;
+  suggested_target_folder_name?: string | null;
 }
 
 export interface HandoffGatesOut {
@@ -1073,6 +1084,7 @@ export interface HandoffGatesOut {
 export interface HandoffPreflightOut {
   platform: string;
   snapshot_cutoff: string;
+  allow_periodic_snapshot?: boolean;
   first_run_started_at?: string | null;
   runs: HandoffRunCoverageOut[];
   identity_gate: HandoffIdentityGateOut;
@@ -1124,6 +1136,7 @@ export interface HandoffBuildBundleOut {
   build: string;
   build_slug: string;
   product: string;
+  suggested_target_folder_name?: string | null;
   device_count: number;
   unique_events: number;
   issue_count: number;
@@ -1165,6 +1178,7 @@ export interface HandoffBundleOut {
   created_by: string;
   plan_run_ids: number[];
   snapshot_cutoff: string;
+  allow_periodic_snapshot?: boolean;
   first_run_started_at?: string | null;
   target_folder_hint?: string | null;
   scan_tool_release?: Record<string, string> | null;
@@ -1174,6 +1188,49 @@ export interface HandoffBundleOut {
   unbound_rows: Record<string, unknown>[];
   builds: HandoffBuildBundleOut[];
   manifest_sha256: string;
+}
+
+export type HandoffExportMergeStrategy = 'create_new' | 'merge_existing';
+
+export interface HandoffExportBuildTargetIn {
+  build: string;
+  target_folder_name: string;
+  merge_strategy: HandoffExportMergeStrategy;
+}
+
+/** `POST /jira/handoff/bundles/{handoff_id}/export` 请求体（B 段 15.4 受控导出）。 */
+export interface HandoffExportIn {
+  manifest_sha256: string;
+  builds: HandoffExportBuildTargetIn[];
+}
+
+export interface HandoffExportBuildResultOut {
+  build: string;
+  target_folder_name: string;
+  merge_strategy: string;
+  representatives: Record<string, unknown>[];
+  final_xls: {
+    filename?: string;
+    sha256?: string;
+    size_bytes?: number;
+    backups?: Record<string, string>[];
+    [key: string]: unknown;
+  };
+  verified_path_count: number;
+}
+
+/** `POST /jira/handoff/bundles/{handoff_id}/export` 响应（导出回执）。 */
+export interface HandoffExportOut {
+  schema: string;
+  schema_version: string;
+  handoff_id: string;
+  status: HandoffBundleStatus;
+  exported_at: string;
+  exported_by: string;
+  manifest_sha256: string;
+  export_root: string;
+  vendor_path_prefix: string;
+  builds: HandoffExportBuildResultOut[];
 }
 
 export interface PipelineTemplatePlanDefaults {
@@ -2769,6 +2826,8 @@ export interface PlanRun {
   plan_name?: string | null;
   /** ADR-0029：归属项目 key（plan_run 快照，F2 口径） */
   project_key?: string | null;
+  /** ADR-0072 D2.2 / ADR-0079 D1：规范化专项键（冻结快照优先），驱动前端专项视图插槽 */
+  specialty_key?: string | null;
   /** 列表页：JobInstance 数 ≈ 参与设备量 */
   device_count?: number;
   /** `PlanRunDetailOut.jobs`：detail 端点带 Job 明细（trace 空装），list items 恒为 []
@@ -3399,6 +3458,11 @@ export interface DeviceMatrixItem {
   finishing_trigger?: 'natural_end' | 'manual_abort' | 'manual_exit' | string | null;
   /** 单 Job 护盾截止（ISO）；纯采集 teardown 恒为 null。 */
   finishing_deadline_at?: string | null;
+  /** #4468 / ADR-0079 D4：Job 运行期最低电量及设备 USB 供电档位 */
+  min_battery_level?: number | null;
+  min_battery_at?: string | null;
+  usb_current_max_ma?: number | null;
+  usb_power_type?: string | null;
 }
 
 export interface PlanRunDevicesPayload {
@@ -3467,6 +3531,9 @@ export interface PlanRunJobTraceItem {
   status: string;
   exit_code?: number | null;
   error_message?: string | null;
+  /** #4467 / ADR-0079：该步骤是否有可按需展开的截断版 output 预览。 */
+  has_output?: boolean;
+  output_preview?: string | null;
   script_name?: string | null;
   script_version?: string | null;
   original_ts: string;
@@ -3579,6 +3646,12 @@ export interface CrashDetailEntry {
   device_serial: string;
   detected_at: string | null;
   entry_origin?: string | null;
+  /** #4469：UNIVIEW 事件精简可读摘要与原因字段 */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface AeeDashboardSection {
@@ -3674,6 +3747,12 @@ export interface PlanRunLogEvent {
   signal_seq_no?: number | null;
   /** B8 G7：该事件已有已校验代表证据——即使 PRUNED/无 remote_path 也可从证据区下载。 */
   delivery_evidence?: boolean;
+  /** #4469：UNIVIEW 事件精简可读摘要（来自 unievent_info） */
+  event_summary?: string | null;
+  pwroff_reason?: string | null;
+  reboot_reason?: string | null;
+  kick_datetime?: string | null;
+  hint_category?: 'environment_power' | 'kernel_panic' | string | null;
 }
 
 export interface PlanRunLogEventsPayload {

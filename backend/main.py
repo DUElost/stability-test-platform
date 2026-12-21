@@ -74,6 +74,7 @@ from backend.api.routes.plan_runs import router as plan_runs_router
 from backend.api.routes.plan_run_tree import router as plan_run_tree_router
 from backend.api.routes.plan_run_devices_v2 import router as plan_run_devices_v2_router
 from backend.api.routes.segment_evidence import router as segment_evidence_router
+from backend.api.routes.specialty_results import router as specialty_results_router
 from backend.api.routes.dedup import router as dedup_router
 from backend.api.routes.dedup import scan_router as dedup_scan_router
 from backend.api.routes.jira_handoff import router as jira_handoff_router
@@ -85,12 +86,18 @@ from backend.api.routes.suites import router as test_suites_router
 from backend.api.routes.artifacts_v2 import router as artifacts_v2_router
 from backend.api.routes.telemetry_v2 import router as telemetry_v2_router
 from backend.api.routes.ws_v2 import router as ws_v2_router
+from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.realtime.event_hub import (
     is_ws_v2_enabled,
     start_event_hub,
     stop_event_hub,
 )
 from backend.services.admission_v2 import is_admission_v2_enabled
+from backend.services.log_funnel_v2 import (
+    is_log_funnel_v2_enabled,
+    start_log_funnel_consumer,
+    stop_log_funnel_consumer,
+)
 from backend.services.telemetry_kv import (
     is_telemetry_kv_enabled,
     start_presence_watcher,
@@ -302,7 +309,7 @@ async def lifespan(app: FastAPI):
                 if is_saq_ready():
                     mark_queue_pump_ready(True)
 
-                # ADR-0074 D1/D3 / ADR-0076 D1 / ADR-0078 D2: V2 NATS JetStream、TTL 离线监听、原生 WS EventHub 与 S3 对象存储（均默认关闭）
+                # ADR-0074 D1/D3 / ADR-0076 D1/D3 / ADR-0078 D2: V2 NATS JetStream、TTL 离线监听、原生 WS EventHub、S3 对象存储与实时日志漏斗（均默认关闭）
                 if is_nats_enabled():
                     await connect_nats_bus()
                     if is_telemetry_kv_enabled():
@@ -311,6 +318,8 @@ async def lifespan(app: FastAPI):
                     await start_event_hub()
                 if is_object_store_enabled():
                     await init_object_store()
+                if is_nats_enabled() and is_log_funnel_v2_enabled():
+                    await start_log_funnel_consumer()
 
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
@@ -396,6 +405,10 @@ async def _lifespan_cleanup(scheduler) -> None:
             logger.info("apscheduler_stopped")
         except Exception:
             logger.exception("apscheduler_stop_failed")
+    try:
+        await stop_log_funnel_consumer()
+    except Exception:
+        logger.exception("v2_log_funnel_consumer_stop_failed")
     try:
         await stop_event_hub()
     except Exception:
@@ -587,6 +600,7 @@ _fastapi_app.include_router(plan_runs_router)
 _fastapi_app.include_router(plan_run_tree_router)
 _fastapi_app.include_router(plan_run_devices_v2_router)
 _fastapi_app.include_router(segment_evidence_router)
+_fastapi_app.include_router(specialty_results_router)
 _fastapi_app.include_router(dedup_router)
 _fastapi_app.include_router(dedup_scan_router)
 _fastapi_app.include_router(jira_handoff_router)
@@ -595,6 +609,7 @@ _fastapi_app.include_router(test_suites_router)
 _fastapi_app.include_router(artifacts_v2_router)
 _fastapi_app.include_router(telemetry_v2_router)
 _fastapi_app.include_router(ws_v2_router)
+_fastapi_app.include_router(delivery_v2_router)
 
 
 @_fastapi_app.get("/")

@@ -325,7 +325,14 @@ class HeartbeatThread:
 
     # 慢指标键：短期变化小、每拍全采是 tick 拖慢在线状态上报的主因
     # （ping 单台最坏 15s×2）。与 payload/DB 键名一致。
-    _SLOW_METRIC_KEYS = ("battery_level", "temperature", "network_latency", "build_display_id")
+    _SLOW_METRIC_KEYS = (
+        "battery_level",
+        "temperature",
+        "usb_current_max_ma",
+        "usb_power_type",
+        "network_latency",
+        "build_display_id",
+    )
     # #4166：network_latency=None 代表设备当前实测 ping 不通（未联网），
     # 区别于电量/温度/版本的瞬态读取失败；实测轮次不得用旧缓存回填。
     _AUTHORITATIVE_NONE_SLOW_KEYS = frozenset({"network_latency"})
@@ -643,6 +650,8 @@ class HeartbeatThread:
                     "adb_connected": info.get("adb_connected", False),
                     "battery_level": info.get("battery_level"),
                     "temperature": info.get("temperature"),
+                    "usb_current_max_ma": info.get("usb_current_max_ma"),
+                    "usb_power_type": info.get("usb_power_type"),
                     "network_latency": info.get("network_latency"),
                     "network_latency_probed": bool(info.get("network_latency_probed", False)),
                     "build_display_id": info.get("build_display_id"),

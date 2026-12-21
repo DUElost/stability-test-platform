@@ -1074,5 +1074,14 @@ describe('B3-2 服务端分页模式（serverMode + 10 项 Facets + upgrade_pend
     expect(screen.getByRole('button', { name: /热更新 Agent/ })).toBeInTheDocument();
     expect(screen.getByTestId(`host-cap-badge-${capHost.id}-usb_net`)).toHaveTextContent('供网:就绪');
     expect(screen.getByTestId(`host-cap-badge-${capHost.id}-flash`)).toHaveTextContent('刷机:缺项');
+
+    // Agent 列采用紧凑两行布局（版本+同步徽标同行，供网+刷机徽标同行不折行）
+    const badgeRow = screen.getByTestId(`host-capability-badges-${capHost.id}`);
+    expect(badgeRow.className).toContain('flex-nowrap');
+    expect(screen.getByRole('columnheader', { name: 'Agent' }).className).toContain('w-[172px]');
+
+    // Agent 对齐摘要位于主筛选行右侧（lg:ml-auto），不与顶行快捷视角争抢宽度
+    const alignmentSummary = screen.getByTestId('host-agent-alignment-summary');
+    expect(alignmentSummary.className).toContain('lg:ml-auto');
   });
 });

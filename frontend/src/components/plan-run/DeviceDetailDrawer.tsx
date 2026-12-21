@@ -60,6 +60,15 @@ import {
   isDeviceLinkReachable,
 } from '@/components/plan-run/deviceLinkStatus';
 import { disarmResultLabel, familyLabel } from '@/components/device/deviceReturn';
+import {
+  formatUsbPowerText,
+  isLowMinBattery,
+  isLowUsbPowerMa,
+} from '@/components/device/usbPower';
+import {
+  getSpecialtyViewConfig,
+  StepOutputPreviewToggle,
+} from './specialty-views';
 
 interface Props {
   device: DeviceMatrixItem | PlanRunJobDetail | null;
@@ -82,6 +91,8 @@ interface Props {
   navScopeLabel?: string;
   onPrevDevice?: () => void;
   onNextDevice?: () => void;
+  /** ADR-0079 插槽 3：规范化专项键，用于按注册表装配单机专项详情与产物区。 */
+  specialtyKey?: string | null;
 }
 
 const BUSY_REASON_LABELS: Record<string, string> = {
@@ -134,7 +145,9 @@ function DeviceDetailDrawerInner({
   navScopeLabel,
   onPrevDevice,
   onNextDevice,
+  specialtyKey,
 }: Props) {
+  const SpecialtyDrawerSlot = getSpecialtyViewConfig(specialtyKey).DrawerSlot;
   const [confirmOpen, setConfirmOpen] = useState<null | 'retry' | 'exit'>(null);
   const [copiedSerial, setCopiedSerial] = useState(false);
 
@@ -436,6 +449,30 @@ function DeviceDetailDrawerInner({
               ['下次重试', formatKvTime(device.next_retry_at), false],
               ['手动操作', device.manual_action || '—', false],
               ['Watcher 异常计数', String(device.log_signal_count), false],
+              ...(device.usb_current_max_ma != null || device.usb_power_type
+                ? [[
+                    'USB 供电',
+                    `${formatUsbPowerText(device.usb_current_max_ma, device.usb_power_type)}${
+                      isLowUsbPowerMa(device.usb_current_max_ma) ? '（低流风险）' : ''
+                    }`,
+                    true,
+                    isLowUsbPowerMa(device.usb_current_max_ma)
+                      ? 'text-warning font-semibold'
+                      : undefined,
+                  ] as KvRow]
+                : []),
+              ...(device.min_battery_level != null
+                ? [[
+                    '运行期最低电量',
+                    `${device.min_battery_level}%${
+                      device.min_battery_at ? ` (${formatKvTime(device.min_battery_at)})` : ''
+                    }`,
+                    true,
+                    isLowMinBattery(device.min_battery_level)
+                      ? 'text-destructive-text font-semibold'
+                      : undefined,
+                  ] as KvRow]
+                : []),
               ['最近心跳', formatKvTime(device.last_heartbeat_at), false],
               ['开始时间', formatKvTime(device.started_at), false],
               ['结束时间', formatKvTime(device.ended_at), false],
@@ -443,6 +480,36 @@ function DeviceDetailDrawerInner({
           />
 
           <DisarmResultsBlock results={device.disarm_results} />
+
+          {/* #4468 / ADR-0079 D4：运行期低电预警条（避免事后回充 70% 掩盖 UVLO 根因） */}
+          {isLowMinBattery(device.min_battery_level) && (
+            <div
+              data-testid="device-drawer-low-battery-alert"
+              className={cn(
+                'mt-4 rounded-lg border-l-4 border-destructive px-3 py-2 text-xs',
+                ALERT_BOX.destructive,
+              )}
+            >
+              <div className="font-semibold">
+                运行期最低电量曾跌至 {device.min_battery_level}%
+                {isLowUsbPowerMa(device.usb_current_max_ma)
+                  ? `（当前 USB 供电仅 ${device.usb_current_max_ma}mA）`
+                  : ''}
+              </div>
+              <p className="mt-0.5 text-xs opacity-90">
+                长稳满载下低电或 500mA 主板直插口易触发 UVLO 欠压断电；若同时出现 Reboot / Flag 缺失，请优先排查供电而非产品缺陷。
+              </p>
+            </div>
+          )}
+
+          {/* ADR-0079 插槽 3：单机专项结构化结果摘要与专属产物下载 */}
+          {SpecialtyDrawerSlot && device.job_id ? (
+            <SpecialtyDrawerSlot
+              runId={runId}
+              jobId={device.job_id}
+              deviceSerial={device.device_serial}
+            />
+          ) : null}
 
           {device.log_signal_count > 0 && (
             <div className={cn('mt-4 rounded-lg border-l-4 border-warning px-3 py-2 text-xs', ALERT_BOX.warning)}>
@@ -737,14 +804,7 @@ function KvList({ rows }: { rows: KvRow[] }) {
 
 const CRASH_ARTIFACT_TYPES = ['aee_crash', 'vendor_aee_crash', 'bugreport'];
 const AEE_ARTIFACT_TYPES = new Set(['aee_crash', 'vendor_aee_crash']);
-const NON_ISSUE_AEE_EXACT_NAMES = new Set([
-  'aee.lck',
-  'db_history',
-  'file_tree.txt',
-  'swt_jbt_traces',
-  'temp',
-]);
-const NON_ISSUE_AEE_SUFFIXES = ['.lck', '.lock', '.tmp', '.temp'];
+const VALID_AEE_ARTIFACT_PREFIXES = ['db.', 'bugreport'];
 
 function isNonIssueAeeArtifactFilename(filename: string | null | undefined): boolean {
   if (!filename) return false;
@@ -752,18 +812,15 @@ function isNonIssueAeeArtifactFilename(filename: string | null | undefined): boo
   if (!base) return false;
   const normalized = base.replace(/^(?:\d+_)+/, '').toLowerCase();
   if (!normalized) return false;
-  if (NON_ISSUE_AEE_EXACT_NAMES.has(normalized)) return true;
-  if (NON_ISSUE_AEE_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) return true;
-  if (normalized.startsWith('db_history.') || normalized.startsWith('swt_jbt_traces')) {
-    return true;
-  }
-  return false;
+  return !VALID_AEE_ARTIFACT_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 const ARTIFACT_LABELS: Record<string, string> = {
   aee_crash: 'AEE',
   vendor_aee_crash: 'Vendor AEE',
   bugreport: 'Bugreport',
+  aging_ddr_csv: 'Aging DDR CSV',
+  aging_ddr_detail_json: 'Aging DDR JSON',
 };
 
 function JobTimelineBlock({
@@ -835,6 +892,12 @@ function JobTimelineBlock({
                       <p className="mt-0.5 break-words text-[11px] text-destructive-text">
                         {item.error_message}
                       </p>
+                    ) : null}
+                    {item.has_output && item.output_preview ? (
+                      <StepOutputPreviewToggle
+                        traceId={item.id}
+                        outputPreview={item.output_preview}
+                      />
                     ) : null}
                   </li>
                 ))}

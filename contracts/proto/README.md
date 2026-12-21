@@ -10,12 +10,11 @@
 ## 重新生成与漂移检查
 
 ```bash
-# 重新生成 Python Stub（backend/core/proto_v2/）
+# 同步生成 Python（backend/core/proto_v2/）与 Go（agent-go/internal/proto/v2/）绑定与摘要清单
 .venv/bin/python tools/dev/gen_proto_v2.py
 
-# 漂移检查（供本地与 CI proto-drift 门禁调用）
+# 漂移检查（供本地与 CI proto-drift 门禁调用，纯标准库校验 Python + Go 字段级零漂移）
 .venv/bin/python tools/dev/gen_proto_v2.py --check
 ```
 
-- 实施者不得手工修改 `backend/core/proto_v2/agent_v2_pb2.py` 或 `agent_v2_pb2.pyi`。
-- 竖切 2 引入 `agent-go/` 后，追加 `--go` 同步生成 `agent-go/internal/proto/v2/agent_v2.pb.go`。
+- 实施者不得手工修改 `backend/core/proto_v2/agent_v2_pb2.py`、`agent_v2_pb2.pyi` 或 `agent-go/internal/proto/v2/agent_v2.pb.go`。

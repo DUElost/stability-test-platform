@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Flash one Unisoc (SPRD) device to a firmware version prepared from a .pac.
 
+v1.0.9（2026-12-17）：新增 `flash_deltanv`（默认 `true`），与 BSL `1.0.12` 对齐——
+即使 `plan.json` 对 `Modem_*_DELTANV` / `*_deltanv*` 标了 `preserve`，仍写入
+`l_deltanv_a` 等分区；显式 `flash_deltanv=false` 可恢复旧的跳过行为。ProdNV /
+Persist / `*_fixnv*` / UserData 等其余 preserve 条目不变。
+
 v1.0.8（2026-11-30 / #4206 B12 U6 / ADR-0065）：接入 UDS `critical_section_guard`
 握手。`capabilities.json` 声明 `critical_section_guard` + `min_critical_section_seconds=300`
 + `default_max_critical_section_seconds=1800`，**不**把 `atomic_commit` 写入
@@ -70,8 +75,9 @@ Firmware layout（prepare_firmware.py 产出，一处版本一份，放 NFS 只�
     {firmware_root}/{family}/{version}/images/raw/{super,cache,blackbox,prodnv}.img
 
 plan.json 由 PAC 里的 scheme XML 生成：每条 PAC 文件 -> 目标分区列表；NV 类
-（ProdNV / Persist / NV_LTE / DELTANV / UserData）标 preserve，整包刷机也不碰，
-保证 IMEI/校准不被覆盖。
+（ProdNV / Persist / NV_LTE / DELTANV / UserData）标 preserve。默认整包跳过以
+保护 IMEI/校准；自 1.0.9 起 `flash_deltanv=true`（默认）会覆盖 DELTANV 的
+preserve，写入 `*_deltanv*`（对齐 BSL 1.0.12 / Modem Assert 对照结论）。
 
 STP agent script contract:
     env  STP_DEVICE_SERIAL   target serial (required)
@@ -92,6 +98,8 @@ Params:
     flash_spl          "auto" | "never" | "always"   default "auto"
                        auto = 读 eMMC boot0 前 N 字节与 PAC 镜像比对；不同才写，
                        写完回读 sha256 校验；写失败立即中止（不改 SPL 不会变砖）
+    flash_deltanv      default true；true 时即使 plan.json 对 DELTANV 标 preserve
+                       仍 flash `l_deltanv_*` / `nr_deltanv_*`；false 跳过
     allow_spl_write    default true；显式 false 时 SPL 不同即 fail-closed
     wipe               default true   (erase userdata + metadata + misc)
     skip_if_current    default true；force=true 时强制重刷
@@ -124,6 +132,28 @@ from typing import Optional
 _PROGRESS_PREFIX = "PROGRESS "
 _MANIFEST = "manifest.json"
 _SPL_PART = "splloader"
+_DELTANV_IDS = frozenset({"Modem_LTE_DELTANV", "Modem_NR_DELTANV"})
+_DELTANV_PREFIXES: tuple[str, ...] = ("l_deltanv", "nr_deltanv")
+
+
+def _is_deltanv_entry(fid: str, part: str) -> bool:
+    p = (part or "").strip().lower()
+    return (fid or "") in _DELTANV_IDS or p.startswith(_DELTANV_PREFIXES)
+
+
+def _skip_preserved_entry(entry: dict, part: str, args: dict) -> bool:
+    """Return True when a preserve=true plan entry must not be flashed.
+
+    ``flash_deltanv`` (default True) overrides preserve for Modem_*_DELTANV /
+    ``*_deltanv*`` partitions so ADB fastboot matches BSL 1.0.12 defaults.
+    """
+    if not entry.get("preserve"):
+        return False
+    if _bool(args.get("flash_deltanv"), True) and _is_deltanv_entry(
+        str(entry.get("id") or ""), part
+    ):
+        return False
+    return True
 _FASTBOOT_BIN = ""
 _FASTBOOT_CANDIDATES = (
     "/usr/bin/fastboot",
@@ -685,9 +715,11 @@ def flash_partitions(fw_dir: str, entries: list, serial: str, args: dict,
 
     todo = []
     for e in entries:
-        if e.get("preserve") or not e.get("partitions"):
+        if not e.get("partitions"):
             continue
         for part in e["partitions"]:
+            if _skip_preserved_entry(e, part, args):
+                continue
             if part == _SPL_PART:
                 continue
             if not flash_bl and part in ("uboot_a", "sml_a", "trustos_a", "teecfg_a"):
@@ -860,9 +892,11 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         progress.stamp(stage="spl-check", **{k: v for k, v in spl.items() if k != "image"})
         order = []
         for e in entries:
-            if e.get("preserve") or not e.get("partitions"):
+            if not e.get("partitions"):
                 continue
             for part in e["partitions"]:
+                if _skip_preserved_entry(e, part, args):
+                    continue
                 if part != _SPL_PART:
                     order.append((_rank(part), part, e["file"]))
         order.sort()

@@ -213,9 +213,41 @@ export default function LogEventsCard({ runId, isTerminal }: Props) {
                     <TableCell className="px-2 py-1.5 font-mono" data-testid="log-event-platform">
                       {ev.platform}
                     </TableCell>
-                    <TableCell className="px-2 py-1.5 font-mono">
-                      {ev.event_type}
-                      {ev.event_subtype ? ` · ${ev.event_subtype}` : ''}
+                    <TableCell className="px-2 py-1.5">
+                      <div className="font-mono">
+                        {ev.event_type}
+                        {ev.event_subtype ? ` · ${ev.event_subtype}` : ''}
+                      </div>
+                      {(ev.event_summary || ev.pwroff_reason || ev.reboot_reason) && (
+                        <div
+                          data-testid={`log-event-summary-${ev.id}`}
+                          className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] leading-snug"
+                        >
+                          {ev.hint_category === 'environment_power' && (
+                            <span
+                              className={cn(
+                                'inline-flex shrink-0 items-center rounded-full px-1.5 py-px font-semibold',
+                                STATUS_CHIP.warning,
+                              )}
+                            >
+                              供电/环境
+                            </span>
+                          )}
+                          {ev.hint_category === 'kernel_panic' && (
+                            <span
+                              className={cn(
+                                'inline-flex shrink-0 items-center rounded-full px-1.5 py-px font-semibold',
+                                STATUS_CHIP.destructive,
+                              )}
+                            >
+                              系统异常
+                            </span>
+                          )}
+                          <span className={cn('max-w-[220px] truncate', TEXT.subtitle)} title={ev.event_summary || ev.pwroff_reason || ev.reboot_reason || undefined}>
+                            {ev.event_summary || [ev.pwroff_reason, ev.reboot_reason].filter(Boolean).join(' / ')}
+                          </span>
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="px-2 py-1.5" title={STATE_HINT[ev.state]}>
                       <span className={cn(

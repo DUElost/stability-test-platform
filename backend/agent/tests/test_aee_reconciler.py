@@ -336,7 +336,8 @@ def test_first_tick_runs_baseline_snapshot_and_marks_runtime_processed(monkeypat
     )
     assert rec.tick_once() == 1
     assert calls[:2] == [
-        "watcher_baseline:904|ml=True|br=True",
+        # #4521: baseline 历史积压禁用 bugreport，避免对陈旧事件执行 60-120s dumpstate
+        "watcher_baseline:904|ml=True|br=False",
         "watcher:aee|ml=True|br=True",
     ]
     assert rec.stats.baseline_entries_total == 1
@@ -1457,3 +1458,44 @@ def test_baseline_pending_drops_runtime_processed_lines():
     assert dropped == 1
     remaining = json.loads(store.get_state(pending_key, "{}"))
     assert set(remaining.keys()) == {"lineB"}, "仅摘除已处理行，未处理行必须保留"
+
+
+def test_wake_cuts_baseline_wait_and_increments_wake_ticks(tmp_path):
+    """db_history 更新触发 wake() 时，后台循环提前结束 60s baseline 休眠并计入 wake_ticks。"""
+    tick_events = []
+    second_tick = threading.Event()
+
+    rec = AeeDbHistoryReconciler(
+        signal_emitter=_FakeEmitter(),
+        state_store=_MemStore(),
+        serial="SX-WAKE",
+        job_id=2004,
+        host_id="HOST",
+        local_root=tmp_path,
+        baseline_interval_seconds=60.0,
+        wake_min_interval_seconds=0.02,
+        baseline_snapshot_enabled=False,
+        shell_fn=lambda cmd, timeout: "",
+    )
+
+    def _fake_tick():
+        tick_events.append(time.monotonic())
+        if len(tick_events) >= 2:
+            second_tick.set()
+        return 0
+
+    rec.tick_once = _fake_tick  # type: ignore[assignment]
+    assert rec.start() is True
+    try:
+        deadline = time.time() + 1.0
+        while not tick_events and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(tick_events) == 1
+
+        # 连发多次 wake 仍应合并为单次提前唤醒并受最小地板约束
+        rec.wake()
+        rec.wake()
+        assert second_tick.wait(timeout=1.5), "wake() 应提前打断 60s baseline 等待"
+        assert rec.stats.wake_ticks >= 1
+    finally:
+        rec.stop(timeout=1.0)

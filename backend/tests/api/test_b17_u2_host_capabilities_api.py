@@ -667,6 +667,545 @@ def test_hot_update_code_drift_plus_capability_converge_hands_off_same_gate(
         assert r_host.status_code == 200
         assert "usb_net" in r_host.json()["capabilities"]
         assert r_host.json()["capabilities"]["usb_net"]["convergence_stage"] == "pending_verify"
+
+        # GET /hosts/{id}/capabilities/status replays terminal outcome after hot-update handoff
+        r_st = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=admin_headers,
+        )
+        assert r_st.status_code == 200, r_st.text
+        st_body = r_st.json()
+        assert st_body["status"] == "succeeded"
+        assert st_body["console_status"] == "SUCCESS"
+        assert st_body["console_run_id"] == run_id
+        assert st_body["exit_code"] == 0
+    finally:
+        RunConsole._reset_for_tests()
+
+
+def test_hot_update_capability_failure_replays_terminal_status_and_edge_cases(
+    client, auth_headers, admin_headers, sample_host, db_session, monkeypatch, tmp_path, ed25519_keypair
+):
+    """Regression: hot-update capability RunConsole failure must replay terminal status, never hang on idle."""
+    from backend.models.audit import AuditLog
+
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+    _make_matched_digest(monkeypatch, sample_host, db_session)
+
+    client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={"target_state": "enabled", "allowed_usb_ports": ["1-1.2"], "usbnet_max_devices": 4},
+        headers=admin_headers,
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.check_management_credentials",
+        lambda _h: (True, [], 200, "ok"),
+    )
+    monkeypatch.setattr(
+        hc_svc,
+        "prepare_capability_converge",
+        lambda host_id, **_kw: {
+            "ok": True,
+            "host_id": host_id,
+            "ip": sample_host.ip,
+            "cmd": [sys.executable, "-c", "import sys; sys.exit(2)"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: None,
+            "cmd_line": "python -c 'sys.exit(2)'",
+        },
+    )
+
+    try:
+        resp = client.post(f"/api/v1/hosts/{sample_host.id}/hot-update", headers=admin_headers)
+        assert resp.status_code == 200, resp.text
+        run_id = resp.json()["capability_console_run_id"]
+        assert run_id is not None
+
+        rc._runs[run_id]._thread.join(timeout=5.0)
+        db_session.expire_all()
+
+        # 1) hot-update recorded host_capability_converge_request AND /capabilities/status replays FAILED
+        req_row = (
+            db_session.query(AuditLog)
+            .filter(
+                AuditLog.action == "host_capability_converge_request",
+                AuditLog.resource_id == sample_host.id,
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        assert req_row is not None
+        assert (req_row.details or {}).get("console_run_id") == run_id
+        assert (req_row.details or {}).get("entry") == "hot_update"
+
+        r_st = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_st.status_code == 200, r_st.text
+        body = r_st.json()
+        assert body["status"] == "failed"
+        assert body["console_status"] == "FAILED"
+        assert body["console_run_id"] == run_id
+        assert body["exit_code"] == 2
+
+        # 2) Fast-fail race: outcome timestamp slightly earlier than request timestamp for same run_id
+        out_row = (
+            db_session.query(AuditLog)
+            .filter(
+                AuditLog.action == "host_capability_converge",
+                AuditLog.resource_id == sample_host.id,
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        assert out_row is not None
+        out_row.timestamp = req_row.timestamp - timedelta(milliseconds=50)
+        db_session.commit()
+
+        r_race = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_race.status_code == 200
+        assert r_race.json()["status"] == "failed"
+        assert r_race.json()["console_run_id"] == run_id
+
+        # 3) Historical outcome without request row still replays failed (never idle)
+        db_session.delete(req_row)
+        db_session.commit()
+        r_orphan = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_orphan.status_code == 200
+        assert r_orphan.json()["status"] == "failed"
+        assert r_orphan.json()["console_run_id"] == run_id
+
+        # 4) Newer request for a different run without outcome -> status == lost
+        lost_req = AuditLog(
+            action="host_capability_converge_request",
+            resource_type="host",
+            resource_id=sample_host.id,
+            details={"host_id": sample_host.id, "console_run_id": "con-lost-run"},
+            timestamp=out_row.timestamp + timedelta(seconds=5),
+        )
+        db_session.add(lost_req)
+        db_session.commit()
+        r_lost = client.get(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/status",
+            headers=auth_headers,
+        )
+        assert r_lost.status_code == 200
+        assert r_lost.json()["status"] == "lost"
+        assert r_lost.json()["console_run_id"] == "con-lost-run"
+    finally:
+        RunConsole._reset_for_tests()
+
+
+def test_disable_converge_accepts_standby_empty_bridge_and_blocks_lingering_job_session(
+    client, admin_headers, sample_host, sample_device, db_session, monkeypatch, tmp_path, ed25519_keypair
+):
+    """PR 2 API closure: idle warm standby bridge passes disable converge, while lingering source='job' RELEASING session returns 409."""
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+
+    client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={"target_state": "disabled"},
+        headers=admin_headers,
+    )
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.check_management_credentials",
+        lambda _h: (True, [], 200, "ok"),
+    )
+
+    # 1) Lingering source='job' RELEASING session (after JobInstance reached FAILED) blocks disable converge with 409
+    from backend.models.device_lease import DeviceLease
+    from backend.models.enums import JobStatus, LeaseStatus, LeaseType, PlanRunStatus
+    from backend.models.job import JobInstance
+    from backend.models.plan import Plan
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    plan = Plan(name="p-disable-lingering-job")
+    db_session.add(plan)
+    db_session.flush()
+    pr = PlanRun(plan_id=plan.id, status=PlanRunStatus.FAILED.value, run_type="MANUAL", plan_snapshot={})
+    db_session.add(pr)
+    db_session.flush()
+    job_done = JobInstance(
+        plan_run_id=pr.id,
+        plan_id=plan.id,
+        host_id=sample_host.id,
+        device_id=sample_device.id,
+        status=JobStatus.FAILED.value,
+        pipeline_def={},
+    )
+    db_session.add(job_done)
+    db_session.flush()
+    lease = DeviceLease(
+        device_id=sample_device.id,
+        host_id=sample_host.id,
+        job_id=job_done.id,
+        lease_type=LeaseType.JOB.value,
+        status=LeaseStatus.RELEASED.value,
+        lease_generation=1,
+        fencing_token=f"{sample_device.id}:1",
+        agent_instance_id="agent-disable-test",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(lease)
+    db_session.flush()
+    lingering = DeviceNetworkSession(
+        host_id=sample_host.id,
+        device_id=sample_device.id,
+        resource_type="usb_net",
+        source="job",
+        plan_run_id=pr.id,
+        job_instance_id=job_done.id,
+        lease_id=lease.id,
+        status="RELEASING",
+        generation=1,
+        egress="direct",
+    )
+    db_session.add(lingering)
+    db_session.commit()
+
+    r_blocked = client.post(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/converge",
+        json={"capabilities": ["usb_net"]},
+        headers=admin_headers,
+    )
+    assert r_blocked.status_code == 409, r_blocked.text
+    assert r_blocked.json()["detail"]["code"] == "HOST_HAS_ACTIVE_NETWORK_SESSIONS"
+    db_session.expire_all()
+    assert not in_maintenance_window(db_session.get(Host, sample_host.id).maintenance_until)
+
+    # 2) Once session is RELEASED, idle warm standby bridge (facility_state='enabled_standby') enters RunConsole cleanly
+    lingering.status = "RELEASED"
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.verify_usbnet_host_idle_readonly",
+        lambda _h: {
+            "status": "idle",
+            "reason": "verified_idle_with_standby_facility",
+            "residuals": [],
+            "facility_state": "enabled_standby",
+            "standby_bridges": ["br-stpusb-dir"],
+            "standby_egresses": ["direct"],
+        },
+    )
+    monkeypatch.setattr(
+        hc_svc,
+        "prepare_capability_converge",
+        lambda host_id, **_kw: {
+            "ok": True,
+            "host_id": host_id,
+            "ip": sample_host.ip,
+            "cmd": [sys.executable, "-c", "print('teardown and disable ok')"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: None,
+            "cmd_line": "python -c ...",
+        },
+    )
+    try:
+        r_ok = client.post(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/converge",
+            json={"capabilities": ["usb_net"]},
+            headers=admin_headers,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        run_id = r_ok.json()["console_run_id"]
+        assert run_id
+        rc._runs[run_id]._thread.join(timeout=5.0)
+        db_session.expire_all()
+        pol = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol.convergence_stage == "pending_verify"
+        assert not in_maintenance_window(db_session.get(Host, sample_host.id).maintenance_until)
+    finally:
+        RunConsole._reset_for_tests()
+
+
+def test_policy_put_rejects_invalid_egress_profiles_and_accepts_valid_profile(
+    client, admin_headers, sample_host, db_session, ed25519_keypair
+):
+    """A7 defect #2 regression: PUT /capabilities/usb_net/policy rejects invalid egress_profiles with 422."""
+    # Invalid key dns_servers (exact A7 failure shape) -> 422 INVALID_EGRESS_PROFILES, nothing persisted
+    r_bad = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 4,
+            "egress_profiles": {"direct": {"dns_servers": ["223.5.5.5", "223.6.6.6"]}},
+        },
+        headers=admin_headers,
+    )
+    assert r_bad.status_code == 422, r_bad.text
+    assert r_bad.json()["detail"]["code"] == "INVALID_EGRESS_PROFILES"
+    assert (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=sample_host.id, capability_id="usb_net")
+        .first()
+        is None
+    )
+
+    # Round 1 review blocking finding: target_state="enabled" + allowed_egresses containing "vpn"
+    # with egress_profiles omitted (None) MUST be rejected upfront with 422 INVALID_EGRESS_PROFILES
+    r_vpn_omitted = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct", "vpn"],
+            "usbnet_max_devices": 4,
+        },
+        headers=admin_headers,
+    )
+    assert r_vpn_omitted.status_code == 422, r_vpn_omitted.text
+    assert r_vpn_omitted.json()["detail"]["code"] == "INVALID_EGRESS_PROFILES"
+    assert "vpn" in r_vpn_omitted.json()["detail"]["message"]
+
+    # Valid profile -> 200 with normalized fields
+    r_good = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 4,
+            "egress_profiles": {
+                "direct": {
+                    "bridge": "br-stpusb-dir",
+                    "subnet_cidr": "10.200.0.0/22",
+                    "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+                    "uplink_iface": None,
+                    "local_dns_forward": False,
+                    "vpn_gateway_ips": [],
+                }
+            },
+        },
+        headers=admin_headers,
+    )
+    assert r_good.status_code == 200, r_good.text
+    assert r_good.json()["egress_profiles"]["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+
+    # M5 coverage: if existing DB row contains corrupted egress_profiles, PUT target_state="enabled"
+    # without sending egress_profiles MUST re-validate & reject the corrupted DB profile (422)
+    pol_existing = (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=sample_host.id, capability_id="usb_net")
+        .one()
+    )
+    pol_existing.egress_profiles = {"direct": {"dns_servers": ["223.5.5.5"]}}
+    db_session.commit()
+
+    r_existing_bad = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={
+            "target_state": "enabled",
+            "allowed_usb_ports": ["1-1.2"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 4,
+        },
+        headers=admin_headers,
+    )
+    assert r_existing_bad.status_code == 422, r_existing_bad.text
+    assert r_existing_bad.json()["detail"]["code"] == "INVALID_EGRESS_PROFILES"
+
+
+def test_rollback_disabled_to_enabled_syncs_policy_target_state_and_reaches_ready_on_heartbeat(
+    client, admin_headers, sample_host, db_session, monkeypatch, tmp_path, ed25519_keypair
+):
+    """A7 defect #1 regression: rollback from disabled -> enabled syncs policy.target_state='enabled' & reaches 'ready' on heartbeat."""
+    RunConsole._reset_for_tests()
+    rc = RunConsole.instance().configure(log_root=str(tmp_path))
+
+    # Host currently disabled_by_policy, with a captured pre-disable enabled rollback_snapshot
+    r_dis = client.put(
+        f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/policy",
+        json={"target_state": "disabled"},
+        headers=admin_headers,
+    )
+    assert r_dis.status_code == 200, r_dis.text
+
+    pol = (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=sample_host.id, capability_id="usb_net")
+        .one()
+    )
+    pol.convergence_stage = "disabled_by_policy"
+    pol.rollback_snapshot = {
+        "capability_id": "usb_net",
+        "usbnet_enabled": True,
+        "allowed_usb_ports": ["1-1.1", "1-1.2"],
+        "allowed_egresses": ["direct"],
+        "usbnet_max_devices": 16,
+        "egress_profiles": {
+            "direct": {
+                "bridge": "br-stpusb-dir",
+                "subnet_cidr": "10.200.0.0/22",
+                "upstream_dns": ["223.5.5.5", "223.6.6.6"],
+                "uplink_iface": None,
+                "local_dns_forward": False,
+                "vpn_gateway_ips": [],
+            }
+        },
+        "previous_version": "usbnet/grant-v1",
+        "wrapper_capabilities": [
+            "apply-code",
+            "install-schema",
+            "write-version",
+            "write-digest",
+            "sync-env",
+            "fix-ownership",
+            "deps-marker",
+            "restart",
+            "sync-env/retired-keys",
+        ],
+    }
+    pol.rollback_snapshot_digest = "sha256:" + "e" * 64
+    db_session.commit()
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.check_management_credentials",
+        lambda _h: (True, [], 200, "ok"),
+    )
+    monkeypatch.setattr(
+        "backend.api.routes.hosts.verify_usbnet_host_idle_readonly",
+        lambda _h: {"status": "idle", "reason": "verified_idle", "residuals": []},
+    )
+    monkeypatch.setattr(
+        hc_svc,
+        "prepare_capability_converge",
+        lambda host_id, **_kw: {
+            "ok": True,
+            "host_id": host_id,
+            "ip": sample_host.ip,
+            "cmd": [sys.executable, "-c", "print('rollback to enabled ok')"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: None,
+            "cmd_line": "python -c ...",
+        },
+    )
+
+    try:
+        r_rb = client.post(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/rollback",
+            json={"reason": "A7 rollback disabled -> enabled"},
+            headers=admin_headers,
+        )
+        assert r_rb.status_code == 200, r_rb.text
+        run_id = r_rb.json()["console_run_id"]
+        rc._runs[run_id]._thread.join(timeout=5.0)
+
+        db_session.expire_all()
+        pol_mid = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_mid.target_state == "enabled"
+        assert pol_mid.convergence_stage == "pending_verify"
+        assert pol_mid.allowed_usb_ports == ["1-1.1", "1-1.2"]
+        assert pol_mid.usbnet_max_devices == 16
+        assert pol_mid.egress_profiles["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+
+        # Subsequent Agent heartbeat declaring usb_net MUST confirm straight to "ready" (NOT "conflict")
+        r_hb = client.post(
+            "/api/v1/heartbeat",
+            json={
+                "host_id": sample_host.id,
+                "status": "ONLINE",
+                "agent_instance_id": "inst-rb-enabled",
+                "capabilities": ["scan_round_v1", "usb_net"],
+                "usbnet_max_devices": 16,
+            },
+        )
+        assert r_hb.status_code == 200, r_hb.text
+
+        db_session.expire_all()
+        pol_ready = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_ready.target_state == "enabled"
+        assert pol_ready.convergence_stage == "ready"
+        assert pol_ready.last_error is None
+        assert pol_ready.current_digest == pol_ready.target_digest
+        assert pol_ready.confirmed_instance_id == "inst-rb-enabled"
+
+        # Verify /capabilities API matrix projects ready=True immediately
+        r_mat = client.get(f"/api/v1/hosts/{sample_host.id}/capabilities", headers=admin_headers)
+        assert r_mat.status_code == 200, r_mat.text
+        usb_row = {c["capability_id"]: c for c in r_mat.json()["capabilities"]}["usb_net"]
+        assert usb_row["target_state"] == "enabled"
+        assert usb_row["convergence_stage"] == "ready"
+        assert usb_row["ready"] is True
+
+        # Non-blocking #2 regression: legacy 3-key snapshot & snapshot missing egress_profiles
+        # must normalize via _resolve_effective_egress_profiles instead of leaking stale policy.egress_profiles
+        pol_ready.target_state = "disabled"
+        pol_ready.convergence_stage = "disabled_by_policy"
+        pol_ready.egress_profiles = {
+            "direct": {
+                "bridge": "br-stpusb-dir",
+                "subnet_cidr": "10.200.0.0/22",
+                "upstream_dns": ["1.1.1.1"],
+                "uplink_iface": None,
+                "local_dns_forward": False,
+                "vpn_gateway_ips": [],
+            }
+        }
+        pol_ready.rollback_snapshot = {
+            "capability_id": "usb_net",
+            "usbnet_enabled": True,
+            "allowed_usb_ports": ["1-1.1"],
+            "allowed_egresses": ["direct"],
+            "usbnet_max_devices": 8,
+            # Snapshot has NO egress_profiles -> must default to standard direct profile, NOT stale 1.1.1.1
+            "previous_version": "usbnet/grant-v1",
+            "wrapper_capabilities": pol_ready.rollback_snapshot["wrapper_capabilities"],
+        }
+        db_session.commit()
+
+        r_rb2 = client.post(
+            f"/api/v1/hosts/{sample_host.id}/capabilities/usb_net/rollback",
+            json={"reason": "rollback snapshot without egress_profiles"},
+            headers=admin_headers,
+        )
+        assert r_rb2.status_code == 200, r_rb2.text
+        run_id2 = r_rb2.json()["console_run_id"]
+        rc._runs[run_id2]._thread.join(timeout=5.0)
+
+        db_session.expire_all()
+        pol_rb2 = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=sample_host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_rb2.target_state == "enabled"
+        assert pol_rb2.egress_profiles["direct"]["upstream_dns"] == ["223.5.5.5", "223.6.6.6"]
+        assert pol_rb2.egress_profiles["direct"]["local_dns_forward"] is False
+        assert pol_rb2.egress_profiles["direct"]["vpn_gateway_ips"] == []
     finally:
         RunConsole._reset_for_tests()
 

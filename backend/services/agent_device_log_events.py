@@ -22,6 +22,12 @@ from backend.core.artifact_paths import (
     ArtifactPathError,
     resolve_device_event_remote_path,
 )
+from backend.core.dedup_platform import (
+    DEDUP_PLATFORM_MTK,
+    DEDUP_PLATFORM_UNISOC,
+    dedup_platform_for_device_platform,
+)
+from backend.core.settings.scheduler import get_scheduler_settings
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.enums import EventState
 from backend.models.host import Host
@@ -168,6 +174,46 @@ def _validated_remote_path(
         ) from exc
 
 
+_MTK_EVENT_TYPES = frozenset({"AEE", "DB", "JE", "NE", "ANR", "KE", "SWT"})
+
+
+async def _should_suppress_auto_upload(
+    db: AsyncSession,
+    *,
+    event_type: str,
+    platform: str,
+    plan_run_id: Optional[int],
+) -> bool:
+    """ADR-0062 D8.2：MTK 与 UNISOC 的 DEDUP_FIRST 或获批候选分区对称禁止入库进入 UPLOAD_PENDING。"""
+    if plan_run_id is None:
+        return False
+    scope = dedup_platform_for_device_platform(platform)
+    if scope is None:
+        norm_type = str(event_type or "").strip().upper()
+        if norm_type == "UNIVIEW":
+            scope = DEDUP_PLATFORM_UNISOC
+        elif norm_type in _MTK_EVENT_TYPES:
+            scope = DEDUP_PLATFORM_MTK
+        else:
+            return False
+    recorded = (
+        await db.execute(
+            select(PartitionMode.mode).where(
+                PartitionMode.plan_run_id == int(plan_run_id),
+                func.lower(PartitionMode.platform) == scope,
+            )
+        )
+    ).scalar_one_or_none()
+    if recorded is not None:
+        return str(recorded) == "DEDUP_FIRST"
+    conf = get_scheduler_settings()
+    return bool(
+        conf.is_dedup_first_enabled(scope)
+        and conf.stp_scan_round_shadow_enabled
+        and conf.is_dedup_first_run_approved(int(plan_run_id), platform=scope)
+    )
+
+
 async def ingest_agent_device_log_events(
     db: AsyncSession,
     payload: DeviceLogEventBatchIn,
@@ -200,6 +246,7 @@ async def ingest_agent_device_log_events(
         if host is None:
             raise NotFound(f"host {ev.host_id} not found")
 
+        job = None
         if ev.job_id is not None:
             job = await db.get(JobInstance, ev.job_id)
             if job is None:
@@ -220,6 +267,10 @@ async def ingest_agent_device_log_events(
                     f"match job plan_run {job.plan_run_id}",
                 )
 
+        resolved_plan_run_id = ev.plan_run_id if ev.plan_run_id is not None else (
+            job.plan_run_id if job is not None else None
+        )
+
         if ev.id:
             try:
                 event_id = UUID(ev.id)
@@ -229,6 +280,12 @@ async def ingest_agent_device_log_events(
                 ) from exc
             row = await db.get(DeviceLogEvent, event_id)
             if row is None:
+                suppress_auto_upload = await _should_suppress_auto_upload(
+                    db,
+                    event_type=ev.event_type,
+                    platform=ev.platform,
+                    plan_run_id=resolved_plan_run_id,
+                )
                 # #1051 / R09-R01: Agent 预分配 id 重试创建 —— 行不存在则插入，
                 # 与「无 id 新建」同形，保证同一 idempotency key 可安全重放。
                 row = DeviceLogEvent(
@@ -239,8 +296,9 @@ async def ingest_agent_device_log_events(
                     event_subtype=ev.event_subtype,
                     detected_at=detected_dt,
                     device_timestamp=device_ts,
-                    # #1956：无 scan 门禁的平台（UNIVIEW）入库即可上送，否则永远停在 LOCAL。
-                    state=resolve_initial_upload_state(ev.event_type, ev.state),
+                    # #1956 + ADR-0062 阶段 C：现行 UNIVIEW 入库即提 UPLOAD_PENDING；
+                    # DEDUP_FIRST 或获批展锐候选压制自动上送，留在 LOCAL 仅待离线 S4。
+                    state=resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload),
                     local_path=ev.local_path,
                     remote_path=_validated_remote_path(
                         ev.remote_path,
@@ -328,7 +386,18 @@ async def ingest_agent_device_log_events(
                     # UPLOAD_PENDING 打回 LOCAL：该行自此既不进上送队列
                     # （LOCAL = 有意不传），也不计入 count_pending_upload_events
                     # ——事件永久停在 LOCAL，且 merge 门禁看不到它。
-                    target_state = resolve_initial_upload_state(ev.event_type, ev.state)
+                    effective_plan_run_for_gate = (
+                        resolved_plan_run_id
+                        if resolved_plan_run_id is not None
+                        else row.plan_run_id
+                    )
+                    suppress_auto_upload = await _should_suppress_auto_upload(
+                        db,
+                        event_type=ev.event_type,
+                        platform=ev.platform or row.platform,
+                        plan_run_id=effective_plan_run_for_gate,
+                    )
+                    target_state = resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload)
                     if target_state != row.state and target_state not in _ALLOWED_TRANSITIONS.get(
                         row.state, frozenset()
                     ):
@@ -399,6 +468,12 @@ async def ingest_agent_device_log_events(
                     upserted += 1
                     event_ids.append(str(event_id))
                     continue
+            suppress_auto_upload = await _should_suppress_auto_upload(
+                db,
+                event_type=ev.event_type,
+                platform=ev.platform,
+                plan_run_id=resolved_plan_run_id,
+            )
             row = DeviceLogEvent(
                 serial=ev.serial,
                 platform=ev.platform,
@@ -406,8 +481,9 @@ async def ingest_agent_device_log_events(
                 event_subtype=ev.event_subtype,
                 detected_at=detected_dt,
                 device_timestamp=device_ts,
-                # #1956：无 scan 门禁的平台（UNIVIEW）入库即可上送，否则永远停在 LOCAL。
-                state=resolve_initial_upload_state(ev.event_type, ev.state),
+                # #1956 + ADR-0062 阶段 C：现行 UNIVIEW 入库即提 UPLOAD_PENDING；
+                # DEDUP_FIRST 或获批展锐候选压制自动上送，留在 LOCAL 仅待离线 S4。
+                state=resolve_initial_upload_state(ev.event_type, ev.state, suppress_auto_upload=suppress_auto_upload),
                 local_path=ev.local_path,
                 remote_path=_validated_remote_path(
                     ev.remote_path,

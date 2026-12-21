@@ -866,6 +866,66 @@ def test_process_device_logs_exports_on_existing_dir_when_side_exports_missing(
     assert export_calls == {"mobilelog": 1, "bugreport": 1}
 
 
+def test_side_exports_run_bugreport_before_mobilelog_and_outside_extraction_slot(
+    tmp_path, monkeypatch,
+):
+    """#4521: 必须先抓 bugreport 后拉 mobilelog，且 bugreport 期间不占 host_extraction_slot。"""
+    from backend.agent.aee import processor as proc_mod
+    from backend.agent.aee.extraction_slot import (
+        host_extraction_slot,
+        reset_extraction_slot_for_tests,
+    )
+
+    monkeypatch.setenv("STP_AEE_LOCAL_ROOT", str(tmp_path))
+    monkeypatch.setenv("STP_AEE_MAX_CONCURRENT_PULLS", "1")
+    monkeypatch.setenv("STP_BUGREPORT_MAX_EVENT_AGE_SECONDS", "600")
+    reset_extraction_slot_for_tests()
+
+    store = _MemStore()
+    line = "/data/aee_exp/db.91.JE,Java (JE),pkg,_,_,_,_,_,com.google.android.apps.adm,2026-06-30 12:00:00.000"
+    _setup_pdl_stubs(monkeypatch, line)
+
+    order: list[str] = []
+    captured_br_kwargs: dict = {}
+    slot_free_during_bugreport = {"ok": False}
+
+    def fake_bugreport(**kw):
+        order.append("bugreport")
+        captured_br_kwargs.update(kw)
+        # 若 host_extraction_slot 仍被当前调用占住，在 limit=1 下再次进入会死锁；
+        # 能成功进入并立即退出证明 bugreport 已与 HDD pull 槽完全解耦。
+        with host_extraction_slot(purpose="probe-other-device"):
+            slot_free_during_bugreport["ok"] = True
+        return True
+
+    def fake_mobilelog(**kw):
+        order.append("mobilelog")
+        return {"matched": 1, "pulled": 1}
+
+    monkeypatch.setattr(proc_mod, "export_bugreport_for_timestamp", fake_bugreport)
+    monkeypatch.setattr(proc_mod, "export_correlated_mobilelogs", fake_mobilelog)
+
+    try:
+        cfg = ProcessConfig(export_mobilelog=True, export_bugreport=True)
+        r = process_device_logs(
+            serial="dev_order",
+            job_id=109,
+            state_store=store,
+            config=cfg,
+            run_date_stamp="0630",
+        )
+    finally:
+        reset_extraction_slot_for_tests()
+
+    assert r.pulled == 1
+    assert order == ["bugreport", "mobilelog"]
+    assert slot_free_during_bugreport["ok"] is True
+    assert captured_br_kwargs["event_type"] == "CRASH"
+    assert captured_br_kwargs["event_subtype"] == "JE"
+    assert captured_br_kwargs["pkg_name"] == "com.google.android.apps.adm"
+    assert captured_br_kwargs["max_event_age_seconds"] == 600
+
+
 def test_process_device_logs_skips_side_exports_when_already_present(
     tmp_path, monkeypatch,
 ):

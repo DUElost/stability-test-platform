@@ -1323,3 +1323,272 @@ def test_auto_archive_sweep_skips_complete_oldest_then_serves_next():
             mock_enqueue.assert_called_once_with(2, is_final=True)
     finally:
         mod.SessionLocal = orig
+
+
+@pytest.mark.asyncio
+async def test_scan_task_targeted_hosts_emits_subset_preserves_archive_and_widens_terminal_merge(
+    monkeypatch,
+):
+    """定向补扫：仅下发目标 host、不覆盖 run_context.archive、终态 run 合并启用 include_late_hosts。"""
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(saq_tasks, "asyncio_sleep", AsyncMock())
+
+    def _query(plan_run_id, is_final=False, allow_retired=False, target_host_ids=None):
+        all_rows = [("host-1", "ONLINE"), ("host-2", "ONLINE")]
+        wanted = set(target_host_ids or [])
+        filtered = [row for row in all_rows if not wanted or row[0] in wanted]
+        triggered = [
+            (
+                hid,
+                {
+                    "plan_run_id": plan_run_id,
+                    "is_final": is_final,
+                    "device_serials": [],
+                    "run_date_stamps": [],
+                },
+            )
+            for hid, _st in filtered
+        ]
+        expected = {hid: {"mtk"} for hid, _p in triggered}
+        return triggered, [], [], expected
+
+    monkeypatch.setattr(saq_tasks, "_query_hosts_for_scan", _query)
+    monkeypatch.setattr(saq_tasks, "_is_plan_run_terminal_window_ready", lambda _pid: True)
+    write_ctx = MagicMock()
+    monkeypatch.setattr(saq_tasks, "_write_run_context_sync", write_ctx)
+
+    scan_sync = MagicMock(return_value="1")
+    completeness = MagicMock()
+    record_archive = MagicMock()
+
+    async def fake_to_thread(fn, *a, **kw):
+        if fn is scan_sync:
+            return scan_sync(*a, **kw)
+        if fn is completeness:
+            expected = a[1]
+            total = sum(len(set(p)) for p in expected.values())
+            return _c(total, total)
+        return fn(*a, **kw)
+
+    monkeypatch.setattr(saq_tasks, "asyncio_to_thread", AsyncMock(side_effect=fake_to_thread))
+
+    emitted = []
+
+    async def fake_control(host_id, cmd, *, payload=None):
+        emitted.append((host_id, cmd))
+        return True
+
+    enqueued = []
+    queue = MagicMock()
+
+    async def fake_enqueue(job):
+        enqueued.append(job)
+        return job
+
+    queue.enqueue = AsyncMock(side_effect=fake_enqueue)
+
+    with patch("backend.realtime.socketio_server.call_agent_control", new=AsyncMock(side_effect=fake_control)), \
+         patch("backend.services.dedup_scan.run_scan_sync", scan_sync), \
+         patch("backend.services.dedup_scan.scan_completeness", completeness), \
+         patch("backend.services.dedup_scan.record_scan_archive_state", record_archive), \
+         patch("backend.core.task_queue.get_queue", return_value=queue):
+        await saq_tasks.scan_task(
+            {}, plan_run_id=88, is_final=False, target_host_ids=["host-2"],
+        )
+
+    assert emitted == [("host-2", "scan_now")]
+    record_archive.assert_not_called()
+    write_ctx.assert_called_once()
+    assert write_ctx.call_args.args[1] == "targeted_scan"
+    assert write_ctx.call_args.args[2]["target_host_ids"] == ["host-2"]
+
+    merge_jobs = [job for job in enqueued if job.function == "merge_task"]
+    assert len(merge_jobs) == 1
+    assert merge_jobs[0].kwargs["include_late_hosts"] is True
+
+
+@pytest.mark.asyncio
+async def test_scan_task_targeted_hosts_skips_merge_when_non_terminal(monkeypatch, caplog):
+    """运行中 run 定向补扫仅走 upload，不拿部分 host 报表覆盖全池增量 merge。"""
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(saq_tasks, "asyncio_sleep", AsyncMock())
+
+    def _query(plan_run_id, is_final=False, allow_retired=False, target_host_ids=None):
+        triggered = [(h, {"plan_run_id": plan_run_id}) for h in (target_host_ids or [])]
+        return triggered, [], [], {h: {"mtk"} for h in (target_host_ids or [])}
+
+    monkeypatch.setattr(saq_tasks, "_query_hosts_for_scan", _query)
+    monkeypatch.setattr(saq_tasks, "_is_plan_run_terminal_window_ready", lambda _pid: False)
+    monkeypatch.setattr(saq_tasks, "_write_run_context_sync", MagicMock())
+
+    scan_sync = MagicMock(return_value="1")
+    completeness = MagicMock()
+
+    async def fake_to_thread(fn, *a, **kw):
+        if fn is scan_sync:
+            return "1"
+        if fn is completeness:
+            return _c(1, 1)
+        return fn(*a, **kw)
+
+    monkeypatch.setattr(saq_tasks, "asyncio_to_thread", AsyncMock(side_effect=fake_to_thread))
+
+    enqueued = []
+    queue = MagicMock()
+    queue.enqueue = AsyncMock(side_effect=lambda job: (enqueued.append(job) or job))
+
+    with caplog.at_level("WARNING"), \
+         patch("backend.realtime.socketio_server.call_agent_control", new=AsyncMock(return_value=True)), \
+         patch("backend.services.dedup_scan.run_scan_sync", scan_sync), \
+         patch("backend.services.dedup_scan.scan_completeness", completeness), \
+         patch("backend.core.task_queue.get_queue", return_value=queue):
+        await saq_tasks.scan_task(
+            {}, plan_run_id=89, is_final=False, target_host_ids=["host-2"],
+        )
+
+    assert [job.function for job in enqueued] == ["upload_task"]
+    assert enqueued[0].kwargs["target_host_ids"] == ["host-2"]
+    assert "saq_scan_targeted_skip_merge_non_terminal" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_scan_task_skip_upload_mark_skips_upload_job_and_writes_watermark(monkeypatch):
+    """#4495: skip_upload_mark=True 时跳过 upload_task 入队，并写入 skipped=True 水位线。"""
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(saq_tasks, "asyncio_sleep", AsyncMock())
+    monkeypatch.setattr(
+        saq_tasks,
+        "_query_hosts_for_scan",
+        lambda pid, is_final=False, allow_retired=False, target_host_ids=None: (
+            [("host-2", {"plan_run_id": pid})], [], [], {"host-2": {"mtk"}},
+        ),
+    )
+    monkeypatch.setattr(saq_tasks, "_is_plan_run_terminal_window_ready", lambda _pid: True)
+    written_sections = []
+    monkeypatch.setattr(
+        saq_tasks,
+        "_write_run_context_sync",
+        lambda pid, key, val: written_sections.append((pid, key, val)),
+    )
+
+    scan_sync = MagicMock(return_value="1")
+    completeness = MagicMock()
+
+    async def fake_to_thread(fn, *a, **kw):
+        if fn is scan_sync:
+            return "1"
+        if fn is completeness:
+            return _c(1, 1)
+        return fn(*a, **kw)
+
+    monkeypatch.setattr(saq_tasks, "asyncio_to_thread", AsyncMock(side_effect=fake_to_thread))
+
+    enqueued = []
+    queue = MagicMock()
+    queue.enqueue = AsyncMock(side_effect=lambda job: (enqueued.append(job) or job))
+
+    with patch("backend.realtime.socketio_server.call_agent_control", new=AsyncMock(return_value=True)), \
+         patch("backend.services.dedup_scan.run_scan_sync", scan_sync), \
+         patch("backend.services.dedup_scan.scan_completeness", completeness), \
+         patch("backend.core.task_queue.get_queue", return_value=queue):
+        await saq_tasks.scan_task(
+            {},
+            plan_run_id=91,
+            is_final=True,
+            target_host_ids=["host-2"],
+            skip_upload_mark=True,
+        )
+
+    assert [job.function for job in enqueued] == ["merge_task"]
+    upload_marks = [val for _pid, key, val in written_sections if key == "upload_mark"]
+    assert len(upload_marks) == 1
+    assert upload_marks[0]["marked"] == 0
+    assert upload_marks[0]["skipped"] is True
+
+
+@pytest.mark.asyncio
+async def test_upload_task_scopes_update_to_target_host_ids(monkeypatch):
+    """#4495: upload_task 收到 target_host_ids 时仅标记目标主机 DLE，不波及同 run 其余主机。"""
+    from backend.services import dedup_extract
+    from backend.tasks import saq_tasks
+
+    monkeypatch.setattr(
+        saq_tasks.partition_mode_admission,
+        "partition_actions_at_entry",
+        lambda *_a, **_kw: {},
+    )
+    collect_calls = []
+
+    def _fake_collect(db, pid, *, target_host_ids=None):
+        collect_calls.append((pid, target_host_ids))
+        return ["2026_1219_100001_001_db.01.JE"]
+
+    monkeypatch.setattr(dedup_extract, "collect_upload_event_dir_names", _fake_collect)
+
+    executed = []
+
+    class _FakeResult:
+        rowcount = 1
+
+    class _FakeDB:
+        def execute(self, stmt, params):
+            executed.append((str(stmt), dict(params)))
+            return _FakeResult()
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("backend.core.database.SessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(
+        "backend.services.plan_run_context.write_run_context_section",
+        MagicMock(),
+    )
+
+    await saq_tasks.upload_task(
+        {},
+        plan_run_id=92,
+        scan_round_id="r-92",
+        target_host_ids=["host-b", "host-a"],
+    )
+
+    assert collect_calls == [(92, ["host-a", "host-b"])]
+    assert len(executed) == 1
+    sql_text, params = executed[0]
+    assert "device_log_event.host_id IN (:h0, :h1)" in sql_text
+    assert params["h0"] == "host-a"
+    assert params["h1"] == "host-b"
+
+
+@pytest.mark.asyncio
+async def test_merge_task_forwards_include_late_hosts(monkeypatch):
+    """merge_task 收到 include_late_hosts=True 时透传给 run_merge_for_partitions_sync。"""
+    from backend.tasks import saq_tasks
+
+    captured = {}
+
+    def _fake_merge(plan_run_id, **kwargs):
+        captured["plan_run_id"] = plan_run_id
+        captured.update(kwargs)
+        return "skipped_failed"
+
+    monkeypatch.setattr(saq_tasks, "_summarize_upload_sync", lambda _pid: {})
+    monkeypatch.setattr(saq_tasks, "_write_run_context_sync", MagicMock())
+    monkeypatch.setattr(saq_tasks, "asyncio_to_thread", AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw)))
+
+    with patch("backend.services.dedup_scan.run_merge_for_partitions_sync", side_effect=_fake_merge):
+        await saq_tasks.merge_task(
+            {},
+            plan_run_id=90,
+            scan_round_id="2026-12-14T08:00:00+00:00",
+            round_started_at="2026-12-14T08:00:00+00:00",
+            include_late_hosts=True,
+        )
+
+    assert captured["plan_run_id"] == 90
+    assert captured["include_late_hosts"] is True

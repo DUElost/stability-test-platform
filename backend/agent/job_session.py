@@ -219,8 +219,21 @@ class JobSession:
         """
         drain_timeout = self._policy.exit_drain_timeout_seconds
 
-        # ---- Phase 1a: 停 AeeDbHistoryReconciler(若启动) ----
+        # ---- Phase 1a: 停 AeeDbHistoryReconciler / UnisocUniviewReconciler(若启动) ----
+        self._clear_aee_wake()
+        self._clear_unisoc_wake()
         if self._reconciler is not None:
+            # #4469：UNISOC 退出前执行一次有界末次补扫（防 180s 周期漏掉刚发生的 Reboot/异常）
+            final_sweep = getattr(self._reconciler, "request_final_sweep", None)
+            if callable(final_sweep):
+                try:
+                    final_sweep(timeout=min(drain_timeout, 4.0))
+                except Exception:
+                    logger.debug(
+                        "reconciler_final_sweep_failed_in_phase1 job_id=%d",
+                        self._job_id,
+                        exc_info=True,
+                    )
             try:
                 stats = self._reconciler.stop(timeout=min(drain_timeout, 3.0))
                 self._summary.reconciler_stats = dict(stats.to_dict())
@@ -305,21 +318,20 @@ class JobSession:
     # ------------------------------------------------------------------
 
     def _maybe_apply_unisoc_inotifyd_paths(self) -> None:
-        """#1998 P2 实时性：展锐 watcher 唤醒层的探测/订阅面（ADR-0032 D8 增补）。
+        """#1998 / ADR-0062 D2.5：展锐 watcher 唤醒层的探测/订阅面。
 
-        opt-in 默认关（``STP_WATCHER_UNISOC_INOTIFYD=true``）。开启且平台判定为
-        UNISOC 时：把 uniview 根目录（collector 单一真源）作为 ``UNIVIEW`` 分类
-        注入 policy，``required_categories`` 同步换成 ``["UNIVIEW"]``——否则缺省的
-        MTK AEE 类在展锐上必败，watcher 恒 unavailable 连 DeviceLogWatcher 都
-        不创建（48h 生产实测 2639 job 100% unavailable 的根因）。
+        默认开启（``STP_WATCHER_UNISOC_INOTIFYD=true``，可显式设 ``false`` 关闭）。
+        开启且平台判定为 UNISOC 时：把 uniview 根目录（collector 单一真源）作为
+        ``UNIVIEW`` 分类注入 policy，``required_categories`` 同步换成 ``["UNIVIEW"]``；
+        若设备不支持 inotifyd，watcher 自动降级，周期 reconciler 兜底。
 
         只改探测/订阅面，**不改信号语义**：UNIVIEW inotifyd 事件由
         DeviceLogWatcher._route_unisoc_wake 消费为 reconciler.wake()，信号/DLE
-        仍由 reconciler 独占产出（无双写）。平台判定按 serial 缓存（心跳已付
-        adb 往返）；判定/注入失败走既有 MTK 默认行为（探测必败 → DEGRADED），
-        与本开关关闭时完全一致。
+        仍由 reconciler 独占产出（无双写）。
         """
-        if os.getenv("STP_WATCHER_UNISOC_INOTIFYD", "false").lower() != "true":
+        if os.getenv("STP_WATCHER_UNISOC_INOTIFYD", "true").strip().lower() in {
+            "0", "false", "no", "off",
+        }:
             return
         try:
             from .aee.collectors.unisoc import UNIVIEW_ROOT
@@ -346,6 +358,31 @@ class JobSession:
                 "unisoc_inotifyd_paths_apply_failed job_id=%d serial=%s",
                 self._job_id, self._serial,
             )
+
+    def _wire_aee_wake(self) -> None:
+        """MTK AEE reconciler 启动成功后，把 db_history 更新唤醒回调注入 DeviceLogWatcher。
+
+        watcher 侧仅在 /data/[vendor/]aee_exp/db_history 更新时调用 ``reconciler.wake()``；
+        回滚/自关闭/退出经 ``_clear_aee_wake()`` 清除，防止回调引用已停 reconciler。
+        """
+        try:
+            impl = getattr(self._handle, "impl", None) if self._handle else None
+            setter = getattr(impl, "set_aee_wake", None) if impl is not None else None
+            wake = getattr(self._reconciler, "wake", None) if self._reconciler is not None else None
+            if callable(setter) and callable(wake):
+                setter(wake)
+        except Exception:
+            logger.exception("aee_wake_wire_failed job_id=%d", self._job_id)
+
+    def _clear_aee_wake(self) -> None:
+        """清除 MTK AEE db_history 唤醒回调（reconciler 停摆/回滚/退出后不得再唤醒）。"""
+        try:
+            impl = getattr(self._handle, "impl", None) if self._handle else None
+            setter = getattr(impl, "set_aee_wake", None) if impl is not None else None
+            if callable(setter):
+                setter(None)
+        except Exception:
+            logger.debug("aee_wake_clear_failed job_id=%d", self._job_id)
 
     def _wire_unisoc_wake(self) -> None:
         """#1998：展锐 reconciler 启动成功后，把唤醒回调注入 DeviceLogWatcher。
@@ -465,27 +502,33 @@ class JobSession:
                 except (TypeError, ValueError):
                     plan_run_id = None
 
-            self._reconciler = reconciler_cls(
-                signal_emitter=emitter,
-                state_store=self._manager.get_dep("local_db"),
-                serial=self._serial,
-                job_id=self._job_id,
-                host_id=self._host_id,
-                adb_path=adb_path,
-                local_root=local_root,
-                run_date_stamp=run_date_stamp,
-                plan_run_id=plan_run_id,
-                platform=platform,
-                device_log_client=device_log_client,
-                platform_collector=get_collector_for_platform(platform),
-                on_self_shutdown=self._make_reconciler_self_shutdown_callback(),
-            )
+            reconciler_kwargs: Dict[str, Any] = {
+                "signal_emitter": emitter,
+                "state_store": self._manager.get_dep("local_db"),
+                "serial": self._serial,
+                "job_id": self._job_id,
+                "host_id": self._host_id,
+                "adb_path": adb_path,
+                "local_root": local_root,
+                "run_date_stamp": run_date_stamp,
+                "plan_run_id": plan_run_id,
+                "platform": platform,
+                "device_log_client": device_log_client,
+                "platform_collector": get_collector_for_platform(platform),
+                "on_self_shutdown": self._make_reconciler_self_shutdown_callback(),
+            }
+            if platform == PLATFORM_UNISOC:
+                reconciler_kwargs["baseline_freeze_on_start"] = True
+            self._reconciler = reconciler_cls(**reconciler_kwargs)
             if not self._reconciler.start():
                 self._reconciler = None
                 raise RuntimeError("platform_reconciler_preflight_failed")
             if platform == PLATFORM_UNISOC:
                 # #1998 P2 实时性：唤醒回调接线（watcher UNIVIEW 事件 → reconciler.wake）
                 self._wire_unisoc_wake()
+            else:
+                # MTK AEE：watcher 仅以 db_history 更新唤醒 AeeDbHistoryReconciler
+                self._wire_aee_wake()
             logger.info(
                 "platform_reconciler_active job_id=%d serial=%s platform=%s",
                 self._job_id, self._serial, platform,
@@ -498,6 +541,7 @@ class JobSession:
             try:
                 if self._handle is not None and self._handle.impl is not None:
                     self._handle.impl.set_aee_reconciler_active(False)
+                    self._clear_aee_wake()
                     self._clear_unisoc_wake()
             except Exception:
                 pass
@@ -522,6 +566,7 @@ class JobSession:
             try:
                 if self._handle is not None and self._handle.impl is not None:
                     self._handle.impl.set_aee_reconciler_active(False)
+                    self._clear_aee_wake()
                     self._clear_unisoc_wake()
             except Exception:
                 logger.exception(

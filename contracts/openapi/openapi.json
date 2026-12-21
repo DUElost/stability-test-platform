@@ -374,6 +374,298 @@
         "title": "AgentReturnDischargeOut",
         "type": "object"
       },
+      "AgingDdrDeviceResultOut": {
+        "description": "单台设备在一次 PlanRun 中的 Aging DDR 结构化结果摘要。",
+        "properties": {
+          "csv_artifact_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Artifact Id"
+          },
+          "csv_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Bytes"
+          },
+          "csv_filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Csv Filename"
+          },
+          "current_module_pass": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Module Pass"
+          },
+          "current_reboot_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Reboot Count"
+          },
+          "ddr_test_flag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ddr Test Flag"
+          },
+          "detail_artifact_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail Artifact Id"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "device_serial": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Serial"
+          },
+          "final_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Status"
+          },
+          "has_csv": {
+            "default": false,
+            "title": "Has Csv",
+            "type": "boolean"
+          },
+          "has_detail_json": {
+            "default": false,
+            "title": "Has Detail Json",
+            "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "job_status": {
+            "title": "Job Status",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "module_pass_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Module Pass Count"
+          },
+          "pipeline_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pipeline Status"
+          },
+          "report_result": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Result"
+          },
+          "source": {
+            "default": "none",
+            "enum": [
+              "step_trace",
+              "none"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "stage_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Status"
+          }
+        },
+        "required": [
+          "job_id",
+          "device_id",
+          "job_status"
+        ],
+        "title": "AgingDdrDeviceResultOut",
+        "type": "object"
+      },
+      "AgingDdrRunSummaryOut": {
+        "description": "PlanRun 级 Aging DDR 汇总投影（喂给前端轮次/进度型原语与设备表扩展列）。",
+        "properties": {
+          "csv_available_count": {
+            "default": 0,
+            "title": "Csv Available Count",
+            "type": "integer"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/AgingDdrDeviceResultOut"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "fail_count": {
+            "default": 0,
+            "title": "Fail Count",
+            "type": "integer"
+          },
+          "full_rounds_completed_count": {
+            "default": 0,
+            "title": "Full Rounds Completed Count",
+            "type": "integer"
+          },
+          "incomplete_count": {
+            "default": 0,
+            "title": "Incomplete Count",
+            "type": "integer"
+          },
+          "json_available_count": {
+            "default": 0,
+            "title": "Json Available Count",
+            "type": "integer"
+          },
+          "no_result_count": {
+            "default": 0,
+            "title": "No Result Count",
+            "type": "integer"
+          },
+          "pass_count": {
+            "default": 0,
+            "title": "Pass Count",
+            "type": "integer"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "round_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Round Distribution",
+            "type": "object"
+          },
+          "specialty_key": {
+            "default": "aging-ddr",
+            "title": "Specialty Key",
+            "type": "string"
+          },
+          "target_rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Rounds"
+          },
+          "total_devices": {
+            "default": 0,
+            "title": "Total Devices",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plan_run_id"
+        ],
+        "title": "AgingDdrRunSummaryOut",
+        "type": "object"
+      },
       "AiActionOut": {
         "properties": {
           "console_run_id": {
@@ -934,6 +1226,32 @@
         "title": "ApiResponse[AgentReturnDischargeOut]",
         "type": "object"
       },
+      "ApiResponse_AgingDdrRunSummaryOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgingDdrRunSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[AgingDdrRunSummaryOut]",
+        "type": "object"
+      },
       "ApiResponse_AiActionOut_": {
         "properties": {
           "data": {
@@ -1428,6 +1746,136 @@
         "title": "ApiResponse[DedupStatusOut]",
         "type": "object"
       },
+      "ApiResponse_DeliveryV2ExportClaimOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ExportClaimOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ExportClaimOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2ExportOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ExportOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ExportOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2PackageOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2PackageOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2PackageOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2ProjectionOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2ProjectionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2ProjectionOut]",
+        "type": "object"
+      },
+      "ApiResponse_DeliveryV2RenderFinalXlsOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[DeliveryV2RenderFinalXlsOut]",
+        "type": "object"
+      },
       "ApiResponse_DeviceFacetsOut_": {
         "properties": {
           "data": {
@@ -1818,6 +2266,32 @@
           }
         },
         "title": "ApiResponse[HostFacetsOut]",
+        "type": "object"
+      },
+      "ApiResponse_HostHotUpdatePrecheckOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostHotUpdatePrecheckOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[HostHotUpdatePrecheckOut]",
         "type": "object"
       },
       "ApiResponse_HostPresenceOut_": {
@@ -3830,6 +4304,66 @@
           }
         },
         "title": "ApiResponse[list[CompatRerunOut]]",
+        "type": "object"
+      },
+      "ApiResponse_list_DeliveryV2ExportOut__": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryV2ExportOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[list[DeliveryV2ExportOut]]",
+        "type": "object"
+      },
+      "ApiResponse_list_DeliveryV2PackageListItemOut__": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryV2PackageListItemOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[list[DeliveryV2PackageListItemOut]]",
         "type": "object"
       },
       "ApiResponse_list_HandoffBundleSummaryOut__": {
@@ -5854,7 +6388,7 @@
         "type": "object"
       },
       "ControlPlanePanel": {
-        "description": "Health page left column: the control plane machine (8.202).",
+        "description": "Health page left column: the control plane machine (15.200).",
         "properties": {
           "client_mount": {
             "$ref": "#/components/schemas/ClientMount"
@@ -6491,6 +7025,1652 @@
         "title": "DedupStatusOut",
         "type": "object"
       },
+      "DeliveryV2ArtifactMetaOut": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "rel_path": {
+            "title": "Rel Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rel_path",
+          "filename",
+          "sha256",
+          "size_bytes"
+        ],
+        "title": "DeliveryV2ArtifactMetaOut",
+        "type": "object"
+      },
+      "DeliveryV2ArtifactsOut": {
+        "properties": {
+          "preview_xls": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactMetaOut"
+          },
+          "review_workbook": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactMetaOut"
+          }
+        },
+        "required": [
+          "preview_xls",
+          "review_workbook"
+        ],
+        "title": "DeliveryV2ArtifactsOut",
+        "type": "object"
+      },
+      "DeliveryV2ExecutionOut": {
+        "properties": {
+          "active_job_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Active Job Ids",
+            "type": "array"
+          },
+          "jobs_active": {
+            "title": "Jobs Active",
+            "type": "integer"
+          },
+          "jobs_terminal": {
+            "title": "Jobs Terminal",
+            "type": "integer"
+          },
+          "jobs_total": {
+            "title": "Jobs Total",
+            "type": "integer"
+          },
+          "pending_effects_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Pending Effects Run Ids",
+            "type": "array"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RunSummaryOut"
+            },
+            "title": "Runs",
+            "type": "array"
+          },
+          "runs_terminal": {
+            "title": "Runs Terminal",
+            "type": "integer"
+          },
+          "runs_total": {
+            "title": "Runs Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs_total",
+          "runs_terminal",
+          "jobs_total",
+          "jobs_terminal",
+          "jobs_active"
+        ],
+        "title": "DeliveryV2ExecutionOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimIn": {
+        "additionalProperties": false,
+        "properties": {
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exporter_host_id"
+        ],
+        "title": "DeliveryV2ExportClaimIn",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimOut": {
+        "properties": {
+          "already_succeeded": {
+            "default": false,
+            "title": "Already Succeeded",
+            "type": "boolean"
+          },
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "claim_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Expires At"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ExportClaimSliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "target_folder_name": {
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "title": "Vendor Path Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "root_plan_run_id",
+          "manifest_sha256",
+          "target_folder_name",
+          "merge_strategy",
+          "vendor_path_prefix",
+          "attempt"
+        ],
+        "title": "DeliveryV2ExportClaimOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimRepresentativeOut": {
+        "properties": {
+          "entry": {
+            "title": "Entry",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "issue_index": {
+            "title": "Issue Index",
+            "type": "integer"
+          },
+          "object_key": {
+            "title": "Object Key",
+            "type": "string"
+          },
+          "occurrence_key": {
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "presigned_get_url": {
+            "title": "Presigned Get Url",
+            "type": "string"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "issue_index",
+          "occurrence_key",
+          "serial",
+          "entry",
+          "object_key",
+          "sha256",
+          "size_bytes",
+          "presigned_get_url"
+        ],
+        "title": "DeliveryV2ExportClaimRepresentativeOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportClaimSliceOut": {
+        "properties": {
+          "build_slug": {
+            "title": "Build Slug",
+            "type": "string"
+          },
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "representatives": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ExportClaimRepresentativeOut"
+            },
+            "title": "Representatives",
+            "type": "array"
+          },
+          "slice_dir_name": {
+            "title": "Slice Dir Name",
+            "type": "string"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "platform",
+          "build_version",
+          "build_slug",
+          "slice_dir_name",
+          "issue_count"
+        ],
+        "title": "DeliveryV2ExportClaimSliceOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportCompleteIn": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 1.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_detail": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Detail"
+          },
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt"
+          },
+          "status": {
+            "maxLength": 24,
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "exporter_host_id",
+          "status",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2ExportCompleteIn",
+        "type": "object"
+      },
+      "DeliveryV2ExportOut": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "claim_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Expires At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Detail"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "exporter_host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exporter Host Id"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_folder_name": {
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "title": "Vendor Path Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "root_plan_run_id",
+          "manifest_sha256",
+          "target_folder_name",
+          "merge_strategy",
+          "vendor_path_prefix",
+          "status",
+          "attempt"
+        ],
+        "title": "DeliveryV2ExportOut",
+        "type": "object"
+      },
+      "DeliveryV2ExportRequestIn": {
+        "additionalProperties": false,
+        "properties": {
+          "manifest_sha256": {
+            "description": "冻结包 manifest_sha256（三方强校验，防导出与人工复核版本错位）",
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "merge_strategy": {
+            "default": "create_new",
+            "description": "目录合并策略：create_new 或 merge_existing",
+            "title": "Merge Strategy",
+            "type": "string"
+          },
+          "target_folder_name": {
+            "description": "15.4/8.31 目标共享根目录下的顶层目录名（严禁穿越/symlink/内网IP）",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Target Folder Name",
+            "type": "string"
+          },
+          "vendor_path_prefix": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "终稿 .xls Path 列厂商前缀（默认取 STP_V2_DELIVERY_EXPORT_VENDOR_PREFIX）",
+            "title": "Vendor Path Prefix"
+          }
+        },
+        "required": [
+          "manifest_sha256",
+          "target_folder_name"
+        ],
+        "title": "DeliveryV2ExportRequestIn",
+        "type": "object"
+      },
+      "DeliveryV2FormFieldsOut": {
+        "properties": {
+          "Activity": {
+            "default": "",
+            "title": "Activity",
+            "type": "string"
+          },
+          "CausedBy": {
+            "default": "",
+            "title": "Causedby",
+            "type": "string"
+          },
+          "CurProcess": {
+            "default": "",
+            "title": "Curprocess",
+            "type": "string"
+          },
+          "Detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "ExpClass": {
+            "default": "",
+            "title": "Expclass",
+            "type": "string"
+          },
+          "ExpTime": {
+            "default": "",
+            "title": "Exptime",
+            "type": "string"
+          },
+          "ExpType": {
+            "default": "",
+            "title": "Exptype",
+            "type": "string"
+          },
+          "Package": {
+            "default": "",
+            "title": "Package",
+            "type": "string"
+          },
+          "Rom_Ram": {
+            "default": "",
+            "title": "Rom Ram",
+            "type": "string"
+          },
+          "extraTag": {
+            "default": "",
+            "title": "Extratag",
+            "type": "string"
+          }
+        },
+        "title": "DeliveryV2FormFieldsOut",
+        "type": "object"
+      },
+      "DeliveryV2FreezePackageIn": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_known_gaps": {
+            "default": false,
+            "description": "显式确认携带已知缺口继续冻结 A 段预览（执行未定型/日志未收敛/存在缺口时必须为 true）",
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "单个 PlanRun ID（自动解析所属根任务树；与 root_plan_run_id 二选一）",
+            "title": "Plan Run Id"
+          },
+          "root_plan_run_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "根任务树 root PlanRun ID（与 plan_run_id 二选一）",
+            "title": "Root Plan Run Id"
+          }
+        },
+        "title": "DeliveryV2FreezePackageIn",
+        "type": "object"
+      },
+      "DeliveryV2GapOut": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "scope",
+          "detail"
+        ],
+        "title": "DeliveryV2GapOut",
+        "type": "object"
+      },
+      "DeliveryV2IssueOut": {
+        "properties": {
+          "baseline_class": {
+            "title": "Baseline Class",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "device_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Device Ids",
+            "type": "array"
+          },
+          "event_subtype": {
+            "default": "",
+            "title": "Event Subtype",
+            "type": "string"
+          },
+          "form_fields": {
+            "$ref": "#/components/schemas/DeliveryV2FormFieldsOut"
+          },
+          "issue_index": {
+            "title": "Issue Index",
+            "type": "integer"
+          },
+          "issue_signature": {
+            "title": "Issue Signature",
+            "type": "string"
+          },
+          "issue_signature_id": {
+            "title": "Issue Signature Id",
+            "type": "integer"
+          },
+          "member_occurrence_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Member Occurrence Keys",
+            "type": "array"
+          },
+          "occurred_first_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred First At"
+          },
+          "occurred_last_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred Last At"
+          },
+          "preview_path": {
+            "title": "Preview Path",
+            "type": "string"
+          },
+          "process_name": {
+            "default": "",
+            "title": "Process Name",
+            "type": "string"
+          },
+          "representative": {
+            "$ref": "#/components/schemas/DeliveryV2RepresentativeOut"
+          },
+          "risk_level": {
+            "title": "Risk Level",
+            "type": "string"
+          },
+          "source_runs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Source Runs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "issue_index",
+          "issue_signature_id",
+          "issue_signature",
+          "risk_level",
+          "baseline_class",
+          "count",
+          "device_count",
+          "preview_path",
+          "form_fields",
+          "representative"
+        ],
+        "title": "DeliveryV2IssueOut",
+        "type": "object"
+      },
+      "DeliveryV2LogConvergenceOut": {
+        "properties": {
+          "build_version_missing_occurrence_count": {
+            "title": "Build Version Missing Occurrence Count",
+            "type": "integer"
+          },
+          "expected_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Expected Hosts",
+            "type": "array"
+          },
+          "hosts_with_log_state": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hosts With Log State",
+            "type": "array"
+          },
+          "issue_groups_total": {
+            "title": "Issue Groups Total",
+            "type": "integer"
+          },
+          "jobs_total": {
+            "title": "Jobs Total",
+            "type": "integer"
+          },
+          "jobs_with_stream_state": {
+            "title": "Jobs With Stream State",
+            "type": "integer"
+          },
+          "missing_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Hosts",
+            "type": "array"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "representative_groups_missing": {
+            "title": "Representative Groups Missing",
+            "type": "integer"
+          },
+          "representative_groups_pending": {
+            "title": "Representative Groups Pending",
+            "type": "integer"
+          },
+          "representative_groups_verified": {
+            "title": "Representative Groups Verified",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2SliceSummaryOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "stream_converged_jobs": {
+            "title": "Stream Converged Jobs",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "jobs_total",
+          "jobs_with_stream_state",
+          "stream_converged_jobs",
+          "issue_groups_total",
+          "representative_groups_verified",
+          "representative_groups_pending",
+          "representative_groups_missing",
+          "occurrence_count",
+          "build_version_missing_occurrence_count"
+        ],
+        "title": "DeliveryV2LogConvergenceOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageListItemOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gap_count": {
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "issue_count_total": {
+            "title": "Issue Count Total",
+            "type": "integer"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slice_count": {
+            "title": "Slice Count",
+            "type": "integer"
+          },
+          "slices": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_id",
+          "root_plan_run_id",
+          "status",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "gap_count",
+          "slice_count",
+          "issue_count_total",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageListItemOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "delivery_state": {
+            "title": "Delivery State",
+            "type": "string"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2GapOut"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "schema": {
+            "title": "Schema",
+            "type": "string"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2SliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "schema_version",
+          "package_id",
+          "status",
+          "delivery_state",
+          "root_plan_run_id",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageOut",
+        "type": "object"
+      },
+      "DeliveryV2PackageSummaryOut": {
+        "properties": {
+          "confirm_known_gaps": {
+            "title": "Confirm Known Gaps",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "exported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exported At"
+          },
+          "gap_count": {
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "issue_count_total": {
+            "title": "Issue Count Total",
+            "type": "integer"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "slice_count": {
+            "title": "Slice Count",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_id",
+          "root_plan_run_id",
+          "status",
+          "execution_state",
+          "log_convergence_state",
+          "confirm_known_gaps",
+          "gap_count",
+          "slice_count",
+          "issue_count_total",
+          "manifest_sha256"
+        ],
+        "title": "DeliveryV2PackageSummaryOut",
+        "type": "object"
+      },
+      "DeliveryV2ProjectionOut": {
+        "properties": {
+          "delivery_state": {
+            "title": "Delivery State",
+            "type": "string"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/DeliveryV2ExecutionOut"
+          },
+          "execution_state": {
+            "title": "Execution State",
+            "type": "string"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2GapOut"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "latest_package": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryV2PackageSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "log_convergence": {
+            "$ref": "#/components/schemas/DeliveryV2LogConvergenceOut"
+          },
+          "log_convergence_state": {
+            "title": "Log Convergence State",
+            "type": "string"
+          },
+          "plan_run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Plan Run Ids",
+            "type": "array"
+          },
+          "requires_gap_confirmation": {
+            "title": "Requires Gap Confirmation",
+            "type": "boolean"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "root_plan_run_id",
+          "plan_run_ids",
+          "execution_state",
+          "log_convergence_state",
+          "delivery_state",
+          "requires_gap_confirmation",
+          "execution",
+          "log_convergence"
+        ],
+        "title": "DeliveryV2ProjectionOut",
+        "type": "object"
+      },
+      "DeliveryV2RenderFinalXlsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 1.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "exporter_host_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Exporter Host Id",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsSliceIn"
+            },
+            "title": "Slices",
+            "type": "array"
+          }
+        },
+        "required": [
+          "attempt",
+          "exporter_host_id"
+        ],
+        "title": "DeliveryV2RenderFinalXlsIn",
+        "type": "object"
+      },
+      "DeliveryV2RenderFinalXlsOut": {
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "export_id": {
+            "title": "Export Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "string"
+          },
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2RenderedFinalXlsSliceOut"
+            },
+            "title": "Slices",
+            "type": "array"
+          },
+          "ts_compact": {
+            "title": "Ts Compact",
+            "type": "string"
+          }
+        },
+        "required": [
+          "export_id",
+          "package_id",
+          "manifest_sha256",
+          "attempt",
+          "ts_compact"
+        ],
+        "title": "DeliveryV2RenderFinalXlsOut",
+        "type": "object"
+      },
+      "DeliveryV2RenderFinalXlsSliceIn": {
+        "additionalProperties": false,
+        "properties": {
+          "resolved_paths": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2ResolvedPathIn"
+            },
+            "title": "Resolved Paths",
+            "type": "array"
+          },
+          "slice_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key"
+        ],
+        "title": "DeliveryV2RenderFinalXlsSliceIn",
+        "type": "object"
+      },
+      "DeliveryV2RenderedFinalXlsSliceOut": {
+        "properties": {
+          "content_b64": {
+            "title": "Content B64",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "slice_dir_name": {
+            "title": "Slice Dir Name",
+            "type": "string"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "slice_dir_name",
+          "filename",
+          "sha256",
+          "size_bytes",
+          "content_b64"
+        ],
+        "title": "DeliveryV2RenderedFinalXlsSliceOut",
+        "type": "object"
+      },
+      "DeliveryV2RepresentativeOut": {
+        "properties": {
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "entry": {
+            "title": "Entry",
+            "type": "string"
+          },
+          "evidence_location": {
+            "default": "",
+            "title": "Evidence Location",
+            "type": "string"
+          },
+          "evidence_tier": {
+            "default": "none",
+            "title": "Evidence Tier",
+            "type": "string"
+          },
+          "is_representative": {
+            "title": "Is Representative",
+            "type": "boolean"
+          },
+          "object_key": {
+            "default": "",
+            "title": "Object Key",
+            "type": "string"
+          },
+          "occurrence_key": {
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          },
+          "sha256": {
+            "default": "",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "upload_state": {
+            "title": "Upload State",
+            "type": "string"
+          },
+          "zstd_verified": {
+            "title": "Zstd Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "occurrence_key",
+          "serial",
+          "entry",
+          "platform",
+          "build_version",
+          "upload_state",
+          "is_representative",
+          "zstd_verified"
+        ],
+        "title": "DeliveryV2RepresentativeOut",
+        "type": "object"
+      },
+      "DeliveryV2ResolvedPathIn": {
+        "additionalProperties": false,
+        "properties": {
+          "occurrence_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Occurrence Key",
+            "type": "string"
+          },
+          "vendor_path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Vendor Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "occurrence_key",
+          "vendor_path"
+        ],
+        "title": "DeliveryV2ResolvedPathIn",
+        "type": "object"
+      },
+      "DeliveryV2RunSummaryOut": {
+        "properties": {
+          "chain_role": {
+            "title": "Chain Role",
+            "type": "string"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At"
+          },
+          "parent_plan_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Plan Run Id"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "terminal_effects_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal Effects State"
+          }
+        },
+        "required": [
+          "plan_run_id",
+          "status",
+          "chain_role"
+        ],
+        "title": "DeliveryV2RunSummaryOut",
+        "type": "object"
+      },
+      "DeliveryV2SliceOut": {
+        "properties": {
+          "artifacts": {
+            "$ref": "#/components/schemas/DeliveryV2ArtifactsOut"
+          },
+          "baseline_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Baseline Distribution",
+            "type": "object"
+          },
+          "build_slug": {
+            "title": "Build Slug",
+            "type": "string"
+          },
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "build_version_missing": {
+            "default": false,
+            "title": "Build Version Missing",
+            "type": "boolean"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryV2IssueOut"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "risk_distribution": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Risk Distribution",
+            "type": "object"
+          },
+          "slice_key": {
+            "title": "Slice Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_key",
+          "platform",
+          "build_version",
+          "build_slug",
+          "issue_count",
+          "device_count",
+          "occurrence_count",
+          "artifacts"
+        ],
+        "title": "DeliveryV2SliceOut",
+        "type": "object"
+      },
+      "DeliveryV2SliceSummaryOut": {
+        "properties": {
+          "build_version": {
+            "title": "Build Version",
+            "type": "string"
+          },
+          "build_version_missing": {
+            "default": false,
+            "title": "Build Version Missing",
+            "type": "boolean"
+          },
+          "device_count": {
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "occurrence_count": {
+            "title": "Occurrence Count",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "build_version",
+          "issue_count",
+          "occurrence_count",
+          "device_count"
+        ],
+        "title": "DeliveryV2SliceSummaryOut",
+        "type": "object"
+      },
       "DeviceCreate": {
         "properties": {
           "host_id": {
@@ -6800,6 +8980,12 @@
           },
           "temperature": {
             "title": "Temperature"
+          },
+          "usb_current_max_ma": {
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "title": "Usb Power Type"
           },
           "usb_presence": {
             "title": "Usb Presence"
@@ -7396,6 +9582,28 @@
             ],
             "title": "Manual Action"
           },
+          "min_battery_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery At"
+          },
+          "min_battery_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery Level"
+          },
           "next_retry_at": {
             "anyOf": [
               {
@@ -7480,6 +9688,28 @@
           "ui_status": {
             "title": "Ui Status",
             "type": "string"
+          },
+          "usb_current_max_ma": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Power Type"
           }
         },
         "required": [
@@ -7601,6 +9831,12 @@
           },
           "temperature": {
             "title": "Temperature"
+          },
+          "usb_current_max_ma": {
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "title": "Usb Power Type"
           },
           "usb_presence": {
             "title": "Usb Presence"
@@ -9619,6 +11855,17 @@
             "title": "Product",
             "type": "string"
           },
+          "suggested_target_folder_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Target Folder Name"
+          },
           "unique_events": {
             "title": "Unique Events",
             "type": "integer"
@@ -9657,6 +11904,17 @@
             "title": "Product",
             "type": "string"
           },
+          "suggested_target_folder_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Target Folder Name"
+          },
           "unique_event_count": {
             "title": "Unique Event Count",
             "type": "integer"
@@ -9673,6 +11931,12 @@
       "HandoffBundleCreateIn": {
         "additionalProperties": false,
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "description": "可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "anyOf": [
               {
@@ -9707,7 +11971,7 @@
           },
           "platform": {
             "default": "mtk",
-            "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
+            "description": "支持字面 'mtk' 或 'unisoc'；其他值返回 400",
             "title": "Platform",
             "type": "string"
           },
@@ -9756,6 +12020,11 @@
       },
       "HandoffBundleOut": {
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "items": {
               "$ref": "#/components/schemas/HandoffBuildBundleOut"
@@ -10271,6 +12540,12 @@
       "HandoffPreflightIn": {
         "additionalProperties": false,
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "description": "可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "plan_run_ids": {
             "anyOf": [
               {
@@ -10290,7 +12565,7 @@
           },
           "platform": {
             "default": "mtk",
-            "description": "一期仅支持字面 'mtk'；非字面 'mtk' 返回 400",
+            "description": "支持字面 'mtk' 或 'unisoc'；其他值返回 400",
             "title": "Platform",
             "type": "string"
           },
@@ -10326,6 +12601,11 @@
       },
       "HandoffPreflightOut": {
         "properties": {
+          "allow_periodic_snapshot": {
+            "default": false,
+            "title": "Allow Periodic Snapshot",
+            "type": "boolean"
+          },
           "builds": {
             "items": {
               "$ref": "#/components/schemas/HandoffBuildPreviewOut"
@@ -10515,6 +12795,22 @@
               }
             ],
             "title": "Project Key"
+          },
+          "snapshot_round_no": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Round No"
+          },
+          "snapshot_source": {
+            "default": "final",
+            "title": "Snapshot Source",
+            "type": "string"
           },
           "started_at": {
             "anyOf": [
@@ -11735,6 +14031,107 @@
           "days"
         ],
         "title": "HostFailureRateResponse",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckEligibleItem": {
+        "description": "可进入安全批量热更新队列的主机条目。",
+        "properties": {
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "label"
+        ],
+        "title": "HostHotUpdatePrecheckEligibleItem",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckIn": {
+        "description": "``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检请求体。",
+        "properties": {
+          "host_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Host Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "host_ids"
+        ],
+        "title": "HostHotUpdatePrecheckIn",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckOut": {
+        "description": "``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检响应体。",
+        "properties": {
+          "eligible": {
+            "items": {
+              "$ref": "#/components/schemas/HostHotUpdatePrecheckEligibleItem"
+            },
+            "title": "Eligible",
+            "type": "array"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/HostHotUpdatePrecheckSkippedItem"
+            },
+            "title": "Skipped",
+            "type": "array"
+          }
+        },
+        "title": "HostHotUpdatePrecheckOut",
+        "type": "object"
+      },
+      "HostHotUpdatePrecheckSkippedItem": {
+        "description": "被安全批量热更新预检跳过的主机条目。",
+        "properties": {
+          "active_job_count": {
+            "default": 0,
+            "title": "Active Job Count",
+            "type": "integer"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "manual_session_count": {
+            "default": 0,
+            "title": "Manual Session Count",
+            "type": "integer"
+          },
+          "reason": {
+            "enum": [
+              "retired",
+              "offline",
+              "not_installed",
+              "active_jobs",
+              "manual_network_session",
+              "precheck_failed"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "label",
+          "reason"
+        ],
+        "title": "HostHotUpdatePrecheckSkippedItem",
         "type": "object"
       },
       "HostInstallIn": {
@@ -15620,6 +18017,17 @@
             "title": "Run Type",
             "type": "string"
           },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
           "started_at": {
             "title": "Started At",
             "type": "string"
@@ -16295,6 +18703,28 @@
             ],
             "title": "Manual Action"
           },
+          "min_battery_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery At"
+          },
+          "min_battery_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Battery Level"
+          },
           "next_retry_at": {
             "anyOf": [
               {
@@ -16389,6 +18819,28 @@
             "title": "Ui Status",
             "type": "string"
           },
+          "usb_current_max_ma": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Current Max Ma"
+          },
+          "usb_power_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usb Power Type"
+          },
           "watcher_capability": {
             "anyOf": [
               {
@@ -16454,7 +18906,7 @@
         "type": "object"
       },
       "PlanRunJobTraceItemOut": {
-        "description": "单 Job 阶段时间线条目（有上限子查询，不返回整段 output 日志）。",
+        "description": "单 Job 阶段时间线条目（有上限子查询，带截断版 output 预览）。",
         "properties": {
           "created_at": {
             "title": "Created At",
@@ -16486,6 +18938,11 @@
             ],
             "title": "Exit Code"
           },
+          "has_output": {
+            "default": false,
+            "title": "Has Output",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "integer"
@@ -16493,6 +18950,17 @@
           "original_ts": {
             "title": "Original Ts",
             "type": "string"
+          },
+          "output_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Preview"
           },
           "script_name": {
             "anyOf": [
@@ -16830,9 +19298,31 @@
             ],
             "title": "Event Subtype"
           },
+          "event_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Summary"
+          },
           "event_type": {
             "title": "Event Type",
             "type": "string"
+          },
+          "hint_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint Category"
           },
           "host_id": {
             "title": "Host Id",
@@ -16853,6 +19343,17 @@
             ],
             "title": "Job Id"
           },
+          "kick_datetime": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kick Datetime"
+          },
           "local_path": {
             "title": "Local Path",
             "type": "string"
@@ -16860,6 +19361,28 @@
           "platform": {
             "title": "Platform",
             "type": "string"
+          },
+          "pwroff_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pwroff Reason"
+          },
+          "reboot_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reboot Reason"
           },
           "remote_path": {
             "anyOf": [
@@ -21464,7 +23987,7 @@
         "type": "object"
       },
       "StorageServerPanel": {
-        "description": "Health page right column: the central storage machine.\n\nDuring the co-located transition (share still on the control plane) this\nreuses the control plane's exporter and ``same_source`` is True. After the\nshare migrates off 8.202 it must scrape its own Prometheus job.",
+        "description": "Health page right column: the central storage machine.\n\nDuring the co-located transition (share still on the control plane) this\nreuses the control plane's exporter and ``same_source`` is True. After the\nshare migrates off the control plane it must scrape its own Prometheus job.",
         "properties": {
           "disk": {
             "$ref": "#/components/schemas/FileServerStorage"
@@ -29705,6 +32228,53 @@
         ]
       }
     },
+    "/api/v1/hosts/hot-update-precheck": {
+      "post": {
+        "description": "安全批量热更新预检（只读）：单请求判定多台主机的可热更新与跳过原因，消除前端 2N 扇出。",
+        "operationId": "precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostHotUpdatePrecheckIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_HostHotUpdatePrecheckOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Precheck Host Hot Update Batch",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/api/v1/hosts/selection-preview": {
       "post": {
         "description": "#496 / #4117 B2-2：跨页主机批量选择预览（只读，冻结匹配 host_id 与操作计数）。",
@@ -34189,7 +36759,7 @@
     },
     "/api/v1/plan-runs/{run_id}/dedup/scan": {
       "post": {
-        "description": "手动触发/重跑 scan：enqueue 统一 ``scan_task`` 轮次编排（#1077）。\n\n不再仅 emit ``scan_now``（那不会登记产物/后继链）。SAQ ``scan_task`` 负责\n下发、轮询登记、upload/merge。本端点仍返回目标 host 预览供 UI。\n\nADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话\nallow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。",
+        "description": "手动触发/重跑 scan：enqueue 统一 ``scan_task`` 轮次编排（#1077）。\n\n不再仅 emit ``scan_now``（那不会登记产物/后继链）。SAQ ``scan_task`` 负责\n下发、轮询登记、upload/merge。本端点仍返回目标 host 预览供 UI。\n\nADR-0038 D5：回收类允许触达退役主机，但**仅显式 admin 触发**（admin 会话\nallow_retired=True 并透传入 scan_task）；其余按 `skipped_retired` 如实报告。\n\n定向补扫：传入 ``host_ids`` 时仅向该子集下发 ``scan_now``，避免单机缺报表或\n0 字节补扫时全池重跑；不在本 PlanRun 主机集内的 ``host_id`` 返回 400。",
         "operationId": "trigger_scan_api_v1_plan_runs__run_id__dedup_scan_post",
         "parameters": [
           {
@@ -34208,6 +36778,39 @@
             "schema": {
               "default": false,
               "title": "Is Final",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
+            "in": "query",
+            "name": "host_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。",
+              "title": "Host Ids"
+            }
+          },
+          {
+            "description": "可选：仅补齐中心扫描报表，跳过 upload_task 对 DLE 标记 UPLOAD_PENDING（#4495）。",
+            "in": "query",
+            "name": "skip_upload_mark",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "可选：仅补齐中心扫描报表，跳过 upload_task 对 DLE 标记 UPLOAD_PENDING（#4495）。",
+              "title": "Skip Upload Mark",
               "type": "boolean"
             }
           }
@@ -35242,6 +37845,74 @@
         ]
       }
     },
+    "/api/v1/plan-runs/{run_id}/jobs/{job_id}/specialty-artifacts/{kind}/download": {
+      "get": {
+        "description": "ADR-0079 / #4467：受控下载单机 Aging DDR 报告（CSV / JSON），校验归属与白名单根目录。",
+        "operationId": "download_plan_run_specialty_artifact_api_v1_plan_runs__run_id__jobs__job_id__specialty_artifacts__kind__download_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "csv",
+                "json"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Download Plan Run Specialty Artifact",
+        "tags": [
+          "plan-runs"
+        ]
+      }
+    },
     "/api/v1/plan-runs/{run_id}/jobs/{job_id}/timeline": {
       "get": {
         "description": "#83 / #4117 B2-3：按 Job 延迟加载有上限阶段时间线（不含完整 output 日志）。",
@@ -35749,6 +38420,54 @@
           }
         ],
         "summary": "Get Plan Run Segment Evidence Shadow",
+        "tags": [
+          "plan-runs"
+        ]
+      }
+    },
+    "/api/v1/plan-runs/{run_id}/specialty-results/aging-ddr": {
+      "get": {
+        "description": "ADR-0079 / #4467：返回 PlanRun 级 Aging DDR 聚合摘要与单机明细。",
+        "operationId": "get_plan_run_aging_ddr_results_api_v1_plan_runs__run_id__specialty_results_aging_ddr_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_AgingDdrRunSummaryOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Plan Run Aging Ddr Results",
         "tags": [
           "plan-runs"
         ]
@@ -41666,6 +44385,657 @@
         "summary": "Presign Upload Endpoint",
         "tags": [
           "artifacts-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}": {
+      "get": {
+        "description": "查询单个 B 段受控导出任务状态与回执。",
+        "operationId": "get_delivery_export_status_api_v2_delivery_exports__export_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Delivery Export Status",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/claim": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 原子认领导出任务并获取新鲜预签名 GET URL。",
+        "operationId": "post_claim_delivery_export_api_v2_delivery_exports__export_id__claim_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportClaimIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportClaimOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Claim Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/complete": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 上报终态回执，原子推进冻结包至 EXPORTED（失败则保持 PENDING_EXPORT）。",
+        "operationId": "post_complete_delivery_export_api_v2_delivery_exports__export_id__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportCompleteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Complete Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/exports/{export_id}/render-final-xls": {
+      "post": {
+        "description": "15.4/8.31 stp-exporter 回传已验证的本盘 Path，拉取控制面同源 xlwt 终稿 .xls。",
+        "operationId": "post_render_delivery_export_final_xls_api_v2_delivery_exports__export_id__render_final_xls_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "title": "Export Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-STP-Exporter-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Stp-Exporter-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2RenderFinalXlsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2RenderFinalXlsOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Render Delivery Export Final Xls",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages": {
+      "get": {
+        "description": "列出近期冻结交付包摘要（可按根任务树过滤）。",
+        "operationId": "get_freeze_packages_api_v2_delivery_freeze_packages_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "root_plan_run_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Root Plan Run Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_DeliveryV2PackageListItemOut__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Freeze Packages",
+        "tags": [
+          "delivery-v2"
+        ]
+      },
+      "post": {
+        "description": "创建 A 段只读冻结预览包（强门禁 + 双平台按 Build 切片，恒标 PENDING_EXPORT）。",
+        "operationId": "post_freeze_package_api_v2_delivery_freeze_packages_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2FreezePackageIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2PackageOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Freeze Package",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages/{package_id}": {
+      "get": {
+        "description": "读取冻结交付包 manifest 详情（校验 manifest_sha256 完整性）。",
+        "operationId": "get_freeze_package_api_v2_delivery_freeze_packages__package_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2PackageOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Freeze Package",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages/{package_id}/exports": {
+      "get": {
+        "description": "列出指定冻结包的 B 段受控导出历史。",
+        "operationId": "get_package_delivery_exports_api_v2_delivery_freeze_packages__package_id__exports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_DeliveryV2ExportOut__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Package Delivery Exports",
+        "tags": [
+          "delivery-v2"
+        ]
+      },
+      "post": {
+        "description": "人工触发 B 段受控导出（强校验 manifest_sha256 并派发至 15.4/8.31 stp-exporter）。",
+        "operationId": "post_delivery_export_api_v2_delivery_freeze_packages__package_id__exports_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryV2ExportRequestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ExportOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Delivery Export",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/freeze-packages/{package_id}/files/{artifact_kind}": {
+      "get": {
+        "description": "按白名单下载 A 段冻结产物（兼容 local 文件与零挂载 object_store 字节流）。",
+        "operationId": "download_freeze_package_file_api_v2_delivery_freeze_packages__package_id__files__artifact_kind__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package_id",
+            "required": true,
+            "schema": {
+              "title": "Package Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact_kind",
+            "required": true,
+            "schema": {
+              "title": "Artifact Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "slice_key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Slice Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Download Freeze Package File",
+        "tags": [
+          "delivery-v2"
+        ]
+      }
+    },
+    "/api/v2/delivery/plan-runs/{plan_run_id}/projection": {
+      "get": {
+        "description": "只读根任务树三维结束投影（执行态 x 日志收敛态 x 交付态）。",
+        "operationId": "get_delivery_projection_api_v2_delivery_plan_runs__plan_run_id__projection_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_DeliveryV2ProjectionOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Delivery Projection",
+        "tags": [
+          "delivery-v2"
         ]
       }
     },

@@ -306,3 +306,397 @@ def test_pipeline_engine_record_disarm_parses_json_with_trailing_progress_stderr
     assert entry["readback_summary"] == "clear"
     assert entry["evidence"]["mode"] == "disarm"
     assert entry["evidence"]["success"] is True
+
+
+def test_init_return_check_preserves_manual_usbnet_for_reused_and_offline_plans_only(monkeypatch, tmp_path):
+    """Defect #2 regression: init return-check must preserve ACTIVE manual usb_net for compatible/offline plans,
+    never skip for flash / job-owned / non-active residue, and never inject new job's STP_NETWORK_SESSION into _return_check.
+    """
+    from backend.agent import device_return as dr
+    from backend.agent.pipeline_engine import StepResult
+    from backend.agent.settings import reset_agent_settings_caches
+    from backend.agent.usb_net_manager import UsbNetLedger
+
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    reset_agent_settings_caches()
+    ledger = UsbNetLedger(ledger_path)
+
+    executed: list[tuple[str, str]] = []
+    reported: list[dict] = []
+
+    def fake_exec(engine, family, mode, **_kw):
+        executed.append((family, mode))
+        return {"result": "confirmed", "step_id": f"return_check.{family}", "evidence": {}}
+
+    monkeypatch.setattr(dr, "execute_registered", fake_exec)
+    monkeypatch.setattr(
+        dr,
+        "report_init_return_check",
+        lambda _url, _rid, _tok, family_results: reported.append(family_results),
+    )
+
+    def _make_engine(net_sess=None, steps=None, serial="SER-MAN-INIT"):
+        e = PipelineEngine(
+            adb=MagicMock(adb_path="adb"),
+            serial=serial,
+            run_id=101,
+            mq_producer=MagicMock(),
+            host_id="host-init",
+            nfs_root="/tmp/nfs",
+            api_url="http://cp.invalid",
+            local_db=MagicMock(get_state=lambda k: "1" if k == dr.INIT_CHECK_CAPABILITY_KEY else None),
+            fencing_token="1:1",
+            network_session=net_sess,
+        )
+        e._current_lifecycle_steps = steps
+        return e
+
+    # Case 1: Compatible Plan explicitly reusing ACTIVE manual usb_net -> skip usb_net, keep other families
+    executed.clear()
+    reported.clear()
+    e_reuse = _make_engine(
+        net_sess={
+            "session_id": 64,
+            "generation": 3,
+            "source": "manual",
+            "reused_manual": True,
+            "resource_type": "usb_net",
+            "egress": "direct",
+        },
+        steps=[{"step_id": "net_in", "action": "script:setup_network"}],
+    )
+    res1 = dr.run_init_checks(e_reuse, StepResult)
+    assert res1.success is True
+    assert all(fam != "usb_net" for fam, _ in executed)
+    assert any(fam == "power-cycle" for fam, _ in executed)
+    assert all("usb_net" not in r for r in reported)
+    usb_traces = [
+        c.kwargs
+        for c in e_reuse._mq.send_step_trace.call_args_list
+        if c.kwargs.get("step_id") == "return_check.usb_net"
+    ]
+    assert usb_traces and usb_traces[-1]["status"] == "COMPLETED"
+    assert json.loads(usb_traces[-1]["output"]) == {
+        "skipped": True,
+        "reason": "preserve_manual_usb_net",
+        "session_id": 64,
+    }
+
+    # Case 2: Non-network, non-flash Plan (even with disabled flash step) + ACTIVE manual ledger entry -> skip usb_net
+    ledger.register_provisioning(
+        session_id=65,
+        generation=4,
+        serial="SER-MAN-OFF",
+        usb_devpath="1-1.2",
+        source="manual",
+    )
+    ledger.update_entry(65, status="ACTIVE", auto_heal_enabled=True)
+    executed.clear()
+    reported.clear()
+    e_off = _make_engine(
+        net_sess=None,
+        steps=[
+            {"step_id": "work", "action": "script:monkey_launch"},
+            {"step_id": "disabled_fl", "action": "script:flash_firmware", "enabled": False},
+        ],
+        serial="SER-MAN-OFF",
+    )
+    res2 = dr.run_init_checks(e_off, StepResult)
+    assert res2.success is True
+    assert all(fam != "usb_net" for fam, _ in executed)
+
+    # Case 3 (Negative): Flash Plan MUST NOT skip usb_net even if manual ledger row is ACTIVE
+    executed.clear()
+    e_flash = _make_engine(
+        net_sess=None,
+        steps=[{"step_id": "fl", "action": "script:flash_firmware"}],
+        serial="SER-MAN-OFF",
+    )
+    res3 = dr.run_init_checks(e_flash, StepResult)
+    assert res3.success is True
+    assert ("usb_net", "probe") in executed
+
+    # Case 4 (Negative): Job-owned usb_net session MUST NOT skip usb_net init check
+    executed.clear()
+    e_job = _make_engine(
+        net_sess={"session_id": 70, "generation": 5, "source": "job", "resource_type": "usb_net"},
+        steps=[{"step_id": "net_in", "action": "script:setup_network"}],
+        serial="SER-MAN-OFF",
+    )
+    res4 = dr.run_init_checks(e_job, StepResult)
+    assert res4.success is True
+    assert ("usb_net", "probe") in executed
+
+    # Case 5 (Negative): RELEASING manual or job-owned ledger residue MUST NOT skip usb_net
+    ledger.update_entry(65, status="RELEASING", auto_heal_enabled=False)
+    executed.clear()
+    e_rel = _make_engine(
+        net_sess=None,
+        steps=[{"step_id": "work", "action": "script:monkey_launch"}],
+        serial="SER-MAN-OFF",
+    )
+    res5 = dr.run_init_checks(e_rel, StepResult)
+    assert res5.success is True
+    assert ("usb_net", "probe") in executed
+
+
+def test_pipeline_engine_does_not_inject_new_job_network_session_into_return_check(monkeypatch, tmp_path):
+    """Init return-check teardown_network must NOT receive the NEW job's STP_NETWORK_SESSION (prevents self-revocation)."""
+    from backend.agent.pipeline_engine import StepContext
+    from backend.agent.script_packages import ResolvedScript
+
+    script_file = tmp_path / "teardown_network.py"
+    script_file.write_text("# td\n", encoding="utf-8")
+
+    captured_envs: list[dict] = []
+
+    class _FakeProc:
+        def __init__(self, env):
+            import io
+            captured_envs.append(dict(env))
+            self.returncode = 0
+            self.stdout = io.StringIO('{"success": true}\n')
+            self.stderr = io.StringIO("")
+            self.pid = 9999
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(
+        "backend.agent.pipeline_engine.resolve_script_path",
+        lambda _e: ResolvedScript(path=str(script_file), cwd=str(tmp_path), source="package"),
+    )
+    monkeypatch.setattr(
+        "backend.agent.pipeline_engine.subprocess.Popen",
+        lambda cmd, env=None, **_kw: _FakeProc(env or {}),
+    )
+
+    reg = MagicMock()
+    reg.resolve.return_value = MagicMock(
+        name="teardown_network",
+        version="1.0.2",
+        script_type="python",
+        nfs_path=str(script_file),
+        package_sha256="a" * 64,
+    )
+    engine = PipelineEngine(
+        adb=MagicMock(adb_path="adb"),
+        serial="SER-JOB",
+        run_id=102,
+        mq_producer=MagicMock(),
+        host_id="host-init",
+        nfs_root="/tmp/nfs",
+        script_registry=reg,
+        network_session={"session_id": 88, "generation": 5, "source": "job", "resource_type": "usb_net"},
+    )
+    ctx = StepContext(
+        adb=MagicMock(adb_path="adb"),
+        serial="SER-JOB",
+        params={"mode": "disarm"},
+        run_id=102,
+        step_id=1,
+        logger=MagicMock(),
+        log_dir=str(tmp_path),
+        adb_path="adb",
+        nfs_root="/tmp/nfs",
+        phase="init",
+    )
+
+    # 1) _return_check=True -> STP_NETWORK_SESSION MUST NOT be injected
+    engine._run_script_action(
+        ctx,
+        {"step_id": "return_check.usb_net", "action": "script:teardown_network", "version": "1.0.2", "_return_check": True},
+    )
+    assert captured_envs and "STP_NETWORK_SESSION" not in captured_envs[-1]
+
+    # 2) Regular teardown step (_return_check absent/False) -> STP_NETWORK_SESSION IS injected
+    engine._run_script_action(
+        ctx,
+        {"step_id": "teardown_network", "action": "script:teardown_network", "version": "1.0.2"},
+    )
+    assert "STP_NETWORK_SESSION" in captured_envs[-1]
+    assert json.loads(captured_envs[-1]["STP_NETWORK_SESSION"])["session_id"] == 88
+
+
+def test_pipeline_engine_execute_lifecycle_populates_and_clears_steps_for_offline_manual_usbnet(
+    monkeypatch, tmp_path, real_return_checks,
+):
+    """M5 direct coverage: PipelineEngine.execute() -> _execute_lifecycle populates _current_lifecycle_steps and cleans up."""
+    from backend.agent import device_return as dr
+    from backend.agent.pipeline_engine import StepResult
+    from backend.agent.settings import reset_agent_settings_caches
+    from backend.agent.usb_net_manager import UsbNetLedger
+
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    reset_agent_settings_caches()
+    ledger = UsbNetLedger(ledger_path)
+    ledger.register_provisioning(
+        session_id=91,
+        generation=2,
+        serial="SER-LIFECYCLE-OFF",
+        usb_devpath="1-2.3",
+        source="manual",
+    )
+    ledger.update_entry(91, status="ACTIVE", auto_heal_enabled=True)
+
+    checked_families: list[str] = []
+    monkeypatch.setattr(
+        dr,
+        "execute_registered",
+        lambda _eng, fam, _mode, **_kw: (
+            checked_families.append(fam),
+            {"result": "confirmed", "step_id": f"return_check.{fam}", "evidence": {}},
+        )[1],
+    )
+    monkeypatch.setattr(dr, "report_init_return_check", lambda *_a, **_k: None)
+
+    engine = PipelineEngine(
+        adb=MagicMock(adb_path="adb"),
+        serial="SER-LIFECYCLE-OFF",
+        run_id=103,
+        mq_producer=MagicMock(),
+        host_id="host-lc",
+        nfs_root="/tmp/nfs",
+        api_url="",
+        local_db=MagicMock(
+            get_state=lambda k: "1" if k == dr.INIT_CHECK_CAPABILITY_KEY else None,
+            get_patrol_cycle_checkpoint=lambda *_a: None,
+            delete_patrol_cycle_checkpoint=lambda *_a: None,
+        ),
+        fencing_token="1:1",
+        network_session=None,
+    )
+    monkeypatch.setattr(engine, "_resolve_action", lambda _act, _step: (lambda _ctx: StepResult(success=True)))
+    monkeypatch.setattr(engine, "_run_patrol_loop", lambda *_a, **_k: ("completed", ""))
+
+    # Case A: Offline Plan with init + patrol(object) + teardown containing no network/flash steps
+    # Must NOT pre-assign _current_lifecycle_steps; _execute_lifecycle itself must populate & clear it.
+    res = engine.execute(
+        {
+            "lifecycle": {
+                "init": [{"step_id": "work", "action": "script:noop"}],
+                "patrol": {"interval_seconds": 60, "steps": [{"step_id": "chk", "action": "script:noop"}]},
+                "teardown": [],
+                "timeout_seconds": 1,
+            },
+        },
+    )
+    assert res.success is True, res.error_message
+    assert "usb_net" not in checked_families
+    assert "power-cycle" in checked_families
+    assert engine._current_lifecycle_steps is None
+
+    # Case B: Patrol object contains a blocking script (setup_network) -> MUST NOT skip usb_net init check
+    checked_families.clear()
+    res_block = engine.execute(
+        {
+            "lifecycle": {
+                "init": [{"step_id": "work", "action": "script:noop"}],
+                "patrol": {"interval_seconds": 60, "steps": [{"step_id": "p_net", "action": "script:setup_network"}]},
+                "teardown": [],
+                "timeout_seconds": 1,
+            },
+        },
+    )
+    assert res_block.success is True, res_block.error_message
+    assert "usb_net" in checked_families
+    assert engine._current_lifecycle_steps is None
+
+
+def test_job_runner_terminal_usbnet_ledger_cleanup_preserves_manual_and_checks_job_generation(
+    monkeypatch, tmp_path,
+):
+    """M6 direct coverage: run_task_wrapper terminal cleanup never removes manual entries and validates job generation."""
+    import threading
+
+    from backend.agent import job_runner as jr
+    from backend.agent.settings import reset_agent_settings_caches
+    from backend.agent.usb_net_manager import UsbNetLedger
+
+    ledger_path = tmp_path / "usbnet-sessions.json"
+    monkeypatch.setenv("STP_USB_NET_LEDGER_PATH", str(ledger_path))
+    reset_agent_settings_caches()
+    ledger = UsbNetLedger(ledger_path)
+
+    # Seed: (1a) ACTIVE manual session 501; (1b) RELEASING manual session 504 @ gen=3;
+    # (2) RELEASING job session 502 @ gen=7; (3) RELEASING job session 503 @ gen=9
+    ledger.register_provisioning(
+        session_id=501, generation=3, serial="SER-JR", usb_devpath="1-1.1", source="manual",
+    )
+    ledger.update_entry(501, status="ACTIVE", auto_heal_enabled=True)
+    ledger.register_provisioning(
+        session_id=504, generation=3, serial="SER-JR", usb_devpath="1-1.1", source="manual",
+    )
+    ledger.update_entry(504, status="RELEASING", auto_heal_enabled=False, local_teardown_confirmed=True)
+    ledger.register_provisioning(
+        session_id=502, generation=7, serial="SER-JR", usb_devpath="1-1.1", source="job",
+    )
+    ledger.update_entry(502, status="RELEASING", auto_heal_enabled=False, local_teardown_confirmed=True)
+    ledger.register_provisioning(
+        session_id=503, generation=9, serial="SER-JR", usb_devpath="1-1.1", source="job",
+    )
+    ledger.update_entry(503, status="RELEASING", auto_heal_enabled=False, local_teardown_confirmed=True)
+
+    exec_calls: list[int] = []
+    monkeypatch.setattr(jr, "job_wants_watcher", lambda *_a, **_k: False)
+    monkeypatch.setattr(jr, "update_job", lambda *_a, **_k: None)
+    monkeypatch.setattr(jr, "complete_job", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        jr,
+        "execute_pipeline_run",
+        lambda _pdef, jid, *_a, **_k: (
+            exec_calls.append(jid),
+            {
+                "status": "FINISHED",
+                "exit_code": 0,
+                "disarm_results": {"usb_net": {"result": "confirmed"}},
+            },
+        )[1],
+    )
+
+    def _run_with_net_sess(job_id: int, net_sess: dict):
+        state = jr.JobRunnerState(
+            active_jobs_lock=threading.Lock(),
+            active_job_ids={job_id},
+            active_device_ids={11},
+            active_job_tokens={job_id: f"11:{job_id}"},
+            running_worker_tokens={},
+            watcher_globally_enabled=False,
+            watcher_plan_default=False,
+            lock_register=lambda *_a, **_k: None,
+            lock_deregister=lambda *_a, **_k: None,
+            device_id_register=lambda *_a, **_k: None,
+            device_id_deregister=lambda *_a, **_k: None,
+        )
+        run = {
+            "id": job_id,
+            "device_id": 11,
+            "device_serial": "SER-JR",
+            "fencing_token": f"11:{job_id}",
+            "pipeline_def": {
+                "lifecycle": {
+                    "init": [{"step_id": "work", "action": "script:noop", "version": "1.0.0"}],
+                    "teardown": [],
+                },
+            },
+            "network_session": net_sess,
+        }
+        jr.run_task_wrapper(run, MagicMock(), "http://cp.invalid", "host-jr", state)
+
+    # Case 1a/1b: source="manual" MUST NEVER be removed even if disarm_results["usb_net"] == confirmed
+    # (including RELEASING manual session matching generation, which only manual-release ACK may settle)
+    _run_with_net_sess(901, {"session_id": 501, "source": "manual", "resource_type": "usb_net"})
+    assert ledger.get_entry(501) is not None and ledger.get_entry(501)["status"] == "ACTIVE"
+    _run_with_net_sess(904, {"session_id": 504, "generation": 3, "source": "manual", "resource_type": "usb_net"})
+    assert ledger.get_entry(504) is not None and ledger.get_entry(504)["status"] == "RELEASING"
+
+    # Case 2: source="job" with STALE generation (gen=6 != ledger gen=7) MUST NOT remove session 502
+    _run_with_net_sess(902, {"session_id": 502, "generation": 6, "source": "job", "resource_type": "usb_net"})
+    assert ledger.get_entry(502) is not None and ledger.get_entry(502)["generation"] == 7
+
+    # Case 3: source="job" with MATCHING generation (gen=9 == ledger gen=9) MUST settle & remove session 503
+    _run_with_net_sess(903, {"session_id": 503, "generation": 9, "source": "job", "resource_type": "usb_net"})
+    assert ledger.get_entry(503) is None
+    assert exec_calls == [901, 904, 902, 903]

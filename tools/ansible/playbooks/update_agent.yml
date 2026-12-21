@@ -1153,6 +1153,34 @@
             - agent_configure_usbnet | default(false) | bool
           tags: ["usbnet"]
 
+        - name: Read-only residual check before usb_net configuration change (ADR-0071 §4.2)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.shell: |
+            python3 - --mode precheck \
+              --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+              <<'STP_USBNET_PROBE_EOF'
+            {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+            STP_USBNET_PROBE_EOF
+          register: agent_usbnet_precheck_update
+          changed_when: false
+          when: agent_configure_usbnet | default(false) | bool
+
+        - name: Tear down idle managed usb_net facilities before disable or profile change (ADR-0071 §3.6)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.shell: |
+            python3 - --mode teardown-if-needed \
+              --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+              --target-enabled "{{ 'true' if (agent_usbnet_enabled | default(false) | bool) else 'false' }}" \
+              --desired-config-b64 "{{ ({'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])), 'egress_profiles': (agent_usbnet_egress_profiles | default(agent_usbnet_default_egress_profiles))} | to_json | b64encode) }}" \
+              <<'STP_USBNET_PROBE_EOF'
+            {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+            STP_USBNET_PROBE_EOF
+          register: agent_usbnet_teardown_update
+          changed_when: "'TEARDOWN_DONE:' in (agent_usbnet_teardown_update.stdout | default(''))"
+          when: agent_configure_usbnet | default(false) | bool
+
         - name: Deploy root-owned /etc/stp-usbnet.conf template — default disabled (#4212)
           become: true
           tags: ["usbnet"]
@@ -1171,19 +1199,11 @@
                   'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
                   'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
                   'egress_profiles': (
-                    agent_usbnet_egress_profiles | default({
-                      'direct': {
-                        'bridge': 'br-stpusb-dir',
-                        'subnet_cidr': '10.200.0.0/22',
-                        'upstream_dns': ['223.5.5.5', '114.114.114.114'],
-                        'uplink_iface': none,
-                        'local_dns_forward': false,
-                        'vpn_gateway_ips': [],
-                      },
-                    })
+                    agent_usbnet_egress_profiles | default(agent_usbnet_default_egress_profiles)
                   ),
                 } | to_nice_json
               }}
+          register: agent_usbnet_conf_update
           when: agent_configure_usbnet | default(false) | bool
 
         - name: Check if NetworkManager conf.d directory exists (#4212)
@@ -1252,7 +1272,25 @@
           ansible.builtin.command: /usr/local/sbin/stp-agent-priv restart
           when:
             - agent_configure_usbnet | default(false) | bool
-            - agent_usbnet_env_update.changed | default(false)
+            - >-
+              (agent_usbnet_env_update.changed | default(false))
+              or (agent_usbnet_conf_update.changed | default(false))
+              or (agent_usbnet_teardown_update.changed | default(false))
+
+        - name: Verify zero managed usb_net facility residue after disable (ADR-0071 §3.6)
+          become: true
+          tags: ["usbnet"]
+          ansible.builtin.shell: |
+            python3 - --mode verify-disabled \
+              --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+              <<'STP_USBNET_PROBE_EOF'
+            {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+            STP_USBNET_PROBE_EOF
+          register: agent_usbnet_verify_disabled_update
+          changed_when: false
+          when:
+            - agent_configure_usbnet | default(false) | bool
+            - not (agent_usbnet_enabled | default(false) | bool)
 
       always:
         - name: Stop control-plane upgrade gate keepalive flag

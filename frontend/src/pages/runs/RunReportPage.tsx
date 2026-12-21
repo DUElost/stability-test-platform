@@ -2,7 +2,11 @@ import { useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api, type RunRiskSummary } from '@/utils/api';
-import { jobReportKeys } from '@/utils/api/queryKeys';
+import { jobReportKeys, planRunKeys } from '@/utils/api/queryKeys';
+import {
+  getSpecialtyViewConfig,
+  resolvePlanRunSpecialtyKey,
+} from '@/components/plan-run/specialty-views';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { Button } from '@/components/ui/button';
 import { PageContainer, PageHeader } from '@/components/layout';
@@ -54,6 +58,18 @@ export default function RunReportPage() {
     enabled,
     retry: false,
   });
+
+  const planRunQ = useQuery({
+    queryKey: planRunKeys.detail(planRunId ?? 0),
+    queryFn: () => api.planRuns.get(planRunId as number),
+    enabled: enabled && planRunId != null && planRunId > 0,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const SpecialtyDrawerSlot = getSpecialtyViewConfig(
+    resolvePlanRunSpecialtyKey(planRunQ.data),
+  ).DrawerSlot;
 
   const jiraQ = useQuery({
     queryKey: jobReportKeys.jiraDraft(jobId),
@@ -267,6 +283,10 @@ export default function RunReportPage() {
           </div>
         </div>
       </div>
+
+      {SpecialtyDrawerSlot && planRunId != null && (
+        <SpecialtyDrawerSlot runId={planRunId} jobId={report.run.id} />
+      )}
 
       <div className="rounded-lg border p-4 space-y-3">
         <h3 className="text-sm font-medium text-muted-foreground">

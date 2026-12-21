@@ -259,14 +259,16 @@ def _drain_timeout_finishing_hint(
     }
 
 
-_UNRELEASED_NETWORK_SESSION_STATUSES = (
+UNRELEASED_NETWORK_SESSION_STATUSES = (
     "RESERVED",
     "PROVISIONING",
     "ACTIVE",
     "RELEASING",
     "RELEASE_FAILED",
 )
-_MANUAL_BLOCKING_SESSION_SOURCES = ("manual", "device")
+MANUAL_BLOCKING_SESSION_SOURCES = ("manual", "device")
+_UNRELEASED_NETWORK_SESSION_STATUSES = UNRELEASED_NETWORK_SESSION_STATUSES
+_MANUAL_BLOCKING_SESSION_SOURCES = MANUAL_BLOCKING_SESSION_SOURCES
 
 
 def active_manual_network_sessions_for_host(
@@ -279,6 +281,33 @@ def active_manual_network_sessions_for_host(
         .filter(
             DeviceNetworkSession.host_id == host_id,
             DeviceNetworkSession.source.in_(_MANUAL_BLOCKING_SESSION_SOURCES),
+            DeviceNetworkSession.status.in_(_UNRELEASED_NETWORK_SESSION_STATUSES),
+        )
+        .order_by(DeviceNetworkSession.id)
+        .all()
+    )
+    return [
+        {
+            "id": sess.id,
+            "device_id": sess.device_id,
+            "resource_type": sess.resource_type,
+            "source": sess.source,
+            "status": sess.status,
+            "egress": sess.egress,
+        }
+        for sess in rows
+    ]
+
+
+def active_unreleased_network_sessions_for_host(
+    db: Session,
+    host_id: str,
+) -> list[dict[str, Any]]:
+    """查询主机上全部未释放的受管供网会话（含任务源残留 RELEASING/RELEASE_FAILED，ADR-0071 v1.1 §4.2）。"""
+    rows = (
+        db.query(DeviceNetworkSession)
+        .filter(
+            DeviceNetworkSession.host_id == host_id,
             DeviceNetworkSession.status.in_(_UNRELEASED_NETWORK_SESSION_STATUSES),
         )
         .order_by(DeviceNetworkSession.id)
@@ -745,6 +774,12 @@ def begin_host_upgrade(
                         "suggested_retry_window_seconds"
                     ),
                 )
+
+        # 活跃 Job 已确认归零（或已排空）后，再复核控制面全源未释放供网会话（含 source="job"
+        # 尚未收口的 ACTIVE/RELEASING/RELEASE_FAILED 会话），禁止在控制面未结清时改写主机配置或停桥。
+        unreleased_sessions = active_unreleased_network_sessions_for_host(db, host_id)
+        if unreleased_sessions:
+            raise HostHasActiveManualNetworkSessionError(unreleased_sessions)
 
         expires_at = host.maintenance_until
         logger.info(

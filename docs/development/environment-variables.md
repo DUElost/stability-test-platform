@@ -1,6 +1,6 @@
 # 环境变量参考
 
-> **最后更新**：2026-11-02
+> **最后更新**：2026-12-21
 > **运维模板权威源**：`backend/.env.example`、`backend/agent/.env.example`、根目录 `.env.server.example`。  
 > **代码侧完整读取清单**：见文末[附录](#附录运行时读取清单自动生成勿手改)（自动生成；漂移门禁比的是**语义列**——变量 / 默认 / 示例登记 / 类别，**不含「首个读取点」那一列的行号**，#737 / #2999）。  
 > 本文其余章节只整理**常用/易踩坑**变量；模板未列的内部/开发变量以附录为准。
@@ -29,6 +29,9 @@
 | `STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX` | 表单 `Path` 厂商机挂载前缀（默认 `/home/jxtinno/sonic_tinno`；映射回本机导出根做可达校验） |
 | `STP_JIRA_HANDOFF_DEC_EXTRACT_MAX_CONCURRENT` | 过渡期代表 `.DEC` 补解全局并发硬上限（默认 `1`，Settings 层 `le=1`；#4174 §5.3） |
 | `STP_JIRA_HANDOFF_DEC_EXTRACT_LOCK_DIR` | 跨进程 `flock` 锁目录（默认 `/tmp/stp-jira-handoff-dec-extract`） |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR` | 过渡期代表 `.DEC` 补解隔离临时根目录（默认空即系统临时目录；生产建议指向与根盘/PG 隔离的独立数据盘，如 `/mnt/stp-aee/tmp-handoff-dec`） |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_NICE` | 过渡期补解子进程 CPU `nice` 值（默认 `15`，范围 `0–19`，`0` 关闭；与 `ionice -c 3` 联用，补齐 NVMe `[none]` 调度器下 `ionice` 无效缺口） |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB` | 补解前工作目录最低剩余空间门槛（默认 `512` MiB，`0` 关闭；不足时 fail-closed 返回 507） |
 | `JWT_SECRET_KEY` | JWT 签名；生产必改 |
 | `AGENT_SECRET` | Agent HTTP/SocketIO 共用密钥；与 Agent 侧一致 |
 | `ENV` | `development` / `internal` / `production`。内网 HTTP 正式环境用 `internal`；HTTPS 才用 `production` |
@@ -43,8 +46,8 @@
 | `STP_HEARTBEAT_INTERVAL_BASE` / `_MIN` / `_MAX` | 控制面建议 Agent 心跳周期（随在线设备数缓增）。**同一批键名在两个进程里是两套默认值，必须分别读**：控制面 `backend/services/agent_host_heartbeat.py` 的模块级 `HEARTBEAT_INTERVAL_BASE/_MIN/_MAX` 用 `20 / 15 / 60` 算建议值（缓增后钳进该区间）；Agent 侧 `backend/agent/settings.py` 的 `stp_heartbeat_interval_min/_max` 另用 `10 / 120` 钳住**收到的**建议值。`backend/.env.example` 示例登记的是控制面那一组 |
 | `STP_LOG_RATE_LIMIT_BASE` / `_MIN` | 控制面建议每 host `step_log` 行速率（随设备数收紧；ADR-0026 P2-2） |
 | `STP_DASHBOARD_SUMMARY_PUSH_INTERVAL_SECONDS` | Dashboard 摘要 WS 合流推送间隔（默认 `1.0`；#2324） |
-| `STP_UI_RATE_LIMIT_REQUESTS` | UI HTTP 限流桶（默认 `300` /60s；#2324） |
-| `STP_AGENT_RATE_LIMIT_REQUESTS` | Agent HTTP 限流桶（`/api/v1/agent/`，默认 `2000` /60s；#2324） |
+| `STP_UI_RATE_LIMIT_REQUESTS` | UI HTTP 限流桶（默认 `3000` /60s，`<= 0` 关闭；#2324 兜底保险丝） |
+| `STP_AGENT_RATE_LIMIT_REQUESTS` | Agent HTTP 限流桶（`/api/v1/agent/`，默认 `2000` /60s，`<= 0` 关闭；#2324） |
 | `STP_COUNTER_RECONCILE_INTERVAL_SECONDS` | O(1) 计数器对账 sweep 周期（默认 300） |
 | `STP_LOG_LEVEL` | `backend.**` 应用日志级别（默认 `INFO`）；uvicorn 访问/错误日志不受此键影响 |
 | `STP_ACCESS_LOG_FULL` | `1`=access log 逐条全记（排查「请求到底到没到」用）；默认关闭=只丢 7 条 agent 内部轮询路径的 **2xx**，非 2xx 恒保留（#3020）。聚合视图见 `stability_api_requests_total` |
@@ -58,8 +61,8 @@
 | `STP_CONTROL_PLANE_STORAGE_ROOT` | **控制面根（可选，控制面 + Agent）**：分发内容、`mtbf/` 与 `jobs/`；空或未设置时回落到 `STP_AEE_NFS_ROOT`。hot-update 按 fleet 同值下发，并验证路径存在 |
 | `STP_LEGACY_LOG_STORAGE_ROOT` | **只读旧日志根（可选，仅控制面下载使用）**：下载路径校验兼容旧 run；空或未设置时不增加候选，下载仍使用当前日志根。写入、上传目标与 retention 不使用此键 |
 | ~~`STP_AEE_CIFS_ROOT` / `STP_WATCHER_NFS_BASE_DIR`~~ | 已删除（#289）：唯一主键是 `STP_AEE_NFS_ROOT`，未设即视为未配置（调用方按契约报错/503） |
-| `STP_FILE_SERVER_ADDRESS` | 共享存储健康页**左栏控制面**展示 IP（现 8.202）。**不是** CIFS 根 / UNC |
-| `STP_AEE_SHARE_ADDRESS` | 健康页**右栏中心存储机**展示 IP。未设 = 与控制面同源（过渡期同机）；迁离 8.202 后必设（#205） |
+| `STP_FILE_SERVER_ADDRESS` | 共享存储健康页**左栏控制面**展示 IP（现 15.200）。**不是** CIFS 根 / UNC |
+| `STP_AEE_SHARE_ADDRESS` | 健康页**右栏中心存储机**展示 IP。未设 = 与控制面同源（过渡期同机）；分源后必设（#205；现网 15.4） |
 | `STP_CONTROL_PLANE_NODE_JOB` | 左栏控制面 node exporter 的 Prometheus job（默认 `file-server`；旧名 `STP_FILE_SERVER_NODE_JOB` 已删除，#289） |
 | `STP_STORAGE_NODE_JOB` | 右栏中心存储机 node exporter 的 Prometheus job。同源未设时复用控制面 job；分源后：已配则刮该 job，未配则降级为「外部共享存储未接入采集器」（不误报 `STORAGE_METRICS_UNAVAILABLE`） |
 | `STP_SHARED_LOG_CAPACITY_WARNING_AVAIL_GIB` | 共享日志根容量 **warning** 绝对可用阈值（GiB）。未设且盘 `<2 TiB` 时回退 `used_pct≥80`；盘 `≥2 TiB` 时自动 800（对齐 G0-c / #3860） |
@@ -81,10 +84,10 @@
 | `STP_FLASH_TOOL_V6_DIR` | **引擎按步注入（Agent 步骤子进程）**：SP Flash Tool **V6** 包根（入口 `SPFlashToolV6`）。`flash_firmware@1.3.19` / `flash_preflight@1.0.7` 声明 `flashtool_v6@1.2444.00.100` 后由引擎整包核验注入，语义与 `STP_FLASH_TOOL_DIR` 同（fail-closed，不回退主机值；ADR-0051 v1.7 D7）。535 / MLD_NX2 等 V6 代际机型用这一代工具；V5 机型不读这个键。**包未发布时声明它的脚本版本整步 exit 2**——发布顺序见 [刷机 Runbook §7](../operations/honor-flash-runbook.md)。运维不配置 |
 | `STP_TOOLS_CACHE_ROOT` | **可选（Agent）**：本机解包缓存根覆盖；缺省派生自 `{AGENT_INSTALL_DIR}/tools_cache` |
 | `STP_JIRA_BASE_URL` / `STP_JIRA_TOKEN` | **可选**：JIRA REST 基址与 Bearer token（#710）。配置后 dedup 提单前对 `jira_project_key` 做一次存在性探测（`GET /rest/api/2/project/{key}`），404 记 WARNING 不阻断；未配置则跳过探测（保持 best-effort） |
-| `STP_AGENT_UNISOC_LOG_SCAN_PYTHON` / `_SCRIPT` | **仅控制面**：展锐采集工具（`Monkey-Log-Scan-GT-SPRD`）路径的源键，hot-update 写成 `STP_UNISOC_LOG_SCAN_*`（ADR-0032） |
-| `STP_AGENT_UNISOC_SCAN_RESULT_PYTHON` / `_SCRIPT` | **仅控制面**：展锐汇总去重工具（`Scan-Result-GT`）路径的源键，hot-update 写成 `STP_UNISOC_SCAN_RESULT_*`（ADR-0032） |
-| `STP_UNISOC_LOG_SCAN_PYTHON` / `_SCRIPT` | **仅 Agent**：展锐采集工具路径；属 `AGENT_PATH_ENV_KEYS`（推送后校验路径存在）。与下两行四键齐备才启用，缺任一 = 静默 no-op |
-| `STP_UNISOC_SCAN_RESULT_PYTHON` / `_SCRIPT` | **仅 Agent**：展锐汇总去重工具路径；同上属路径校验集 |
+| `STP_UNISOC_LOG_SCAN_PACKAGE_REF` | **仅 Agent**：展锐采集工具（`Monkey-Log-Scan-GT-SPRD`）包引用 `"<name>/<version>"`（ADR-0051 Phase 4a/4b），唯一配置通道；由控制面 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` 经 hot-update 写入，包未配置或核验失败即静默 no-op |
+| `STP_UNISOC_SCAN_RESULT_PACKAGE_REF` | **仅 Agent**：展锐汇总去重工具（`Scan-Result-GT`）包引用 `"<name>/<version>"`（ADR-0051 Phase 4a/4b），同上唯一配置通道 |
+| `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` | **仅控制面**：展锐采集工具包引用的源键，hot-update 写成 `STP_UNISOC_LOG_SCAN_PACKAGE_REF`（空值不推） |
+| `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` | **仅控制面**：展锐汇总去重工具包引用的源键，hot-update 写成 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF`（空值不推） |
 | `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | **仅 Agent**：展锐采集轮询间隔秒（默认 `60`）；host 级手工键，**不进** fleet 同步列表 |
 | `STP_SCAN_POLL_MAX_WAIT` | 控制面 `scan_task` 主轮询预算秒数（默认 `300`；#732） |
 | `STP_SCAN_ROUND_SHADOW_ENABLED` | B8 G2 影子扫描开关，默认 `0`（关闭）；开启后 Agent 每个扫描周期额外扫描一次，报表仅用于影子轮次与覆盖事实，不进入现行上传、merge 或 extract。由 Owner 决定开启时间 |
@@ -93,6 +96,12 @@
 | `STP_SCAN_ROUND_MERGE_MAX_ATTEMPTS` | 影子轮 merge 总尝试上限，默认 `3`，必须大于等于 1；失败后至少等待一个报表等待期，耗尽后进入 `FAILED_FINAL`，仅人工重置可恢复 |
 | `STP_DEDUP_FIRST_ENABLED` | B8 阶段二「先去重」入场开关（ADR-0062 D3 第 1 条 / D13 第 5 条），默认 `0`（关闭）。关闭只阻止**之后**的分区进入先去重，已固化 `DEDUP_FIRST` 的分区继续按既有模式处理回执、读取、下载与回收；必须与 `STP_SCAN_ROUND_SHADOW_ENABLED=1` 同开，否则 Settings 校验直接报错。开启时间由 Owner 按 #3800 §5 决定 |
 | `STP_DEDUP_FIRST_PLAN_RUN_IDS` | Owner 显式批准的**实际 PlanRun id** 白名单，逗号或空白分隔（例 `1257,1261`），默认空=没有任何 run 获批。作用域不按 Plan 扩展：同一 Plan 的兄弟 run 各自判定。非数字或越界取值在校验时即报错，避免试点 run 被静默漏掉 |
+| `STP_DEDUP_FIRST_MTK_ALL_RUNS` | B8 阶段二 MTK 全量放量开关（ADR-0062 §9.2 阶段 B），默认 `0`（关闭）。开启后，所有实际 `plan_run_id >= STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` 的 MTK 分区均进入 `DEDUP_FIRST` 准入候选（仍与白名单取并集，且维持全主机 `scan_round_v1` 能力校验与旧链副作用拦截）；必须同时开启 `STP_DEDUP_FIRST_ENABLED=1` 并设置正整数 `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID`，否则启动校验直接报错 |
+| `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` | MTK 全量放量切量水位下界（默认 `0`），仅当 `STP_DEDUP_FIRST_MTK_ALL_RUNS=1` 时生效且必须为正整数。小于该 ID 的存量/在途无记录分区绝不因全量开关被改写（遵守 ADR-0062 D13 第 2 条）；切量时设为当前生产库最大 `plan_run.id + 1` |
+| `STP_DEDUP_FIRST_UNISOC_ENABLED` | B21 阶段 C 展锐（UNISOC）「先去重」入场开关（ADR-0062 v2.2 §9.2 阶段 C），默认 `0`（关闭），与 MTK 开关组正交隔离。必须与 `STP_SCAN_ROUND_SHADOW_ENABLED=1` 同开，否则 Settings 校验报错 |
+| `STP_DEDUP_FIRST_UNISOC_PLAN_RUN_IDS` | Owner 显式批准的展锐**实际 PlanRun id** 白名单，逗号或空白分隔，默认空=无 run 获批；作用域不按 Plan 扩展，非法取值在校验期报错 |
+| `STP_DEDUP_FIRST_UNISOC_ALL_RUNS` | B21 阶段 C 展锐全量放量开关，默认 `0`（关闭）。开启后，所有实际 `plan_run_id >= STP_DEDUP_FIRST_UNISOC_MIN_PLAN_RUN_ID` 的展锐分区进入 `DEDUP_FIRST` 候选（与白名单取并集，维持 `unisoc_dedup_first_v1` 全主机能力校验与旧链副作用拦截）；必须同配 `STP_DEDUP_FIRST_UNISOC_ENABLED=1` 与正整数水位下界 |
+| `STP_DEDUP_FIRST_UNISOC_MIN_PLAN_RUN_ID` | 展锐全量放量切量水位下界（默认 `0`），仅当 `STP_DEDUP_FIRST_UNISOC_ALL_RUNS=1` 时生效且必须为正整数，硬隔离切量前历史/在途展锐分区 |
 | `STP_SCAN_POLL_PER_HOST_SECONDS` | 叠加预算：`MAX_WAIT + n_triggered * PER_HOST`（默认 `0`） |
 | `STP_SCAN_POLL_INTERVAL` | 轮询间隔秒（默认 `10`） |
 | `STP_SCAN_POLL_GRACE_SECONDS` | 高进度宽限秒数（默认 `120`；就绪率≥ratio 且缺口≤max_missing 时一次） |
@@ -238,6 +247,14 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `BACKPRESSURE_RELEASE_THRESHOLD` | 已移除（同 `BACKPRESSURE_LAG_THRESHOLD`） | 无 | 同上——迟滞释放对（lag/release）随 Redis 背压一起消失，不再存在「恢复阈值」 |
 | `BACKPRESSURE_LOG_RATE_LIMIT` | 已移除（同上） | 无 | 日志速率上限不再取静态 env：`suggested_log_rate_limit()` 按在线 host 数派生，真实旋钮是 `STP_LOG_RATE_LIMIT_BASE` / `STP_LOG_RATE_LIMIT_MIN` |
 | `ENABLE_CRON_SCHEDULER` | 已移除（**全仓零读取点**，#2999 登记；此前只留在 ADR-0002 正文与 `docs/archive/**` 里，既无账也无门禁） | 无 | cron 派发常驻无开关：`backend/scheduler/app_scheduler.py::register_schedules` 无条件 `_add(..., id="cron_check")`，真实旋钮是 `CRON_POLL_INTERVAL`；`backend/scheduler/cron_scheduler.py::check_and_fire_schedules` 由该 interval 驱动。ADR-0002 正文已按 `USE_SESSION_WATCHDOG` 的同形写法加行内标注 |
+| `STP_UNISOC_LOG_SCAN_PYTHON` | 已移除（ADR-0051 Phase 4b，ADR-0042 D3 v1.3 豁免；`.env*.example` 同步清除） | 无 | `UnisocScanRunner.configure` 统一经 `STP_UNISOC_LOG_SCAN_PACKAGE_REF` + `tools_cache` 解析包内入口（`python=null` 使用 Agent 自身解释器），不再读 env 路径回退 |
+| `STP_UNISOC_LOG_SCAN_SCRIPT` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | 同上——脚本路径由 `Monkey-Log-Scan-GT-SPRD` 包 manifest 给出 |
+| `STP_UNISOC_SCAN_RESULT_PYTHON` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | `UnisocScanRunner.configure` 统一经 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF` + `tools_cache` 解析包内入口（`python=null` 使用 Agent 自身解释器） |
+| `STP_UNISOC_SCAN_RESULT_SCRIPT` | 已移除（同 `STP_UNISOC_LOG_SCAN_PYTHON`） | 无 | 同上——脚本路径由 `Scan-Result-GT` 包 manifest 给出 |
+| `STP_AGENT_UNISOC_LOG_SCAN_PYTHON` | 已移除（ADR-0051 Phase 4b；`agent_env_sync` 与 `backend/.env.example` 同步清除） | 无 | 源键改用 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_LOG_SCAN_SCRIPT` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_SCAN_RESULT_PYTHON` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` |
+| `STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT` | 已移除（同 `STP_AGENT_UNISOC_LOG_SCAN_PYTHON`） | 无 | 源键改用 `STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF` |
 
 ---
 
@@ -255,7 +272,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 
 <!-- env-inventory:begin（generated：python tools/dev/env_inventory.py --write） -->
 
-共 **353** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**306** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
+共 **371** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**324** 个已在 `.env*.example` 登记，**47** 个声明为内部（理由见下节）。
 示例文件是**运维模板**（承载需要运维/机型调整的子集）；本表是**代码侧完整清单**。
 门禁：每个读取名必须「登记进示例」或「内部声明」二选一，二者之外即红。
 
@@ -263,7 +280,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 |---|---|---|---|---|
 | `ABORT_REAPER_GRACE_SECONDS` | `60` | ✅ | 运行时 | `backend/core/job_timeout_config.py:93` |
 | `ADB_PATH` | `adb` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:1170` |
-| `ADMISSION_REQUEUE_BACKOFF_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/scheduler.py:124` |
+| `ADMISSION_REQUEUE_BACKOFF_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/scheduler.py:136` |
 | `AGENT_INSTALL_DIR` | `-` | ✅ | 运行时 | `backend/agent/config.py:21` |
 | `AGENT_LEASE_EXTEND_BATCH_CHUNK` | `100` | ✅ | 运行时 | `backend/agent/settings.py:172` |
 | `AGENT_LEASE_EXTEND_BATCH_MAX` | `200` | ✅ | 运行时 | `backend/services/agent_lease_extend.py:39` |
@@ -271,17 +288,17 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `AGENT_LOCK_RENEWAL_INTERVAL` | `60` | ✅ | 运行时 | `backend/agent/settings.py:170` |
 | `AGENT_POST_RETRIES` | `3` | ✅ | 运行时 | `backend/agent/api_client.py:43` |
 | `AGENT_POST_RETRY_BASE_DELAY` | `1` | ✅ | 运行时 | `backend/agent/api_client.py:47` |
-| `AGENT_SECRET` | `` | ✅ | 运行时 | `backend/agent/aee/scan_scope.py:187` |
+| `AGENT_SECRET` | `` | ✅ | 运行时 | `backend/agent/aee/scan_scope.py:241` |
 | `AGENT_TERMINAL_ABORT_JITTER_SECONDS` | `5` | ✅ | 运行时 | `backend/agent/api_client.py:71` |
 | `AGENT_TERMINAL_UPLOAD_CONCURRENCY` | `2` | ✅ | 运行时 | `backend/agent/api_client.py:65` |
 | `AIMONKEY_RESOURCE_DIR` | `` | ✅ | 运行时 | `backend/agent/aimonkey_paths.py:23` |
-| `API_URL` | `http://127.0.0.1:8000` | ✅ | 运行时 | `backend/agent/aee/scan_scope.py:187` |
-| `ARTIFACT_RETENTION_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:106` |
-| `AUDIT_LOG_BUSINESS_RETENTION_DAYS` | `90` | ✅ | 运行时 | `backend/core/settings/scheduler.py:166` |
-| `AUDIT_LOG_RETENTION_BATCH_SIZE` | `5000` | ✅ | 运行时 | `backend/core/settings/scheduler.py:169` |
-| `AUDIT_LOG_RETENTION_INTERVAL_SECONDS` | `3600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:171` |
-| `AUDIT_LOG_SECURITY_RETENTION_DAYS` | `180` | ✅ | 运行时 | `backend/core/settings/scheduler.py:167` |
-| `AUDIT_LOG_SESSION_RETENTION_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:165` |
+| `API_URL` | `http://127.0.0.1:8000` | ✅ | 运行时 | `backend/agent/aee/scan_scope.py:241` |
+| `ARTIFACT_RETENTION_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:118` |
+| `AUDIT_LOG_BUSINESS_RETENTION_DAYS` | `90` | ✅ | 运行时 | `backend/core/settings/scheduler.py:178` |
+| `AUDIT_LOG_RETENTION_BATCH_SIZE` | `5000` | ✅ | 运行时 | `backend/core/settings/scheduler.py:181` |
+| `AUDIT_LOG_RETENTION_INTERVAL_SECONDS` | `3600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:183` |
+| `AUDIT_LOG_SECURITY_RETENTION_DAYS` | `180` | ✅ | 运行时 | `backend/core/settings/scheduler.py:179` |
+| `AUDIT_LOG_SESSION_RETENTION_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:177` |
 | `AUTH_ACCESS_COOKIE_NAME` | `stp_access_token` | ✅ | 运行时 | `backend/core/settings/security.py:44` |
 | `AUTH_COOKIE_PATH` | `/` | ✅ | 运行时 | `backend/core/settings/security.py:46` |
 | `AUTH_COOKIE_SAMESITE` | `lax` | ✅ | 运行时 | `backend/core/settings/security.py:48` |
@@ -294,17 +311,17 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `BACKGROUND_POOL_MAX_QUEUE` | `200` | ✅ | 运行时 | `backend/core/thread_pool.py:22` |
 | `BACKGROUND_POOL_SIZE` | `8` | ✅ | 运行时 | `backend/core/thread_pool.py:20` |
 | `CHAIN_RECONCILER_INTERVAL_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/scheduler.py:60` |
-| `CHAIN_RECONCILE_BATCH_SIZE` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:121` |
+| `CHAIN_RECONCILE_BATCH_SIZE` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:133` |
 | `CHAIN_TRIGGER_SETTLE_READY_GATE_ENABLED` | `True` | ✅ | 运行时 | `backend/core/settings/scheduler.py:70` |
 | `CHAIN_TRIGGER_SETTLE_SECONDS` | `180` | ✅ | 运行时 | `backend/core/settings/scheduler.py:65` |
-| `COMPAT_RERUNS_RETENTION_DAYS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:148` |
-| `COMPAT_RERUN_PURGE_BATCH_LIMIT` | `20` | ✅ | 运行时 | `backend/core/settings/scheduler.py:151` |
-| `COMPAT_RERUN_SUPPLY_MAX_BATCH_BYTES` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:155` |
-| `COMPAT_RERUN_SUPPLY_MAX_EVENTS` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:154` |
-| `COMPAT_RERUN_SUPPLY_MAX_EVENT_BYTES` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:156` |
-| `COMPAT_RERUN_SUPPLY_TIMEOUT_SECONDS` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:157` |
+| `COMPAT_RERUNS_RETENTION_DAYS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:160` |
+| `COMPAT_RERUN_PURGE_BATCH_LIMIT` | `20` | ✅ | 运行时 | `backend/core/settings/scheduler.py:163` |
+| `COMPAT_RERUN_SUPPLY_MAX_BATCH_BYTES` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:167` |
+| `COMPAT_RERUN_SUPPLY_MAX_EVENTS` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:166` |
+| `COMPAT_RERUN_SUPPLY_MAX_EVENT_BYTES` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:168` |
+| `COMPAT_RERUN_SUPPLY_TIMEOUT_SECONDS` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:169` |
 | `COORDINATOR_HEARTBEAT_INTERVAL` | `30` | ✅ | 运行时 | `backend/agent/settings.py:205` |
-| `COORDINATOR_HEARTBEAT_TIMEOUT_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:110` |
+| `COORDINATOR_HEARTBEAT_TIMEOUT_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:122` |
 | `COORDINATOR_MAX_PLAN_RUN_HOSTS` | `200` | ✅ | 运行时 | `backend/agent/settings.py:206` |
 | `CORS_ALLOW_HEADERS` | `-` | ✅ | 运行时 | `backend/core/settings/security.py:57` |
 | `CORS_ALLOW_METHODS` | `-` | ✅ | 运行时 | `backend/core/settings/security.py:56` |
@@ -312,8 +329,8 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `CRON_POLL_INTERVAL` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:56` |
 | `DATABASE_URL` | `` | ✅ | 运行时 | `backend/agent/tests/test_env_isolation.py:34` |
 | `DEVICE_LOCK_LEASE_SECONDS` | `600` | ✅ | 运行时 | `backend/services/agent_job_heartbeat.py:27` |
-| `DEVICE_OFFLINE_TIMEOUT` | `60` | ✅ | 运行时 | `backend/api/routes/heartbeat.py:152` |
-| `DEVICE_SNAPSHOT_INTERVAL` | `30` | ✅ | 运行时 | `backend/api/routes/heartbeat.py:51` |
+| `DEVICE_OFFLINE_TIMEOUT` | `60` | ✅ | 运行时 | `backend/api/routes/heartbeat.py:158` |
+| `DEVICE_SNAPSHOT_INTERVAL` | `30` | ✅ | 运行时 | `backend/api/routes/heartbeat.py:57` |
 | `DISPATCHED_TIMEOUT_SECONDS` | `120` | ✅ | 运行时 | `backend/core/job_timeout_config.py:51` |
 | `DISPATCH_SYNC_MAX_ATTEMPTS` | `1` | ✅ | 运行时 | `backend/services/precheck/__init__.py:18` |
 | `ENV` | `` | ✅ | 运行时 | `backend/core/job_timeout_config.py:31` |
@@ -321,11 +338,11 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `FINISHTEST_ENTRY` | `-` | — | 测试 | `backend/agent/tests/test_finish_sigterm_tmp_cleanup_2980.py:43` |
 | `FINISHTEST_MARKER` | `-` | — | 测试 | `backend/agent/tests/test_finish_sigterm_tmp_cleanup_2980.py:44` |
 | `FINISHTEST_TMP` | `-` | — | 测试 | `backend/agent/tests/test_finish_sigterm_tmp_cleanup_2980.py:75` |
-| `FLASH_LANE_HANDOFF_GRACE_SECONDS` | `180` | — | 运行时 | `backend/core/settings/scheduler.py:115` |
-| `HOST_HEALTH_PROBE_CONCURRENCY` | `4` | ✅ | 运行时 | `backend/core/settings/scheduler.py:100` |
-| `HOST_HEALTH_PROBE_INTERVAL_SECONDS` | `600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:99` |
-| `HOST_HEALTH_PROBE_STRIKE_NEED` | `2` | ✅ | 运行时 | `backend/core/settings/scheduler.py:102` |
-| `HOST_HEALTH_PROBE_TIMEOUT_SECONDS` | `10` | ✅ | 运行时 | `backend/core/settings/scheduler.py:101` |
+| `FLASH_LANE_HANDOFF_GRACE_SECONDS` | `180` | — | 运行时 | `backend/core/settings/scheduler.py:127` |
+| `HOST_HEALTH_PROBE_CONCURRENCY` | `4` | ✅ | 运行时 | `backend/core/settings/scheduler.py:112` |
+| `HOST_HEALTH_PROBE_INTERVAL_SECONDS` | `600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:111` |
+| `HOST_HEALTH_PROBE_STRIKE_NEED` | `2` | ✅ | 运行时 | `backend/core/settings/scheduler.py:114` |
+| `HOST_HEALTH_PROBE_TIMEOUT_SECONDS` | `10` | ✅ | 运行时 | `backend/core/settings/scheduler.py:113` |
 | `HOST_HEARTBEAT_TIMEOUT_SECONDS` | `300` | ✅ | 运行时 | `backend/core/job_timeout_config.py:102` |
 | `HOST_ID` | `` | ✅ | 运行时 | `backend/agent/host_registry.py:28` |
 | `HOST_IP` | `-` | — | 测试 | `backend/agent/tests/test_agent.py:84` |
@@ -334,17 +351,17 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `JWT_SECRET_KEY` | `` | ✅ | 运行时 | `backend/core/security.py:23` |
 | `LOG_BASE_DIR` | `data/logs` | ✅ | 运行时 | `backend/realtime/log_writer.py:19` |
 | `LOG_LEVEL` | `INFO` | ✅ | 运行时 | `backend/agent/main.py:23` |
-| `MAX_ADMISSION_REQUEUE_ATTEMPTS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:123` |
-| `MAX_PRECHECK_REENQUEUE_ATTEMPTS` | `1` | ✅ | 运行时 | `backend/core/settings/scheduler.py:122` |
+| `MAX_ADMISSION_REQUEUE_ATTEMPTS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:135` |
+| `MAX_PRECHECK_REENQUEUE_ATTEMPTS` | `1` | ✅ | 运行时 | `backend/core/settings/scheduler.py:134` |
 | `MOUNT_POINTS` | `` | ✅ | 运行时 | `backend/agent/startup_identity.py:52` |
 | `PATROL_RUNNING_HEARTBEAT_TIMEOUT_SECONDS` | `300` | ✅ | 运行时 | `backend/core/job_timeout_config.py:65` |
-| `PATROL_STALL_BATCH_LIMIT` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:107` |
+| `PATROL_STALL_BATCH_LIMIT` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:119` |
 | `PATROL_STALL_MULTIPLIER` | `3` | ✅ | 运行时 | `backend/core/job_timeout_config.py:72` |
-| `PLAN_RUN_RETENTION_BATCH_SIZE` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:139` |
-| `PLAN_RUN_RETENTION_DAYS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:127` |
+| `PLAN_RUN_RETENTION_BATCH_SIZE` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:151` |
+| `PLAN_RUN_RETENTION_DAYS` | `3` | ✅ | 运行时 | `backend/core/settings/scheduler.py:139` |
 | `POLL_INTERVAL` | `5` | ✅ | 运行时 | `backend/agent/startup_identity.py:143` |
-| `POST_COMPLETION_GRACE_SECONDS` | `120` | ✅ | 运行时 | `backend/core/settings/scheduler.py:111` |
-| `POST_COMPLETION_MAX_DEFER_SECONDS` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:112` |
+| `POST_COMPLETION_GRACE_SECONDS` | `120` | ✅ | 运行时 | `backend/core/settings/scheduler.py:123` |
+| `POST_COMPLETION_MAX_DEFER_SECONDS` | `-` | ✅ | 运行时 | `backend/core/settings/scheduler.py:124` |
 | `PRECHECK_ACTIVE_STALE_SECONDS` | `180` | ✅ | 运行时 | `backend/core/job_timeout_config.py:88` |
 | `PRECHECK_NOTIFY_DEBOUNCE_SECONDS` | `0.5` | — | 运行时 | `backend/services/precheck/notify.py:14` |
 | `PRECHECK_QUEUE_STALE_SECONDS` | `90` | ✅ | 运行时 | `backend/core/job_timeout_config.py:84` |
@@ -355,7 +372,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `RECONCILER_DRAIN_BATCH` | `20` | ✅ | 运行时 | `backend/core/settings/scheduler.py:43` |
 | `RECONCILER_DRAIN_MAX_SECONDS` | `5.0` | ✅ | 运行时 | `backend/core/settings/scheduler.py:55` |
 | `RECONCILER_INTERVAL_SECONDS` | `15` | ✅ | 运行时 | `backend/core/settings/scheduler.py:34` |
-| `RECYCLER_BATCH_SIZE` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:105` |
+| `RECYCLER_BATCH_SIZE` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:117` |
 | `REDIS_PING_TIMEOUT` | `3.0` | ✅ | 运行时 | `backend/core/task_queue.py:37` |
 | `REDIS_URL` | `redis://localhost:6379/0` | ✅ | 运行时 | `backend/core/task_queue.py:66` |
 | `RETENTION_CLEANUP_INTERVAL_SECONDS` | `3600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:57` |
@@ -370,9 +387,9 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `SAQ_CONCURRENCY` | `10` | ✅ | 运行时 | `backend/tasks/saq_worker.py:50` |
 | `SAQ_ENQUEUE_WAIT_TIMEOUT` | `5.0` | ✅ | 运行时 | `backend/core/task_queue.py:36` |
 | `SAQ_QUEUE_NAME` | `stp` | ✅ | 运行时 | `backend/core/task_queue.py:35` |
-| `SCHEDULE_DEDUP_WINDOW_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/scheduler.py:159` |
-| `SCRIPT_PRESENCE_HISTORY_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:97` |
-| `SCRIPT_PRESENCE_SWEEP_CRON` | `30 9 * * *` | ✅ | 运行时 | `backend/core/settings/scheduler.py:95` |
+| `SCHEDULE_DEDUP_WINDOW_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/scheduler.py:171` |
+| `SCRIPT_PRESENCE_HISTORY_DAYS` | `30` | ✅ | 运行时 | `backend/core/settings/scheduler.py:109` |
+| `SCRIPT_PRESENCE_SWEEP_CRON` | `30 9 * * *` | ✅ | 运行时 | `backend/core/settings/scheduler.py:107` |
 | `SESSION_WATCHDOG_INTERVAL_SECONDS` | `15` | ✅ | 运行时 | `backend/core/settings/scheduler.py:33` |
 | `SMTP_FROM` | `` | ✅ | 运行时 | `backend/services/notification_service.py:51` |
 | `SMTP_HOST` | `` | ✅ | 运行时 | `backend/services/notification_service.py:47` |
@@ -380,7 +397,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `SMTP_PORT` | `587` | ✅ | 运行时 | `backend/services/notification_service.py:48` |
 | `SMTP_USER` | `` | ✅ | 运行时 | `backend/services/notification_service.py:49` |
 | `SSH_CREDENTIALS_FERNET_KEY` | `` | ✅ | 运行时 | `backend/core/ssh_security.py:374` |
-| `STEP_TRACE_STALL_BATCH_LIMIT` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:109` |
+| `STEP_TRACE_STALL_BATCH_LIMIT` | `100` | ✅ | 运行时 | `backend/core/settings/scheduler.py:121` |
 | `STEP_TRACE_STALL_SECONDS` | `3600` | ✅ | 运行时 | `backend/core/job_timeout_config.py:79` |
 | `STP_ACCESS_LOG_FULL` | `-` | ✅ | 运行时 | `backend/core/logging_setup.py:65` |
 | `STP_ADB_AUTO_REPAIR` | `0` | ✅ | 运行时 | `backend/agent/settings.py:213` |
@@ -392,10 +409,11 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_ADMISSION_AGING_MAX_BOOST` | `5` | ✅ | 运行时 | `backend/services/admission_pump.py:72` |
 | `STP_ADMISSION_AGING_STEP_SECONDS` | `1800` | ✅ | 运行时 | `backend/services/admission_pump.py:71` |
 | `STP_ADMISSION_PUMP_BATCH` | `5` | ✅ | 运行时 | `backend/services/admission_pump.py:67` |
-| `STP_ADMISSION_PUMP_INTERVAL_SECONDS` | `5` | ✅ | 运行时 | `backend/core/settings/scheduler.py:87` |
+| `STP_ADMISSION_PUMP_INTERVAL_SECONDS` | `5` | ✅ | 运行时 | `backend/core/settings/scheduler.py:99` |
 | `STP_ADMISSION_RETRY_BACKOFF_SECONDS` | `30` | ✅ | 运行时 | `backend/services/admission_pump.py:68` |
 | `STP_AEE_LOCAL_ROOT` | `-` | ✅ | 运行时 | `backend/agent/aee/paths.py:106` |
-| `STP_AEE_MAX_CONCURRENT_PULLS` | `-` | ✅ | 运行时 | `backend/agent/aee/extraction_slot.py:27` |
+| `STP_AEE_MAX_CONCURRENT_BUGREPORTS` | `-` | ✅ | 运行时 | `backend/agent/aee/extraction_slot.py:62` |
+| `STP_AEE_MAX_CONCURRENT_PULLS` | `-` | ✅ | 运行时 | `backend/agent/aee/extraction_slot.py:54` |
 | `STP_AEE_NFS_ROOT` | `` | ✅ | 运行时 | `backend/agent/aee/paths.py:27` |
 | `STP_AEE_SHARE_ADDRESS` | `` | ✅ | 运行时 | `backend/services/file_server_monitor.py:531` |
 | `STP_AEE_SSD_FALLBACK_ROOT` | `-` | ✅ | 运行时 | `backend/agent/aee/paths.py:113` |
@@ -412,7 +430,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_AGGREGATION_DRAIN_MAX_ROUNDS` | `50` | ✅ | 运行时 | `backend/services/plan_run_finalization.py:383` |
 | `STP_ALLOW_REGISTER` | `` | ✅ | 运行时 | `backend/core/settings/security.py:51` |
 | `STP_ALLOW_UNSAFE_TEST_DATABASE_URL` | `` | — | 运行时 | `backend/core/db_url_guard.py:44` |
-| `STP_API_DOCS_ENABLED` | `-` | ✅ | 运行时 | `backend/main.py:435` |
+| `STP_API_DOCS_ENABLED` | `-` | ✅ | 运行时 | `backend/main.py:448` |
 | `STP_ARTIFACT_DIGEST_CACHE` | `` | — | 运行时 | `backend/services/artifact_digest.py:49` |
 | `STP_AUDIT_BACKEND` | `` | — | 运行时 | `backend/scripts/audit_stage_a_env.py:10` |
 | `STP_AUDIT_ENV_FILE` | `-` | — | 运行时 | `backend/scripts/audit_stage_a_env.py:11` |
@@ -423,24 +441,32 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_BARRIER_MAX_WAIT_SECONDS` | `1800` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:284` |
 | `STP_BARRIER_PROGRESS_STALE_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:248` |
 | `STP_BARRIER_TIMEOUT_SECONDS` | `600` | ✅ | 运行时 | `backend/agent/pipeline_engine.py:1758` |
+| `STP_BUGREPORT_DEVICE_DEBOUNCE_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/aee/bugreport.py:60` |
+| `STP_BUGREPORT_MAX_EVENT_AGE_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/aee/bugreport.py:47` |
 | `STP_CONSOLE_CANCEL_TTL_SECONDS` | `-` | ✅ | 运行时 | `backend/realtime/console_registry.py:433` |
 | `STP_CONSOLE_CONTROL_TICK_SECONDS` | `-` | ✅ | 运行时 | `backend/services/run_console.py:1033` |
 | `STP_CONSOLE_REGISTRY` | `` | ✅ | 运行时 | `backend/realtime/console_registry.py:72` |
 | `STP_CONSOLE_REGISTRY_TTL_SECONDS` | `-` | ✅ | 运行时 | `backend/realtime/console_registry.py:81` |
 | `STP_CONTROL_PLANE_NODE_JOB` | `` | ✅ | 运行时 | `backend/services/file_server_monitor.py:529` |
 | `STP_CONTROL_PLANE_STORAGE_ROOT` | `` | ✅ | 运行时 | `backend/agent/aee/paths.py:40` |
-| `STP_COUNTER_RECONCILE_BATCH` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:119` |
-| `STP_COUNTER_RECONCILE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:88` |
-| `STP_COUNTER_RECONCILE_LOOKBACK_HOURS` | `48` | ✅ | 运行时 | `backend/core/settings/scheduler.py:118` |
+| `STP_COUNTER_RECONCILE_BATCH` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:131` |
+| `STP_COUNTER_RECONCILE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:100` |
+| `STP_COUNTER_RECONCILE_LOOKBACK_HOURS` | `48` | ✅ | 运行时 | `backend/core/settings/scheduler.py:130` |
 | `STP_CSRF_ENABLED` | `1` | ✅ | 运行时 | `backend/api/middleware/csrf.py:37` |
 | `STP_DASHBOARD_SUMMARY_PUSH_INTERVAL_SECONDS` | `-` | ✅ | 运行时 | `backend/services/dashboard_summary_publisher.py:65` |
 | `STP_DEDUP_FIRST_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:82` |
+| `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` | `0` | ✅ | 运行时 | `backend/core/settings/scheduler.py:92` |
+| `STP_DEDUP_FIRST_MTK_ALL_RUNS` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:91` |
 | `STP_DEDUP_FIRST_PLAN_RUN_IDS` | `` | ✅ | 运行时 | `backend/core/settings/scheduler.py:86` |
-| `STP_DEDUP_LOG_ENCODING` | `utf-8` | — | 运行时 | `backend/main.py:257` |
+| `STP_DEDUP_FIRST_UNISOC_ALL_RUNS` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:97` |
+| `STP_DEDUP_FIRST_UNISOC_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:95` |
+| `STP_DEDUP_FIRST_UNISOC_MIN_PLAN_RUN_ID` | `0` | ✅ | 运行时 | `backend/core/settings/scheduler.py:98` |
+| `STP_DEDUP_FIRST_UNISOC_PLAN_RUN_IDS` | `` | ✅ | 运行时 | `backend/core/settings/scheduler.py:96` |
+| `STP_DEDUP_LOG_ENCODING` | `utf-8` | — | 运行时 | `backend/main.py:264` |
 | `STP_DEDUP_PLACE` | `SH` | — | 运行时 | `backend/services/dedup_scan.py:83` |
-| `STP_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:552` |
+| `STP_DEDUP_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:591` |
 | `STP_DEDUP_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/evidence_uploader.py:284` |
-| `STP_DEDUP_SCAN_TAG` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:567` |
+| `STP_DEDUP_SCAN_TAG` | `` | ✅ | 运行时 | `backend/agent/scan_runner.py:606` |
 | `STP_DEDUP_WORK_DIR` | `logs/dedup_uploads` | ✅ | 运行时 | `backend/api/routes/dedup.py:107` |
 | `STP_DEVICE_DISK_SAMPLE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/agent/settings.py:228` |
 | `STP_DEVICE_INFO_SAMPLE_INTERVAL_SECONDS` | `1800` | ✅ | 运行时 | `backend/agent/settings.py:236` |
@@ -463,7 +489,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_FIRMWARE_TRANSFER_PERMIT_WAIT_TIMEOUT_SECONDS` | `3600.0` | ✅ | 运行时 | `backend/agent/settings.py:326` |
 | `STP_FIRMWARE_TRANSFER_UNREACHABLE_TIMEOUT_SECONDS` | `300.0` | ✅ | 运行时 | `backend/agent/settings.py:327` |
 | `STP_FLASH_FIRMWARE_ROOT` | `-` | ✅ | 测试 | `backend/agent/tests/test_flash_firmware_v131.py:62` |
-| `STP_FLASH_LANE_CONCURRENCY` | `1` | — | 运行时 | `backend/core/settings/scheduler.py:114` |
+| `STP_FLASH_LANE_CONCURRENCY` | `1` | — | 运行时 | `backend/core/settings/scheduler.py:126` |
 | `STP_FLASH_TOOL_DIR` | `-` | — | 测试 | `backend/agent/tests/test_required_tools_d7.py:299` |
 | `STP_HDD_SPILL_CATCHUP_INTERVAL` | `30.0` | ✅ | 运行时 | `backend/agent/settings.py:128` |
 | `STP_HDD_SPILL_CRITICAL_BATCH` | `100` | ✅ | 运行时 | `backend/agent/settings.py:127` |
@@ -471,14 +497,17 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_HEARTBEAT_INTERVAL_BASE` | `20` | ✅ | 运行时 | `backend/services/agent_host_heartbeat.py:33` |
 | `STP_HEARTBEAT_INTERVAL_MAX` | `120` | ✅ | 运行时 | `backend/agent/settings.py:210` |
 | `STP_HEARTBEAT_INTERVAL_MIN` | `10` | ✅ | 运行时 | `backend/agent/settings.py:209` |
-| `STP_HOST_MAINTENANCE_TTL_SECONDS` | `` | ✅ | 运行时 | `backend/services/host_maintenance.py:51` |
+| `STP_HOST_MAINTENANCE_TTL_SECONDS` | `` | ✅ | 运行时 | `backend/services/host_maintenance.py:54` |
 | `STP_INITIAL_ADMIN_PASSWORD` | `` | — | 运行时 | `backend/scripts/bootstrap_admin.py:34` |
 | `STP_INITIAL_ADMIN_USER` | `` | — | 运行时 | `backend/scripts/bootstrap_admin.py:33` |
 | `STP_JIRA_BASE_URL` | `-` | ✅ | 运行时 | `backend/services/jira_project_key.py:36` |
-| `STP_JIRA_HANDOFF_DEC_EXTRACT_LOCK_DIR` | `/tmp/stp-jira-handoff-dec-extract` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:22` |
-| `STP_JIRA_HANDOFF_DEC_EXTRACT_MAX_CONCURRENT` | `1` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:21` |
-| `STP_JIRA_HANDOFF_EXPORT_ROOT` | `/mnt/jxtinno-sonic` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:18` |
-| `STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX` | `/home/jxtinno/sonic_tinno` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:19` |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_LOCK_DIR` | `/tmp/stp-jira-handoff-dec-extract` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:23` |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_MAX_CONCURRENT` | `1` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:22` |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB` | `512` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:32` |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_NICE` | `15` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:30` |
+| `STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR` | `-` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:28` |
+| `STP_JIRA_HANDOFF_EXPORT_ROOT` | `/mnt/jxtinno-sonic` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:19` |
+| `STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX` | `/home/jxtinno/sonic_tinno` | ✅ | 运行时 | `backend/core/settings/jira_handoff_export.py:20` |
 | `STP_JIRA_TOKEN` | `-` | ✅ | 运行时 | `backend/services/jira_project_key.py:39` |
 | `STP_JOB_WORKER_POOL_SIZE` | `50` | ✅ | 运行时 | `backend/agent/job_runtime.py:112` |
 | `STP_LEGACY_LOG_STORAGE_ROOT` | `-` | ✅ | 运行时 | `backend/core/storage_root.py:30` |
@@ -498,14 +527,14 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_NFS_ROOT` | `-` | ✅ | 测试 | `backend/agent/tests/test_pipeline_engine_script_action.py:69` |
 | `STP_NOTIFY_SAQ_RETRIES` | `-` | — | 运行时 | `backend/services/notification_service.py:99` |
 | `STP_NOTIFY_SAQ_TIMEOUT_S` | `-` | ✅ | 运行时 | `backend/services/notification_service.py:102` |
-| `STP_PACKAGES_ROOT` | `-` | ✅ | 运行时 | `backend/services/script_catalog.py:261` |
+| `STP_PACKAGES_ROOT` | `-` | ✅ | 运行时 | `backend/services/script_catalog.py:322` |
 | `STP_PHASE_BARRIER_ENABLED` | `1` | ✅ | 运行时 | `backend/agent/job_runner.py:300` |
 | `STP_PLATFORM_NAME` | `Stability Test Platform` | ✅ | 运行时 | `backend/api/routes/settings.py:19` |
 | `STP_PRECHECK_VERIFY_CONCURRENCY` | `5` | ✅ | 运行时 | `backend/services/precheck/__init__.py:16` |
 | `STP_PROMETHEUS_URL` | `-` | ✅ | 运行时 | `backend/services/file_server_monitor.py:178` |
 | `STP_RECOVERY_SYNC_INTERVAL_SECONDS` | `60` | ✅ | 运行时 | `backend/agent/recovery_runtime.py:155` |
 | `STP_RUN_CONSOLE_CANCEL_WAIT_SECONDS` | `-` | ✅ | 运行时 | `backend/services/run_console.py:310` |
-| `STP_RUN_CONSOLE_LOG_ROOT` | `logs/console` | ✅ | 运行时 | `backend/main.py:256` |
+| `STP_RUN_CONSOLE_LOG_ROOT` | `logs/console` | ✅ | 运行时 | `backend/main.py:263` |
 | `STP_RUN_CONSOLE_REPLAY_MAX_LINES` | `-` | ✅ | 运行时 | `backend/services/run_console.py:296` |
 | `STP_RUN_CONSOLE_TERMINAL_RETENTION_SECONDS` | `-` | ✅ | 运行时 | `backend/services/run_console.py:300` |
 | `STP_SCAN_ROUND_INTERVAL_SECONDS` | `21600` | ✅ | 运行时 | `backend/core/settings/scheduler.py:76` |
@@ -514,11 +543,11 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_SCAN_ROUND_SHADOW_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:75` |
 | `STP_SCHEDULER_LEADER_ELECTION` | `1` | ✅ | 运行时 | `backend/core/leader_election.py:51` |
 | `STP_SCRIPT_CATALOG_VERSION_CACHE_TTL` | `-` | ✅ | 运行时 | `backend/services/script_catalog_version.py:51` |
-| `STP_SCRIPT_RUNTIME_ROOT` | `-` | ✅ | 运行时 | `backend/api/routes/scripts.py:204` |
+| `STP_SCRIPT_RUNTIME_ROOT` | `-` | ✅ | 运行时 | `backend/api/routes/scripts.py:229` |
 | `STP_SCRIPT_SOURCE` | `-` | — | 测试 | `backend/agent/tests/test_pipeline_engine_script_action.py:385` |
-| `STP_SIGNAL_LINK_RECONCILE_BATCH` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:120` |
-| `STP_SIGNAL_LINK_RECONCILE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:89` |
-| `STP_SKIP_INFRA_CHECK` | `0` | ✅ | 运行时 | `backend/main.py:265` |
+| `STP_SIGNAL_LINK_RECONCILE_BATCH` | `200` | ✅ | 运行时 | `backend/core/settings/scheduler.py:132` |
+| `STP_SIGNAL_LINK_RECONCILE_INTERVAL_SECONDS` | `300` | ✅ | 运行时 | `backend/core/settings/scheduler.py:101` |
+| `STP_SKIP_INFRA_CHECK` | `0` | ✅ | 运行时 | `backend/main.py:272` |
 | `STP_SMOKE_HOST_ID` | `` | — | 运行时 | `backend/scripts/sprint4_real_device_verify.py:48` |
 | `STP_SMOKE_ORIGIN` | `http://localhost:5173` | — | 运行时 | `backend/scripts/audit_stage_a_env.py:88` |
 | `STP_SMTP_TIMEOUT_SECONDS` | `15` | ✅ | 运行时 | `backend/services/notification_service.py:56` |
@@ -538,14 +567,10 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_TEST_S3_ENDPOINT` | `` | — | 测试 | `backend/tests/test_artifacts_v2_api.py:303` |
 | `STP_TEST_S3_SECRET_KEY` | `stp_v2_dev_secret_key` | — | 测试 | `backend/tests/test_artifacts_v2_api.py:318` |
 | `STP_TIMEZONE` | `Asia/Shanghai` | ✅ | 运行时 | `backend/api/routes/settings.py:20` |
-| `STP_TOOL_MANIFEST` | `-` | ✅ | 运行时 | `backend/api/routes/scripts.py:199` |
+| `STP_TOOL_MANIFEST` | `-` | ✅ | 运行时 | `backend/api/routes/scripts.py:224` |
 | `STP_TRUSTED_PROXIES` | `-` | ✅ | 运行时 | `backend/core/limiter.py:57` |
-| `STP_UI_RATE_LIMIT_REQUESTS` | `300` | ✅ | 运行时 | `backend/api/middleware/limiter.py:31` |
-| `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:180` |
-| `STP_UNISOC_LOG_SCAN_PYTHON` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:70` |
-| `STP_UNISOC_LOG_SCAN_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:71` |
-| `STP_UNISOC_SCAN_RESULT_PYTHON` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:72` |
-| `STP_UNISOC_SCAN_RESULT_SCRIPT` | `` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:73` |
+| `STP_UI_RATE_LIMIT_REQUESTS` | `3000` | ✅ | 运行时 | `backend/api/middleware/limiter.py:31` |
+| `STP_UNISOC_LOG_SCAN_POLL_SECONDS` | `-` | ✅ | 运行时 | `backend/agent/unisoc_scan_runner.py:430` |
 | `STP_USBNET_GRANT_SIGNING_KEY` | `` | ✅ | 运行时 | `backend/core/settings/network_supply.py:19` |
 | `STP_USBNET_GRANT_TTL_SECONDS` | `900` | ✅ | 运行时 | `backend/core/settings/network_supply.py:20` |
 | `STP_USB_NET_ADB_RECONNECT_TIMEOUT_SECONDS` | `20` | — | 运行时 | `backend/agent/settings.py:392` |
@@ -560,7 +585,17 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_USB_NET_PROBE_TIMEOUT_SECONDS` | `5` | — | 运行时 | `backend/agent/settings.py:391` |
 | `STP_V2_ADMISSION_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:75` |
 | `STP_V2_ADMISSION_WALL_BUDGET_SECONDS` | `15.0` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:76` |
+| `STP_V2_DELIVERY_EXPORTER_TOKEN` | `` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:111` |
+| `STP_V2_DELIVERY_EXPORT_CLAIM_TTL_SECONDS` | `1800` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:114` |
+| `STP_V2_DELIVERY_EXPORT_PRESIGN_TTL_SECONDS` | `900` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:113` |
+| `STP_V2_DELIVERY_EXPORT_SUBJECT` | `stp.jobs.delivery.export` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:115` |
+| `STP_V2_DELIVERY_EXPORT_VENDOR_PREFIX` | `/home/jxtinno` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:112` |
 | `STP_V2_HOST_CAPABILITY_MAX_AGE_SECONDS` | `180` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:81` |
+| `STP_V2_LOG_FUNNEL_ACK_WAIT_SECONDS` | `60` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:104` |
+| `STP_V2_LOG_FUNNEL_BATCH_SIZE` | `16` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:103` |
+| `STP_V2_LOG_FUNNEL_CONSUMER_NAME` | `v2-cp-log-funnel` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:102` |
+| `STP_V2_LOG_FUNNEL_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:101` |
+| `STP_V2_LOG_FUNNEL_GRANT_TTL_SECONDS` | `900` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:105` |
 | `STP_V2_NATS_CONNECT_TIMEOUT_SECONDS` | `5.0` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:22` |
 | `STP_V2_NATS_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:19` |
 | `STP_V2_NATS_KV_PRESENCE_TTL_SECONDS` | `45` | ✅ | 运行时 | `backend/core/settings/v2_infra.py:23` |
@@ -597,7 +632,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_WATCHER_AEE_SUBDIR_LAYOUT` | `stp` | ✅ | 运行时 | `backend/agent/aee/paths.py:199` |
 | `STP_WATCHER_ENABLED` | `true` | ✅ | 运行时 | `backend/agent/agent_application.py:47` |
 | `STP_WATCHER_PLAN_DEFAULT` | `true` | ✅ | 运行时 | `backend/agent/agent_application.py:48` |
-| `STP_WATCHER_UNISOC_INOTIFYD` | `false` | ✅ | 运行时 | `backend/agent/job_session.py:322` |
+| `STP_WATCHER_UNISOC_INOTIFYD` | `true` | ✅ | 运行时 | `backend/agent/job_session.py:332` |
 | `STP_XHCI_AUTO_REBIND` | `0` | ✅ | 运行时 | `backend/agent/settings.py:218` |
 | `STP_XHCI_AUTO_REBIND_HOSTS` | `` | ✅ | 运行时 | `backend/agent/settings.py:219` |
 | `SUDO_GID` | `` | — | 运行时 | `backend/agent/stp_agent_priv.py:395` |

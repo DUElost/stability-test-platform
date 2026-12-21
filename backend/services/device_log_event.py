@@ -52,15 +52,26 @@ _NO_SCAN_GATE_EVENT_TYPES = frozenset({"UNIVIEW"})
 _AWAITING_UPLOAD_STATES = frozenset({"DETECTED", "LOCAL"})
 
 
-def resolve_initial_upload_state(event_type: str, requested_state: str) -> str:
-    """决定事件入库时的初始状态（#1956）。
+def resolve_initial_upload_state(
+    event_type: str,
+    requested_state: str,
+    *,
+    suppress_auto_upload: bool = False,
+) -> str:
+    """决定事件入库时的初始状态（#1956 + ADR-0062 D8.2）。
 
-    无 scan 门禁的平台（UNIVIEW）在不处于上送流程的等待态时，直接提升为
-    ``UPLOAD_PENDING``，由 Agent 的 EventUploader 上送；其余情况原样返回，
-    保持 MTK 的「scan 引用后才传」语义不变。
+    - 现行（CURRENT）分区下：无 scan 门禁的平台（UNIVIEW）直接提升为 ``UPLOAD_PENDING``，
+      由 Agent 的 EventUploader 上送；MTK（AEE 家族）保留 ``LOCAL`` 等 scan 引用后再标。
+    - ``DEDUP_FIRST`` 或获批候选分区（``suppress_auto_upload=True``，MTK 与 UNISOC 对称）：
+      既不自动提升为 ``UPLOAD_PENDING``，若上游误以 ``UPLOAD_PENDING`` 入库非溢出事件也
+      强制压回 ``LOCAL``，确保仅经离线 S4 扫描与 S8 代表发布出站。
     """
-    normalized_type = str(event_type or "").strip().upper()
     normalized_state = str(requested_state or "").strip().upper()
+    if suppress_auto_upload:
+        if normalized_state == "UPLOAD_PENDING":
+            return "LOCAL"
+        return requested_state
+    normalized_type = str(event_type or "").strip().upper()
     if (
         normalized_type in _NO_SCAN_GATE_EVENT_TYPES
         and normalized_state in _AWAITING_UPLOAD_STATES

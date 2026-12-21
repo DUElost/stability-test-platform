@@ -35,6 +35,7 @@ _INVENTORY: dict[str, set[str]] = {
     "backend/services/compat_rerun.py": {"xlrd"},
     "backend/services/jira_handoff_builder.py": {"xlrd", "xlwt"},
     "backend/services/jira_handoff_identity.py": {"xlrd"},
+    "backend/services/delivery_v2.py": {"xlwt"},
     "backend/services/scan_membership.py": {"xlrd"},
 }
 

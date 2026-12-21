@@ -310,6 +310,8 @@ class DeviceOut(ORMBaseModel):
     battery_level: Optional[int] = None
     battery_temp: Optional[int] = None
     temperature: Optional[int] = None
+    usb_current_max_ma: Optional[int] = None
+    usb_power_type: Optional[str] = None
     wifi_rssi: Optional[int] = None
     wifi_ssid: Optional[str] = None
     network_latency: Optional[float] = None
@@ -477,6 +479,8 @@ class DeviceListItemOut(ORMBaseModel):
     battery_level: Optional[int] = None
     battery_temp: Optional[int] = None
     temperature: Optional[int] = None
+    usb_current_max_ma: Optional[int] = None
+    usb_power_type: Optional[str] = None
     wifi_rssi: Optional[int] = None
     wifi_ssid: Optional[str] = None
     network_latency: Optional[float] = None

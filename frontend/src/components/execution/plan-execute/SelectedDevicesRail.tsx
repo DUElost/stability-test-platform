@@ -1,4 +1,5 @@
 import { ALERT_BOX, TEXT } from '@/design-system/tokens';
+import { isLowUsbPowerMa } from '@/components/device/usbPower';
 import { cn } from '@/lib/utils';
 import type { ReadinessDevice } from '@/utils/planExecuteReadiness';
 import type { SelectionProjectAttributionSummary } from './planExecutePlanOptions';
@@ -38,6 +39,7 @@ export function SelectedDevicesRail({
   onApplyPreset,
   onDeletePreset,
 }: SelectedDevicesRailProps) {
+  const lowPowerDevices = devices.filter((d) => isLowUsbPowerMa(d.usb_current_max_ma));
   return (
     <aside
       className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border bg-card shadow-none"
@@ -50,6 +52,22 @@ export function SelectedDevicesRail({
         </span>
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
+        {lowPowerDevices.length > 0 && (
+          <div
+            data-testid="selection-low-usb-power-warning"
+            className={cn(
+              'rounded-lg px-2.5 py-2 text-[11px] leading-relaxed',
+              ALERT_BOX.warning,
+            )}
+          >
+            <div className="font-semibold">
+              含 {lowPowerDevices.length} 台 500mA 低流 USB 口设备
+            </div>
+            <p className="mt-0.5 opacity-90">
+              Aging DDR / GPU 等长稳满载专项在 500mA 主板直插口易净放电触发 UVLO，建议改插 1500mA 工业 Hub 口。
+            </p>
+          </div>
+        )}
         {attributionSummary ? (
           <div
             data-testid="selection-project-attribution"

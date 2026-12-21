@@ -1,0 +1,38 @@
+[Unit]
+Description=Stability Test Platform V2 Local Stage B Delivery Exporter (ADR-0076 D4 / ADR-0077 D3)
+After=network-online.target stp-object-store.service
+Wants=network-online.target stp-object-store.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stp-exporter
+Group=stp-exporter
+Environment=GOMEMLIMIT=768MiB
+# /etc/stp-exporter/exporter.env（权限 0600，严禁入仓）必填：
+#   STP_EXPORTER_HOST_ID=storage-exporter-154
+#   STP_EXPORT_ROOT=/home/jxtinno
+#   STP_EXPORTER_WORK_DIR=/var/lib/stp-exporter/work
+#   STP_EXPORTER_DEC_LOCK_DIR=/var/lib/stp-exporter/locks
+#   STP_CP_URL=http://<control-plane-host>:8000
+#   STP_EXPORTER_TOKEN=<strong-random-shared-secret>
+#   STP_NATS_URL=nats://<control-plane-host>:4222
+#   STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000
+# 说明：执行器不持有任何长期 S3 root 凭据，仅消费控制面签发的短时效预签名 GET URL
+# 并经 STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000 走本机回环零跨网读取同机 SeaweedFS。
+EnvironmentFile=/etc/stp-exporter/exporter.env
+ExecStart=/usr/local/bin/stp-exporter
+KillMode=control-group
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+MemoryMax=1G
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stp-exporter /home/jxtinno
+
+[Install]
+WantedBy=multi-user.target

@@ -33,7 +33,11 @@ import { PageContainer, PageHeader } from '@/components/layout';
 import { ErrorState } from '@/components/ui/error-state';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
-import { BULK_HOT_UPDATE_SKIP_LABEL, precheckBulkHotUpdate } from './bulkHotUpdate';
+import {
+  BULK_HOT_UPDATE_SKIP_LABEL,
+  type BulkHotUpdateSkipped,
+  type BulkHotUpdateTarget,
+} from './bulkHotUpdate';
 
 const PAGE_SIZE_OPTIONS = [50, 100, 200] as const;
 
@@ -721,7 +725,12 @@ export default function HostsPage() {
     concurrency: 2,
     onTerminal: (ev) => {
       if (ev.kind === 'hot_update') {
-        if (ev.ok || ev.status === 'PARTIAL_FAILED' || ev.status === 'PENDING_VERIFY') {
+        // 多机批量热更新期间不做逐台全前缀失效（每次会重拉 GET /hosts + /hosts/facets 造成 2N 放大）；
+        // 批次进行中由页面 10s 定时轮询兜底，批末 handleSelectedHotUpdate 统一失效刷新一次。
+        if (
+          (ev.batchSize ?? 1) <= 1 &&
+          (ev.ok || ev.status === 'PARTIAL_FAILED' || ev.status === 'PENDING_VERIFY')
+        ) {
           queryClient.invalidateQueries({ queryKey: hostKeys.list() });
           queryClient.invalidateQueries({ queryKey: ['host-detail', ev.hostId] });
         }
@@ -1186,26 +1195,39 @@ export default function HostsPage() {
 
     setBulkHotUpdateProgress({ phase: 'checking', completed: 0, total: targets.length });
     try {
-      const listManual =
-        typeof api.networkSupply?.listSessions === 'function'
-          ? async (hostId: string | number) => {
-              try {
-                const rows = await api.networkSupply.listSessions({
-                  host_id: String(hostId),
-                  source: 'manual',
-                });
-                return (rows ?? []).filter((s) => s.status !== 'RELEASED');
-              } catch {
-                return [];
-              }
-            }
-          : undefined;
-      const precheck = await precheckBulkHotUpdate(
-        targets,
-        api.hosts.getDetail,
-        (completed, total) => setBulkHotUpdateProgress({ phase: 'checking', completed, total }),
-        listManual,
-      );
+      const targetByKey = new Map(targets.map((t) => [String(t.id), t]));
+      let precheck: {
+        eligible: BulkHotUpdateTarget[];
+        skipped: BulkHotUpdateSkipped[];
+      };
+      try {
+        const res = await api.hosts.hotUpdatePrecheck(targets.map((t) => t.id));
+        precheck = {
+          eligible: (res.eligible ?? []).map((item) => {
+            const orig = targetByKey.get(String(item.host_id));
+            return {
+              id: orig ? orig.id : resolveSelectedHostId(item.host_id, hosts),
+              label: item.label || orig?.label || String(item.host_id),
+            };
+          }),
+          skipped: (res.skipped ?? []).map((item) => {
+            const orig = targetByKey.get(String(item.host_id));
+            return {
+              id: orig ? orig.id : resolveSelectedHostId(item.host_id, hosts),
+              label: item.label || orig?.label || String(item.host_id),
+              reason: item.reason,
+            };
+          }),
+        };
+      } catch (err: unknown) {
+        toast.error(`批量热更新预检失败: ${toApiError(err).message}`);
+        return;
+      }
+      setBulkHotUpdateProgress({
+        phase: 'checking',
+        completed: targets.length,
+        total: targets.length,
+      });
       const activeJobs = precheck.skipped.filter((item) => item.reason === 'active_jobs').length;
       const manualBlocked = precheck.skipped.filter(
         (item) => item.reason === 'manual_network_session',

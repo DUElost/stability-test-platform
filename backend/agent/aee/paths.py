@@ -324,3 +324,56 @@ def resolve_upload_devices_dir(nfs_root: Path | str, plan_run_id: int) -> Path:
     plan_run 作用域，供路径校验与调用方组合。
     """
     return Path(nfs_root) / "devices" / str(int(plan_run_id))
+
+
+def resolve_unisoc_event_root(
+    local_root: Path | str,
+    plan_run_id: Optional[int],
+    serial: str,
+    *,
+    job_id: Optional[int] = None,
+    collection_folder: Optional[str] = None,
+) -> Path:
+    """UNISOC 不可变单次事件目录根（ADR-0062 D2.5 / D9.6）。
+
+    布局：``{local_root}/uniview_events/{plan_run_id|job-<id>}/[{collection_folder}/]{serial}/``。
+    """
+    scope = str(int(plan_run_id)) if plan_run_id is not None else f"job-{int(job_id or 0)}"
+    base = Path(local_root) / "uniview_events" / scope
+    if collection_folder:
+        return base / str(collection_folder) / str(serial)
+    return base / str(serial)
+
+
+def unisoc_collection_health_path(local_root: Path | str, plan_run_id: int) -> Path:
+    """UNISOC 按 PlanRun 落盘的采集健康状态文件（供离线 S4 判定 EMPTY vs MISSING）。"""
+    return Path(local_root) / "uniview_events" / str(int(plan_run_id)) / ".collection_health.json"
+
+
+def allocate_immutable_uniview_occurrence_dir(
+    base_dir: Path,
+    orig_dir: str,
+    ts_token: str,
+) -> Path:
+    """原子分配不可变单次事件目录 ``{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}]``。
+
+    与 ``Scan-Result-GT`` v2.0.0 ``_PACKAGE_RE`` 对齐；同秒碰撞追加 ``_s1`` / ``_s2``，
+    绝不覆写既有发生目录。
+    """
+    base_dir.mkdir(parents=True, exist_ok=True)
+    safe_orig = (orig_dir or "uniview").strip().replace("/", "_").replace("\\", "_")
+    if not safe_orig or safe_orig in {".", ".."}:
+        safe_orig = "uniview"
+    safe_ts = (ts_token or "").strip()
+    if not safe_ts:
+        safe_ts = datetime.now(timezone.utc).astimezone(_SHANGHAI).strftime("%Y-%m-%d-%H%M%S")
+    stem = f"{safe_orig}-{safe_ts}"
+    for seq in range(0, 10000):
+        name = stem if seq == 0 else f"{stem}_s{seq}"
+        candidate = base_dir / name
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"failed to allocate immutable uniview dir under {base_dir} for {stem}")

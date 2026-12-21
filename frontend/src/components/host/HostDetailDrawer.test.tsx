@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   converge: vi.fn(),
   capStatus: vi.fn(),
   rollback: vi.fn(),
+  listDevicesPage: vi.fn(),
 }));
 
 vi.mock('@/utils/api', async (importOriginal) => {
@@ -28,6 +29,10 @@ vi.mock('@/utils/api', async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
+      devices: {
+        ...actual.api.devices,
+        listPage: mocks.listDevicesPage,
+      },
       hostCapabilities: {
         get: mocks.getCapabilities,
         updatePolicy: mocks.updatePolicy,
@@ -125,6 +130,7 @@ function renderDrawer(onCapabilitiesUpdated = vi.fn()) {
 describe('HostDetailDrawer capability management (B17-U3)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.listDevicesPage.mockResolvedValue({ items: [], total: 0 });
     mocks.getCapabilities.mockResolvedValue(baseMatrix);
     mocks.updatePolicy.mockResolvedValue({
       ...baseMatrix.capabilities[0],
@@ -568,5 +574,112 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
       await vi.advanceTimersByTimeAsync(4500);
     });
     expect(mocks.capStatus.mock.calls.length).toBe(statusCallsBefore);
+  });
+
+  it('promotes host capabilities section above USB diagnostics, deduplicates capability title, and shortens confirmed_instance_id', async () => {
+    mocks.getCapabilities.mockResolvedValueOnce({
+      ...baseMatrix,
+      capabilities: [
+        baseMatrix.capabilities[0],
+        {
+          ...baseMatrix.capabilities[1],
+          confirmed_at: '2026-12-12T08:00:00Z',
+          confirmed_instance_id: 'abcdef1234567890fedcba0987654321',
+        },
+      ],
+    });
+    renderDrawer();
+
+    const capSection = await screen.findByTestId('host-capabilities-h-drawer-1');
+    const usbSection = screen.getByTestId('host-usb-diagnostics-h-drawer-1');
+    expect(capSection.compareDocumentPosition(usbSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const usbNetCard = screen.getByTestId('host-cap-card-usb_net');
+    expect(usbNetCard).toHaveTextContent('usb_net');
+    expect(usbNetCard).toHaveTextContent('USB 反向供网');
+    expect(usbNetCard).not.toHaveTextContent('(usb_net)');
+
+    const flashCard = screen.getByTestId('host-cap-card-flash');
+    expect(flashCard).toHaveTextContent('(abcdef12)');
+    expect(flashCard).not.toHaveTextContent('abcdef1234567890fedcba0987654321');
+    expect(flashCard.querySelector('[title*="abcdef1234567890fedcba0987654321"]')).not.toBeNull();
+  });
+
+  it('clears stale dry_run result when toggling selected capabilities or saving policy', async () => {
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+
+    // 1) Toggling capability chip clears stale dry_run banner
+    fireEvent.click(screen.getByTestId('host-cap-dry-run'));
+    await waitFor(() => expect(screen.getByTestId('host-cap-dry-run-result')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('host-cap-select-flash'));
+    expect(screen.queryByTestId('host-cap-dry-run-result')).not.toBeInTheDocument();
+
+    // 2) Saving policy clears stale dry_run banner
+    fireEvent.click(screen.getByTestId('host-cap-dry-run'));
+    await waitFor(() => expect(screen.getByTestId('host-cap-dry-run-result')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    await waitFor(() => expect(mocks.updatePolicy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('host-cap-dry-run-result')).not.toBeInTheDocument();
+  });
+
+  it('lazy-loads online device usb_devpath suggestions in usb_net editor and toggles ports without duplicates', async () => {
+    mocks.listDevicesPage.mockResolvedValueOnce({
+      total: 2,
+      items: [
+        {
+          id: 101,
+          serial: 'SER-P532-01',
+          model: 'P532AA',
+          host_id: 'h-drawer-1',
+          status: 'ONLINE',
+          last_seen: null,
+          tags: [],
+          extra: { usb_devpath: '1-5.4.1' },
+        },
+        {
+          id: 102,
+          serial: 'SER-P532-02',
+          model: 'P532AA',
+          host_id: 'h-drawer-1',
+          status: 'ONLINE',
+          last_seen: null,
+          tags: [],
+          extra: { usb_devpath: '1-5.4.2' },
+        },
+      ],
+    });
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+
+    expect(mocks.listDevicesPage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+    await waitFor(() =>
+      expect(mocks.listDevicesPage).toHaveBeenCalledWith({
+        host_id: 'h-drawer-1',
+        status: 'ONLINE',
+        limit: 50,
+        projection: 'full',
+      }),
+    );
+
+    const suggestions = await screen.findByTestId('host-cap-usbnet-port-suggestions');
+    expect(suggestions).toHaveTextContent('1-5.4.1');
+    expect(suggestions).toHaveTextContent('1-5.4.2');
+
+    const port1Chip = screen.getByTestId('host-cap-usbnet-port-chip-1-5.4.1');
+    expect(port1Chip).toHaveAttribute('title', 'SER-P532-01 (P532AA)');
+
+    // Click appends port to existing '1-1.2'
+    fireEvent.click(port1Chip);
+    expect(screen.getByTestId('host-cap-usbnet-ports-input')).toHaveValue('1-1.2, 1-5.4.1');
+
+    // Clicking again toggles it back off
+    fireEvent.click(port1Chip);
+    expect(screen.getByTestId('host-cap-usbnet-ports-input')).toHaveValue('1-1.2');
   });
 });

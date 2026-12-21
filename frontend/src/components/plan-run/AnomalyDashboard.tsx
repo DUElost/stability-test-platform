@@ -35,6 +35,7 @@ import {
   KPI_TONE,
   PACKAGE_ROW,
   PANEL,
+  STATUS_CHIP,
   TEXT,
   packageRankClass,
 } from '@/design-system';
@@ -1310,41 +1311,80 @@ function CrashDetailPanel({
               const color = aeeSubtypeChartColor(d.subtype || '其他');
               const label = d.group === 'UNIVIEW' ? `UNIVIEW · ${d.subtype}` : d.subtype;
               const logsHref = `/execution/plan-runs/${runId}/logs?q=${encodeURIComponent(d.device_serial)}`;
+              const summaryLine =
+                d.event_summary ||
+                [d.pwroff_reason, d.reboot_reason].filter(Boolean).join(' / ') ||
+                null;
               return (
                 <div
                   key={`${d.device_serial}-${d.subtype}-${d.detected_at ?? i}-${i}`}
-                  className="flex items-center justify-between gap-2 rounded-lg border bg-card px-2.5 py-1.5 text-xs"
+                  className="rounded-lg border bg-card px-2.5 py-1.5 text-xs"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: color }}
-                    />
-                    <span className={cn('shrink-0 font-mono text-[11px] font-medium', TEXT.body)}>
-                      {label}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onSelectDeviceSerial?.(d.device_serial)}
-                      className="truncate font-mono text-[11px] text-primary hover:underline"
-                      title={`查看设备 ${d.device_serial} 详情`}
-                    >
-                      {d.device_serial}
-                    </button>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: color }}
+                      />
+                      <span className={cn('shrink-0 font-mono text-[11px] font-medium', TEXT.body)}>
+                        {label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectDeviceSerial?.(d.device_serial)}
+                        className="truncate font-mono text-[11px] text-primary hover:underline"
+                        title={`查看设备 ${d.device_serial} 详情`}
+                      >
+                        {d.device_serial}
+                      </button>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {formatCrashDetectedAt(d.detected_at)}
+                      </span>
+                      <a
+                        href={logsHref}
+                        className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-primary"
+                        title={`在执行日志中检索 ${d.device_serial}`}
+                      >
+                        日志
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                      {formatCrashDetectedAt(d.detected_at)}
-                    </span>
-                    <a
-                      href={logsHref}
-                      className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-primary"
-                      title={`在执行日志中检索 ${d.device_serial}`}
+                  {summaryLine && (
+                    <div
+                      data-testid="crash-detail-event-summary"
+                      className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 text-[11px] leading-snug"
                     >
-                      日志
-                      <ExternalLink className="h-2.5 w-2.5" />
-                    </a>
-                  </div>
+                      {d.hint_category === 'environment_power' && (
+                        <span
+                          className={cn(
+                            'inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[10px] font-semibold',
+                            STATUS_CHIP.warning,
+                          )}
+                        >
+                          供电/环境
+                        </span>
+                      )}
+                      {d.hint_category === 'kernel_panic' && (
+                        <span
+                          className={cn(
+                            'inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[10px] font-semibold',
+                            STATUS_CHIP.destructive,
+                          )}
+                        >
+                          系统异常
+                        </span>
+                      )}
+                      <span className={cn('break-words', TEXT.subtitle)}>{summaryLine}</span>
+                      {d.kick_datetime && (
+                        <span className="font-mono text-[10px] text-muted-foreground/75">
+                          ({d.kick_datetime})
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

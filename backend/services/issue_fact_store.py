@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional, Sequence
 
 from sqlalchemy import String, and_, cast, distinct, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, aliased
 
 from backend.models.issue_fact import (
@@ -191,6 +192,128 @@ def record_issue_occurrence(
     )
     db.add(occurrence)
     db.flush()
+    return occurrence
+
+
+async def record_issue_signature_async(
+    db: AsyncSession,
+    *,
+    signature_raw: str,
+    normalized_key: str,
+    platform: str,
+    event_type: str,
+    seen_at: datetime,
+) -> IssueSignature:
+    """按 ``(platform, event_type, normalized_key)`` 纯异步并发安全幂等登记签名（ADR-0076 D3）。
+
+    使用 PostgreSQL ``INSERT ... ON CONFLICT DO UPDATE`` 仅将 ``last_seen_at`` 单调前推，
+    保留首次 ``signature_raw`` 与 ``first_seen_at``，多实例并发消费零竞态。
+    """
+    stmt = (
+        pg_insert(IssueSignature)
+        .values(
+            signature_raw=signature_raw,
+            normalized_key=normalized_key,
+            platform=platform,
+            event_type=event_type,
+            issue_keys=[],
+            first_seen_at=seen_at,
+            last_seen_at=seen_at,
+        )
+        .on_conflict_do_update(
+            constraint="uq_issue_signature_platform_event_normalized",
+            set_={
+                "last_seen_at": func.greatest(IssueSignature.last_seen_at, seen_at),
+            },
+        )
+        .returning(IssueSignature.id)
+    )
+    sig_id = (await db.execute(stmt)).scalar_one()
+    sig = await db.get(IssueSignature, int(sig_id))
+    assert sig is not None
+    return sig
+
+
+async def record_issue_occurrence_async(
+    db: AsyncSession,
+    *,
+    signature_id: int,
+    serial: str,
+    observed_at: datetime,
+    first_seen_source: str,
+    occurrence_key: Optional[str] = None,
+    build_version: Optional[str] = None,
+    project_key: Optional[str] = None,
+    specialty_key: Optional[str] = None,
+    risk_level: Optional[str] = None,
+    first_seen_plan_run_id: Optional[int] = None,
+    first_seen_round_id: Optional[int] = None,
+) -> IssueOccurrence:
+    """按 ``occurrence_key`` 纯异步并发安全幂等登记发生（ADR-0062 I1 / ADR-0076 D3）。
+
+    使用 PostgreSQL ``INSERT ... ON CONFLICT (occurrence_key) DO NOTHING`` 避免并发
+    重复写入触发 ``IntegrityError``；已存在但 ``signature_id`` 冲突时仍抛出
+    :class:`ImmutableIssueFactError`。
+    """
+    _require_one_of(first_seen_source, _FIRST_SEEN_SOURCES, "first_seen_source")
+
+    if occurrence_key:
+        stmt = (
+            pg_insert(IssueOccurrence)
+            .values(
+                signature_id=signature_id,
+                occurrence_key=occurrence_key,
+                serial=serial,
+                build_version=build_version,
+                project_key=project_key,
+                specialty_key=specialty_key,
+                risk_level=risk_level,
+                observed_at=observed_at,
+                first_seen_source=first_seen_source,
+                first_seen_plan_run_id=first_seen_plan_run_id,
+                first_seen_round_id=first_seen_round_id,
+                created_at=_utcnow(),
+            )
+            .on_conflict_do_nothing(constraint="uq_issue_occurrence_key")
+            .returning(IssueOccurrence.id)
+        )
+        inserted_id = (await db.execute(stmt)).scalar_one_or_none()
+        if inserted_id is not None:
+            occ = await db.get(IssueOccurrence, int(inserted_id))
+            assert occ is not None
+            return occ
+
+        existing = (
+            await db.execute(
+                select(IssueOccurrence).where(
+                    IssueOccurrence.occurrence_key == occurrence_key,
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            if existing.signature_id != signature_id:
+                raise ImmutableIssueFactError(
+                    "issue_occurrence signature_id mismatch: "
+                    f"{signature_id} != {existing.signature_id} "
+                    f"(occurrence_key={occurrence_key})",
+                )
+            return existing
+
+    occurrence = IssueOccurrence(
+        signature_id=signature_id,
+        occurrence_key=occurrence_key,
+        serial=serial,
+        build_version=build_version,
+        project_key=project_key,
+        specialty_key=specialty_key,
+        risk_level=risk_level,
+        observed_at=observed_at,
+        first_seen_source=first_seen_source,
+        first_seen_plan_run_id=first_seen_plan_run_id,
+        first_seen_round_id=first_seen_round_id,
+    )
+    db.add(occurrence)
+    await db.flush()
     return occurrence
 
 
@@ -875,12 +998,26 @@ def _pending_shadow_merge(now: datetime):
     ))
 
 
-def pending_shadow_merge_ids(db: Session, *, plan_run_id: int, now: Optional[datetime] = None) -> list[int]:
+_SHADOW_MERGE_PLATFORMS = ("mtk", "unisoc")
+
+
+def pending_shadow_merge_ids(
+    db: Session,
+    *,
+    plan_run_id: int,
+    platform: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> list[int]:
+    platform_clause = (
+        ScanRound.platform == platform.lower()
+        if platform is not None
+        else ScanRound.platform.in_(_SHADOW_MERGE_PLATFORMS)
+    )
     return list(db.execute(select(ScanRound.id).where(
-        ScanRound.plan_run_id == plan_run_id, ScanRound.platform == 'mtk',
+        ScanRound.plan_run_id == plan_run_id, platform_clause,
         ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
         _pending_shadow_merge(now or _utcnow()),
-    ).order_by(ScanRound.round_no)).scalars())
+    ).order_by(ScanRound.round_no, ScanRound.id)).scalars())
 
 
 def list_partition_merge_candidates(db: Session, *, plan_run_id: int, platform: str) -> list[dict]:
@@ -892,10 +1029,20 @@ def list_partition_merge_candidates(db: Session, *, plan_run_id: int, platform: 
 
 
 
-def list_pending_shadow_merge_run_ids(db: Session, *, now: Optional[datetime] = None) -> list[int]:
+def list_pending_shadow_merge_run_ids(
+    db: Session,
+    *,
+    platform: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> list[int]:
     """G4 retries remain discoverable after #3875 removes settled scan candidates."""
+    platform_clause = (
+        ScanRound.platform == platform.lower()
+        if platform is not None
+        else ScanRound.platform.in_(_SHADOW_MERGE_PLATFORMS)
+    )
     return list(db.execute(select(ScanRound.plan_run_id).where(
-        ScanRound.platform == 'mtk', ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
+        platform_clause, ScanRound.status == SCAN_ROUND_STATUS_CLOSED,
         _pending_shadow_merge(now or _utcnow()),
     ).distinct().order_by(ScanRound.plan_run_id)).scalars())
 

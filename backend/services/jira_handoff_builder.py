@@ -40,16 +40,19 @@ import xlwt
 
 from backend.core.storage_root import resolve_shared_storage_root
 from backend.services.audit_writer import record_audit
-from backend.services.dedup_scan import resolve_scan_tool
+from backend.services.dedup_scan import resolve_scan_tool, resolve_unisoc_merge_tool
 from backend.services.jira_handoff_identity import (
+    EVIDENCE_TIER_RANK,
     FORM_COLUMNS,
     HANDOFF_STATUS_PENDING_EXPORT,
     ORG_COLUMNS,
+    SUPPORTED_HANDOFF_PLATFORMS,
     DedupedEvent,
     IdentityCollectionResult,
     classify_issue_baseline,
     collect_handoff_identity,
     safe_xls_cell,
+    suggest_target_folder_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,7 @@ _HANDOFF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _SAFE_BUILD_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SEMVER_PREFIX_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _MIN_SCAN_TOOL_VERSION = (2, 1, 1)
+_MIN_UNISOC_SCAN_TOOL_VERSION = (2, 0, 0)
 _DEDUP_ORG_TIMEOUT_SECONDS = 300
 _PENDING_EXPORT_PATH_PREFIX = "PENDING_EXPORT://"
 
@@ -87,12 +91,12 @@ class JiraHandoffError(Exception):
 
 
 def validate_platform(platform: str) -> str:
-    """一期仅支持字面 ``'mtk'``（#4199 v1.1 §3 B11-U1 ⑧），非字面 ``'mtk'`` 一律 400。"""
-    if not isinstance(platform, str) or platform != "mtk":
+    """严格校验平台字面量（仅允许 ``'mtk'`` 或 ``'unisoc'``），其余一律 400。"""
+    if not isinstance(platform, str) or platform not in SUPPORTED_HANDOFF_PLATFORMS:
         raise JiraHandoffError(
             status_code=400,
             code="handoff_unsupported_platform",
-            detail=f"platform {platform!r} is not supported in B11 stage 1 (only literal 'mtk' is allowed)",
+            detail=f"platform {platform!r} is not supported (allowed literals: 'mtk', 'unisoc')",
         )
     return platform
 
@@ -257,8 +261,9 @@ def compute_manifest_sha256(manifest_without_digest: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_json_bytes(clean)).hexdigest()
 
 
-def _validate_scan_tool_release(script_path: Path) -> dict[str, str]:
-    """校验发布目录的 ``release.json`` 身份（要求存在非空 version/git_commit 且版本 >= 2.1.1）。"""
+def _validate_scan_tool_release(script_path: Path, *, platform: str = "mtk") -> dict[str, str]:
+    """校验发布目录的 ``release.json`` 身份（MTK >= 2.1.1；UNISOC scan-result-gt >= 2.0.0 且 git_dirty=False）。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     release_path = script_path.with_name("release.json")
     try:
         st = os.lstat(release_path)
@@ -310,6 +315,27 @@ def _validate_scan_tool_release(script_path: Path) -> dict[str, str]:
             detail=f"scan tool release version is not parseable semver: {version!r}",
         )
     ver_tuple = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if norm_platform == "unisoc":
+        tool_name = str(release.get("tool") or "").strip().lower()
+        if tool_name != "scan-result-gt":
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_scan_tool_release_invalid",
+                detail=f"unisoc merge tool release.json must declare tool='scan-result-gt', got {tool_name!r}",
+            )
+        if release.get("git_dirty") is not False:
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_scan_tool_release_invalid",
+                detail="unisoc merge tool release.json must have git_dirty=false",
+            )
+        if ver_tuple < _MIN_UNISOC_SCAN_TOOL_VERSION:
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_scan_tool_release_invalid",
+                detail=f"unisoc scan tool version {version!r} is older than required 2.0.0",
+            )
+        return {"tool": tool_name, "version": version, "git_commit": git_commit}
     if ver_tuple < _MIN_SCAN_TOOL_VERSION:
         raise JiraHandoffError(
             status_code=503,
@@ -345,17 +371,24 @@ def _write_build_org_input_xls(
     build: str,
     events: Sequence[DedupedEvent],
     folder_hint: str,
+    platform: str = "mtk",
 ) -> list[str]:
     """为单个 build 构造规范 15 列 ``<build>_org.xls``，返回逐行写入的 Path 列表供强核验。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     wb = xlwt.Workbook(encoding="utf-8")
     ws = wb.add_sheet("aeeexp", cell_overwrite_ok=True)
     for col_idx, name in enumerate(ORG_COLUMNS):
         ws.write(0, col_idx, name)
     written_paths: list[str] = []
     for row_idx, ev in enumerate(events, start=1):
-        synthetic_path = (
-            f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{ev.serial}/aee_exp/{ev.entry}/"
-        )
+        if norm_platform == "unisoc":
+            synthetic_path = (
+                f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{ev.serial}/{ev.entry}/"
+            )
+        else:
+            synthetic_path = (
+                f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{ev.serial}/aee_exp/{ev.entry}/"
+            )
         safe_path = str(safe_xls_cell(synthetic_path))
         written_paths.append(safe_path)
         f = ev.fields
@@ -567,8 +600,166 @@ def _invoke_dedup_org_tool(
     return final_rows, members_data, input_org_sha256, final_xls_sha256, release_info
 
 
+def _invoke_unisoc_merge_tool(
+    tool: Mapping[str, str],
+    org_xls: Path,
+) -> tuple[list[dict[str, str]], dict[str, Any], str, str, dict[str, str]]:
+    """在每请求只读隔离副本中运行 ``Scan-Result-GT`` ``-merge_files_list`` 并校验产物完整性。
+
+    返回 ``(final_rows, members_data, input_org_sha256, final_xls_sha256, release_info)``。
+    """
+    python_bin = str(tool.get("python") or "").strip()
+    script_path = Path(str(tool.get("script") or "").strip())
+    if not python_bin or not script_path.is_file():
+        raise JiraHandoffError(
+            status_code=503,
+            code="handoff_scan_tool_unavailable",
+            detail="backend unisoc scan/merge tool (Scan-Result-GT) is not configured or script file missing",
+        )
+    release_info = _validate_scan_tool_release(script_path, platform="unisoc")
+    input_org_sha256 = hashlib.sha256(org_xls.read_bytes()).hexdigest()
+
+    list_path = org_xls.parent / "merge_files_list.txt"
+    list_path.write_text(f"{org_xls}\n", encoding="utf-8")
+    out_dir = org_xls.parent / "merge_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="stp-handoff-unisoc-tool-") as tool_work:
+        isolated_dir = Path(tool_work) / "tool"
+        try:
+            _copy_isolated_tool_tree(script_path.parent, isolated_dir)
+        except OSError as exc:
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_tool_isolation_failed",
+                detail=f"failed to stage isolated unisoc tool copy: {exc}",
+            ) from exc
+
+        isolated_script = isolated_dir / script_path.name
+        if not isolated_script.is_file():
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_tool_isolation_failed",
+                detail=f"isolated unisoc tool script missing: {script_path.name}",
+            )
+
+        argv = [
+            python_bin,
+            str(isolated_script),
+            "-merge_files_list",
+            str(list_path),
+            "-o",
+            str(out_dir),
+        ]
+        child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(isolated_dir),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_DEDUP_ORG_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise JiraHandoffError(
+                status_code=504,
+                code="handoff_dedup_org_timeout",
+                detail=f"Scan-Result-GT -merge_files_list timed out after {_DEDUP_ORG_TIMEOUT_SECONDS}s",
+            ) from exc
+        except OSError as exc:
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_dedup_org_spawn_failed",
+                detail=f"failed to execute Scan-Result-GT -merge_files_list: {exc}",
+            ) from exc
+
+    if proc.returncode != 0:
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_dedup_org_failed",
+            detail=f"Scan-Result-GT -merge_files_list exited with code {proc.returncode}: {(proc.stderr or '')[:300]}",
+        )
+
+    members_files = sorted(out_dir.glob("*_members.json"))
+    if not members_files:
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_members_json_missing",
+            detail="Scan-Result-GT -merge_files_list did not produce *_members.json (requires Scan-Result-GT >= 2.0.0)",
+        )
+    if len(members_files) != 1:
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_members_json_invalid",
+            detail=f"expected exactly 1 *_members.json from Scan-Result-GT, found {len(members_files)}",
+        )
+    members_path = members_files[0]
+    try:
+        members_data = json.loads(members_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_members_json_invalid",
+            detail=f"failed to parse *_members.json: {exc}",
+        ) from exc
+    if not isinstance(members_data, dict):
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_members_json_invalid",
+            detail="*_members.json root must be a JSON object",
+        )
+
+    expected_final_xls = members_path.with_name(
+        members_path.name.removesuffix("_members.json") + ".xls"
+    )
+    if expected_final_xls.is_symlink() or not expected_final_xls.is_file():
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_dedup_xls_missing",
+            detail=f"paired final dedup xls missing: {expected_final_xls.name}",
+        )
+    try:
+        final_xls_sha256 = hashlib.sha256(expected_final_xls.read_bytes()).hexdigest()
+        final_rows = _read_dedup_final_xls(expected_final_xls)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, xlrd.XLRDError) as exc:
+        raise JiraHandoffError(
+            status_code=502,
+            code="handoff_dedup_xls_invalid",
+            detail=f"failed to read paired final dedup xls: {exc}",
+        ) from exc
+
+    return final_rows, members_data, input_org_sha256, final_xls_sha256, release_info
+
+
 def _is_strict_int(val: Any) -> bool:
     return type(val) is int
+
+
+def _select_group_representative(
+    member_events: Sequence[DedupedEvent],
+    *,
+    baseline_class: str,
+    tool_rep: DedupedEvent,
+) -> DedupedEvent:
+    """在问题分组内选择代表事件：mixed 优先本次发生，同池内优先中心已校验/已上传证据。"""
+    if baseline_class == "mixed":
+        current_members = [ev for ev in member_events if ev.baseline_class == "current"]
+        pool = current_members if current_members else list(member_events)
+        default_rep = current_members[0] if current_members else tool_rep
+    else:
+        pool = list(member_events)
+        default_rep = tool_rep
+
+    best_rank = max(EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) for ev in pool)
+    if EVIDENCE_TIER_RANK.get(default_rep.evidence_tier, 0) == best_rank:
+        return default_rep
+    for ev in pool:
+        if EVIDENCE_TIER_RANK.get(ev.evidence_tier, 0) == best_rank:
+            return ev
+    return default_rep
 
 
 def _validate_and_aggregate_groups(
@@ -581,8 +772,10 @@ def _validate_and_aggregate_groups(
     final_rows: Sequence[Mapping[str, str]],
     members_data: Mapping[str, Any],
     folder_hint: str,
+    platform: str = "mtk",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     """按 ``scan_membership.py:72-109`` 同等强校验核验 ``*_members.json`` 与终表，再重算计数。"""
+    norm_platform = str(platform or "mtk").strip().lower()
     if members_data.get("schema") != "stp.scan_membership":
         raise JiraHandoffError(
             status_code=502,
@@ -597,17 +790,35 @@ def _validate_and_aggregate_groups(
             detail=f"unsupported *_members.json schema_version: {schema_ver!r}",
         )
 
-    # 强制绑定输入 _org.xls SHA256（与 scan_membership.py:76 一致）
+    # 强制绑定输入 _org.xls / 终表 SHA256：
+    # - MTK (-dedup_org) 必有 meta.reports.org_xls.sha256；
+    # - UNISOC (-merge_files_list) 允许 org_xls=None，但必须强绑定 meta.reports.final_xls.sha256。
     meta = members_data.get("meta")
     reports_meta = meta.get("reports") if isinstance(meta, dict) else None
     org_meta = reports_meta.get("org_xls") if isinstance(reports_meta, dict) else None
     recorded_org_sha = org_meta.get("sha256") if isinstance(org_meta, dict) else None
-    if not isinstance(recorded_org_sha, str) or recorded_org_sha != input_org_sha256:
-        raise JiraHandoffError(
-            status_code=502,
-            code="handoff_members_sha256_mismatch",
-            detail="*_members.json meta.reports.org_xls.sha256 missing or mismatches input _org.xls",
-        )
+    if norm_platform == "unisoc":
+        if recorded_org_sha is not None and recorded_org_sha != input_org_sha256:
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_members_sha256_mismatch",
+                detail="*_members.json meta.reports.org_xls.sha256 mismatches input _org.xls",
+            )
+        final_meta = reports_meta.get("final_xls") if isinstance(reports_meta, dict) else None
+        recorded_final_sha = final_meta.get("sha256") if isinstance(final_meta, dict) else None
+        if not isinstance(recorded_final_sha, str) or recorded_final_sha != final_xls_sha256:
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_members_sha256_mismatch",
+                detail="*_members.json meta.reports.final_xls.sha256 missing or mismatches paired final xls",
+            )
+    else:
+        if not isinstance(recorded_org_sha, str) or recorded_org_sha != input_org_sha256:
+            raise JiraHandoffError(
+                status_code=502,
+                code="handoff_members_sha256_mismatch",
+                detail="*_members.json meta.reports.org_xls.sha256 missing or mismatches input _org.xls",
+            )
     # 若 sidecar 同时登记终表 SHA256，则一并强绑定
     if isinstance(reports_meta, dict):
         for final_key in ("final_xls", "dedup_xls", "result_xls"):
@@ -791,18 +1002,23 @@ def _validate_and_aggregate_groups(
 
         member_events = [events[n - 1] for n in member_nums]
         baseline_class = classify_issue_baseline([ev.baseline_class for ev in member_events])
-        if baseline_class == "mixed":
-            current_members = [ev for ev in member_events if ev.baseline_class == "current"]
-            rep_event = current_members[0] if current_members else events[rep_row - 1]
-        else:
-            rep_event = events[rep_row - 1]
+        rep_event = _select_group_representative(
+            member_events,
+            baseline_class=baseline_class,
+            tool_rep=events[rep_row - 1],
+        )
 
         device_ids = sorted({ev.serial for ev in member_events if ev.serial})
         source_runs = sorted({rid for ev in member_events for rid in ev.source_runs})
-        preview_path = (
-            f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{rep_event.serial}"
-            f"/aee_exp/{rep_event.entry}/<dec_pending>/__exp_main.txt"
-        )
+        if norm_platform == "unisoc":
+            preview_path = (
+                f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{rep_event.serial}/{rep_event.entry}/"
+            )
+        else:
+            preview_path = (
+                f"{_PENDING_EXPORT_PATH_PREFIX}{folder_hint}/{rep_event.serial}"
+                f"/aee_exp/{rep_event.entry}/<dec_pending>/__exp_main.txt"
+            )
         issues.append(
             {
                 "issue_index": idx,
@@ -927,6 +1143,7 @@ def _render_review_workbook_xls(
         ("字段", "值"),
         ("交付包 ID", handoff_id),
         ("交付状态", f"{HANDOFF_STATUS_PENDING_EXPORT}（待阶段 B 导出与厂商 Path 校验，不可直接提单）"),
+        ("快照模式", "允许运行中 PERIODIC 快照（非终态）" if collection.allow_periodic_snapshot else "仅终态（FINAL / 现行）"),
         ("Build", build),
         ("快照截止时间(UTC)", collection.snapshot_cutoff.isoformat()),
         ("首轮开始时间(UTC)", collection.first_run_started_at.isoformat() if collection.first_run_started_at else ""),
@@ -1077,6 +1294,7 @@ def run_handoff_preflight(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     storage_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """A 段只读双门禁预检：零写盘、零外部子进程调用，并暴露完整 ``unbound_rows`` 明细。"""
@@ -1090,13 +1308,30 @@ def run_handoff_preflight(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
 
+    plan_names = [r.plan_name for r in col.runs]
+    ref_dt = col.first_run_started_at or col.snapshot_cutoff
+    builds_preview = [
+        {
+            **b,
+            "suggested_target_folder_name": suggest_target_folder_name(
+                platform=norm_platform,
+                build=str(b.get("build") or ""),
+                product=str(b.get("product") or ""),
+                plan_names=plan_names,
+                reference_dt=ref_dt,
+            ),
+        }
+        for b in sorted(col.builds_meta.values(), key=lambda x: x["build"])
+    ]
     return {
         "platform": norm_platform,
         "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+        "allow_periodic_snapshot": col.allow_periodic_snapshot,
         "first_run_started_at": (
             col.first_run_started_at.isoformat() if col.first_run_started_at else None
         ),
@@ -1106,6 +1341,8 @@ def run_handoff_preflight(
                 "plan_name": r.plan_name,
                 "status": r.status,
                 "partition_mode": r.partition_mode,
+                "snapshot_source": r.snapshot_source,
+                "snapshot_round_no": r.snapshot_round_no,
                 "started_at": r.started_at.isoformat() if r.started_at else None,
                 "ended_at": r.ended_at.isoformat() if r.ended_at else None,
                 "project_key": r.project_key,
@@ -1120,7 +1357,7 @@ def run_handoff_preflight(
         ],
         "identity_gate": _identity_gate_dict(col),
         "unbound_rows": [u.to_dict() for u in col.unbound_rows],
-        "builds": sorted(col.builds_meta.values(), key=lambda x: x["build"]),
+        "builds": builds_preview,
         "gates": {
             "coverage_complete": col.coverage_complete,
             "identity_degraded": col.identity_degraded,
@@ -1136,6 +1373,7 @@ def create_handoff_bundle(
     plan_run_ids: Sequence[int],
     platform: str = "mtk",
     snapshot_cutoff: Optional[datetime] = None,
+    allow_periodic_snapshot: bool = False,
     builds: Optional[Sequence[str]] = None,
     target_folder_hint: Optional[str] = None,
     storage_root: Optional[str] = None,
@@ -1159,6 +1397,7 @@ def create_handoff_bundle(
             platform=norm_platform,
             snapshot_cutoff=snapshot_cutoff,
             storage_root=storage_root,
+            allow_periodic_snapshot=allow_periodic_snapshot,
         )
     except LookupError as exc:
         raise JiraHandoffError(404, "handoff_plan_run_not_found", str(exc)) from exc
@@ -1202,12 +1441,22 @@ def create_handoff_bundle(
             },
         )
 
-    tool = dict(scan_tool) if scan_tool is not None else (resolve_scan_tool() or {})
+    if scan_tool is not None:
+        tool = dict(scan_tool)
+    elif norm_platform == "unisoc":
+        tool = resolve_unisoc_merge_tool() or {}
+    else:
+        tool = resolve_scan_tool() or {}
     if not tool.get("python") or not tool.get("script"):
+        detail = (
+            "STP_BACKEND_UNISOC_SCAN_RESULT_PACKAGE_REF not configured"
+            if norm_platform == "unisoc"
+            else "STP_BACKEND_DEDUP_SCAN_PYTHON / STP_BACKEND_DEDUP_SCAN_SCRIPT not configured"
+        )
         raise JiraHandoffError(
             status_code=503,
             code="handoff_scan_tool_unavailable",
-            detail="STP_BACKEND_DEDUP_SCAN_PYTHON / STP_BACKEND_DEDUP_SCAN_SCRIPT not configured",
+            detail=detail,
         )
 
     now_utc = datetime.now(timezone.utc)
@@ -1226,6 +1475,7 @@ def create_handoff_bundle(
     side_env = os.getenv("STP_DEDUP_SCAN_TAG", "shanghai")
     side = "factory" if "factory" in side_env.lower() else "shanghai"
     clean_folder_hint = _build_slug(target_folder_hint or "") if target_folder_hint else ""
+    plan_names = [r.plan_name for r in col.runs]
 
     build_entries: list[dict[str, Any]] = []
     used_slugs: set[str] = set()
@@ -1235,7 +1485,15 @@ def create_handoff_bundle(
         for build_name in sorted(events_by_build):
             build_events = events_by_build[build_name]
             slug = _unique_build_slug(build_name, used_slugs)
-            folder_label = clean_folder_hint or slug
+            build_meta = col.builds_meta.get(build_name, {})
+            suggested_folder = suggest_target_folder_name(
+                platform=norm_platform,
+                build=build_name,
+                product=str(build_meta.get("product") or ""),
+                plan_names=plan_names,
+                reference_dt=col.first_run_started_at or now_utc,
+            )
+            folder_label = clean_folder_hint or suggested_folder
             with tempfile.TemporaryDirectory(prefix=f"stp-handoff-{slug[:32]}-") as tmpdir:
                 tmp_root = Path(tmpdir)
                 org_input = tmp_root / f"{slug}_org.xls"
@@ -1244,14 +1502,24 @@ def create_handoff_bundle(
                     build=build_name,
                     events=build_events,
                     folder_hint=folder_label,
+                    platform=norm_platform,
                 )
-                (
-                    final_rows,
-                    members_data,
-                    input_org_sha256,
-                    final_xls_sha256,
-                    release_info,
-                ) = _invoke_dedup_org_tool(tool, org_input, side=side)
+                if norm_platform == "unisoc":
+                    (
+                        final_rows,
+                        members_data,
+                        input_org_sha256,
+                        final_xls_sha256,
+                        release_info,
+                    ) = _invoke_unisoc_merge_tool(tool, org_input)
+                else:
+                    (
+                        final_rows,
+                        members_data,
+                        input_org_sha256,
+                        final_xls_sha256,
+                        release_info,
+                    ) = _invoke_dedup_org_tool(tool, org_input, side=side)
                 tool_release_info = release_info
 
             issues, filtered_rows, filtered_by_reason = _validate_and_aggregate_groups(
@@ -1263,11 +1531,17 @@ def create_handoff_bundle(
                 final_rows=final_rows,
                 members_data=members_data,
                 folder_hint=folder_label,
+                platform=norm_platform,
             )
 
             build_dir = bundle_dir / "builds" / slug
             build_dir.mkdir(parents=True, exist_ok=True)
-            preview_filename = f"preview_Result_None_None_MonkeyAEE_SH_{slug}_{ts_compact}.xls"
+            preview_prefix = (
+                "preview_Result_None_None_MonkeyAEE_SPRD"
+                if norm_platform == "unisoc"
+                else "preview_Result_None_None_MonkeyAEE_SH"
+            )
+            preview_filename = f"{preview_prefix}_{slug}_{ts_compact}.xls"
             review_filename = f"review_workbook_{slug}.xls"
             preview_rel = f"builds/{slug}/{preview_filename}"
             review_rel = f"builds/{slug}/{review_filename}"
@@ -1288,12 +1562,12 @@ def create_handoff_bundle(
             )
 
             baseline_dist = Counter(item["baseline_class"] for item in issues)
-            build_meta = col.builds_meta.get(build_name, {})
             build_entries.append(
                 {
                     "build": build_name,
                     "build_slug": slug,
                     "product": build_meta.get("product", ""),
+                    "suggested_target_folder_name": suggested_folder,
                     "device_count": len({ev.serial for ev in build_events}),
                     "unique_events": len(build_events),
                     "issue_count": len(issues),
@@ -1335,6 +1609,7 @@ def create_handoff_bundle(
             "created_by": username or (str(user_id) if user_id is not None else "unknown"),
             "plan_run_ids": [r.plan_run_id for r in col.runs],
             "snapshot_cutoff": col.snapshot_cutoff.isoformat(),
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "first_run_started_at": (
                 col.first_run_started_at.isoformat() if col.first_run_started_at else None
             ),
@@ -1353,6 +1628,8 @@ def create_handoff_bundle(
                     "plan_name": r.plan_name,
                     "status": r.status,
                     "partition_mode": r.partition_mode,
+                    "snapshot_source": r.snapshot_source,
+                    "snapshot_round_no": r.snapshot_round_no,
                     "project_key": r.project_key,
                     "jira_project_key": r.jira_project_key,
                     "hosts_expected": list(r.hosts_expected),
@@ -1385,6 +1662,7 @@ def create_handoff_bundle(
             "platform": norm_platform,
             "status": HANDOFF_STATUS_PENDING_EXPORT,
             "plan_run_ids": manifest_body["plan_run_ids"],
+            "allow_periodic_snapshot": col.allow_periodic_snapshot,
             "builds": [b["build"] for b in build_entries],
             "issue_count_total": sum(b["issue_count"] for b in build_entries),
             "coverage_complete": col.coverage_complete,
@@ -1538,7 +1816,12 @@ def list_handoff_bundles(
                 not_found_code="handoff_bundle_not_found",
                 not_found_msg="manifest missing",
             )
-            data = _validate_manifest_shape(json.loads(raw_text))
+            parsed = json.loads(raw_text)
+            # V2-S3-U3：V2 交付包与 V1 共用 _meta/handoff/ 受控根，按 schema 静默跳过
+            # 而非按损坏 manifest 告警（V1/V2 互不污染，ADR-0077 过渡期口径）。
+            if isinstance(parsed, dict) and parsed.get("schema") == "stp.v2_delivery_manifest":
+                continue
+            data = _validate_manifest_shape(parsed)
         except (JiraHandoffError, ValueError):
             logger.warning("skipping unreadable or corrupted handoff manifest: %s", child.name)
             continue

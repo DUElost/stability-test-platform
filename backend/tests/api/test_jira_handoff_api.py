@@ -66,8 +66,8 @@ def test_jira_handoff_api_end_to_end_and_error_codes(tmp_path: Path, monkeypatch
 
     client = TestClient(_build_app(db, authed=True))
 
-    # 1) platform 非字面 "mtk"（含 "unisoc" 与 "MTK "）→ 400
-    for bad_plat in ("unisoc", "MTK ", "MTK"):
+    # 1) platform 非白名单字面（仅允许 'mtk' / 'unisoc'）→ 400
+    for bad_plat in ("qcom", "MTK ", "MTK", "UNISOC"):
         r_bad_plat = client.post(
             "/api/v1/jira/handoff/preflight",
             json={"plan_run_ids": [201], "platform": bad_plat},
@@ -308,13 +308,13 @@ def test_jira_handoff_api_root_plan_run_id_validation_and_tree_expansion(
         == 422
     )
 
-    # 2) root_plan_run_id + 非字面 'mtk'（如 'unisoc'）仍被 400 硬拦截，无绕过
-    r_unisoc = client.post(
+    # 2) root_plan_run_id + 非白名单平台（如 'qcom' / 'UNISOC'）仍被 400 硬拦截，无绕过
+    r_bad_platform = client.post(
         "/api/v1/jira/handoff/preflight",
-        json={"root_plan_run_id": 301, "platform": "unisoc"},
+        json={"root_plan_run_id": 301, "platform": "qcom"},
     )
-    assert r_unisoc.status_code == 400
-    assert r_unisoc.json()["detail"]["code"] == "handoff_unsupported_platform"
+    assert r_bad_platform.status_code == 400
+    assert r_bad_platform.json()["detail"]["code"] == "handoff_unsupported_platform"
 
     # 3) 不存在的 root_plan_run_id → 404；展开超过 20 节点 → 400 handoff_too_many_runs
     r_404 = client.post(
@@ -366,3 +366,74 @@ def test_jira_handoff_api_root_plan_run_id_validation_and_tree_expansion(
     bundle = r_bundle_ok.json()["data"]
     assert bundle["status"] == "PENDING_EXPORT"
     assert bundle["plan_run_ids"] == [301, 302]
+
+
+def test_jira_handoff_api_allow_periodic_snapshot_opt_in(tmp_path: Path, monkeypatch):
+    """REST 契约：默认 allow_periodic_snapshot=False 拦截未终态 DEDUP_FIRST，显式 True 放行并透出 snapshot_source。"""
+    storage = tmp_path / "center"
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc)
+    db = _setup_base_db(run_id=401, hosts=("host-a",), started_at=t0)
+    db.runs[401].status = "RUNNING"
+    db.partition_modes.append(SimpleNamespace(plan_run_id=401, platform="mtk", mode="DEDUP_FIRST"))
+
+    dle1 = uuid4()
+    db.dles.append(
+        SimpleNamespace(
+            id=dle1, serial="SN001", platform="mtk", plan_run_id=401, host_id="host-a",
+            occurrence_key="occ-api-periodic", detected_at=t0 + timedelta(minutes=20),
+            local_path="/hdd/SN001/aee_exp/db.01.SWT", remote_path=None,
+        )
+    )
+    org = storage / "dedup" / "401" / "_rounds" / "3" / "mtk" / "host-a_org.xls"
+    row_path = "/s/SN001/aee_exp/db.01.SWT/d.DEC/__exp_main.txt"
+    _write_org_xls(org, [{"Path": row_path, "DeviceId": "SN001", "CausedBy": "PeriodicApiCrash"}])
+    _write_mapping_json(org, [{"sheet": "aeeexp", "row": 2, "path": row_path, "mapped": True, "dle_id": str(dle1), "occurrence_key": "occ-api-periodic"}])
+    db.scan_rounds.append(
+        SimpleNamespace(
+            id=3, plan_run_id=401, platform="mtk", round_no=3, kind="PERIODIC", status="CLOSED",
+            closed_at=t0 + timedelta(hours=1),
+            expected_set=[
+                {
+                    "host_id": "host-a", "platform": "mtk", "expected": True, "coverage": "RECEIVED",
+                    "reports": [{"storage_uri": str(org), "mapping_uri": str(org) + ".mapping.json", "empty_receipt": False}],
+                }
+            ],
+        )
+    )
+
+    tool = _create_stub_dedup_org_tool(tmp_path)
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_PYTHON", tool["python"])
+    monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", tool["script"])
+
+    client = TestClient(_build_app(db, authed=True))
+    cutoff = (t0 + timedelta(hours=2)).isoformat()
+
+    r_default = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"plan_run_ids": [401], "platform": "mtk", "snapshot_cutoff": cutoff},
+    )
+    assert r_default.status_code == 200
+    assert r_default.json()["data"]["gates"]["coverage_complete"] is False
+    assert r_default.json()["data"]["allow_periodic_snapshot"] is False
+
+    r_periodic = client.post(
+        "/api/v1/jira/handoff/preflight",
+        json={"plan_run_ids": [401], "platform": "mtk", "snapshot_cutoff": cutoff, "allow_periodic_snapshot": True},
+    )
+    assert r_periodic.status_code == 200
+    pdata = r_periodic.json()["data"]
+    assert pdata["gates"]["coverage_complete"] is True
+    assert pdata["allow_periodic_snapshot"] is True
+    assert pdata["runs"][0]["snapshot_source"] == "periodic"
+    assert pdata["runs"][0]["snapshot_round_no"] == 3
+
+    r_bundle = client.post(
+        "/api/v1/jira/handoff/bundles",
+        json={"plan_run_ids": [401], "platform": "mtk", "snapshot_cutoff": cutoff, "allow_periodic_snapshot": True},
+    )
+    assert r_bundle.status_code == 200
+    bdata = r_bundle.json()["data"]
+    assert bdata["allow_periodic_snapshot"] is True
+    assert bdata["runs"][0]["snapshot_source"] == "periodic"
+    assert bdata["runs"][0]["snapshot_round_no"] == 3

@@ -4,7 +4,9 @@
 # - 仅变更实际缺失或策略偏离的项；全部满足时跳过写入与重启；
 # - 禁用/回退严禁卸载共享系统包（dnsmasq-base / iptables / flash 包 / udev 规则）；
 # - 回退严禁降级 /usr/local/sbin/stp-agent-priv；
-# - usb_net 变更前先执行只读残余核验（台账 + br-stpusb-* + usbnet-status）。
+# - usb_net 变更前先执行统一只读受管状态核验（分离设备占用与已授权待用空桥），
+#   禁用/回退或出口配置变更前在维护窗口内调用非 --force usbnet-teardown，
+#   禁用完成后回读确认零残留（ADR-0071 v1.1）。
 ---
 - name: Converge or roll back host capabilities
   hosts: linux_hosts
@@ -20,8 +22,8 @@
         fi
       changed_when: false
       when:
-        - (ansible_user | default('')) != 'root'
-        - (ansible_become_password | default('') | length) == 0
+        - (ansible_user | default('') | string) != 'root'
+        - (ansible_become_password | default('') | string | length) == 0
 
     # ── 1. flash 能力前置（与 ensure_flash_prereqs.yml / group_vars 同源）─────
     - name: Check dialout group exists (#2133)
@@ -193,43 +195,31 @@
       changed_when: "'INSTALLED:' in agent_flash_prereq_pkgs.stdout"
       when: agent_ensure_flash_prereqs | default(false) | bool
 
-    # ── 2. usb_net 能力前置收敛 / 受控回退（ADR-0071 §3/§4/§6）───────────────
+    # ── 2. usb_net 能力前置收敛 / 受控回退（ADR-0071 v1.1 §3/§4/§6）───────────
     - name: Read-only residual check before usb_net configuration change (ADR-0071 §4.2)
       become: true
       ansible.builtin.shell: |
-        python3 - <<'PY'
-        import json, os, subprocess, sys
-        from pathlib import Path
-        ACTIVE = {"RESERVED", "PROVISIONING", "ACTIVE", "RELEASING", "RELEASE_FAILED"}
-        install_dir = "{{ agent_install_dir | default('/opt/stability-test-agent') }}"
-        for p in (Path(install_dir) / "usbnet-sessions.json", Path("/run/stp-agent/usbnet-sessions.json")):
-            if p.exists():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                for sid, row in (data.get("sessions") or {}).items():
-                    if isinstance(row, dict) and row.get("status") in ACTIVE:
-                        print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: ledger session {sid}")
-                        sys.exit(2)
-        ip_proc = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False)
-        if ip_proc.returncode != 0:
-            print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: ip link show failed")
-            sys.exit(2)
-        if any("br-stpusb-" in ln for ln in ip_proc.stdout.splitlines()):
-            print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: active br-stpusb bridge in kernel")
-            sys.exit(2)
-        priv = "/usr/local/sbin/stp-agent-priv"
-        if os.path.isfile(priv) and os.access(priv, os.X_OK):
-            st = subprocess.run([priv, "usbnet-status"], capture_output=True, text=True, check=False)
-            if st.returncode == 0:
-                payload = json.loads(st.stdout or "{}")
-                if payload.get("active_bindings"):
-                    print("STP_USBNET_RESIDUAL_OR_UNVERIFIED: priv active_bindings non-empty")
-                    sys.exit(2)
-            elif "STP_USBNET_DISABLED" not in f"{st.stdout} {st.stderr}":
-                print(f"STP_USBNET_RESIDUAL_OR_UNVERIFIED: usbnet-status rc={st.returncode}")
-                sys.exit(2)
-        print("OK: usbnet idle")
-        PY
+        python3 - --mode precheck \
+          --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+          <<'STP_USBNET_PROBE_EOF'
+        {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+        STP_USBNET_PROBE_EOF
+      register: agent_usbnet_precheck_task
       changed_when: false
+      when: agent_configure_usbnet | default(false) | bool
+
+    - name: Tear down idle managed usb_net facilities before disable or profile change (ADR-0071 §3.6)
+      become: true
+      ansible.builtin.shell: |
+        python3 - --mode teardown-if-needed \
+          --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+          --target-enabled "{{ 'true' if (agent_usbnet_enabled | default(false) | bool) else 'false' }}" \
+          --desired-config-b64 "{{ ({'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])), 'egress_profiles': (agent_usbnet_egress_profiles | default(agent_usbnet_default_egress_profiles))} | to_json | b64encode) }}" \
+          <<'STP_USBNET_PROBE_EOF'
+        {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+        STP_USBNET_PROBE_EOF
+      register: agent_usbnet_teardown_task
+      changed_when: "'TEARDOWN_DONE:' in (agent_usbnet_teardown_task.stdout | default(''))"
       when: agent_configure_usbnet | default(false) | bool
 
     - name: Install and verify agent privilege wrapper for usb_net (ADR-0037)
@@ -269,16 +259,7 @@
               'allowed_egresses': (agent_usbnet_allowed_egresses | default(['direct'])),
               'usbnet_max_devices': (agent_usbnet_max_devices | default(8) | int),
               'egress_profiles': (
-                agent_usbnet_egress_profiles | default({
-                  'direct': {
-                    'bridge': 'br-stpusb-dir',
-                    'subnet_cidr': '10.200.0.0/22',
-                    'upstream_dns': ['223.5.5.5', '114.114.114.114'],
-                    'uplink_iface': none,
-                    'local_dns_forward': false,
-                    'vpn_gateway_ips': [],
-                  },
-                })
+                agent_usbnet_egress_profiles | default(agent_usbnet_default_egress_profiles)
               ),
             } | to_nice_json
           }}
@@ -347,6 +328,21 @@
       when: >-
         (agent_flash_dialout.changed | default(false))
         or (agent_flash_plugdev.changed | default(false))
+        or (agent_usbnet_teardown_task.changed | default(false))
         or (agent_usbnet_conf_task.changed | default(false))
         or (agent_usbnet_env_task.changed | default(false))
         or (agent_priv_wrapper_copy.changed | default(false))
+
+    - name: Verify zero managed usb_net facility residue after disable or rollback (ADR-0071 §3.6)
+      become: true
+      ansible.builtin.shell: |
+        python3 - --mode verify-disabled \
+          --install-dir "{{ agent_install_dir | default('/opt/stability-test-agent') }}" \
+          <<'STP_USBNET_PROBE_EOF'
+        {{ lookup('file', (stp_repo_root | default((playbook_dir ~ '/../../..') | realpath)) ~ '/backend/services/usbnet_host_probe.py') }}
+        STP_USBNET_PROBE_EOF
+      register: agent_usbnet_verify_disabled_task
+      changed_when: false
+      when:
+        - agent_configure_usbnet | default(false) | bool
+        - not (agent_usbnet_enabled | default(false) | bool)

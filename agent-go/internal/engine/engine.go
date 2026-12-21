@@ -1,0 +1,1581 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
+	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
+	"github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	DefaultFlashKLaneLimit         = 2
+	DefaultMonitorInterval         = 15 * time.Second
+	DefaultCustomLoopInterval      = 30 * time.Second
+	DefaultForceDisarmTimeout      = 30 * time.Second
+	DefaultMaxForceDisarmTimeout   = 30 * time.Second
+	DefaultMonitorFailureThreshold = 3
+	DefaultCleanupStepTimeout      = 15 * time.Second
+)
+
+var (
+	// ErrInvalidDispatch indicates missing required fencing/identity fields on StageDispatchCommand.
+	ErrInvalidDispatch = errors.New("engine: invalid StageDispatchCommand")
+
+	// ErrDuplicateJob indicates the same (job_id, execution_epoch) is already active or pending ACK.
+	ErrDuplicateJob = errors.New("engine: job execution epoch already active or settled in outbox")
+
+	// ErrDeviceBusy indicates another active job already holds the device serial on this host.
+	ErrDeviceBusy = errors.New("engine: device serial already has an active job on this host")
+
+	// ErrJobNotActive indicates an abort or resume targeted a job not running on this host.
+	ErrJobNotActive = errors.New("engine: job not active on this host")
+
+	// ErrStaleFencing indicates an abort or resume carried a stale epoch or mismatched lease token.
+	ErrStaleFencing = errors.New("engine: stale execution_epoch or mismatched lease_fencing_token")
+)
+
+// EventSink is the narrow JetStream/KV publish surface needed by Manager
+// (satisfied by *natsclient.Client).
+type EventSink interface {
+	PutJobProgress(ctx context.Context, ev *agentv2.StageProgressEvent) (uint64, error)
+	PublishEventEnvelope(
+		ctx context.Context,
+		subject string,
+		msgID string,
+		env *agentv2.Envelope,
+	) (*jetstream.PubAck, error)
+}
+
+// CompletionOutbox persists and asynchronously replays authoritative JobCompletionReport
+// records until terminal JobCompletionAck (satisfied by *outbox.Dispatcher).
+type CompletionOutbox interface {
+	EnqueueAndNotify(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error)
+}
+
+// SettledLookup optionally checks whether a (job_id, execution_epoch) already has
+// an unacknowledged completion report on disk (satisfied by *outbox.Store).
+type SettledLookup interface {
+	HasJobEpoch(jobID int64, executionEpoch uint64) bool
+}
+
+// ManagerConfig configures the V2 Six-Stage Execution Engine.
+type ManagerConfig struct {
+	HostID                  string
+	FlashKLaneLimit         int
+	DefaultMonitorInterval  time.Duration
+	DefaultCustomInterval   time.Duration
+	DefaultForceDisarmLimit time.Duration
+	MaxForceDisarmLimit     time.Duration
+	MonitorFailureThreshold int
+	RequireBootCompleted4A  bool
+	Clock                   func() time.Time
+	OnError                 func(jobID int64, stage string, err error)
+}
+
+// Manager orchestrates concurrent per-device six-stage executions on a single host.
+type Manager struct {
+	cfg              ManagerConfig
+	executor         StepExecutor
+	sink             EventSink
+	outbox           CompletionOutbox
+	settledLookup    SettledLookup
+	collectorFactory LogCollectorFactory
+	flashLanes       *FlashLanePool
+
+	mainRootCtx      context.Context
+	mainRootCancel   context.CancelFunc
+	disarmRootCtx    context.Context
+	disarmRootCancel context.CancelFunc
+	shuttingDown     atomic.Bool
+
+	mu              sync.Mutex
+	activeJobs      map[int64]*activeJobHandle
+	bySerial        map[string]int64
+	highWaterEpochs map[int64]uint64
+	wg              sync.WaitGroup
+}
+
+// NewManager constructs a V2 Six-Stage Execution Engine Manager.
+func NewManager(
+	cfg ManagerConfig,
+	executor StepExecutor,
+	sink EventSink,
+	completionOutbox CompletionOutbox,
+	collectorFactory LogCollectorFactory,
+	settledLookup SettledLookup,
+) (*Manager, error) {
+	if strings.TrimSpace(cfg.HostID) == "" {
+		return nil, errors.New("engine: HostID is required")
+	}
+	if executor == nil {
+		return nil, errors.New("engine: StepExecutor is required")
+	}
+	if sink == nil {
+		return nil, errors.New("engine: EventSink is required")
+	}
+	if completionOutbox == nil {
+		return nil, errors.New("engine: CompletionOutbox is required")
+	}
+	if cfg.FlashKLaneLimit <= 0 {
+		cfg.FlashKLaneLimit = DefaultFlashKLaneLimit
+	}
+	if cfg.DefaultMonitorInterval <= 0 {
+		cfg.DefaultMonitorInterval = DefaultMonitorInterval
+	}
+	if cfg.DefaultCustomInterval <= 0 {
+		cfg.DefaultCustomInterval = DefaultCustomLoopInterval
+	}
+	if cfg.DefaultForceDisarmLimit <= 0 {
+		cfg.DefaultForceDisarmLimit = DefaultForceDisarmTimeout
+	}
+	if cfg.MaxForceDisarmLimit <= 0 {
+		cfg.MaxForceDisarmLimit = DefaultMaxForceDisarmTimeout
+	}
+	if cfg.DefaultForceDisarmLimit > cfg.MaxForceDisarmLimit {
+		cfg.DefaultForceDisarmLimit = cfg.MaxForceDisarmLimit
+	}
+	if cfg.MonitorFailureThreshold <= 0 {
+		cfg.MonitorFailureThreshold = DefaultMonitorFailureThreshold
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	if collectorFactory == nil {
+		collectorFactory = NewNoopCollectorFactory()
+	}
+
+	mainRootCtx, mainRootCancel := context.WithCancel(context.Background())
+	disarmRootCtx, disarmRootCancel := context.WithCancel(context.Background())
+	return &Manager{
+		cfg:              cfg,
+		executor:         executor,
+		sink:             sink,
+		outbox:           completionOutbox,
+		settledLookup:    settledLookup,
+		collectorFactory: collectorFactory,
+		flashLanes:       NewFlashLanePool(cfg.FlashKLaneLimit),
+		mainRootCtx:      mainRootCtx,
+		mainRootCancel:   mainRootCancel,
+		disarmRootCtx:    disarmRootCtx,
+		disarmRootCancel: disarmRootCancel,
+		activeJobs:       make(map[int64]*activeJobHandle),
+		bySerial:         make(map[string]int64),
+		highWaterEpochs:  make(map[int64]uint64),
+	}, nil
+}
+
+// FlashLanes exposes the host-level Stage 1 K-Lane pool for diagnostics/metrics.
+func (m *Manager) FlashLanes() *FlashLanePool {
+	return m.flashLanes
+}
+
+// ActiveJobCount returns the number of jobs currently executing on this host.
+func (m *Manager) ActiveJobCount() uint32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := len(m.activeJobs)
+	if n <= 0 {
+		return 0
+	}
+	if n > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(n)
+}
+
+// Shutdown signals all active jobs to stop Stages 1..4 and skip Stage 5B while
+// preserving a bounded Stage 5A Device Disarm window (ADR-0073 D5.1 / D5.3).
+// disarmRootCtx is cancelled only after all jobs finish or ctx expires.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.shuttingDown.Store(true)
+	m.mainRootCancel()
+	stopDisarmWatch := context.AfterFunc(ctx, m.disarmRootCancel)
+	defer stopDisarmWatch()
+
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		m.disarmRootCancel()
+		return nil
+	case <-ctx.Done():
+		m.disarmRootCancel()
+		// Give interrupted 5A goroutines a brief grace moment to flush INCOMPLETE
+		// reports into the durable disk outbox before returning.
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return ctx.Err()
+	}
+}
+
+// Wait blocks until all currently dispatched jobs have completed.
+func (m *Manager) Wait() {
+	m.wg.Wait()
+}
+
+// Dispatch validates a StageDispatchCommand, enforces per-device exclusivity,
+// monotonic execution_epoch fencing, and idempotency, then starts the job's
+// six-stage state machine asynchronously.
+func (m *Manager) Dispatch(cmd *agentv2.StageDispatchCommand) error {
+	if err := validateDispatch(cmd, m.cfg.HostID); err != nil {
+		return err
+	}
+	if m.shuttingDown.Load() || m.mainRootCtx.Err() != nil {
+		return context.Canceled
+	}
+
+	cloned := proto.Clone(cmd).(*agentv2.StageDispatchCommand)
+	jobID := cloned.GetJobId()
+	serial := strings.TrimSpace(cloned.GetDeviceSerial())
+	epoch := cloned.GetExecutionEpoch()
+
+	if m.settledLookup != nil && m.settledLookup.HasJobEpoch(jobID, epoch) {
+		return ErrDuplicateJob
+	}
+
+	m.mu.Lock()
+	if existing, ok := m.activeJobs[jobID]; ok {
+		activeEpoch := existing.currentEpoch()
+		m.mu.Unlock()
+		switch {
+		case epoch < activeEpoch:
+			return fmt.Errorf("%w: job %d active at epoch %d (incoming stale epoch %d)", ErrStaleFencing, jobID, activeEpoch, epoch)
+		case epoch == activeEpoch:
+			return ErrDuplicateJob
+		default:
+			return fmt.Errorf("%w: job %d active at epoch %d (incoming %d)", ErrDeviceBusy, jobID, activeEpoch, epoch)
+		}
+	}
+	if hw, ok := m.highWaterEpochs[jobID]; ok {
+		if epoch < hw {
+			m.mu.Unlock()
+			return fmt.Errorf("%w: job %d already reached epoch %d (incoming stale epoch %d)", ErrStaleFencing, jobID, hw, epoch)
+		}
+		if epoch == hw {
+			m.mu.Unlock()
+			return ErrDuplicateJob
+		}
+	}
+	if otherJobID, busy := m.bySerial[serial]; busy {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: serial %s held by job %d", ErrDeviceBusy, serial, otherJobID)
+	}
+
+	mainCtx, mainCancel := context.WithCancel(m.mainRootCtx)
+	disarmCtx, disarmCancel := context.WithCancel(m.disarmRootCtx)
+	collectCtx, collectCancel := context.WithCancel(m.mainRootCtx)
+
+	handle := &activeJobHandle{
+		jobID:             jobID,
+		deviceSerial:      serial,
+		executionEpoch:    epoch,
+		leaseFencingToken: cloned.GetLeaseFencingToken(),
+		mainCancel:        mainCancel,
+		disarmCancel:      disarmCancel,
+		collectCancel:     collectCancel,
+		forceLimitFn:      m.effectiveForceDisarmLimit,
+		curEpoch:          epoch,
+		resumeWait:        make(map[string]chan resumeOutcome),
+	}
+	m.activeJobs[jobID] = handle
+	m.bySerial[serial] = jobID
+	m.recordHighWaterLocked(jobID, epoch)
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		defer handle.stopTimers()
+		defer mainCancel()
+		defer disarmCancel()
+		defer collectCancel()
+		m.runJob(cloned, handle, mainCtx, disarmCtx, collectCtx)
+	}()
+	return nil
+}
+
+// HandleAbort validates fencing metadata and routes a tiered AbortCommand
+// (ADR-0073 D5.3) to the active job.
+func (m *Manager) HandleAbort(cmd *agentv2.AbortCommand) error {
+	if cmd == nil || cmd.GetJobId() <= 0 {
+		return errors.New("engine: invalid AbortCommand")
+	}
+	m.mu.Lock()
+	handle, ok := m.activeJobs[cmd.GetJobId()]
+	m.mu.Unlock()
+	if !ok {
+		return ErrJobNotActive
+	}
+	if err := checkFencing(handle, cmd.GetDeviceSerial(), cmd.GetExecutionEpoch(), cmd.GetLeaseFencingToken()); err != nil {
+		return err
+	}
+	handle.applyAbort(abortSignal{
+		force:                cmd.GetForce(),
+		skipDisarm:           cmd.GetSkipDisarm(),
+		disarmTimeoutSeconds: cmd.GetDisarmTimeoutSeconds(),
+		operator:             cmd.GetOperator(),
+		reason:               cmd.GetReason(),
+	})
+	return nil
+}
+
+// RequestResume initiates the fenced UNKNOWN -> RUNNING recovery handshake
+// (07-execution-protocol §1) for an active job and waits for the matching
+// JobResumeResponse delivered via HandleResumeResponse.
+func (m *Manager) RequestResume(ctx context.Context, jobID int64, requestID string, attempt uint32) (*agentv2.JobResumeResponse, error) {
+	if jobID <= 0 || strings.TrimSpace(requestID) == "" {
+		return nil, errors.New("engine: jobID and requestID are required for RequestResume")
+	}
+	m.mu.Lock()
+	handle, ok := m.activeJobs[jobID]
+	m.mu.Unlock()
+	if !ok {
+		return nil, ErrJobNotActive
+	}
+
+	ch := make(chan resumeOutcome, 1)
+	handle.resumeMu.Lock()
+	handle.resumeWait[requestID] = ch
+	handle.resumeMu.Unlock()
+	defer func() {
+		handle.resumeMu.Lock()
+		delete(handle.resumeWait, requestID)
+		handle.resumeMu.Unlock()
+	}()
+
+	req := &agentv2.JobResumeRequest{
+		RequestId:             requestID,
+		JobId:                 jobID,
+		HostId:                m.cfg.HostID,
+		DeviceSerial:          handle.deviceSerial,
+		CurrentExecutionEpoch: handle.currentEpoch(),
+		LeaseFencingToken:     handle.leaseFencingToken,
+		ResumeAttempt:         attempt,
+		RequestedAtUnixMs:     m.cfg.Clock().UnixMilli(),
+	}
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("resume:%d:%s", jobID, requestID),
+		EmittedAtUnixMs: req.RequestedAtUnixMs,
+		Payload: &agentv2.Envelope_JobResumeRequest{
+			JobResumeRequest: req,
+		},
+	}
+	if _, err := m.sink.PublishEventEnvelope(ctx, natsclient.JobEventSubject(jobID, "resume_request"), "resume:"+requestID, env); err != nil {
+		return nil, fmt.Errorf("engine: publish JobResumeRequest: %w", err)
+	}
+
+	select {
+	case out := <-ch:
+		return &agentv2.JobResumeResponse{
+			RequestId:             requestID,
+			JobId:                 jobID,
+			Granted:               out.granted,
+			GrantedExecutionEpoch: out.grantedEpoch,
+			LeaseFencingToken:     handle.leaseFencingToken,
+			RejectReason:          out.rejectReason,
+			RespondedAtUnixMs:     m.cfg.Clock().UnixMilli(),
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// HandleResumeResponse delivers a control-plane JobResumeResponse to a pending
+// RequestResume waiter and advances the job's execution_epoch when granted.
+func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
+	if resp == nil || resp.GetJobId() <= 0 || strings.TrimSpace(resp.GetRequestId()) == "" {
+		return errors.New("engine: invalid JobResumeResponse")
+	}
+	m.mu.Lock()
+	handle, ok := m.activeJobs[resp.GetJobId()]
+	m.mu.Unlock()
+	if !ok {
+		return ErrJobNotActive
+	}
+	if handle.leaseFencingToken > 0 && resp.GetLeaseFencingToken() != handle.leaseFencingToken {
+		return fmt.Errorf("%w: resume lease token %d != active %d", ErrStaleFencing, resp.GetLeaseFencingToken(), handle.leaseFencingToken)
+	}
+	if resp.GetGranted() && resp.GetGrantedExecutionEpoch() > handle.currentEpoch() {
+		handle.updateEpoch(resp.GetGrantedExecutionEpoch())
+		m.mu.Lock()
+		m.recordHighWaterLocked(resp.GetJobId(), resp.GetGrantedExecutionEpoch())
+		m.mu.Unlock()
+	}
+	handle.resumeMu.Lock()
+	ch, waiting := handle.resumeWait[resp.GetRequestId()]
+	handle.resumeMu.Unlock()
+	if waiting {
+		select {
+		case ch <- resumeOutcome{
+			granted:      resp.GetGranted(),
+			grantedEpoch: resp.GetGrantedExecutionEpoch(),
+			rejectReason: resp.GetRejectReason(),
+		}:
+		default:
+		}
+	}
+	return nil
+}
+
+type partitionedSteps struct {
+	flash       []*agentv2.StageStepSpec
+	preTest     []*agentv2.StageStepSpec
+	launch      []*agentv2.StageStepSpec
+	monitor4A   []*agentv2.StageStepSpec
+	collector4B []*agentv2.StageStepSpec
+	custom4C    []*agentv2.StageStepSpec
+	disarm5A    []*agentv2.StageStepSpec
+	collect5B   []*agentv2.StageStepSpec
+	cleanup5C   []*agentv2.StageStepSpec
+}
+
+func partitionSteps(steps []*agentv2.StageStepSpec) partitionedSteps {
+	var p partitionedSteps
+	for _, st := range steps {
+		if st == nil {
+			continue
+		}
+		switch st.GetStage() {
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH:
+			p.flash = append(p.flash, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST:
+			p.preTest = append(p.preTest, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH:
+			p.launch = append(p.launch, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR:
+			p.monitor4A = append(p.monitor4A, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL:
+			p.collector4B = append(p.collector4B, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM:
+			p.custom4C = append(p.custom4C, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM:
+			p.disarm5A = append(p.disarm5A, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT:
+			p.collect5B = append(p.collect5B, st)
+		case agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5C_CLEANUP:
+			p.cleanup5C = append(p.cleanup5C, st)
+		default:
+			// Unspecified stage defaults conservatively to PRE_TEST.
+			p.preTest = append(p.preTest, st)
+		}
+	}
+	return p
+}
+
+func (m *Manager) runJob(
+	cmd *agentv2.StageDispatchCommand,
+	handle *activeJobHandle,
+	mainCtx context.Context,
+	disarmCtx context.Context,
+	collectCtx context.Context,
+) {
+	info := JobInfo{
+		PlanRunID:         cmd.GetPlanRunId(),
+		RootPlanRunID:     cmd.GetRootPlanRunId(),
+		JobID:             cmd.GetJobId(),
+		HostID:            m.cfg.HostID,
+		DeviceSerial:      strings.TrimSpace(cmd.GetDeviceSerial()),
+		ExecutionEpoch:    cmd.GetExecutionEpoch(),
+		LeaseFencingToken: cmd.GetLeaseFencingToken(),
+		SpecialtyKey:      strings.TrimSpace(cmd.GetSpecialtyKey()),
+	}
+
+	parts := partitionSteps(cmd.GetSteps())
+
+	footprints := make(map[string]bool)
+	disarmResults := make(map[string]*agentv2.FamilyDisarmResult)
+
+	var (
+		mainFailedReason     string
+		mainTimedOut         bool
+		flashSucceeded       bool
+		hasLaunchReceipt     bool
+		launchMetrics        = map[string]any{}
+		collector            LogCollector
+		collectorFrozen      bool
+		baselineFreezeFailed bool
+		trackedSeq           atomic.Uint64
+		trackedOccCount      atomic.Uint64
+		logPublishFailed     atomic.Bool
+		custom4CErrors       atomic.Uint64
+		custom4CTicks        atomic.Uint64
+	)
+
+	emitCollectorHealth := func(rep *agentv2.CollectorHealthReport) {
+		if rep == nil {
+			return
+		}
+		cp := proto.Clone(rep).(*agentv2.CollectorHealthReport)
+		cp.JobId = info.JobID
+		cp.HostId = info.HostID
+		cp.DeviceSerial = info.DeviceSerial
+		cp.ExecutionEpoch = handle.currentEpoch()
+		cp.LeaseFencingToken = info.LeaseFencingToken
+		m.publishCollectorHealth(cp)
+	}
+	emitCollectorOcc := func(occ *agentv2.LogOccurrenceSummary) {
+		if occ == nil {
+			return
+		}
+		cp := proto.Clone(occ).(*agentv2.LogOccurrenceSummary)
+		cp.PlanRunId = info.PlanRunID
+		cp.RootPlanRunId = info.RootPlanRunID
+		cp.JobId = info.JobID
+		cp.HostId = info.HostID
+		cp.DeviceSerial = info.DeviceSerial
+		cp.ExecutionEpoch = handle.currentEpoch()
+		cp.LeaseFencingToken = info.LeaseFencingToken
+		if cp.StreamSeq == 0 {
+			cp.StreamSeq = trackedSeq.Add(1)
+		} else {
+			atomicMaxUint64(&trackedSeq, cp.StreamSeq)
+		}
+		// N6: derive canonical EventId from the live fenced ExecutionEpoch whenever
+		// the collector leaves EventId unset (handles JobResumeResponse e1 -> e2 cleanly).
+		if cp.EventId == "" {
+			cp.EventId = fmt.Sprintf("job-%d-e%d-seq-%d", info.JobID, cp.ExecutionEpoch, cp.StreamSeq)
+		}
+		trackedOccCount.Add(1)
+		if err := m.publishLogOccurrence(cp); err != nil {
+			logPublishFailed.Store(true)
+		}
+	}
+
+	// ── STAGE 1: FLASH (ADR-0073 D2 — skips software init_return_check, uses K-Lane) ──
+	if len(parts.flash) > 0 {
+		if err := m.flashLanes.Acquire(mainCtx); err != nil {
+			mainFailedReason = "flash_lane_acquire_aborted:" + err.Error()
+		} else {
+			footprints[FamilyFlashIntegrity] = true
+			flashOK := true
+			for _, st := range parts.flash {
+				if strings.EqualFold(NormalizeActionName(st.GetActionName()), "init_return_check") {
+					// ADR-0073 D2.2: skip software init_return_check in Stage 1 FLASH (#4004/#4368).
+					m.emitProgress(info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st.GetStepId(), agentv2.StageExecutionOutcome_STAGE_OUTCOME_SKIPPED, nil, "skipped software init_return_check in Stage 1 FLASH (ADR-0073 D2.2)", "")
+					continue
+				}
+				res, err := m.runTrackedStep(mainCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st)
+				if err != nil || res.ExitCode != 0 {
+					flashOK = false
+					if err != nil {
+						mainFailedReason = fmt.Sprintf("flash_step_error:%s:%v", st.GetStepId(), err)
+					} else {
+						mainFailedReason = fmt.Sprintf("flash_step_failed:%s:exit=%d", st.GetStepId(), res.ExitCode)
+					}
+					break
+				}
+			}
+			m.flashLanes.Release()
+			flashSucceeded = flashOK
+			if flashSucceeded {
+				disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
+					ObligationFamily: FamilyFlashIntegrity,
+					Result:           agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED,
+					ProbeEvidence:    "flash_stage_succeeded",
+					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+				}
+			} else {
+				status := agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
+				if handle.snapshotAbort() != nil || mainCtx.Err() != nil {
+					status = agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE
+				}
+				disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
+					ObligationFamily: FamilyFlashIntegrity,
+					Result:           status,
+					ProbeEvidence:    mainFailedReason,
+					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+				}
+			}
+		}
+	}
+
+	// ── STAGE 2: PRE_TEST ────────────────────────────────────────────────────────────
+	if mainFailedReason == "" && mainCtx.Err() == nil && len(parts.preTest) > 0 {
+		for _, st := range parts.preTest {
+			params := parseStepParams(st.GetParamsJson())
+			if fam := FootprintFamilyForStep(agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, st.GetActionName(), params); fam != "" {
+				footprints[fam] = true
+			}
+			res, err := m.runTrackedStep(mainCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, st)
+			if err != nil || res.ExitCode != 0 {
+				if err != nil {
+					mainFailedReason = fmt.Sprintf("pre_test_error:%s:%v", st.GetStepId(), err)
+				} else {
+					mainFailedReason = fmt.Sprintf("pre_test_failed:%s:exit=%d", st.GetStepId(), res.ExitCode)
+				}
+				break
+			}
+		}
+	}
+
+	// ── 4B BASELINE FREEZE BARRIER (strictly AFTER Stage 2 & BEFORE Stage 3!) ───────
+	entersActiveTest := len(parts.launch) > 0 ||
+		len(parts.monitor4A) > 0 ||
+		len(parts.collector4B) > 0 ||
+		len(parts.custom4C) > 0 ||
+		cmd.GetEffectiveDurationSeconds() > 0
+
+	if mainFailedReason == "" && mainCtx.Err() == nil && entersActiveTest {
+		collector = m.collectorFactory(info)
+		if collector != nil {
+			if aware, ok := collector.(CollectorEmitterAware); ok {
+				aware.SetEmitters(emitCollectorHealth, emitCollectorOcc)
+			}
+			frozenAt, err := collector.FreezeBaseline(mainCtx, info)
+			if err != nil {
+				baselineFreezeFailed = true
+				m.reportErr(info.JobID, "collector_freeze_baseline", err)
+				m.publishCollectorHealth(&agentv2.CollectorHealthReport{
+					JobId:             info.JobID,
+					HostId:            info.HostID,
+					DeviceSerial:      info.DeviceSerial,
+					Status:            HealthStatusFromError(err),
+					Detail:            "freeze_baseline_error:" + err.Error(),
+					ExecutionEpoch:    handle.currentEpoch(),
+					LeaseFencingToken: info.LeaseFencingToken,
+					StreamSeq:         0,
+				})
+			} else {
+				collectorFrozen = true
+				launchMetrics["baseline_frozen_at_unix_ms"] = frozenAt
+			}
+		}
+	}
+
+	// ── STAGE 3: TEST_LAUNCH + LaunchReceipt (ADR-0073 D3 duration anchor!) ─────────
+	if mainFailedReason == "" && mainCtx.Err() == nil && len(parts.launch) > 0 {
+		if specFam := SpecialtyObligationFamily(info.SpecialtyKey); specFam != "" {
+			footprints[specFam] = true
+		}
+		var mergedLaunch StepResult
+		for _, st := range parts.launch {
+			params := parseStepParams(st.GetParamsJson())
+			if fam := FootprintFamilyForStep(agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, st.GetActionName(), params); fam != "" {
+				footprints[fam] = true
+			}
+			res, err := m.runTrackedStep(mainCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, st)
+			if err != nil || res.ExitCode != 0 {
+				if err != nil {
+					mainFailedReason = fmt.Sprintf("launch_error:%s:%v", st.GetStepId(), err)
+				} else {
+					mainFailedReason = fmt.Sprintf("launch_failed:%s:exit=%d", st.GetStepId(), res.ExitCode)
+				}
+				break
+			}
+			if res.ActivePID > 0 {
+				mergedLaunch.ActivePID = res.ActivePID
+			}
+			if strings.TrimSpace(res.ProcessProbeEvidence) != "" {
+				mergedLaunch.ProcessProbeEvidence = res.ProcessProbeEvidence
+			}
+			if strings.TrimSpace(res.SegmentID) != "" {
+				mergedLaunch.SegmentID = res.SegmentID
+			}
+			if res.LaunchVerified {
+				mergedLaunch.LaunchVerified = true
+			}
+		}
+		if mainFailedReason == "" && mainCtx.Err() == nil {
+			launchedAt := m.cfg.Clock().UnixMilli()
+			receipt := &agentv2.LaunchReceipt{
+				JobId:                info.JobID,
+				DeviceSerial:         info.DeviceSerial,
+				ExecutionEpoch:       handle.currentEpoch(),
+				LeaseFencingToken:    info.LeaseFencingToken,
+				SpecialtyKey:         info.SpecialtyKey,
+				ActivePid:            mergedLaunch.ActivePID,
+				ProcessProbeEvidence: mergedLaunch.ProcessProbeEvidence,
+				SegmentId:            mergedLaunch.SegmentID,
+				LaunchedAtUnixMs:     launchedAt,
+				Verified:             mergedLaunch.LaunchVerified,
+			}
+			m.publishLaunchReceipt(receipt)
+			hasLaunchReceipt = true
+			launchMetrics["launched_at_unix_ms"] = launchedAt
+		}
+	}
+
+	// ── STAGE 4: ORTHOGONAL PARALLEL LOOPS (4A Monitor / 4B Log Funnel / 4C Custom) ─
+	hasStage4Work := cmd.GetEffectiveDurationSeconds() > 0 ||
+		len(parts.monitor4A) > 0 ||
+		len(parts.collector4B) > 0 ||
+		len(parts.custom4C) > 0
+
+	if mainFailedReason == "" && mainCtx.Err() == nil && hasStage4Work {
+		duration := time.Duration(cmd.GetEffectiveDurationSeconds()) * time.Second
+		var (
+			loopCtx    context.Context
+			cancelLoop context.CancelFunc
+		)
+		if duration > 0 {
+			// Effective test duration countdown starts ONLY HERE after Stage 3 LaunchReceipt!
+			loopCtx, cancelLoop = context.WithTimeout(mainCtx, duration)
+		} else {
+			loopCtx, cancelLoop = context.WithCancel(mainCtx)
+		}
+
+		var (
+			loopFailMu  sync.Mutex
+			loopFailMsg string
+			setLoopFail = func(reason string) {
+				loopFailMu.Lock()
+				if loopFailMsg == "" {
+					loopFailMsg = reason
+				}
+				loopFailMu.Unlock()
+				cancelLoop()
+			}
+			loopWG sync.WaitGroup
+		)
+
+		// Track 4B: isolated real-time log funnel collector goroutine.
+		if collector != nil && collectorFrozen {
+			loopWG.Add(1)
+			go func() {
+				defer loopWG.Done()
+				if err := collector.Run(loopCtx, info, emitCollectorHealth, emitCollectorOcc); err != nil && loopCtx.Err() == nil {
+					m.reportErr(info.JobID, "loop_4b_collector", err)
+					emitCollectorHealth(&agentv2.CollectorHealthReport{
+						Status: HealthStatusFromError(err),
+						Detail: err.Error(),
+					})
+				}
+			}()
+		}
+
+		// Optional explicit 4B script steps run isolated from 4A failure_streak.
+		for _, st := range parts.collector4B {
+			step := st
+			loopWG.Add(1)
+			go func() {
+				defer loopWG.Done()
+				m.runIsolatedPeriodicStep(loopCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL, step, m.cfg.DefaultCustomInterval, nil, nil)
+			}()
+		}
+
+		// Track 4C: each custom script loop runs in its own isolated non-fatal goroutine.
+		// ADR-0073 D4.1: 4C failures NEVER touch 4A failure_streak or kill the main job.
+		for _, st := range parts.custom4C {
+			step := st
+			loopWG.Add(1)
+			go func() {
+				defer loopWG.Done()
+				m.runIsolatedPeriodicStep(loopCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM, step, m.cfg.DefaultCustomInterval, &custom4CTicks, &custom4CErrors)
+			}()
+		}
+
+		// Track 4A: process monitor + sys.boot_completed=1 gate with private failure_streak.
+		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
+		loopWG.Add(1)
+		go func() {
+			defer loopWG.Done()
+			m.runMonitor4ALoop(loopCtx, info, handle, parts.monitor4A, duration > 0, offlineExpected, setLoopFail)
+			if duration == 0 {
+				// One-shot monitor without duration: stop 4B/4C after single monitor cycle.
+				cancelLoop()
+			}
+		}()
+
+		loopWG.Wait()
+		cancelLoop()
+
+		loopFailMu.Lock()
+		if loopFailMsg != "" {
+			mainFailedReason = loopFailMsg
+		} else if duration > 0 && mainCtx.Err() == nil && errors.Is(loopCtx.Err(), context.DeadlineExceeded) {
+			mainTimedOut = true
+		}
+		loopFailMu.Unlock()
+	}
+
+	// ── SETTLE AUTHORITATIVE TERMINAL STATUS BEFORE STAGE 5 (ADR-0048!) ────────────
+	// Stage 5A/5B/5C outcomes write ONLY to teardown_status & disarm_results;
+	// they MUST NEVER alter terminalStatus.
+	var (
+		terminalStatus    agentv2.JobTerminalStatus
+		terminationReason string
+	)
+	abortBefore5 := handle.snapshotAbort()
+	switch {
+	case abortBefore5 != nil:
+		terminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED
+		if r := strings.TrimSpace(abortBefore5.reason); r != "" {
+			terminationReason = "abort:" + r
+		} else {
+			terminationReason = "abort"
+		}
+	case m.shuttingDown.Load() || m.mainRootCtx.Err() != nil:
+		terminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED
+		terminationReason = "agent_shutdown"
+	case mainFailedReason != "":
+		terminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED
+		terminationReason = mainFailedReason
+	case mainTimedOut:
+		terminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED
+		terminationReason = "timeout"
+	default:
+		terminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED
+		terminationReason = "completed"
+	}
+
+	// ── STAGE 5A: DEVICE DISARM (ADR-0073 D5.1 / D5.3 Tiered Force + 6-Value) ──────
+	disarmDegraded := false
+	skippedByOperator := false
+
+	abortNow := handle.markEnter5A()
+	if abortNow != nil && abortNow.force && abortNow.skipDisarm {
+		// Tier 2 Hard Skip: skip 5A entirely, mark all unresolved footprints NOT_EXECUTED + skipped_by_operator=true.
+		skippedByOperator = true
+		for fam := range footprints {
+			if _, exists := disarmResults[fam]; exists {
+				continue
+			}
+			disarmResults[fam] = &agentv2.FamilyDisarmResult{
+				ObligationFamily:  fam,
+				Result:            agentv2.DisarmResultStatus_DISARM_RESULT_NOT_EXECUTED,
+				ProbeEvidence:     "skipped_by_operator",
+				SkippedByOperator: true,
+				VerifiedAtUnixMs:  m.cfg.Clock().UnixMilli(),
+			}
+		}
+		m.emitProgress(info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, "stage-5a", agentv2.StageExecutionOutcome_STAGE_OUTCOME_SKIPPED, mapToSortedDisarmSlice(disarmResults), "5A skipped by operator (force+skip_disarm)", "")
+	} else {
+		// Tier 0 (normal / graceful abort) or Tier 1 (default force=true, skip_disarm=false,
+		// or daemon graceful Shutdown: bounded <=30s while keeping disarmCtx alive).
+		stage5ACtx := disarmCtx
+		var cancel5A context.CancelFunc
+		isShutdownBounded := m.shuttingDown.Load() || m.mainRootCtx.Err() != nil
+		isForceBounded := (abortNow != nil && abortNow.force) || isShutdownBounded
+		if isForceBounded {
+			var reqSec uint32
+			if abortNow != nil {
+				reqSec = abortNow.disarmTimeoutSeconds
+			}
+			limit := m.effectiveForceDisarmLimit(reqSec)
+			stage5ACtx, cancel5A = context.WithTimeout(disarmCtx, limit)
+		}
+
+		for _, st := range parts.disarm5A {
+			if stage5ACtx.Err() != nil {
+				break
+			}
+			params := parseStepParams(st.GetParamsJson())
+			fam := DisarmFamilyForStep(st.GetActionName(), params, info.SpecialtyKey)
+			res, err := m.runTrackedStep(stage5ACtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, st)
+			status, evidence := ClassifyDisarmOutcome(res, err)
+			if status != agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+				disarmDegraded = true
+			}
+			if fam != "" {
+				postStepAbort := handle.snapshotAbort()
+				opSkipped := postStepAbort != nil && postStepAbort.force && postStepAbort.skipDisarm && status != agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED
+				dr := &agentv2.FamilyDisarmResult{
+					ObligationFamily:    fam,
+					Result:              status,
+					ProbeEvidence:       evidence,
+					DisarmActionName:    NormalizeActionName(st.GetActionName()),
+					DisarmActionVersion: st.GetActionVersion(),
+					SkippedByOperator:   opSkipped,
+					VerifiedAtUnixMs:    m.cfg.Clock().UnixMilli(),
+				}
+				mergeFamilyDisarmResult(disarmResults, dr)
+			}
+		}
+
+		if cancel5A != nil {
+			cancel5A()
+		}
+
+		// Fill any remaining active footprint family that never achieved an explicit 5A outcome.
+		post5AAbort := handle.snapshotAbort()
+		escalatedSkip := post5AAbort != nil && post5AAbort.force && post5AAbort.skipDisarm
+		for fam := range footprints {
+			if _, exists := disarmResults[fam]; exists {
+				continue
+			}
+			disarmDegraded = true
+			if escalatedSkip {
+				skippedByOperator = true
+				disarmResults[fam] = &agentv2.FamilyDisarmResult{
+					ObligationFamily:  fam,
+					Result:            agentv2.DisarmResultStatus_DISARM_RESULT_NOT_EXECUTED,
+					ProbeEvidence:     "skipped_by_operator",
+					SkippedByOperator: true,
+					VerifiedAtUnixMs:  m.cfg.Clock().UnixMilli(),
+				}
+			} else if stage5ACtx.Err() != nil {
+				evidence := "disarm_timeout_or_cancelled"
+				if isForceBounded && errors.Is(stage5ACtx.Err(), context.DeadlineExceeded) {
+					evidence = "force_disarm_timeout"
+				}
+				disarmResults[fam] = &agentv2.FamilyDisarmResult{
+					ObligationFamily: fam,
+					Result:           agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE,
+					ProbeEvidence:    evidence,
+					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+				}
+			} else {
+				disarmResults[fam] = &agentv2.FamilyDisarmResult{
+					ObligationFamily: fam,
+					Result:           agentv2.DisarmResultStatus_DISARM_RESULT_NOT_EXECUTED,
+					ProbeEvidence:    "no_disarm_step_configured",
+					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+				}
+			}
+		}
+
+		sorted5A := mapToSortedDisarmSlice(disarmResults)
+		for _, dr := range sorted5A {
+			if dr.GetResult() != agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+				disarmDegraded = true
+			}
+		}
+		if len(parts.disarm5A) > 0 || len(sorted5A) > 0 {
+			outcome := agentv2.StageExecutionOutcome_STAGE_OUTCOME_SUCCEEDED
+			if disarmDegraded {
+				outcome = agentv2.StageExecutionOutcome_STAGE_OUTCOME_FAILED
+			}
+			m.emitProgress(info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, "stage-5a-summary", outcome, sorted5A, "5A disarm stage finished", "")
+		}
+	}
+
+	// ── STAGE 5B: RESULT COLLECT (Best-Effort, Skipped on force=true / shutdown, ZERO Debt!) ──
+	collectDegraded := baselineFreezeFailed
+	finalSeq := trackedSeq.Load()
+	finalOccCount := trackedOccCount.Load()
+	logStreamComplete := !entersActiveTest // flash-only/pre-test-only jobs have no 4B log stream
+
+	abortFor5B := handle.snapshotAbort()
+	skip5B := (abortFor5B != nil && abortFor5B.force) || m.shuttingDown.Load() || m.mainRootCtx.Err() != nil
+	if skip5B {
+		// ADR-0073 D5.3: force=true and daemon shutdown skip 5B Result Collect.
+		if entersActiveTest {
+			logStreamComplete = false
+		}
+		m.emitProgress(info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT, "stage-5b", agentv2.StageExecutionOutcome_STAGE_OUTCOME_SKIPPED, nil, "5B collect skipped due to force abort or shutdown", "")
+	} else {
+		for _, st := range parts.collect5B {
+			if collectCtx.Err() != nil {
+				collectDegraded = true
+				break
+			}
+			res, err := m.runTrackedStep(collectCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT, st)
+			if err != nil || res.ExitCode != 0 {
+				// ADR-0073 D5.1: 5B failures record evidence gap ONLY, NEVER create debt or alter terminalStatus.
+				collectDegraded = true
+			}
+		}
+		if collector != nil && collectorFrozen {
+			wm, err := collector.FlushFinal(collectCtx, info)
+			if curSeq := trackedSeq.Load(); curSeq > finalSeq {
+				finalSeq = curSeq
+			}
+			if curOcc := trackedOccCount.Load(); curOcc > finalOccCount {
+				finalOccCount = curOcc
+			}
+			if wm.FinalSeq > finalSeq {
+				finalSeq = wm.FinalSeq
+			}
+			if wm.OccurrenceCount > finalOccCount {
+				finalOccCount = wm.OccurrenceCount
+			}
+			if err != nil {
+				collectDegraded = true
+				logStreamComplete = false
+				m.reportErr(info.JobID, "post_5b_collector_flush", err)
+			} else {
+				logStreamComplete = wm.Complete
+			}
+		}
+		if logPublishFailed.Load() {
+			// Fail-closed watermark: never claim log_stream_complete=true when any
+			// LogOccurrenceSummary exhausted NATS JetStream publish retries.
+			collectDegraded = true
+			logStreamComplete = false
+		}
+	}
+
+	// ── STAGE 5C: AGENT CLEANUP (Bounded, Local Resource Drain) ────────────────────
+	cleanupDegraded := false
+	if len(parts.cleanup5C) > 0 {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), DefaultCleanupStepTimeout*time.Duration(len(parts.cleanup5C)))
+		for _, st := range parts.cleanup5C {
+			res, err := m.runTrackedStep(cleanupCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5C_CLEANUP, st)
+			if err != nil || res.ExitCode != 0 {
+				cleanupDegraded = true
+			}
+		}
+		cancelCleanup()
+	}
+
+	// ── AUTHORITATIVE TERMINAL COMPLETION VIA DURABLE DISK OUTBOX (ADR-0073 D5.2) ──
+	teardownStatus := computeTeardownStatus(skippedByOperator, disarmDegraded, collectDegraded, cleanupDegraded)
+	launchMetrics["custom_4c_ticks"] = custom4CTicks.Load()
+	launchMetrics["custom_4c_errors"] = custom4CErrors.Load()
+	metricsBytes, _ := json.Marshal(launchMetrics)
+
+	finalEpoch := handle.currentEpoch()
+	sortedDisarms := mapToSortedDisarmSlice(disarmResults)
+	completionID := fmt.Sprintf("comp-%d-e%d-l%d", info.JobID, finalEpoch, info.LeaseFencingToken)
+
+	report := &agentv2.JobCompletionReport{
+		CompletionId:       completionID,
+		PlanRunId:          info.PlanRunID,
+		RootPlanRunId:      info.RootPlanRunID,
+		JobId:              info.JobID,
+		HostId:             info.HostID,
+		DeviceSerial:       info.DeviceSerial,
+		ExecutionEpoch:     finalEpoch,
+		LeaseFencingToken:  info.LeaseFencingToken,
+		TerminalStatus:     terminalStatus,
+		TerminationReason:  terminationReason,
+		TeardownStatus:     teardownStatus,
+		DisarmResults:      sortedDisarms,
+		LogStreamFinalSeq:  finalSeq,
+		LogOccurrenceCount: finalOccCount,
+		LogStreamComplete:  logStreamComplete,
+		HasLaunchReceipt:   hasLaunchReceipt,
+		MetricsJson:        string(metricsBytes),
+		CompletedAtUnixMs:  m.cfg.Clock().UnixMilli(),
+	}
+
+	if _, err := m.outbox.EnqueueAndNotify(report); err != nil {
+		m.reportErr(info.JobID, "outbox_enqueue", err)
+	}
+
+	// Release active in-memory registration ONLY AFTER durable outbox write completes.
+	m.mu.Lock()
+	m.recordHighWaterLocked(info.JobID, finalEpoch)
+	delete(m.activeJobs, info.JobID)
+	if m.bySerial[info.DeviceSerial] == info.JobID {
+		delete(m.bySerial, info.DeviceSerial)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) runMonitor4ALoop(
+	ctx context.Context,
+	info JobInfo,
+	handle *activeJobHandle,
+	steps []*agentv2.StageStepSpec,
+	hasDuration bool,
+	offlineExpected bool,
+	onFatal func(reason string),
+) {
+	interval := m.cfg.DefaultMonitorInterval
+	foundExplicit := false
+	for _, st := range steps {
+		if st.GetIntervalSeconds() > 0 {
+			cand := time.Duration(st.GetIntervalSeconds()) * time.Second
+			if !foundExplicit || cand < interval {
+				interval = cand
+				foundExplicit = true
+			}
+		}
+	}
+	if interval <= 0 {
+		interval = DefaultMonitorInterval
+	}
+
+	enforceBootGate := m.cfg.RequireBootCompleted4A && !offlineExpected && !hasBootCompletedStep(steps)
+
+	// Pure duration wait when no 4A steps and implicit boot gate is inactive.
+	if len(steps) == 0 && !enforceBootGate {
+		if hasDuration {
+			<-ctx.Done()
+		}
+		return
+	}
+
+	failureStreak4A := 0
+	runOneCycle := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		cycleOK := true
+		failDetail := ""
+
+		// ADR-0073 D4.1 (#4222) + ADR-0072 D2.1: enforce sys.boot_completed=1 online
+		// readiness baseline on non-offline-expected specialties.
+		if enforceBootGate {
+			bootStep := &agentv2.StageStepSpec{
+				StepId:     "builtin-boot-completed-4a",
+				Stage:      agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,
+				ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN,
+				ActionName: "check_boot_completed",
+			}
+			res, err := m.runTrackedStep(ctx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, bootStep)
+			if err != nil || res.ExitCode != 0 {
+				if ctx.Err() != nil {
+					return false
+				}
+				cycleOK = false
+				failDetail = "boot_completed_not_ready"
+			}
+		}
+
+		if cycleOK {
+			for _, st := range steps {
+				if ctx.Err() != nil {
+					return false
+				}
+				res, err := m.runTrackedStep(ctx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, st)
+				if err != nil || res.ExitCode != 0 {
+					if ctx.Err() != nil {
+						return false
+					}
+					cycleOK = false
+					if err != nil {
+						failDetail = fmt.Sprintf("monitor_4a_error:%s:%v", st.GetStepId(), err)
+					} else {
+						failDetail = fmt.Sprintf("monitor_4a_failed:%s:exit=%d", st.GetStepId(), res.ExitCode)
+					}
+					break
+				}
+			}
+		}
+
+		if cycleOK {
+			failureStreak4A = 0
+			return true
+		}
+		failureStreak4A++
+		if failureStreak4A >= m.cfg.MonitorFailureThreshold {
+			onFatal(fmt.Sprintf("%s (streak=%d)", failDetail, failureStreak4A))
+			return false
+		}
+		return true
+	}
+
+	if !runOneCycle() || !hasDuration {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !runOneCycle() {
+				return
+			}
+		}
+	}
+}
+
+func (m *Manager) runIsolatedPeriodicStep(
+	ctx context.Context,
+	info JobInfo,
+	handle *activeJobHandle,
+	stage agentv2.WorkflowStage,
+	step *agentv2.StageStepSpec,
+	defaultInterval time.Duration,
+	ticks *atomic.Uint64,
+	errCount *atomic.Uint64,
+) {
+	baseInterval := time.Duration(step.GetIntervalSeconds()) * time.Second
+	if baseInterval <= 0 {
+		baseInterval = defaultInterval
+	}
+	maxBackoff := baseInterval * 4
+	if maxBackoff < time.Second {
+		maxBackoff = time.Second
+	}
+
+	curWait := baseInterval
+	execTick := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if ticks != nil {
+			ticks.Add(1)
+		}
+		res, err := m.runTrackedStep(ctx, info, handle, stage, step)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil || res.ExitCode != 0 {
+			if errCount != nil {
+				errCount.Add(1)
+			}
+			curWait = minDur(curWait*2, maxBackoff)
+		} else {
+			curWait = baseInterval
+		}
+	}
+
+	execTick()
+	for {
+		timer := time.NewTimer(curWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			execTick()
+		}
+	}
+}
+
+func (m *Manager) runTrackedStep(
+	ctx context.Context,
+	info JobInfo,
+	handle *activeJobHandle,
+	stage agentv2.WorkflowStage,
+	step *agentv2.StageStepSpec,
+) (StepResult, error) {
+	m.emitProgress(info, handle, stage, step.GetStepId(), agentv2.StageExecutionOutcome_STAGE_OUTCOME_RUNNING, nil, "step started", "")
+
+	sctx := StepContext{
+		JobInfo: info,
+		Stage:   stage,
+		Step:    step,
+		Params:  parseStepParams(step.GetParamsJson()),
+	}
+	sctx.ExecutionEpoch = handle.currentEpoch()
+
+	res, err := m.executor.Execute(ctx, sctx)
+
+	outcome := agentv2.StageExecutionOutcome_STAGE_OUTCOME_SUCCEEDED
+	msg := res.Message
+	switch {
+	case err != nil && errors.Is(err, context.DeadlineExceeded), res.TimedOut:
+		outcome = agentv2.StageExecutionOutcome_STAGE_OUTCOME_TIMED_OUT
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+	case err != nil && errors.Is(err, context.Canceled), res.KilledByCancel:
+		outcome = agentv2.StageExecutionOutcome_STAGE_OUTCOME_ABORTED
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+	case err != nil:
+		outcome = agentv2.StageExecutionOutcome_STAGE_OUTCOME_FAILED
+		if msg == "" {
+			msg = err.Error()
+		}
+	case res.ExitCode != 0:
+		outcome = agentv2.StageExecutionOutcome_STAGE_OUTCOME_FAILED
+		if msg == "" {
+			msg = fmt.Sprintf("exit_code=%d", res.ExitCode)
+		}
+	}
+
+	m.emitProgress(info, handle, stage, step.GetStepId(), outcome, nil, msg, res.MetricsJSON)
+	return res, err
+}
+
+func (m *Manager) emitProgress(
+	info JobInfo,
+	handle *activeJobHandle,
+	stage agentv2.WorkflowStage,
+	stepID string,
+	outcome agentv2.StageExecutionOutcome,
+	disarm []*agentv2.FamilyDisarmResult,
+	msg string,
+	metricsJSON string,
+) {
+	nowMs := m.cfg.Clock().UnixMilli()
+	ev := &agentv2.StageProgressEvent{
+		JobId:             info.JobID,
+		DeviceSerial:      info.DeviceSerial,
+		ExecutionEpoch:    handle.currentEpoch(),
+		LeaseFencingToken: info.LeaseFencingToken,
+		Stage:             stage,
+		StepId:            stepID,
+		Outcome:           outcome,
+		DisarmResults:     disarm,
+		Message:           truncateText(msg, 512),
+		MetricsJson:       metricsJSON,
+		EmittedAtUnixMs:   nowMs,
+	}
+	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
+		m.reportErr(info.JobID, "put_job_progress", err)
+	}
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("prog:%d:%s:%d", info.JobID, stepID, nowMs),
+		EmittedAtUnixMs: nowMs,
+		Payload: &agentv2.Envelope_StageProgress{
+			StageProgress: ev,
+		},
+	}
+	if _, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(info.JobID, "progress"), "", env); err != nil {
+		m.reportErr(info.JobID, "publish_stage_progress", err)
+	}
+}
+
+func (m *Manager) publishLaunchReceipt(receipt *agentv2.LaunchReceipt) {
+	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("launch:%d:e%d", receipt.GetJobId(), receipt.GetExecutionEpoch()),
+		EmittedAtUnixMs: receipt.GetLaunchedAtUnixMs(),
+		Payload: &agentv2.Envelope_LaunchReceipt{
+			LaunchReceipt: receipt,
+		},
+	}
+	msgID := fmt.Sprintf("launch:%d:e%d", receipt.GetJobId(), receipt.GetExecutionEpoch())
+	if _, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(receipt.GetJobId(), "launch"), msgID, env); err != nil {
+		m.reportErr(receipt.GetJobId(), "publish_launch_receipt", err)
+	}
+}
+
+func (m *Manager) publishCollectorHealth(rep *agentv2.CollectorHealthReport) {
+	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("chealth:%d:e%d", rep.GetJobId(), rep.GetExecutionEpoch()),
+		EmittedAtUnixMs: m.cfg.Clock().UnixMilli(),
+		Payload: &agentv2.Envelope_CollectorHealth{
+			CollectorHealth: rep,
+		},
+	}
+	if _, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(rep.GetJobId(), "collector_health"), "", env); err != nil {
+		m.reportErr(rep.GetJobId(), "publish_collector_health", err)
+	}
+}
+
+func (m *Manager) publishLogOccurrence(occ *agentv2.LogOccurrenceSummary) error {
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("logocc:%d:%d", occ.GetJobId(), occ.GetStreamSeq()),
+		EmittedAtUnixMs: m.cfg.Clock().UnixMilli(),
+		Payload: &agentv2.Envelope_LogOccurrenceSummary{
+			LogOccurrenceSummary: occ,
+		},
+	}
+	msgID := ""
+	if occ.GetEventId() != "" {
+		msgID = "occ:" + occ.GetEventId()
+	}
+
+	var lastErr error
+	backoffs := [...]time.Duration{0, 50 * time.Millisecond, 150 * time.Millisecond}
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-m.mainRootCtx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					m.reportErr(occ.GetJobId(), "publish_log_occurrence", lastErr)
+					return lastErr
+				}
+				return m.mainRootCtx.Err()
+			}
+		}
+		pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(occ.GetJobId(), "log_occurrence"), msgID, env)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == len(backoffs)-1 {
+			m.reportErr(occ.GetJobId(), "publish_log_occurrence", lastErr)
+		}
+	}
+	return lastErr
+}
+
+func (m *Manager) reportErr(jobID int64, stage string, err error) {
+	if err != nil && m.cfg.OnError != nil {
+		m.cfg.OnError(jobID, stage, err)
+	}
+}
+
+func validateDispatch(cmd *agentv2.StageDispatchCommand, expectedHostID string) error {
+	if cmd == nil {
+		return fmt.Errorf("%w: nil command", ErrInvalidDispatch)
+	}
+	if cmd.GetJobId() <= 0 {
+		return fmt.Errorf("%w: job_id must be > 0", ErrInvalidDispatch)
+	}
+	if strings.TrimSpace(cmd.GetDeviceSerial()) == "" {
+		return fmt.Errorf("%w: device_serial is required", ErrInvalidDispatch)
+	}
+	if cmd.GetExecutionEpoch() == 0 {
+		return fmt.Errorf("%w: execution_epoch must be > 0", ErrInvalidDispatch)
+	}
+	if len(cmd.GetSteps()) == 0 {
+		return fmt.Errorf("%w: steps must not be empty", ErrInvalidDispatch)
+	}
+	if h := strings.TrimSpace(cmd.GetHostId()); h != "" && h != expectedHostID {
+		return fmt.Errorf("%w: host_id %q does not match local host %q", ErrInvalidDispatch, h, expectedHostID)
+	}
+	return nil
+}
+
+func checkFencing(handle *activeJobHandle, serial string, epoch, leaseToken uint64) error {
+	if s := strings.TrimSpace(serial); s != "" && s != handle.deviceSerial {
+		return fmt.Errorf("%w: serial mismatch %q != %q", ErrStaleFencing, s, handle.deviceSerial)
+	}
+	if epoch == 0 || epoch < handle.currentEpoch() {
+		return fmt.Errorf("%w: epoch %d < active %d", ErrStaleFencing, epoch, handle.currentEpoch())
+	}
+	if handle.leaseFencingToken > 0 && leaseToken != handle.leaseFencingToken {
+		return fmt.Errorf("%w: lease token %d != active %d", ErrStaleFencing, leaseToken, handle.leaseFencingToken)
+	}
+	return nil
+}
+
+func (m *Manager) recordHighWaterLocked(jobID int64, epoch uint64) {
+	if jobID <= 0 || epoch == 0 {
+		return
+	}
+	if cur, ok := m.highWaterEpochs[jobID]; ok && cur >= epoch {
+		return
+	}
+	if len(m.highWaterEpochs) >= 10000 {
+		for id := range m.highWaterEpochs {
+			if _, active := m.activeJobs[id]; !active {
+				delete(m.highWaterEpochs, id)
+				if len(m.highWaterEpochs) < 9000 {
+					break
+				}
+			}
+		}
+	}
+	m.highWaterEpochs[jobID] = epoch
+}
+
+func atomicMaxUint64(target *atomic.Uint64, val uint64) {
+	for {
+		cur := target.Load()
+		if val <= cur {
+			return
+		}
+		if target.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+func mergeFamilyDisarmResult(dst map[string]*agentv2.FamilyDisarmResult, incoming *agentv2.FamilyDisarmResult) {
+	if incoming == nil || incoming.GetObligationFamily() == "" {
+		return
+	}
+	fam := incoming.GetObligationFamily()
+	existing, ok := dst[fam]
+	if !ok {
+		dst[fam] = incoming
+		return
+	}
+	// Confirmed readback from a later disarm step supersedes earlier non-confirmed status;
+	// otherwise keep the stricter (higher severity) failure status.
+	if incoming.GetResult() == agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+		dst[fam] = incoming
+		return
+	}
+	if disarmSeverity(incoming.GetResult()) >= disarmSeverity(existing.GetResult()) {
+		dst[fam] = incoming
+	}
+}
+
+func disarmSeverity(s agentv2.DisarmResultStatus) int {
+	switch s {
+	case agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED:
+		return 1
+	case agentv2.DisarmResultStatus_DISARM_RESULT_EXECUTED_UNVERIFIED:
+		return 2
+	case agentv2.DisarmResultStatus_DISARM_RESULT_NOT_EXECUTED:
+		return 3
+	case agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE:
+		return 4
+	case agentv2.DisarmResultStatus_DISARM_RESULT_FAILED:
+		return 5
+	case agentv2.DisarmResultStatus_DISARM_RESULT_READBACK_FAILED:
+		return 6
+	default:
+		return 7
+	}
+}
+
+func mapToSortedDisarmSlice(m map[string]*agentv2.FamilyDisarmResult) []*agentv2.FamilyDisarmResult {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]*agentv2.FamilyDisarmResult, 0, len(m))
+	for _, dr := range m {
+		out = append(out, proto.Clone(dr).(*agentv2.FamilyDisarmResult))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].GetObligationFamily() < out[j].GetObligationFamily()
+	})
+	return out
+}
+
+func computeTeardownStatus(skipped, disarmDegraded, collectDegraded, cleanupDegraded bool) string {
+	if skipped {
+		return "skipped_by_operator"
+	}
+	switch {
+	case !disarmDegraded && !collectDegraded && !cleanupDegraded:
+		return "clean"
+	case disarmDegraded && !collectDegraded && !cleanupDegraded:
+		return "disarm_degraded"
+	case !disarmDegraded && collectDegraded && !cleanupDegraded:
+		return "collect_degraded"
+	case !disarmDegraded && !collectDegraded && cleanupDegraded:
+		return "cleanup_degraded"
+	default:
+		return "degraded"
+	}
+}
+
+func hasBootCompletedStep(steps []*agentv2.StageStepSpec) bool {
+	for _, st := range steps {
+		if st.GetActionKind() == agentv2.ActionKind_ACTION_KIND_BUILTIN &&
+			strings.EqualFold(NormalizeActionName(st.GetActionName()), "check_boot_completed") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) effectiveForceDisarmLimit(requestedSec uint32) time.Duration {
+	limit := m.cfg.DefaultForceDisarmLimit
+	if requestedSec > 0 {
+		req := time.Duration(requestedSec) * time.Second
+		if req < limit || req <= m.cfg.MaxForceDisarmLimit {
+			limit = req
+		}
+	}
+	if limit > m.cfg.MaxForceDisarmLimit {
+		limit = m.cfg.MaxForceDisarmLimit
+	}
+	return limit
+}
+
+func minDur(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}

@@ -308,6 +308,7 @@ def test_contracts_scan_surface_is_not_empty():
         "pipeline_validator.py",
         "legacy_aee.py",
         "specialty_registry.py",
+        "usb_net.py",
     } <= names, names
 
 

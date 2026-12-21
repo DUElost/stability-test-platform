@@ -22,10 +22,17 @@ class HandoffPreflightIn(BaseModel):
         ge=1,
         description="B20 W3-U3：按根专项任务自动展开全树拓扑序 plan_run_ids（与 plan_run_ids 二选一）",
     )
-    platform: str = Field(default="mtk", description="一期仅支持字面 'mtk'；非字面 'mtk' 返回 400")
+    platform: str = Field(
+        default="mtk",
+        description="支持字面 'mtk' 或 'unisoc'；其他值返回 400",
+    )
     snapshot_cutoff: Optional[datetime] = Field(
         default=None,
         description="冻结快照截止时间（同时冻结 DLE 观测与分片选择；默认当前 UTC）",
+    )
+    allow_periodic_snapshot: bool = Field(
+        default=False,
+        description="可选：显式允许在缺少已关闭 FINAL/现行报表时读取最新已关闭 PERIODIC 轮次作为运行中快照（默认 false 仍锁终态）",
     )
 
     @model_validator(mode="after")
@@ -56,6 +63,8 @@ class HandoffRunCoverageOut(BaseModel):
     plan_name: str
     status: str
     partition_mode: str
+    snapshot_source: str = Field(default="final")
+    snapshot_round_no: Optional[int] = None
     started_at: Optional[str] = None
     ended_at: Optional[str] = None
     project_key: Optional[str] = None
@@ -92,6 +101,7 @@ class HandoffBuildPreviewOut(BaseModel):
     product: str = ""
     device_count: int
     unique_event_count: int
+    suggested_target_folder_name: Optional[str] = None
 
 
 class HandoffGatesOut(BaseModel):
@@ -104,6 +114,7 @@ class HandoffGatesOut(BaseModel):
 class HandoffPreflightOut(BaseModel):
     platform: str
     snapshot_cutoff: str
+    allow_periodic_snapshot: bool = False
     first_run_started_at: Optional[str] = None
     runs: list[HandoffRunCoverageOut]
     identity_gate: HandoffIdentityGateOut
@@ -155,6 +166,7 @@ class HandoffBuildBundleOut(BaseModel):
     build: str
     build_slug: str
     product: str = ""
+    suggested_target_folder_name: Optional[str] = None
     device_count: int
     unique_events: int
     issue_count: int
@@ -191,6 +203,7 @@ class HandoffBundleOut(BaseModel):
     created_by: str
     plan_run_ids: list[int]
     snapshot_cutoff: str
+    allow_periodic_snapshot: bool = False
     first_run_started_at: Optional[str] = None
     target_folder_hint: Optional[str] = None
     scan_tool_release: Optional[dict[str, str]] = None

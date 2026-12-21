@@ -95,13 +95,9 @@ _AGENT_SCOPED_ENV_KEYS: dict[str, str] = {
     "STP_AGENT_DEDUP_SCAN_PACKAGE_REF": "STP_DEDUP_SCAN_PACKAGE_REF",
     # ADR-0051 Phase 2b：脚本包执行开关 off|on|strict（非路径）；空值不推＝逃生阀默认关。
     "STP_AGENT_SCRIPT_PACKAGES": "STP_SCRIPT_PACKAGES",
-    # ADR-0051 Phase 4a：展锐两族的包引用（"Name/version"，非路径）——键为空 = 该槽不切包。
+    # ADR-0051 Phase 4a/4b：展锐两族的包引用（"Name/version"，非路径）——唯一配置通道，键为空 = 该槽不启用。
     "STP_AGENT_UNISOC_LOG_SCAN_PACKAGE_REF": "STP_UNISOC_LOG_SCAN_PACKAGE_REF",
     "STP_AGENT_UNISOC_SCAN_RESULT_PACKAGE_REF": "STP_UNISOC_SCAN_RESULT_PACKAGE_REF",
-    "STP_AGENT_UNISOC_LOG_SCAN_PYTHON": "STP_UNISOC_LOG_SCAN_PYTHON",
-    "STP_AGENT_UNISOC_LOG_SCAN_SCRIPT": "STP_UNISOC_LOG_SCAN_SCRIPT",
-    "STP_AGENT_UNISOC_SCAN_RESULT_PYTHON": "STP_UNISOC_SCAN_RESULT_PYTHON",
-    "STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT": "STP_UNISOC_SCAN_RESULT_SCRIPT",
 }
 
 # Synced keys whose value must be an existing path on the agent. Verified
@@ -114,10 +110,6 @@ AGENT_PATH_ENV_KEYS: frozenset[str] = frozenset(
         "STP_CONTROL_PLANE_STORAGE_ROOT",
         "STP_DEDUP_SCAN_PYTHON",
         "STP_DEDUP_SCAN_SCRIPT",
-        "STP_UNISOC_LOG_SCAN_PYTHON",
-        "STP_UNISOC_LOG_SCAN_SCRIPT",
-        "STP_UNISOC_SCAN_RESULT_PYTHON",
-        "STP_UNISOC_SCAN_RESULT_SCRIPT",
         "STP_NFS_ROOT",
         "STP_FLASH_FIRMWARE_ROOT",
     }
@@ -138,6 +130,14 @@ RETIRED_ENV_KEYS: frozenset[str] = frozenset(
         "BACKPRESSURE_RELEASE_THRESHOLD",  # 已移除（§6）
         "BACKPRESSURE_LOG_RATE_LIMIT",  # 已移除（§6）
         "ENABLE_CRON_SCHEDULER",  # 已移除（§6）
+        "STP_UNISOC_LOG_SCAN_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_UNISOC_LOG_SCAN_SCRIPT",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_UNISOC_SCAN_RESULT_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_UNISOC_SCAN_RESULT_SCRIPT",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_AGENT_UNISOC_LOG_SCAN_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_AGENT_UNISOC_LOG_SCAN_SCRIPT",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_AGENT_UNISOC_SCAN_RESULT_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）
+        "STP_AGENT_UNISOC_SCAN_RESULT_SCRIPT",  # 已移除（§6，ADR-0051 Phase 4b）
     }
 )
 

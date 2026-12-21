@@ -84,6 +84,18 @@ class SchedulerSettings(DomainSettings):
     # 作用域不按 Plan 扩展：同一 Plan 的兄弟 run 各自判定；不在表内的 run 一律固化 CURRENT。
     # 越界/非数字取值在校验时即报错，不把「配错的试点 run」静默当成「没批准」。
     stp_dedup_first_plan_run_ids: str = ""
+    # B8 阶段二放量（ADR-0062 §9.2 阶段 B / D13.2）：为 True 时，所有实际 plan_run_id >=
+    # stp_dedup_first_min_plan_run_id 的新建 MTK 分区均进入 DEDUP_FIRST 准入候选（保留白名单
+    # 金丝雀并集能力）。必须与 STP_DEDUP_FIRST_ENABLED=1 且正整数 MIN_PLAN_RUN_ID 同配，
+    # 以硬隔离切量前的存量/在途分区，杜绝开关回读改写历史分区。
+    stp_dedup_first_mtk_all_runs: bool = False
+    stp_dedup_first_min_plan_run_id: int = Field(default=0, ge=0)
+    # B21 阶段 C（ADR-0062 v2.2 §9.2 阶段 C）：展锐（UNISOC）先去重独立正交开关组。
+    # 与 MTK 开关组完全解耦：MTK 开关开启或全量放量绝不影响展锐分区，反之亦然。
+    stp_dedup_first_unisoc_enabled: bool = False
+    stp_dedup_first_unisoc_plan_run_ids: str = ""
+    stp_dedup_first_unisoc_all_runs: bool = False
+    stp_dedup_first_unisoc_min_plan_run_id: int = Field(default=0, ge=0)
     stp_admission_pump_interval_seconds: int = 5
     stp_counter_reconcile_interval_seconds: int = 300
     stp_signal_link_reconcile_interval_seconds: int = 300
@@ -179,18 +191,80 @@ class SchedulerSettings(DomainSettings):
             )
         # 解析一次即校验白名单写法（属性复用同一函数，不重复 split）。
         parse_dedup_first_plan_run_ids(self.stp_dedup_first_plan_run_ids)
+        parse_dedup_first_plan_run_ids(self.stp_dedup_first_unisoc_plan_run_ids)
         if self.stp_dedup_first_enabled and not self.stp_scan_round_shadow_enabled:
             raise ValueError(
                 "STP_DEDUP_FIRST_ENABLED requires STP_SCAN_ROUND_SHADOW_ENABLED: 轮次调度、"
                 "交付登记与回收都在阶段一影子开关之下，只开阶段二会让先去重分区的事件"
                 "既不被旧链标记、也没有轮次处理",
             )
+        if self.stp_dedup_first_mtk_all_runs and not self.stp_dedup_first_enabled:
+            raise ValueError(
+                "STP_DEDUP_FIRST_MTK_ALL_RUNS requires STP_DEDUP_FIRST_ENABLED",
+            )
+        if self.stp_dedup_first_mtk_all_runs and self.stp_dedup_first_min_plan_run_id <= 0:
+            raise ValueError(
+                "STP_DEDUP_FIRST_MTK_ALL_RUNS requires positive "
+                "STP_DEDUP_FIRST_MIN_PLAN_RUN_ID to protect historical partitions "
+                "(ADR-0062 D13.2)",
+            )
+        if self.stp_dedup_first_unisoc_enabled and not self.stp_scan_round_shadow_enabled:
+            raise ValueError(
+                "STP_DEDUP_FIRST_UNISOC_ENABLED requires STP_SCAN_ROUND_SHADOW_ENABLED: "
+                "轮次调度、交付登记与回收都在阶段一影子开关之下，展锐先去重分区不可脱离轮次调度独立启用",
+            )
+        if self.stp_dedup_first_unisoc_all_runs and not self.stp_dedup_first_unisoc_enabled:
+            raise ValueError(
+                "STP_DEDUP_FIRST_UNISOC_ALL_RUNS requires STP_DEDUP_FIRST_UNISOC_ENABLED",
+            )
+        if self.stp_dedup_first_unisoc_all_runs and self.stp_dedup_first_unisoc_min_plan_run_id <= 0:
+            raise ValueError(
+                "STP_DEDUP_FIRST_UNISOC_ALL_RUNS requires positive "
+                "STP_DEDUP_FIRST_UNISOC_MIN_PLAN_RUN_ID to protect historical partitions "
+                "(ADR-0062 D13.2)",
+            )
         return self
 
     @property
     def dedup_first_plan_run_whitelist(self) -> frozenset[int]:
-        """Owner 批准的**实际 PlanRun id** 集合（不做 Plan → run 的展开）。"""
+        """Owner 批准的 MTK **实际 PlanRun id** 集合（不做 Plan → run 的展开）。"""
         return parse_dedup_first_plan_run_ids(self.stp_dedup_first_plan_run_ids)
+
+    @property
+    def dedup_first_unisoc_plan_run_whitelist(self) -> frozenset[int]:
+        """Owner 批准的展锐（UNISOC）**实际 PlanRun id** 集合（不做 Plan → run 的展开）。"""
+        return parse_dedup_first_plan_run_ids(self.stp_dedup_first_unisoc_plan_run_ids)
+
+    def is_dedup_first_enabled(self, platform: str = "mtk") -> bool:
+        """按平台查询阶段二/三先去重开关是否开启（MTK 与 UNISOC 正交隔离）。"""
+        norm = str(platform or "").strip().lower()
+        if norm == "mtk":
+            return bool(self.stp_dedup_first_enabled)
+        if norm == "unisoc":
+            return bool(self.stp_dedup_first_unisoc_enabled)
+        return False
+
+    def is_dedup_first_run_approved(self, plan_run_id: int, *, platform: str = "mtk") -> bool:
+        """判定实际 ``plan_run_id`` 是否获批进入指定平台的 ``DEDUP_FIRST`` 候选。"""
+        rid = int(plan_run_id)
+        norm = str(platform or "").strip().lower()
+        if norm == "mtk":
+            if rid in self.dedup_first_plan_run_whitelist:
+                return True
+            return bool(
+                self.stp_dedup_first_mtk_all_runs
+                and self.stp_dedup_first_min_plan_run_id > 0
+                and rid >= self.stp_dedup_first_min_plan_run_id
+            )
+        if norm == "unisoc":
+            if rid in self.dedup_first_unisoc_plan_run_whitelist:
+                return True
+            return bool(
+                self.stp_dedup_first_unisoc_all_runs
+                and self.stp_dedup_first_unisoc_min_plan_run_id > 0
+                and rid >= self.stp_dedup_first_unisoc_min_plan_run_id
+            )
+        return False
 
 
 def parse_dedup_first_plan_run_ids(raw: str) -> frozenset[int]:

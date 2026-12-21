@@ -112,7 +112,7 @@ class ReconcilerStats:
     dirs_abandoned: int = 0            # 达 #2272 上限被放弃的目录数（按目录名去重）
     dirs_oversized_skipped: int = 0    # #2252 降级目录：本 job 累计（按名去重，单调）
     unresolved_dirs: int = 0           # 最近一拍「已列到但未落 processed 且未放弃」集合大小
-    # #1998 P2 实时性（UNISOC 唤醒层回填；MTK 路恒 0）：被 inotifyd 提前唤醒的拍数
+    # #1998 P2 实时性（UNISOC 与 MTK db_history 唤醒层回填）：被 inotifyd 提前唤醒的拍数
     wake_ticks: int = 0
 
     def to_dict(self) -> Dict[str, int]:
@@ -339,6 +339,7 @@ class AeeDbHistoryReconciler:
         baseline_interval_seconds: Optional[float] = None,
         burst_interval_seconds: Optional[float] = None,
         burst_rounds: Optional[int] = None,
+        wake_min_interval_seconds: Optional[float] = None,
         aee_paths: Optional[List[str]] = None,
         export_mobilelog: bool = True,
         export_bugreport: bool = True,
@@ -397,6 +398,17 @@ class AeeDbHistoryReconciler:
         )
 
         self._stop_evt = threading.Event()
+        # db_history 更新实时唤醒层（与 UnisocUniviewReconciler.wake() 同构）：
+        # watcher 仅把 /data/[vendor/]aee_exp/db_history 事件转成 wake()，缩短休眠
+        # 至最小地板，不并发执行 tick_once；真实拉取由 reconciler 读 db_history 差量后
+        # 直接定位对应 db.* 文件夹完成。
+        self._wake_evt = threading.Event()
+        self._wake_min_interval = (
+            max(0.0, float(wake_min_interval_seconds))
+            if wake_min_interval_seconds is not None
+            else _env_float("STP_WATCHER_AEE_WAKE_MIN_INTERVAL_SECONDS", 2.0)
+        )
+        self._last_tick_monotonic = time.monotonic()
         self._thread: Optional[threading.Thread] = None
         self._started = False
         self.stats = ReconcilerStats()
@@ -451,6 +463,8 @@ class AeeDbHistoryReconciler:
                 self._serial, self._job_id, root_for_preflight,
             )
         self._stop_evt.clear()
+        self._wake_evt.clear()
+        self._last_tick_monotonic = time.monotonic()
         self._thread = threading.Thread(
             target=self._run,
             name=f"aee-reconciler-{self._serial}-{self._job_id}",
@@ -465,10 +479,45 @@ class AeeDbHistoryReconciler:
         )
         return True
 
+    def wake(self) -> None:
+        """watcher 检测到 db_history 更新时调用——将下一拍从周期等待提前。
+
+        幂等且线程安全（Event.set）；唤醒只缩短休眠，不并发执行 tick_once。
+        """
+        self._wake_evt.set()
+
+    def _wait_until_next_tick(self, wait_seconds: float) -> str:
+        """休眠到下一拍；返回 ``"stop"`` / ``"wake"`` / ``"interval"``。
+
+        周期等待可被 ``wake()`` 截断，但受 ``_wake_min_interval`` 地板约束
+        （自上一拍结束起算），防止 db_history 短时多次写入触发无界忙等。
+        """
+        woke = False
+        while not self._stop_evt.is_set():
+            now = time.monotonic()
+            if self._wake_evt.is_set():
+                woke = True
+                self._wake_evt.clear()
+            interval_deadline = self._last_tick_monotonic + wait_seconds
+            floor = self._last_tick_monotonic + self._wake_min_interval
+            target = min(interval_deadline, max(floor, now)) if woke else interval_deadline
+            delay = target - now
+            if delay <= 0:
+                if woke:
+                    self._wake_evt.clear()
+                    return "wake"
+                return "interval"
+            if woke:
+                self._stop_evt.wait(delay)
+            else:
+                self._wake_evt.wait(delay)
+        return "stop"
+
     def stop(self, timeout: float = 5.0) -> ReconcilerStats:
         if not self._started:
             return self.stats
         self._stop_evt.set()
+        self._wake_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         if self._thread is not None and self._thread.is_alive():
@@ -519,13 +568,17 @@ class AeeDbHistoryReconciler:
                 with self._state_lock:
                     use_burst = self._burst_remaining > 0
                 wait = self._burst if use_burst else self._baseline
-                if self._stop_evt.wait(wait):
+                reason = self._wait_until_next_tick(wait)
+                if reason == "stop":
                     break
+                if reason == "wake":
+                    self.stats.wake_ticks += 1
             first_run = False
 
             try:
                 self.tick_once()
             except Exception:
+                self._last_tick_monotonic = time.monotonic()
                 self.stats.tick_errors += 1
                 self._consecutive_tick_errors += 1
                 logger.exception(
@@ -550,13 +603,15 @@ class AeeDbHistoryReconciler:
                     )
                     self._emit_rollback_signal()
                     self._stop_evt.set()
+                    self._wake_evt.set()
                     # #806：自关闭必须让 watcher 复位抑制位，否则该 Job 余下生命
                     # 周期 AEE/VENDOR_AEE 信号与 DLE 注册静默全黑（inotifyd 兜底
                     # 只有在 active=False 时才真正接管）。
                     self._notify_self_shutdown()
                 continue
 
-            # tick 成功 → 重置连续错误计数
+            # tick 成功 → 锚定上一拍完成时刻并重置连续错误计数
+            self._last_tick_monotonic = time.monotonic()
             self._consecutive_tick_errors = 0
 
             with self._state_lock:
@@ -723,6 +778,9 @@ class AeeDbHistoryReconciler:
             self._cfg,
             state_key_prefix=baseline_prefix,
             max_entries_per_run=self._baseline_chunk_size,
+            # #4521: baseline 补拉的是历史积压 db_history，现场上下文已滚出，
+            # 严禁对历史事件实时执行 60-120s adb bugreport。
+            export_bugreport=False,
         )
         baseline_lines_by_type: Dict[str, Set[str]] = {
             "aee_exp": set(),

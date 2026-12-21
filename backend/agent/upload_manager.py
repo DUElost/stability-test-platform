@@ -118,6 +118,20 @@ class UploadManager:
                 plan_run_id, host_id, org_xls_path,
             )
             return None
+        try:
+            src_size = src.stat().st_size
+        except OSError:
+            logger.warning(
+                "upload_scan_report_source_unreadable plan_run=%d host=%s src=%s",
+                plan_run_id, host_id, org_xls_path,
+            )
+            return None
+        if src_size <= 0:
+            logger.warning(
+                "upload_scan_report_source_empty plan_run=%d host=%s src=%s",
+                plan_run_id, host_id, org_xls_path,
+            )
+            return None
 
         filename = src.name
         dest_dir = Path(self._nfs_root) / "dedup" / str(plan_run_id)
@@ -133,12 +147,19 @@ class UploadManager:
 
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dest_path))
-            if fact_round_id is not None and platform_subdir == "mtk" and src.name.endswith("_org.xls"):
+            self._atomic_copy_file(src, dest_path, expected_size=src_size)
+            if fact_round_id is not None and platform_subdir in {"mtk", "unisoc"} and src.name.endswith("_org.xls"):
                 sidecar = src.with_name(src.name[:-len("_org.xls")] + "_members.json")
                 if sidecar.is_file():
-                    membership_path = dest_dir / f"{host_id}_{sidecar.name}"
-                    shutil.copy2(sidecar, membership_path)
+                    sidecar_size = sidecar.stat().st_size
+                    if sidecar_size > 0:
+                        membership_path = dest_dir / f"{host_id}_{sidecar.name}"
+                        self._atomic_copy_file(sidecar, membership_path, expected_size=sidecar_size)
+                    else:
+                        logger.warning(
+                            "upload_scan_report_membership_empty plan_run=%d host=%s src=%s",
+                            plan_run_id, host_id, sidecar,
+                        )
             if mapping is not None:
                 mapping_path = dest_path.with_name(dest_path.name + ".mapping.json")
                 tmp = mapping_path.with_name(mapping_path.name + ".tmp")
@@ -229,7 +250,7 @@ class UploadManager:
             if fact_round_id is not None:
                 companion["fact_round_id"] = fact_round_id
             entries.append((companion["file_key"], companion))
-        if fact_round_id is not None and dest_path.name.endswith("_org.xls") and platform_subdir == "mtk":
+        if fact_round_id is not None and dest_path.name.endswith("_org.xls") and platform_subdir in {"mtk", "unisoc"}:
             entry["membership_file_key"] = None
             if membership_path is not None:
                 key = f"{platform_subdir}/{membership_path.name}"
@@ -241,26 +262,27 @@ class UploadManager:
         self._write_shard_entries(plan_run_id, host_id, shard, entries)
 
     def register_empty_receipt(
-        self, plan_run_id: int, host_id: str, *, fact_round_id: int,
+        self, plan_run_id: int, host_id: str, *, fact_round_id: int, platform: str = "mtk",
     ) -> None:
-        """登记影子轮 0 结果空回执（无报表文件可指向）。
+        """登记影子轮 0 结果空回执（无报表文件可指向，支持 mtk / unisoc）。
 
         条目刻意不带 `file_key`：没有文件可指，且 `registerable: false` 让所有
         报表读取面都不会把它当成产物。登记失败与分片登记同语义，抛
         ShardRegistrationError。
         """
+        norm_platform = (platform or "mtk").strip().lower()
         if not self._configured:
             raise ShardRegistrationError(
                 f"empty receipt register skipped: uploader not configured "
                 f"plan_run={plan_run_id} host={host_id} round={fact_round_id}"
             )
         entry = {
-            "platform": "mtk",
+            "platform": norm_platform,
             "registerable": False,
             "fact_round_id": fact_round_id,
             "empty_receipt": True,
         }
-        key = f"empty_receipt:mtk:{fact_round_id}"
+        key = f"empty_receipt:{norm_platform}:{fact_round_id}"
         try:
             shard = round_manifest_path(self._nfs_root, plan_run_id, fact_round_id, host_id)
             self._write_shard_entries(plan_run_id, host_id, shard, [(key, entry)])
@@ -273,8 +295,8 @@ class UploadManager:
             self._shadow_report_uploads += 1
         logger.info(
             "shadow_round_empty_receipt_registered plan_run=%d fact_round_id=%d host=%s "
-            "platform=mtk shard=%s",
-            plan_run_id, fact_round_id, host_id, shard,
+            "platform=%s shard=%s",
+            plan_run_id, fact_round_id, host_id, norm_platform, shard,
         )
 
     def _write_shard_entries(
@@ -317,6 +339,34 @@ class UploadManager:
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
         )
         os.replace(tmp, shard)
+
+    @staticmethod
+    def _atomic_copy_file(src: Path, dest: Path, *, expected_size: int) -> None:
+        """先写同目录隐藏临时文件、校验非空且字节数一致后再原子替换，避免 CIFS 抖动留下 0 字节残文件。"""
+        tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            shutil.copy2(str(src), str(tmp_path))
+            try:
+                fd = os.open(str(tmp_path), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                # 部分 CIFS/只读描述符不支持 fsync，忽略不阻塞原子替换
+                pass
+            written_size = tmp_path.stat().st_size
+            if written_size <= 0 or written_size != expected_size:
+                raise OSError(
+                    f"atomic copy size mismatch: expected={expected_size} actual={written_size} dest={dest}"
+                )
+            os.replace(tmp_path, dest)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _copytree_safe(src: str, dst: str) -> None:

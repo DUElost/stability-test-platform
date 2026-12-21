@@ -36,6 +36,8 @@ AUDIT_RESOURCE_TYPES: frozenset[str] = frozenset({
     "test_project",
     "test_suite",
     "user",
+    "v2_delivery_export",
+    "v2_delivery_package",
     "wifi",
 })
 

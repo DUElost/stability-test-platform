@@ -360,6 +360,53 @@ class HostSelectionPreviewOut(BaseModel):
     flash_prereqs_count: int = 0
 
 
+HostHotUpdateSkipReason = Literal[
+    "retired",
+    "offline",
+    "not_installed",
+    "active_jobs",
+    "manual_network_session",
+    "precheck_failed",
+]
+
+
+class HostHotUpdatePrecheckIn(BaseModel):
+    """``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检请求体。"""
+
+    host_ids: List[str] = Field(..., min_length=1, max_length=500)
+
+    @field_validator("host_ids", mode="before")
+    @classmethod
+    def _coerce_host_ids(cls, v: Any) -> Any:
+        if not isinstance(v, list):
+            return v
+        return [str(item).strip() for item in v if item is not None and str(item).strip()]
+
+
+class HostHotUpdatePrecheckEligibleItem(BaseModel):
+    """可进入安全批量热更新队列的主机条目。"""
+
+    host_id: str
+    label: str
+
+
+class HostHotUpdatePrecheckSkippedItem(BaseModel):
+    """被安全批量热更新预检跳过的主机条目。"""
+
+    host_id: str
+    label: str
+    reason: HostHotUpdateSkipReason
+    active_job_count: int = 0
+    manual_session_count: int = 0
+
+
+class HostHotUpdatePrecheckOut(BaseModel):
+    """``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检响应体。"""
+
+    eligible: List[HostHotUpdatePrecheckEligibleItem] = Field(default_factory=list)
+    skipped: List[HostHotUpdatePrecheckSkippedItem] = Field(default_factory=list)
+
+
 class HeartbeatIn(BaseModel):
     host_id: str
     status: Literal["ONLINE", "OFFLINE", "DEGRADED"]

@@ -29,6 +29,10 @@
    - 使用 `GOMEMLIMIT=1GiB` 限制 Go 堆软上限；
    - **不得**预设 `-s3.readerCacheSizeMB=256`（保持默认 `0` 无界，避免复现 4.47 并发 S3 GET 读放大回归；若后续观测到真实内存压力确需开启预算，建议从 `≥768 MiB` 起步并监控 S3 GET p95，一旦劣化立即回退为 `0`）。
 4. **单 master 扩展触发点**：`weed mini` 为单 master 设计，适合单节点 8.31/15.4 部署；未来若需要多 master 高可用或单机 CPU/磁盘触顶，须迁移至 `weed master / volume / filer / s3` 分离部署模式。
+5. **端口固定与重启边界（8.31 演练实证加固）**：
+   - `weed mini` 若未显式传入 `-master.port` / `-volume.port` / `-filer.port`，在强杀后秒级重启遇到端口瞬态占用时会自动漂移至相邻端口（如 `:9333` → `:9334`）并创建新元数据目录 `m9334`，引发 `TopologyId` 失配与 `volume growth frozen`，在旧空卷被 Vacuum 回收后导致新对象 PUT 超时失败；
+   - 部署者**必须**通过 `stp-object-store.service` 显式固定 `-master.port=9333`、`-volume.port=9340`、`-filer.port=8888`、`-s3.port=9000`、`-admin.port=12535`，并配合 `KillMode=control-group`、`TimeoutStopSec=30` 与 `RestartSec=5`，确保端口冲突时 `mini` 直接以 `rc=1` 快速失败并在旧进程组清理完成后重试，**不得**回退为依赖默认隐式端口分配；
+   - 运维巡检建议核查 `${STP_S3_DATA_DIR}` 下仅存在单一 master 目录 `m9333`（无 `m9334` 等漂移目录），且 `journalctl -u stp-object-store` 不含 `volume growth frozen`；若因历史非托管拉起触发冻结，先停掉异常实例并确认原 `9333` master 恢复后，再执行 `echo "volume.growth.resume" | weed shell -master=127.0.0.1:9333` 解冻。
 
 ## 4. 标准安装步骤（生产窗口执行）
 
@@ -57,3 +61,12 @@
    ```
 5. 安装 `deploy/storage-154/systemd/stp-object-store.service` 并启用启动；核验 `127.0.0.1:9000`（S3）与 `127.0.0.1:9333/cluster/status`（Master）正常响应，Admin UI 仅绑定回环（`-admin.allowInsecureBind=false`）。
 6. 核验 `POST /api/v2/artifacts/presign-upload` → Agent 直传 500 MB `zstd` 归档 → `complete-upload` 核验落盘与 SHA256，确认 `/home/jxtinno` 零改动。
+
+## 5. B 段同机本盘受控导出执行器（`stp-exporter.service`，V2-S3-U4）
+
+1. 将零 CGo 静态编译产物 `stp-exporter`（`CGO_ENABLED=0 go build -trimpath -o stp-exporter ./cmd/stp-exporter`）安装至 `/usr/local/bin/stp-exporter`。
+2. 创建最小权限系统账号 `stp-exporter`（加入对目标共享根具备写权限的属组）与本地工作目录 `/var/lib/stp-exporter/work`（权限 `0750`）。
+3. 创建 `/etc/stp-exporter/exporter.env`（权限 `0600`，严禁入仓），配置 `STP_EXPORTER_HOST_ID`、`STP_EXPORT_ROOT`、`STP_CP_URL`、`STP_EXPORTER_TOKEN`（与控制面 `STP_V2_DELIVERY_EXPORTER_TOKEN` 一致）、`STP_NATS_URL`（及对应 NKey/mTLS/Token 凭据）与 `STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000`。
+   - **零 S3 长期凭据原则**：`stp-exporter` 不配置任何 S3 AccessKey/SecretKey；代表证据一律经控制面签发的短时效预签名 GET URL，并通过 `STP_EXPORTER_S3_DIAL_ADDR=127.0.0.1:9000` 保留 SigV4 `Host` 头走本机回环读取同机 SeaweedFS（零跨网拷贝）。
+   - **8.31 预演隔离**：在 8.31 预演场执行 `V2-S3-U5` 时，必须将 `STP_EXPORT_ROOT` 指向独立预演目录（如 `/var/lib/stp-staging-export`），不得指向 15.4 现网 `/home/jxtinno`。
+4. 安装并启用 `deploy/storage-154/systemd/stp-exporter.service`，启动前可运行 `/usr/local/bin/stp-exporter --healthcheck` 核验本地导出根与 NATS `STP_JOBS` 连通性。

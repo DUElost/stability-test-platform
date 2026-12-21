@@ -111,6 +111,8 @@ class PlanRunDetailOut(BaseModel):
     plan_name: Optional[str] = None
     # ADR-0029：归属项目（plan_run 快照，F2 口径）。Plan 改归属不影响历史 Run。
     project_key: Optional[str] = None
+    # ADR-0072 D2.2 / ADR-0079 D1：冻结快照优先的规范化专项键，驱动前端专项视图插槽。
+    specialty_key: Optional[str] = None
     capabilities: Optional[dict] = None
     jobs: list[JobInstanceOut] = []
     # 列表/详情「设备」列：distinct JobInstance.device_id（#747）
@@ -384,6 +386,11 @@ class DeviceMatrixItem(BaseModel):
     finishing_kind: Optional[str] = None
     finishing_trigger: Optional[str] = None
     finishing_deadline_at: Optional[str] = None
+    # #4468 / ADR-0079 D4：平台底座环境遥测（运行期最低电量与 USB 供电档位；Minimap 严禁携带）
+    min_battery_level: Optional[int] = None
+    min_battery_at: Optional[str] = None
+    usb_current_max_ma: Optional[int] = None
+    usb_power_type: Optional[str] = None
 
 
 class PlanRunDevicesOut(BaseModel):
@@ -453,7 +460,7 @@ class PlanRunJobDetailOut(DeviceMatrixItem):
 
 
 class PlanRunJobTraceItemOut(BaseModel):
-    """单 Job 阶段时间线条目（有上限子查询，不返回整段 output 日志）。"""
+    """单 Job 阶段时间线条目（有上限子查询，带截断版 output 预览）。"""
 
     id: int
     stage: str
@@ -462,6 +469,9 @@ class PlanRunJobTraceItemOut(BaseModel):
     status: str
     exit_code: Optional[int] = None
     error_message: Optional[str] = None
+    # #4467 / ADR-0079：按需展开查看的有界步骤输出预览（≤2048 字符，不含大段全量日志）。
+    has_output: bool = False
+    output_preview: Optional[str] = None
     script_name: Optional[str] = None
     script_version: Optional[str] = None
     original_ts: str
@@ -656,6 +666,12 @@ class PlanRunLogEventOut(BaseModel):
     # B8 G7：先去重分区的代表证据已校验发布——即使 DLE 仍是 PRUNED / 没有
     # remote_path，也可以从证据区下载（D9 第 6–7 条）。
     delivery_evidence: bool = False
+    # #4469：UNIVIEW 事件关键摘要（如 pwroff_reason / reboot_reason / 中文语义提示）
+    event_summary: Optional[str] = None
+    pwroff_reason: Optional[str] = None
+    reboot_reason: Optional[str] = None
+    kick_datetime: Optional[str] = None
+    hint_category: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 

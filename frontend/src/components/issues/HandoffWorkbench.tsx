@@ -1,33 +1,45 @@
 /**
- * B11-U2 / #4199 + B20 W3-U3（#4447）：`/issue-tracker`「结果导出（Jira）」工作台。
+ * B11-U2 / #4199 + B20 W3-U3（#4447）+ B21-U5（#4529）：`/issue-tracker`「结果导出（Jira）」工作台。
  *
- * 只读展示后端 A 段预检与交付包事实；严禁自算去重计数或拼接 15.4 路径。
+ * 展示后端 A 段预检、冻结预览包与 B 段受控 15.4 导出；严禁前端自算去重计数或私拼 15.4 路径。
+ * - 支持 MTK（AEEinfo / aee_exp）与展锐 UNISOC（Yloginfo）双平台统一工作流；
  * - 支持按根专项任务自动展开拓扑全树（`GET /api/v1/plan-runs/{id}/tree/plan-run-ids`），
  *   完整全树直传 `root_plan_run_id`，高级子集编辑回退显式 `plan_run_ids`（严格互斥）；
- * - 平台切换：MTK 走 A 段双门禁预检与冻结预览包；UNISOC 显式展示 `#4299` 平台指引且不绕过门禁；
- * - `PENDING_EXPORT` 必须以醒目标识标明「待导出（Path 尚未校验可达，不可直接送去提单）」。
+ * - `PENDING_EXPORT` 必须以醒目标识标明「待导出（Path 尚未校验可达，不可直接送去提单）」，
+ *   人工在 B 段导出弹窗核对目标目录名与写入策略后经 `POST .../export` 受控落盘 15.4。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  CheckCircle2,
   FileDown,
   GitBranch,
-  Info,
   Loader2,
   Play,
   RefreshCw,
   Search,
+  Upload,
 } from 'lucide-react';
 import { api } from '@/utils/api';
 import type {
   HandoffArtifactKind,
   HandoffBundleOut,
   HandoffBundleSummaryOut,
+  HandoffExportMergeStrategy,
+  HandoffExportOut,
   HandoffPreflightIn,
   HandoffPreflightOut,
   PlanRunTreeResolve,
 } from '@/utils/api/types';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { InlineError } from '@/components/ui/error-state';
 import { InlineEmpty } from '@/components/ui/empty-state';
 import { SearchableSelect, type SearchableSelectOption } from '@/components/ui/searchable-select';
@@ -161,7 +173,17 @@ function CoverageGatePanel({ preflight }: { preflight: HandoffPreflightOut }) {
                 <TableCell className="px-2 py-1.5 font-mono">
                   {run.jira_project_key || run.project_key || '—'}
                 </TableCell>
-                <TableCell className="px-2 py-1.5">{run.partition_mode}</TableCell>
+                <TableCell className="px-2 py-1.5">
+                  <span>{run.partition_mode}</span>
+                  {run.snapshot_source === 'periodic' && (
+                    <span
+                      className={cn('ml-1.5 rounded px-1.5 py-0.5 text-[10px]', STATUS_CHIP.warning)}
+                      data-testid={`handoff-periodic-badge-${run.plan_run_id}`}
+                    >
+                      PERIODIC{run.snapshot_round_no != null ? ` #${run.snapshot_round_no}` : ''}
+                    </span>
+                  )}
+                </TableCell>
                 <TableCell
                   className={cn('px-2 py-1.5', TEXT.destructive)}
                   data-testid={`handoff-missing-hosts-${run.plan_run_id}`}
@@ -234,19 +256,200 @@ function CoverageGatePanel({ preflight }: { preflight: HandoffPreflightOut }) {
   );
 }
 
+interface ExportTargetDraft {
+  build: string;
+  buildSlug: string;
+  issueCount: number;
+  deviceCount: number;
+  target_folder_name: string;
+  merge_strategy: HandoffExportMergeStrategy;
+}
+
+function buildInitialExportDrafts(b: HandoffBundleOut): ExportTargetDraft[] {
+  return b.builds.map((item) => ({
+    build: item.build,
+    buildSlug: item.build_slug || item.build,
+    issueCount: item.issue_count,
+    deviceCount: item.device_count,
+    target_folder_name:
+      item.suggested_target_folder_name?.trim() ||
+      b.target_folder_hint?.trim() ||
+      item.build_slug ||
+      item.build,
+    merge_strategy: 'create_new',
+  }));
+}
+
+function ExportTo154Dialog({
+  open,
+  onOpenChange,
+  bundle,
+  onExported,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  bundle: HandoffBundleOut;
+  onExported: (receipt: HandoffExportOut) => void;
+}) {
+  const [drafts, setDrafts] = useState<ExportTargetDraft[]>(() => buildInitialExportDrafts(bundle));
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const exportMut = useMutation({
+    mutationFn: () =>
+      api.jiraHandoff.exportBundle(bundle.handoff_id, {
+        manifest_sha256: bundle.manifest_sha256,
+        builds: drafts.map((d) => ({
+          build: d.build,
+          target_folder_name: d.target_folder_name.trim(),
+          merge_strategy: d.merge_strategy,
+        })),
+      }),
+    onSuccess: (receipt) => {
+      setExportError(null);
+      onExported(receipt);
+      onOpenChange(false);
+    },
+    onError: (err) => {
+      setExportError(toApiError(err).message);
+    },
+  });
+
+  const allFoldersFilled =
+    drafts.length > 0 && drafts.every((d) => d.target_folder_name.trim().length > 0);
+  const layoutHint =
+    bundle.platform === 'unisoc'
+      ? '展锐 Yloginfo 布局（<目录>/<串号>/<事件目录>/ + Result_None_None_MonkeyAEE_SPRD_*.xls）'
+      : 'MTK AEEinfo 布局（<目录>/<串号>/aee_exp/<事件目录>/ + Result_None_None_MonkeyAEE_SH_*.xls）';
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-xl" data-testid="handoff-export-modal">
+        <DialogHeader>
+          <DialogTitle>B 段受控导出到 15.4</DialogTitle>
+          <DialogDescription>
+            按冻结 manifest 将各 Build 代表日志与终稿表单写入 15.4 共享根并校验 Path 可达性。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          <div className={cn('rounded-md px-3 py-2 text-xs', ALERT_BOX.warning)}>
+            <div>
+              平台：<strong>{bundle.platform.toUpperCase()}</strong> · {layoutHint}
+            </div>
+            <div className="mt-0.5 font-mono opacity-90">
+              handoff_id={bundle.handoff_id} · sha256={bundle.manifest_sha256.slice(0, 12)}…
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {drafts.map((draft, idx) => (
+              <div
+                key={draft.buildSlug}
+                className="space-y-2 rounded-md border border-border p-3"
+                data-testid={`handoff-export-build-${draft.buildSlug}`}
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className={cn('font-mono text-xs font-semibold', TEXT.heading)}>
+                    {draft.build}
+                  </span>
+                  <span className={cn('text-[11px]', TEXT.caption)}>
+                    问题 {draft.issueCount} · 设备 {draft.deviceCount}
+                  </span>
+                </div>
+                <label className="block space-y-1">
+                  <span className={FORM.label}>15.4 目标目录名（单个安全目录段，禁路径穿越与内网 IP）</span>
+                  <input
+                    className={FORM.input}
+                    data-testid={`handoff-export-folder-${draft.buildSlug}`}
+                    value={draft.target_folder_name}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDrafts((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, target_folder_name: val } : item,
+                        ),
+                      );
+                    }}
+                    placeholder="例如 MLY-LX2_16_261126V361_1218_MonkeyYloginfo"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className={FORM.label}>目录写入策略</span>
+                  <select
+                    className={FORM.input}
+                    data-testid={`handoff-export-strategy-${draft.buildSlug}`}
+                    value={draft.merge_strategy}
+                    onChange={(e) => {
+                      const val = e.target.value as HandoffExportMergeStrategy;
+                      setDrafts((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, merge_strategy: val } : item)),
+                      );
+                    }}
+                  >
+                    <option value="create_new">新建目录（create_new，目标已存在则拒绝）</option>
+                    <option value="merge_existing">并入既有目录（merge_existing，不覆盖已有代表）</option>
+                  </select>
+                </label>
+              </div>
+            ))}
+          </div>
+
+          {exportError && (
+            <InlineError message={exportError} onRetry={() => setExportError(null)} />
+          )}
+        </div>
+
+        <DialogFooter className="gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="handoff-export-cancel-btn"
+            disabled={exportMut.isPending}
+            onClick={() => onOpenChange(false)}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            data-testid="handoff-export-confirm-btn"
+            disabled={!allFoldersFilled || exportMut.isPending}
+            onClick={() => exportMut.mutate()}
+          >
+            {exportMut.isPending ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            确认导出到 15.4
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function BundleDetail({
   bundle,
   onDownload,
   downloadingKey,
+  onOpenExportModal,
+  exportReceipt,
 }: {
   bundle: HandoffBundleOut;
   onDownload: (kind: HandoffArtifactKind, build?: string) => void;
   downloadingKey: string | null;
+  onOpenExportModal?: () => void;
+  exportReceipt?: HandoffExportOut | null;
 }) {
   return (
     <div className="space-y-3" data-testid="handoff-bundle-detail">
       <PendingExportBanner status={bundle.status} />
-      <div className={cn('flex flex-wrap gap-x-4 gap-y-1 text-xs', TEXT.caption)}>
+      <div className={cn('flex flex-wrap items-center gap-x-4 gap-y-1 text-xs', TEXT.caption)}>
+        <span className={cn('rounded px-1.5 py-0.5 font-mono uppercase', STATUS_CHIP.muted)}>
+          {bundle.platform}
+        </span>
         <span className="font-mono">handoff_id={bundle.handoff_id}</span>
         <span>问题总数 {bundle.builds.reduce((n, b) => n + b.issue_count, 0)}</span>
         <span>build 数 {bundle.builds.length}</span>
@@ -255,6 +458,17 @@ function BundleDetail({
         </span>
       </div>
       <div className="flex flex-wrap gap-2">
+        {bundle.status !== 'EXPORTED' && onOpenExportModal && (
+          <Button
+            type="button"
+            size="sm"
+            data-testid="handoff-open-export-modal"
+            onClick={onOpenExportModal}
+          >
+            <Upload className="mr-1.5 h-3.5 w-3.5" />
+            导出到 15.4
+          </Button>
+        )}
         <Button
           type="button"
           size="sm"
@@ -271,6 +485,25 @@ function BundleDetail({
           下载 manifest.json
         </Button>
       </div>
+
+      {exportReceipt && exportReceipt.handoff_id === bundle.handoff_id && (
+        <div
+          className={cn('space-y-1.5 rounded-md px-3 py-2 text-xs', ALERT_BOX.success)}
+          data-testid="handoff-export-receipt"
+        >
+          <div className="flex items-center gap-1.5 font-semibold">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            已受控导出至 15.4（根路径：{exportReceipt.export_root}）
+          </div>
+          <ul className="list-disc space-y-0.5 pl-5 font-mono text-[11px]">
+            {exportReceipt.builds.map((b) => (
+              <li key={b.build}>
+                {b.build} → {b.target_folder_name} / {b.final_xls?.filename || 'Result.xls'}（已核验 Path {b.verified_path_count} 条）
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="space-y-3">
         {bundle.builds.map((build) => {
@@ -375,9 +608,12 @@ export default function HandoffWorkbench({
     formatPlanRunIdsInput(initialPlanRunIds),
   );
   const [snapshotCutoff, setSnapshotCutoff] = useState('');
+  const [allowPeriodicSnapshot, setAllowPeriodicSnapshot] = useState(false);
   const [targetFolderHint, setTargetFolderHint] = useState('');
   const [preflight, setPreflight] = useState<HandoffPreflightOut | null>(null);
   const [activeBundle, setActiveBundle] = useState<HandoffBundleOut | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportReceipt, setExportReceipt] = useState<HandoffExportOut | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
@@ -395,7 +631,7 @@ export default function HandoffWorkbench({
 
   const recentRunsQ = useQuery({
     queryKey: ['handoff-recent-root-runs'],
-    enabled: hasPlanRunsApi && platform === 'mtk',
+    enabled: hasPlanRunsApi,
     queryFn: () => api.planRuns.listPage({ limit: 50 }),
     staleTime: 30_000,
   });
@@ -453,22 +689,25 @@ export default function HandoffWorkbench({
   const historyQ = useQuery({
     queryKey: ['jira-handoff-bundles'],
     queryFn: () => api.jiraHandoff.listBundles(20),
-    enabled: showHistory && platform === 'mtk',
+    enabled: showHistory,
   });
 
   const buildPreflightScope = (): HandoffPreflightIn => {
     const cutoff = snapshotCutoff.trim() ? snapshotCutoff.trim() : null;
+    const periodicExtra = allowPeriodicSnapshot ? { allow_periodic_snapshot: true } : {};
     if (usingWholeRootTree && expandedTree) {
       return {
         root_plan_run_id: expandedTree.root_plan_run_id,
-        platform: 'mtk',
+        platform,
         snapshot_cutoff: cutoff,
+        ...periodicExtra,
       };
     }
     return {
       plan_run_ids: planRunIds,
-      platform: 'mtk',
+      platform,
       snapshot_cutoff: cutoff,
+      ...periodicExtra,
     };
   };
 
@@ -478,6 +717,7 @@ export default function HandoffWorkbench({
       setActionError(null);
       setPreflight(data);
       setActiveBundle(null);
+      setExportReceipt(null);
     },
     onError: (err) => {
       setActionError(toApiError(err).message);
@@ -493,6 +733,7 @@ export default function HandoffWorkbench({
     onSuccess: (data) => {
       setActionError(null);
       setActiveBundle(data);
+      setExportReceipt(null);
       void qc.invalidateQueries({ queryKey: ['jira-handoff-bundles'] });
     },
     onError: (err) => {
@@ -505,9 +746,18 @@ export default function HandoffWorkbench({
     try {
       const detail = await api.jiraHandoff.getBundle(item.handoff_id);
       setActiveBundle(detail);
+      setExportReceipt(null);
     } catch (err) {
       setActionError(toApiError(err).message);
     }
+  };
+
+  const handleExported = (receipt: HandoffExportOut) => {
+    setExportReceipt(receipt);
+    setActiveBundle((prev) =>
+      prev && prev.handoff_id === receipt.handoff_id ? { ...prev, status: 'EXPORTED' } : prev,
+    );
+    void qc.invalidateQueries({ queryKey: ['jira-handoff-bundles'] });
   };
 
   const handleDownload = async (kind: HandoffArtifactKind, build?: string) => {
@@ -524,20 +774,27 @@ export default function HandoffWorkbench({
     }
   };
 
-  const generateBlockedReason =
-    platform !== 'mtk'
-      ? '当前仅支持 MTK（aee_exp）自动导出预检'
-      : !planRunIds.length
-        ? '请先选择根专项任务或填写至少一个有效的 PlanRun ID'
-        : !preflight
-          ? '请先运行预检'
-          : !coverageOk
-            ? '覆盖率门禁未通过，禁止生成'
-            : null;
+  const generateBlockedReason = !planRunIds.length
+    ? '请先选择根专项任务或填写至少一个有效的 PlanRun ID'
+    : !preflight
+      ? '请先运行预检'
+      : !coverageOk
+        ? '覆盖率门禁未通过，禁止生成'
+        : null;
+
+  const switchPlatform = (next: HandoffPlatform) => {
+    if (next === platform) return;
+    setPlatform(next);
+    setPreflight(null);
+    setActiveBundle(null);
+    setExportReceipt(null);
+    setExportModalOpen(false);
+    setActionError(null);
+  };
 
   return (
     <div className="space-y-4" data-testid="handoff-workbench">
-      {/* 平台切换条：明确区分 MTK（A 段双门禁）与 UNISOC（#4299 独立写盘引擎前仅指引） */}
+      {/* 平台切换条：MTK（AEEinfo / aee_exp）与展锐 UNISOC（Yloginfo）共用统一 A/B 段工作台 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
         <div
           role="group"
@@ -548,10 +805,7 @@ export default function HandoffWorkbench({
             type="button"
             data-testid="handoff-platform-mtk"
             aria-pressed={platform === 'mtk'}
-            onClick={() => {
-              setPlatform('mtk');
-              setActionError(null);
-            }}
+            onClick={() => switchPlatform('mtk')}
             className={cn(
               'rounded-md border border-transparent px-3 py-1 text-xs font-medium transition-colors',
               platform === 'mtk'
@@ -565,10 +819,7 @@ export default function HandoffWorkbench({
             type="button"
             data-testid="handoff-platform-unisoc"
             aria-pressed={platform === 'unisoc'}
-            onClick={() => {
-              setPlatform('unisoc');
-              setActionError(null);
-            }}
+            onClick={() => switchPlatform('unisoc')}
             className={cn(
               'rounded-md border border-transparent px-3 py-1 text-xs font-medium transition-colors',
               platform === 'unisoc'
@@ -581,63 +832,14 @@ export default function HandoffWorkbench({
         </div>
 
         <span className={cn('text-xs', TEXT.caption)}>
-          A 段只读预检与冻结预览，不写 15.4 共享根
+          A 段只读预检与冻结预览 → B 段受控导出到 15.4
         </span>
       </div>
 
-      {platform === 'unisoc' ? (
-        <div
-          data-testid="handoff-unisoc-guidance"
-          className="space-y-3 rounded-lg border border-border bg-muted/20 p-4 text-sm"
-        >
-          <div className="flex items-start gap-2.5">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-            <div className="space-y-1">
-              <div className={cn('font-medium', TEXT.heading)}>
-                展锐（UNISOC）15.4 Yloginfo 自动导出正在独立需求 #4299 推进中
-              </div>
-              <p className={cn('text-xs leading-relaxed', TEXT.subtitle)}>
-                现行控制面{' '}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                  /api/v1/jira/handoff/*
-                </code>{' '}
-                后端强校验仅允许字面{' '}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                  mtk
-                </code>
-                （非 mtk 均由后端 400 硬拦截），不会绕过覆盖率门禁或向 15.4 共享根写入任何未校验产物。
-              </p>
-            </div>
-          </div>
-          <ol className={cn('list-decimal space-y-1.5 pl-6 text-xs', TEXT.body)}>
-            <li>
-              在专项任务详情页核对目标主机 Agent{' '}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                Scan-Result-GT
-              </code>{' '}
-              版本（需 2026.12.01+ 以规避 Assert CausedBy 乱码）。
-            </li>
-            <li>
-              确认目标 PlanRun 进入终态后，按{' '}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                unisoc-stability-result-collect
-              </code>{' '}
-              SOP 执行过滤 ADB 扫描并上送 org 报表。
-            </li>
-            <li>
-              在控制面触发 merge 与冻结 DLE 后，按标准流程完成 15.4{' '}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                Yloginfo
-              </code>{' '}
-              / Ngong 交付。
-            </li>
-          </ol>
-        </div>
-      ) : (
-        <>
-          <p className={cn('text-sm', TEXT.subtitle)}>
-            选择根专项任务（自动展开整棵主/子任务树）或显式指定 1..N 个 PlanRun，运行 A 段双门禁预检并生成冻结预览包（manifest / 预览 .xls / 复核工作簿）。
-          </p>
+      <p className={cn('text-sm', TEXT.subtitle)}>
+        选择根专项任务（自动展开整棵主/子任务树）或显式指定 1..N 个 PlanRun，运行 A 段双门禁预检并生成冻结预览包（manifest / 预览 .xls / 复核工作簿），核验无误后可在 B 段弹窗一键受控导出到 15.4（
+        {platform === 'unisoc' ? '展锐 Yloginfo 布局' : 'MTK AEEinfo 布局'}）。
+      </p>
 
           {hasPlanRunsApi && (
             <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
@@ -738,6 +940,21 @@ export default function HandoffWorkbench({
                 onChange={(e) => setTargetFolderHint(e.target.value)}
                 placeholder="不写 15.4，仅 Path 占位"
               />
+            </label>
+            <label className="flex items-center gap-2 text-xs sm:col-span-2">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 rounded border-border accent-primary"
+                data-testid="handoff-allow-periodic-snapshot"
+                checked={allowPeriodicSnapshot}
+                onChange={(e) => {
+                  setAllowPeriodicSnapshot(e.target.checked);
+                  setPreflight(null);
+                }}
+              />
+              <span className={TEXT.body}>
+                允许运行中快照（无已关闭 FINAL / 现行报表时读取最新已关闭 PERIODIC 轮次，默认仅终态）
+              </span>
             </label>
           </div>
 
@@ -840,6 +1057,9 @@ export default function HandoffWorkbench({
                       >
                         {item.handoff_id}
                       </button>
+                      <span className={cn('rounded px-1.5 py-0.5 font-mono uppercase', STATUS_CHIP.muted)}>
+                        {item.platform}
+                      </span>
                       <span
                         className={cn(
                           'rounded px-1.5 py-0.5',
@@ -860,14 +1080,25 @@ export default function HandoffWorkbench({
           )}
 
           {activeBundle && (
-            <BundleDetail
-              bundle={activeBundle}
-              onDownload={(kind, build) => void handleDownload(kind, build)}
-              downloadingKey={downloadingKey}
-            />
+            <>
+              <BundleDetail
+                bundle={activeBundle}
+                onDownload={(kind, build) => void handleDownload(kind, build)}
+                downloadingKey={downloadingKey}
+                onOpenExportModal={() => setExportModalOpen(true)}
+                exportReceipt={exportReceipt}
+              />
+              {exportModalOpen && (
+                <ExportTo154Dialog
+                  key={activeBundle.handoff_id}
+                  open={exportModalOpen}
+                  onOpenChange={setExportModalOpen}
+                  bundle={activeBundle}
+                  onExported={handleExported}
+                />
+              )}
+            </>
           )}
-        </>
-      )}
     </div>
   );
 }

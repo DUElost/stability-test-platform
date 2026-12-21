@@ -12,6 +12,8 @@ import type {
   HandoffBundleCreateIn,
   HandoffBundleOut,
   HandoffBundleSummaryOut,
+  HandoffExportIn,
+  HandoffExportOut,
   HandoffPreflightIn,
   HandoffPreflightOut,
 } from './types';
@@ -79,6 +81,18 @@ export const jiraHandoff = {
     unwrapApiResponse<HandoffBundleOut>(
       apiClient.get<ApiResponseEnvelope<HandoffBundleOut>>(
         `/jira/handoff/bundles/${encodeURIComponent(handoffId)}`,
+      ),
+    ),
+
+  /** `POST /jira/handoff/bundles/{handoff_id}/export` — B 段受控导出至 15.4 共享根。 */
+  exportBundle: (handoffId: string, body: HandoffExportIn) =>
+    unwrapApiResponse<HandoffExportOut>(
+      apiClient.post<ApiResponseEnvelope<HandoffExportOut>>(
+        `/jira/handoff/bundles/${encodeURIComponent(handoffId)}/export`,
+        body,
+        {
+          timeout: NO_TIMEOUT,
+        },
       ),
     ),
 

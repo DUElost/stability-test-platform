@@ -406,3 +406,108 @@ async def test_tail_enqueue_failure_does_not_fail_aggregation():
     queue.enqueue = AsyncMock(side_effect=RuntimeError("redis down"))
     with p1, p2, p3:
         await aggregate_plan_run_task({}, plan_run_id=77)
+
+
+# ── #4502：TESTING=1 并发内联聚合单飞合并（不饿死默认线程池/同步连接池） ──
+
+
+async def test_inline_drain_coalesces_concurrent_wakes_and_preserves_linearizability(monkeypatch):
+    """同 plan_run_id 并发唤醒：单飞（max_inflight=1）、合并后续轮、且保证晚到者等到新一轮排空。"""
+    import asyncio
+    import threading
+
+    from backend.services import job_terminalization as jt
+
+    monkeypatch.setenv("TESTING", "1")
+
+    lock = threading.Lock()
+    inflight = 0
+    max_inflight = 0
+    calls = 0
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_entered = threading.Event()
+    release_second = threading.Event()
+
+    def _fake_drain(plan_run_id: int) -> int:
+        nonlocal inflight, max_inflight, calls
+        with lock:
+            inflight += 1
+            max_inflight = max(max_inflight, inflight)
+            calls += 1
+            my_call = calls
+        try:
+            if my_call == 1:
+                first_entered.set()
+                assert release_first.wait(timeout=5.0)
+            elif my_call == 2:
+                second_entered.set()
+                assert release_second.wait(timeout=5.0)
+            return 1
+        finally:
+            with lock:
+                inflight -= 1
+
+    with patch(
+        "backend.services.plan_run_finalization.drain_plan_run_aggregation_sync",
+        side_effect=_fake_drain,
+    ):
+        leader = asyncio.create_task(jt._wake_parent_aggregation_async(901))
+        await asyncio.to_thread(first_entered.wait, 5.0)
+        assert first_entered.is_set()
+
+        # 7 个并发调用者在第一轮进行中到达：必须合并到同一轮 follow-up，且第一轮结束前不能提前返回
+        followers = [
+            asyncio.create_task(jt._wake_parent_aggregation_async(901))
+            for _ in range(7)
+        ]
+        await asyncio.sleep(0)
+        assert not any(t.done() for t in followers)
+
+        release_first.set()
+        await asyncio.wait_for(leader, timeout=5.0)
+
+        # 第一轮完成后，晚到的 7 个调用者尚未返回（等待严格晚于它们启动的第二轮）
+        await asyncio.to_thread(second_entered.wait, 5.0)
+        assert second_entered.is_set()
+        assert not any(t.done() for t in followers)
+
+        release_second.set()
+        await asyncio.wait_for(asyncio.gather(*followers), timeout=5.0)
+
+    assert max_inflight == 1
+    assert calls == 2
+    loop = asyncio.get_running_loop()
+    assert not jt._INLINE_DRAIN_GATES.get(loop)
+
+
+async def test_inline_drain_coalescer_cleans_up_after_exception(monkeypatch):
+    """排空异常时：不外溢、唤醒等待者并清理闸门状态。"""
+    import asyncio
+    import threading
+
+    from backend.services import job_terminalization as jt
+
+    monkeypatch.setenv("TESTING", "1")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _boom(_plan_run_id: int) -> int:
+        entered.set()
+        release.wait(timeout=5.0)
+        raise RuntimeError("boom")
+
+    with patch(
+        "backend.services.plan_run_finalization.drain_plan_run_aggregation_sync",
+        side_effect=_boom,
+    ):
+        t1 = asyncio.create_task(jt._wake_parent_aggregation_async(902))
+        await asyncio.to_thread(entered.wait, 5.0)
+        t2 = asyncio.create_task(jt._wake_parent_aggregation_async(902))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+
+    loop = asyncio.get_running_loop()
+    assert not jt._INLINE_DRAIN_GATES.get(loop)
+

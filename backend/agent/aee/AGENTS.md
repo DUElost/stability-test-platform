@@ -34,19 +34,20 @@ Collector 同样按平台分发（`collector.get_collector_for_platform`）：MT
 启用判定、baseline/burst 节奏与配置优先级以 [`reconciler.py`](./reconciler.py) 的
 `is_reconciler_enabled` / `AeeDbHistoryReconciler.__init__` 和 [Agent 配置示例](../.env.example)
 为准；本入口不复制周期默认值。单次采集流程：
-1. `adb shell cat /data/aee_exp/db_history` + `/data/vendor/aee_exp/db_history` → sha256 对比判断是否变化
-2. 新行 → `adb pull` 整目录到 Agent HDD
-3. 读 **`ZZ_INTERNAL`** 优先解析（CSV：parts[0]=exp_class, parts[7]=cur_process）
-4. 读 `__exp_main.txt` fallback
-5. `SignalEmitter.emit(source="reconciler")` → `extra={event_type, event_subtype, package_name, aee_ts, nfs_path}`
+1. `inotifyd` 监听 `/data/aee_exp` 与 `/data/vendor/aee_exp` 时，Reconciler 接管期间仅将 `db_history` 更新作为触发点调用 `AeeDbHistoryReconciler.wake()`（受最小唤醒间隔保护），不再对目录下其他伴生文件（如 `slog`、`slog_bak`、`aee.lck`、`file_tree.txt`）走 `LogPuller` 或 `ArtifactUploader`
+2. 唤醒或定时拍执行 `adb shell cat /data/aee_exp/db_history` + `/data/vendor/aee_exp/db_history` → sha256 对比判断是否变化
+3. 新行 → 按 `db_history` 中记录的 `db_path` 直接 `adb pull` 对应的 `db.*` 整目录到 Agent HDD
+4. 读 **`ZZ_INTERNAL`** 优先解析（CSV：parts[0]=exp_class, parts[7]=cur_process）
+5. 读 `__exp_main.txt` fallback
+6. `SignalEmitter.emit(source="reconciler")` → `extra={event_type, event_subtype, package_name, aee_ts, nfs_path}`
 
 日志标记：`aee_reconciler_emit`（DEBUG 级，含 `pkg=` / `subtype=`）
 
 ## inotifyd（兜底路径）
 
-Reconciler 启动失败时自动回退：
-1. `adb shell inotifyd - /data/aee_exp:nwx /data/vendor/aee_exp:nwx` 实时监听
-2. 文件创建/写入 → `SignalEmitter.emit(source="inotifyd")`
+Reconciler 启动失败或自关闭时自动回退：
+1. `adb shell inotifyd - /data/aee_exp:nwx /data/vendor/aee_exp:nwx` 实时监听，仅正向放行 `db.*` 条目（不再维护黑名单）
+2. 匹配条目拉取/创建 → `SignalEmitter.emit(source="inotifyd")`
 3. 不读 ZZ_INTERNAL，`extra` 为 NULL（仅提供计数）
 
 日志标记：`device_log_watcher_emit_fallback`（INFO 级，表示兜底激活）

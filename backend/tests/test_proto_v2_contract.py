@@ -17,6 +17,7 @@ from pathlib import Path
 
 from backend.agent.contracts.device_return import DISARM_RESULTS, OBLIGATION_FAMILIES
 from backend.core.proto_v2 import (
+    GO_PB_SHA256,
     PB2_SHA256,
     PYI_SHA256,
     SOURCE_PROTO_PACKAGE,
@@ -24,11 +25,13 @@ from backend.core.proto_v2 import (
     agent_v2_pb2,
 )
 from tools.dev.gen_proto_v2 import (
+    GO_PB_FILE,
     PB2_FILE,
     PROTO_FILE,
     PYI_FILE,
     REPO_ROOT,
     _has_protobuf_v5_runtime,
+    _render_init,
     _render_manifest,
     check_drift,
     sha256_bytes,
@@ -40,6 +43,8 @@ def test_proto_v2_contract_zero_drift_with_and_without_compiler():
     assert len(SOURCE_PROTO_SHA256) == 64
     assert len(PB2_SHA256) == 64
     assert len(PYI_SHA256) == 64
+    assert len(GO_PB_SHA256) == 64
+    assert GO_PB_FILE.is_file()
     assert check_drift(allow_compiler=False) == []
     assert check_drift(allow_compiler=True) == []
 
@@ -63,31 +68,38 @@ def test_missing_google_parent_package_does_not_crash(monkeypatch):
 
 
 def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest(tmp_path: Path):
-    """R1 #2: 即使无 protoc 且摘要被人工伪造，字段类型/字段号/枚举值/.pyi 篡改必须全部拦截。"""
+    """R1 #2 & Slice 2 Go parity: 即使无 protoc/go 且摘要被人工伪造，Python/Go 字段类型/字段号/枚举值篡改必须全部拦截。"""
     orig_proto = PROTO_FILE.read_text(encoding="utf-8")
     pb2_bytes = PB2_FILE.read_bytes()
     pyi_bytes = PYI_FILE.read_bytes()
+    go_bytes = GO_PB_FILE.read_bytes()
 
-    def _run_case(proto_text: str, pyi_text: str) -> list[str]:
+    def _run_case(proto_text: str, pyi_text: str, go_text: str | None = None) -> list[str]:
         pfile = tmp_path / "agent_v2.proto"
         out = tmp_path / "out"
         out.mkdir(exist_ok=True)
+        go_out = tmp_path / "agent_v2.pb.go"
         pfile.write_text(proto_text, encoding="utf-8")
         (out / "agent_v2_pb2.py").write_bytes(pb2_bytes)
         pyi_raw = pyi_text.encode("utf-8")
         (out / "agent_v2_pb2.pyi").write_bytes(pyi_raw)
+        go_raw = go_bytes if go_text is None else go_text.encode("utf-8")
+        go_out.write_bytes(go_raw)
         (out / "_manifest.py").write_text(
             _render_manifest(
                 sha256_bytes(proto_text.encode("utf-8")),
                 sha256_bytes(pb2_bytes),
                 sha256_bytes(pyi_raw),
                 "stp.agent.v2",
+                go_pb_sha=sha256_bytes(go_raw),
             ),
             encoding="utf-8",
         )
-        return check_drift(pfile, out, verify_descriptors=False, allow_compiler=False)
+        return check_drift(
+            pfile, out, go_pb_path=go_out, verify_descriptors=False, allow_compiler=False
+        )
 
-    # 1) 字段 Wire 类型变异：uint32 -> string
+    # 1) 字段 Wire 类型变异：uint32 -> string（Python pb2/pyi 与 Go pb.go 三端同时拦截）
     errs_type = _run_case(
         orig_proto.replace(
             "uint32 effective_duration_seconds = 10;",
@@ -97,6 +109,7 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
     )
     assert any("agent_v2_pb2.py" in e and "effective_duration_seconds" in e for e in errs_type)
     assert any("agent_v2_pb2.pyi" in e and "effective_duration_seconds" in e for e in errs_type)
+    assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_type)
 
     # 2) 字段号变异：10 -> 99
     errs_num = _run_case(
@@ -107,6 +120,7 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
         pyi_bytes.decode("utf-8"),
     )
     assert any("agent_v2_pb2.py" in e and "effective_duration_seconds" in e for e in errs_num)
+    assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_num)
 
     # 3) 仅篡改 .pyi 字段注解：int -> str
     errs_pyi = _run_case(
@@ -119,7 +133,31 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
     )
     assert any("agent_v2_pb2.pyi" in e and "effective_duration_seconds" in e for e in errs_pyi)
 
-    # 4) 枚举编号变异：DISARM_RESULT_READBACK_FAILED 4 -> 40
+    # 4) 仅篡改 agent_v2.pb.go struct 字段类型（保留 rawDesc 不动且伪造摘要）
+    errs_go_struct = _run_case(
+        orig_proto,
+        pyi_bytes.decode("utf-8"),
+        go_text=go_bytes.decode("utf-8").replace(
+            "EffectiveDurationSeconds uint32",
+            "EffectiveDurationSeconds string",
+            1,
+        ),
+    )
+    assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_go_struct)
+
+    # 4b) N2: 仅篡改 agent_v2.pb.go protobuf tag 首段 wire 编码名（varint -> fixed32）也必须被拦下
+    errs_go_wire = _run_case(
+        orig_proto,
+        pyi_bytes.decode("utf-8"),
+        go_text=go_bytes.decode("utf-8").replace(
+            'protobuf:"varint,10,opt,name=effective_duration_seconds',
+            'protobuf:"fixed32,10,opt,name=effective_duration_seconds',
+            1,
+        ),
+    )
+    assert any("agent_v2.pb.go" in e and "effective_duration_seconds" in e for e in errs_go_wire)
+
+    # 5) 枚举编号变异：DISARM_RESULT_READBACK_FAILED 4 -> 40
     errs_enum = _run_case(
         orig_proto.replace(
             "DISARM_RESULT_READBACK_FAILED = 4;",
@@ -127,7 +165,12 @@ def test_field_level_mutations_caught_without_compiler_even_with_forged_manifest
         ),
         pyi_bytes.decode("utf-8"),
     )
-    assert any("DisarmResultStatus" in e for e in errs_enum)
+    assert any("agent_v2_pb2.py" in e and "DisarmResultStatus" in e for e in errs_enum)
+    assert any("agent_v2.pb.go" in e and "DisarmResultStatus" in e for e in errs_enum)
+
+    # N2: 无 Go 绑定模式渲染 __init__.py 不得导入缺失的 GO_PB_SHA256
+    assert "GO_PB_SHA256" not in _render_init(include_go_sha=False)
+    assert "GO_PB_SHA256" in _render_init(include_go_sha=True)
 
 
 def test_disarm_enum_and_adr0073_align_with_device_return_contract():
@@ -333,3 +376,50 @@ def test_six_stage_dispatch_and_launch_receipt_roundtrip():
     decoded_log.ParseFromString(env_log.SerializeToString())
     assert decoded_log.log_occurrence_summary.execution_epoch == 3
     assert decoded_log.log_occurrence_summary.stream_seq == 1
+
+
+def test_python_go_cross_language_canonical_wire_vector():
+    """与 agent-go/internal/proto/v2/contract_test.go 共享同一确定性 Wire 向量，证明 Python↔Go 二进制字节级互通。"""
+    canonical_hex = (
+        "0802120f776972652d696e7465726f702d763218f0c8e7eaa534d2019f010a0c636f6d702d353030312d6533"
+        "10e90718e8072089272a0b686f73742d6c61622d3031320b53455231323334353637383803402a4803520561"
+        "626f7274620e64697361726d5f7061727469616c6a1a0a046d74626610011a106f736d5f73746f707065643d"
+        "747275656a210a066d6f6e6b657910041a157069645f7374696c6c5f616c6976653d32343638307011781180"
+        "01018801019801f0c8e7eaa534"
+    )
+    env = agent_v2_pb2.Envelope(
+        schema_version=2,
+        trace_id="wire-interop-v2",
+        emitted_at_unix_ms=1_796_862_502_000,
+        job_completion_report=agent_v2_pb2.JobCompletionReport(
+            completion_id="comp-5001-e3",
+            plan_run_id=1001,
+            root_plan_run_id=1000,
+            job_id=5001,
+            host_id="host-lab-01",
+            device_serial="SER12345678",
+            execution_epoch=3,
+            lease_fencing_token=42,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_ABORTED,
+            termination_reason="abort",
+            teardown_status="disarm_partial",
+            disarm_results=[
+                agent_v2_pb2.FamilyDisarmResult(
+                    obligation_family="mtbf",
+                    result=agent_v2_pb2.DISARM_RESULT_CONFIRMED,
+                    probe_evidence="osm_stopped=true",
+                ),
+                agent_v2_pb2.FamilyDisarmResult(
+                    obligation_family="monkey",
+                    result=agent_v2_pb2.DISARM_RESULT_READBACK_FAILED,
+                    probe_evidence="pid_still_alive=24680",
+                ),
+            ],
+            log_stream_final_seq=17,
+            log_occurrence_count=17,
+            log_stream_complete=True,
+            has_launch_receipt=True,
+            completed_at_unix_ms=1_796_862_502_000,
+        ),
+    )
+    assert env.SerializeToString(deterministic=True).hex() == canonical_hex
