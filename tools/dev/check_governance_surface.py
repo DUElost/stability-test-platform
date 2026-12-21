@@ -1602,15 +1602,16 @@ _SKILL_TYPES = frozenset({"persistent", "event"})
 #: 登记项与实际分型不符（改回 persistent / skill 已删）也红（台账只减不增）。
 #: 批准依据：owner 裁决 2026-09-19（`docs/design/2026-08-governance-surface-protection.md`
 #: §8 待决点行 + §9 修订记录 2026-09-19 条：全 harness 零作业触发证据成立，
-#: 但低频是场景属性）；复查期限取 +90 天。
+#: 但低频是场景属性）；2026-12-21 复查续期（同文档 §9 与
+#: `docs/notes/process/2026-12-21-skill-event-type-review.md`）。复查期限取 +90 天。
 _SKILL_EVENT_TYPE_REGISTRY: dict[str, tuple[str, str]] = {
     "agent-host-onboard": (
-        "低频事件场景（扩容/替换故障机/批量上线才触发）：owner 裁决 2026-09-19",
-        "2026-12-20",
+        "低频事件场景（扩容/替换故障机/批量上线才触发）：2026-12-21 复查续期",
+        "2027-03-21",
     ),
     "device-lease-release": (
-        "低频事件场景（租约异常/紧急释放才触发）：owner 裁决 2026-09-19",
-        "2026-12-20",
+        "低频事件场景（租约异常/紧急释放才触发）：2026-12-21 复查续期",
+        "2027-03-21",
     ),
 }
 
@@ -2414,6 +2415,11 @@ def run_self_test() -> int:
     # ── S7b 夹具（#2864：type 取值 + event 分型登记）─────────────────────
     # 夹具按登记表动态生成「全集基线」：登记表增删条目时夹具不漂移。
     _reg_base = {slug: "event" for slug in _SKILL_EVENT_TYPE_REGISTRY}
+    # 过期夹具跟登记表走：复查续期后不得再写死某个日历日，否则续期当天自测假绿。
+    _review_dates = [review_by for _, review_by in _SKILL_EVENT_TYPE_REGISTRY.values()]
+    _expired_today = (
+        datetime.date.fromisoformat(max(_review_dates)) + datetime.timedelta(days=1)
+    ).isoformat()
     expect(
         "S7b 已登记 event 且在期",
         lambda: check_skill_type_registry(_reg_base, today="2026-09-20"),
@@ -2442,7 +2448,7 @@ def run_self_test() -> int:
     )
     expect(
         "S7b 复查期已过",
-        lambda: check_skill_type_registry(_reg_base, today="2027-01-01"),
+        lambda: check_skill_type_registry(_reg_base, today=_expired_today),
         True,
     )
     expect(

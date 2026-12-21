@@ -216,6 +216,7 @@ G2/G3 在途适配/环境文档的版本叙述与预算历史迁移等待串行�
 
 | 日期 | 变更 |
 |------|------|
+| 2026-12-21 | S7b 复查期到期后重裁决两条 `event` skill：`agent-host-onboard` 与 `device-lease-release` 均保留 `event` 型并续期至 2027-03-21。onboard 近窗 Claude 强信号 0 次，但仍在 60 天观察窗内，且 SOP 于 2026-12-11 仍有维护；`device-lease-release` 近窗 Claude 4 次（最近 2026-12-08）。低频仍是场景属性，不改 `persistent`、不删除。证据见 `docs/notes/process/2026-12-21-skill-event-type-review.md` |
 | 2026-10-01 | #3516：权威/继承原则成文，S8 实际真身/opt-in 语义校准；退役 checker 指针替换为当前 API/发布检查；覆盖图显式标注凭据读取、共享工作树、FIFO/main 的强制范围与真实触发 UNVERIFIED，周退役仍由 #3534 承接 |
 | 2026-08-26 | 初版：L0+护栏+backstop 摘要落地；L1 十二条 case 首轮全绿（两轮校准，教训二条记档） |
 | 2026-08-27 | S7 skill frontmatter 校验入 L0（自测 7 条规则全绿）+ skill_usage_report 用量探针上线（HOLLOW=≥14 天零调用，strict 进 check:gov）；常驻瘦身 A/B1 依 RESIDENT_CONTEXT_AUDIT 执行完毕（−31.7%）另行留档 |
