@@ -27,8 +27,8 @@ from backend.core.metrics import rate_limiter_evicted_total
 
 logger = logging.getLogger(__name__)
 
-# Rate limit configuration (#2324 UI vs Agent buckets)
-UI_RATE_LIMIT_REQUESTS = int(os.getenv("STP_UI_RATE_LIMIT_REQUESTS", "300"))
+# Rate limit configuration (#2324 UI vs Agent buckets; <= 0 disables that bucket)
+UI_RATE_LIMIT_REQUESTS = int(os.getenv("STP_UI_RATE_LIMIT_REQUESTS", "3000"))
 AGENT_RATE_LIMIT_REQUESTS = int(os.getenv("STP_AGENT_RATE_LIMIT_REQUESTS", "2000"))
 RATE_LIMIT_REQUESTS = UI_RATE_LIMIT_REQUESTS  # backwards-compatible alias
 RATE_LIMIT_WINDOW = 60  # seconds
@@ -107,9 +107,14 @@ class RateLimiter:
     def is_allowed(self, ip: str) -> Tuple[bool, int, int]:
         """Check if request is allowed.
 
+        ``max_requests <= 0`` explicitly disables rate limiting for this bucket.
+
         Returns:
             Tuple of (allowed, remaining_requests, reset_time)
         """
+        if self.max_requests <= 0:
+            return True, 0, 0
+
         now = time.time()
         self._clean_old_requests(ip, now)
 
@@ -135,6 +140,8 @@ class RateLimiter:
         Returns:
             Tuple of (current_requests, max_requests, reset_time)
         """
+        if self.max_requests <= 0:
+            return 0, 0, 0
         now = time.time()
         self._clean_old_requests(ip, now)
         current = len(self._storage.get(ip, []))
@@ -170,8 +177,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if path in self._SKIP_EXACT or any(path.startswith(p) for p in self._SKIP_PREFIXES):
             return await call_next(request)
 
-        ip = get_client_ip(request)
-
         if path.startswith("/api/v1/agent/"):
             limiter = agent_rate_limiter
             limit = AGENT_RATE_LIMIT_REQUESTS
@@ -180,6 +185,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             limiter = rate_limiter
             limit = UI_RATE_LIMIT_REQUESTS
             bucket = "ui"
+
+        if limit <= 0 or limiter.max_requests <= 0:
+            return await call_next(request)
+
+        ip = get_client_ip(request)
 
         # Check rate limit BEFORE processing the request
         allowed, remaining, reset_time = limiter.is_allowed(ip)

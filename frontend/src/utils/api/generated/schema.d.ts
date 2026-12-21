@@ -2104,6 +2104,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hosts/hot-update-precheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Precheck Host Hot Update Batch
+         * @description 安全批量热更新预检（只读）：单请求判定多台主机的可热更新与跳过原因，消除前端 2N 扇出。
+         */
+        post: operations["precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/hosts/selection-preview": {
         parameters: {
             query?: never;
@@ -6686,6 +6706,11 @@ export interface components {
             data?: components["schemas"]["HostFacetsOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[HostHotUpdatePrecheckOut] */
+        ApiResponse_HostHotUpdatePrecheckOut_: {
+            data?: components["schemas"]["HostHotUpdatePrecheckOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[HostPresenceOut] */
         ApiResponse_HostPresenceOut_: {
             data?: components["schemas"]["HostPresenceOut"] | null;
@@ -10930,6 +10955,59 @@ export interface components {
             days: number;
             /** Items */
             items: components["schemas"]["HostFailureRateItem"][];
+        };
+        /**
+         * HostHotUpdatePrecheckEligibleItem
+         * @description 可进入安全批量热更新队列的主机条目。
+         */
+        HostHotUpdatePrecheckEligibleItem: {
+            /** Host Id */
+            host_id: string;
+            /** Label */
+            label: string;
+        };
+        /**
+         * HostHotUpdatePrecheckIn
+         * @description ``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检请求体。
+         */
+        HostHotUpdatePrecheckIn: {
+            /** Host Ids */
+            host_ids: string[];
+        };
+        /**
+         * HostHotUpdatePrecheckOut
+         * @description ``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检响应体。
+         */
+        HostHotUpdatePrecheckOut: {
+            /** Eligible */
+            eligible?: components["schemas"]["HostHotUpdatePrecheckEligibleItem"][];
+            /** Skipped */
+            skipped?: components["schemas"]["HostHotUpdatePrecheckSkippedItem"][];
+        };
+        /**
+         * HostHotUpdatePrecheckSkippedItem
+         * @description 被安全批量热更新预检跳过的主机条目。
+         */
+        HostHotUpdatePrecheckSkippedItem: {
+            /**
+             * Active Job Count
+             * @default 0
+             */
+            active_job_count: number;
+            /** Host Id */
+            host_id: string;
+            /** Label */
+            label: string;
+            /**
+             * Manual Session Count
+             * @default 0
+             */
+            manual_session_count: number;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "retired" | "offline" | "not_installed" | "active_jobs" | "manual_network_session" | "precheck_failed";
         };
         /**
          * HostInstallIn
@@ -19605,6 +19683,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_HostFacetsOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostHotUpdatePrecheckIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_HostHotUpdatePrecheckOut_"];
                 };
             };
             /** @description Validation Error */

@@ -1289,6 +1289,9 @@ _MODEL_UNREGISTERED: dict[str, str] = {
     "声明面无业务字段，内层形状由其成员模型对拍承担，不为壳本身建 TS 配对",
     "HostPaginatedResponse": "继承 PaginatedResponse 的主机分页壳（仅增可选只读翻页令牌 snapshot_id，"
     "schemas/host.py）——与前端泛型 PaginatedResponse<Host> 对应，内层成员由 HostOut ↔ Host 双向对拍覆盖",
+    "HostHotUpdatePrecheckOut": "ADR-0078 D1 新端点：前端类型 HostHotUpdatePrecheckResponse 直接从"
+    " OpenAPI 自动生成的 frontend/src/utils/api/generated/schema.d.ts 派生，不再在 types.ts 手写副本；"
+    "契约由 openapi-drift 门禁字节级双向锁死",
     # 第 7 批：agent_api 的 6 个协议模型。消费方全在 backend/agent（Python），
     # 无 TS 声明面可对拍；协议契约的守门人是 backend/agent/tests 的 fake-agent
     # 用例与 `tests/test_agent_env_selfsufficiency.py` 一族。若未来前端直连这些
