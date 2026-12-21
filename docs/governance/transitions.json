@@ -94,7 +94,7 @@
     },
     {
       "id": "v2-nats-redis-coexistence",
-      "what": "V2 绞杀者模式过渡态：控制面并行运行 NATS JetStream（V2 队列/总线/KV）与存量 Redis/SAQ/APScheduler（V1 兼容），待整套 V2 开发完成并完成生产 V1→V2 切换后在独立退役里程碑中物理退役 Redis/SAQ/APScheduler（ADR-0074 D1；2026-12-21 对齐 ADR-0078 v1.1 / #4576 退役顺序）",
+      "what": "V2 绞杀者模式过渡态：控制面并行运行 NATS JetStream（V2 队列/总线/KV）与存量 Redis/SAQ/APScheduler（V1 兼容），待整套 V2 开发完成并完成生产 V1→V2 切换后在独立退役里程碑中物理退役 Redis/SAQ/APScheduler（ADR-0074 v1.1 D1；2026-12-21 对齐 ADR-0078 v1.1 / #4576 退役顺序）",
       "exit": "adr:ADR-0074#D1",
       "due": "2027-06-30",
       "status": "active"
