@@ -72,8 +72,9 @@ Harness × cwd 证据；低频探针与确定性反例回归不恢复已退役�
 ## 4. 接线
 
 - `scripts/run_gates.py`：`gov-surface` 入 `check:quick` / `check:pr`；
-  专项 `check:gov`（现组成 `[gov-surface, gov-skills, harness-ingest]`；原 `gov-evals`
-  于 2026-09-06 移除，`harness-ingest` 于 2026-09-07 并入，`FULL_EXCLUDE` 除外）。
+  专项 `check:gov`（现组成 `[gov-surface, harness-ingest]`；原 `gov-evals`
+  于 2026-09-06 移除，`harness-ingest` 于 2026-09-07 并入，原 `gov-skills`
+  于 2026-12-21 随 HOLLOW 体系退役移除，`FULL_EXCLUDE` 除外）。
   `#2659` 更正：此前写作「`:214` `FULL_EXCLUDE`」——**行号不是稳定标识**（该文件随
   gate 增删频繁移动，实测已由 214 → 322）。改引**符号名** `FULL_EXCLUDE`
   （定义于 `scripts/run_gates.py`，`check:full` = `GATES − FULL_EXCLUDE`）。
@@ -210,12 +211,13 @@ G2/G3 在途适配/环境文档的版本叙述与预算历史迁移等待串行�
 | pr-agent findings 修复闭环 | **已关闭（2026-09-16）**：观察期无真拦截、唯一 security issue 为误报；workflow 下线，S4 改为禁止回潮 |
 | 回滚演练 | 下次真实回滚时补记录（runbook §5 新增表格）；连续两次不顺才升级排期 |
 | DORA 近似采集 | 暂不建；需要数据时按 synthesis 查询口径现查 |
-| skills 防空洞机制（2026-08-27 补充裁决；2026-09-19 多源化+分型修订，#2785） | L0 增 **S7**：SKILL.md frontmatter name==目录名 + description 非空（写坏=对 agent 静默不存在）；新增 `tools/dev/skill_usage_report.py` 扫本机会话转录统计真实调用——判洞只看「是否为零」（零值可靠，正数为启发式上界）；**HOLLOW 判据=存在 ≥观察窗 天强信号零调用，观察窗按 frontmatter `type` 分型：persistent 14 天 / event 60 天**（低频事件场景低频是属性不是废弃证据），`check:gov` 以 `--strict` 把洞变红灯；Codex 读取会话列为弱信号（读取≠触发，审计噪声未甄别）仅供删留裁决，不参与判洞；消费方=周级 `stp-skill-usage.timer`（探针只在 check:gov 手跑曾被实测为「防建而不用的探针自己建而不用」） | pilot（test-env-self-check）上线次日实测已非空（25 次）|
+| skills 防空洞机制（2026-08-27 补充裁决；2026-09-19 修订，#2785；**2026-12-21 退役 HOLLOW 探测链**） | L0 **S7 保留**：SKILL.md frontmatter name==目录名 + description 非空（写坏=对 agent 静默不存在）。**HOLLOW 探测体系已移除（2026-12-21）**：`skill_usage_report.py` / `skill_usage_probe.py`、`type: event` 分型与 S7b 登记复查、`gov-skills` gate、`stp-skill-usage.{service,timer}` 及 `StabilitySkillUsage*` 告警因生产发布目录缺 `.claude/skills/` 长期 `broken=1`、shallow clone 与多 Harness 失真、且 S7b 日历到期在 `check:quick`/CI 制造无关阻塞而整体退役；决策与恢复锚点见 [`2026-12-21-skill-hollow-system-removal.md`](../notes/simplification/2026-12-21-skill-hollow-system-removal.md) | S7 持续生效；HOLLOW 探针与 S7b 已退役 |
 
 ## 9. 修订记录
 
 | 日期 | 变更 |
 |------|------|
+| 2026-12-21 | **退役 skill HOLLOW 探测体系与 S7b 分型复查**（保留 L0 S7 frontmatter 校验）：移除 `skill_usage_report.py` / `skill_usage_probe.py`、`gov-skills` gate、`check_skill_type_registry`（S7b）与 `_SKILL_EVENT_TYPE_REGISTRY`、两份 skill 的 `type: event`、`stp-skill-usage.{service,timer}` 与 `StabilitySkillUsage*` 规则/场景。依据：① 生产发布目录无 `.claude/skills/` 且转录路径不匹配，定时探针长期 `broken=1`；② `device-lease-release` 已有 4 次 Claude 强信号、115 天的 `agent-host-onboard` 早已超过 60 天窗口却因 shallow clone 假显示 `23d`，强信号亦漏扫 worktree 与多 Harness；③ S7b `review_by < today` 日历到期在 `check:quick`/CI 阻塞全仓无关 PR。详述见 [`2026-12-21-skill-hollow-system-removal.md`](../notes/simplification/2026-12-21-skill-hollow-system-removal.md) |
 | 2026-10-01 | #3516：权威/继承原则成文，S8 实际真身/opt-in 语义校准；退役 checker 指针替换为当前 API/发布检查；覆盖图显式标注凭据读取、共享工作树、FIFO/main 的强制范围与真实触发 UNVERIFIED，周退役仍由 #3534 承接 |
 | 2026-08-26 | 初版：L0+护栏+backstop 摘要落地；L1 十二条 case 首轮全绿（两轮校准，教训二条记档） |
 | 2026-08-27 | S7 skill frontmatter 校验入 L0（自测 7 条规则全绿）+ skill_usage_report 用量探针上线（HOLLOW=≥14 天零调用，strict 进 check:gov）；常驻瘦身 A/B1 依 RESIDENT_CONTEXT_AUDIT 执行完毕（−31.7%）另行留档 |

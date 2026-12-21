@@ -1711,3 +1711,211 @@ class TestHostListCapabilitiesProjection:
                     "ready": False,
                     "missing_count": 0,
                 }
+
+
+class TestHostHotUpdatePrecheckBatch:
+    """POST /api/v1/hosts/hot-update-precheck：单请求批量预检（替代前端 2N 扇出）。"""
+
+    def test_precheck_classifies_all_reasons_dedups_and_stays_constant_queries(
+        self, client, admin_headers, auth_headers, db_session
+    ):
+        from sqlalchemy import event
+
+        from backend.models.enums import JobStatus
+        from backend.models.host import Device, Host
+        from backend.models.job import JobInstance
+        from backend.models.network_session import DeviceNetworkSession
+        from backend.models.plan import Plan
+        from backend.models.plan_run import PlanRun
+
+        now = datetime.now(timezone.utc)
+        prefix = f"hu-pre-{uuid4().hex[:6]}"
+        h_ok = f"{prefix}-ok"
+        h_ret = f"{prefix}-retired"
+        h_off = f"{prefix}-offline"
+        h_noinst = f"{prefix}-noinst"
+        h_job = f"{prefix}-job"
+        h_manual = f"{prefix}-manual"
+        h_missing = f"{prefix}-missing"
+
+        db_session.add_all(
+            [
+                Host(
+                    id=h_ok,
+                    hostname=h_ok,
+                    name="Node-OK",
+                    ip="10.90.0.1",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    extra={"agent_installed": True},
+                ),
+                Host(
+                    id=h_ret,
+                    hostname=h_ret,
+                    name="Node-Retired",
+                    ip="10.90.0.2",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    retired_at=now,
+                    retired_by="admin",
+                    retire_reason="decommissioned",
+                    extra={"agent_installed": True},
+                ),
+                Host(
+                    id=h_off,
+                    hostname=h_off,
+                    name="Node-Offline",
+                    ip="10.90.0.3",
+                    status="OFFLINE",
+                    extra={"agent_installed": True},
+                ),
+                Host(
+                    id=h_noinst,
+                    hostname=h_noinst,
+                    name="Node-NoAgent",
+                    ip="10.90.0.4",
+                    status="ONLINE",
+                    last_heartbeat=None,
+                    extra={},
+                ),
+                Host(
+                    id=h_job,
+                    hostname=h_job,
+                    name="Node-BusyJob",
+                    ip="10.90.0.5",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    extra={"agent_installed": True},
+                ),
+                Host(
+                    id=h_manual,
+                    hostname=h_manual,
+                    name="Node-ManualNet",
+                    ip="10.90.0.6",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    extra={"agent_installed": True},
+                ),
+            ]
+        )
+        db_session.flush()
+
+        dev_job = Device(serial=f"SN-{prefix}-1", host_id=h_job, status="ONLINE")
+        dev_manual = Device(serial=f"SN-{prefix}-2", host_id=h_manual, status="ONLINE")
+        plan = Plan(name=f"plan-{prefix}", description="precheck test")
+        db_session.add_all([dev_job, dev_manual, plan])
+        db_session.flush()
+
+        run = PlanRun(
+            plan_id=plan.id,
+            status="RUNNING",
+            plan_snapshot={"name": plan.name},
+            run_type="MANUAL",
+        )
+        db_session.add(run)
+        db_session.flush()
+
+        db_session.add(
+            JobInstance(
+                plan_run_id=run.id,
+                plan_id=plan.id,
+                device_id=dev_job.id,
+                host_id=h_job,
+                status=JobStatus.RUNNING.value,
+                pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            )
+        )
+        # 已释放的手动会话不阻断 h_ok；未释放的手动会话阻断 h_manual
+        dev_ok = Device(serial=f"SN-{prefix}-3", host_id=h_ok, status="ONLINE")
+        db_session.add(dev_ok)
+        db_session.flush()
+        db_session.add_all(
+            [
+                DeviceNetworkSession(
+                    host_id=h_ok,
+                    device_id=dev_ok.id,
+                    resource_type="usb_net",
+                    source="manual",
+                    status="RELEASED",
+                    generation=1,
+                ),
+                DeviceNetworkSession(
+                    host_id=h_manual,
+                    device_id=dev_manual.id,
+                    resource_type="usb_net",
+                    source="manual",
+                    status="ACTIVE",
+                    generation=1,
+                ),
+            ]
+        )
+        db_session.commit()
+
+        # 非 admin 被拒（403）
+        r_forbid = client.post(
+            "/api/v1/hosts/hot-update-precheck",
+            json={"host_ids": [h_ok]},
+            headers=auth_headers,
+        )
+        assert r_forbid.status_code == 403
+
+        # 空列表校验失败（422）
+        r_empty = client.post(
+            "/api/v1/hosts/hot-update-precheck",
+            json={"host_ids": []},
+            headers=admin_headers,
+        )
+        assert r_empty.status_code == 422
+
+        # SQL 次数守卫：多台批量预检应为常数次 SELECT（不随 host 数 N+1）
+        engine = db_session.get_bind()
+        select_count = 0
+
+        def _count_selects(_conn, _cursor, statement, _params, _ctx, _executemany):
+            nonlocal select_count
+            if statement.lstrip().upper().startswith("SELECT"):
+                select_count += 1
+
+        event.listen(engine, "before_cursor_execute", _count_selects)
+        try:
+            resp = client.post(
+                "/api/v1/hosts/hot-update-precheck",
+                json={
+                    "host_ids": [
+                        h_ok,
+                        h_ok,  # 重复 ID 应去重
+                        h_ret,
+                        h_off,
+                        h_noinst,
+                        h_job,
+                        h_manual,
+                        h_missing,
+                    ]
+                },
+                headers=admin_headers,
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", _count_selects)
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["eligible"] == [{"host_id": h_ok, "label": "Node-OK"}]
+        skipped_by_id = {item["host_id"]: item for item in data["skipped"]}
+        assert list(skipped_by_id.keys()) == [
+            h_ret,
+            h_off,
+            h_noinst,
+            h_job,
+            h_manual,
+            h_missing,
+        ]
+        assert skipped_by_id[h_ret]["reason"] == "retired"
+        assert skipped_by_id[h_off]["reason"] == "offline"
+        assert skipped_by_id[h_noinst]["reason"] == "not_installed"
+        assert skipped_by_id[h_job]["reason"] == "active_jobs"
+        assert skipped_by_id[h_job]["active_job_count"] == 1
+        assert skipped_by_id[h_manual]["reason"] == "manual_network_session"
+        assert skipped_by_id[h_manual]["manual_session_count"] == 1
+        assert skipped_by_id[h_missing]["reason"] == "precheck_failed"
+        # auth 1 次 + hosts 1 次 + jobs 聚合 1 次 + manual sessions 聚合 1 次（含少量鉴权查表）
+        assert select_count <= 6, f"expected constant SQL queries, got {select_count}"

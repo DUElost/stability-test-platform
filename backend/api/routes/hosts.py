@@ -96,6 +96,8 @@ from backend.api.schemas.host import (
     HostCapabilityPolicyPutIn,
     HostCapabilityRollbackIn,
     HostCapabilityStatusOut,
+    HostHotUpdatePrecheckIn,
+    HostHotUpdatePrecheckOut,
     HostPaginatedResponse,
 )
 from backend.models.host import HostCapabilityPolicy
@@ -108,6 +110,7 @@ from backend.services.host_inventory_query import (
     load_host_capability_summaries,
     load_host_ledger_summary,
     normalize_host_filters,
+    precheck_hosts_for_hot_update,
     query_hosts_page,
     serialize_host_out_for_list,
     validate_host_projection,
@@ -593,6 +596,17 @@ def preview_host_selection(
             now=datetime.now(timezone.utc),
         )
     )
+
+
+@router.post("/hot-update-precheck", response_model=ApiResponse[HostHotUpdatePrecheckOut])
+def precheck_host_hot_update_batch(
+    payload: HostHotUpdatePrecheckIn,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(require_admin),
+):
+    """安全批量热更新预检（只读）：单请求判定多台主机的可热更新与跳过原因，消除前端 2N 扇出。"""
+    result = precheck_hosts_for_hot_update(db, payload.host_ids)
+    return ok(HostHotUpdatePrecheckOut.model_validate(result))
 
 
 @router.get("/{host_id}", response_model=HostOut)
