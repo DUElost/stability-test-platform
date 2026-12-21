@@ -351,3 +351,228 @@ def test_cutover_fails_and_prints_frontend_rollback_on_js_mismatch(tmp_path: Pat
     assert "线上前端入口不匹配" in res.stderr
     assert "dist-prod.rollback-" in res.stdout
 
+
+def test_cutover_blocks_on_plain_file_or_foreign_symlink_env_d6(tmp_path: Path):
+    """ADR-0051 D6：普通副本或指向非站点路径的软链都必须被拒。"""
+    releases, repo, fe_dist, old_dir, new_dir = _setup_fixture(tmp_path)
+
+    # 1) 普通副本（非符号链接）
+    (new_dir / ".env.backend").unlink()
+    (new_dir / ".env.backend").write_text("STP_ENV=copied\n", encoding="utf-8")
+    res_plain = subprocess.run(
+        [
+            "bash",
+            str(_CUTOVER),
+            "--rev",
+            "rev-new",
+            "--releases-root",
+            str(releases),
+            "--repo-root",
+            str(repo),
+            "--frontend-dist",
+            str(fe_dist),
+            "--yes",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_plain.returncode == 1
+    assert "符号链接" in res_plain.stderr
+    assert (releases / "current").resolve() == old_dir.resolve()
+
+    # 2) 指向第三方文件的符号链接（既非仓根也非站点 env.backend）
+    other_env = tmp_path / "other.env"
+    other_env.write_text("STP_ENV=other\n", encoding="utf-8")
+    (new_dir / ".env.backend").unlink()
+    (new_dir / ".env.backend").symlink_to(other_env)
+    res_foreign = subprocess.run(
+        [
+            "bash",
+            str(_CUTOVER),
+            "--rev",
+            "rev-new",
+            "--releases-root",
+            str(releases),
+            "--repo-root",
+            str(repo),
+            "--frontend-dist",
+            str(fe_dist),
+            "--yes",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_foreign.returncode == 1
+    assert "未指向站点 env 真身" in res_foreign.stderr
+    assert (releases / "current").resolve() == old_dir.resolve()
+
+
+def test_cutover_health_poll_respects_timeout_when_endpoint_hangs(tmp_path: Path):
+    """健康端点建连后挂起时，curl --max-time 必须守住 HEALTH_TIMEOUT 预算上限。"""
+    import time
+
+    releases, repo, fe_dist, _, _ = _setup_fixture(tmp_path)
+    release_event = threading.Event()
+
+    class _HangingHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            release_event.wait(timeout=10.0)
+
+        def log_message(self, format, *args):
+            return
+
+    class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    httpd = _ThreadingTCPServer(("127.0.0.1", 0), _HangingHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        started = time.monotonic()
+        res = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-new",
+                "--releases-root",
+                str(releases),
+                "--repo-root",
+                str(repo),
+                "--frontend-dist",
+                str(fe_dist),
+                "--health-url",
+                f"http://127.0.0.1:{port}/health",
+                "--health-timeout",
+                "2",
+                "--service-restart-cmd",
+                "true",
+                "--service-active-cmd",
+                "true",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release_event.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert res.returncode == 1
+    assert "健康检查超时" in res.stderr
+    assert "回滚命令参考" in res.stdout
+    assert elapsed < 6.0, f"挂起端点导致轮询超时击穿预算：elapsed={elapsed:.2f}s"
+
+
+def test_cutover_nginx_reload_failure_prints_full_rollback(tmp_path: Path):
+    """nginx reload 失败时不得因 set -e 静默吞掉回滚命令。"""
+    releases, repo, fe_dist, _, _ = _setup_fixture(tmp_path)
+    with _MockServer(
+        health_status=200,
+        frontend_html='<script src="/assets/index-NEW67890.js"></script>\n',
+    ) as srv:
+        res = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-new",
+                "--releases-root",
+                str(releases),
+                "--repo-root",
+                str(repo),
+                "--frontend-dist",
+                str(fe_dist),
+                "--with-frontend",
+                "--health-url",
+                f"http://127.0.0.1:{srv.port}/health",
+                "--frontend-url",
+                f"http://127.0.0.1:{srv.port}/",
+                "--health-timeout",
+                "5",
+                "--service-restart-cmd",
+                "true",
+                "--service-active-cmd",
+                "true",
+                "--nginx-reload-cmd",
+                "false",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    assert res.returncode == 1
+    assert "nginx reload 失败" in res.stderr
+    assert "回滚命令参考" in res.stdout
+    assert "mv -Tf" in res.stdout
+    assert "dist-prod.rollback-" in res.stdout
+
+
+def test_cutover_frontend_second_mv_failure_auto_restores_dist_prod(tmp_path: Path):
+    """若前端换包第一步已移走 dist-prod 而第二步 mv 失败，必须自动复原旧 dist-prod。"""
+    releases, repo, fe_dist, _, _ = _setup_fixture(tmp_path)
+    # 构造一个包装 mv 的 PATH 桩：对 dist-prod -> dist-prod.bak-* 放行，对 dist-new-* -> dist-prod 故意失败
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    real_mv = subprocess.check_output(["which", "mv"], text=True).strip()
+    mv_stub = fake_bin / "mv"
+    mv_stub.write_text(
+        f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == *dist-new-* ]]; then
+    echo "simulated second mv failure" >&2
+    exit 1
+  fi
+done
+exec "{real_mv}" "$@"
+""",
+        encoding="utf-8",
+    )
+    mv_stub.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    with _MockServer(health_status=200, frontend_html="") as srv:
+        res = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-new",
+                "--releases-root",
+                str(releases),
+                "--repo-root",
+                str(repo),
+                "--frontend-dist",
+                str(fe_dist),
+                "--with-frontend",
+                "--health-url",
+                f"http://127.0.0.1:{srv.port}/health",
+                "--frontend-url",
+                f"http://127.0.0.1:{srv.port}/",
+                "--health-timeout",
+                "5",
+                "--service-restart-cmd",
+                "true",
+                "--service-active-cmd",
+                "true",
+                "--nginx-reload-cmd",
+                "true",
+                "--yes",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    assert res.returncode == 1
+    assert "自动将" in res.stderr and "复原为" in res.stderr
+    assert "回滚命令参考" in res.stdout
+    # 线上 dist-prod 已自动恢复为旧版，不留缺失空窗
+    assert "OLD12345" in (repo / "frontend" / "dist-prod" / "index.html").read_text(encoding="utf-8")
+
+
