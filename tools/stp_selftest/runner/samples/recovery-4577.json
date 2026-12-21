@@ -1,0 +1,250 @@
+{
+  "schema": 1,
+  "project": "stp-p1-91744dfb4003",
+  "number": 1,
+  "run": 3,
+  "plan": 1,
+  "round_sha256": "965fb5ff1cc0a3031507daeb8f23289bb73f0ad04c6a1ea17a28a39923a663a1",
+  "jobs": {
+    "P1H04D02": {
+      "serial": "P1H04D02",
+      "job": 87,
+      "device": 32,
+      "host": "H04",
+      "host_id": "10-203-46-14",
+      "instance": "740b6f9af61045a0b7b8ca848ee84d63",
+      "events": [
+        {
+          "job": 87,
+          "kind": "patrol_stall_detected",
+          "at": "2026-12-21T07:32:39.325Z",
+          "interval_s": 1,
+          "age_s": 3,
+          "multiplier": 3,
+          "pre_heartbeat": false
+        },
+        {
+          "job": 87,
+          "kind": "JOB_NOT_RUNNING",
+          "cycle": 3
+        },
+        {
+          "job": 87,
+          "kind": "sync_triggered"
+        },
+        {
+          "job": 87,
+          "kind": "teardown",
+          "reason": "abort"
+        },
+        {
+          "job": 87,
+          "kind": "job_terminalized",
+          "at": "2026-12-21T07:32:45.693Z",
+          "before": "RUNNING",
+          "after": "ABORTED",
+          "released": true,
+          "prior": "recovery_resume_unknown"
+        },
+        {
+          "job": 87,
+          "kind": "terminal_reason",
+          "reason": "job_not_running",
+          "at": "2026-12-21T07:32:45.683Z"
+        }
+      ]
+    },
+    "P1H04D06": {
+      "serial": "P1H04D06",
+      "job": 91,
+      "device": 36,
+      "host": "H04",
+      "host_id": "10-203-46-14",
+      "instance": "740b6f9af61045a0b7b8ca848ee84d63",
+      "events": [
+        {
+          "job": 91,
+          "kind": "patrol_stall_detected",
+          "at": "2026-12-21T07:32:39.331Z",
+          "interval_s": 1,
+          "age_s": 3,
+          "multiplier": 3,
+          "pre_heartbeat": false
+        },
+        {
+          "job": 91,
+          "kind": "JOB_NOT_RUNNING",
+          "cycle": 3
+        },
+        {
+          "job": 91,
+          "kind": "sync_triggered"
+        },
+        {
+          "job": 91,
+          "kind": "teardown",
+          "reason": "abort"
+        },
+        {
+          "job": 91,
+          "kind": "job_terminalized",
+          "at": "2026-12-21T07:32:44.874Z",
+          "before": "RUNNING",
+          "after": "ABORTED",
+          "released": true,
+          "prior": "recovery_resume_unknown"
+        },
+        {
+          "job": 91,
+          "kind": "terminal_reason",
+          "reason": "job_not_running",
+          "at": "2026-12-21T07:32:44.866Z"
+        }
+      ]
+    },
+    "P1H04D07": {
+      "serial": "P1H04D07",
+      "job": 92,
+      "device": 37,
+      "host": "H04",
+      "host_id": "10-203-46-14",
+      "instance": "740b6f9af61045a0b7b8ca848ee84d63",
+      "events": [
+        {
+          "job": 92,
+          "kind": "patrol_stall_detected",
+          "at": "2026-12-21T07:32:39.337Z",
+          "interval_s": 1,
+          "age_s": 3,
+          "multiplier": 3,
+          "pre_heartbeat": false
+        },
+        {
+          "job": 92,
+          "kind": "JOB_NOT_RUNNING",
+          "cycle": 3
+        },
+        {
+          "job": 92,
+          "kind": "sync_triggered"
+        },
+        {
+          "job": 92,
+          "kind": "teardown",
+          "reason": "abort"
+        },
+        {
+          "job": 92,
+          "kind": "job_terminalized",
+          "at": "2026-12-21T07:32:47.817Z",
+          "before": "RUNNING",
+          "after": "ABORTED",
+          "released": true,
+          "prior": "recovery_resume_unknown"
+        },
+        {
+          "job": 92,
+          "kind": "terminal_reason",
+          "reason": "job_not_running",
+          "at": "2026-12-21T07:32:47.811Z"
+        }
+      ]
+    },
+    "P1H04D08": {
+      "serial": "P1H04D08",
+      "job": 93,
+      "device": 38,
+      "host": "H04",
+      "host_id": "10-203-46-14",
+      "instance": "740b6f9af61045a0b7b8ca848ee84d63",
+      "events": [
+        {
+          "job": 93,
+          "kind": "patrol_stall_detected",
+          "at": "2026-12-21T07:32:39.342Z",
+          "interval_s": 1,
+          "age_s": 3,
+          "multiplier": 3,
+          "pre_heartbeat": false
+        },
+        {
+          "job": 93,
+          "kind": "JOB_NOT_RUNNING",
+          "cycle": 3
+        },
+        {
+          "job": 93,
+          "kind": "sync_triggered"
+        },
+        {
+          "job": 93,
+          "kind": "teardown",
+          "reason": "abort"
+        },
+        {
+          "job": 93,
+          "kind": "job_terminalized",
+          "at": "2026-12-21T07:32:46.325Z",
+          "before": "RUNNING",
+          "after": "ABORTED",
+          "released": true,
+          "prior": "recovery_resume_unknown"
+        },
+        {
+          "job": 93,
+          "kind": "terminal_reason",
+          "reason": "job_not_running",
+          "at": "2026-12-21T07:32:46.320Z"
+        }
+      ]
+    },
+    "P1H04D10": {
+      "serial": "P1H04D10",
+      "job": 95,
+      "device": 40,
+      "host": "H04",
+      "host_id": "10-203-46-14",
+      "instance": "740b6f9af61045a0b7b8ca848ee84d63",
+      "events": [
+        {
+          "job": 95,
+          "kind": "patrol_stall_detected",
+          "at": "2026-12-21T07:32:39.346Z",
+          "interval_s": 1,
+          "age_s": 3,
+          "multiplier": 3,
+          "pre_heartbeat": false
+        },
+        {
+          "job": 95,
+          "kind": "JOB_NOT_RUNNING",
+          "cycle": 3
+        },
+        {
+          "job": 95,
+          "kind": "sync_triggered"
+        },
+        {
+          "job": 95,
+          "kind": "teardown",
+          "reason": "abort"
+        },
+        {
+          "job": 95,
+          "kind": "job_terminalized",
+          "at": "2026-12-21T07:32:46.061Z",
+          "before": "RUNNING",
+          "after": "ABORTED",
+          "released": true,
+          "prior": "recovery_resume_unknown"
+        },
+        {
+          "job": 95,
+          "kind": "terminal_reason",
+          "reason": "job_not_running",
+          "at": "2026-12-21T07:32:46.053Z"
+        }
+      ]
+    }
+  }
+}

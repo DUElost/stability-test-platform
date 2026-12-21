@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 
 from .client import TERMINAL
+from .evidence import explain
 from .scenario import STEPS
 
 
@@ -246,7 +247,7 @@ def device(cfg, record, sn, row, events, job, matrix):
                 longest_stall_s=stall, **issues.result())
 
 
-def verdict(cfg, record):
+def verdict(cfg, record, *, project=None, supplement=None):
     issues = Findings()
     issues.fail.update(record.get("failures", []))
     issues.missing.update(record.get("missing", []))
@@ -306,5 +307,7 @@ def verdict(cfg, record):
                 issues.fail.add("abort_ineffective")
         if "cycles_done" in summary and "reboot_events" not in issues.missing:
             issues.compare(summary["cycles_done"], sum(totals.values()), "aggregate_cycles")
-    return dict(number=record["number"], run=record.get("run_id"), by_host=dict(totals), effective=sum(totals.values()),
+    evidence = explain(record, issues, project, supplement)
+    return dict(number=record["number"], run=record.get("run_id"), evidence=evidence,
+                by_host=dict(totals), effective=sum(totals.values()),
                 devices=rows, **issues.result())

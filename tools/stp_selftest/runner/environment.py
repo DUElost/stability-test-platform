@@ -8,13 +8,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 from .client import select
+from .diagnostics import AgentJournal, audit_events
 from .scenario import check
 
 HERE = Path(__file__).resolve().parent
+DOCKER = ["docker", "--host=unix:///var/run/docker.sock"]
 EVENTS = {"fault", "offline", "connected", "reboot_accepted", "reboot_ignored", "rebooted", "ready"}
 FIELDS = ("host instance seq monotonic_ns at event result serial boot_id old_boot_id generation "
           "transport_id ready state ignore_reboot")
@@ -153,13 +156,42 @@ class Compose:
         # Same local-engine boundary as U3. Credentials never appear in argv, output files or errors.
         with tempfile.TemporaryDirectory() as tmp:
             cid = self.members["container"][name]
-            proc = subprocess.run(["docker", "--host=unix:///var/run/docker.sock", "exec", "-i", cid,
+            proc = subprocess.run([*DOCKER, "exec", "-i", cid,
                                    "sh" if counters else "python", *cmd], env={"PATH": "/usr/local/bin:/usr/bin:/bin",
                                                         "HOME": tmp, "DOCKER_CONFIG": tmp},
                                   cwd="/", capture_output=True, timeout=16, input=json.dumps(payload).encode())
         if proc.returncode:
             raise RuntimeError("container_command")
         return proc.stdout.decode() if counters else json.loads(proc.stdout)
+
+    def audit(self, run):
+        self.admit()
+        cid = self.members["container"]["db"]
+        with tempfile.TemporaryDirectory() as tmp:
+            return audit_events([*DOCKER, "exec", "-i", cid, "psql", "-h", "/var/run/postgresql"], run,
+                                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "DOCKER_CONFIG": tmp}, cwd="/")
+
+    def signals(self, name, start):
+        cid = self.members["container"][name.lower()]
+        journal = AgentJournal()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Drain both log streams directly into the allowlist. Never buffer an entire container log.
+            command = [*DOCKER, "logs", "--since", f"{start:.6f}", cid]
+            with subprocess.Popen(command, cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "DOCKER_CONFIG": tmp}) as proc:
+                drain = threading.Thread(target=journal.read, args=(proc.stdout,), daemon=True)
+                drain.start()
+                try:
+                    if proc.wait(timeout=8):
+                        raise RuntimeError("agent_log_unavailable")
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                finally:
+                    drain.join(timeout=2)
+                if drain.is_alive():
+                    raise RuntimeError("agent_log_unavailable")
+        return journal.since(start)
 
     def exchange(self, path, body, token):
         return self.execute("server", "-c", (HERE / "bridge.py").read_text(),

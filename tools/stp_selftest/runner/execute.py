@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from .client import TERMINAL, Client, select
 from .environment import Window, read_detail, snapshot
+from .evidence import capture
 from .scenario import Mismatch, check
 
 
@@ -32,7 +33,7 @@ def collect(record, run, devices, states, elapsed, resources, query_ms):
     expected = record["expected"]
     matrix = run["devices"]
     validate_matrix(record, matrix)
-    counts, rates, heartbeats = {}, {}, {}
+    counts, rates, heartbeats, jobs = {}, {}, {}, {}
     for item in matrix:
         sn = item["device_serial"]
         state = states.get(sn)
@@ -41,6 +42,8 @@ def collect(record, run, devices, states, elapsed, resources, query_ms):
             record["agents"][sn] = state
         rates[sn] = item["patrol_cycle_count"]
         heartbeats[sn] = item.get("last_heartbeat_at")
+        jobs[sn] = dict(leased=item["job_id"] is not None and item["busy_lease_job_id"] == item["job_id"],
+                        **select(item, "job_id job_status reason execution_state last_execution_heartbeat_at last_progress_at"))
     previous = record["samples"][-1]["cycles"] if record["samples"] else {}
     progressed = sum(n > previous.get(sn, 0) for sn, n in counts.items())
     record["samples"].append(dict(
@@ -48,7 +51,7 @@ def collect(record, run, devices, states, elapsed, resources, query_ms):
         online=sum(bool(devices[s]["adb_connected"]) for s in expected),
         leased=sum(m["job_id"] is not None and m["busy_lease_job_id"] == m["job_id"] for m in matrix), progressing=progressed,
         waiting=sum(m["job_status"] == "PENDING" for m in matrix),
-        cycles=counts, patrol_polls=rates, heartbeat=heartbeats, resources=resources))
+        cycles=counts, patrol_polls=rates, heartbeat=heartbeats, jobs=jobs, resources=resources))
     record["platform"] = run
     record["returned"] = {s: devices[s] for s in expected}
     return counts
@@ -78,6 +81,9 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
     def elapsed():
         return round(clock() - began, 4)
 
+    def mark():
+        return dict(elapsed_s=elapsed(), utc_ns=time.time_ns())
+
     def control(action):
         host = devices[target]["name"]
         state = env.control(host, action, target)
@@ -99,7 +105,7 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
                                           instance=env.instances[host], id=live[sn]["id"])
         ids = [live[s]["id"] for s in serials]
         preview = client.preview(plan_id, payload, ids)
-        record["preview"] = dict(device_ids=ids, confirmed=True, **{
+        record["preview"] = dict(device_ids=ids, confirmed=True, patrol_interval_s=payload.get("patrol_interval_seconds"), **{
             step["stage"] + "_test_times": step["params"]["test_times"]
             for step in payload.get("steps", []) if "test_times" in step["params"]})
         window = Window(env.paths, env.instances, devices, serials)
@@ -162,9 +168,11 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
                 and counts.get(e["serial"]) and e["boot_id"] == states[e["serial"]]["last_boot_id"]
                 for e in record["events"]
             ):
+                record["abort_request"] = mark()
                 ack = client.abort(run_id)
+                receipt = mark()
                 check(ack["plan_run_id"] == run_id, "foreign_abort")
-                record["abort"] = dict(at=elapsed(), progress=counts,
+                record["abort"] = dict(at=receipt["elapsed_s"], utc_ns=receipt["utc_ns"], progress=counts,
                                        **select(ack, "aborted_jobs abort_requested_jobs already_terminal"))
             publish(record)
             if clock() >= deadline:
@@ -204,5 +212,12 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
             artifacts(record, env.shared)
         except Exception:
             record["missing"].append("artifact_unreadable")
+        if "run_id" in record and record.get("started_at") is not None:
+            try:
+                record["diagnostics"] = capture(env, record)
+            except Mismatch as exc:
+                record["failures"].append(str(exc))
+            except Exception:
+                record["missing"].append("diagnostics_unavailable")
         record["elapsed_s"] = elapsed()
         publish(record)
