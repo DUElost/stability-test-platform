@@ -450,7 +450,7 @@ def test_deploy_user_placeholder_is_resolved_when_known(tmp_path, fake_repo):
     """
     from tools.site_config.stages import host_assets
 
-    src_rel = "deploy/control-plane/systemd/stp-skill-usage.service"
+    src_rel = "deploy/control-plane/systemd/stp-script-guard.service"
     dest_rel = next(d for s, d, _m in host_assets() if s == src_rel)
     source = fake_repo / src_rel
     source.write_text("User=<deploy-user>\nExecStart=/x\n", encoding="utf-8")
