@@ -78,6 +78,8 @@ deploy/
 |------|------|
 | `scripts/pg_backup.sh` | PostgreSQL 备份 |
 | `scripts/pg_restore_test.sh` | 恢复演练 |
+| `tools/ops/wizard_lib.sh` | 运维向导公共库（默认交互确认 + `--yes` 授权非交互 + `--dry-run` 演练） |
+| `tools/ops/wizard_control_plane_cutover.sh` | 控制面阶段 B 切流向导（原子切 `current`、重启、`/health` 轮询与可选前端同盘双 rename） |
 
 ---
 
