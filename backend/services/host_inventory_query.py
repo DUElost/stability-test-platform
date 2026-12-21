@@ -35,8 +35,15 @@ from backend.api.schemas.host import (
     HostSelectionPreviewOut,
 )
 from backend.models.host import Device, Host, HostCapabilityPolicy
+from backend.models.job import JobInstance
+from backend.models.network_session import DeviceNetworkSession
 from backend.services.agent_version_info import build_host_version_view
 from backend.services.host_capabilities import _is_capability_ready_from_policy
+from backend.services.host_upgrade_gate import (
+    ACTIVE_JOB_STATUSES,
+    MANUAL_BLOCKING_SESSION_SOURCES,
+    UNRELEASED_NETWORK_SESSION_STATUSES,
+)
 from backend.services.host_updater import get_agent_code_version
 from backend.services.inventory_status import effective_host_status
 
@@ -1208,3 +1215,137 @@ def build_host_selection_preview(
         hot_update_count=hot_update_count,
         flash_prereqs_count=flash_prereqs_count,
     )
+
+
+def precheck_hosts_for_hot_update(
+    db: Session,
+    host_ids: Sequence[str],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """批量判定多台主机的安全热更新准入资格（只读，固定至多 3 次 SQL 查询）。
+
+    与单机 ``begin_host_upgrade`` / 前端 ``precheckBulkHotUpdate`` 严格同源：
+    退役 → 离线/非 ONLINE → 未安装 Agent → 存在活跃 Job → 存在未释放手动/设备级供网会话。
+    """
+    ordered_ids: List[str] = []
+    seen: set[str] = set()
+    for raw in host_ids:
+        hid = str(raw).strip()
+        if not hid or hid in seen:
+            continue
+        seen.add(hid)
+        ordered_ids.append(hid)
+
+    if not ordered_ids:
+        return {"eligible": [], "skipped": []}
+
+    host_rows = db.query(Host).filter(Host.id.in_(ordered_ids)).all()
+    hosts_by_id = {str(h.id): h for h in host_rows}
+
+    installed_by_id: Dict[str, bool] = {}
+    candidate_ids: List[str] = []
+    for hid in ordered_ids:
+        host = hosts_by_id.get(hid)
+        if host is None or host.retired_at is not None or host.status != "ONLINE":
+            continue
+        installed, _installed_at = derive_agent_installed(host)
+        installed_by_id[hid] = installed
+        if installed:
+            candidate_ids.append(hid)
+
+    active_job_counts: Dict[str, int] = {}
+    manual_session_counts: Dict[str, int] = {}
+    if candidate_ids:
+        job_rows = (
+            db.query(JobInstance.host_id, func.count(JobInstance.id))
+            .filter(
+                JobInstance.host_id.in_(candidate_ids),
+                JobInstance.status.in_(ACTIVE_JOB_STATUSES),
+            )
+            .group_by(JobInstance.host_id)
+            .all()
+        )
+        active_job_counts = {str(hid): int(cnt) for hid, cnt in job_rows}
+
+        sess_rows = (
+            db.query(DeviceNetworkSession.host_id, func.count(DeviceNetworkSession.id))
+            .filter(
+                DeviceNetworkSession.host_id.in_(candidate_ids),
+                DeviceNetworkSession.source.in_(MANUAL_BLOCKING_SESSION_SOURCES),
+                DeviceNetworkSession.status.in_(UNRELEASED_NETWORK_SESSION_STATUSES),
+            )
+            .group_by(DeviceNetworkSession.host_id)
+            .all()
+        )
+        manual_session_counts = {str(hid): int(cnt) for hid, cnt in sess_rows}
+
+    eligible: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for hid in ordered_ids:
+        host = hosts_by_id.get(hid)
+        if host is None:
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": hid,
+                    "reason": "precheck_failed",
+                    "active_job_count": 0,
+                    "manual_session_count": 0,
+                }
+            )
+            continue
+
+        label = host.name or host.ip or hid
+        if host.retired_at is not None:
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": label,
+                    "reason": "retired",
+                    "active_job_count": 0,
+                    "manual_session_count": 0,
+                }
+            )
+        elif host.status != "ONLINE":
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": label,
+                    "reason": "offline",
+                    "active_job_count": 0,
+                    "manual_session_count": 0,
+                }
+            )
+        elif not installed_by_id.get(hid, False):
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": label,
+                    "reason": "not_installed",
+                    "active_job_count": 0,
+                    "manual_session_count": 0,
+                }
+            )
+        elif active_job_counts.get(hid, 0) > 0:
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": label,
+                    "reason": "active_jobs",
+                    "active_job_count": active_job_counts[hid],
+                    "manual_session_count": manual_session_counts.get(hid, 0),
+                }
+            )
+        elif manual_session_counts.get(hid, 0) > 0:
+            skipped.append(
+                {
+                    "host_id": hid,
+                    "label": label,
+                    "reason": "manual_network_session",
+                    "active_job_count": 0,
+                    "manual_session_count": manual_session_counts[hid],
+                }
+            )
+        else:
+            eligible.append({"host_id": hid, "label": label})
+
+    return {"eligible": eligible, "skipped": skipped}

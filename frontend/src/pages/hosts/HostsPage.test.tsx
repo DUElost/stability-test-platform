@@ -37,6 +37,10 @@ const mockHostsSelectionPreview = vi.fn().mockResolvedValue({
   hot_update_count: 0,
   flash_prereqs_count: 0,
 });
+const mockHostsHotUpdatePrecheck = vi.fn().mockResolvedValue({
+  eligible: [],
+  skipped: [],
+});
 const mockFetchAllHosts = vi.fn();
 
 // Mock api
@@ -51,6 +55,7 @@ vi.mock('../../utils/api', async (importOriginal) => {
       listPage: (...args: unknown[]) => mockHostsListPage(...args),
       facets: (...args: unknown[]) => mockHostsFacets(...args),
       selectionPreview: (...args: unknown[]) => mockHostsSelectionPreview(...args),
+      hotUpdatePrecheck: (...args: unknown[]) => mockHostsHotUpdatePrecheck(...args),
       get: vi.fn(),
       getDetail: vi.fn(),
       create: vi.fn().mockResolvedValue({}),
@@ -353,6 +358,10 @@ describe('HostsPage', () => {
       reinstall_count: 0,
       hot_update_count: 0,
       flash_prereqs_count: 0,
+    });
+    mockHostsHotUpdatePrecheck.mockReset().mockResolvedValue({
+      eligible: [],
+      skipped: [],
     });
     const { api } = await import('../../utils/api');
     (api.planRuns.list as any).mockResolvedValue([]);
@@ -862,15 +871,13 @@ describe('HostsPage', () => {
       limit: 50,
     });
     mockHostsFacets.mockResolvedValue(defaultFacets(2));
-    (api.hosts.getDetail as any).mockImplementation(async (id: number) => ({
-      id,
-      name: `n${id}`,
-      ip: `10.0.0.${id}`,
-      status: 'ONLINE',
-      extra: {},
-      agent_installed: true,
-      active_job_count: 1,
-    }));
+    mockHostsHotUpdatePrecheck.mockResolvedValue({
+      eligible: [],
+      skipped: [
+        { host_id: '1', label: 'n1', reason: 'active_jobs', active_job_count: 1, manual_session_count: 0 },
+        { host_id: '2', label: 'n2', reason: 'active_jobs', active_job_count: 1, manual_session_count: 0 },
+      ],
+    });
 
     const HostsPage = (await import('./HostsPage')).default;
     render(<HostsPage />, { wrapper: createWrapper() });
@@ -882,6 +889,9 @@ describe('HostsPage', () => {
     await waitFor(() => {
       expect(screen.getByTestId('host-operation-panel')).toBeInTheDocument();
     });
+    expect(mockHostsHotUpdatePrecheck).toHaveBeenCalledTimes(1);
+    expect(mockHostsHotUpdatePrecheck).toHaveBeenCalledWith([1, 2]);
+    expect(api.hosts.getDetail).not.toHaveBeenCalled();
     expect(screen.getByTestId('host-op-row-1')).toHaveTextContent('存在活跃 Job');
     expect(screen.getByTestId('host-op-row-2')).toHaveTextContent('存在活跃 Job');
     expect(mocks.toast.info).toHaveBeenCalledWith(expect.stringContaining('没有可安全热更新的主机'));
@@ -903,15 +913,15 @@ describe('HostsPage', () => {
       limit: 50,
     });
     mockHostsFacets.mockResolvedValue(defaultFacets(3));
-    (api.hosts.getDetail as any).mockImplementation(async (id: number) => ({
-      id,
-      name: `n${id}`,
-      ip: `10.0.0.${id}`,
-      status: 'ONLINE',
-      extra: {},
-      agent_installed: true,
-      active_job_count: id === 3 ? 1 : 0,
-    }));
+    mockHostsHotUpdatePrecheck.mockResolvedValue({
+      eligible: [
+        { host_id: '1', label: 'n1' },
+        { host_id: '2', label: 'n2' },
+      ],
+      skipped: [
+        { host_id: '3', label: 'n3', reason: 'active_jobs', active_job_count: 1, manual_session_count: 0 },
+      ],
+    });
     (api.hotUpdate.trigger as any).mockImplementation(async (id: number | string) => {
       if (Number(id) === 2) {
         throw {
@@ -960,15 +970,13 @@ describe('HostsPage', () => {
       limit: 50,
     });
     mockHostsFacets.mockResolvedValue(defaultFacets(2));
-    (api.hosts.getDetail as any).mockImplementation(async (id: number) => ({
-      id,
-      name: `n${id}`,
-      ip: `10.0.0.${id}`,
-      status: 'ONLINE',
-      extra: {},
-      agent_installed: true,
-      active_job_count: 0,
-    }));
+    mockHostsHotUpdatePrecheck.mockResolvedValue({
+      eligible: [
+        { host_id: '10', label: 'n10' },
+        { host_id: '11', label: 'n11' },
+      ],
+      skipped: [],
+    });
     (api.hotUpdate.trigger as any)
       .mockResolvedValueOnce({ ok: true, host_id: 10, message: 'ok' })
       .mockRejectedValueOnce({ response: { status: 502, data: { detail: 'ssh failed' } } });
@@ -988,6 +996,56 @@ describe('HostsPage', () => {
     expect(mocks.toast.error).toHaveBeenCalledWith(
       expect.stringContaining('成功 1 台，跳过 0 台，失败 1 台'),
     );
+  });
+
+  it('uses single-request batch precheck and avoids per-host list/facets refetch storms', async () => {
+    const { api } = await import('../../utils/api');
+    const fourHosts = [1, 2, 3, 4].map((id) => ({
+      id,
+      name: `node-${id}`,
+      ip: `10.0.0.${id}`,
+      status: 'ONLINE' as const,
+      extra: {},
+      agent_installed: true,
+    }));
+    mockHostsListPage.mockResolvedValue({
+      items: fourHosts,
+      total: 4,
+      skip: 0,
+      limit: 50,
+    });
+    mockHostsFacets.mockResolvedValue(defaultFacets(4));
+    mockHostsHotUpdatePrecheck.mockResolvedValue({
+      eligible: fourHosts.map((h) => ({ host_id: String(h.id), label: h.name })),
+      skipped: [],
+    });
+    (api.hotUpdate.trigger as any).mockImplementation(async (id: number | string) => {
+      await new Promise((r) => setTimeout(r, 5));
+      return { ok: true, host_id: Number(id), message: 'ok' };
+    });
+
+    const HostsPage = (await import('./HostsPage')).default;
+    render(<HostsPage />, { wrapper: createWrapper() });
+
+    await screen.findByText('node-1');
+    const listCallsBefore = mockHostsListPage.mock.calls.length;
+    const facetsCallsBefore = mockHostsFacets.mock.calls.length;
+
+    fireEvent.click(screen.getByTestId('select-all-hosts'));
+    fireEvent.click(screen.getByTestId('host-bulk-hot-update'));
+
+    await waitFor(() => {
+      expect(mocks.toast.success).toHaveBeenCalledWith(
+        expect.stringContaining('成功 4 台，跳过 0 台，失败 0 台'),
+      );
+    });
+
+    // 预检仅 1 次批量请求，零单机 getDetail 扇出
+    expect(mockHostsHotUpdatePrecheck).toHaveBeenCalledTimes(1);
+    expect(api.hosts.getDetail).not.toHaveBeenCalled();
+    // 4 台成功完成期间不得每台都重拉 listPage/facets，仅批末统一刷新 1 次
+    expect(mockHostsListPage.mock.calls.length - listCallsBefore).toBeLessThanOrEqual(1);
+    expect(mockHostsFacets.mock.calls.length - facetsCallsBefore).toBeLessThanOrEqual(1);
   });
 
   it('prunes selected host ids when a host disappears from the page', async () => {
