@@ -1062,6 +1062,8 @@ async def read_fleet_live_telemetry_bounded(
     async def _read_host(host_id: str) -> Optional[HostPresenceOut]:
         try:
             raw = await active_bus.kv_get(presence_bucket, host_presence_key(host_id))
+        except (NatsBusError, ServiceUnavailable):
+            raise
         except Exception:
             logger.debug("v2_fleet_kv_read_host_failed host_id=%s", host_id, exc_info=True)
             return None
@@ -1093,6 +1095,8 @@ async def read_fleet_live_telemetry_bounded(
     async def _read_serial(serial: str) -> Optional[DevicePresenceView]:
         try:
             raw = await active_bus.kv_get(presence_bucket, device_presence_key(serial))
+        except (NatsBusError, ServiceUnavailable):
+            raise
         except Exception:
             logger.debug("v2_fleet_kv_read_serial_failed serial=%s", serial, exc_info=True)
             return None

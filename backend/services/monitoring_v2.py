@@ -25,6 +25,7 @@ from backend.core.database import AsyncSessionLocal
 from backend.core.nats_bus import (
     KV_JOB_PROGRESS,
     NatsBus,
+    NatsBusError,
     get_nats_bus,
     is_nats_enabled,
     is_nats_ready,
@@ -47,9 +48,11 @@ from backend.realtime import event_hub as event_hub_mod
 from backend.realtime.event_hub import is_ws_v2_enabled, publish_ui_event
 from backend.services.admission_v2 import classify_plan_run_engine
 from backend.services.artifact_store_v2 import collect_v2_infra_health
+from backend.services.errors import ServiceUnavailable
 from backend.services.log_funnel_v2 import get_log_funnel_consumer_status
 from backend.services.telemetry_kv import (
     get_presence_watcher_status,
+    is_telemetry_kv_enabled,
     read_fleet_live_telemetry_bounded,
 )
 
@@ -291,10 +294,16 @@ class JobProgressBridge:
         job_id = int(ev.job_id or 0) or int(job_id_from_key or 0)
         if job_id <= 0:
             return False
+        stage_name = _proto_stage_name(ev.stage)
+        stage_key, track, stage_order = _stage_spec(stage_name)
+        if stage_order <= 0 or stage_key == "UNSPECIFIED":
+            # 拒绝无有效六阶段枚举的畸形 Protobuf，避免广播 WORKFLOW_STAGE_UNSPECIFIED
+            return False
+        if not is_ws_v2_enabled():
+            return False
         plan_run_id = await self._resolve_plan_run_id(job_id)
         if plan_run_id <= 0:
             return False
-        stage_name = _proto_stage_name(ev.stage)
         outcome_name = _proto_outcome_name(ev.outcome)
         transition_key = (stage_name, str(ev.step_id or ""))
         now_mono = float(self._clock())
@@ -307,7 +316,6 @@ class JobProgressBridge:
         while len(self._last_emit) > self._throttle_state_size:
             self._last_emit.popitem(last=False)
 
-        stage_key, track, _order = _stage_spec(stage_name)
         payload = {
             "job_id": job_id,
             "plan_run_id": plan_run_id,
@@ -322,17 +330,16 @@ class JobProgressBridge:
             "message": str(ev.message or "")[:512],
             "emitted_at_unix_ms": int(ev.emitted_at_unix_ms or 0),
         }
-        if is_ws_v2_enabled():
-            try:
-                await publish_ui_event(
-                    f"plan_run:{plan_run_id}",
-                    "v2.job.stage_progress",
-                    payload,
-                )
-            except Exception:
-                self._error_count += 1
-                logger.debug("v2_job_stage_progress_ui_emit_failed", exc_info=True)
-                return False
+        try:
+            await publish_ui_event(
+                f"plan_run:{plan_run_id}",
+                "v2.job.stage_progress",
+                payload,
+            )
+        except Exception:
+            self._error_count += 1
+            logger.debug("v2_job_stage_progress_ui_emit_failed", exc_info=True)
+            return False
         self._published_count += 1
         return True
 
@@ -605,6 +612,26 @@ async def build_system_health(
     }
 
 
+def fleet_degraded_payload(
+    *,
+    reason: str,
+    now: Optional[datetime] = None,
+    v2_enabled: bool = True,
+) -> dict[str, Any]:
+    """fleet/live-telemetry 统一 200 降级响应：空列表 + 脱敏固定状态码，严禁携带原始异常文本。"""
+    return {
+        "v2_enabled": bool(v2_enabled),
+        "kv_available": False,
+        "degraded": True,
+        "degraded_code": str(reason),
+        "generated_at": _iso(now or _utcnow()),
+        "hosts": [],
+        "devices": [],
+        "missing_host_ids": [],
+        "missing_serials": [],
+    }
+
+
 async def build_fleet_live_telemetry(
     *,
     host_ids: Sequence[str] = (),
@@ -613,7 +640,12 @@ async def build_fleet_live_telemetry(
     max_items: int = 200,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """强校验有界过滤参数后读取机队 KV 实时遥测（拒绝无过滤全桶扫描）。"""
+    """强校验有界过滤参数后读取机队 KV 实时遥测（拒绝无过滤全桶扫描）。
+
+    部分开关关闭、TelemetryKV/NATS 未启用、NATS 未就绪或读取抛
+    ``NatsBusError``/``ServiceUnavailable`` 时，一律返回可序列化降级结果（路由层
+    恒 HTTP 200 + ``kv_available=False``），绝不返回 503 或透传原始异常文本。
+    """
     unique_hosts = list(dict.fromkeys(str(h).strip() for h in host_ids if str(h).strip()))
     unique_serials = list(dict.fromkeys(str(s).strip() for s in serials if str(s).strip()))
     if not unique_hosts and not unique_serials:
@@ -629,6 +661,15 @@ async def build_fleet_live_telemetry(
             "V2_FLEET_FILTER_TOO_LARGE",
             f"filter selector count {total} exceeds hard limit {int(max_items)}",
         )
+    if bus is None:
+        if not is_telemetry_kv_enabled():
+            return fleet_degraded_payload(reason="V2_TELEMETRY_KV_DISABLED", now=now)
+        if not is_nats_enabled():
+            return fleet_degraded_payload(reason="V2_NATS_DISABLED", now=now)
+        if not is_nats_ready():
+            return fleet_degraded_payload(reason="V2_NATS_NOT_READY", now=now)
+    elif not getattr(bus, "is_connected", True):
+        return fleet_degraded_payload(reason="V2_NATS_NOT_READY", now=now)
     try:
         data = await read_fleet_live_telemetry_bounded(
             host_ids=unique_hosts,
@@ -638,8 +679,13 @@ async def build_fleet_live_telemetry(
         )
     except ValueError as exc:
         raise MonitoringV2Error(422, "V2_FLEET_FILTER_INVALID", str(exc)) from exc
+    except (ServiceUnavailable, NatsBusError):
+        return fleet_degraded_payload(reason="V2_KV_UNAVAILABLE", now=now)
     return {
         "v2_enabled": True,
+        "kv_available": True,
+        "degraded": False,
+        "degraded_code": None,
         "generated_at": _iso(now or _utcnow()),
         "hosts": data["hosts"],
         "devices": data["devices"],
@@ -843,7 +889,10 @@ async def build_plan_run_live_state(
             else "UNSPECIFIED"
         )
         alert_active = bool(st.health_alert_active) if st is not None else False
-        if terminal:
+        if execution_engine == "v1":
+            # 纯 V1 Run 不存在 V2 日志流事实，不得把 V1 作业误标为盲态
+            blind = False
+        elif terminal:
             blind = bool(alert_active or health_status != "OK")
         else:
             blind = bool(alert_active or health_status not in ("", "OK", "UNSPECIFIED"))
@@ -1149,26 +1198,27 @@ async def build_plan_run_log_monitor(
         host_states = states_by_host.get(host, [])
         host_job_ids = sorted(jobs_by_host.get(host, []))
         reasons: list[str] = []
-        if not host_states:
-            reasons.append("no_stream_state")
-        else:
-            if any(bool(s.health_alert_active) for s in host_states):
-                reasons.append("collector_alert_active")
-            unhealthy = False
-            for s in host_states:
-                status = str(s.collector_health_status or "UNSPECIFIED").strip().upper()
-                job = job_by_id.get(int(s.job_id))
-                job_status = str(job["status"] or "") if job is not None else ""
-                terminal = bool(
-                    job_status in _TERMINAL_JOB_STATUSES or s.terminal_status is not None
-                )
-                if terminal:
-                    if status != "OK":
+        if execution_engine != "v1":
+            if not host_states:
+                reasons.append("no_stream_state")
+            else:
+                if any(bool(s.health_alert_active) for s in host_states):
+                    reasons.append("collector_alert_active")
+                unhealthy = False
+                for s in host_states:
+                    status = str(s.collector_health_status or "UNSPECIFIED").strip().upper()
+                    job = job_by_id.get(int(s.job_id))
+                    job_status = str(job["status"] or "") if job is not None else ""
+                    terminal = bool(
+                        job_status in _TERMINAL_JOB_STATUSES or s.terminal_status is not None
+                    )
+                    if terminal:
+                        if status != "OK":
+                            unhealthy = True
+                    elif status not in ("", "OK", "UNSPECIFIED"):
                         unhealthy = True
-                elif status not in ("", "OK", "UNSPECIFIED"):
-                    unhealthy = True
-            if unhealthy:
-                reasons.append("collector_health_unresolved")
+                if unhealthy:
+                    reasons.append("collector_health_unresolved")
         worst_health = "OK" if host_states else "UNSPECIFIED"
         detail: Optional[str] = None
         for s in host_states:

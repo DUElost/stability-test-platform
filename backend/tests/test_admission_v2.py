@@ -368,6 +368,89 @@ async def test_classify_plan_run_engine_handles_explicit_v1_mixed_and_legacy_row
 
 
 @pytest.mark.asyncio
+async def test_classify_single_run_ignores_root_delivery_package(async_db_factory):
+    """v1.4 §1 I2：单 Run 模式仅查自身，根树冻结包不得污染纯 V1 子 Run。"""
+    from backend.models.delivery_v2 import V2DeliveryPackage
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    async with async_db_factory() as session:
+        plan = Plan(name=f"engine-pkg-{uuid.uuid4().hex[:6]}", timeout_seconds=3600)
+        session.add(plan)
+        await session.flush()
+        root = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+            total_job_count=0,
+        )
+        session.add(root)
+        await session.flush()
+        child_marked = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=root.id,
+            parent_plan_run_id=root.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=1,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v1"},
+            started_at=now,
+            total_job_count=0,
+        )
+        child_unmarked = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=root.id,
+            parent_plan_run_id=root.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=2,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+            total_job_count=0,
+        )
+        session.add_all([child_marked, child_unmarked])
+        await session.flush()
+        session.add(V2DeliveryPackage(
+            package_id=f"dlv_test_{uuid.uuid4().hex[:10]}",
+            root_plan_run_id=root.id,
+            plan_run_ids_json=[root.id, child_marked.id, child_unmarked.id],
+            manifest_sha256="d" * 64,
+            execution_state="SETTLED",
+            log_convergence_state="CONVERGED",
+            confirm_known_gaps=False,
+        ))
+        await session.flush()
+
+        seen_sql: list[str] = []
+        original_execute = session.execute
+
+        async def _spy_execute(statement, *args, **kwargs):
+            seen_sql.append(str(statement))
+            return await original_execute(statement, *args, **kwargs)
+
+        session.execute = _spy_execute  # type: ignore[method-assign]
+        assert await classify_plan_run_engine(session, plan_run_id=child_marked.id) == "v1"
+        assert await classify_plan_run_engine(session, plan_run_id=child_unmarked.id) == "v1"
+        assert all("v2_delivery_package" not in sql for sql in seen_sql), (
+            f"单 Run 模式不得查询根树级 V2DeliveryPackage: {seen_sql}"
+        )
+
+        seen_sql.clear()
+        # 根树模式仍兼容仅含 V2DeliveryPackage 的存量场景，并与显式 v1 子 Run 判 mixed
+        assert await classify_plan_run_engine(session, root_plan_run_id=root.id) == "mixed"
+        assert any("v2_delivery_package" in sql for sql in seen_sql)
+        await session.rollback()
+
+
+@pytest.mark.asyncio
 async def test_r4_dispatch_publish_failure_records_outbox_and_recovers_on_retry(async_db_factory):
     """R4 反例：Phase B 提交后 NATS 发布失败如实返回 dispatch_pending，同 attempt 重试与后台补发均可收敛。"""
     bus = _FakeNatsBus(fail_js_publish=True)

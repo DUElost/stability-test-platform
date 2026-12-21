@@ -80,10 +80,12 @@ async def classify_plan_run_engine(
 ) -> str:
     """统一只读引擎判据：返回 ``v1`` / ``v2`` / ``mixed``。
 
-    - 根树模式（传 ``root_plan_run_id``）：聚合根任务树内全部 PlanRun；
-    - 单 Run 模式（仅传 ``plan_run_id``）：判定该 PlanRun 自身；
-    - 认 ``run_context["execution_engine"] == "v2"`` 或存在任一 V2 事实行
-      （``v2_job_stream_state`` / ``v2_log_occurrence`` / ``v2_delivery_package``），
+    - 根树模式（传 ``root_plan_run_id``）：聚合根任务树内全部 PlanRun，兼容仅含
+      ``v2_delivery_package`` 的存量单测；
+    - 单 Run 模式（仅传 ``plan_run_id``）：只查该 PlanRun 自身的
+      ``run_context["execution_engine"]`` 与 ``v2_job_stream_state`` / ``v2_log_occurrence``，
+      严禁查根树级 ``v2_delivery_package`` 污染纯 V1 子 Run；
+    - 认 ``run_context["execution_engine"] == "v2"`` 或存在对应模式内的 V2 事实行，
       兼容无永久标记的存量单测与预演数据。
     """
     if (plan_run_id is None) == (root_plan_run_id is None):
@@ -151,14 +153,17 @@ async def classify_plan_run_engine(
     ).scalars().all()
     v2_run_ids.update(int(x) for x in occ_runs if int(x) in run_ids)
 
-    pkg_exists = (
-        await session.execute(
-            select(V2DeliveryPackage.id)
-            .where(V2DeliveryPackage.root_plan_run_id == root_id)
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    tree_v2_artifact = pkg_exists is not None
+    # 根树级冻结包仅在根树模式生效；单 Run 模式严禁被根树产物污染。
+    tree_v2_artifact = False
+    if tree_mode:
+        pkg_exists = (
+            await session.execute(
+                select(V2DeliveryPackage.id)
+                .where(V2DeliveryPackage.root_plan_run_id == root_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        tree_v2_artifact = pkg_exists is not None
 
     # 兼容存量无 execution_engine 键但已有 V2 事实行的数据：
     # 明确标记 v1 与 V2 证据并存才判 mixed；无任何标记的静默 Run 不稀释整棵 V2 树。

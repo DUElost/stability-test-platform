@@ -10183,15 +10183,27 @@ export interface components {
         };
         /**
          * FleetLiveTelemetryOut
-         * @description ``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应。
+         * @description ``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应（降级恒 HTTP 200）。
          */
         FleetLiveTelemetryOut: {
+            /**
+             * Degraded
+             * @default false
+             */
+            degraded: boolean;
+            /** Degraded Code */
+            degraded_code?: string | null;
             /** Devices */
             devices?: components["schemas"]["DevicePresenceView"][];
             /** Generated At */
             generated_at?: string | null;
             /** Hosts */
             hosts?: components["schemas"]["HostPresenceOut"][];
+            /**
+             * Kv Available
+             * @default false
+             */
+            kv_available: boolean;
             /** Missing Host Ids */
             missing_host_ids?: string[];
             /** Missing Serials */

@@ -36,9 +36,12 @@ class V2SystemHealthOut(BaseModel):
 
 
 class FleetLiveTelemetryOut(BaseModel):
-    """``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应。"""
+    """``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应（降级恒 HTTP 200）。"""
 
     v2_enabled: bool = True
+    kv_available: bool = False
+    degraded: bool = False
+    degraded_code: Optional[str] = None
     generated_at: Optional[str] = None
     hosts: list[HostPresenceOut] = Field(default_factory=list)
     devices: list[DevicePresenceView] = Field(default_factory=list)

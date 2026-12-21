@@ -28,6 +28,7 @@ from backend.core.nats_bus import (
     KV_DEVICE_PRESENCE,
     KV_HOST_CAPABILITIES,
     KV_JOB_PROGRESS,
+    NatsBusError,
 )
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import reset_v2_infra_settings_cache
@@ -43,6 +44,7 @@ from backend.realtime.event_hub import (
     ROOM_FLEET_DEVICES,
     reset_event_hub_for_tests,
 )
+from backend.services.errors import ServiceUnavailable
 import backend.services.monitoring_v2 as monitoring_v2_mod
 import backend.services.telemetry_kv as telemetry_kv_mod
 from backend.services.monitoring_v2 import (
@@ -505,6 +507,8 @@ async def test_fleet_live_telemetry_requires_bounded_filter_and_reads_single_key
     assert r_ok.status_code == 200, r_ok.text
     data = r_ok.json()["data"]
     assert data["v2_enabled"] is True
+    assert data["kv_available"] is True
+    assert data["degraded"] is False
     assert [h["host_id"] for h in data["hosts"]] == ["host-1"]
     assert data["hosts"][0]["devices"][0]["serial"] == "serial-1"
     assert [d["serial"] for d in data["devices"]] == ["serial-2"]
@@ -735,6 +739,16 @@ async def test_job_progress_bridge_throttles_per_job_and_caches_plan_run_lru(
                                            initial_sync_done=False) is False
     assert await bridge.handle_watch_entry(
         _FakeEntry(f"job.{job0}", None, operation="PURGE"), initial_sync_done=True) is False
+    # 无有效 stage 的畸形/未知枚举 Protobuf 必须拒绝发射（不得广播 UNSPECIFIED）
+    assert await bridge.handle_watch_entry(
+        entry(job0, 0, "bad-stage", agent_v2_pb2.STAGE_OUTCOME_RUNNING),
+        initial_sync_done=True,
+    ) is False
+    assert await bridge.handle_watch_entry(
+        entry(job0, 999, "bad-enum", agent_v2_pb2.STAGE_OUTCOME_RUNNING),
+        initial_sync_done=True,
+    ) is False
+    assert published == []
 
     # 阶段/步骤变化立即发，同阶段 <500ms 节流，>=500ms 放行
     assert await bridge.handle_watch_entry(entry(job0, agent_v2_pb2.WORKFLOW_STAGE_FLASH,
@@ -775,6 +789,19 @@ async def test_job_progress_bridge_throttles_per_job_and_caches_plan_run_lru(
                                            initial_sync_done=True) is True
     assert counting_factory.opens == 4
     assert bridge.cache_size == 2
+
+    # WS 关闭时不得递增 published_count、不得查库，也不得回报已发布
+    monkeypatch.setattr(monitoring_v2_mod, "is_ws_v2_enabled", lambda: False)
+    bridge_no_ws = JobProgressBridge(session_factory=counting_factory)
+    before_events = len(published)
+    assert await bridge_no_ws.handle_watch_entry(
+        entry(job0, agent_v2_pb2.WORKFLOW_STAGE_FLASH, "s-no-ws",
+              agent_v2_pb2.STAGE_OUTCOME_RUNNING),
+        initial_sync_done=True,
+    ) is False
+    assert bridge_no_ws.published_count == 0
+    assert counting_factory.opens == 4
+    assert len(published) == before_events
 
 
 # ── 5. live-state 与 log-monitor 聚合 ──────────────────────────────────────────
@@ -1080,3 +1107,133 @@ async def test_job_progress_bridge_live_nats_kv_skips_initial_snapshot_and_del(
         except Exception:
             pass
         await bus.close()
+
+
+# ── 7. fleet/live-telemetry 部分开关/NATS 异常统一 200 降级且零原文泄漏 ──────────
+
+
+@pytest.mark.asyncio
+async def test_fleet_live_telemetry_partial_switches_and_nats_errors_degrade_200_no_leak(
+    monkeypatch, async_db_factory,
+):
+    app = _build_app(async_db_factory, role="user")
+
+    async def _get(params: dict[str, str]):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            return await client.get("/api/v2/fleet/live-telemetry", params=params)
+
+    # 1) 部分开关开启（WS=1）但 TelemetryKV/NATS 关闭 → HTTP 200 + kv_available=false
+    await _set_v2_env(monkeypatch, STP_V2_WS_ENABLED="1")
+    r_tkv = await _get({"host_ids": "host-1"})
+    assert r_tkv.status_code == 200, r_tkv.text
+    data_tkv = r_tkv.json()["data"]
+    assert data_tkv["v2_enabled"] is True
+    assert data_tkv["kv_available"] is False
+    assert data_tkv["degraded"] is True
+    assert data_tkv["degraded_code"] == "V2_TELEMETRY_KV_DISABLED"
+    assert data_tkv["hosts"] == [] and data_tkv["devices"] == []
+
+    # 2) TelemetryKV 开启但 NATS 关闭 → HTTP 200 + kv_available=false
+    await _set_v2_env(
+        monkeypatch, STP_V2_WS_ENABLED="1", STP_V2_TELEMETRY_KV_ENABLED="1",
+    )
+    r_nats_off = await _get({"host_ids": "host-1"})
+    assert r_nats_off.status_code == 200, r_nats_off.text
+    assert r_nats_off.json()["data"]["kv_available"] is False
+    assert r_nats_off.json()["data"]["degraded_code"] == "V2_NATS_DISABLED"
+
+    # 3) NATS 开启但瞬时未就绪 → HTTP 200 + kv_available=false（不返 503）
+    await _set_v2_env(
+        monkeypatch,
+        STP_V2_WS_ENABLED="1",
+        STP_V2_NATS_ENABLED="1",
+        STP_V2_TELEMETRY_KV_ENABLED="1",
+    )
+    nats_bus_mod.reset_nats_bus_for_tests()
+    r_not_ready = await _get({"host_ids": "host-1"})
+    assert r_not_ready.status_code == 200, r_not_ready.text
+    data_nr = r_not_ready.json()["data"]
+    assert data_nr["kv_available"] is False
+    assert data_nr["degraded_code"] == "V2_NATS_NOT_READY"
+
+    # 4) 查询过程注入含敏感内网地址的 NatsBusError / ServiceUnavailable →
+    #    HTTP 200 + kv_available=false + 响应体零异常原文泄漏
+    sensitive = "10.20.30.40:4222 token=very-secret-credential"
+    for exc_factory in (
+        lambda: NatsBusError(f"failed to connect nats://{sensitive}"),
+        lambda: ServiceUnavailable({
+            "code": "V2_NATS_UNAVAILABLE",
+            "message": f"NatsBusError at {sensitive}",
+        }),
+    ):
+        class _RaisingBus:
+            is_connected = True
+
+            async def kv_get(self, bucket: str, key: str, _factory=exc_factory):
+                raise _factory()
+
+        monkeypatch.setattr(nats_bus_mod, "_nats_bus", _RaisingBus())
+        r_err = await _get({"host_ids": "host-1"})
+        assert r_err.status_code == 200, r_err.text
+        data_err = r_err.json()["data"]
+        assert data_err["kv_available"] is False
+        assert data_err["degraded"] is True
+        assert data_err["degraded_code"] == "V2_KV_UNAVAILABLE"
+        assert data_err["hosts"] == [] and data_err["devices"] == []
+        body_text = json.dumps(data_err, ensure_ascii=False)
+        for forbidden in (
+            "10.20.30.40", "very-secret-credential", "NatsBusError",
+            "failed to connect", "nats://", "V2_NATS_UNAVAILABLE",
+        ):
+            assert forbidden not in body_text, (
+                f"degraded fleet response leaked {forbidden!r}: {body_text}"
+            )
+
+
+# ── 8. 纯 V1 Run 的 live-state / log-monitor 不误报盲态 ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_pure_v1_run_live_state_and_log_monitor_do_not_mark_blind(
+    monkeypatch, async_db_factory,
+):
+    plan_id, run_id = await _seed_plan_run(
+        async_db_factory,
+        status=PlanRunStatus.SUCCESS.value,
+        run_context={"execution_engine": "v1"},
+        terminal_effects_state="done",
+    )
+    await _seed_job(
+        async_db_factory,
+        plan_id=plan_id,
+        plan_run_id=run_id,
+        host_id="host-v1",
+        serial="SER-V1",
+        job_status=JobStatus.COMPLETED.value,
+    )
+    await _set_v2_env(monkeypatch, STP_V2_WS_ENABLED="1")
+    app = _build_app(async_db_factory, role="user")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        r_live = await client.get(f"/api/v2/plan-runs/{run_id}/live-state")
+        r_log = await client.get(f"/api/v2/plan-runs/{run_id}/log-monitor")
+    assert r_live.status_code == 200, r_live.text
+    live = r_live.json()["data"]
+    assert live["execution_engine"] == "v1"
+    assert live["blind_job_count"] == 0
+    assert live["collector_health_blind"] is False
+    assert len(live["jobs"]) == 1
+    assert live["jobs"][0]["collector_health"]["blind"] is False
+
+    assert r_log.status_code == 200, r_log.text
+    log = r_log.json()["data"]
+    assert log["execution_engine"] == "v1"
+    assert log["blind_host_count"] == 0
+    assert len(log["host_alerts"]) == 1
+    alert = log["host_alerts"][0]
+    assert alert["blind"] is False
+    assert alert["reasons"] == []
+    assert alert["state"] == "HEALTHY"

@@ -23,6 +23,7 @@ from backend.api.schemas.monitoring_v2 import (
     V2SystemHealthOut,
 )
 from backend.core.database import get_async_db
+from backend.core.nats_bus import NatsBusError
 from backend.services.errors import ServiceUnavailable
 from backend.services.monitoring_v2 import (
     MonitoringV2Error,
@@ -30,6 +31,7 @@ from backend.services.monitoring_v2 import (
     build_plan_run_live_state,
     build_plan_run_log_monitor,
     build_system_health,
+    fleet_degraded_payload,
     is_monitoring_v2_enabled,
 )
 
@@ -87,7 +89,9 @@ async def get_v2_fleet_live_telemetry(
 ) -> ApiResponse[FleetLiveTelemetryOut]:
     """有界读取机队实时 KV 遥测（强制显式过滤且单次 ≤ 200 选择器）。"""
     if not is_monitoring_v2_enabled():
-        return ok(FleetLiveTelemetryOut(v2_enabled=False))
+        return ok(FleetLiveTelemetryOut(
+            v2_enabled=False, kv_available=False, degraded=True, degraded_code="V2_DISABLED",
+        ))
     try:
         result = await build_fleet_live_telemetry(
             host_ids=_split_filters(host_ids),
@@ -96,8 +100,8 @@ async def get_v2_fleet_live_telemetry(
         )
     except MonitoringV2Error as exc:
         _raise_http(exc)
-    except ServiceUnavailable as exc:
-        raise HTTPException(status_code=503, detail=exc.detail) from exc
+    except (ServiceUnavailable, NatsBusError):
+        result = fleet_degraded_payload(reason="V2_KV_UNAVAILABLE")
     return ok(FleetLiveTelemetryOut.model_validate(result))
 
 

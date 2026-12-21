@@ -11897,8 +11897,24 @@
         "type": "object"
       },
       "FleetLiveTelemetryOut": {
-        "description": "``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应。",
+        "description": "``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应（降级恒 HTTP 200）。",
         "properties": {
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "degraded_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Code"
+          },
           "devices": {
             "items": {
               "$ref": "#/components/schemas/DevicePresenceView"
@@ -11923,6 +11939,11 @@
             },
             "title": "Hosts",
             "type": "array"
+          },
+          "kv_available": {
+            "default": false,
+            "title": "Kv Available",
+            "type": "boolean"
           },
           "missing_host_ids": {
             "items": {
