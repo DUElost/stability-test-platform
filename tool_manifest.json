@@ -88,6 +88,14 @@
           "retired": false,
           "script": "scan_result.py",
           "version": "2.1.0"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.1.tar.gz",
+          "package_sha256": "04138a73b479f49deb5534f2b67ca0007bdcfe73d69d773212f0f63358744ca7",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.1"
         }
       ]
     },
