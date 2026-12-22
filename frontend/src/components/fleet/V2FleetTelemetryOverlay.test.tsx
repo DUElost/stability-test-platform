@@ -36,6 +36,7 @@ vi.mock('@/hooks/useRealtimeV2', async (importOriginal) => {
 });
 
 import { V2FleetTelemetryOverlay } from './V2FleetTelemetryOverlay';
+import apiClient from '@/utils/api/client';
 
 function hostPresence(overrides: Record<string, unknown> = {}) {
   return {
@@ -162,6 +163,9 @@ describe('V2FleetTelemetryOverlay', () => {
     const overlay = await screen.findByTestId('v2-fleet-telemetry-overlay-hosts');
     expect(mocks.fleetLiveTelemetry).toHaveBeenCalledTimes(1);
     expect(mocks.fleetLiveTelemetry.mock.calls[0][0]).toEqual({ host_ids: ['h1,h2'] });
+    expect(mocks.fleetLiveTelemetry.mock.calls[0][1]).toEqual({
+      paramsSerializer: { indexes: null },
+    });
     expect(overlay).toHaveTextContent('本页命中 2/2');
     const hostRow = screen.getByTestId('v2-fleet-host-h1');
     expect(hostRow).toHaveTextContent('CPU 12.3%');
@@ -183,6 +187,9 @@ describe('V2FleetTelemetryOverlay', () => {
 
     const overlay = await screen.findByTestId('v2-fleet-telemetry-overlay-devices');
     expect(mocks.fleetLiveTelemetry.mock.calls[0][0]).toEqual({ serials: ['SN-A'] });
+    expect(mocks.fleetLiveTelemetry.mock.calls[0][1]).toEqual({
+      paramsSerializer: { indexes: null },
+    });
     expect(overlay).toHaveTextContent('本页命中 1/1');
     const deviceRow = screen.getByTestId('v2-fleet-device-SN-A');
     expect(deviceRow).toHaveTextContent('电量 87%');
@@ -207,6 +214,28 @@ describe('V2FleetTelemetryOverlay', () => {
     expect(selectors[0]).toBe('host-1');
     expect(selectors[199]).toBe('host-200');
     expect(selectors).not.toContain('host-201');
+  });
+
+  it('serializes array query params as comma-separated keys without brackets via real apiClient.getUri', () => {
+    const hostUri = apiClient.getUri({
+      method: 'GET',
+      url: '/api/v2/fleet/live-telemetry',
+      params: { host_ids: ['h1,h2'] },
+      paramsSerializer: { indexes: null },
+    });
+    expect(hostUri).toContain('/api/v2/fleet/live-telemetry?host_ids=h1,h2');
+    expect(hostUri).not.toContain('[]');
+    expect(hostUri).not.toContain('%5B%5D');
+
+    const serialUri = apiClient.getUri({
+      method: 'GET',
+      url: '/api/v2/fleet/live-telemetry',
+      params: { serials: ['SN-A,SN-B'] },
+      paramsSerializer: { indexes: null },
+    });
+    expect(serialUri).toContain('/api/v2/fleet/live-telemetry?serials=SN-A,SN-B');
+    expect(serialUri).not.toContain('[]');
+    expect(serialUri).not.toContain('%5B%5D');
   });
 
   it('degrades quietly without red errors when kv_available=false', async () => {

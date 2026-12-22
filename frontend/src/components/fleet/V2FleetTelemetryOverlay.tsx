@@ -75,8 +75,9 @@ export function V2FleetTelemetryOverlay({
     () => normalizeSelectors(variant === 'hosts' ? hostIds : serials),
     [variant, hostIds, serials],
   );
-  // 后端 `_split_filters` 同时支持重复 query 参数与逗号分隔；单参数逗号拼接避免
-  // axios 数组序列化形态依赖，并保证单次选择器总数 ≤ 200。
+  // 后端 `_split_filters` 同时支持重复 query 参数与逗号分隔；这里保持单元素逗号拼接，
+  // 并在调用点传 `paramsSerializer: { indexes: null }`，使 axios 生成
+  // `?host_ids=h1,h2`（而非 FastAPI 不识别的 `?host_ids%5B%5D=...`），同时保持总数 ≤ 200。
   const selectorCsv = selectors.join(',');
   const queryParams = useMemo<V2FleetLiveTelemetryQuery>(
     () =>
@@ -89,7 +90,10 @@ export function V2FleetTelemetryOverlay({
 
   const telemetryQ = useQuery({
     queryKey: v2Keys.fleetLiveTelemetry({ variant, selectors: selectorCsv }),
-    queryFn: () => v2Api.monitoring.fleetLiveTelemetry(queryParams),
+    queryFn: () =>
+      v2Api.monitoring.fleetLiveTelemetry(queryParams, {
+        paramsSerializer: { indexes: null },
+      }),
     enabled: queryEnabled,
     retry: false,
     refetchInterval: (query) => (query.state.data?.v2_enabled === true ? 15_000 : false),
@@ -195,5 +199,3 @@ export function V2FleetTelemetryOverlay({
     </div>
   );
 }
-
-export default V2FleetTelemetryOverlay;

@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { planRunKeys, v2Keys } from '@/utils/api/queryKeys';
 import type { PlanRun } from '@/utils/api/types';
@@ -189,6 +190,84 @@ describe('V2AbortDialogContent', () => {
     expect(screen.getByTestId('v2-abort-graceful')).toBeDisabled();
     expect(screen.getByTestId('v2-abort-force')).toBeDisabled();
     expect(screen.getByTestId('v2-abort-kill-open')).toBeDisabled();
+  });
+
+  it('resets killStep, killAck and reason after cancel/close and reopen', () => {
+    function ControlledDialog() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" data-testid="v2-abort-reopen" onClick={() => setOpen(true)}>
+            重开
+          </button>
+          <V2AbortDialogContent
+            open={open}
+            onOpenChange={setOpen}
+            run={makeRun()}
+          />
+        </>
+      );
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ControlledDialog />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId('v2-abort-kill-open'));
+    expect(screen.getByTestId('v2-abort-kill-ack-block')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('v2-abort-kill-ack'));
+    expect(screen.getByTestId('v2-abort-kill-ack')).toBeChecked();
+    fireEvent.change(screen.getByTestId('v2-abort-reason'), {
+      target: { value: '临时原因' },
+    });
+
+    fireEvent.click(screen.getByTestId('v2-abort-cancel'));
+    expect(screen.queryByTestId('v2-abort-dialog')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('v2-abort-reopen'));
+    expect(screen.getByTestId('v2-abort-dialog')).toBeInTheDocument();
+    expect(screen.queryByTestId('v2-abort-kill-ack-block')).not.toBeInTheDocument();
+    expect(screen.getByTestId('v2-abort-reason')).toHaveValue('');
+    expect(screen.getByTestId('v2-abort-graceful')).not.toBeDisabled();
+    expect(screen.getByTestId('v2-abort-graceful')).toHaveTextContent('优雅中止');
+    fireEvent.click(screen.getByTestId('v2-abort-kill-open'));
+    expect(screen.getByTestId('v2-abort-kill-ack')).not.toBeChecked();
+  });
+
+  it('blocks Escape and cancel while abort is pending, keeps pendingTier and never submits twice', async () => {
+    let resolveAbort: ((value: unknown) => void) | null = null;
+    mocks.abort.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveAbort = resolve;
+      }),
+    );
+    const { onOpenChange } = renderContent();
+
+    fireEvent.click(screen.getByTestId('v2-abort-graceful'));
+    await waitFor(() => expect(mocks.abort).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('v2-abort-graceful')).toBeDisabled();
+    expect(screen.getByTestId('v2-abort-graceful')).toHaveTextContent('提交中…');
+    expect(screen.getByTestId('v2-abort-cancel')).toBeDisabled();
+
+    fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
+    fireEvent.keyDown(screen.getByTestId('v2-abort-dialog'), { key: 'Escape', code: 'Escape' });
+    fireEvent.click(screen.getByTestId('v2-abort-cancel'));
+    fireEvent.click(screen.getByTestId('v2-abort-graceful'));
+    fireEvent.click(screen.getByTestId('v2-abort-force'));
+    fireEvent.click(screen.getByTestId('v2-abort-kill-open'));
+
+    expect(screen.getByTestId('v2-abort-dialog')).toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(screen.getByTestId('v2-abort-graceful')).toBeDisabled();
+    expect(screen.getByTestId('v2-abort-graceful')).toHaveTextContent('提交中…');
+    expect(mocks.abort).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAbort?.(abortResult());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
   it('routes PlanRunAbortDialog by run_context.execution_engine without touching V1 dialog', () => {

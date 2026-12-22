@@ -546,5 +546,3 @@ export function V2RunMonitoringPanel({ runId }: V2RunMonitoringPanelProps) {
     </section>
   );
 }
-
-export default V2RunMonitoringPanel;

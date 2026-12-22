@@ -94,6 +94,8 @@ export function V2AbortDialogContent({
   };
 
   const handleOpenChange = (next: boolean) => {
+    // 请求进行中禁止通过 Escape / 取消按钮关闭并清零 pendingTier，避免重开后重复提交。
+    if (!next && busy) return;
     if (!next) resetState();
     onOpenChange(next);
   };
@@ -135,6 +137,9 @@ export function V2AbortDialogContent({
       <AlertDialogContent
         data-testid={`${testIdPrefix}-dialog`}
         className="max-w-xl"
+        onEscapeKeyDown={(event) => {
+          if (busy) event.preventDefault();
+        }}
       >
         <AlertDialogHeader>
           <AlertDialogTitle>V2 PlanRun 分级强停</AlertDialogTitle>
@@ -323,6 +328,9 @@ export function V2AbortDialogContent({
           <AlertDialogCancel
             data-testid={`${testIdPrefix}-cancel`}
             disabled={busy}
+            onClick={(event) => {
+              if (busy) event.preventDefault();
+            }}
           >
             取消
           </AlertDialogCancel>
@@ -331,5 +339,3 @@ export function V2AbortDialogContent({
     </AlertDialog>
   );
 }
-
-export default V2AbortDialogContent;

@@ -299,5 +299,3 @@ export function V2SystemHealthCard({ mode, className }: V2SystemHealthCardProps)
     </section>
   );
 }
-
-export default V2SystemHealthCard;
