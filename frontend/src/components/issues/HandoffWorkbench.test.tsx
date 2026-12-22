@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import HandoffWorkbench from './HandoffWorkbench';
 import { api } from '@/utils/api';
+import { v2Api } from '@/utils/api/v2Client';
 import type { HandoffBundleOut, HandoffPreflightOut } from '@/utils/api/types';
 
 vi.mock('@/utils/api', () => ({
@@ -22,6 +23,28 @@ vi.mock('@/utils/api', () => ({
       getTreePlanRunIds: vi.fn(),
     },
   },
+}));
+
+vi.mock('@/utils/api/v2Client', () => ({
+  v2Api: {
+    delivery: {
+      projection: vi.fn(),
+      listFreezePackages: vi.fn().mockResolvedValue([]),
+      createFreezePackage: vi.fn(),
+      getFreezePackage: vi.fn(),
+      listExports: vi.fn().mockResolvedValue([]),
+      requestExport: vi.fn(),
+      cancelExport: vi.fn(),
+      freezePackageFileUrl: vi.fn(
+        (packageId: string, artifactKind: string, opts?: { slice_key?: string | null }) =>
+          `/api/v2/delivery/freeze-packages/${packageId}/files/${artifactKind}${opts?.slice_key ? `?slice_key=${opts.slice_key}` : ''}`,
+      ),
+    },
+  },
+}));
+
+vi.mock('@/hooks/useAuthSession', () => ({
+  useAuthSession: () => ({ data: { role: 'admin' } }),
 }));
 
 const queryClient = new QueryClient({
@@ -184,11 +207,59 @@ function makeBundle(over: Partial<HandoffBundleOut> = {}): HandoffBundleOut {
   };
 }
 
+function makeV2DeliveryProjection(
+  executionEngine: 'v1' | 'v2' | 'mixed',
+  rootPlanRunId = 1594,
+) {
+  return {
+    root_plan_run_id: rootPlanRunId,
+    plan_run_ids: [rootPlanRunId],
+    execution_engine: executionEngine,
+    execution_state: 'SETTLED',
+    log_convergence_state: 'CONVERGED',
+    delivery_state: 'READY',
+    requires_gap_confirmation: false,
+    generated_at: '2026-12-22T01:00:00Z',
+    execution: {
+      runs_total: 1,
+      runs_terminal: 1,
+      jobs_total: 0,
+      jobs_terminal: 0,
+      jobs_active: 0,
+      runs: [],
+      active_job_ids: [],
+      pending_effects_run_ids: [],
+    },
+    log_convergence: {
+      build_version_missing_occurrence_count: 0,
+      expected_hosts: [],
+      hosts_with_log_state: [],
+      missing_hosts: [],
+      issue_groups_total: 0,
+      jobs_total: 0,
+      jobs_with_stream_state: 0,
+      occurrence_count: 0,
+      representative_groups_missing: 0,
+      representative_groups_pending: 0,
+      representative_groups_verified: 0,
+      stream_converged_jobs: 0,
+      slices: [],
+    },
+    gaps: [],
+    latest_package: null,
+  };
+}
+
 describe('HandoffWorkbench', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     queryClient.clear();
     (api.planRuns.listPage as ReturnType<typeof vi.fn>).mockResolvedValue({ items: [], total: 0 });
+    const projectionMock = v2Api.delivery.projection as ReturnType<typeof vi.fn>;
+    projectionMock.mockReset();
+    projectionMock.mockResolvedValue(makeV2DeliveryProjection('v1', 1594));
+    (v2Api.delivery.listFreezePackages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (v2Api.delivery.listExports as ReturnType<typeof vi.fn>).mockResolvedValue([]);
   });
 
   it('B11-U2: 预填 initialPlanRunIds', () => {
@@ -488,5 +559,135 @@ describe('HandoffWorkbench', () => {
       allow_periodic_snapshot: true,
     });
     expect(screen.getByTestId('handoff-periodic-badge-1594')).toHaveTextContent('PERIODIC #3');
+  });
+
+  it('U4: 根任务树投影为 v2 时在入口壳分流渲染独立 V2DeliveryWorkbench', async () => {
+    (api.planRuns.getTreePlanRunIds as ReturnType<typeof vi.fn>).mockResolvedValue({
+      root_plan_run_id: 1600,
+      plan_run_ids: [1600, 1601],
+      items: [
+        {
+          plan_run_id: 1600,
+          parent_plan_run_id: null,
+          chain_role: 'root',
+          physical_root_plan_run_id: 1600,
+        },
+        {
+          plan_run_id: 1601,
+          parent_plan_run_id: 1600,
+          chain_role: 'sequence',
+          physical_root_plan_run_id: 1600,
+        },
+      ],
+    });
+    (v2Api.delivery.projection as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makeV2DeliveryProjection('v2', 1600),
+    );
+
+    render(<HandoffWorkbench initialRootPlanRunId={1600} />, { wrapper });
+
+    expect(await screen.findByTestId('v2-delivery-workbench')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(v2Api.delivery.projection).toHaveBeenCalledWith(1600),
+    );
+    expect(screen.getByTestId('handoff-workbench')).toBeInTheDocument();
+    expect(screen.queryByTestId('handoff-preflight-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('handoff-plan-run-ids')).not.toBeInTheDocument();
+    expect(v2Api.delivery.listFreezePackages).toHaveBeenCalledWith({
+      root_plan_run_id: 1600,
+      limit: 20,
+    });
+  });
+
+  it('U4: 根任务树投影为 mixed 时同样分流至 V2DeliveryWorkbench', async () => {
+    (api.planRuns.getTreePlanRunIds as ReturnType<typeof vi.fn>).mockResolvedValue({
+      root_plan_run_id: 1602,
+      plan_run_ids: [1602],
+      items: [
+        {
+          plan_run_id: 1602,
+          parent_plan_run_id: null,
+          chain_role: 'root',
+          physical_root_plan_run_id: 1602,
+        },
+      ],
+    });
+    (v2Api.delivery.projection as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makeV2DeliveryProjection('mixed', 1602),
+    );
+
+    render(<HandoffWorkbench initialRootPlanRunId={1602} />, { wrapper });
+
+    expect(await screen.findByTestId('v2-delivery-workbench')).toBeInTheDocument();
+    await waitFor(() => expect(v2Api.delivery.projection).toHaveBeenCalledWith(1602));
+  });
+
+  it('U4: 根任务树投影为 v1 时保持原 V1 工作台且不渲染 V2 面板', async () => {
+    (api.planRuns.getTreePlanRunIds as ReturnType<typeof vi.fn>).mockResolvedValue({
+      root_plan_run_id: 1600,
+      plan_run_ids: [1600, 1601],
+      items: [
+        {
+          plan_run_id: 1600,
+          parent_plan_run_id: null,
+          chain_role: 'root',
+          physical_root_plan_run_id: 1600,
+        },
+        {
+          plan_run_id: 1601,
+          parent_plan_run_id: 1600,
+          chain_role: 'sequence',
+          physical_root_plan_run_id: 1600,
+        },
+      ],
+    });
+    (v2Api.delivery.projection as ReturnType<typeof vi.fn>).mockResolvedValue(
+      makeV2DeliveryProjection('v1', 1600),
+    );
+
+    render(<HandoffWorkbench initialRootPlanRunId={1600} />, { wrapper });
+
+    expect(await screen.findByTestId('handoff-expanded-tree-nodes')).toHaveTextContent(
+      '整树模式 root_plan_run_id',
+    );
+    await waitFor(() => expect(v2Api.delivery.projection).toHaveBeenCalledWith(1600));
+    expect(screen.getByTestId('handoff-plan-run-ids')).toHaveValue('1600, 1601');
+    expect(screen.getByTestId('handoff-preflight-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('v2-delivery-workbench')).not.toBeInTheDocument();
+  });
+
+  it('U4: 交付投影接口错误时回退原 V1 工作台', async () => {
+    (api.planRuns.getTreePlanRunIds as ReturnType<typeof vi.fn>).mockResolvedValue({
+      root_plan_run_id: 1600,
+      plan_run_ids: [1600],
+      items: [
+        {
+          plan_run_id: 1600,
+          parent_plan_run_id: null,
+          chain_role: 'root',
+          physical_root_plan_run_id: 1600,
+        },
+      ],
+    });
+    (v2Api.delivery.projection as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error('delivery projection unavailable'),
+    );
+
+    render(<HandoffWorkbench initialRootPlanRunId={1600} />, { wrapper });
+
+    expect(await screen.findByTestId('handoff-expanded-tree-nodes')).toBeInTheDocument();
+    await waitFor(() => expect(v2Api.delivery.projection).toHaveBeenCalledWith(1600));
+    expect(screen.getByTestId('handoff-preflight-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('v2-delivery-workbench')).not.toBeInTheDocument();
+  });
+
+  it('U4: 未选定根任务时不查询交付投影且保持 V1 工作台', async () => {
+    render(<HandoffWorkbench initialPlanRunIds={[1594]} />, { wrapper });
+
+    expect(screen.getByTestId('handoff-plan-run-ids')).toHaveValue('1594');
+    expect(screen.getByTestId('handoff-empty-state')).toBeInTheDocument();
+    await waitFor(() => expect(api.planRuns.listPage).toHaveBeenCalled());
+    expect(v2Api.delivery.projection).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('v2-delivery-workbench')).not.toBeInTheDocument();
   });
 });
