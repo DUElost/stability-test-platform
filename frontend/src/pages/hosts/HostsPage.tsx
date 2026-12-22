@@ -15,6 +15,7 @@ import {
   type HostSyncFilter,
   type HostTableData,
 } from '@/components/network/ExpandableHostTable';
+import { V2FleetTelemetryOverlay } from '@/components/fleet/V2FleetTelemetryOverlay';
 import { AddHostModal } from './components/AddHostModal';
 import { RetireHostDialog, type HostRetireMode } from './components/RetireHostDialog';
 import HostHotUpdateConfirmDialog from '@/components/host/HostHotUpdateConfirmDialog';
@@ -555,6 +556,11 @@ export default function HostsPage() {
 
   const liveHostIds = useMemo(
     () => new Set(hosts.map((host) => String(host.id))),
+    [hosts],
+  );
+  // #4576 §3 U3：仅当前可见页主机 ID 进有界 KV 查询（V1 行与 v2_enabled=false 零影响）。
+  const v2VisibleHostIds = useMemo(
+    () => hosts.map((host) => String(host.id)),
     [hosts],
   );
   const selectionScope: 'page' | 'all_filtered' = crossPagePreview ? 'all_filtered' : 'page';
@@ -1473,6 +1479,8 @@ export default function HostsPage() {
   return (
     <PageContainer width="wide" scrollable={false} className="py-2.5 lg:py-2.5">
       <PageHeader title="主机集群" />
+
+      <V2FleetTelemetryOverlay variant="hosts" hostIds={v2VisibleHostIds} className="mb-2" />
 
       {/* Host Table */}
       <ExpandableHostTable

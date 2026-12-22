@@ -44,6 +44,9 @@ const mocks = vi.hoisted(() => ({
   triggerExtract: vi.fn().mockResolvedValue({ plan_run_id: 12, extracted_count: 0 }),
   triggerScan: vi.fn().mockResolvedValue({ plan_run_id: 12, triggered_hosts: [], skipped_offline: [] }),
   triggerMerge: vi.fn().mockResolvedValue({ status: 'ok', plan_run_id: 12 }),
+  v2LiveState: vi.fn(),
+  v2LogMonitor: vi.fn(),
+  v2Abort: vi.fn(),
   socketCallback: { current: undefined as undefined | ((msg: any) => void) },
   toast: {
     success: vi.fn(),
@@ -100,6 +103,18 @@ vi.mock('@/utils/api', () => ({
   },
 }));
 
+vi.mock('@/utils/api/v2Client', () => ({
+  v2Api: {
+    monitoring: {
+      planRunLiveState: (...args: unknown[]) => mocks.v2LiveState(...args),
+      planRunLogMonitor: (...args: unknown[]) => mocks.v2LogMonitor(...args),
+    },
+    planRuns: {
+      abort: (...args: unknown[]) => mocks.v2Abort(...args),
+    },
+  },
+}));
+
 vi.mock('@/hooks/useSocketIO', () => ({
   useSocketIO: (_url: string, opts?: { onMessage?: (m: any) => void }) => {
     if (opts?.onMessage) mocks.socketCallback.current = opts.onMessage;
@@ -147,6 +162,24 @@ function renderPage(
 beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
+  mocks.v2LiveState.mockResolvedValue({
+    plan_run_id: 12,
+    v2_enabled: false,
+    kv_available: false,
+    execution_engine: 'v1',
+    status: null,
+    blind_job_count: 0,
+    collector_health_blind: false,
+    launch_receipt_count: 0,
+  });
+  mocks.v2LogMonitor.mockResolvedValue({
+    plan_run_id: 12,
+    v2_enabled: false,
+    execution_engine: 'v1',
+    blind_host_count: 0,
+    occurrence_count: 0,
+    device_count: 0,
+  });
   mocks.getTree.mockResolvedValue({
     root_plan_run_id: 12,
     request_plan_run_id: 12,
@@ -1933,5 +1966,123 @@ describe('PlanRunDetailPage', () => {
     fireEvent.click(screen.getByTestId('tree-node-select-12'));
     expect(await screen.findByTestId('device-overview')).toBeInTheDocument();
     expect(screen.queryByTestId('plan-run-tree-summary-view')).not.toBeInTheDocument();
+  });
+
+  it('#4574 U3: pure V1 run never mounts V2RunMonitoringPanel or calls V2 monitoring APIs', async () => {
+    renderPage();
+
+    expect(await screen.findByTestId('plan-run-section-monitoring')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getRun).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
+    expect(mocks.v2LogMonitor).not.toHaveBeenCalled();
+  });
+
+  it('#4574 U3: V2 run mounts V2RunMonitoringPanel only on monitoring section with six stages', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+    mocks.v2LiveState.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: true,
+      kv_available: true,
+      execution_engine: 'v2',
+      status: 'RUNNING',
+      blind_job_count: 0,
+      collector_health_blind: false,
+      launch_receipt_count: 0,
+      effective_timing_start: null,
+      stages: {
+        FLASH: 'RUNNING',
+        PRE_TEST: 'PENDING',
+        TEST_LAUNCH: 'PENDING',
+        LOOP: 'PENDING',
+        POST_TEST: 'PENDING',
+        FINALIZATION: 'PENDING',
+      },
+      jobs: [],
+    });
+    mocks.v2LogMonitor.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: true,
+      execution_engine: 'v2',
+      blind_host_count: 0,
+      occurrence_count: 0,
+      device_count: 0,
+      host_alerts: [],
+      issue_groups: [],
+      streams: [],
+      risk_counts: { S: 0, A: 0, B: 0, UNKNOWN: 0 },
+      representative_upload_counts: { VERIFIED: 0, GRANTED: 0, FAILED: 0, NONE: 0 },
+    });
+
+    renderPage();
+
+    expect(await screen.findByTestId('v2-run-monitoring-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('v2-six-stage-progress')).toBeInTheDocument();
+    expect(screen.getByTestId('watcher-summary')).toBeInTheDocument();
+    expect(mocks.v2LiveState).toHaveBeenCalledWith(12);
+    expect(mocks.v2LogMonitor).toHaveBeenCalledWith(12);
+  });
+
+  it('#4574 U3: V2 run does not mount the monitoring panel outside ?section=monitoring', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+
+    renderPage(['/execution/plan-runs/12?section=diagnostics']);
+
+    expect(await screen.findByTestId('plan-run-section-monitoring')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getRun).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
+  });
+
+  it('#4574 U3: V2 run abort button routes to the tiered V2 abort dialog', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+    mocks.v2LiveState.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: false,
+      kv_available: false,
+      execution_engine: 'v2',
+      blind_job_count: 0,
+      collector_health_blind: false,
+      launch_receipt_count: 0,
+    });
+
+    renderPage();
+
+    const abortBtn = await screen.findByTestId('plan-run-abort-btn');
+    fireEvent.click(abortBtn);
+    expect(await screen.findByTestId('plan-run-abort-v2-graceful')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-abort-v2-force')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-abort-v2-kill-open')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-run-abort-confirm')).not.toBeInTheDocument();
   });
 });

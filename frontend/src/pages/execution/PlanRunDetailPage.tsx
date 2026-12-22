@@ -8,6 +8,7 @@ import { StateTabs } from '@/components/ui/state-tabs';
 import { useToast } from '@/hooks/useToast';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import PlanRunHero from '@/components/plan-run/PlanRunHero';
+import { V2RunMonitoringPanel } from '@/components/plan-run/V2RunMonitoringPanel';
 import PlanRunKpiGrid, {
   type PlanRunDeviceLinkFilter,
   type PlanRunDeviceStatusFilter,
@@ -470,6 +471,13 @@ export default function PlanRunDetailPage() {
   const showDiag = diagOpen || gateFailed;
   const treeNodeCount = treeQ.data?.nodes?.length ?? 0;
   const currentTreeNode = treeQ.data?.nodes?.find((n) => n.plan_run_id === id);
+  // #4576 §3 U3：仅 V2/Mixed 引擎在 monitoring 分区挂载独立实时监控面板（纯 V1 零变化）。
+  const v2ExecutionEngine = String(
+    runQ.data?.run_context?.execution_engine ?? '',
+  ).trim().toLowerCase();
+  const showV2Monitoring =
+    activeSection === 'monitoring'
+    && (v2ExecutionEngine === 'v2' || v2ExecutionEngine === 'mixed');
 
   return (
     <PageContainer width="bleed" scrollable={false} className={cn('flex h-full flex-col overflow-hidden', SURFACE.page)}>
@@ -730,6 +738,7 @@ export default function PlanRunDetailPage() {
                     id="plan-run-panel-monitoring"
                     className="space-y-3"
                   >
+                    {showV2Monitoring && <V2RunMonitoringPanel runId={id} />}
                     {hideEmptyCrashView ? (
                       <div
                         data-testid="specialty-empty-crash-hint"
