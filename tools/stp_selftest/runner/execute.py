@@ -136,6 +136,8 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
             current = client.devices(devices)
             check([current[s]["id"] for s in serials] == ids, "device_replaced")
             preview = client.preview(plan_id, payload, ids)
+        if scenario.timing:
+            record["timing"] = dict(**client.timing, requested=scenario.model_dump())
         if scenario.case == "ignore-reboot":
             inverse = "allow-reboot"
             check(control("ignore-reboot")["ignore_reboot"], "fault_not_applied")
@@ -145,7 +147,7 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
         record["dispatch_s"] = elapsed()
         run_id = record["run_id"] = client.dispatch(plan_id, preview)
         publish(record)
-        deadline = clock() + scenario.settle_s
+        deadline = began + record["dispatch_s"] + scenario.settle_s
         while True:
             if clock() >= deadline:
                 raise TimeoutError
@@ -161,7 +163,9 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
             for sn in serials:
                 check(live[sn]["id"] == record["expected"][sn]["id"], "device_replaced")
             if run["status"] in TERMINAL:
+                record.setdefault("terminal_s", elapsed())
                 if all(returned(live[s]) for s in serials) and all(observed[s]["ready"] for s in serials):
+                    record["returned_s"] = elapsed()
                     break
             elif scenario.case == "abort" and "abort" not in record and any(
                 e["event"] == "ready" and e["ready"] and e["boot_id"] != e["old_boot_id"]

@@ -44,6 +44,7 @@ class Signal(BaseModel):
     age_s: int | None = None
     multiplier: int | None = None
     pre_heartbeat: bool | None = None
+    patrol_decision: bool | None = None
     tool: str | None = None
     version: str | None = Field(None, pattern=r"^\d+\.\d+\.\d+$", max_length=32)
     errno: int | None = None

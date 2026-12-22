@@ -25,12 +25,29 @@ ln -s "$(realpath .venv)" "$U3/.venv"
 
 `prepare` 只组装候选和校验 Compose 配置。`proof` 仅在隔离命名空间内启动临时 PostgreSQL、Redis、后端、调度器、虚拟 ADB 和真实 Agent。沙箱只有回环网络、临时存储和合成的 `/dev`，看不到 USB、Docker 套接字、宿主数据库或宿主 ADB。五主机使用沙箱内的 5037–5041。退出后只保留指定的报告和准备目录。保管好 `$RUN/private`，归档时排除它，实验结束后销毁本次临时输入。
 
-一次 `proof` 使用全新的环境。用 `--then` 在相同规模和候选下复用计划、设备和缓存。每个步骤使用新的报告目录，后续目录依次为 `next-01`、`next-02` 等。前一步失败或未验证时，后续步骤不执行。单机验证完成后再安排五主机。下例按阶段分别执行。
+一次 `proof` 使用全新的环境。`--then` 要求规模、候选和 `timing` 相同，复用计划、设备和缓存。后续步骤分别写入 `next-01`、`next-02` 等子目录。前一步失败或未验证时，后续步骤不执行。下面的命令分别用于单机校准、五主机联验和独立诊断。先审核单机结果并冻结实际输入，再执行五主机命令。仓库样例固定在 U3 自身的版本。联合验证还需准备包含 [#4578](https://github.com/DUElost/stability-test-platform/issues/4578) 和 [#4579](https://github.com/DUElost/stability-test-platform/issues/4579) 的候选，按上文更新样例副本并将 `EX` 指向副本目录。
 
 ```bash
-./scripts/project_python.sh -m tools.stp_selftest.runner proof "$EX/ten.json" "$RUN" "$BASE/host" --u3 "$U3" --then "$EX/ignore10.json" --then "$EX/reconnect.json" --then "$EX/abort.json" --then "$EX/ten.json"
+./scripts/project_python.sh -m tools.stp_selftest.runner proof "$EX/ten.json" "$RUN" "$BASE/host" --u3 "$U3"
+sha256sum "$EX"/{one,ten,fifty,ignore50,recovery,repro-1s}.json > "$BASE/frozen.sha256"
+sha256sum -c "$BASE/frozen.sha256"
 ./scripts/project_python.sh -m tools.stp_selftest.runner proof "$EX/fifty.json" "$RUN" "$BASE/fleet" --u3 "$U3" --then "$EX/ignore50.json" --then "$EX/recovery.json"
+./scripts/project_python.sh -m tools.stp_selftest.runner proof "$EX/repro-1s.json" "$RUN" "$BASE/diagnostic" --u3 "$U3"
 ```
+
+## 区分正常负载和短间隔复现
+
+新投放必须提供 `timing`。以下数值以秒计。正常组采用产品模板的 60 秒巡检基线。建单时明确写入计划巡检间隔，setup 和 patrol 都设为每台 3 次并使用同一等待、确认参数。保留模板的开机超时 300 秒、内联等待上限 35 秒和 U4 计划超时 1200 秒。产品回收阈值保持原样。
+
+| 场景 | `timing.profile` | `patrol_interval_s` | `wait_s` | `confirm_timeout_s` | `poll_s` | `interval_s` | `max_stall_s` | `settle_s` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 单机校准 | normal | 60 | 2 | 5 | 2 | 360 | 155 | 420 |
+| 五主机联验 | normal | 60 | 2 | 5 | 2 | 300 | 150 | 360 |
+| 五主机复现 | diagnostic | 1 | 1 | 5 | 2 | 105 | 170 | 230 |
+
+巡检周期、两次重启之间的等待、重启确认时限属于 `timing`，其余字段在 JSON 顶层。正常组禁止用 1 秒巡检。短间隔组固定前三项为 1、1、5。专项等待限于 1 到 35 秒，确认时限限于 5 到 300 秒。对三次重启，运行器以三次巡检加两次等待估算最低时间预算。收尾时限和重复投放间隔都要超过这个值。屏蔽重启时，一次重试至少等到覆盖确认时限的下一次巡检，窗口要覆盖两次重试，收尾要容纳第三次确认。样例给屏蔽重启留 260 秒。
+
+单机测量、余量和适用范围见 [#4580 校准记录](../../../docs/notes/testing/2026-12-22-stp-selftest-timing.md)。更换候选或资源后，先复测单机。保存候选和配置摘要，核验通过后再开始空缓存联验。运行期间保持投放和判定条件不变。需要调整时保留原证据，在新的报告目录开始下一组试验。
 
 ## 选择投放方式
 
@@ -40,13 +57,14 @@ ln -s "$(realpath .venv)" "$U3/.venv"
 | `ignore10.json`、`ignore50.json` | 只对 H01 或 H03 的第 7 台注入重启无效 | 3 次命令含 2 次重试，目标 0 次，明确 `reboot_not_effective`，其余共 27 或 147 次 |
 | `reconnect.json` | H01 第 7 台预览后掉线 1 秒再上线，重新核对 ID 和预览 | 新连接代次和 transport，启动标识不变。重连计 0 次，此后专项共 30 次 |
 | `abort.json` | 10 台中有设备出现新启动、就绪且 Agent 确认后请求正常中止 | 中止回执、终态、实际次数和已保存明细一致，释放租约。后接 `ten.json` 检验再认领 |
-| `two-pools.json` | H01 两个不相交的单设备池，持续 70 秒，每 55 秒各投放一次 | 并发上限 2，发出 4 个 PlanRun，各 3 次 |
-| `recovery.json` | 故障清除后 50 台，每 105 秒一次，连续两轮 | 两轮各 150 次，无漏发，设备复用，Run、Job 和文件无重复 |
+| `two-pools.json` | H01 两个不相交的单设备池，持续 375 秒，每 360 秒各投放一次 | 并发上限 2，发出 4 个 PlanRun，各 3 次 |
+| `recovery.json` | 故障清除后 50 台，每 300 秒一次，连续两轮 | 两轮各 150 次，无漏发，设备复用，Run、Job 和文件无重复 |
+| `repro-1s.json` | 独立 5×10，保留 105 秒投放间隔，连续两轮 | 单列业务结果及恢复链是否触发，未命中时复现未验证 |
 | `control5.json` | 每主机选第 1 台，各执行 3 次 | 仅供定位冷缓存问题，单独记录。不得代替空缓存验收 |
 
 复制 JSON 调整参数。`stage` 决定清单规模。`pools` 默认为 `"all"`，也可指定不重叠的多组序列号。`concurrency` 限制同时在途的池数。带故障目标的场景只允许一个池。`target` 必须在该池中。`window_s` 是掉线持续时间或屏蔽重启的最长计划窗口。到窗口、收尾或异常时尝试撤销已注入的故障，实际时间以注入记录和设备事件为准。复核恢复后再投放。
 
-`interval_s` 是相邻计划时刻的秒数。`rounds` 和 `duration_s` 二选一。单调时钟从建单后开始，立即投放首轮。每个时刻轮转优先池，跳过仍忙或超限的池，跨过多个时刻只尝试当前时刻。记录迟到、漏发及未确认派发，禁止批量补发。`poll_s` 是两次采集之间的等待时间。`settle_s` 限制每个已派发任务等待终态和归还的时间，单次阻塞调用还有自己的超时。`max_stall_s` 限制从派发到首次进度及相邻可见进度之间的间隔，未配置时性能项未验证。
+`interval_s` 是相邻计划时刻的秒数。`rounds` 和 `duration_s` 二选一。单调时钟从建单后开始，立即投放首轮。每个时刻轮转优先池，跳过仍忙或超限的池，跨过多个时刻只尝试当前时刻。记录迟到、漏发及未确认派发，禁止批量补发。`poll_s` 是两次采集之间的等待时间。`settle_s` 从发出派发请求前计至观察到终态和归还，包含请求耗时。超时不会自动发中止。即使最后一次查询返回成功，超出收尾时限仍判失败。`max_stall_s` 限制从派发到首次专项确认及相邻可见确认之间的间隔，须大于一次巡检周期加一次专项等待，小于收尾上限。查询间隔须小于停滞上限。
 
 ## 现场入口和停机
 
@@ -73,8 +91,16 @@ OUT="$RUN/evidence/u4-p02"
 - `round-*.json` 保存预览参数、派发时间、主机和设备归属、故障时间线、去除普通命令后的 U2 事件、Agent 进度、Job 和步骤、专项文件字段与摘要、归还及采样。采集时先校验事件流连续性。复判按实例和序号去重，只把新 `boot_id` 及对应的系统就绪合计一次。
 - 终端逐次打印在线、持租约和有实际进度的设备数。`report.md` 汇总每轮和每台设备，`report.json` 列出失败和缺证原因。自 [#4577](https://github.com/DUElost/stability-test-platform/issues/4577) 起，诊断字段随轮次写入并参与摘要计算。旧版根目录的 `diagnostics.json` 没有逐轮身份，复判时不自动合并。
 - `PASS` 退出 0，`FAIL` 退出 1，`UNVERIFIED` 退出 2。只有预设故障范围、重试、失败原因、归还和清除均符合预期才通过。已证实的错误优先于缺证。未到终态的轮次不据此推断实际次数。设备在线、租约清空与物理解除效果分开记录。`unverified` 的解除回读仍待验证。
-- 本期计划使用 `stp-p1` 和 `power-cycle`，保留 7 个步骤并校验 3 个归还包。setup 和 patrol 的 `test_times=3`、等待 1 秒、重启确认 5 秒，巡检间隔 1 秒。当前 U2 未覆盖默认 watcher 和 MTK 子日志命令，计划显式设 `watcher_policy.enabled=false`、`log_prepare.mtk_sublog_cmd=null`。这两条默认路径未验证。脚本包、默认参数、预检和 Agent 保持候选原样。
+- 本期计划使用 `stp-p1` 和 `power-cycle`，保留 7 个步骤并校验 3 个归还包。当前 U2 未覆盖默认 watcher 和 MTK 子日志命令，计划显式设 `watcher_policy.enabled=false`、`log_prepare.mtk_sublog_cmd=null`。这两条默认路径未验证。脚本包、默认参数、预检和 Agent 保持候选原样。
 - 沙箱观测进程 CPU、RSS、进程数、文件描述符和临时空间。Compose 另采样 cgroup CPU 节流、内存、进程、可见文件描述符、可用的 I/O 压力和专用卷余量。心跳、租约、等待与查询时延使用采样值。现场资源上限、真实硬件、完整 Go Agent 业务和长期容量均需另验。
+
+### 核对生效参数和诊断结果
+
+每次派发前重读计划，再核对预览。重连后重新预览。轮次中的 `timing.requested` 记录当轮使用的场景，`timing.plan` 和 `timing.preview` 分别保存两个接口的时间字段。复判再与索引、Agent 专项状态核对。明确矛盾判失败，缺失证据标为未验证。`config_sha256` 对补齐默认值、按键排序的紧凑 JSON 计算，包括串联时运行器填入的计划编号。它与冻结输入文件的字节摘要用途不同。无 `timing` 的历史证据仅支持原口径复判，不能作为新正常组成绩。
+
+报告按 `profile` 分组。`rounds[].clocks` 给出派发后首次新启动就绪、首次专项确认、可见巡检间隔、可配对单步耗时的最大值，以及派发至终态、终态至归还和整轮耗时。首次就绪取虚拟设备事件与运行器墙钟之差，需要时钟同步。其余相对轮次的观测时间使用单调时钟。归还取首次同时满足终态、在线、ADB 已连接、无活动租约和虚拟设备就绪的采样，可能与终态同次观测。整轮含准入和证据收集。成功巡检可能不逐次上报步骤，只统计同一 Job 同一步骤有唯一开始和结束的记录。缺少观测时保留空值。
+
+诊断组的 `business_status` 仍按逐设备对账和投放预算判定。另看 `recovery_observed` 和逐轮 `recovery_jobs`。同一个 Job 必须在终态前按时间出现 1 秒巡检、3 倍阈值的停滞审计、`JOB_NOT_RUNNING`、巡检恢复同步以及直接裁决。至少一个 Job 命中才证明触发。缺少完整链时增加 `recovery_not_observed`，业务通过也只能给出 `UNVERIFIED`。已确认的业务失败仍为 `FAIL`。两组结果分别归档，不合计通过率。
 
 ## 逐 Job 取证和复判
 
@@ -86,7 +112,7 @@ OUT="$RUN/evidence/u4-p02"
 | `samples[].jobs[序列号]`、`evidence.jobs[].history` | 计划详情提供执行状态、执行心跳和进度。设备矩阵提供巡检心跳、巡检次数、Job 状态及持租约情况。两个请求有先后，采样只代表当次观测。history 合并连续相同值 |
 | `observed_patrol_gaps_s` | 相邻不同且递增的可见巡检心跳之间的秒数。漏采时可能跨多轮，不代表精确的发送间隔。执行心跳、进度与巡检心跳不能互相替代 |
 | `events`、`prior`、`terminal_reason` | 区分 `patrol_stall_detected`、`job_running_timeout`、心跳 409 的 `JOB_NOT_RUNNING` 和 `lease_invalid`、恢复触发、收尾与终态。终态审计记录前后状态、前因、释放与欠账，最终原因取可识别的 Job 原因码。最终租约观测见 `no_active_lease`，设备解除回读另看 `devices[].releases` |
-| `actions`、`gaps` | 只接受同一 Job 有直接记录的恢复动作。当前 Agent 的执行日志可识别 RESUME、ABORT_LOCAL 和 CLEANUP，没有逐 Job 的 NOOP 日志。同步触发、批量成功和 `recovery_resume_unknown` 都不能证明 NOOP。无明细时保留空数组和 `recovery_action` 缺口 |
+| `actions`、`gaps` | 只接受同一 Job 有直接记录的恢复动作。除原有 RESUME、ABORT_LOCAL 和 CLEANUP 外，含 #4578 修复的 Agent 还记录巡检专属的 NOOP 或 ABORT_LOCAL。后者两种带 `patrol_decision=true`。同步触发、批量成功和 `recovery_resume_unknown` 都不能证明 NOOP。无明细时保留空数组和 `recovery_action` 缺口 |
 | `request`、`receipt_s`、`receipt_utc_ns`、`runner_acknowledged`、`source` | U4 发出普通中止和收到回执分别打点。回执关联以 Job 列表为准。`control_abort` 是 Agent 处理指令的日志，`patrol_stop` 表示停止巡检，`teardown` 表示进入收尾。没有直接证据时不据此还原精确的停止时刻 |
 | `unassigned` | 只有主机和实例的解包失败保留包名、版本与 errno。即便同一主机同时出现 `package_unavailable`，也不按时间邻近分配给 Job |
 

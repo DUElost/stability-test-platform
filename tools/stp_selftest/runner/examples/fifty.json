@@ -4,7 +4,13 @@
   "case": "normal",
   "rounds": 1,
   "poll_s": 2,
-  "interval_s": 150,
-  "settle_s": 230,
-  "max_stall_s": 170
+  "interval_s": 300,
+  "settle_s": 360,
+  "max_stall_s": 150,
+  "timing": {
+    "profile": "normal",
+    "patrol_interval_s": 60,
+    "wait_s": 2,
+    "confirm_timeout_s": 5
+  }
 }

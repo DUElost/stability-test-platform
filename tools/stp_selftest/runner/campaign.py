@@ -12,7 +12,7 @@ from .client import Client
 from .execute import execute
 from .judge import verdict
 from .report import render
-from .scenario import plan
+from .scenario import check, plan
 
 
 def save(path, obj):
@@ -46,11 +46,13 @@ class Schedule:
 
 def campaign(env, config, output, clock=time.monotonic, sleep=time.sleep, *, group_stop=None):
     pools, devices = config.resolve(env.manifest, env.versions)
-    expected = plan(env.context, env.versions, "stp-selftest-" + env.manifest["project"])
+    check(config.timing, "missing_timing")
+    expected = plan(env.context, env.versions, "stp-selftest-" + env.manifest["project"], config.timing)
     env.admit()
     plan_id = Client(env.exchange).plan(expected, config.plan_id)
     stop = Event()
-    index = dict(config=config.model_dump(), manifest=env.manifest, versions=env.versions,
+    index = dict(config=config.model_dump(), config_sha256=config.fingerprint(),
+                 manifest=env.manifest, versions=env.versions,
                  images=env.images, plan_id=plan_id, rounds=[], scheduled=0, sent=0,
                  missed={"late": 0, "busy": 0, "stopped": 0, "unconfirmed": 0}, complete=False)
     save(output / "index.json", index)
