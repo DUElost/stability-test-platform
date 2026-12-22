@@ -81,19 +81,60 @@ class _InlineDrainGate:
     的完整排空结束后才返回，保持「返回时父 Run 计数/终态已收敛」的测试契约。
     """
 
-    __slots__ = ("running", "started_epoch", "finished_epoch", "waiters", "current_fut")
+    __slots__ = ("running", "started_epoch", "finished_epoch", "waiters", "current_task")
 
     def __init__(self) -> None:
         self.running = False
         self.started_epoch = 0
         self.finished_epoch = 0
         self.waiters = 0
-        self.current_fut: Optional[asyncio.Future[None]] = None
+        self.current_task: Optional[asyncio.Task[None]] = None
 
 
 _INLINE_DRAIN_GATES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[int, _InlineDrainGate]
 ] = weakref.WeakKeyDictionary()
+
+
+def _start_inline_drain_task(
+    loop: asyncio.AbstractEventLoop,
+    gates: dict[int, _InlineDrainGate],
+    plan_run_id: int,
+    gate: _InlineDrainGate,
+    drain_fn,
+) -> asyncio.Task[None]:
+    """启动独立于调用者取消生命周期的单飞排空 Task（#4610）。
+
+    底层 `asyncio.to_thread` 的同步线程不可被协程 cancel 中断；将其放进独立 Task 并
+    由调用方经 `asyncio.shield` 等待，确保单个调用方被取消时：
+    - `gate.running` / `gate.finished_epoch` 仅在同步线程真正结束后才更新（保单飞与线性化）；
+    - 全部调用方都被取消后，后台线程收尾时仍自动从 `gates` 回收（零泄漏）。
+    """
+    gate.running = True
+    gate.started_epoch += 1
+    run_epoch = gate.started_epoch
+
+    async def _runner() -> None:
+        completed = False
+        try:
+            await asyncio.to_thread(drain_fn, plan_run_id)
+            completed = True
+        except Exception:
+            logger.exception(
+                "aggregate_inline_drain_failed_async plan_run=%s", plan_run_id,
+            )
+            completed = True
+        finally:
+            if completed:
+                gate.finished_epoch = run_epoch
+            gate.running = False
+            gate.current_task = None
+            if gate.waiters == 0 and gates.get(plan_run_id) is gate:
+                gates.pop(plan_run_id, None)
+
+    task = loop.create_task(_runner())
+    gate.current_task = task
+    return task
 
 
 async def _drain_plan_run_inline_coalesced(plan_run_id: int) -> None:
@@ -118,30 +159,15 @@ async def _drain_plan_run_inline_coalesced(plan_run_id: int) -> None:
     gate.waiters += 1
     try:
         while gate.finished_epoch < needed_epoch:
-            if gate.running and gate.current_fut is not None:
-                await asyncio.shield(gate.current_fut)
-                continue
-
-            gate.running = True
-            gate.started_epoch += 1
-            run_epoch = gate.started_epoch
-            fut: asyncio.Future[None] = loop.create_future()
-            gate.current_fut = fut
-            try:
-                await asyncio.to_thread(drain_plan_run_aggregation_sync, plan_run_id)
-            except Exception:
-                logger.exception(
-                    "aggregate_inline_drain_failed_async plan_run=%s", plan_run_id,
+            task = gate.current_task
+            if not gate.running or task is None:
+                task = _start_inline_drain_task(
+                    loop, gates, plan_run_id, gate, drain_plan_run_aggregation_sync,
                 )
-            finally:
-                gate.finished_epoch = run_epoch
-                gate.running = False
-                gate.current_fut = None
-                if not fut.done():
-                    fut.set_result(None)
+            await asyncio.shield(task)
     finally:
         gate.waiters -= 1
-        if gate.waiters == 0 and not gate.running:
+        if gate.waiters == 0 and not gate.running and gates.get(plan_run_id) is gate:
             gates.pop(plan_run_id, None)
 
 
