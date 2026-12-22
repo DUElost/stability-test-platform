@@ -7,10 +7,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileServerOverview } from '@/utils/api/types';
 import FileServerPage from './FileServerPage';
 
-const mocks = vi.hoisted(() => ({ fileServer: vi.fn() }));
+const mocks = vi.hoisted(() => ({ fileServer: vi.fn(), systemHealth: vi.fn() }));
 
 vi.mock('@/utils/api', () => ({
   api: { stats: { fileServer: mocks.fileServer } },
+}));
+
+vi.mock('@/utils/api/v2Client', () => ({
+  v2Api: {
+    monitoring: {
+      systemHealth: mocks.systemHealth,
+    },
+  },
 }));
 
 vi.mock('recharts', () => ({
@@ -175,6 +183,14 @@ function renderPage() {
 describe('FileServerPage', () => {
   beforeEach(() => {
     mocks.fileServer.mockReset();
+    mocks.systemHealth.mockReset();
+    mocks.systemHealth.mockResolvedValue({
+      v2_enabled: false,
+      sanitized: true,
+      infrastructure: {},
+      components: {},
+      delivery_exports: { in_flight: 0, pending: 0, running: 0, stale: 0 },
+    });
   });
 
   it('renders capacity, NFS health, and Agent mount compliance', async () => {
@@ -453,5 +469,53 @@ describe('FileServerPage', () => {
     expect(ssTrendBtn).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText(/192\.0\.2\.154 · \/mnt\/stp-log/)).toBeInTheDocument();
     expect(screen.getByText('（CPU/内存未接采集器）')).toBeInTheDocument();
+  });
+
+  it('mounts the independent V2 health card in the control-plane panel slot when v2_enabled=true', async () => {
+    mocks.fileServer.mockResolvedValueOnce(overview);
+    mocks.systemHealth.mockResolvedValueOnce({
+      v2_enabled: true,
+      sanitized: false,
+      infrastructure: {
+        nats_enabled: true,
+        nats_ready: true,
+        object_store_enabled: true,
+        object_store_ready: true,
+        nats: { connected: true, jetstream_ready: true, url: 'nats://control-plane.example:4222' },
+        object_store: {
+          endpoint: 'https://object-store.example',
+          buckets: ['stp-evidence'],
+          missing_buckets: [],
+        },
+      },
+      components: {
+        nats: { enabled: true, running: true, detail: {} },
+        object_store: { enabled: true, running: true, detail: {} },
+        log_funnel_consumer: { enabled: true, running: true, detail: {} },
+        device_presence_watcher: { enabled: true, running: true, detail: {} },
+        event_hub: { enabled: true, running: true, detail: {} },
+        job_progress_bridge: { enabled: true, running: true, detail: {} },
+      },
+      delivery_exports: { in_flight: 2, pending: 1, running: 1, stale: 0 },
+    });
+
+    renderPage();
+
+    expect(await screen.findByText('916 GiB')).toBeInTheDocument();
+    const card = await screen.findByTestId('v2-system-health-card');
+    expect(card.closest('#panel-control-plane')).not.toBeNull();
+    expect(card).toHaveTextContent('V2LogFunnelConsumer');
+    expect(card).toHaveTextContent('DevicePresenceWatcher');
+    expect(card).toHaveTextContent('JobProgressBridge');
+    expect(screen.getByTestId('v2-system-health-exports-in-flight')).toHaveTextContent('在途 2');
+  });
+
+  it('keeps the V1 control-plane panel unchanged when v2_enabled=false', async () => {
+    mocks.fileServer.mockResolvedValueOnce(overview);
+    renderPage();
+
+    expect(await screen.findByText('916 GiB')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.systemHealth).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-system-health-card')).not.toBeInTheDocument();
   });
 });
