@@ -16,7 +16,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { API_BASE_URL } from '@/config';
 import { refreshAccessToken } from '@/utils/auth';
-import { deviceKeys, planRunKeys } from '@/utils/api/queryKeys';
+import { deviceKeys, planRunKeys, v2Keys } from '@/utils/api/queryKeys';
 import { SOCKET_MESSAGE_TYPES } from '@/utils/socketEvents';
 import type { ConnectionStatus } from './useSocketIO';
 
@@ -154,6 +154,33 @@ function parsePositiveInt(value: unknown): number | null {
  *
  * 返回 true 表示命中已知增量事件并完成缓存更新；冷缓存或未知结构静默跳过不抛错。
  */
+
+function planRunIdFromMessage(message: RealtimeV2Message<unknown>): number | null {
+  return message.room?.startsWith('plan_run:')
+    ? parsePositiveInt(message.room.slice('plan_run:'.length))
+    : null;
+}
+
+function patchV2LiveStateJob(
+  queryClient: QueryClient,
+  planRunId: number,
+  jobId: number,
+  updater: (job: Record<string, unknown>) => Record<string, unknown>,
+): void {
+  queryClient.setQueryData(v2Keys.planRunLiveState(planRunId), (prev: unknown) => {
+    if (!isPlainRecord(prev) || !Array.isArray(prev.jobs)) return prev;
+    let changed = false;
+    const jobs = prev.jobs.map((item) => {
+      if (!isPlainRecord(item)) return item;
+      const itemJobId = parsePositiveInt(item.job_id ?? item.id);
+      if (itemJobId !== jobId) return item;
+      changed = true;
+      return updater(item);
+    });
+    return changed ? { ...prev, jobs } : prev;
+  });
+}
+
 export function applyRealtimeDeltaPatch(
   queryClient: QueryClient,
   message: RealtimeV2Message<unknown>,
@@ -243,6 +270,216 @@ export function applyRealtimeDeltaPatch(
           ),
         );
       }
+      return true;
+    }
+
+    // ── V2 房间 10 种 v2.* JSON 事件（I1，#4576 / #4573）──────────────────
+    case 'v2.job.launch_receipt': {
+      const runId =
+        parsePositiveInt(payload.plan_run_id ?? payload.run_id) ?? planRunIdFromMessage(message);
+      const jobId = parsePositiveInt(payload.job_id ?? payload.id);
+      if (runId !== null && jobId !== null) {
+        patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
+          const existingReceipt = isPlainRecord(job.launch_receipt) ? job.launch_receipt : {};
+          return {
+            ...job,
+            status: job.status === 'PENDING' || job.status === undefined ? 'RUNNING' : job.status,
+            execution_epoch: payload.execution_epoch ?? job.execution_epoch,
+            launch_receipt: {
+              ...existingReceipt,
+              present: true,
+              verified: Boolean(payload.verified),
+              specialty_key: payload.specialty_key ?? existingReceipt.specialty_key ?? null,
+              active_pid: payload.active_pid ?? existingReceipt.active_pid ?? null,
+            },
+          };
+        });
+      }
+      return true;
+    }
+
+    case 'v2.job.stage_progress': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      const jobId = parsePositiveInt(payload.job_id);
+      if (runId !== null && jobId !== null) {
+        const stage = typeof payload.stage === 'string' ? payload.stage : '';
+        const stepId = typeof payload.step_id === 'string' ? payload.step_id : '';
+        const status =
+          typeof payload.outcome === 'string' && payload.outcome ? payload.outcome : 'RUNNING';
+        const progressEntry: Record<string, unknown> = {
+          ...payload,
+          stage,
+          step_id: stepId,
+          status,
+          observed: true,
+        };
+        patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
+          const existing = Array.isArray(job.six_stage_progress) ? job.six_stage_progress : [];
+          let matched = false;
+          const nextProgress = existing.map((row) => {
+            if (!isPlainRecord(row)) return row;
+            if (row.stage === stage && String(row.step_id ?? '') === stepId) {
+              matched = true;
+              return { ...row, ...progressEntry };
+            }
+            return row;
+          });
+          if (!matched) nextProgress.push(progressEntry);
+          return {
+            ...job,
+            execution_epoch: payload.execution_epoch ?? job.execution_epoch,
+            lease_fencing_token: payload.lease_fencing_token ?? job.lease_fencing_token,
+            current_stage: progressEntry,
+            six_stage_progress: nextProgress,
+          };
+        });
+        queryClient.setQueryData(v2Keys.planRunLiveState(runId), (prev: unknown) => {
+          if (!isPlainRecord(prev) || !isPlainRecord(prev.stages)) return prev;
+          return { ...prev, stages: { ...prev.stages, [stage]: status } };
+        });
+      }
+      return true;
+    }
+
+    case 'v2.collector.health_alert': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      const jobId = parsePositiveInt(payload.job_id);
+      if (runId !== null && jobId !== null) {
+        const status = typeof payload.status === 'string' ? payload.status : 'ERROR';
+        patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
+          const prevHealth = isPlainRecord(job.collector_health) ? job.collector_health : {};
+          return {
+            ...job,
+            execution_epoch: payload.execution_epoch ?? job.execution_epoch,
+            collector_health: {
+              ...prevHealth,
+              status,
+              alert_active: true,
+              blind: status !== 'OK' && status !== 'UNSPECIFIED',
+              detail: payload.detail ?? prevHealth.detail ?? null,
+            },
+          };
+        });
+        queryClient.invalidateQueries({ queryKey: v2Keys.planRunLogMonitor(runId) });
+      }
+      return true;
+    }
+
+    case 'v2.log.occurrence': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      if (runId !== null) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.planRunLogMonitor(runId) });
+      }
+      return true;
+    }
+
+    case 'v2.log.representative_verified': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      if (runId !== null) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.planRunLogMonitor(runId) });
+      }
+      return true;
+    }
+
+    case 'v2.job.completed': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      const jobId = parsePositiveInt(payload.job_id);
+      if (runId !== null && jobId !== null) {
+        patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
+          const prevStream = isPlainRecord(job.stream_state) ? job.stream_state : {};
+          return {
+            ...job,
+            status: typeof payload.terminal_status === 'string' ? payload.terminal_status : job.status,
+            stream_state: {
+              ...prevStream,
+              terminal_status:
+                payload.terminal_status ?? prevStream.terminal_status ?? null,
+              lease_disposition:
+                payload.lease_disposition ?? prevStream.lease_disposition ?? null,
+              log_stream_final_seq:
+                payload.log_stream_final_seq ?? prevStream.log_stream_final_seq ?? null,
+              log_occurrence_count:
+                payload.log_occurrence_count ?? prevStream.log_occurrence_count ?? null,
+              log_stream_complete:
+                payload.log_stream_complete ?? prevStream.log_stream_complete ?? null,
+            },
+          };
+        });
+        queryClient.invalidateQueries({ queryKey: v2Keys.planRunLogMonitor(runId) });
+      }
+      return true;
+    }
+
+    case 'v2.delivery.package_frozen': {
+      const rootRunId = parsePositiveInt(payload.root_plan_run_id);
+      const packageId = typeof payload.package_id === 'string' ? payload.package_id : null;
+      if (rootRunId !== null) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjection(rootRunId) });
+      }
+      if (packageId) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.freezePackage(packageId) });
+      }
+      queryClient.invalidateQueries({ queryKey: v2Keys.freezePackagesAll() });
+      return true;
+    }
+
+    case 'v2.delivery.export_status': {
+      const exportId = typeof payload.export_id === 'string' ? payload.export_id : null;
+      const packageId = typeof payload.package_id === 'string' ? payload.package_id : null;
+      const rootRunId = parsePositiveInt(payload.root_plan_run_id);
+      if (exportId) {
+        queryClient.setQueryData(v2Keys.deliveryExport(exportId), (prev: unknown) =>
+          isPlainRecord(prev) ? { ...prev, ...payload } : prev,
+        );
+        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryExport(exportId) });
+      }
+      if (packageId) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryExports(packageId) });
+        queryClient.invalidateQueries({ queryKey: v2Keys.freezePackage(packageId) });
+      }
+      queryClient.invalidateQueries({ queryKey: v2Keys.freezePackagesAll() });
+      if (rootRunId !== null) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjection(rootRunId) });
+      }
+      return true;
+    }
+
+    case 'v2.host.telemetry_edge': {
+      const hostId = typeof payload.host_id === 'string' ? payload.host_id : null;
+      queryClient.setQueriesData({ queryKey: v2Keys.fleetLiveTelemetryAll() }, (existing) => {
+        if (!isPlainRecord(existing) || !Array.isArray(existing.hosts) || !hostId) {
+          return existing;
+        }
+        let changed = false;
+        const hosts = existing.hosts.map((row) => {
+          if (!isPlainRecord(row) || row.host_id !== hostId) return row;
+          changed = true;
+          return {
+            ...row,
+            present: true,
+            ...(typeof payload.status === 'string' ? { status: payload.status } : {}),
+            ...(typeof payload.agent_instance_id === 'string'
+              ? { agent_instance_id: payload.agent_instance_id }
+              : {}),
+            ...(typeof payload.observed_at_unix_ms === 'number'
+              ? { observed_at_unix_ms: payload.observed_at_unix_ms }
+              : {}),
+          };
+        });
+        return changed ? { ...existing, hosts } : existing;
+      });
+      queryClient.invalidateQueries({ queryKey: v2Keys.fleetLiveTelemetryAll() });
+      return true;
+    }
+
+    case 'v2.device.offline_edge': {
+      const serial = typeof payload.serial === 'string' ? payload.serial : null;
+      if (serial) {
+        queryClient.setQueriesData({ queryKey: v2Keys.fleetLiveTelemetryAll() }, (existing) =>
+          patchCollectionItem(existing, (row) => row.serial === serial, { adb_state: 'offline' }),
+        );
+      }
+      queryClient.invalidateQueries({ queryKey: v2Keys.fleetLiveTelemetryAll() });
       return true;
     }
 

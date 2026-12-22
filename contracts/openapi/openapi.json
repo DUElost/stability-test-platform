@@ -4024,6 +4024,32 @@
         "title": "ApiResponse[UsbnetGrantRenewOut]",
         "type": "object"
       },
+      "ApiResponse_V2AbortPlanRunOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/V2AbortPlanRunOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[V2AbortPlanRunOut]",
+        "type": "object"
+      },
       "ApiResponse_V2HeartbeatOut_": {
         "properties": {
           "data": {
@@ -26416,6 +26442,236 @@
         "title": "UserUpdate",
         "type": "object"
       },
+      "V2AbortCommandResultOut": {
+        "description": "单作业 AbortCommand 下发回执（失败时带明确错误，绝不静默伪称已发送）。",
+        "properties": {
+          "command_id": {
+            "default": "",
+            "title": "Command Id",
+            "type": "string"
+          },
+          "device_serial": {
+            "default": "",
+            "title": "Device Serial",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "execution_epoch": {
+            "default": 0,
+            "title": "Execution Epoch",
+            "type": "integer"
+          },
+          "host_id": {
+            "default": "",
+            "title": "Host Id",
+            "type": "string"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "lease_fencing_token": {
+            "default": 0,
+            "title": "Lease Fencing Token",
+            "type": "integer"
+          },
+          "published": {
+            "default": false,
+            "title": "Published",
+            "type": "boolean"
+          },
+          "subject": {
+            "default": "",
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "V2AbortCommandResultOut",
+        "type": "object"
+      },
+      "V2AbortPlanRunOut": {
+        "description": "``POST /api/v2/plan-runs/{plan_run_id}/abort`` 响应。",
+        "properties": {
+          "abort_requested_jobs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Abort Requested Jobs",
+            "type": "array"
+          },
+          "aborted_jobs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Aborted Jobs",
+            "type": "array"
+          },
+          "command_results": {
+            "items": {
+              "$ref": "#/components/schemas/V2AbortCommandResultOut"
+            },
+            "title": "Command Results",
+            "type": "array"
+          },
+          "commands_failed": {
+            "default": 0,
+            "title": "Commands Failed",
+            "type": "integer"
+          },
+          "commands_published": {
+            "default": 0,
+            "title": "Commands Published",
+            "type": "integer"
+          },
+          "delivery_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Error"
+          },
+          "delivery_status": {
+            "default": "not_required",
+            "title": "Delivery Status",
+            "type": "string"
+          },
+          "disarm_timeout_seconds": {
+            "default": 30,
+            "title": "Disarm Timeout Seconds",
+            "type": "integer"
+          },
+          "execution_engine": {
+            "default": "v2",
+            "title": "Execution Engine",
+            "type": "string"
+          },
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "skip_disarm": {
+            "default": false,
+            "title": "Skip Disarm",
+            "type": "boolean"
+          },
+          "skipped_jobs": {
+            "items": {
+              "$ref": "#/components/schemas/V2AbortSkippedJobOut"
+            },
+            "title": "Skipped Jobs",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_run_id",
+          "status"
+        ],
+        "title": "V2AbortPlanRunOut",
+        "type": "object"
+      },
+      "V2AbortRequest": {
+        "description": "``POST /api/v2/plan-runs/{plan_run_id}/abort`` 请求体（强校验）。",
+        "properties": {
+          "disarm_timeout_seconds": {
+            "default": 30,
+            "maximum": 30.0,
+            "minimum": 5.0,
+            "title": "Disarm Timeout Seconds",
+            "type": "integer"
+          },
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "skip_disarm": {
+            "default": false,
+            "title": "Skip Disarm",
+            "type": "boolean"
+          }
+        },
+        "title": "V2AbortRequest",
+        "type": "object"
+      },
+      "V2AbortSkippedJobOut": {
+        "description": "未下发中止指令的作业及原因（已终态 / 无活跃租约 / 零围栏代次）。",
+        "properties": {
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "reason"
+        ],
+        "title": "V2AbortSkippedJobOut",
+        "type": "object"
+      },
       "V2HeartbeatOut": {
         "properties": {
           "capabilities_updated": {
@@ -46247,6 +46503,63 @@
         "summary": "Get V2 Fleet Live Telemetry",
         "tags": [
           "monitoring-v2"
+        ]
+      }
+    },
+    "/api/v2/plan-runs/{plan_run_id}/abort": {
+      "post": {
+        "description": "分级 force 中止 V2 PlanRun：PENDING 双子态分流 + 提交后 AbortCommand 发布。",
+        "operationId": "post_abort_plan_run_v2_api_v2_plan_runs__plan_run_id__abort_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V2AbortRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_V2AbortPlanRunOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Abort Plan Run V2",
+        "tags": [
+          "abort-v2"
         ]
       }
     },

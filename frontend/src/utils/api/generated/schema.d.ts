@@ -5692,6 +5692,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/plan-runs/{plan_run_id}/abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Abort Plan Run V2
+         * @description 分级 force 中止 V2 PlanRun：PENDING 双子态分流 + 提交后 AbortCommand 发布。
+         */
+        post: operations["post_abort_plan_run_v2_api_v2_plan_runs__plan_run_id__abort_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/plan-runs/{plan_run_id}/live-state": {
         parameters: {
             query?: never;
@@ -7250,6 +7270,11 @@ export interface components {
         /** ApiResponse[UsbnetGrantRenewOut] */
         ApiResponse_UsbnetGrantRenewOut_: {
             data?: components["schemas"]["UsbnetGrantRenewOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[V2AbortPlanRunOut] */
+        ApiResponse_V2AbortPlanRunOut_: {
+            data?: components["schemas"]["V2AbortPlanRunOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[V2HeartbeatOut] */
@@ -16353,6 +16378,143 @@ export interface components {
             role?: string | null;
             /** Username */
             username?: string | null;
+        };
+        /**
+         * V2AbortCommandResultOut
+         * @description 单作业 AbortCommand 下发回执（失败时带明确错误，绝不静默伪称已发送）。
+         */
+        V2AbortCommandResultOut: {
+            /**
+             * Command Id
+             * @default
+             */
+            command_id: string;
+            /**
+             * Device Serial
+             * @default
+             */
+            device_serial: string;
+            /** Error */
+            error?: string | null;
+            /**
+             * Execution Epoch
+             * @default 0
+             */
+            execution_epoch: number;
+            /**
+             * Host Id
+             * @default
+             */
+            host_id: string;
+            /** Job Id */
+            job_id: number;
+            /**
+             * Lease Fencing Token
+             * @default 0
+             */
+            lease_fencing_token: number;
+            /**
+             * Published
+             * @default false
+             */
+            published: boolean;
+            /**
+             * Subject
+             * @default
+             */
+            subject: string;
+        };
+        /**
+         * V2AbortPlanRunOut
+         * @description ``POST /api/v2/plan-runs/{plan_run_id}/abort`` 响应。
+         */
+        V2AbortPlanRunOut: {
+            /** Abort Requested Jobs */
+            abort_requested_jobs?: number[];
+            /** Aborted Jobs */
+            aborted_jobs?: number[];
+            /** Command Results */
+            command_results?: components["schemas"]["V2AbortCommandResultOut"][];
+            /**
+             * Commands Failed
+             * @default 0
+             */
+            commands_failed: number;
+            /**
+             * Commands Published
+             * @default 0
+             */
+            commands_published: number;
+            /** Delivery Error */
+            delivery_error?: string | null;
+            /**
+             * Delivery Status
+             * @default not_required
+             */
+            delivery_status: string;
+            /**
+             * Disarm Timeout Seconds
+             * @default 30
+             */
+            disarm_timeout_seconds: number;
+            /**
+             * Execution Engine
+             * @default v2
+             */
+            execution_engine: string;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Skip Disarm
+             * @default false
+             */
+            skip_disarm: boolean;
+            /** Skipped Jobs */
+            skipped_jobs?: components["schemas"]["V2AbortSkippedJobOut"][];
+            /** Status */
+            status: string;
+        };
+        /**
+         * V2AbortRequest
+         * @description ``POST /api/v2/plan-runs/{plan_run_id}/abort`` 请求体（强校验）。
+         */
+        V2AbortRequest: {
+            /**
+             * Disarm Timeout Seconds
+             * @default 30
+             */
+            disarm_timeout_seconds: number;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Skip Disarm
+             * @default false
+             */
+            skip_disarm: boolean;
+        };
+        /**
+         * V2AbortSkippedJobOut
+         * @description 未下发中止指令的作业及原因（已终态 / 无活跃租约 / 零围栏代次）。
+         */
+        V2AbortSkippedJobOut: {
+            /** Host Id */
+            host_id?: string | null;
+            /** Job Id */
+            job_id: number;
+            /** Reason */
+            reason: string;
         };
         /** V2HeartbeatOut */
         V2HeartbeatOut: {
@@ -26848,6 +27010,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_FleetLiveTelemetryOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_abort_plan_run_v2_api_v2_plan_runs__plan_run_id__abort_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["V2AbortRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_V2AbortPlanRunOut_"];
                 };
             };
             /** @description Validation Error */
