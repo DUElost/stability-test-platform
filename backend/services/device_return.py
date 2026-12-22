@@ -689,31 +689,37 @@ def _acquire_debt_lease_sync(
     *,
     now: datetime,
 ) -> DeviceLease | None:
-    """Acquire a debt lease when the device has no ACTIVE lease (init / unretire)."""
+    """Acquire a debt lease when the device has no ACTIVE lease (init / unretire).
+
+    Caller must already hold the Device row lock (`FOR UPDATE`). Checks for an
+    existing ACTIVE lease *before* bumping ``device.lease_generation`` and wraps
+    bump + insert in a savepoint so conflicts never advance generation (#4610).
+    """
     if device.retired_at is not None or not device.host_id:
         return None
-    new_gen = _bump_generation_sync(db, device)
     existing = _active_lease_sync(db, device.id)
     if existing is not None:
         return None
-    lease = DeviceLease(
-        device_id=device.id,
-        job_id=None,
-        host_id=device.host_id,
-        lease_type=LeaseType.MAINTENANCE.value,
-        status=LeaseStatus.ACTIVE.value,
-        fencing_token=f"{device.id}:{new_gen}",
-        lease_generation=new_gen,
-        agent_instance_id=DEBT_LEASE_AGENT_INSTANCE_ID,
-        reason=DEBT_LEASE_REASON,
-        holder=DEBT_LEASE_HOLDER,
-        acquired_at=now,
-        renewed_at=now,
-        expires_at=_DEBT_LEASE_EXPIRES_AT,
-    )
-    db.add(lease)
     try:
-        db.flush()
+        with db.begin_nested():
+            new_gen = _bump_generation_sync(db, device)
+            lease = DeviceLease(
+                device_id=device.id,
+                job_id=None,
+                host_id=device.host_id,
+                lease_type=LeaseType.MAINTENANCE.value,
+                status=LeaseStatus.ACTIVE.value,
+                fencing_token=f"{device.id}:{new_gen}",
+                lease_generation=new_gen,
+                agent_instance_id=DEBT_LEASE_AGENT_INSTANCE_ID,
+                reason=DEBT_LEASE_REASON,
+                holder=DEBT_LEASE_HOLDER,
+                acquired_at=now,
+                renewed_at=now,
+                expires_at=_DEBT_LEASE_EXPIRES_AT,
+            )
+            db.add(lease)
+            db.flush()
     except IntegrityError:
         return None
     return lease
@@ -1005,28 +1011,29 @@ async def _acquire_debt_lease_async(
 ) -> DeviceLease | None:
     if device.retired_at is not None or not device.host_id:
         return None
-    new_gen = await _bump_generation_async(db, device)
     existing = await _active_lease_async(db, device.id)
     if existing is not None:
         return None
-    lease = DeviceLease(
-        device_id=device.id,
-        job_id=None,
-        host_id=device.host_id,
-        lease_type=LeaseType.MAINTENANCE.value,
-        status=LeaseStatus.ACTIVE.value,
-        fencing_token=f"{device.id}:{new_gen}",
-        lease_generation=new_gen,
-        agent_instance_id=DEBT_LEASE_AGENT_INSTANCE_ID,
-        reason=DEBT_LEASE_REASON,
-        holder=DEBT_LEASE_HOLDER,
-        acquired_at=now,
-        renewed_at=now,
-        expires_at=_DEBT_LEASE_EXPIRES_AT,
-    )
-    db.add(lease)
     try:
-        await db.flush()
+        async with db.begin_nested():
+            new_gen = await _bump_generation_async(db, device)
+            lease = DeviceLease(
+                device_id=device.id,
+                job_id=None,
+                host_id=device.host_id,
+                lease_type=LeaseType.MAINTENANCE.value,
+                status=LeaseStatus.ACTIVE.value,
+                fencing_token=f"{device.id}:{new_gen}",
+                lease_generation=new_gen,
+                agent_instance_id=DEBT_LEASE_AGENT_INSTANCE_ID,
+                reason=DEBT_LEASE_REASON,
+                holder=DEBT_LEASE_HOLDER,
+                acquired_at=now,
+                renewed_at=now,
+                expires_at=_DEBT_LEASE_EXPIRES_AT,
+            )
+            db.add(lease)
+            await db.flush()
     except IntegrityError:
         return None
     return lease
