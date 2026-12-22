@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from backend.agent.patrol_recovery import build_patrol_job_not_running_handler
+from backend.agent.patrol_recovery import PatrolStop, PatrolWorker, build_patrol_job_not_running_handler
 
 
 def _purge_toplevel_agent() -> None:
@@ -34,32 +34,30 @@ def _install_agent_source(tmp_path: Path) -> Path:
 
 class TestPatrolJobNotRunningRecovery:
     def test_triggers_recovery_once_per_job(self):
-        execute_actions = MagicMock()
         local_db = MagicMock()
-
+        local_db.has_terminal_fact.return_value = False
+        local_db.get_active_jobs.return_value = [
+            dict(job_id=jid, device_id=11, device_serial="dev", fencing_token="tok")
+            for jid in (42, 99)
+        ]
+        leases = MagicMock()
+        leases.get_fencing_token.return_value = "tok"
         handler = build_patrol_job_not_running_handler(
             api_url="http://test",
             host_id="host-1",
             agent_instance_id="inst-1",
             boot_id="boot-1",
             local_db=local_db,
-            execute_actions=execute_actions,
+            lease_renewer=leases,
         )
-
-        with patch("backend.agent.recovery_executor.run_recovery_sync_if_needed") as mock_sync:
-            handler(42)
-            handler(42)
-            handler(99)
-
-        assert mock_sync.call_count == 2
-        mock_sync.assert_any_call(
-            local_db=local_db,
-            api_url="http://test",
-            host_id="host-1",
-            agent_instance_id="inst-1",
-            boot_id="boot-1",
-            execute_actions=execute_actions,
-        )
+        retry = MagicMock()
+        with patch("backend.agent.api_client.sync_recovery", return_value=None) as sync:
+            for jid in (42, 42, 99):
+                worker = PatrolWorker(jid, 11, "dev", "tok", lambda: None)
+                assert handler(worker, retry) is PatrolStop.FENCED
+        assert [c.kwargs["active_jobs"][0]["job_id"] for c in sync.call_args_list] == [42, 99]
+        assert all(len(c.kwargs["active_jobs"]) == 1 for c in sync.call_args_list)
+        retry.assert_not_called()
 
     def test_pipeline_runner_wires_callback_to_uploader(self):
         from backend.agent.pipeline_runner import execute_pipeline_run
@@ -123,8 +121,8 @@ class TestPatrolJobNotRunningRecovery:
 
         captured = MagicMock()
         root = _install_agent_source(tmp_path)
-        (root / "agent" / "recovery_executor.py").write_text(
-            "def run_recovery_sync_if_needed(**kwargs):\n"
+        (root / "agent" / "api_client.py").write_text(
+            "def sync_recovery(**kwargs):\n"
             "    return None\n",
             encoding="utf-8",
         )
@@ -133,19 +131,26 @@ class TestPatrolJobNotRunningRecovery:
             try:
                 _purge_toplevel_agent()
                 mod = importlib.import_module("agent.patrol_recovery")
-                reco_mod = importlib.import_module("agent.recovery_executor")
+                reco_mod = importlib.import_module("agent.api_client")
+                db = MagicMock()
+                db.has_terminal_fact.return_value = False
+                db.get_active_jobs.return_value = [
+                    dict(job_id=7, device_id=11, device_serial="dev", fencing_token="tok")
+                ]
+                lease = MagicMock()
+                lease.get_fencing_token.return_value = "tok"
                 handler = mod.build_patrol_job_not_running_handler(
                     api_url="http://prod",
                     host_id="h",
                     agent_instance_id="a",
                     boot_id="b",
-                    local_db=MagicMock(),
-                    execute_actions=MagicMock(),
+                    local_db=db,
+                    lease_renewer=lease,
                 )
-                with patch.object(reco_mod, "run_recovery_sync_if_needed", captured):
-                    handler(7)
+                with patch.object(reco_mod, "sync_recovery", captured):
+                    handler(mod.PatrolWorker(7, 11, "dev", "tok", lambda: None), MagicMock())
             finally:
                 _purge_toplevel_agent()
 
         assert captured.call_count == 1
-        assert captured.call_args.kwargs["host_id"] == "h"
+        assert captured.call_args.args[1] == "h"
