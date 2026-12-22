@@ -89,14 +89,18 @@ def payload(tmp_path):
             for p in (scenario.TEMPLATE, "tool_manifest.json")
         },
     )
+    timing = scenario.Timing(profile="normal", patrol_interval_s=60, wait_s=2, confirm_timeout_s=5)
     with pytest.raises(scenario.Mismatch, match="package_set"):
         scenario.plan(
-            tmp_path, dict(versions, packages={k: packages[k] for k in scenario.STEPS}), "u4"
+            tmp_path,
+            dict(versions, packages={k: packages[k] for k in scenario.STEPS}),
+            "u4",
+            timing,
         )
-    result = scenario.plan(tmp_path, versions, "u4")
+    result = scenario.plan(tmp_path, versions, "u4", timing)
     next((tmp_path / "packages").glob("*/*.tar.gz")).write_bytes(b"bad")
     with pytest.raises(scenario.Mismatch, match="package"):
-        scenario.plan(tmp_path, versions, "u4")
+        scenario.plan(tmp_path, versions, "u4", timing)
     return result
 
 
@@ -138,7 +142,10 @@ else:
 
 def preview(payload):
     life = dict(
-        init=[], patrol={"steps": [], "interval_seconds": 1}, teardown=[], timeout_seconds=1200
+        init=[],
+        patrol={"steps": [], "interval_seconds": payload["patrol_interval_seconds"]},
+        teardown=[],
+        timeout_seconds=1200,
     )
     for step in payload["steps"]:
         group = life[step["stage"]]
@@ -162,9 +169,26 @@ def preview(payload):
     )
 
 
-@pytest.mark.parametrize("issue", ["setup", "patrol", "ids", "warning", "chain", "retry", "none"])
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "setup",
+        "patrol",
+        "ids",
+        "warning",
+        "chain",
+        "retry",
+        "plan",
+        "wait",
+        "confirm",
+        "period",
+        "none",
+    ],
+)
 def test_preview_gates_before_dispatch(payload, issue):
-    saved = dict(payload, id=7, steps=[dict(s, enabled=True) for s in payload["steps"]])
+    saved = dict(
+        payload, id=7, steps=[dict(copy.deepcopy(s), enabled=True) for s in payload["steps"]]
+    )
     raw = preview(payload)
     if issue == "setup":
         raw["lifecycle"]["init"][-1]["params"]["test_times"] = 100
@@ -178,6 +202,14 @@ def test_preview_gates_before_dispatch(payload, issue):
         saved["next_plan_id"] = 8
     elif issue == "retry":
         raw["lifecycle"]["init"][0]["retry"] = 0
+    elif issue == "plan":
+        saved["patrol_interval_seconds"] = 1
+    elif issue == "wait":
+        saved["steps"][4]["params"]["wait_seconds"] = 1
+    elif issue == "confirm":
+        raw["lifecycle"]["patrol"]["steps"][0]["params"]["reboot_confirm_timeout_seconds"] = 30
+    elif issue == "period":
+        raw["lifecycle"]["patrol"]["interval_seconds"] = 1
     sent = []
 
     def exchange(path, body, token):
@@ -193,8 +225,14 @@ def test_preview_gates_before_dispatch(payload, issue):
 
     api = client.Client(exchange)
     if issue == "none":
+        assert api.plan(payload, 7) == 7
         api.dispatch(7, api.preview(7, payload, [42]))
         assert sent == [dict(device_ids=[42], confirmation_fingerprint="fp")]
+        assert api.timing["plan"] == api.timing["preview"]
+        assert api.timing["plan"]["patrol_interval_s"] == 60
+        for stage in ("setup", "patrol"):
+            assert api.timing["plan"][stage]["wait_seconds"] == 2
+            assert api.timing["plan"][stage]["reboot_confirm_timeout_seconds"] == 5
     else:
         with pytest.raises(scenario.Mismatch):
             api.preview(7, payload, [42])
@@ -524,9 +562,37 @@ class Clock:
         self.now += duration
 
 
+def timed_sample(profile="diagnostic", rounds=1):
+    _, manifest, data = sample()
+    diagnostic = profile == "diagnostic"
+    period, wait = (1, 1) if diagnostic else (60, 2)
+    cfg = config(
+        rounds=rounds,
+        interval_s=10 if diagnostic else 300,
+        settle_s=60 if diagnostic else 360,
+        max_stall_s=45 if diagnostic else 150,
+        timing=dict(profile=profile, patrol_interval_s=period, wait_s=wait, confirm_timeout_s=5),
+    )
+    params = dict(test_times=3, wait_seconds=wait, reboot_confirm_timeout_seconds=5)
+    clocks = dict(
+        patrol_interval_s=period,
+        plan_timeout_s=1200,
+        setup=dict(params, boot_timeout_seconds=300),
+        patrol=dict(params, inline_wait_max_seconds=35),
+    )
+    data["preview"].update(patrol_interval_s=period)
+    data["agents"]["P1H01D01"].update(params)
+    data.update(
+        terminal_s=21,
+        returned_s=23,
+        timing=dict(plan=clocks, preview=copy.deepcopy(clocks), requested=cfg.model_dump()),
+    )
+    return cfg, manifest, data
+
+
 def test_busy_slot_skipped_while_previous_pool_runs(monkeypatch, tmp_path):
     clock = Clock()
-    _, manifest, data = sample()
+    cfg, manifest, data = timed_sample(rounds=2)
     env = SimpleNamespace(
         admit=lambda: None,
         context=None,
@@ -559,7 +625,7 @@ def test_busy_slot_skipped_while_previous_pool_runs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(campaign, "execute", work)
     monkeypatch.setattr(campaign, "ThreadPoolExecutor", Executor)
-    assert campaign.campaign(env, config(rounds=2), tmp_path, clock, clock.sleep) == 2
+    assert campaign.campaign(env, cfg, tmp_path, clock, clock.sleep) == 2
     result = report.summarize(tmp_path)
     assert result["scheduled"] == 2 and result["sent"] == result["missed"]["busy"] == 1
 

@@ -42,6 +42,8 @@ def main():
         raise ValueError("unsafe_path")
     if args.action in ("proof", "run"):
         config = Scenario.model_validate_json(args.config.read_bytes())
+        if config.timing is None:
+            raise Mismatch("missing_timing")
         root = args.lab.absolute()
         if output.is_relative_to(root) and output.parent != root / "evidence":
             raise ValueError("use_evidence_or_external_directory")
