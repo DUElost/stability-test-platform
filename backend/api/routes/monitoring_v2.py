@@ -1,7 +1,7 @@
 """V2-S4 U1 高频实时监控只读 API 路由（#4576 / #4572）。
 
 挂载前缀：/api/v2
-- 全部端点要求登录（get_current_active_user）；不新增 admin-only GET；
+- 全部端点要求登录（get_current_active_user_async）；不新增 admin-only GET；
 - 开关 ``STP_V2_*=0`` 时四读接口统一返回 HTTP 200 + ``v2_enabled: false``（严禁 503）；
 - ``system/health`` 在服务端按角色脱敏（非 admin 剔除 nats.url / endpoint / 原始错误）；
 - ``fleet/live-telemetry`` 强校验有界过滤参数（host_ids/serials ≤ 200，拒绝无过滤全桶扫描）。
@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.response import ApiResponse, ok
-from backend.api.routes.auth import User, get_current_active_user
+from backend.api.routes.auth import User, get_current_active_user_async
 from backend.api.schemas.monitoring_v2 import (
     FleetLiveTelemetryOut,
     PlanRunLiveStateOut,
@@ -64,7 +64,7 @@ def _split_filters(raw_values: Optional[list[str]]) -> list[str]:
 )
 async def get_v2_system_health(
     db: AsyncSession = Depends(get_async_db),
-    user: User = Depends(get_current_active_user),
+    user: User = Depends(get_current_active_user_async),
 ) -> ApiResponse[V2SystemHealthOut]:
     """聚合 V2 全消费器健康与导出计数；非 admin 服务端剔除 URL/endpoint/原始错误。"""
     if not is_monitoring_v2_enabled():
@@ -85,7 +85,7 @@ async def get_v2_system_health(
 async def get_v2_fleet_live_telemetry(
     host_ids: Optional[list[str]] = Query(default=None),
     serials: Optional[list[str]] = Query(default=None),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ) -> ApiResponse[FleetLiveTelemetryOut]:
     """有界读取机队实时 KV 遥测（强制显式过滤且单次 ≤ 200 选择器）。"""
     if not is_monitoring_v2_enabled():
@@ -112,7 +112,7 @@ async def get_v2_fleet_live_telemetry(
 async def get_v2_plan_run_live_state(
     plan_run_id: int,
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ) -> ApiResponse[PlanRunLiveStateOut]:
     """聚合 KV job_progress + v2_job_stream_state 的六阶段进度、LaunchReceipt 与盲态。"""
     if not is_monitoring_v2_enabled():
@@ -131,7 +131,7 @@ async def get_v2_plan_run_live_state(
 async def get_v2_plan_run_log_monitor(
     plan_run_id: int,
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ) -> ApiResponse[PlanRunLogMonitorOut]:
     """聚合主机盲态告警、实时去重 Count/DeviceCount、风险分级与代表证据直传状态。"""
     if not is_monitoring_v2_enabled():
