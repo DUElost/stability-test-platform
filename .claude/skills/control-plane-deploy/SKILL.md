@@ -121,7 +121,7 @@ curl -s http://127.0.0.1:8000/health      # health 路由（非 /api/v1/health�
 
 > 警告：本阶段改变生产状态。后端重启失败时，执行者不得继续换前端，必须先执行回滚命令并报告 Owner。
 >
-> 规范化脚本入口（建议）：执行者可以使用 `tools/ops/wizard_control_plane_cutover.sh --rev <rev> [--with-frontend] [--has-migrations]` 执行第 1–2 步与第 8 步（Owner 交互运行默认逐段确认；已获本次部署授权的 Agent 可以加 `--yes` 非交互调用，演练加 `--dry-run`）。涉及 `backend/agent/scripts/` 或 `tool_manifest.json` 变更时，执行者仍必须按第 3–7 步执行 scan 与 `--publish`。
+> 规范化脚本入口（建议）：执行者可以使用 `tools/ops/wizard_control_plane_cutover.sh --rev <rev> [--with-frontend] [--has-migrations]` 执行第 1–2 步与第 8 步（Owner 交互运行默认逐段确认；已获本次部署授权的 Agent 可以加 `--yes` 非交互调用，演练加 `--dry-run`）。如果本次同时包含 `backend/agent/scripts/` 或 `tool_manifest.json` 变更与前端变更，执行者必须先不带 `--with-frontend` 完成后端切换并按第 3–7 步执行 scan 与 `--publish`，再按第 8 步切换前端，不得在 scan 完成前提前带 `--with-frontend`。
 
 按顺序执行以下步骤：
 

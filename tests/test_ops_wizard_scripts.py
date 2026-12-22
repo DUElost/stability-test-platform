@@ -572,7 +572,203 @@ exec "{real_mv}" "$@"
     assert res.returncode == 1
     assert "自动将" in res.stderr and "复原为" in res.stderr
     assert "回滚命令参考" in res.stdout
-    # 线上 dist-prod 已自动恢复为旧版，不留缺失空窗
+    # 线上 dist-prod 已自动恢复为旧版，不留缺失空窗，也不留 dist-new-* 残留
     assert "OLD12345" in (repo / "frontend" / "dist-prod" / "index.html").read_text(encoding="utf-8")
+    assert list((repo / "frontend").glob("dist-new-*")) == []
+
+
+def test_cutover_preserves_new_backup_even_when_old_dist_prod_mtime_is_older_4598(tmp_path: Path):
+    """#4598 P1 回归：现网 dist-prod 的 mtime 早于已有 ≥2 个历史备份时，
+    1) nginx reload 失败时不得裁剪备份，回滚命令引用的刚生成备份必须仍在盘上；
+    2) 成功路径下按名称时间戳裁剪，必须保留本次刚生成的备份。
+    """
+    import re
+
+    # ── 子场景 A：nginx reload 失败，回滚命令引用的备份必须真实存在 ──
+    case_a = tmp_path / "case_fail"
+    case_a.mkdir()
+    releases, repo, fe_dist, _, _ = _setup_fixture(case_a)
+    fe_root = repo / "frontend"
+    dist_prod = fe_root / "dist-prod"
+    # 模拟回滚后再次发版：当前 dist-prod mtime 远早于两个历史备份
+    os.utime(dist_prod, (1700000000, 1700000000))
+    for name, ts_val in [
+        ("dist-prod.bak-20261220-100000", 1700001000),
+        ("dist-prod.bak-20261220-110000", 1700001100),
+    ]:
+        p = fe_root / name
+        p.mkdir()
+        os.utime(p, (ts_val, ts_val))
+
+    with _MockServer(health_status=200, frontend_html="") as srv:
+        res_fail = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-new",
+                "--releases-root",
+                str(releases),
+                "--repo-root",
+                str(repo),
+                "--frontend-dist",
+                str(fe_dist),
+                "--with-frontend",
+                "--health-url",
+                f"http://127.0.0.1:{srv.port}/health",
+                "--frontend-url",
+                f"http://127.0.0.1:{srv.port}/",
+                "--health-timeout",
+                "5",
+                "--service-restart-cmd",
+                "true",
+                "--service-active-cmd",
+                "true",
+                "--nginx-reload-cmd",
+                "false",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    assert res_fail.returncode == 1
+    m = re.search(r"mv -T '(dist-prod\.bak-[^']+)' dist-prod", res_fail.stdout)
+    assert m, f"未在输出中找到前端回滚命令：\n{res_fail.stdout}"
+    referenced_bak = m.group(1)
+    assert (fe_root / referenced_bak).is_dir(), (
+        f"回滚命令引用的备份已被误删：{referenced_bak}，盘上现存：{sorted(p.name for p in fe_root.glob('dist-prod.bak-*'))}"
+    )
+
+    # ── 子场景 B：成功路径下，按名称时间戳裁剪且强制保留刚生成备份 ──
+    case_b = tmp_path / "case_ok"
+    case_b.mkdir()
+    releases_b, repo_b, fe_dist_b, _, _ = _setup_fixture(case_b)
+    fe_root_b = repo_b / "frontend"
+    os.utime(fe_root_b / "dist-prod", (1700000000, 1700000000))
+    for name, ts_val in [
+        ("dist-prod.bak-20261220-100000", 1700001000),
+        ("dist-prod.bak-20261220-110000", 1700001100),
+    ]:
+        p = fe_root_b / name
+        p.mkdir()
+        os.utime(p, (ts_val, ts_val))
+
+    with _MockServer(
+        health_status=200,
+        frontend_html='<script src="/assets/index-NEW67890.js"></script>\n',
+    ) as srv:
+        res_ok = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-new",
+                "--releases-root",
+                str(releases_b),
+                "--repo-root",
+                str(repo_b),
+                "--frontend-dist",
+                str(fe_dist_b),
+                "--with-frontend",
+                "--health-url",
+                f"http://127.0.0.1:{srv.port}/health",
+                "--frontend-url",
+                f"http://127.0.0.1:{srv.port}/",
+                "--health-timeout",
+                "5",
+                "--service-restart-cmd",
+                "true",
+                "--service-active-cmd",
+                "true",
+                "--nginx-reload-cmd",
+                "true",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    assert res_ok.returncode == 0, res_ok.stderr
+    m_ok = re.search(r"mv -T '(dist-prod\.bak-[^']+)' dist-prod", res_ok.stdout)
+    assert m_ok, res_ok.stdout
+    new_bak = m_ok.group(1)
+    remaining = sorted(p.name for p in fe_root_b.glob("dist-prod.bak-*"))
+    assert len(remaining) == 2, f"期望保留 2 个备份，实际：{remaining}"
+    assert new_bak in remaining, f"本次刚生成的备份未被保留：{new_bak} not in {remaining}"
+    assert "dist-prod.bak-20261220-110000" in remaining
+
+
+def test_cutover_blocks_same_rev_noop_4598(tmp_path: Path):
+    """#4598 P2：目标 --rev 与当前 current 指向相同时，无论 dry-run 还是 --yes 均拒绝。"""
+    releases, repo, fe_dist, _, _ = _setup_fixture(tmp_path)
+    for flag in ("--dry-run", "--yes"):
+        res = subprocess.run(
+            [
+                "bash",
+                str(_CUTOVER),
+                "--rev",
+                "rev-old",
+                "--releases-root",
+                str(releases),
+                "--repo-root",
+                str(repo),
+                "--frontend-dist",
+                str(fe_dist),
+                flag,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 1
+        assert "同 rev" in res.stderr
+
+
+def test_cutover_mv_current_failure_cleans_tmp_and_omits_backend_rollback_4598(tmp_path: Path):
+    """#4598 P2：mv -Tf current.tmp current 失败时，清理 current.tmp 且不得打印后端重启回滚。"""
+    releases, repo, fe_dist, old_dir, _ = _setup_fixture(tmp_path)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    real_mv = subprocess.check_output(["which", "mv"], text=True).strip()
+    mv_stub = fake_bin / "mv"
+    mv_stub.write_text(
+        f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == *current.tmp ]]; then
+    echo "simulated mv current failure" >&2
+    exit 1
+  fi
+done
+exec "{real_mv}" "$@"
+""",
+        encoding="utf-8",
+    )
+    mv_stub.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(_CUTOVER),
+            "--rev",
+            "rev-new",
+            "--releases-root",
+            str(releases),
+            "--repo-root",
+            str(repo),
+            "--frontend-dist",
+            str(fe_dist),
+            "--yes",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1
+    assert "current 未改动" in res.stderr
+    assert "回滚命令参考" not in res.stdout
+    assert not (releases / "current.tmp").exists()
+    assert not (releases / "current.tmp").is_symlink()
+    assert (releases / "current").resolve() == old_dir.resolve()
+
 
 
