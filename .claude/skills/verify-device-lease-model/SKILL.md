@@ -9,7 +9,7 @@ disable-model-invocation: true
 > 适用条件：修改以下任一文件或其状态转移、租约锁/代次、欠账清偿/放行/退役逻辑时执行：
 > - `backend/services/lease_manager.py`（`acquire_lease`）
 > - `backend/services/device_lease_emergency_release.py`（`release_terminal_job_lease`）
-> - `backend/services/device_return.py`（`handle_job_lease_release_sync`、`apply_discharge_sync`、`apply_override_sync`、`apply_late_confirmed_sync`、`release_debt_lease_for_retirement_sync`、`restore_debt_lease_on_unretire_sync`）
+> - `backend/services/device_return.py`（`handle_job_lease_release_sync`、`_acquire_debt_lease_sync`、`apply_discharge_sync`、`apply_override_sync`、`apply_late_confirmed_sync`、`init_device_return_sync`、`release_debt_lease_for_retirement_sync`、`restore_debt_lease_on_unretire_sync`）
 > - `backend/services/device_retirement.py`（`retire_device`、`unretire_device`）
 >
 > 模型入口：`tools/dev/verify_device_lease_model.py`（零外部依赖 BFS 显式状态空间模型检查器）。
@@ -17,7 +17,7 @@ disable-model-invocation: true
 
 ## 0. 验证边界与 6 条不变量（人类可读）
 
-有界范围：单设备、2 个义务族（`f1` / `f2`）、最多 2 轮 Job、最大 `lease_generation = 5`，在单设备行锁事务原语下穷举全部并发交错顺序。本模型**不覆盖**跨多设备死锁锁序（由 `tests/test_lock_order_pr_path_contract.py` 锚定的 10 份锁序测试覆盖）与数据库级隔离细节。
+有界范围：单设备、2 个义务族（`f1` / `f2`）、最多 2 轮 Job、最大 `lease_generation = 5`，在单设备行锁事务原语下穷举全部并发交错顺序（含 `JOB` / `SCRIPT` / `DEBT` 租约、租约过期回收、stock 欠账初始化、`emergency_release` 终态释放、`host_id` 解绑/重绑与退役/复役）。本模型**不覆盖**跨多设备死锁锁序（由 `tests/test_lock_order_pr_path_contract.py` 锚定的 10 份锁序测试覆盖）、USB-Net 独立会话表（`device_network_session`）与数据库隔离级细节。
 
 | ID | 不变量 | 破防后的线上后果 |
 |---|---|---|
