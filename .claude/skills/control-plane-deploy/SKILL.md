@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # 控制面部署与 Agent 热更新 SOP
 
-> **状态：除标 `⚠️待校对` 的一条（§1.5 的前端回滚命令）外，全文已真机校准**（最近一次端到端：2026-10-14，第二次按 §0.5 实跑；历次校准台账见 [calibration-log.md](calibration-log.md)）。**校准有保质期**：如果现场行为与本文不符，执行者必须按「实跑 → 改文 → 同 PR 在 [calibration-log.md](calibration-log.md) 追加记录行」更新。
+> **状态：除标 `⚠️待校对` 的一条（§1.5 的前端回滚命令）外，全文已真机校准**（最近一次端到端：2026-12-21，首次通过 `tools/ops/wizard_control_plane_cutover.sh --with-frontend` 实跑阶段 B；历次校准台账见 [calibration-log.md](calibration-log.md)）。**校准有保质期**：如果现场行为与本文不符，执行者必须按「实跑 → 改文 → 同 PR 在 [calibration-log.md](calibration-log.md) 追加记录行」更新。
 > 权威细节：`docs/operations/agent-version-and-hot-update.md`、
 > `docs/operations/2026-08-27-agent-rollback-readiness-audit.md`。
 > 按需参考：遇到特定故障（SP Flash Tool 缺库、CLI sweep、带外资源偏离）或查历史灰度细节时读取 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)；追溯或追加校准记录时读取 [calibration-log.md](calibration-log.md)。
