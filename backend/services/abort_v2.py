@@ -147,6 +147,14 @@ def _existing_requested_ids(existing_abort: dict[str, Any]) -> list[int]:
     return out
 
 
+def _positive_timeout_or(value: Any, fallback: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return int(fallback)
+    return parsed if parsed > 0 else int(fallback)
+
+
 def _stream_state_snapshot(state: Optional[V2JobStreamState]) -> tuple[int, int, Optional[str]]:
     if state is None:
         return 0, 0, None
@@ -444,12 +452,20 @@ async def abort_plan_run_v2(
 
         if dispatched_active or unpublished_jobs:
             if existing_abort.get("at"):
+                # 与 Go Agent lanes.go:applyAbort 的单调升级语义对齐：只升不降
+                merged_force = bool(existing_abort.get("force")) or bool(force)
+                merged_skip_disarm = bool(existing_abort.get("skip_disarm")) or bool(skip_disarm)
+                existing_timeout = _positive_timeout_or(
+                    existing_abort.get("disarm_timeout_seconds"),
+                    int(disarm_timeout_seconds),
+                )
+                merged_timeout = min(existing_timeout, int(disarm_timeout_seconds))
                 abort_payload = {
                     **existing_abort,
                     "reason": reason_text,
-                    "force": bool(force),
-                    "skip_disarm": bool(skip_disarm),
-                    "disarm_timeout_seconds": int(disarm_timeout_seconds),
+                    "force": merged_force,
+                    "skip_disarm": merged_skip_disarm,
+                    "disarm_timeout_seconds": merged_timeout,
                     "operator": operator_text,
                     "requested_job_ids": merged_requested,
                 }

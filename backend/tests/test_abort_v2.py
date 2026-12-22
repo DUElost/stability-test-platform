@@ -877,6 +877,62 @@ async def test_interleave_abort_x_completion_report_preserves_single_terminal_bo
         assert ((run.run_context or {}).get("abort_requested") or {}).get("at")
 
 
+async def test_abort_repeat_is_monotonic_and_never_downgrades(async_db_factory):
+    seed = await _seed_run(
+        async_db_factory,
+        job_specs=[
+            {
+                "status": JobStatus.RUNNING.value,
+                "active_lease": True,
+                "lease_generation": 4,
+                "execution_epoch": 1,
+                "stream_fencing_token": 4,
+            }
+        ],
+    )
+    bus = _FakeNatsBus()
+    async with async_db_factory() as session:
+        first = await abort_plan_run_v2(
+            session,
+            plan_run_id=seed["run_id"],
+            force=True,
+            skip_disarm=True,
+            disarm_timeout_seconds=10,
+            reason="escalate",
+            operator="op-1",
+            bus=bus,
+        )
+    assert first.commands_published == 1
+    async with async_db_factory() as session:
+        first_run = await session.get(PlanRun, seed["run_id"])
+        first_ctx = (first_run.run_context or {}).get("abort_requested") or {}
+        assert first_ctx.get("at")
+
+    async with async_db_factory() as session:
+        second = await abort_plan_run_v2(
+            session,
+            plan_run_id=seed["run_id"],
+            force=False,
+            skip_disarm=False,
+            disarm_timeout_seconds=30,
+            reason="repeat-weaker",
+            operator="op-2",
+            bus=bus,
+        )
+    assert second.commands_published == 1
+
+    async with async_db_factory() as session:
+        run = await session.get(PlanRun, seed["run_id"])
+        ctx = (run.run_context or {}).get("abort_requested") or {}
+        assert ctx.get("at") == first_ctx.get("at")
+        assert ctx.get("force") is True
+        assert ctx.get("skip_disarm") is True
+        assert ctx.get("disarm_timeout_seconds") == 10
+        assert ctx.get("reason") == "repeat-weaker"
+        assert ctx.get("operator") == "op-2"
+        assert ctx.get("requested_job_ids") == seed["job_ids"]
+
+
 def test_abort_command_subject_uses_encoded_host_id():
     host_id = "host/lab:1"
     assert abort_command_subject(host_id) == (

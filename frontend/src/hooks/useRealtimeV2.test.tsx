@@ -406,10 +406,37 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
         timestamp: '2026-12-21T10:00:00Z',
       });
 
+    const initialSixStage = [
+      'FLASH',
+      'PRE_TEST',
+      'TEST_LAUNCH',
+      'LOOP',
+      'POST_TEST',
+      'FINALIZATION',
+    ].map((stage) => ({
+      stage,
+      status: 'PENDING',
+      proto_stage: '',
+      track: '',
+      step_id: '',
+      outcome: '',
+      message: '',
+      emitted_at_unix_ms: 0,
+      execution_epoch: 1,
+      lease_fencing_token: 1,
+      observed: false,
+    }));
     qc.setQueryData(v2Keys.planRunLiveState(42), {
       plan_run_id: 42,
       execution_engine: 'v2',
-      stages: {},
+      stages: {
+        FLASH: 'PENDING',
+        PRE_TEST: 'PENDING',
+        TEST_LAUNCH: 'PENDING',
+        LOOP: 'PENDING',
+        POST_TEST: 'PENDING',
+        FINALIZATION: 'PENDING',
+      },
       jobs: [
         {
           job_id: 101,
@@ -418,7 +445,7 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
           lease_fencing_token: 1,
           launch_receipt: { present: false, verified: false },
           collector_health: { status: 'UNSPECIFIED', alert_active: false, blind: false },
-          six_stage_progress: [],
+          six_stage_progress: initialSixStage,
           stream_state: {},
         },
       ],
@@ -445,35 +472,101 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
       specialty_key: 'stability',
     });
 
-    // 2) stage_progress patches current_stage / six_stage_progress / stages
+    // 2) stage_progress: real U1 JobProgressBridge payload (stage=WORKFLOW_STAGE_*,
+    //    stage_key=FLASH, outcome UNSPECIFIED/SUCCEEDED) updates the fixed 6-slot cache in place.
     expect(
       patch('v2.job.stage_progress', 'plan_run:42', {
         job_id: 101,
         plan_run_id: 42,
-        stage: 'FLASH',
-        step_id: 'step-1',
-        outcome: 'RUNNING',
-        execution_epoch: 1,
-        lease_fencing_token: 1,
-        message: 'flashing',
-      }),
-    ).toBe(true);
-    expect(
-      patch('v2.job.stage_progress', 'plan_run:42', {
-        job_id: 101,
-        plan_run_id: 42,
-        stage: 'FLASH',
-        step_id: 'step-1',
-        outcome: 'SUCCEEDED',
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_FLASH',
+        stage_key: 'FLASH',
+        track: '',
+        step_id: 'flash_1',
+        outcome: 'UNSPECIFIED',
+        message: '',
+        emitted_at_unix_ms: 1111,
         execution_epoch: 1,
         lease_fencing_token: 1,
       }),
     ).toBe(true);
     live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
-    expect(live?.jobs[0].current_stage).toMatchObject({ stage: 'FLASH', status: 'SUCCEEDED' });
-    expect(live?.jobs[0].six_stage_progress).toHaveLength(1);
-    expect(live?.jobs[0].six_stage_progress[0].status).toBe('SUCCEEDED');
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[0]).toMatchObject({
+      stage: 'FLASH',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_1',
+      outcome: 'UNSPECIFIED',
+      observed: true,
+    });
+    expect(
+      live?.jobs[0].six_stage_progress.filter((row: any) => row.stage === 'FLASH'),
+    ).toHaveLength(1);
+    expect(live?.jobs[0].current_stage).toMatchObject({
+      stage: 'FLASH',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_1',
+    });
+    expect(live?.stages.FLASH).toBe('RUNNING');
+    expect(live?.stages.WORKFLOW_STAGE_FLASH).toBeUndefined();
+
+    expect(
+      patch('v2.job.stage_progress', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_FLASH',
+        stage_key: 'FLASH',
+        track: '',
+        step_id: 'flash_2',
+        outcome: 'SUCCEEDED',
+        message: 'flash done',
+        emitted_at_unix_ms: 2222,
+        execution_epoch: 1,
+        lease_fencing_token: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[0]).toMatchObject({
+      stage: 'FLASH',
+      status: 'SUCCEEDED',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_2',
+      outcome: 'SUCCEEDED',
+      observed: true,
+    });
     expect(live?.stages.FLASH).toBe('SUCCEEDED');
+    expect(live?.stages.WORKFLOW_STAGE_FLASH).toBeUndefined();
+
+    // fallback without stage_key strips WORKFLOW_STAGE_ prefix; empty outcome -> RUNNING
+    expect(
+      patch('v2.job.stage_progress', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_PRE_TEST',
+        track: '',
+        step_id: 'pre_1',
+        outcome: '',
+        message: '',
+        emitted_at_unix_ms: 3333,
+        execution_epoch: 1,
+        lease_fencing_token: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[1]).toMatchObject({
+      stage: 'PRE_TEST',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_PRE_TEST',
+      step_id: 'pre_1',
+    });
+    expect(live?.stages.PRE_TEST).toBe('RUNNING');
+    expect(live?.stages.WORKFLOW_STAGE_PRE_TEST).toBeUndefined();
 
     // 3) collector.health_alert patches health + invalidates log-monitor
     invalidateSpy.mockClear();
@@ -561,12 +654,15 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
       patch('v2.delivery.package_frozen', 'plan_run:42', {
         package_id: 'pkg-1',
         root_plan_run_id: 42,
-        plan_run_ids: [42],
+        plan_run_ids: [42, 43],
         status: 'PENDING_EXPORT',
       }),
     ).toBe(true);
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.deliveryProjection(42),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjection(43),
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.freezePackage('pkg-1'),
@@ -607,6 +703,9 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.deliveryProjection(42),
     });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjectionAll(),
+    });
 
     // 9/10) host.telemetry_edge & device.offline_edge patch fleet telemetry + invalidate fleet keys
     qc.setQueryData(v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }), {
@@ -640,6 +739,27 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.fleetLiveTelemetryAll(),
+    });
+
+    // OFFLINE edge must not optimistically patch present: true
+    expect(
+      patch('v2.host.telemetry_edge', 'fleet:devices', {
+        host_id: 'host-1',
+        status: 'OFFLINE',
+        agent_instance_id: 'inst-2',
+        edges: ['offline'],
+        device_count: 1,
+        online_device_count: 0,
+        observed_at_unix_ms: 12399,
+      }),
+    ).toBe(true);
+    const fleetOffline = qc.getQueryData<Record<string, any>>(
+      v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }),
+    );
+    expect(fleetOffline?.hosts[0]).toMatchObject({
+      present: false,
+      status: 'OFFLINE',
+      observed_at_unix_ms: 12399,
     });
 
     expect(

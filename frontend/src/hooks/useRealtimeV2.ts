@@ -155,6 +155,41 @@ function parsePositiveInt(value: unknown): number | null {
  * 返回 true 表示命中已知增量事件并完成缓存更新；冷缓存或未知结构静默跳过不抛错。
  */
 
+
+const V2_STAGE_PROTO_KEY_MAP: Record<string, string> = {
+  WORKFLOW_STAGE_FLASH: 'FLASH',
+  WORKFLOW_STAGE_PRE_TEST: 'PRE_TEST',
+  WORKFLOW_STAGE_TEST_LAUNCH: 'TEST_LAUNCH',
+  WORKFLOW_STAGE_LOOP_4A_MONITOR: 'LOOP',
+  WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL: 'LOOP',
+  WORKFLOW_STAGE_LOOP_4C_CUSTOM: 'LOOP',
+  WORKFLOW_STAGE_POST_5A_DISARM: 'POST_TEST',
+  WORKFLOW_STAGE_POST_5B_COLLECT: 'POST_TEST',
+  WORKFLOW_STAGE_POST_5C_CLEANUP: 'POST_TEST',
+};
+
+function resolveV2StageKey(payload: Record<string, unknown>): string {
+  const explicit = typeof payload.stage_key === 'string' ? payload.stage_key.trim() : '';
+  if (explicit && explicit.toUpperCase() !== 'UNSPECIFIED') {
+    return explicit;
+  }
+  const protoStage = typeof payload.stage === 'string' ? payload.stage.trim() : '';
+  if (!protoStage) return '';
+  const upper = protoStage.toUpperCase();
+  if (V2_STAGE_PROTO_KEY_MAP[upper]) return V2_STAGE_PROTO_KEY_MAP[upper];
+  const stripped = upper.replace(/^WORKFLOW_STAGE_/, '');
+  return stripped === 'UNSPECIFIED' ? '' : stripped;
+}
+
+function normalizeV2StageOutcome(raw: unknown): { outcome: string; status: string } {
+  const rawText = typeof raw === 'string' ? raw.trim() : '';
+  const outcome = rawText.startsWith('STAGE_OUTCOME_')
+    ? rawText.slice('STAGE_OUTCOME_'.length)
+    : rawText;
+  const status = outcome === '' || outcome === 'UNSPECIFIED' ? 'RUNNING' : outcome;
+  return { outcome, status };
+}
+
 function planRunIdFromMessage(message: RealtimeV2Message<unknown>): number | null {
   return message.room?.startsWith('plan_run:')
     ? parsePositiveInt(message.room.slice('plan_run:'.length))
@@ -302,41 +337,50 @@ export function applyRealtimeDeltaPatch(
       const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
       const jobId = parsePositiveInt(payload.job_id);
       if (runId !== null && jobId !== null) {
-        const stage = typeof payload.stage === 'string' ? payload.stage : '';
-        const stepId = typeof payload.step_id === 'string' ? payload.step_id : '';
-        const status =
-          typeof payload.outcome === 'string' && payload.outcome ? payload.outcome : 'RUNNING';
-        const progressEntry: Record<string, unknown> = {
-          ...payload,
-          stage,
-          step_id: stepId,
-          status,
-          observed: true,
-        };
-        patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
-          const existing = Array.isArray(job.six_stage_progress) ? job.six_stage_progress : [];
-          let matched = false;
-          const nextProgress = existing.map((row) => {
-            if (!isPlainRecord(row)) return row;
-            if (row.stage === stage && String(row.step_id ?? '') === stepId) {
-              matched = true;
-              return { ...row, ...progressEntry };
-            }
-            return row;
-          });
-          if (!matched) nextProgress.push(progressEntry);
-          return {
-            ...job,
-            execution_epoch: payload.execution_epoch ?? job.execution_epoch,
-            lease_fencing_token: payload.lease_fencing_token ?? job.lease_fencing_token,
-            current_stage: progressEntry,
-            six_stage_progress: nextProgress,
+        const stageKey = resolveV2StageKey(payload);
+        if (stageKey) {
+          const protoStage = typeof payload.stage === 'string' ? payload.stage : '';
+          const stepId = typeof payload.step_id === 'string' ? payload.step_id : '';
+          const { outcome, status } = normalizeV2StageOutcome(payload.outcome);
+          const progressEntry: Record<string, unknown> = {
+            stage: stageKey,
+            status,
+            proto_stage: protoStage,
+            track: typeof payload.track === 'string' ? payload.track : '',
+            step_id: stepId,
+            outcome,
+            message: typeof payload.message === 'string' ? payload.message : '',
+            emitted_at_unix_ms:
+              typeof payload.emitted_at_unix_ms === 'number' ? payload.emitted_at_unix_ms : 0,
+            execution_epoch:
+              typeof payload.execution_epoch === 'number' ? payload.execution_epoch : 0,
+            lease_fencing_token:
+              typeof payload.lease_fencing_token === 'number'
+                ? payload.lease_fencing_token
+                : 0,
+            observed: true,
           };
-        });
-        queryClient.setQueryData(v2Keys.planRunLiveState(runId), (prev: unknown) => {
-          if (!isPlainRecord(prev) || !isPlainRecord(prev.stages)) return prev;
-          return { ...prev, stages: { ...prev.stages, [stage]: status } };
-        });
+          patchV2LiveStateJob(queryClient, runId, jobId, (job) => {
+            const existing = Array.isArray(job.six_stage_progress)
+              ? job.six_stage_progress
+              : [];
+            const nextProgress = existing.map((row) => {
+              if (!isPlainRecord(row) || row.stage !== stageKey) return row;
+              return { ...row, ...progressEntry };
+            });
+            return {
+              ...job,
+              execution_epoch: payload.execution_epoch ?? job.execution_epoch,
+              lease_fencing_token: payload.lease_fencing_token ?? job.lease_fencing_token,
+              current_stage: progressEntry,
+              six_stage_progress: nextProgress,
+            };
+          });
+          queryClient.setQueryData(v2Keys.planRunLiveState(runId), (prev: unknown) => {
+            if (!isPlainRecord(prev) || !isPlainRecord(prev.stages)) return prev;
+            return { ...prev, stages: { ...prev.stages, [stageKey]: status } };
+          });
+        }
       }
       return true;
     }
@@ -413,8 +457,18 @@ export function applyRealtimeDeltaPatch(
     case 'v2.delivery.package_frozen': {
       const rootRunId = parsePositiveInt(payload.root_plan_run_id);
       const packageId = typeof payload.package_id === 'string' ? payload.package_id : null;
-      if (rootRunId !== null) {
-        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjection(rootRunId) });
+      const projectionRunIds = new Set<number>();
+      if (rootRunId !== null) projectionRunIds.add(rootRunId);
+      if (Array.isArray(payload.plan_run_ids)) {
+        for (const rawId of payload.plan_run_ids) {
+          const relatedRunId = parsePositiveInt(rawId);
+          if (relatedRunId !== null) projectionRunIds.add(relatedRunId);
+        }
+      }
+      const roomRunId = planRunIdFromMessage(message);
+      if (roomRunId !== null) projectionRunIds.add(roomRunId);
+      for (const relatedRunId of projectionRunIds) {
+        queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjection(relatedRunId) });
       }
       if (packageId) {
         queryClient.invalidateQueries({ queryKey: v2Keys.freezePackage(packageId) });
@@ -441,11 +495,13 @@ export function applyRealtimeDeltaPatch(
       if (rootRunId !== null) {
         queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjection(rootRunId) });
       }
+      queryClient.invalidateQueries({ queryKey: v2Keys.deliveryProjectionAll() });
       return true;
     }
 
     case 'v2.host.telemetry_edge': {
       const hostId = typeof payload.host_id === 'string' ? payload.host_id : null;
+      const offlineEdge = payload.status === 'OFFLINE';
       queryClient.setQueriesData({ queryKey: v2Keys.fleetLiveTelemetryAll() }, (existing) => {
         if (!isPlainRecord(existing) || !Array.isArray(existing.hosts) || !hostId) {
           return existing;
@@ -456,7 +512,7 @@ export function applyRealtimeDeltaPatch(
           changed = true;
           return {
             ...row,
-            present: true,
+            present: !offlineEdge,
             ...(typeof payload.status === 'string' ? { status: payload.status } : {}),
             ...(typeof payload.agent_instance_id === 'string'
               ? { agent_instance_id: payload.agent_instance_id }

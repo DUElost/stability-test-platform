@@ -267,6 +267,7 @@ export const v2Keys = {
     ['v2', 'plan-run-log-monitor', planRunId] as const,
   deliveryProjection: (planRunId: number) =>
     ['v2', 'delivery-projection', planRunId] as const,
+  deliveryProjectionAll: () => ['v2', 'delivery-projection'] as const,
   freezePackages: (rootPlanRunId?: number | null) =>
     ['v2', 'delivery-freeze-packages', rootPlanRunId ?? null] as const,
   freezePackagesAll: () => ['v2', 'delivery-freeze-packages'] as const,
