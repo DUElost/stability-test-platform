@@ -8,11 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from backend.core.agent_secret import AgentSecretNotConfiguredError, require_agent_secret
 from backend.services.audit_writer import record_audit
-from backend.core.database import get_db
+from backend.core.database import get_async_db, get_db
 from backend.core.login_lockout import (
     UNKNOWN_ACCOUNT_KEY,
     AccountLocked,
@@ -32,7 +33,11 @@ from backend.core.security import (
     verify_password,
 )
 from backend.models.user import User
-from backend.services.auth_session import authenticate_token, resolve_payload_user
+from backend.services.auth_session import (
+    authenticate_token,
+    authenticate_token_async,
+    resolve_payload_user,
+)
 from backend.services.token_blacklist import is_revoked, revoke
 
 logger = logging.getLogger(__name__)
@@ -220,6 +225,62 @@ def get_current_active_user(
 
 def require_admin(current_user: User = Depends(get_current_active_user)) -> User:
     """Require admin role."""
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
+    return current_user
+
+
+async def get_current_user_async(
+    request: Request,
+    token: Optional[str] = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_async_db),
+) -> Optional[User]:
+    """Get current user from JWT token via the pure-async DB pool (ADR-0074 D2).
+
+    Returns None only when neither bearer header nor auth cookie is present.
+    Raises 401 if token is invalid.
+
+    Cookie/Bearer extraction order and the 401 contract mirror ``get_current_user``:
+    Authorization: Bearer wins; the access cookie is only used when no bearer token
+    is present.
+    """
+    if not token:
+        token = request.cookies.get(ACCESS_COOKIE_NAME)
+
+    if not token:
+        return None
+
+    user = await authenticate_token_async(db, token, expected_type="access")
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return user
+
+
+async def get_current_active_user_async(
+    current_user: Optional[User] = Depends(get_current_user_async),
+) -> User:
+    """Get current active user, requiring authentication (pure-async)."""
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return current_user
+
+
+async def require_admin_async(
+    current_user: User = Depends(get_current_active_user_async),
+) -> User:
+    """Require admin role (pure-async)."""
     if current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

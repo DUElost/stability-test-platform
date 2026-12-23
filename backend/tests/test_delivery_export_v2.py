@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 import xlrd
 
-from backend.api.routes.auth import get_current_active_user
+from backend.api.routes.auth import get_current_active_user_async
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 import backend.core.nats_bus as nats_bus_mod
 import backend.core.object_store as obj_store_mod
@@ -727,7 +727,7 @@ async def test_http_stage_b_routes_zero_mount_download_and_exporter_token_auth(
 
     app.dependency_overrides[get_async_db] = _override_async_db
     app.dependency_overrides[get_db] = _dummy_sync_db
-    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
         id=None, username="qa_admin", role="admin", is_active=True,
     )
 
@@ -1358,7 +1358,7 @@ async def test_http_cancel_export_endpoint_role_rules_and_reissue(
 
     app.dependency_overrides[get_async_db] = _override_async_db
     app.dependency_overrides[get_db] = _dummy_sync_db
-    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
         id=None, username="qb_user", role=holder["role"], is_active=True,
     )
 
