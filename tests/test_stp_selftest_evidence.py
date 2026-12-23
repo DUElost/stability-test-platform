@@ -97,6 +97,7 @@ def recovery():
                 after="ABORTED",
                 prior="recovery_resume_unknown",
                 released=True,
+                debt=False,
             ),
         ],
     )
@@ -161,13 +162,13 @@ def test_same_job_id_cannot_cross_environments_or_rounds(tmp_path, field):
     if field == "event_job":
         bucket["events"][0]["job"] = 900
     elif field in bucket:
-        bucket[field] = "foreign"
+        bucket[field] = SECRET
     else:
-        extra[field] = "foreign"
+        extra[field] = SECRET
     result = report.summarize(tmp_path, extra)
     assert result["status"] == "FAIL"
     assert any("foreign_diagnostic" in s for s in result["failures"])
-    assert "foreign" not in json.dumps(result["rounds"][0]["evidence"])
+    assert SECRET not in json.dumps(result["rounds"][0]["evidence"])
 
 
 @pytest.mark.parametrize(
@@ -345,7 +346,8 @@ def test_real_five_job_supplement_preserves_uncertainty():
     # Audit excerpts from #4525. The complete business files stay in the separate archive.
     extra = json.loads((environment.HERE / "samples/recovery-4577.json").read_bytes())
     assert {x["job"] for x in extra["jobs"].values()} == {87, 91, 92, 93, 95}
-    r = dict(plan_id=1, number=1, run_id=3, samples=[], expected={}, platform={"jobs": []})
+    r = dict(plan_id=1, number=1, run_id=3, samples=[], expected={}, platform={"jobs": []},
+             preview=dict(confirmed=True, test_times=3))
     for sn, bucket in extra["jobs"].items():
         r["expected"][sn] = dict(
             id=bucket["device"],
