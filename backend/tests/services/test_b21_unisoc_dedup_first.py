@@ -723,3 +723,29 @@ async def test_pure_unisoc_dedup_first_skips_legacy_scan_and_extract(db_session,
     dispatch.assert_not_called()
     hosts_probe.assert_not_called()
     assert dedup_extract.run_extract_sync(run.id) == -3
+
+
+def test_build_request_includes_exp_type_and_defaults_missing():
+    from backend.services.scan_membership import build_request
+
+    existing = [
+        {"id": 7, "signature_raw": json.dumps({
+            "exp_class": "ANR", "exp_type": "data_app_anr",
+            "package": "com.demo", "caused_by": "timeout",
+        })},
+        {"id": 8, "signature_raw": json.dumps({
+            "exp_class": "JE", "package": "com.legacy", "caused_by": "NPE",
+        })},
+    ]
+    groups = [
+        {"host_id": 1, "filename": "b.xls", "org_row": 2, "ref": "r2", "path": "/p/2",
+         "signature": {"exp_class": "ANR", "exp_type": "system_app_anr",
+                       "package": "com.demo", "caused_by": "timeout"}},
+        {"host_id": 1, "filename": "a.xls", "org_row": 1, "ref": "r1", "path": "/p/1",
+         "signature": {"exp_class": "JE", "package": "com.legacy", "caused_by": "NPE"}},
+    ]
+    request = build_request(existing, groups)
+    assert [(item["issue_id"], item["exp_type"]) for item in request["existing"]] == [
+        ("7", "data_app_anr"), ("8", "")]
+    assert [(row["ref"], row["exp_type"]) for row in request["rows"]] == [
+        ("r1", ""), ("r2", "system_app_anr")]
