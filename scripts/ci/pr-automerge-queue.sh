@@ -106,6 +106,7 @@ enable_auto_tolerant() {
 # PR 含 .github/workflows/ 变更时，pull_request 触发的 run 会停在 action_required；
 # reconcile 与 pull_request_target workflow 代为批准（见 approve-pending-workflow-runs.sh）。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HIGH_RISK_PATHS_FILE="${SCRIPT_DIR}/high-risk-paths.txt"
 approve_pending_workflow_runs() {
   bash "${SCRIPT_DIR}/approve-pending-workflow-runs.sh" "$1"
 }
@@ -286,12 +287,183 @@ resolve_queue_blocked() {
   return 0
 }
 
+# ── #4622：高危路径机械复核闸门 ────────────────────────────────────────────
+# 规范源：scripts/ci/high-risk-paths.txt（极窄清单，按 #855 棘轮单调增补）。
+# 放行判据兼容单人维护者仓库（不依赖 reviewDecision == APPROVED）：
+#   1. 评论正文含 `<!-- stp-review-pass -->` 或 `结论：通过`，且评论创建时间晚于
+#      当前 head 提交（或在同一评论用 `sha=<head 前缀>` 绑定当前 head）；或
+#   2. 带有 Owner 放行标签 `review/verified`。
+# 未放行的高危 PR 与 draft / frontend-major 同层跳过（不成为队首、不阻塞其后普通
+# PR 的 FIFO 合入），已误挂 auto-merge 时主动撤除。读取文件列表 / 标签 / 评论失败
+# 或无法验证留痕时 fail-closed：本轮跳过该 PR，绝不静默放行。
+HIGH_RISK_REVIEW_LABEL="review/verified"
+
+# 从清单读出首个匹配路径的 glob 模式；返回 0=命中（输出模式）、1=未命中、2=清单不可读。
+match_high_risk_path() {
+  local file="$1" line pattern
+  [ -r "$HIGH_RISK_PATHS_FILE" ] || return 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    pattern="${line#"${line%%[![:space:]]*}"}"
+    pattern="${pattern%"${pattern##*[![:space:]]}"}"
+    [ -n "$pattern" ] || continue
+    case "$pattern" in
+      \#*) continue ;;
+    esac
+    # shellcheck disable=SC2053  # 模式来自仓库内清单，故意按 glob 展开
+    if [[ "$file" == $pattern ]]; then
+      printf '%s\n' "$pattern"
+      return 0
+    fi
+  done < "$HIGH_RISK_PATHS_FILE"
+  return 1
+}
+
+# 读取 PR 变更文件列表：优先用 pr list 已取回的 files；达到 100 条（GraphQL 可能
+# 截断）时改用 REST 全量分页。任何读取失败返回非零，由调用方 fail-closed。
+row_files_json() {
+  local row="$1" num="$2" arr count raw
+  arr="$(jq -c '
+    if has("files") and (.files | type) == "array"
+       and all(.files[]; ((.path // .filename // "") | length) > 0)
+    then [.files[] | (.path // .filename)]
+    else error("files unavailable") end
+  ' <<<"$row" 2>/dev/null)" || return 1
+  count="$(jq 'length' <<<"$arr" 2>/dev/null)" || return 1
+  if [ "$count" -ge 100 ]; then
+    raw="$(gh api "repos/${REPO}/pulls/${num}/files?per_page=100" \
+      --paginate --jq '.[] | .filename' 2>/dev/null)" || return 1
+    if [ -n "$raw" ]; then
+      arr="$(printf '%s\n' "$raw" | jq -R . | jq -sc . 2>/dev/null)" || return 1
+    else
+      arr='[]'
+    fi
+  fi
+  printf '%s' "$arr"
+}
+
+# 读取 PR 标签名数组；缺失或畸形返回非零（fail-closed）。
+row_labels_json() {
+  local row="$1"
+  jq -c '
+    if has("labels") and (.labels | type) == "array"
+       and all(.labels[]; ((.name // "") | length) > 0)
+    then [.labels[].name]
+    else error("labels unavailable") end
+  ' <<<"$row" 2>/dev/null
+}
+
+# 输出给定文件列表中命中的高危模式（去重）；返回 0=正常（输出可能为空）、2=清单不可读。
+row_high_risk_patterns() {
+  local files_json="$1" file matched match_rc
+  local -a files=()
+  local -A seen=()
+  [ -r "$HIGH_RISK_PATHS_FILE" ] || return 2
+  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$files_json" || return 2
+  mapfile -t files < <(jq -r '.[]' <<<"$files_json" 2>/dev/null)
+  for file in "${files[@]}"; do
+    [ -n "$file" ] || continue
+    match_rc=0
+    matched="$(match_high_risk_path "$file")" || match_rc=$?
+    if [ "$match_rc" -eq 2 ]; then
+      return 2
+    fi
+    if [ "$match_rc" -eq 0 ] && [ -z "${seen[$matched]:-}" ]; then
+      printf '%s\n' "$matched"
+      seen["$matched"]=1
+    fi
+  done
+  return 0
+}
+
+# 扫描评论判定是否放行；设置 GATE_APPROVED（0/1）与 GATE_HINT_SEEN（0/1）。
+# 返回 0=扫描完成，2=无法验证（时间戳/提交 API 失败等，fail-closed）。
+scan_review_traces() {
+  local head_sha="$1" comments_raw="$2"
+  local cjson body created_at bound created_epoch commit_iso commit_epoch is_hint
+  GATE_APPROVED=0
+  GATE_HINT_SEEN=0
+  commit_epoch=""
+  [ -n "$comments_raw" ] || return 0
+  while IFS= read -r cjson; do
+    [ -n "$cjson" ] || continue
+    if ! jq -e . >/dev/null 2>&1 <<<"$cjson"; then
+      return 2
+    fi
+    body="$(jq -r '.body // ""' <<<"$cjson")" || return 2
+    created_at="$(jq -r '.created_at // .createdAt // ""' <<<"$cjson")" || return 2
+    is_hint=0
+    if [[ "$body" == *"stp-high-risk-gate:"* ]]; then
+      # 闸门自己的提示评论引用了放行标记字样，不得反过来当作复核通过留痕。
+      is_hint=1
+      if [[ "$body" == *"stp-high-risk-gate: sha=${head_sha}"* ]]; then
+        GATE_HINT_SEEN=1
+      fi
+    fi
+    [ "$is_hint" -eq 0 ] || continue
+    [ "$GATE_APPROVED" -eq 0 ] || continue
+    if [[ "$body" != *"<!-- stp-review-pass"* && "$body" != *"结论：通过"* ]]; then
+      continue
+    fi
+    bound=""
+    if [[ "$body" =~ sha=([0-9a-fA-F]{7,40}) ]]; then
+      bound="${BASH_REMATCH[1],,}"
+    fi
+    if [ -n "$bound" ]; then
+      if [[ "${head_sha,,}" == "$bound"* ]]; then
+        GATE_APPROVED=1
+      fi
+      continue
+    fi
+    if [ -z "$commit_epoch" ]; then
+      commit_iso="$(gh api "repos/${REPO}/commits/${head_sha}" \
+        --jq '.commit.committer.date // .commit.author.date // empty' 2>/dev/null)" || return 2
+      [ -n "$commit_iso" ] || return 2
+      commit_epoch="$(date -u -d "$commit_iso" +%s 2>/dev/null)" || return 2
+    fi
+    [ -n "$created_at" ] || return 2
+    created_epoch="$(date -u -d "$created_at" +%s 2>/dev/null)" || return 2
+    if [ "$created_epoch" -gt "$commit_epoch" ]; then
+      GATE_APPROVED=1
+    fi
+  done <<<"$comments_raw"
+  return 0
+}
+
+# 在未放行的高危 PR 下发幂等提示评论；按当前 head_sha 去重（见 GATE_HINT_SEEN）。
+# 失败只告警不中断队列（与告警通道成败解耦）。
+post_high_risk_hint() {
+  local num="$1" head_sha="$2" patterns_display="$3"
+  local marker="<!-- stp-high-risk-gate: sha=${head_sha} -->"
+  local body
+  body="$(printf '%s\n' \
+    "$marker" \
+    "## 高危路径机械复核闸门：暂缓自动合入" \
+    "" \
+    "本 PR 触及高危路径（命中规则）：${patterns_display}。" \
+    "" \
+    "FIFO 自动合入队列已跳过本 PR（不阻塞排在其后的普通 PR），在具备复核通过留痕前不会启用 auto-merge。" \
+    "" \
+    "放行方式（任一）：" \
+    "1. 在当前 head 之后发表含复核通过标记的评论：正文包含 \`<!-- stp-review-pass -->\` 或 \`结论：通过\`；" \
+    "   也可在评论中用 \`sha=<head 前 7–40 位>\` 绑定当前提交（例如 \`<!-- stp-review-pass sha=${head_sha} -->\`）；" \
+    "2. 由 Owner 为本 PR 添加 \`${HIGH_RISK_REVIEW_LABEL}\` 标签。" \
+    "" \
+    "当前 head：\`${head_sha}\`")"
+  if issue_gh pr comment "$num" --repo "$REPO" --body "$body" >/dev/null 2>&1; then
+    echo "High-risk gate: posted hint comment on PR #${num}."
+  else
+    echo "High-risk gate: could not post hint comment on PR #${num}; continuing." >&2
+  fi
+  return 0
+}
+
 owner="${REPO%/*}"
 name="${REPO#*/}"
 
 mapfile -t eligible < <(
   gh pr list --repo "$REPO" --state open --limit 100 \
-    --json number,url,headRefName,createdAt,isDraft,isCrossRepository,autoMergeRequest \
+    --json number,url,headRefName,createdAt,isDraft,isCrossRepository,autoMergeRequest,labels,files,headRefOid \
     --jq '
       sort_by(.createdAt)
       | .[]
@@ -303,19 +475,96 @@ mapfile -t eligible < <(
 
 head_number=""
 filtered=()
+candidates=()
+high_risk_skipped=0
 for row in "${eligible[@]}"; do
   ref="$(jq -r '.headRefName' <<<"$row")"
+  num="$(jq -r '.number' <<<"$row")"
+  url="$(jq -r '.url' <<<"$row")"
   if is_excluded_ref "$ref"; then
     continue
   fi
+  candidates+=("$row")
+
+  skip_reason=""
+  files_json=""
+  patterns=""
+  match_rc=0
+  labels_json=""
+  head_sha=""
+  comments_raw=""
+  scan_rc=0
+  if ! files_json="$(row_files_json "$row" "$num")"; then
+    echo "High-risk gate: failed to read changed files for PR #${num} (fail-closed); skipping this PR."
+    skip_reason="files-unavailable"
+  else
+    patterns="$(row_high_risk_patterns "$files_json")" || match_rc=$?
+    if [ "$match_rc" -eq 2 ]; then
+      echo "High-risk gate: high-risk path list unavailable (fail-closed); skipping PR #${num}."
+      skip_reason="path-list-unavailable"
+    elif [ -n "$patterns" ]; then
+      if ! labels_json="$(row_labels_json "$row")"; then
+        echo "High-risk gate: failed to read labels for PR #${num} (fail-closed); skipping this PR."
+        skip_reason="labels-unavailable"
+      elif jq -e --arg label "$HIGH_RISK_REVIEW_LABEL" 'index($label) != null' \
+        <<<"$labels_json" >/dev/null 2>&1; then
+        echo "High-risk gate: PR #${num} touches high-risk path(s) but is released by label '${HIGH_RISK_REVIEW_LABEL}'."
+      else
+        head_sha="$(jq -r '.headRefOid // empty' <<<"$row")"
+        if [ -z "$head_sha" ]; then
+          echo "High-risk gate: failed to read head sha for PR #${num} (fail-closed); skipping this PR."
+          skip_reason="head-sha-unavailable"
+        elif ! comments_raw="$(gh api "repos/${REPO}/issues/${num}/comments?per_page=100" \
+          --paginate --jq '.[] | @json' 2>/dev/null)"; then
+          echo "High-risk gate: failed to read comments for PR #${num} (fail-closed); skipping this PR."
+          skip_reason="comments-unavailable"
+        else
+          scan_review_traces "$head_sha" "$comments_raw" || scan_rc=$?
+          if [ "$scan_rc" -ne 0 ]; then
+            echo "High-risk gate: could not verify review trace for PR #${num} (fail-closed); skipping this PR."
+            skip_reason="review-trace-unverified"
+          elif [ "$GATE_APPROVED" -eq 1 ]; then
+            echo "High-risk gate: PR #${num} touches high-risk path(s) with fresh review-pass trace; eligible."
+          else
+            patterns_display="$(printf '%s\n' "$patterns" | jq -R . | jq -sr 'map("`" + . + "`") | join(", ")')"
+            echo "High-risk gate: skipping PR #${num} (${ref}); touches high-risk path(s): ${patterns_display}; no fresh review-pass comment or '${HIGH_RISK_REVIEW_LABEL}' label."
+            if [ "$GATE_HINT_SEEN" -eq 1 ]; then
+              echo "High-risk gate: hint comment for #${num} at sha ${head_sha} already posted; not repeating."
+            else
+              post_high_risk_hint "$num" "$head_sha" "$patterns_display"
+            fi
+            skip_reason="awaiting-review"
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$skip_reason" ]; then
+    high_risk_skipped=$((high_risk_skipped + 1))
+    if [ "$(jq -r 'if .autoMergeRequest then "yes" else "no" end' <<<"$row")" = "yes" ]; then
+      gh pr merge "$url" --disable-auto || true
+      echo "Disabled auto-merge on #${num} (high-risk gate: ${skip_reason})."
+    fi
+    continue
+  fi
+
   filtered+=("$row")
   if [ -z "$head_number" ]; then
-    head_number="$(jq -r '.number' <<<"$row")"
+    head_number="$num"
   fi
 done
 
+if [ "$high_risk_skipped" -gt 0 ]; then
+  echo "High-risk gate: ${high_risk_skipped} PR(s) skipped pending review this round."
+fi
+
 if [ -z "$head_number" ]; then
-  echo "No eligible PRs in auto-merge queue."
+  if [ "$high_risk_skipped" -gt 0 ]; then
+    echo "No eligible PRs in auto-merge queue (${high_risk_skipped} high-risk PR(s) skipped pending review)."
+  else
+    echo "No eligible PRs in auto-merge queue."
+  fi
   # #1246：队列空 = 无停摆；关闭存量告警（失败容忍）
   resolve_queue_blocked
   exit 0
@@ -331,7 +580,7 @@ for row in "${filtered[@]}"; do
   fi
 done
 if [ -n "$head_ref" ]; then
-  for row in "${filtered[@]}"; do
+  for row in "${candidates[@]}"; do
     approve_pending_workflow_runs "$(jq -r '.headRefName' <<<"$row")"
   done
 fi

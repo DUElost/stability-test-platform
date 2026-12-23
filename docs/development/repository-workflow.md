@@ -154,6 +154,18 @@ PR/CI 恒 no-op，故**不接入**，留痕靠下述收窗纪律（论证见 iss
   （含 `--squash`），也不得替其他 PR 做 update-branch / nudge。多持有者会破坏 FIFO
   串行集成；仓库已关闭 squash 合并（`allow_squash_merge=false`），squash 合入还会让
   Registry 的 merge 主题通道静默失效；
+- **高危路径机械复核闸门（#4622）**：`scripts/ci/pr-automerge-queue.sh` 对触及
+  [`scripts/ci/high-risk-paths.txt`](../../scripts/ci/high-risk-paths.txt) 所列路径的非 draft PR
+  执行机械复核检查。未满足放行判据的高危 PR，队列必须跳过（不成为队首、不启用
+  auto-merge；已误挂的 auto-merge 必须由队列撤除），且队列不得因此阻塞排在其后的普通 PR
+  按 FIFO 合入，也不得触发 `ci/queue-blocked` 告警。放行判据为任一：
+  1. 该 PR 存在晚于当前 head 提交的复核通过评论（正文含 `<!-- stp-review-pass -->` 或
+     `结论：通过`；也可在评论中用 `sha=<head 前 7–40 位>` 绑定当前 head，如
+     `<!-- stp-review-pass sha=<sha> -->`，队列不得据旧提交上的复核放行新提交）；或
+  2. 该 PR 带有 Owner 添加的 `review/verified` 标签。
+  队列必须在被跳过的高危 PR 下发一条按当前 head sha 幂等的提示评论，并打印跳过原因；
+  读取 PR 文件列表、标签或评论失败时，队列必须按 fail-closed 跳过该 PR，不得静默放行。
+  清单增补必须按 `#855` 棘轮单调进行，清单内容以该文件为唯一事实源；
 - `.github/workflows/pr-update-branch.yml` 与队列 reconcile 在队首通过 required checks
   且落后 `main` 时更新分支；
 - **判读 PR 终态用 `gh pr view <N> --json state`**（`OPEN` / `MERGED` / `CLOSED`）；REST
