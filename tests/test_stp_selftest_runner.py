@@ -602,6 +602,7 @@ def timed_sample(profile="diagnostic", rounds=1):
         returned_s=23,
         timing=dict(plan=clocks, preview=copy.deepcopy(clocks), requested=cfg.model_dump()),
     )
+    add_terminal_audits(manifest, data)
     return cfg, manifest, data
 
 
