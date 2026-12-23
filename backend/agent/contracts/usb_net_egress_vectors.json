@@ -31,7 +31,7 @@
     {"address": "223.5.5.5", "valid": true},
     {"address": "8.8.8.8", "valid": true},
     {"address": "198.51.100.53", "valid": true},
-    {"address": "192.168.1.10", "valid": true},
+    {"address": "172.17.0.1", "valid": true},
     {"address": "0.0.0.0", "valid": false},
     {"address": "127.0.0.1", "valid": false},
     {"address": "169.254.1.1", "valid": false},

@@ -468,7 +468,7 @@ func TestUSBNetUnicastRejectsReservedAndBroadcast(t *testing.T) {
 			t.Errorf("expected reserved/broadcast address %s to be rejected", addr)
 		}
 	}
-	for _, addr := range []string{"223.5.5.5", "198.51.100.53", "192.168.1.10"} {
+	for _, addr := range []string{"223.5.5.5", "198.51.100.53", "172.17.0.1"} {
 		if _, err := validateIPv4Unicast(addr, "upstream_dns"); err != nil {
 			t.Errorf("expected plain IPv4 unicast %s accepted, got %v", addr, err)
 		}
