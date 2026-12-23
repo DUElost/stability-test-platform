@@ -29,11 +29,12 @@ disable-model-invocation: true
    - 对照意图来源，核对是否存在缺失项、实现偏差或未声明的范围蔓延；
    - 对照 `AGENTS.md`「硬不变量」节，核对改动是否触碰或削弱任一硬不变量；
    - 对照 [`docs/governance/out-of-scope.md`](../../../docs/governance/out-of-scope.md)，核对改动是否重提了 Owner 已裁定不实施的边界而未触发其复议条件；
-   - 核对测试是否验证可观测行为（而非只测内部实现细节或空转 mock）。
+   - 核对测试是否验证可观测行为（而非只测内部实现细节或空转 mock），并核对测试夹具或模型是否人为抹平了真实运行中的脏条件（如真实 `mtime`、可空字段、间接继承或取消竞态）。
    预期：形成独立的 Spec 轴发现清单（每条标明 `文件:行号`、违反哪条意图/不变量及证据状态）。
 4. 检查 **Standards 轴**（结构健康与仓库规范，跳过 `check:quick` 已覆盖的机械项）：
    - 核对改动是否违反对应目录的 scoped `AGENTS.md` 或已声明的设计契约；
    - 识别高信噪比结构异味：重复逻辑、跨边界越权访问（如控制面与 Agent 耦合、绕过边界校验）、无退出条件的临时止血、过度抽象（Speculative Generality）或散弹式修改（Shotgun Surgery）；
+   - 将本次 diff 新增的长篇辩解注释或抑制标记（如 `# noqa`、`# type: ignore`、`eslint-disable`、`@ts-*`）作为高危嗅探点，顺着它反查调用链以确认是否掩盖未收口缺陷；
    - 如果改动触及契约类文档或 SOP，按 [`docs/development/writing-conventions.md`](../../../docs/development/writing-conventions.md) §5 只核对本次新写或改动的句子。
    预期：形成独立的 Standards 轴发现清单，明确区分「硬违规（引用具体规范文件）」与「结构建议（判断类）」。
 5. 对所有功能/边界/回归类候选发现执行**运行证明**：
@@ -68,4 +69,7 @@ disable-model-invocation: true
 - 门型：<双向门 / 单向门>
 - 爆炸半径：<范围说明>
 - 回滚限制：<可逆回滚路径或单向门约束>
+
+## 已排除候选（可选）
+- <仅当本轮排查并否决过高危候选时填写 1–2 行及依据；无则省略本节>
 ```
