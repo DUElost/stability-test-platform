@@ -69,6 +69,7 @@ from backend.services.jira_handoff_identity import (
     classify_issue_baseline,
     safe_xls_cell,
 )
+from backend.services.report_service import classify_event_risk_level
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,30 @@ def _risk_label_to_rank(label: Any) -> int:
 def _rank_to_risk_label(rank: Any) -> str:
     mapping = {3: "S", 2: "A", 1: "B", 0: "UNKNOWN"}
     return mapping.get(int(rank or 0), "UNKNOWN")
+
+
+def _aggregate_group_risk_label(rows: Sequence[_OccurrenceView]) -> str:
+    """按 issue_signature_id 组聚合风险级别：单事件级别 + ADR-0045 频次升级。
+
+    不降级单事件 ``S``；未知事件保持 ``UNKNOWN``（绝不静默折成 ``B``）。
+    """
+    count = len(rows)
+    if count <= 0:
+        return "UNKNOWN"
+    worst_rank = 0
+    frequency_rank_by_label: dict[str, int] = {}
+    for row in rows:
+        rank = _risk_label_to_rank(row.risk_level)
+        label = str(row.event_subtype or "")
+        if label not in frequency_rank_by_label:
+            frequency_rank_by_label[label] = _risk_label_to_rank(
+                classify_event_risk_level(label, count)
+            )
+        if frequency_rank_by_label[label] > rank:
+            rank = frequency_rank_by_label[label]
+        if rank > worst_rank:
+            worst_rank = rank
+    return _rank_to_risk_label(worst_rank)
 
 
 def _safe_segment(raw: Any, fallback: str, *, max_len: int = 120) -> str:
@@ -1739,8 +1764,7 @@ def _build_package_artifacts(
                 for r in sig_rows
             ]
             baseline_class = classify_issue_baseline(baseline_classes)
-            max_rank = max(_risk_label_to_rank(r.risk_level) for r in sig_rows)
-            risk_label = _rank_to_risk_label(max_rank)
+            risk_label = _aggregate_group_risk_label(sig_rows)
             device_ids = sorted({str(r.device_serial) for r in sig_rows if r.device_serial})
             source_runs = sorted({int(r.plan_run_id) for r in sig_rows})
             occurred_times = [_as_utc(r.occurred_at) or _MIN_UTC for r in sig_rows]

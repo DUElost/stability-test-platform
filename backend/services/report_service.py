@@ -125,6 +125,48 @@ def classify_single_event_risk_level(label: Optional[str]) -> Optional[str]:
     return worst
 
 
+# 频次升级评级表（ADR-0045）：与 _SINGLE_EVENT_RISK_PATTERNS 相同的词边界正则，
+# 但保留每条规则的 threshold 以评估 ANR >= 10 / Java/JE >= 3 / Native/NE >= 2 升 A。
+_FREQUENCY_RISK_PATTERNS: tuple[tuple[re.Pattern[str], str, int], ...] = tuple(
+    (
+        re.compile(rf"(?<![a-z0-9]){re.escape(str(rule['keyword']))}(?![a-z0-9])"),
+        str(rule["level"]),
+        int(rule["threshold"]),
+    )
+    for rule in _RISK_RATING_RULES
+)
+
+
+def classify_event_risk_level(label: Optional[str], count: Optional[int]) -> Optional[str]:
+    """按事件标签与频次判定 ADR-0045 风险级别（``S`` / ``A`` / ``B``），未知返回 ``None``。
+
+    行为与 :func:`classify_single_event_risk_level` 一致地使用词边界匹配（避免 ``"ne"``
+    / ``"je"`` 误命中 ``NONE`` / ``KERNEL_INFO`` / ``REJECT``），并按 ``count`` 应用
+    ``_RISK_RATING_RULES`` 的频次升级阈值；无匹配/未知事件返回 ``None``，绝不静默折成 ``B``。
+    不修改旧私有 :func:`_classify_subtype` 对 V1 的存量行为。
+    """
+    if not isinstance(label, str):
+        return None
+    try:
+        normalized_count = int(count)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if normalized_count < 1:
+        return None
+    lowered = " ".join(label.strip().lower().split())
+    if not lowered:
+        return None
+    worst = classify_single_event_risk_level(label)
+    for pattern, level, threshold in _FREQUENCY_RISK_PATTERNS:
+        if normalized_count >= threshold and pattern.search(lowered):
+            if (
+                worst is None
+                or _RISK_SEVERITY_ORDER.get(level, 0) > _RISK_SEVERITY_ORDER.get(worst, 0)
+            ):
+                worst = level
+    return worst
+
+
 def _classify_subtype(subtype: str, count: int) -> str:
     lowered = subtype.lower()
     matched: dict[str, str] = {}
