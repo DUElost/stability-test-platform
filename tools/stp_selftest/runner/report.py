@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from .judge import Findings, verdict
+from .reclaim import check_reclaim
 from .scenario import Scenario
 from .timing import measurements
 
@@ -62,6 +63,8 @@ def summarize(directory, supplement=None):
             issues.missing.update(result["missing"])
             if cfg.timing:
                 result["clocks"] = measurements(record, result)
+            if cfg.case == "abort":
+                result["abort"] = abort_totals(result["devices"])
             result["peaks"] = trend(record["samples"])
             result["dispatch_late_s"] = entry.get("dispatch_late_s")
             reports.append(result)
@@ -141,6 +144,54 @@ def diagnostic_lines(evidence):
     return ["", "### 逐 Job 异常证据", "", *lines]
 
 
+def abort_totals(devices):
+    def total(values):
+        return sum(values) if values and None not in values else None
+
+    counts = {k: total([d["abort"][k] for d in devices]) for k in ("confirmed", "saved", "gap")}
+    return dict(**counts, platform=total([d["platform"] for d in devices]))
+
+
+RELATIONS = {
+    "ready_before_request": "请求前已就绪",
+    "inflight_ready_before_receipt": "请求前受理，请求与回执间就绪",
+    "inflight_ready_after_receipt": "请求前受理，回执后就绪",
+    "accepted_during_stop": "请求后、进入收尾前受理",
+    "accepted_after_stop": "停止后新受理",
+    "dispatch_before_stop_or_uncertain": "停止后受理，无法证明停止后发令",
+    "pending": "在途待核实",
+    "ignored": "受理后未执行",
+    "unknown": "时间关系未验证",
+}
+
+
+def abort_lines(row):
+    def show(value):
+        return "未知" if value is None else str(value)
+
+    a = row["abort"]
+    lines = ["", "### P07 普通中止", "",
+             f"有效 {row['effective']}，专项确认 {show(a['confirmed'])}，成功明细 {show(a['saved'])}，"
+             f"平台 {show(a['platform'])}，有效减确认 {show(a['gap'])}。",
+             "时间均为轮次起点后的秒数。旧样本仅用请求前采样作下界。停止依据该 Job 因中止进入收尾的日志。", "",
+             "| 设备 | Job | 请求前采样 | 请求 | 回执 | 控制处理 | 进入收尾 | 有效 | 确认 | 明细 | 差额 |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for d in row["devices"]:
+        detail = d["abort"]
+        values = [detail[k] for k in ("pre_sample_s", "request_s", "receipt_s", "control_s", "stop_s")]
+        values.extend([d["effective"], detail["confirmed"], detail["saved"], detail["gap"]])
+        lines.append(f"| {d['serial']} | {d['job']} | " + " | ".join(map(show, values)) + " |")
+    lines += ["", "| 设备 | 周期 | 重试序号 | 发令 | 受理 | 启动标识变化 | 就绪 | 首见确认 | 已保存 | 时间关系 |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for d in row["devices"]:
+        for cmd in d["abort"]["attempts"]:
+            values = [cmd["sent_s"], *(cmd["times_s"].get(k) for k in ("accepted", "changed", "ready")),
+                      cmd["first_confirm_s"], {True: "是", False: "否", None: "未知"}[cmd["saved"]]]
+            lines.append(f"| {d['serial']} | {cmd['cycle']} | {cmd['retry']} | "
+                         + " | ".join(map(show, values)) + f" | {RELATIONS[cmd['relation']]} |")
+    return lines
+
+
 def markdown(result):
     label = "候选标识" if "profile" in result else "候选提交"
     lines = [f"# STP 自测 · {result['status']}", "",
@@ -191,12 +242,47 @@ def markdown(result):
         for d in r["devices"]:
             lines.append(f"| {d['serial']} | {d['job']} | {d['expected'] if d['expected'] is not None else '中止'} "
                          f"| {d['attempts']} | {d['retries']} | {d['effective']} | {d['platform']} | {d['status']} |")
+        if "abort" in r:
+            lines.extend(abort_lines(r))
         lines.extend(diagnostic_lines(r["evidence"]))
+    if "reclaim" in result:
+        follow = result["reclaim"]
+        lines += ["", "## 原设备再认领", "", f"后续 PlanRun {follow['run']}，再认领判定 {follow['status']}。"]
+        lines.extend(f"- {d['serial']} · Job {d['previous_job']} → {d['job']}" for d in follow["devices"])
+    elif result["case"] == "abort":
+        lines += ["", "未指定再认领证据，本报告不判定下一次认领。"]
     return "\n".join(lines) + "\n"
 
 
-def render(output, supplement=None):
+def combine(*results):
+    issues = Findings()
+    for item in results:
+        issues.fail.update(item["failures"])
+        issues.missing.update(item["missing"])
+    return issues.result()
+
+
+def paired(output, reclaim):
+    issues = Findings()
+    devices, follow = [], None
+    try:
+        if reclaim.resolve() != reclaim.absolute():
+            raise ValueError("indirect_archive")
+        follow = summarize(reclaim)
+        issues.fail.update(follow["failures"])
+        issues.missing.update(follow["missing"])
+        devices = check_reclaim(output, reclaim, issues)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        issues.missing.add("reclaim_evidence")
+    rounds = follow["rounds"] if follow else []
+    return dict(**issues.result(), devices=devices, run=rounds[0]["run"] if len(rounds) == 1 else None)
+
+
+def render(output, supplement=None, *, reclaim=None):
     result = summarize(output, supplement)
+    if reclaim is not None:
+        result["reclaim"] = paired(output, reclaim)
+        result.update(combine(result, result["reclaim"]))
     for name, text in (("report.json", json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n"),
                        ("report.md", markdown(result))):
         dest = output / name

@@ -809,6 +809,9 @@ def test_redacts_job_failure_and_never_sends_mutation_twice():
 
 def test_abort_receipt_does_not_hide_a_second_ready_boot():
     cfg, _, r = sample()
+    r["started_at"] = 1
+    for i, event in enumerate(r["events"], 1):
+        event["at"] = f"1970-01-01T00:00:{i + 1:02d}Z"
     cfg = cfg.model_copy(update={"case": "abort"})
     sn = "P1H01D01"
     run = r["platform"]

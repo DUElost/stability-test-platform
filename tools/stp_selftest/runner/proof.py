@@ -16,12 +16,21 @@ from . import bridge
 from .campaign import campaign
 from .diagnostics import AgentJournal, audit_events
 from .environment import HERE, READ_STATE, snapshot, u3
+from .reclaim import can_reclaim
+from .report import render, summarize
 from .scenario import Scenario, check
 
 
-def sandbox(repo, root, scenarios, output):
+def sandbox(repo, root, scenarios, output, *, reclaim=None):
     lab = u3(repo)
     configs = [Scenario.model_validate_json(p.read_bytes()) for p in scenarios]
+    if reclaim:
+        abort = configs[-1]
+        probe = Scenario.model_validate_json(reclaim.read_bytes())
+        check(abort.case == "abort" and probe.case == "normal" and abort.rounds == probe.rounds == 1
+              and abort.pools == probe.pools and abort.concurrency == probe.concurrency == 1
+              and (abort.pools == "all" or len(abort.pools) == 1), "reclaim_requires_same_single_pool")
+        configs.append(probe)
     cfg = configs[0]
     check(cfg.timing and all(c.timing == cfg.timing for c in configs), "proof_requires_same_timing")
     check(all(c.stage == cfg.stage and c.candidate == cfg.candidate and c.plan_id is None
@@ -36,7 +45,8 @@ def sandbox(repo, root, scenarios, output):
     with tempfile.TemporaryDirectory(prefix="stp-u4-", dir=Path.home()) as tmp:
         scratch = Path(tmp)
         (scratch / "state").mkdir()
-        (scratch / "cases").write_text(json.dumps([c.model_dump() for c in configs]))
+        (scratch / "cases").write_text(json.dumps(dict(cases=[c.model_dump() for c in configs],
+                                                       reclaim=bool(reclaim))))
         (scratch / "hosts").write_text("127.0.0.1 localhost server db cache\n")
         (scratch / "passwd").write_text(f"p1:x:{os.getuid()}:{os.getgid()}:p1:/tmp:/bin/sh\n")
         (scratch / "group").write_text(f"p1:x:{os.getgid()}:\n")
@@ -132,6 +142,18 @@ class Sandbox:
                                      shared_free=fs.f_bavail * fs.f_frsize)
 
 
+def verify_reclaim(env, probe, root, out):
+    """One separate observation of returned devices, never a retry of the abort."""
+    follow = out / "reclaim"
+    index = json.loads((out / "index.json").read_bytes())
+    if (not index.get("stop_requested") and not (root / "STOP").exists()
+            and not (out / "STOP").exists() and can_reclaim(summarize(out))):
+        follow.mkdir()
+        campaign(env, Scenario.model_validate(dict(probe, plan_id=index["plan_id"])), follow,
+                 group_stop=root / "STOP")
+    return render(out, reclaim=follow)
+
+
 def isolated():
     check(Path.cwd() == Path("/project") and os.readlink("/proc/self/ns/net") != sys.argv[1]
           and os.readlink("/proc/self/ns/pid") != sys.argv[2] and not Path("/dev/bus/usb").exists()
@@ -147,13 +169,18 @@ def isolated():
         env = Sandbox(stack, exercise)
         plan_id = None
         root = Path("/report")
-        for i, raw in enumerate(json.loads(Path("/scenario.json").read_bytes())):
+        spec = json.loads(Path("/scenario.json").read_bytes())
+        cases = spec["cases"]
+        probe = cases.pop() if spec["reclaim"] else None
+        for i, raw in enumerate(cases):
             if (root / "STOP").exists():
                 return 2
             out = root / f"next-{i:02d}" if i else root
             out.mkdir(exist_ok=True)
             cfg = Scenario.model_validate(dict(raw, plan_id=plan_id))
             result = campaign(env, cfg, out, group_stop=root / "STOP")
+            if probe and i == len(cases) - 1:
+                return verify_reclaim(env, probe, root, out)
             if result:
                 return result
             plan_id = json.loads((out / "index.json").read_bytes())["plan_id"]
