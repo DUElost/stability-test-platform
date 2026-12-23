@@ -34,11 +34,13 @@ from .critical_section import (
 ENV_CRITICAL_SECTION_STEP_KEY = "STP_CRITICAL_SECTION_STEP_KEY"
 from .contracts.capabilities import ATOMIC_COMMIT, AGENT_CAPABILITIES
 from .identity import read_boot_id
+from .powercycle_guard import finish_guard
 from .contracts.device_return import (
     disarm_execution_budget, probe_result_policy, PLATFORM_INTERRUPTED_EXIT_CODES,
     DISARM_QUEUE_SECONDS, DISARM_JOB_MAX_SECONDS, PROBE_READBACK_VALUES,
 )
 import codecs
+from contextlib import ExitStack
 
 import hashlib
 
@@ -1187,6 +1189,8 @@ class PipelineEngine:
         self._teardown_checkpoint_meta: Optional[tuple[str, str]] = None
         self._shared: dict = {}
         self._canceled = False
+        self._control_abort = False
+        self._teardown_blocked = False
         self._force_abort = False
         self._process_lock = threading.Lock()
         self._active_process: Optional[subprocess.Popen] = None
@@ -1304,6 +1308,9 @@ class PipelineEngine:
         definitive-loss paths via JobRunnerState.notify_lease_lost_for_disarm.
         """
         self._lease_lost_for_disarm = True
+
+    def mark_control_abort(self) -> None:
+        self._control_abort = True
 
     def cancel(self, force: bool = False):
         """Signal cancellation; terminate the running script unless protected.
@@ -2759,7 +2766,11 @@ class PipelineEngine:
             err_path = os.path.join(ctx.log_dir, f"{ctx.phase}_{safe}.err.log")
             log_paths = (out_path, err_path)
         proc = None
+        guards = ExitStack()
         try:
+            options = _popen_isolation_kwargs()
+            if name == "powercycle_adb_finish" and ctx.phase == "teardown":
+                options.update(guards.enter_context(finish_guard(self, ctx, env)))
             proc = subprocess.Popen(
                 cmd,
                 env=env,
@@ -2767,7 +2778,7 @@ class PipelineEngine:
                 stderr=subprocess.PIPE,
                 text=True,
                 cwd=resolved.cwd or None,
-                **_popen_isolation_kwargs(),
+                **options,
             )
             # #1003：组身份必须在任何 wait/poll 之前留存 —— 父被回收后
             # os.getpgid 就查不到了，而残留子孙仍要按组收敛。
@@ -2877,6 +2888,7 @@ class PipelineEngine:
         except Exception as exc:
             return StepResult(success=False, exit_code=1, error_message=str(exc))
         finally:
+            guards.close()
             if gate is not None and cs_sock is not None:
                 gate.stop_ipc_server(script_exited=proc is not None and proc.poll() is not None)
         stdout = stdout or ""
