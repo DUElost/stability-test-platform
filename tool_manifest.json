@@ -866,9 +866,17 @@
           "artifact": "packages/flash_firmware_unisoc/1.0.9.tar.gz",
           "package_sha256": "d2b5b59ed675fcad5970db99d8ea1ebaeca989e5c6886573f16cec0694649bb5",
           "python": null,
-          "retired": false,
+          "retired": true,
           "script": "flash_firmware_unisoc.py",
           "version": "1.0.9"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc/1.0.10.tar.gz",
+          "package_sha256": "8265fe715727b53079e04c77ec32dfc5102af6dc023851aaa49d1098800d7931",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc.py",
+          "version": "1.0.10"
         }
       ]
     },

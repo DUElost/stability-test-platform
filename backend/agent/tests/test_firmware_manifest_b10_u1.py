@@ -391,6 +391,86 @@ def test_stage_unisoc_fastboot_only_excludes_sparse_and_fdl(tmp_path: Path):
     assert not (root / "images" / "bsl" / "super_trimmed.img").exists()
 
 
+def test_stage_unisoc_fastboot_includes_deltanv_whitelist_only(tmp_path: Path):
+    """#4597：fastboot profile 仅白名单放行 deltanv（非受保护分区、含有效镜像），
+    其余 preserve=true 保护分区（prodnv/miscdata）仍一律排除。"""
+    stage = _load_stage()
+    root = tmp_path / "a57-deltanv"
+    root.mkdir()
+    _write(root / "manifest.json", json.dumps({"family": "A57", "version": "B19"}))
+    plan = {
+        "entries": [
+            {"id": "Boot", "file": "boot.img", "partitions": ["boot_a"]},
+            {
+                "id": "Modem_LTE_DELTANV",
+                "file": "deltanv.bin",
+                "preserve": True,
+                "partitions": ["l_deltanv_a"],
+            },
+            {
+                "id": "Modem_NR_DELTANV",
+                "file": "nr_deltanv.bin",
+                "preserve": True,
+                "partitions": ["nr_deltanv_a"],
+            },
+            {
+                "id": "OEM_NV",
+                "file": "oem_deltanv.bin",
+                "preserve": True,
+                "partitions": ["l_deltanv_b"],
+            },
+            {
+                "id": "ProdNV",
+                "file": "prodnv.img",
+                "preserve": True,
+                "partitions": ["prodnv"],
+            },
+            {
+                "id": "MiscData",
+                "file": "miscdata.img",
+                "preserve": True,
+                "partitions": ["miscdata"],
+            },
+            {
+                "id": "Modem_LTE_DELTANV",
+                "file": "miscdata_guard.img",
+                "preserve": True,
+                "partitions": ["miscdata"],
+            },
+            {
+                "id": "Modem_LTE_DELTANV",
+                "preserve": True,
+                "partitions": ["l_deltanv_a"],
+            },
+        ]
+    }
+    _write(root / "images" / "plan.json", json.dumps(plan))
+    for name in (
+        "boot.img",
+        "deltanv.bin",
+        "nr_deltanv.bin",
+        "oem_deltanv.bin",
+        "prodnv.img",
+        "miscdata.img",
+        "miscdata_guard.img",
+    ):
+        _write(root / "images" / name, b"x")
+
+    result = stage.stage_version_dir(root)
+    files = {e["relpath"] for e in result["profiles"]["unisoc_fastboot"]["files"]}
+    assert files == {
+        "manifest.json",
+        "images/plan.json",
+        "images/boot.img",
+        "images/deltanv.bin",
+        "images/nr_deltanv.bin",
+        "images/oem_deltanv.bin",
+    }
+    assert "images/prodnv.img" not in files
+    assert "images/miscdata.img" not in files
+    assert "images/miscdata_guard.img" not in files
+
+
 def test_stage_unisoc_fastboot_and_bsl_trimmed_super(tmp_path: Path):
     stage = _load_stage()
     root = tmp_path / "p525"
