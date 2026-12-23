@@ -1,0 +1,36 @@
+{
+  "business": "10.203.46.0/24",
+  "data": "10.203.47.0/24",
+  "hosts": [
+    {
+      "name": "H01",
+      "offset": 11,
+      "volume": "h01",
+      "serial_prefix": "P1H01D"
+    },
+    {
+      "name": "H02",
+      "offset": 12,
+      "volume": "h02",
+      "serial_prefix": "P1H02D"
+    },
+    {
+      "name": "H03",
+      "offset": 13,
+      "volume": "h03",
+      "serial_prefix": "P1H03D"
+    },
+    {
+      "name": "H04",
+      "offset": 14,
+      "volume": "h04",
+      "serial_prefix": "P1H04D"
+    },
+    {
+      "name": "H05",
+      "offset": 15,
+      "volume": "h05",
+      "serial_prefix": "P1H05D"
+    }
+  ]
+}
