@@ -65,6 +65,12 @@ EXPORT_STATUS_SUCCEEDED = "SUCCEEDED"
 EXPORT_STATUS_FAILED = "FAILED"
 
 EXPORT_ERROR_CANCELLED_BY_OPERATOR = "cancelled_by_operator"
+EXPORT_ERROR_RECLAIMED_STALE_PENDING = "delivery_export_reclaimed_stale_pending"
+EXPORT_ERROR_RECLAIMED_EXPIRED_RUNNING = "delivery_export_reclaimed_expired_running"
+
+# 惰性回收受控阈值（#4624 U5）：PENDING 行 claim_expires_at 恒为空，created_at 超过
+# 该时长仍未被认领即判僵死；RUNNING 行按 claim_expires_at <= now 判过期。
+PENDING_EXPORT_STALE_TIMEOUT = timedelta(seconds=300)
 
 EXPORT_DISPATCH_SCHEMA = "stp.v2_delivery_export_dispatch"
 EXPORT_DISPATCH_SCHEMA_VERSION = "1.0"
@@ -469,6 +475,76 @@ async def _resolve_exported_package_request(
     )
 
 
+def _stale_export_reclaim_reason(row: V2DeliveryExport, *, now: datetime) -> Optional[str]:
+    """判定 active 导出是否可惰性回收；仍活跃返回 ``None``。"""
+    ts = _as_utc(now) or _utcnow()
+    status = str(row.status)
+    if status == EXPORT_STATUS_PENDING:
+        created = _as_utc(row.created_at) or _as_utc(row.updated_at)
+        if created is None or ts - created >= PENDING_EXPORT_STALE_TIMEOUT:
+            return "stale_pending"
+        return None
+    if status == EXPORT_STATUS_RUNNING:
+        expires_at = _as_utc(row.claim_expires_at)
+        if expires_at is None or expires_at <= ts:
+            return "expired_running"
+        return None
+    return None
+
+
+async def _reclaim_stale_export(
+    session: AsyncSession,
+    row: V2DeliveryExport,
+    *,
+    reason: str,
+    now: datetime,
+    user_id: Optional[int],
+    username: Optional[str],
+    request: Optional[Any],
+) -> None:
+    """将僵死 PENDING / 过期 RUNNING 导出惰性回收为 FAILED 并写审计（零新表/零调度器）。"""
+    previous_status = str(row.status)
+    if reason == "stale_pending":
+        error_code = EXPORT_ERROR_RECLAIMED_STALE_PENDING
+        error_detail = (
+            "reclaimed stale PENDING Stage B export during new export request "
+            f"(unclaimed beyond {int(PENDING_EXPORT_STALE_TIMEOUT.total_seconds())}s)"
+        )
+    else:
+        error_code = EXPORT_ERROR_RECLAIMED_EXPIRED_RUNNING
+        error_detail = (
+            "reclaimed expired RUNNING Stage B export during new export request "
+            "(claim_expires_at elapsed)"
+        )
+    row.status = EXPORT_STATUS_FAILED
+    row.error_code = error_code
+    row.error_detail = error_detail[:1024]
+    row.completed_at = now
+    row.updated_at = now
+    await record_audit_async(
+        session,
+        # 复用 audit_log_cleanup.py 已登记的 action 白名单，在 details 注明回收原因（#4624 复核提示）
+        action="v2_delivery_export_failed",
+        resource_type="v2_delivery_export",
+        resource_id=str(row.export_id),
+        details={
+            "package_id": str(row.package_id),
+            "root_plan_run_id": int(row.root_plan_run_id),
+            "previous_status": previous_status,
+            "attempt": int(row.attempt or 0),
+            "exporter_host_id": row.exporter_host_id,
+            "error_code": error_code,
+            "reclaim_reason": reason,
+            "claim_expires_at": _iso(row.claim_expires_at),
+            "created_at": _iso(row.created_at),
+            "reclaimed_by_request": True,
+        },
+        user_id=user_id,
+        username=username,
+        request=request,
+    )
+
+
 async def request_delivery_export(
     session: AsyncSession,
     package_id: str,
@@ -592,7 +668,7 @@ async def request_delivery_export(
             if session.in_transaction():
                 await session.rollback()
 
-    active = (
+    active_rows = (
         await session.execute(
             select(V2DeliveryExport)
             .where(
@@ -600,19 +676,38 @@ async def request_delivery_export(
                 V2DeliveryExport.status.in_((EXPORT_STATUS_PENDING, EXPORT_STATUS_RUNNING)),
             )
             .with_for_update()
-            .limit(1)
         )
-    ).scalar_one_or_none()
-    if active is not None:
-        active_export_id = str(active.export_id)
-        active_status = str(active.status)
-        await session.rollback()
-        raise DeliveryV2Error(
-            409,
-            "delivery_export_in_progress",
-            f"an active Stage B export already exists for package {pkg_id}: {active_export_id}",
-            payload={"export_id": active_export_id, "status": active_status},
+    ).scalars().all()
+    reclaim_plan: list[tuple[V2DeliveryExport, str]] = []
+    for active in active_rows:
+        reason = _stale_export_reclaim_reason(active, now=ts)
+        if reason is None:
+            active_export_id = str(active.export_id)
+            active_status = str(active.status)
+            await session.rollback()
+            raise DeliveryV2Error(
+                409,
+                "delivery_export_in_progress",
+                f"an active Stage B export already exists for package {pkg_id}: {active_export_id}",
+                payload={"export_id": active_export_id, "status": active_status},
+            )
+        reclaim_plan.append((active, reason))
+
+    reclaimed_exports: list[V2DeliveryExport] = []
+    for stale_row, reclaim_reason in reclaim_plan:
+        await _reclaim_stale_export(
+            session,
+            stale_row,
+            reason=reclaim_reason,
+            now=ts,
+            user_id=user_id,
+            username=username,
+            request=request,
         )
+        reclaimed_exports.append(stale_row)
+    if reclaimed_exports:
+        # 先释放局部唯一索引 uq_v2_delivery_export_one_active_per_pkg，再插入新 PENDING 行
+        await session.flush()
 
     ts_compact = _as_utc(ts).strftime("%Y%m%d_%H%M%S")  # type: ignore[union-attr]
     export_id = f"exp_{ts_compact}_{uuid.uuid4().hex[:8]}"
@@ -659,6 +754,9 @@ async def request_delivery_export(
             "delivery_export_in_progress",
             f"concurrent Stage B export already active for package {pkg_id}",
         ) from exc
+
+    for old_row in reclaimed_exports:
+        await _emit_export_status_best_effort(old_row, event_reason="reclaimed")
 
     subject = get_delivery_v2_export_settings().stp_v2_delivery_export_subject.strip()
     dispatch_payload = json.dumps(
@@ -1120,8 +1218,14 @@ def _validate_resolved_vendor_path(
     serial: str,
     entry: str,
     resolved_path: str,
+    archive_sha256: Optional[str] = None,
 ) -> str:
-    """强校验执行器回传的真实厂商共享路径，严防越根、穿越或平台布局漂移。"""
+    """强校验执行器回传的真实厂商共享路径，严防越根、穿越或平台布局漂移。
+
+    同切片复用 `(serial, entry)` 且内容不同时，执行器使用确定性安全后缀
+    `<entry>__<archive sha256[:8]>` 落盘（#4624 U5）；此处仅放行与当前代表归档
+    sha256 精确匹配的后缀，其余任意后缀/路径穿越一律 400 拒绝。
+    """
     cleaned = str(resolved_path or "").strip()
     if not cleaned or "\\" in cleaned or _CONTROL_CHAR_RE.search(cleaned) or ".." in Path(cleaned).parts:
         raise DeliveryV2Error(
@@ -1129,33 +1233,43 @@ def _validate_resolved_vendor_path(
             "delivery_export_invalid_vendor_path",
             f"invalid resolved_vendor_path: {resolved_path!r}",
         )
+    allowed_entries = [entry]
+    sha = str(archive_sha256 or "").strip().lower()
+    if _SHA256_HEX_RE.match(sha):
+        allowed_entries.append(f"{entry}__{sha[:8]}")
     if platform == "unisoc":
-        expected = f"{vendor_prefix}/{target_folder_name}/{slice_dir_name}/{serial}/{entry}/"
-        if cleaned != expected:
+        candidates = tuple(
+            f"{vendor_prefix}/{target_folder_name}/{slice_dir_name}/{serial}/{candidate}/"
+            for candidate in allowed_entries
+        )
+        if cleaned not in candidates:
             raise DeliveryV2Error(
                 400,
                 "delivery_export_invalid_vendor_path",
-                f"UNISOC resolved_vendor_path mismatch: want {expected!r}, got {cleaned!r}",
+                f"UNISOC resolved_vendor_path mismatch: want one of {candidates!r}, got {cleaned!r}",
             )
         return cleaned
 
-    # MTK：必须落在 <prefix>/<target>/<slice_dir>/<serial>/aee_exp/<entry>/<*.DEC>/__exp_main.txt
-    prefix = f"{vendor_prefix}/{target_folder_name}/{slice_dir_name}/{serial}/aee_exp/{entry}/"
+    # MTK：必须落在 <prefix>/<target>/<slice_dir>/<serial>/aee_exp/<entry|entry__sha8>/<*.DEC>/__exp_main.txt
     suffix = "/__exp_main.txt"
-    if not cleaned.startswith(prefix) or not cleaned.endswith(suffix):
-        raise DeliveryV2Error(
-            400,
-            "delivery_export_invalid_vendor_path",
-            f"MTK resolved_vendor_path does not match expected prefix/suffix: {cleaned!r}",
-        )
-    dec_dir = cleaned[len(prefix) : -len(suffix)]
-    if not dec_dir or "/" in dec_dir or "\\" in dec_dir or ".." in dec_dir or not dec_dir.endswith(".DEC"):
-        raise DeliveryV2Error(
-            400,
-            "delivery_export_invalid_vendor_path",
-            f"MTK resolved_vendor_path has invalid .DEC directory segment: {dec_dir!r}",
-        )
-    return cleaned
+    if cleaned.endswith(suffix):
+        for candidate in allowed_entries:
+            prefix = f"{vendor_prefix}/{target_folder_name}/{slice_dir_name}/{serial}/aee_exp/{candidate}/"
+            if not cleaned.startswith(prefix):
+                continue
+            dec_dir = cleaned[len(prefix) : -len(suffix)]
+            if not dec_dir or "/" in dec_dir or "\\" in dec_dir or ".." in dec_dir or not dec_dir.endswith(".DEC"):
+                raise DeliveryV2Error(
+                    400,
+                    "delivery_export_invalid_vendor_path",
+                    f"MTK resolved_vendor_path has invalid .DEC directory segment: {dec_dir!r}",
+                )
+            return cleaned
+    raise DeliveryV2Error(
+        400,
+        "delivery_export_invalid_vendor_path",
+        f"MTK resolved_vendor_path does not match expected prefix/suffix: {cleaned!r}",
+    )
 
 
 async def render_delivery_export_final_xls(
@@ -1304,6 +1418,7 @@ async def render_delivery_export_final_xls(
                 serial=str(rep["serial"]),
                 entry=str(rep["entry"]),
                 resolved_path=paths_map[occ_key],
+                archive_sha256=str(rep.get("sha256") or ""),
             )
             prepared_issues.append({**dict(issue), "preview_path": verified_vpath})
 
