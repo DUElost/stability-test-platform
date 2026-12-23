@@ -57,15 +57,24 @@ def render(root, spec, project, image, user):
     return cfg
 
 
-def prepare(root, source):
+def load_selection(path: Path) -> dict[str, str]:
+    raw = read(path)
+    require(isinstance(raw, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()),
+            "invalid selection input")
+    return raw
+
+
+def prepare(root, source, selection=None):
     check_root(root)
+    if selection is not None and not isinstance(selection, dict):
+        raise ValueError("invalid selection input")
     spec = read(source)
     project = "stp-p1-" + secrets.token_hex(6)
     inventory(spec, project, "5x10")
     root.mkdir(mode=0o700)
     for sub in ("context", "private", "state", "evidence"):
         (root / sub).mkdir(mode=0o700)
-    versions = candidate(root / "context")
+    versions = candidate(root / "context", selection)
     write(root / "evidence/versions.json", versions)
     private = root / "private"
     for key in ("admin", "db", "agent", "cache", "jwt"):
@@ -125,6 +134,8 @@ def main():
         sub.add_argument("root", type=Path)
         if action == "prepare":
             sub.add_argument("--inventory", type=Path, default=HERE / "inventory.json")
+            sub.add_argument("--selection", type=Path,
+                             help="JSON map of package name to version for this isolated candidate")
         if action in ("start", "check"):
             sub.add_argument("--stage", choices=STAGES, required=True)
         if action in ("validate", "start"):
@@ -135,7 +146,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "prepare":
-        return prepare(args.root, args.inventory)
+        return prepare(args.root, args.inventory,
+                       load_selection(args.selection) if args.selection else None)
     if args.action == "validate":
         for stage in STAGES:
             run, manifest, _ = load(args.root, stage)
