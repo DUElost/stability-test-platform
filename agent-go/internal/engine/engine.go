@@ -26,6 +26,10 @@ const (
 	DefaultMaxForceDisarmTimeout   = 30 * time.Second
 	DefaultMonitorFailureThreshold = 3
 	DefaultCleanupStepTimeout      = 15 * time.Second
+	// DefaultBootCompletedRestartBudget is the restart/reboot tolerance for the
+	// Stage 4A check_boot_completed readiness gate on online-expected jobs
+	// (ADR-0072 D2.1: default_abnormal_offline_seconds = 1800).
+	DefaultBootCompletedRestartBudget = 1800 * time.Second
 )
 
 var (
@@ -79,8 +83,13 @@ type ManagerConfig struct {
 	MaxForceDisarmLimit     time.Duration
 	MonitorFailureThreshold int
 	RequireBootCompleted4A  bool
-	Clock                   func() time.Time
-	OnError                 func(jobID int64, stage string, err error)
+	// BootCompletedRestartBudget bounds how long the Stage 4A
+	// check_boot_completed gate tolerates an online-expected device being
+	// unready (crash/reboot) before failing the job. <= 0 uses
+	// DefaultBootCompletedRestartBudget.
+	BootCompletedRestartBudget time.Duration
+	Clock                      func() time.Time
+	OnError                    func(jobID int64, stage string, err error)
 }
 
 // Manager orchestrates concurrent per-device six-stage executions on a single host.
@@ -95,6 +104,8 @@ type Manager struct {
 
 	mainRootCtx      context.Context
 	mainRootCancel   context.CancelFunc
+	flashRootCtx     context.Context
+	flashRootCancel  context.CancelFunc
 	disarmRootCtx    context.Context
 	disarmRootCancel context.CancelFunc
 	shuttingDown     atomic.Bool
@@ -104,6 +115,9 @@ type Manager struct {
 	bySerial        map[string]int64
 	highWaterEpochs map[int64]uint64
 	wg              sync.WaitGroup
+
+	// newTicker is injectable for deterministic Stage 4A timing tests.
+	newTicker func(time.Duration) (<-chan time.Time, func())
 }
 
 // NewManager constructs a V2 Six-Stage Execution Engine Manager.
@@ -148,6 +162,9 @@ func NewManager(
 	if cfg.MonitorFailureThreshold <= 0 {
 		cfg.MonitorFailureThreshold = DefaultMonitorFailureThreshold
 	}
+	if cfg.BootCompletedRestartBudget <= 0 {
+		cfg.BootCompletedRestartBudget = DefaultBootCompletedRestartBudget
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
@@ -156,6 +173,7 @@ func NewManager(
 	}
 
 	mainRootCtx, mainRootCancel := context.WithCancel(context.Background())
+	flashRootCtx, flashRootCancel := context.WithCancel(context.Background())
 	disarmRootCtx, disarmRootCancel := context.WithCancel(context.Background())
 	return &Manager{
 		cfg:              cfg,
@@ -167,11 +185,17 @@ func NewManager(
 		flashLanes:       NewFlashLanePool(cfg.FlashKLaneLimit),
 		mainRootCtx:      mainRootCtx,
 		mainRootCancel:   mainRootCancel,
+		flashRootCtx:     flashRootCtx,
+		flashRootCancel:  flashRootCancel,
 		disarmRootCtx:    disarmRootCtx,
 		disarmRootCancel: disarmRootCancel,
 		activeJobs:       make(map[int64]*activeJobHandle),
 		bySerial:         make(map[string]int64),
 		highWaterEpochs:  make(map[int64]uint64),
+		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(d)
+			return t.C, t.Stop
+		},
 	}, nil
 }
 
@@ -194,14 +218,21 @@ func (m *Manager) ActiveJobCount() uint32 {
 	return uint32(n)
 }
 
-// Shutdown signals all active jobs to stop Stages 1..4 and skip Stage 5B while
+// Shutdown signals active jobs to stop Stages 2..4 and skip Stage 5B while
 // preserving a bounded Stage 5A Device Disarm window (ADR-0073 D5.1 / D5.3).
-// disarmRootCtx is cancelled only after all jobs finish or ctx expires.
+// A flash critical section already executing in Stage 1 is respected within the
+// shutdown grace budget: flashRootCtx is cancelled only after ctx expires, at
+// which point the interrupted step records an INCOMPLETE flash_integrity debt
+// and still flushes its terminal report into the durable outbox. disarmRootCtx
+// is likewise cancelled only after all jobs finish or ctx expires.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.shuttingDown.Store(true)
 	m.mainRootCancel()
-	stopDisarmWatch := context.AfterFunc(ctx, m.disarmRootCancel)
-	defer stopDisarmWatch()
+	stopCriticalWatch := context.AfterFunc(ctx, func() {
+		m.flashRootCancel()
+		m.disarmRootCancel()
+	})
+	defer stopCriticalWatch()
 
 	done := make(chan struct{})
 	go func() {
@@ -210,12 +241,14 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		m.flashRootCancel()
 		m.disarmRootCancel()
 		return nil
 	case <-ctx.Done():
+		m.flashRootCancel()
 		m.disarmRootCancel()
-		// Give interrupted 5A goroutines a brief grace moment to flush INCOMPLETE
-		// reports into the durable disk outbox before returning.
+		// Give interrupted flash/5A goroutines a brief grace moment to flush
+		// INCOMPLETE/terminal reports into the durable disk outbox before returning.
 		select {
 		case <-done:
 		case <-time.After(500 * time.Millisecond):
@@ -278,6 +311,7 @@ func (m *Manager) Dispatch(cmd *agentv2.StageDispatchCommand) error {
 	}
 
 	mainCtx, mainCancel := context.WithCancel(m.mainRootCtx)
+	flashCtx, flashCancel := context.WithCancel(m.flashRootCtx)
 	disarmCtx, disarmCancel := context.WithCancel(m.disarmRootCtx)
 	collectCtx, collectCancel := context.WithCancel(m.mainRootCtx)
 
@@ -287,6 +321,7 @@ func (m *Manager) Dispatch(cmd *agentv2.StageDispatchCommand) error {
 		executionEpoch:    epoch,
 		leaseFencingToken: cloned.GetLeaseFencingToken(),
 		mainCancel:        mainCancel,
+		flashCancel:       flashCancel,
 		disarmCancel:      disarmCancel,
 		collectCancel:     collectCancel,
 		forceLimitFn:      m.effectiveForceDisarmLimit,
@@ -303,9 +338,10 @@ func (m *Manager) Dispatch(cmd *agentv2.StageDispatchCommand) error {
 		defer m.wg.Done()
 		defer handle.stopTimers()
 		defer mainCancel()
+		defer flashCancel()
 		defer disarmCancel()
 		defer collectCancel()
-		m.runJob(cloned, handle, mainCtx, disarmCtx, collectCtx)
+		m.runJob(cloned, handle, mainCtx, flashCtx, disarmCtx, collectCtx)
 	}()
 	return nil
 }
@@ -483,6 +519,7 @@ func (m *Manager) runJob(
 	cmd *agentv2.StageDispatchCommand,
 	handle *activeJobHandle,
 	mainCtx context.Context,
+	flashCtx context.Context,
 	disarmCtx context.Context,
 	collectCtx context.Context,
 ) {
@@ -560,18 +597,38 @@ func (m *Manager) runJob(
 
 	// ── STAGE 1: FLASH (ADR-0073 D2 — skips software init_return_check, uses K-Lane) ──
 	if len(parts.flash) > 0 {
+		// K-Lane queueing uses mainCtx: any abort (force=false or force=true) or
+		// shutdown cancels a waiting Acquire immediately (ADR-0065 queue isolation).
 		if err := m.flashLanes.Acquire(mainCtx); err != nil {
 			mainFailedReason = "flash_lane_acquire_aborted:" + err.Error()
 		} else {
 			footprints[FamilyFlashIntegrity] = true
 			flashOK := true
+			enteredCritical := false
 			for _, st := range parts.flash {
 				if strings.EqualFold(NormalizeActionName(st.GetActionName()), "init_return_check") {
 					// ADR-0073 D2.2: skip software init_return_check in Stage 1 FLASH (#4004/#4368).
 					m.emitProgress(info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st.GetStepId(), agentv2.StageExecutionOutcome_STAGE_OUTCOME_SKIPPED, nil, "skipped software init_return_check in Stage 1 FLASH (ADR-0073 D2.2)", "")
 					continue
 				}
-				res, err := m.runTrackedStep(mainCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st)
+				if !enteredCritical {
+					// A graceful abort or shutdown that landed before any critical
+					// section step started cancels immediately without touching hardware.
+					if ctxErr := mainCtx.Err(); ctxErr != nil {
+						flashOK = false
+						mainFailedReason = fmt.Sprintf("flash_aborted_before_critical_section:%s:%v", st.GetStepId(), ctxErr)
+						break
+					}
+				} else if ctxErr := flashCtx.Err(); ctxErr != nil {
+					// Only force=true abort or shutdown grace expiry cancels flashCtx.
+					flashOK = false
+					mainFailedReason = fmt.Sprintf("flash_step_error:%s:%v", st.GetStepId(), ctxErr)
+					break
+				}
+				enteredCritical = true
+				// Once the flash critical section is entered, execution runs on
+				// flashCtx so force=false abort waits for completion (ADR-0065 D2/D3).
+				res, err := m.runTrackedStep(flashCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st)
 				if err != nil || res.ExitCode != 0 {
 					flashOK = false
 					if err != nil {
@@ -899,6 +956,11 @@ func (m *Manager) runJob(
 			}
 		}
 
+		// Sample stage5ACtx.Err() BEFORE cancel5A(): cancelling the derived
+		// timeout context always sets context.Canceled, which must not be
+		// mistaken for a real 5A timeout/cancellation (otherwise families with
+		// no disarm step under force=true/Shutdown are mislabeled INCOMPLETE).
+		stage5AErr := stage5ACtx.Err()
 		if cancel5A != nil {
 			cancel5A()
 		}
@@ -920,9 +982,9 @@ func (m *Manager) runJob(
 					SkippedByOperator: true,
 					VerifiedAtUnixMs:  m.cfg.Clock().UnixMilli(),
 				}
-			} else if stage5ACtx.Err() != nil {
+			} else if stage5AErr != nil {
 				evidence := "disarm_timeout_or_cancelled"
-				if isForceBounded && errors.Is(stage5ACtx.Err(), context.DeadlineExceeded) {
+				if isForceBounded && errors.Is(stage5AErr, context.DeadlineExceeded) {
 					evidence = "force_disarm_timeout"
 				}
 				disarmResults[fam] = &agentv2.FamilyDisarmResult{
@@ -1015,7 +1077,9 @@ func (m *Manager) runJob(
 	// ── STAGE 5C: AGENT CLEANUP (Bounded, Local Resource Drain) ────────────────────
 	cleanupDegraded := false
 	if len(parts.cleanup5C) > 0 {
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), DefaultCleanupStepTimeout*time.Duration(len(parts.cleanup5C)))
+		// Bound 5C to the shutdown-aware root so SIGTERM cancels cleanup promptly
+		// and the terminal report still reaches the durable outbox within ShutdownGrace.
+		cleanupCtx, cancelCleanup := context.WithTimeout(m.mainRootCtx, DefaultCleanupStepTimeout*time.Duration(len(parts.cleanup5C)))
 		for _, st := range parts.cleanup5C {
 			res, err := m.runTrackedStep(cleanupCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5C_CLEANUP, st)
 			if err != nil || res.ExitCode != 0 {
@@ -1104,7 +1168,44 @@ func (m *Manager) runMonitor4ALoop(
 		return
 	}
 
+	budget := m.cfg.BootCompletedRestartBudget
+	if budget <= 0 {
+		budget = DefaultBootCompletedRestartBudget
+	}
+	// Online-expected jobs tolerate crash/reboot boot_completed unreadiness up
+	// to the configurable restart budget (ADR-0072 default_abnormal_offline_seconds
+	// = 1800s) instead of failing after 3×15s monitor ticks.
+	bootRestartTolerant := !offlineExpected
 	failureStreak4A := 0
+	var (
+		bootUnready      bool
+		bootUnreadySince time.Time
+	)
+	recordBootFailure := func(detail string) bool {
+		if bootRestartTolerant {
+			now := m.cfg.Clock()
+			if !bootUnready {
+				bootUnready = true
+				bootUnreadySince = now
+			}
+			if now.Sub(bootUnreadySince) >= budget {
+				onFatal(fmt.Sprintf("%s (restart_budget_exceeded=%s)", detail, budget))
+				return false
+			}
+			return true
+		}
+		failureStreak4A++
+		if failureStreak4A >= m.cfg.MonitorFailureThreshold {
+			onFatal(fmt.Sprintf("%s (streak=%d)", detail, failureStreak4A))
+			return false
+		}
+		return true
+	}
+	recordBootSuccess := func() {
+		bootUnready = false
+		bootUnreadySince = time.Time{}
+	}
+
 	runOneCycle := func() bool {
 		if ctx.Err() != nil {
 			return false
@@ -1126,9 +1227,12 @@ func (m *Manager) runMonitor4ALoop(
 				if ctx.Err() != nil {
 					return false
 				}
-				cycleOK = false
-				failDetail = "boot_completed_not_ready"
+				if !recordBootFailure("boot_completed_not_ready") {
+					return false
+				}
+				return true
 			}
+			recordBootSuccess()
 		}
 
 		if cycleOK {
@@ -1141,6 +1245,12 @@ func (m *Manager) runMonitor4ALoop(
 					if ctx.Err() != nil {
 						return false
 					}
+					if isBootCompletedStep(st) {
+						if !recordBootFailure("boot_completed_not_ready") {
+							return false
+						}
+						return true
+					}
 					cycleOK = false
 					if err != nil {
 						failDetail = fmt.Sprintf("monitor_4a_error:%s:%v", st.GetStepId(), err)
@@ -1148,6 +1258,9 @@ func (m *Manager) runMonitor4ALoop(
 						failDetail = fmt.Sprintf("monitor_4a_failed:%s:exit=%d", st.GetStepId(), res.ExitCode)
 					}
 					break
+				}
+				if isBootCompletedStep(st) {
+					recordBootSuccess()
 				}
 			}
 		}
@@ -1168,13 +1281,20 @@ func (m *Manager) runMonitor4ALoop(
 		return
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	tickFactory := m.newTicker
+	if tickFactory == nil {
+		tickFactory = func(d time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(d)
+			return t.C, t.Stop
+		}
+	}
+	tickC, stopTicker := tickFactory(interval)
+	defer stopTicker()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tickC:
 			if !runOneCycle() {
 				return
 			}
@@ -1284,6 +1404,17 @@ func (m *Manager) runTrackedStep(
 	return res, err
 }
 
+const eventPublishTimeout = 5 * time.Second
+
+// eventPublishContext returns the bounded context used for synchronous
+// telemetry publishes. Binding to mainRootCtx means SIGTERM/Shutdown cancels
+// in-flight NATS calls immediately, so emitProgress/publishCollectorHealth/
+// publishLaunchReceipt cannot starve ShutdownGrace before the terminal report
+// reaches outbox.EnqueueAndNotify (ADR-0073 D5.2).
+func (m *Manager) eventPublishContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(m.mainRootCtx, eventPublishTimeout)
+}
+
 func (m *Manager) emitProgress(
 	info JobInfo,
 	handle *activeJobHandle,
@@ -1308,7 +1439,7 @@ func (m *Manager) emitProgress(
 		MetricsJson:       metricsJSON,
 		EmittedAtUnixMs:   nowMs,
 	}
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pubCtx, cancel := m.eventPublishContext()
 	defer cancel()
 
 	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
@@ -1328,7 +1459,7 @@ func (m *Manager) emitProgress(
 }
 
 func (m *Manager) publishLaunchReceipt(receipt *agentv2.LaunchReceipt) {
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pubCtx, cancel := m.eventPublishContext()
 	defer cancel()
 	env := &agentv2.Envelope{
 		SchemaVersion:   2,
@@ -1345,7 +1476,7 @@ func (m *Manager) publishLaunchReceipt(receipt *agentv2.LaunchReceipt) {
 }
 
 func (m *Manager) publishCollectorHealth(rep *agentv2.CollectorHealthReport) {
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pubCtx, cancel := m.eventPublishContext()
 	defer cancel()
 	env := &agentv2.Envelope{
 		SchemaVersion:   2,
@@ -1390,7 +1521,7 @@ func (m *Manager) publishLogOccurrence(occ *agentv2.LogOccurrenceSummary) error 
 				return m.mainRootCtx.Err()
 			}
 		}
-		pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		pubCtx, cancel := m.eventPublishContext()
 		_, err := m.sink.PublishEventEnvelope(pubCtx, natsclient.JobEventSubject(occ.GetJobId(), "log_occurrence"), msgID, env)
 		cancel()
 		if err == nil {
@@ -1549,10 +1680,15 @@ func computeTeardownStatus(skipped, disarmDegraded, collectDegraded, cleanupDegr
 	}
 }
 
+func isBootCompletedStep(st *agentv2.StageStepSpec) bool {
+	return st != nil &&
+		st.GetActionKind() == agentv2.ActionKind_ACTION_KIND_BUILTIN &&
+		strings.EqualFold(NormalizeActionName(st.GetActionName()), "check_boot_completed")
+}
+
 func hasBootCompletedStep(steps []*agentv2.StageStepSpec) bool {
 	for _, st := range steps {
-		if st.GetActionKind() == agentv2.ActionKind_ACTION_KIND_BUILTIN &&
-			strings.EqualFold(NormalizeActionName(st.GetActionName()), "check_boot_completed") {
+		if isBootCompletedStep(st) {
 			return true
 		}
 	}
