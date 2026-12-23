@@ -45,6 +45,7 @@ FLASH_SCRIPT_NAMES = frozenset({
     "flash_firmware",
     "flash_firmware_unisoc",
     "flash_firmware_unisoc_bsl",
+    "flash_firmware_unisoc_bsl_vbus",
 })
 
 

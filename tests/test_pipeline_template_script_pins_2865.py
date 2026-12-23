@@ -41,6 +41,7 @@ PINNED_SCRIPTS: dict[str, str] = {
     "script:ensure_root": "ensure_root",
     "script:flash_firmware_unisoc": "flash_firmware_unisoc",
     "script:flash_firmware_unisoc_bsl": "flash_firmware_unisoc_bsl",
+    "script:flash_firmware_unisoc_bsl_vbus": "flash_firmware_unisoc_bsl_vbus",
     "script:flash_preflight_unisoc": "flash_preflight_unisoc",
     "script:oobe_skip": "oobe_skip",
     "script:gpu_check": "gpu_check",
