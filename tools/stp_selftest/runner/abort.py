@@ -6,6 +6,11 @@ from .client import timestamp
 from .timing import seconds
 
 
+def is_modern(record):
+    """Records written since #4581 carry the request or per-Job diagnostics."""
+    return "abort_request" in record or "diagnostics" in record
+
+
 def boundaries(record, job, issues):
     """UTC is shared by the admitted local services. Old rounds only bound the request."""
     req, ack = record.get("abort_request", {}), record.get("abort", {})
@@ -17,7 +22,7 @@ def boundaries(record, job, issues):
     ]
     lower = samples[-1] if samples else None
     base = seconds(record, "started_at")
-    modern = "abort_request" in record or "diagnostics" in record
+    modern = is_modern(record)
     if modern:
         a, b = seconds(req, "utc_ns"), seconds(ack, "utc_ns")
         # Do not compare wall clocks across a jump, a reversed interval or a missing anchor.
@@ -48,6 +53,20 @@ def boundaries(record, job, issues):
             ack.get("aborted_jobs") or ack.get("abort_requested_jobs")
         ):
             issues.fail.add("abort_not_requested_for_job")
+        # An ordinary abort must not be attributed to lease loss, recovery,
+        # another control request or a non-abort teardown.
+        if job.get("source") not in (None, "runner_abort"):
+            issues.fail.add("abort_source_conflict")
+        if job.get("terminal_reason") not in (None, "abort"):
+            issues.fail.add("abort_source_conflict")
+        if any(e["kind"] in ("ABORT_LOCAL", "lease_invalid") for e in events):
+            issues.fail.add("abort_source_conflict")
+        if any(e["kind"] in ("teardown", "terminal_reason") and e.get("reason") not in (None, "abort")
+               for e in events):
+            issues.fail.add("abort_source_conflict")
+        all_controls = [e for e in events if e["kind"] == "control_abort"]
+        if all_controls and not controls:
+            issues.fail.add("abort_source_conflict")
         if modern:
             issues.require(controls, "abort_control")
             issues.require(stops, "abort_stop")
@@ -140,16 +159,21 @@ def confirmations(record, sn, agent, metrics, boots, issues):
     saved = record["files"].get(sn, {})
     entries = [e.get("boot_id") for e in saved.get("entries", []) if e.get("status") == "PASS"]
     count = agent.get("cycles_done")
-    observed = record.get("abort_snapshot", {}).get(sn)
+    snapshot = record.get("abort_snapshot")
+    observed = snapshot.get(sn) if isinstance(snapshot, dict) else None
     prior = record.get("abort", {}).get("progress", {}).get(sn)
+    if is_modern(record):
+        if not isinstance(observed, dict):
+            issues.missing.add("abort_snapshot_missing")
+            observed = None
+    elif observed is None and prior is not None and "abort_snapshot" in record:
+        issues.missing.add("abort_snapshot_missing")
     if observed is not None:
         issues.compare(observed.get("serial"), sn, "abort_snapshot_device")
         issues.compare(
             str(observed.get("job_id")), str(record["expected"][sn]["job_id"]), "abort_snapshot_job"
         )
         issues.compare(observed.get("cycles_done"), prior, "abort_snapshot_count")
-    elif prior is not None and "abort_snapshot" in record:
-        issues.missing.add("abort_snapshot_missing")
     if prior is not None and saved and prior > len(entries):
         issues.fail.add("confirmed_regression")
     if count is not None:
