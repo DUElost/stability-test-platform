@@ -47,7 +47,7 @@ def registered(manifest, name, version):
     return entry
 
 
-def choices(manifest, lifecycle, steps, selection):
+def choices(manifest, steps, selection):
     selected = {}
     for step in steps:
         name, action, version = step.get("step_id"), step.get("action"), step.get("version")
@@ -82,7 +82,7 @@ def prepare(path: Path, selection: dict[str, str] | None = None) -> dict:
     manifest = json.loads((ROOT / "tool_manifest.json").read_text())["tools"]
     lifecycle = json.loads(TEMPLATE.read_text())["lifecycle"]
     steps = template_steps(lifecycle)
-    selected = choices(manifest, lifecycle, steps, selection)
+    selected = choices(manifest, steps, selection)
     selected_steps = [dict(step, version=selected[step["step_id"]]) for step in steps]
 
     packer = packages._load_packer()

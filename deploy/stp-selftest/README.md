@@ -17,7 +17,14 @@ RUN="$(mktemp -d)/run"
 ./scripts/project_python.sh -m deploy.stp-selftest.proof "$RUN"
 ```
 
-`prepare` 只接受新的绝对目录，拒绝符号链接路径。候选后端与脚本来自 Git HEAD。若 HEAD 还没有 U1，组装器只在原文件没有分歧时引入 U1 的两个身份模块。U2 从固定提交导出，合入后使用 HEAD 的实现。镜像输入只收集受控文件。`versions.json` 记录提交、锁文件、模板、工具清单和脚本包 SHA-256。U2 的打包器重建开关机模板和归还检查的 10 个包，包括历史 `teardown_network@1.0.0`。摘要不符时拒绝继续。后端依赖使用 `backend/requirements.lock`，Agent 在独立虚拟环境中覆盖其要求的 pydantic-settings 并补充 websocket-client，见 [agent-extra.txt](agent-extra.txt)。
+`prepare` 只接受新的绝对目录，拒绝符号链接路径。默认按生产模板选版。需要显式选择隔离候选的巡检或收尾版本时，用 `--selection` 传入包名到版本的 JSON 映射，例如 [p07-abort.json](selections/p07-abort.json)（巡检 `1.0.2`、收尾 `1.0.1`）：
+
+```bash
+./scripts/project_python.sh -m deploy.stp-selftest.lab prepare "$RUN" \
+  --selection deploy/stp-selftest/selections/p07-abort.json
+```
+
+选择只作用于本轮候选：模板副本按选定版本更新，生产模板、已发布包和清单历史条目保持不变。旧版只从内容寻址的历史 Git 树重建，且重建摘要必须等于清单登记；未登记、已退役、来源不可核验或内容摘要不符都在准备阶段明确拒绝，不会静默换版或回退。候选后端与脚本来自 Git HEAD。若 HEAD 还没有 U1，组装器只在原文件没有分歧时引入 U1 的两个身份模块。U2 从固定提交导出，合入后使用 HEAD 的实现。镜像输入只收集受控文件。`versions.json` 记录基础提交 `base`、候选指纹 `candidate`、显式选择 `selection`、解析结果 `selected` 以及模板、清单、目录和 10 个脚本包的完整 SHA-256。候选指纹是基础提交、身份模块、固定选择、模板和包摘要的规范化摘要前缀，供 U4 建单、复用、报告与离线复判识别；复用旧计划时 U4 继续按模板步骤版本核对。U2 的打包器重建开关机模板和归还检查的 10 个包，包括历史 `teardown_network@1.0.0`。摘要不符时拒绝继续。后端依赖使用 `backend/requirements.lock`，Agent 在独立虚拟环境中覆盖其要求的 pydantic-settings 并补充 websocket-client，见 [agent-extra.txt](agent-extra.txt)。
 
 `proof` 另需支持 Bubblewrap 的私有网络和 PID 命名空间、系统 PostgreSQL 17、Redis、adb 34.0.5-debian，以及可用的两个哈希固定的 Python wheel。可用 `PIP_NO_INDEX=1` 和 `PIP_FIND_LINKS` 指向离线 wheel 目录。验证过程使用新建的临时数据库、临时存储、合成的 /dev 和单独的账号。隔离失败时退出。程序在同一沙箱内使用回环端口 5037–5041 区分五个模拟器，按真实上报核对主机、设备和进程。只在沙箱中跳过容器网卡入口，网卡与路由由单测覆盖。Compose 内每台主机固定使用自己的 5037。
 
