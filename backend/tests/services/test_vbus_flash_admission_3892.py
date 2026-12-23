@@ -44,6 +44,8 @@ def _step(action="script:flash_firmware", **params):
 
 @pytest.mark.parametrize("lifecycle,expected", [
     ({"init": [_step(trigger_mode="vbus_cycle")]}, True),
+    ({"init": [_step(action="script:flash_firmware_unisoc_bsl_vbus", trigger_mode="vbus_cycle")]}, True),
+    ({"init": [_step(action="script:flash_firmware_unisoc_bsl_vbus")]}, False),
     ({"init": [_step(trigger_mode="adb_reboot")]}, False),
     ({"init": [_step()]}, False),
     ({"init": [_step(action="script:flash_firmware_unisoc", trigger_mode="vbus_cycle")]}, False),
