@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.response import ApiResponse, ok
-from backend.api.routes.auth import User, get_current_active_user
+from backend.api.routes.auth import User, get_current_active_user_async
 from backend.api.schemas.abort_v2 import V2AbortPlanRunOut, V2AbortRequest
 from backend.core.database import get_async_db
 from backend.services.abort_v2 import AbortV2Error, abort_plan_run_v2
@@ -23,7 +23,7 @@ async def post_abort_plan_run_v2(
     request: Request,
     body: V2AbortRequest = Body(default_factory=V2AbortRequest),
     db: AsyncSession = Depends(get_async_db),
-    user: User = Depends(get_current_active_user),
+    user: User = Depends(get_current_active_user_async),
 ) -> ApiResponse[V2AbortPlanRunOut]:
     """分级 force 中止 V2 PlanRun：PENDING 双子态分流 + 提交后 AbortCommand 发布。"""
     try:
