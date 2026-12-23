@@ -70,6 +70,12 @@ var (
 	// binary because previous_sha256 cannot be verified.
 	ErrPendingReleaseState = errors.New("updater: pending_release.json unreadable or corrupt (fail-closed)")
 
+	// ErrReleaseDeferred indicates ApplyRelease stopped before the on-disk
+	// commit critical section because an active job was running. The returned
+	// ApplyOutcome carries the same deferred AgentReleaseResult as DeferRelease
+	// and no live binary, backup, or pending_release.json mutation occurred.
+	ErrReleaseDeferred = errors.New("updater: release deferred: active job(s) running")
+
 	safeReleaseIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	safeVersionRe   = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
@@ -84,6 +90,14 @@ type ReleasePublisher interface {
 	PublishEventEnvelope(ctx context.Context, subject, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error)
 }
 
+// CommitGuard atomically checks that no execution job is active and, when
+// idle, excludes new job dispatches for the duration of ApplyRelease's on-disk
+// commit critical section (backup, pending_release.json, atomic rename).
+// It returns a finish callback that must be invoked with committed=true when
+// the binary swap succeeded. When activeJobs > 0, finish is nil and
+// ApplyRelease defers with zero on-disk mutations (ErrReleaseDeferred).
+type CommitGuard func() (finish func(committed bool), activeJobs uint32)
+
 // Config configures the pull-based atomic self-updater.
 type Config struct {
 	HostID          string
@@ -93,6 +107,9 @@ type Config struct {
 	Clock           func() time.Time
 	VerifyCandidate func(ctx context.Context, stagedPath string) error
 	OnRestart       func()
+	// CommitGuard optionally serializes the final commit phase with job
+	// dispatch. See CommitGuard.
+	CommitGuard CommitGuard
 }
 
 // ApplyOutcome reports the result of handling one AgentReleaseNotice.
@@ -147,6 +164,14 @@ func NewManager(cfg Config, fetcher StreamFetcher) (*Manager, error) {
 // StateStore exposes the underlying crash-safe StateStore (used by Supervisor).
 func (m *Manager) StateStore() *StateStore {
 	return m.store
+}
+
+// SetCommitGuard installs the CommitGuard used by ApplyRelease. Safe to call
+// after construction, including while FlushPendingResult loops are running.
+func (m *Manager) SetCommitGuard(guard CommitGuard) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg.CommitGuard = guard
 }
 
 // ValidateNotice enforces strict syntax and ADR-0037/ADR-0075 component rules.
@@ -315,6 +340,22 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 		}
 	}
 
+	// Re-check idleness atomically before the commit critical section and hold
+	// the gate across backup / pending_release.json / rename so a job dispatched
+	// while the candidate was downloading can neither be overwritten nor start
+	// concurrently with the swap. Refusal defers with zero on-disk mutations.
+	commitFinish := func(bool) {}
+	if m.cfg.CommitGuard != nil {
+		finish, active := m.cfg.CommitGuard()
+		if finish == nil {
+			deferOutcome, _ := m.DeferRelease(notice, active)
+			return deferOutcome, fmt.Errorf("%w: %d active job(s) running", ErrReleaseDeferred, active)
+		}
+		commitFinish = finish
+	}
+	committed := false
+	defer func() { commitFinish(committed) }()
+
 	// Atomically back up the known-good binary before switching.
 	backupPath := filepath.Join(binDir, filepath.Base(m.cfg.BinaryPath)+".prev")
 	prevSHA, err := copyFileAtomic(m.cfg.BinaryPath, backupPath, 0o755)
@@ -352,6 +393,7 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 	}
 	_ = syncDir(binDir)
 	cleanupStage = false
+	committed = true
 
 	if m.cfg.OnRestart != nil {
 		m.cfg.OnRestart()

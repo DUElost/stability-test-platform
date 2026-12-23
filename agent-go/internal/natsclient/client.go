@@ -136,6 +136,12 @@ const (
 type CommandOutcome struct {
 	Disposition CommandDisposition
 	NakDelay    time.Duration
+	// AfterAck, when non-nil, runs only after a CommandAck disposition has
+	// actually been applied to the message. It is never invoked for Nak/Term
+	// outcomes or when shutdown overrides an unfinished slow command to Nak.
+	// Use it for side effects such as requesting a restart that would cancel
+	// the consumer itself, so they cannot race the fast-path or slow-path Ack.
+	AfterAck func()
 }
 
 // CommandHandler processes one command delivered from STP_COMMANDS.
@@ -906,6 +912,9 @@ func applyCommandOutcome(msg jetstream.Msg, outcome CommandOutcome) {
 	switch outcome.Disposition {
 	case CommandAck:
 		_ = msg.Ack()
+		if outcome.AfterAck != nil {
+			outcome.AfterAck()
+		}
 	case CommandNak:
 		if outcome.NakDelay > 0 {
 			_ = msg.NakWithDelay(outcome.NakDelay)
@@ -916,6 +925,9 @@ func applyCommandOutcome(msg jetstream.Msg, outcome CommandOutcome) {
 		_ = msg.Term()
 	default:
 		_ = msg.Ack()
+		if outcome.AfterAck != nil {
+			outcome.AfterAck()
+		}
 	}
 }
 

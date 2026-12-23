@@ -49,6 +49,12 @@ var DefaultCapabilities = []string{
 // and gracefully wound down active work so the supervisor/systemd can restart it.
 var ErrRestartForUpdate = errors.New("stp-agent: restart requested for staged release")
 
+// errReleaseCommitInProgress rejects fast-path StageDispatch while a release
+// swap is committing or has committed and a restart is pending. The command is
+// Nak'd with delay so the control plane redelivers it to the restarted agent
+// instead of starting a job that the imminent shutdown would abort.
+var errReleaseCommitInProgress = errors.New("stp-agent: release update in progress")
+
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
 }
@@ -712,6 +718,59 @@ func verifyStartupHealthWithRetry(
 	}
 }
 
+// releaseDispatchGate serializes fast-path StageDispatch with the final
+// on-disk commit phase of AgentReleaseNotice (updater.CommitGuard). It closes
+// the TOCTOU window where a job dispatched while the candidate binary was
+// downloading in a slow worker would otherwise race ApplyRelease's backup /
+// pending_release.json / os.Rename critical section.
+type releaseDispatchGate struct {
+	mu        sync.Mutex
+	engMgr    *engine.Manager
+	committed bool
+}
+
+func newReleaseDispatchGate(engMgr *engine.Manager) *releaseDispatchGate {
+	return &releaseDispatchGate{engMgr: engMgr}
+}
+
+// acquireCommit implements updater.CommitGuard: it atomically checks that no
+// job is active and, when idle, holds the gate across the caller's commit
+// critical section. finish(true) keeps new dispatches rejected until restart;
+// finish(false) reopens dispatch after an aborted commit.
+func (g *releaseDispatchGate) acquireCommit() (func(committed bool), uint32) {
+	g.mu.Lock()
+	if g.committed {
+		g.mu.Unlock()
+		return nil, 0
+	}
+	if g.engMgr != nil {
+		if active := g.engMgr.ActiveJobCount(); active > 0 {
+			g.mu.Unlock()
+			return nil, active
+		}
+	}
+	var once sync.Once
+	return func(committed bool) {
+		once.Do(func() {
+			if committed {
+				g.committed = true
+			}
+			g.mu.Unlock()
+		})
+	}, 0
+}
+
+// dispatch runs engMgr.Dispatch while holding the gate so it cannot overlap
+// the release commit critical section.
+func (g *releaseDispatchGate) dispatch(fn func() error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.committed {
+		return errReleaseCommitInProgress
+	}
+	return fn()
+}
+
 func buildCommandHandler(
 	engMgr *engine.Manager,
 	obStore *outbox.Store,
@@ -723,6 +782,10 @@ func buildCommandHandler(
 	requestRestart func(),
 	logf func(string, ...any),
 ) natsclient.CommandHandler {
+	releaseGate := newReleaseDispatchGate(engMgr)
+	if updMgr != nil {
+		updMgr.SetCommitGuard(releaseGate.acquireCommit)
+	}
 	return func(ctx context.Context, cmd natsclient.ReceivedCommand) natsclient.CommandOutcome {
 		publishReleaseResult := func(outcome updater.ApplyOutcome) {
 			if outcome.Result == nil || relPub == nil {
@@ -758,10 +821,15 @@ func buildCommandHandler(
 
 		switch p := cmd.Envelope.Payload.(type) {
 		case *agentv2.Envelope_StageDispatch:
-			err := engMgr.Dispatch(p.StageDispatch)
+			err := releaseGate.dispatch(func() error {
+				return engMgr.Dispatch(p.StageDispatch)
+			})
 			switch {
 			case err == nil:
 				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+			case errors.Is(err, errReleaseCommitInProgress):
+				logf("deferring dispatch job=%d until restart: %v", p.StageDispatch.GetJobId(), err)
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandNak, NakDelay: 2 * time.Second}
 			case errors.Is(err, engine.ErrDuplicateJob):
 				logf("ignoring duplicate dispatch job=%d epoch=%d", p.StageDispatch.GetJobId(), p.StageDispatch.GetExecutionEpoch())
 				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
@@ -843,14 +911,22 @@ func buildCommandHandler(
 			outcome, err := updMgr.ApplyRelease(applyCtx, notice)
 			cancel()
 			if err != nil {
-				logf("release notice %s not applied: %v", notice.GetReleaseId(), err)
+				if errors.Is(err, updater.ErrReleaseDeferred) {
+					logf("deferring release notice %s before commit: %v", notice.GetReleaseId(), err)
+				} else {
+					logf("release notice %s not applied: %v", notice.GetReleaseId(), err)
+				}
 			}
 			publishReleaseResult(outcome)
+			result := natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 			if outcome.RestartRequired && requestRestart != nil {
-				logf("staged release %s (%s); initiating graceful restart", notice.GetReleaseId(), notice.GetTargetVersion())
-				requestRestart()
+				logf("staged release %s (%s); initiating graceful restart after Ack", notice.GetReleaseId(), notice.GetTargetVersion())
+				// Restart cancels the consumer itself; defer it until the
+				// AgentReleaseNotice has been Ack'd so shutdown's slow-path
+				// cleanup can never reclassify the swapped release as Nak.
+				result.AfterAck = requestRestart
 			}
-			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+			return result
 
 		default:
 			logf("unhandled envelope payload on subject=%s", cmd.Subject)

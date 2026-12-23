@@ -21,6 +21,7 @@ import (
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/engine"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
+	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/outbox"
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
@@ -588,5 +589,474 @@ func TestConfigVersionPrecedenceAlignsWithDefaultDevBuild(t *testing.T) {
 	}
 	if cfg.AgentVersion != "2.0.0-dev" {
 		t.Fatalf("default dev AgentVersion = %q, want 2.0.0-dev", cfg.AgentVersion)
+	}
+}
+
+func publishCommandEnvelope(
+	t *testing.T,
+	ctx context.Context,
+	nc *natsclient.Client,
+	hostID, action, msgID string,
+	env *agentv2.Envelope,
+) {
+	t.Helper()
+	raw, err := proto.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal command %s: %v", msgID, err)
+	}
+	if _, err := nc.JetStream().Publish(ctx, natsclient.HostCommandSubject(hostID, action), raw, jetstream.WithMsgID(msgID)); err != nil {
+		t.Fatalf("publish command %s: %v", msgID, err)
+	}
+}
+
+func waitConsumerAckFloor(t *testing.T, ctx context.Context, nc *natsclient.Client, durableName string, want uint64) *jetstream.ConsumerInfo {
+	t.Helper()
+	stream, err := nc.JetStream().Stream(ctx, natsclient.StreamCommands)
+	if err != nil {
+		t.Fatalf("Stream(%s): %v", natsclient.StreamCommands, err)
+	}
+	cons, err := stream.Consumer(ctx, durableName)
+	if err != nil {
+		t.Fatalf("Consumer(%s): %v", durableName, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var last *jetstream.ConsumerInfo
+	var lastErr error
+	for {
+		info, ierr := cons.Info(ctx)
+		if ierr == nil {
+			last = info
+			lastErr = nil
+			if info.AckFloor.Stream >= want && info.NumAckPending == 0 && info.NumPending == 0 {
+				return info
+			}
+		} else {
+			lastErr = ierr
+		}
+		if time.Now().After(deadline) {
+			var gotAck, gotPending uint64
+			var gotAckPending int
+			if last != nil {
+				gotAck, gotPending, gotAckPending = last.AckFloor.Stream, last.NumPending, last.NumAckPending
+			}
+			t.Fatalf("consumer %s did not reach AckFloor.Stream>=%d with no pending/ack-pending: got ackFloor=%d pending=%d ackPending=%d err=%v",
+				durableName, want, gotAck, gotPending, gotAckPending, lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestAgentReleaseNoticeRestartRunsOnlyAfterAck proves the fix for the slow
+// worker self-cancel race: the restart requested by a swapped AgentReleaseNotice
+// must run only after the message was Ack'd, so consumer shutdown's deferred
+// cancelSlow() can never reclassify the message as Nak (which would replay the
+// upgrade/rollback loop up to MaxDeliver). The barrier inside requestRestart
+// waits for slowCtx.Done() so the pre-fix synchronous restart deterministically
+// observed the canceled slow context before returning its Ack outcome.
+func TestAgentReleaseNoticeRestartRunsOnlyAfterAck(t *testing.T) {
+	const hostID = "host-rel-ack-order"
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Bin := []byte("live-v1-binary")
+	v2Bin := []byte("candidate-v2-binary")
+	if err := os.WriteFile(binPath, v1Bin, 0o755); err != nil {
+		t.Fatalf("write v1 binary: %v", err)
+	}
+	v2SHA := sha256Hex(v2Bin)
+	relURL := mustStageReleaseServer(t, v2Bin)
+
+	stateDir := t.TempDir()
+	updMgr, err := updater.NewManager(updater.Config{
+		HostID:         hostID,
+		CurrentVersion: "2.0.0",
+		BinaryPath:     binPath,
+		StateDir:       filepath.Join(stateDir, "updater"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("updater.NewManager: %v", err)
+	}
+
+	obStore, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	natsURL := startEmbeddedNATSForDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	nc, err := natsclient.Connect(ctx, natsclient.Config{URL: natsURL, HostID: hostID})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer nc.Close()
+	if err := nc.EnsureTopology(ctx, natsclient.TopologyConfig{StreamMaxBytes: 64 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+	obDisp, err := outbox.NewDispatcher(obStore, nc, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("outbox.NewDispatcher: %v", err)
+	}
+	engMgr, err := engine.NewManager(
+		engine.ManagerConfig{HostID: hostID},
+		daemonTestExecutor{},
+		nc,
+		obDisp,
+		nil,
+		obStore,
+	)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+
+	const durableName = "test_release_restart_after_ack"
+	consumeCtx, cancelConsume := context.WithCancel(ctx)
+	var (
+		handlerMu  sync.Mutex
+		handlerCtx context.Context
+	)
+	var restartCalls atomic.Int32
+	requestRestart := func() {
+		cancelConsume()
+		handlerMu.Lock()
+		hctx := handlerCtx
+		handlerMu.Unlock()
+		if hctx != nil {
+			// Controlled barrier: wait until the consumer shutdown has canceled
+			// the slow handler context. Pre-fix (restart before Ack) this makes
+			// finalize observe slowCtx.Err()!=nil and deterministically Nak.
+			<-hctx.Done()
+		}
+		restartCalls.Add(1)
+	}
+	inner := buildCommandHandler(
+		engMgr,
+		obStore,
+		nil,
+		updMgr,
+		nil,
+		&recordingReleasePublisher{},
+		nil,
+		requestRestart,
+		func(string, ...any) {},
+	)
+	handler := func(hctx context.Context, cmd natsclient.ReceivedCommand) natsclient.CommandOutcome {
+		handlerMu.Lock()
+		handlerCtx = hctx
+		handlerMu.Unlock()
+		return inner(hctx, cmd)
+	}
+
+	consumeDone := make(chan error, 1)
+	go func() {
+		consumeDone <- nc.ConsumeHostCommandsWithOptions(consumeCtx, natsclient.CommandConsumeOptions{
+			HostID:             hostID,
+			DurableName:        durableName,
+			AckWait:            10 * time.Second,
+			InProgressInterval: 50 * time.Millisecond,
+			FetchMaxWait:       50 * time.Millisecond,
+		}, handler)
+	}()
+	consumeExited := false
+	defer func() {
+		cancelConsume()
+		if consumeExited {
+			return
+		}
+		select {
+		case <-consumeDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	publishCommandEnvelope(t, ctx, nc, hostID, "release", "rel-ack-order-1", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_AgentReleaseNotice{AgentReleaseNotice: &agentv2.AgentReleaseNotice{
+			ReleaseId:            "rel-ack-order",
+			TargetVersion:        "2.1.0",
+			Component:            updater.ComponentAgent,
+			PresignedDownloadUrl: relURL,
+			Sha256:               v2SHA,
+			HealthWindowSeconds:  30,
+		}},
+	})
+
+	select {
+	case err := <-consumeDone:
+		consumeExited = true
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeHostCommandsWithOptions exit err=%v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("consumer did not exit after AgentReleaseNotice restart")
+	}
+	if restartCalls.Load() != 1 {
+		t.Fatalf("restart calls = %d, want 1", restartCalls.Load())
+	}
+	gotBin, err := os.ReadFile(binPath)
+	if err != nil || !bytes.Equal(gotBin, v2Bin) {
+		t.Fatalf("expected swapped v2 binary after release, err=%v", err)
+	}
+	if pending, err := updMgr.StateStore().LoadPendingRelease(); err != nil || pending == nil {
+		t.Fatalf("expected pending_release.json after successful swap: pending=%+v err=%v", pending, err)
+	}
+
+	// The swapped AgentReleaseNotice must be Ack'd on the broker, never Nak'd.
+	info := waitConsumerAckFloor(t, ctx, nc, durableName, 1)
+	if info.AckFloor.Stream < 1 {
+		t.Fatalf("AgentReleaseNotice was not Ack'd after restart: ackFloor=%d", info.AckFloor.Stream)
+	}
+}
+
+type barrierReleaseFetcher struct {
+	payload []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (f *barrierReleaseFetcher) GetStream(ctx context.Context, _ string, dst io.Writer, _ string) (objstore.TransferResult, error) {
+	f.once.Do(func() { close(f.started) })
+	select {
+	case <-f.release:
+	case <-ctx.Done():
+		return objstore.TransferResult{}, ctx.Err()
+	}
+	n, err := dst.Write(f.payload)
+	if err != nil {
+		return objstore.TransferResult{}, err
+	}
+	sum := sha256.Sum256(f.payload)
+	return objstore.TransferResult{Bytes: int64(n), SHA256Hex: hex.EncodeToString(sum[:])}, nil
+}
+
+// TestAgentReleaseNoticeDeferredWhenJobDispatchedDuringDownload proves the
+// slow-worker download / fast-path StageDispatch TOCTOU window is closed: a
+// job dispatched while the candidate is downloading blocks the commit gate so
+// ApplyRelease returns a deferred AgentReleaseResult with zero disk mutations,
+// no restart, and Acks the notice.
+func TestAgentReleaseNoticeDeferredWhenJobDispatchedDuringDownload(t *testing.T) {
+	const hostID = "host-rel-download"
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "stp-agent")
+	v1Bin := []byte("live-v1-binary")
+	v2Bin := []byte("candidate-v2-binary")
+	if err := os.WriteFile(binPath, v1Bin, 0o755); err != nil {
+		t.Fatalf("write v1 binary: %v", err)
+	}
+	v2SHA := sha256Hex(v2Bin)
+
+	fetcher := &barrierReleaseFetcher{
+		payload: v2Bin,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	stateDir := t.TempDir()
+	updMgr, err := updater.NewManager(updater.Config{
+		HostID:         hostID,
+		CurrentVersion: "2.0.0",
+		BinaryPath:     binPath,
+		StateDir:       filepath.Join(stateDir, "updater"),
+	}, fetcher)
+	if err != nil {
+		t.Fatalf("updater.NewManager: %v", err)
+	}
+
+	obStore, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	natsURL := startEmbeddedNATSForDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	nc, err := natsclient.Connect(ctx, natsclient.Config{URL: natsURL, HostID: hostID})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer nc.Close()
+	if err := nc.EnsureTopology(ctx, natsclient.TopologyConfig{StreamMaxBytes: 64 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+	obDisp, err := outbox.NewDispatcher(obStore, nc, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("outbox.NewDispatcher: %v", err)
+	}
+	execGate := make(chan struct{})
+	jobStarted := make(chan struct{})
+	engMgr, err := engine.NewManager(
+		engine.ManagerConfig{HostID: hostID},
+		blockExecutor{started: jobStarted, gate: execGate},
+		nc,
+		obDisp,
+		nil,
+		obStore,
+	)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	defer func() {
+		close(execGate)
+		engMgr.Wait()
+	}()
+
+	relPub := &recordingReleasePublisher{}
+	var restartCalls atomic.Int32
+	handler := buildCommandHandler(
+		engMgr,
+		obStore,
+		nil,
+		updMgr,
+		nil,
+		relPub,
+		nil,
+		func() { restartCalls.Add(1) },
+		func(string, ...any) {},
+	)
+
+	const durableName = "test_release_download_toctou"
+	consumeCtx, stopConsume := context.WithCancel(ctx)
+	consumeDone := make(chan error, 1)
+	go func() {
+		consumeDone <- nc.ConsumeHostCommandsWithOptions(consumeCtx, natsclient.CommandConsumeOptions{
+			HostID:             hostID,
+			DurableName:        durableName,
+			AckWait:            10 * time.Second,
+			InProgressInterval: 50 * time.Millisecond,
+			FetchMaxWait:       50 * time.Millisecond,
+		}, handler)
+	}()
+	defer func() {
+		stopConsume()
+		select {
+		case <-consumeDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	publishCommandEnvelope(t, ctx, nc, hostID, "release", "rel-download-1", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_AgentReleaseNotice{AgentReleaseNotice: &agentv2.AgentReleaseNotice{
+			ReleaseId:            "rel-download",
+			TargetVersion:        "2.1.0",
+			Component:            updater.ComponentAgent,
+			PresignedDownloadUrl: "http://barrier.invalid/stp-agent",
+			Sha256:               v2SHA,
+			HealthWindowSeconds:  30,
+		}},
+	})
+	select {
+	case <-fetcher.started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("release download never started")
+	}
+
+	// Fast-path StageDispatch arrives while the slow worker is blocked in the
+	// download barrier and makes a job active before ApplyRelease's commit.
+	publishCommandEnvelope(t, ctx, nc, hostID, "dispatch", "disp-during-download-1", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_StageDispatch{StageDispatch: &agentv2.StageDispatchCommand{
+			CommandId: "disp-during-download-1", PlanRunId: 1, RootPlanRunId: 1, JobId: 9201,
+			HostId: hostID, DeviceSerial: "SER-DL-1", ExecutionEpoch: 1, LeaseFencingToken: 1,
+			Steps: []*agentv2.StageStepSpec{
+				{StepId: "wait", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "noop"},
+			},
+		}},
+	})
+	select {
+	case <-jobStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("fast-path StageDispatch did not start while release download was blocked")
+	}
+	if active := engMgr.ActiveJobCount(); active == 0 {
+		t.Fatalf("expected active job count > 0 while release download is blocked")
+	}
+
+	close(fetcher.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(relPub.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	results := relPub.snapshot()
+	if len(results) != 1 {
+		t.Fatalf("expected exactly 1 deferred AgentReleaseResult, got %d", len(results))
+	}
+	res := results[0]
+	if res.GetCurrentVersion() != "2.0.0" || res.GetPreviousVersion() != "2.0.0" || res.GetRolledBack() {
+		t.Fatalf("unexpected deferred result versions: %+v", res)
+	}
+	detail := strings.ToLower(res.GetDetail())
+	if !strings.Contains(detail, "deferred") || !strings.Contains(detail, "active") {
+		t.Fatalf("deferred result detail lacks busy/deferred reason: %q", res.GetDetail())
+	}
+
+	live, err := os.ReadFile(binPath)
+	if err != nil || !bytes.Equal(live, v1Bin) {
+		t.Fatalf("live binary changed despite active job dispatched during download: err=%v", err)
+	}
+	if pending, err := updMgr.StateStore().LoadPendingRelease(); err != nil || pending != nil {
+		t.Fatalf("pending_release.json must not be written on deferred commit: pending=%+v err=%v", pending, err)
+	}
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		t.Fatalf("ReadDir(binDir): %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "stp-agent" {
+			t.Fatalf("apply-release left on-disk artifact %q after deferred commit", entry.Name())
+		}
+	}
+	if restartCalls.Load() != 0 {
+		t.Fatalf("deferred release requested restart (%d calls)", restartCalls.Load())
+	}
+
+	// Both the dispatch and the deferred notice must be Ack'd (never Nak'd).
+	info := waitConsumerAckFloor(t, ctx, nc, durableName, 2)
+	if info.AckFloor.Stream < 2 {
+		t.Fatalf("expected both commands Ack'd, ackFloor=%d", info.AckFloor.Stream)
+	}
+}
+
+// TestReleaseDispatchGateSerializesCommitAndDispatch verifies the mutex gate
+// used by updater.CommitGuard: dispatches wait while the commit critical
+// section is held, rejected once the swap committed, and allowed again if the
+// commit is aborted.
+func TestReleaseDispatchGateSerializesCommitAndDispatch(t *testing.T) {
+	gate := newReleaseDispatchGate(nil)
+
+	finish, active := gate.acquireCommit()
+	if finish == nil || active != 0 {
+		t.Fatalf("acquireCommit on idle gate = (finish nil=%t, active=%d), want openable", finish == nil, active)
+	}
+	started := make(chan struct{})
+	dispatched := make(chan error, 1)
+	go func() {
+		close(started)
+		dispatched <- gate.dispatch(func() error { return nil })
+	}()
+	<-started
+	select {
+	case err := <-dispatched:
+		t.Fatalf("dispatch ran while release commit gate was held: err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	finish(false)
+	select {
+	case err := <-dispatched:
+		if err != nil {
+			t.Fatalf("dispatch after aborted commit err=%v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("dispatch stayed blocked after aborted commit released the gate")
+	}
+
+	finish, active = gate.acquireCommit()
+	if finish == nil || active != 0 {
+		t.Fatalf("acquireCommit after aborted commit failed")
+	}
+	finish(true)
+	called := false
+	if err := gate.dispatch(func() error { called = true; return nil }); !errors.Is(err, errReleaseCommitInProgress) {
+		t.Fatalf("dispatch after committed gate err=%v, want errReleaseCommitInProgress", err)
+	}
+	if called {
+		t.Fatalf("dispatch function ran after release commit")
 	}
 }
