@@ -1,0 +1,17 @@
+{
+  "host": "H01",
+  "offline_ms": 300,
+  "boot_ms": 600,
+  "devices": [
+    {"serial": "STP-H01-01", "platform": "MTK"},
+    {"serial": "STP-H01-02", "platform": "UNISOC"},
+    {"serial": "STP-H01-03", "platform": "MTK"},
+    {"serial": "STP-H01-04", "platform": "UNISOC"},
+    {"serial": "STP-H01-05", "platform": "MTK"},
+    {"serial": "STP-H01-06", "platform": "UNISOC"},
+    {"serial": "STP-H01-07", "platform": "MTK"},
+    {"serial": "STP-H01-08", "platform": "UNISOC"},
+    {"serial": "STP-H01-09", "platform": "MTK"},
+    {"serial": "STP-H01-10", "platform": "UNISOC"}
+  ]
+}
