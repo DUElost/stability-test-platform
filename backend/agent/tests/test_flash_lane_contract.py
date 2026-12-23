@@ -8,6 +8,7 @@ from pathlib import Path
 from backend.agent.contracts.vbus_flash import (
     FLASH_LANE_ACTIONS,
     FLASH_LANE_POST_ACTIONS,
+    deferred_flash_init_prefix_len,
     flash_lane_permit_hold_span,
     is_flash_lane_init,
     is_flash_lane_lifecycle,
@@ -29,7 +30,7 @@ def _load_template_init(filename: str) -> list[dict]:
 
 class TestFlashLanePredicate:
     def test_covers_real_unisoc_and_mtk_pipelines(self):
-        for template_name in ("flash_unisoc.json", "flash_unisoc_bsl.json"):
+        for template_name in ("flash_unisoc.json", "flash_unisoc_bsl.json", "flash_unisoc_bsl_vbus.json"):
             init = _load_template_init(template_name)
             assert is_flash_lane_init(init), template_name
             assert is_flash_lane_lifecycle({"init": init}), template_name
@@ -45,6 +46,13 @@ class TestFlashLanePredicate:
         assert is_flash_lane_init(mtk_init)
         assert is_flash_lane_lifecycle({"init": mtk_init})
         assert is_flash_lane_pipeline({"lifecycle": {"init": mtk_init}})
+
+    def test_deferred_init_prefix_covers_unisoc_vbus_template(self):
+        init = _load_template_init("flash_unisoc_bsl_vbus.json")
+        assert deferred_flash_init_prefix_len(init) == 2
+        assert deferred_flash_init_prefix_len(init[:1]) == 1
+        wrong_trigger = [dict(init[0], params={"trigger_mode": "adb_reboot"}), init[1]]
+        assert deferred_flash_init_prefix_len(wrong_trigger) == 0
 
     def test_non_flash_templates_rejected(self):
         for template_name in ("monkey.json", "powercycle.json", "sleep.json"):
@@ -72,6 +80,11 @@ class TestFlashLanePredicate:
         ]
         assert is_vbus_flash_init(vbus_init) is True
         assert is_flash_lane_init(vbus_init) is True
+
+        bsl_vbus_init = _load_template_init("flash_unisoc_bsl_vbus.json")
+        assert is_vbus_flash_init(bsl_vbus_init) is True
+        assert is_vbus_flash_lifecycle({"init": bsl_vbus_init}) is True
+        assert flash_lane_permit_hold_span(bsl_vbus_init) == (0, 2)
 
     def test_disabled_flash_step_excluded(self):
         init = [
@@ -117,6 +130,10 @@ class TestFlashLanePermitHoldSpan:
         bsl_init = _load_template_init("flash_unisoc_bsl.json")
         assert flash_lane_permit_hold_span(bsl_init) == (1, 2)
 
+        # flash_unisoc_bsl_vbus.json: [flash_firmware_unisoc_bsl_vbus(0), oobe_skip(1), check_device(2)]
+        bsl_vbus_init = _load_template_init("flash_unisoc_bsl_vbus.json")
+        assert flash_lane_permit_hold_span(bsl_vbus_init) == (0, 2)
+
     def test_stops_before_non_post_step_and_skips_disabled_gap(self):
         mixed_init = [
             {"action": "script:flash_firmware"},
@@ -148,6 +165,7 @@ class TestFlashLanePermitHoldSpan:
             "script:flash_firmware",
             "script:flash_firmware_unisoc",
             "script:flash_firmware_unisoc_bsl",
+            "script:flash_firmware_unisoc_bsl_vbus",
         })
         assert FLASH_LANE_POST_ACTIONS == frozenset({
             "script:oobe_skip",
