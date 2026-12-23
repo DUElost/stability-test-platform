@@ -64,6 +64,12 @@ var (
 	// ErrRolledBack indicates startup health verification failed and the binary was rolled back.
 	ErrRolledBack = errors.New("updater: candidate failed health window and was rolled back")
 
+	// ErrPendingReleaseState indicates pending_release.json is present but
+	// unreadable/corrupt. Both systemd and --supervise paths must fail closed:
+	// never treat it as "no pending release" and never blind-overwrite the
+	// binary because previous_sha256 cannot be verified.
+	ErrPendingReleaseState = errors.New("updater: pending_release.json unreadable or corrupt (fail-closed)")
+
 	safeReleaseIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	safeVersionRe   = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
@@ -194,21 +200,7 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 
 	nowMs := m.cfg.Clock().UnixMilli()
 	baseResult := func(rolledBack bool, curVer, detail string) *agentv2.AgentReleaseResult {
-		var rid, comp string
-		if notice != nil {
-			rid = strings.TrimSpace(notice.GetReleaseId())
-			comp = strings.TrimSpace(notice.GetComponent())
-		}
-		return &agentv2.AgentReleaseResult{
-			ReleaseId:        rid,
-			HostId:           m.cfg.HostID,
-			Component:        comp,
-			PreviousVersion:  m.cfg.CurrentVersion,
-			CurrentVersion:   curVer,
-			RolledBack:       rolledBack,
-			Detail:           detail,
-			ReportedAtUnixMs: nowMs,
-		}
+		return m.releaseResult(notice, nowMs, rolledBack, curVer, detail)
 	}
 
 	wantSHA, err := ValidateNotice(notice)
@@ -370,6 +362,41 @@ func (m *Manager) ApplyRelease(ctx context.Context, notice *agentv2.AgentRelease
 	}, nil
 }
 
+// DeferRelease reports a release notice deferred because active jobs are still
+// running. It performs zero filesystem or state-store mutations: the live
+// binary, backup, and pending_release.json are left untouched and no restart is
+// requested. Invalid notices still fail closed with the regular rejection result.
+func (m *Manager) DeferRelease(notice *agentv2.AgentReleaseNotice, activeJobs uint32) (ApplyOutcome, error) {
+	nowMs := m.cfg.Clock().UnixMilli()
+	if _, err := ValidateNotice(notice); err != nil {
+		return ApplyOutcome{
+			Result: m.releaseResult(notice, nowMs, false, m.cfg.CurrentVersion, "rejected: "+err.Error()),
+		}, err
+	}
+	detail := fmt.Sprintf("deferred: %d active job(s) running; release not applied and restart not requested", activeJobs)
+	return ApplyOutcome{
+		Result: m.releaseResult(notice, nowMs, false, m.cfg.CurrentVersion, detail),
+	}, nil
+}
+
+func (m *Manager) releaseResult(notice *agentv2.AgentReleaseNotice, nowMs int64, rolledBack bool, curVer, detail string) *agentv2.AgentReleaseResult {
+	var rid, comp string
+	if notice != nil {
+		rid = strings.TrimSpace(notice.GetReleaseId())
+		comp = strings.TrimSpace(notice.GetComponent())
+	}
+	return &agentv2.AgentReleaseResult{
+		ReleaseId:        rid,
+		HostId:           m.cfg.HostID,
+		Component:        comp,
+		PreviousVersion:  m.cfg.CurrentVersion,
+		CurrentVersion:   curVer,
+		RolledBack:       rolledBack,
+		Detail:           detail,
+		ReportedAtUnixMs: nowMs,
+	}
+}
+
 // ReconcilePendingOnStartup runs inside a freshly started stp-agent binary (e.g.
 // under systemd without --supervise). If a PendingReleaseState exists:
 //   - Runs healthFn within pending.HealthWindowSeconds (default 30s).
@@ -387,8 +414,11 @@ func (m *Manager) ReconcilePendingOnStartup(
 	defer m.mu.Unlock()
 
 	pending, err := m.store.LoadPendingRelease()
-	if err != nil || pending == nil {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPendingReleaseState, err)
+	}
+	if pending == nil {
+		return nil, nil
 	}
 
 	window := time.Duration(clampHealthWindow(pending.HealthWindowSeconds)) * time.Second

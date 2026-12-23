@@ -64,6 +64,20 @@ func runCLI(args []string, envLookup func(string) string, stdout, stderr io.Writ
 		return 0
 	}
 	if err := cfg.Validate(); err != nil {
+		// Normal daemon mode still owns a pending self-update candidate under
+		// systemd: initialize the updater and fail closed via rollback before
+		// returning the config error. --health-check / --supervise are not
+		// candidate daemon boots and --supervised children are handled by their
+		// parent supervisor.
+		if !cfg.HealthCheck && !cfg.Supervise && !cfg.SupervisedChild {
+			logger := log.New(stderr, "[stp-agent] ", log.LstdFlags|log.LUTC)
+			mgr, mErr := newStartupUpdater(cfg, nil)
+			if mErr != nil {
+				logger.Printf("startup rollback init failed after config error: %v", mErr)
+			} else {
+				rollbackPendingOnStartupFailure(mgr, false, "config_validate", err, logger.Printf)
+			}
+		}
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 2
 	}
@@ -221,9 +235,60 @@ func Run(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 	return RunWithOptions(ctx, cfg, logf, RuntimeOptions{})
 }
 
+// newStartupUpdater constructs the self-update Manager used for pending-release
+// reconciliation. It returns (nil, nil) when the config lacks the paths needed
+// to locate state (cfg.Validate will report the missing mandatory fields).
+func newStartupUpdater(cfg Config, fetcher updater.StreamFetcher) (*updater.Manager, error) {
+	if strings.TrimSpace(cfg.HostID) == "" ||
+		strings.TrimSpace(cfg.BinaryPath) == "" ||
+		strings.TrimSpace(cfg.StateDir) == "" {
+		return nil, nil
+	}
+	return updater.NewManager(updater.Config{
+		HostID:         cfg.HostID,
+		CurrentVersion: cfg.AgentVersion,
+		BinaryPath:     cfg.BinaryPath,
+		StateDir:       filepath.Join(cfg.StateDir, "updater"),
+	}, fetcher)
+}
+
+func rollbackPendingOnStartupFailure(
+	updMgr *updater.Manager,
+	supervised bool,
+	stage string,
+	initErr error,
+	logf func(string, ...any),
+) {
+	if supervised || updMgr == nil || initErr == nil {
+		return
+	}
+	if _, rbErr := updMgr.ReconcilePendingOnStartup(context.Background(), 0, func(context.Context) error {
+		return fmt.Errorf("%s: %w", stage, initErr)
+	}); rbErr != nil {
+		logf("startup rollback triggered after %s error: %v", stage, rbErr)
+	}
+}
+
 // RunWithOptions executes the stp-agent daemon with optional test seams.
 func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), opts RuntimeOptions) error {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	// 1. Initialize updater before cfg.Validate so ANY in-process early startup
+	//    failure under systemd (config validation, outbox, NATS, ADB, objstore,
+	//    engine, telemetry) rolls back a broken pending candidate (ADR-0075 D4).
+	//    Crashes before RunWithOptions is entered (bad ELF, SIGSEGV, init()
+	//    panic) are physically outside this process and remain owned by the
+	//    --supervise parent (ADR-0075 D4).
+	updMgr, updErr := newStartupUpdater(cfg, opts.ReleaseFetcher)
+	if updErr != nil {
+		return fmt.Errorf("stp-agent: init updater: %w", updErr)
+	}
+	rollbackPendingOnStartupError := func(stage string, initErr error) {
+		rollbackPendingOnStartupFailure(updMgr, cfg.SupervisedChild, stage, initErr, logf)
+	}
 	if err := cfg.Validate(); err != nil {
+		rollbackPendingOnStartupError("config_validate", err)
 		return err
 	}
 	if cfg.HealthTimeout <= 0 {
@@ -232,37 +297,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = 15 * time.Second
 	}
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
 	logf("starting %s", cfg.RedactedSummary())
-
-	// 1. Initialize updater first so ANY subsequent startup/component initialization
-	//    failure under systemd automatically rolls back a broken pending candidate (ADR-0075 D4).
-	var updMgr *updater.Manager
-	if strings.TrimSpace(cfg.BinaryPath) != "" {
-		var err error
-		updMgr, err = updater.NewManager(updater.Config{
-			HostID:         cfg.HostID,
-			CurrentVersion: cfg.AgentVersion,
-			BinaryPath:     cfg.BinaryPath,
-			StateDir:       filepath.Join(cfg.StateDir, "updater"),
-		}, opts.ReleaseFetcher)
-		if err != nil {
-			return fmt.Errorf("stp-agent: init updater: %w", err)
-		}
-	}
-
-	rollbackPendingOnStartupError := func(stage string, initErr error) {
-		if cfg.SupervisedChild || updMgr == nil || initErr == nil {
-			return
-		}
-		if _, rbErr := updMgr.ReconcilePendingOnStartup(context.Background(), 0, func(context.Context) error {
-			return fmt.Errorf("%s: %w", stage, initErr)
-		}); rbErr != nil {
-			logf("startup rollback triggered after %s error: %v", stage, rbErr)
-		}
-	}
 
 	// Open crash-safe local disk outbox before connecting to NATS so any
 	// unacknowledged JobCompletionReports from prior runs are ready to replay.
@@ -475,10 +510,9 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 
 	if !cfg.SupervisedChild && updMgr != nil {
 		if res, rbErr := updMgr.ReconcilePendingOnStartup(ctx, 0, func(hctx context.Context) error {
-			_, err := verifyStartupHealth(hctx)
-			return err
+			return verifyStartupHealthWithRetry(hctx, verifyStartupHealth, logf)
 		}); rbErr != nil {
-			logf("pending release rolled back on startup: %v", rbErr)
+			logf("pending release startup reconcile failed: %v", rbErr)
 			return rbErr
 		} else if res != nil {
 			logf("promoted pending release %s -> %s", res.GetReleaseId(), res.GetCurrentVersion())
@@ -637,6 +671,47 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	return runErr
 }
 
+const (
+	startupHealthRetryInitialBackoff = 250 * time.Millisecond
+	startupHealthRetryMaxBackoff     = 2 * time.Second
+)
+
+// verifyStartupHealthWithRetry retries verifyStartupHealth with exponential
+// backoff until it succeeds or hctx expires. The bound is the ADR-0075 D4
+// health window so a single transient failure never triggers a false rollback.
+func verifyStartupHealthWithRetry(
+	hctx context.Context,
+	verify func(context.Context) (bool, error),
+	logf func(string, ...any),
+) error {
+	backoff := startupHealthRetryInitialBackoff
+	for {
+		_, err := verify(hctx)
+		if err == nil {
+			return nil
+		}
+		if hctx.Err() != nil {
+			return fmt.Errorf("startup health window exhausted: %w (last error: %v)", hctx.Err(), err)
+		}
+		if logf != nil {
+			logf("startup health check failed, retrying in %v: %v", backoff, err)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-hctx.Done():
+			timer.Stop()
+			return fmt.Errorf("startup health window exhausted: %w (last error: %v)", hctx.Err(), err)
+		case <-timer.C:
+		}
+		if backoff < startupHealthRetryMaxBackoff {
+			backoff *= 2
+			if backoff > startupHealthRetryMaxBackoff {
+				backoff = startupHealthRetryMaxBackoff
+			}
+		}
+	}
+}
+
 func buildCommandHandler(
 	engMgr *engine.Manager,
 	obStore *outbox.Store,
@@ -649,6 +724,16 @@ func buildCommandHandler(
 	logf func(string, ...any),
 ) natsclient.CommandHandler {
 	return func(ctx context.Context, cmd natsclient.ReceivedCommand) natsclient.CommandOutcome {
+		publishReleaseResult := func(outcome updater.ApplyOutcome) {
+			if outcome.Result == nil || relPub == nil {
+				return
+			}
+			pubCtx, cancelPub := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelPub()
+			if pubErr := updater.PublishReleaseResult(pubCtx, relPub, outcome.Result); pubErr != nil {
+				logf("publish AgentReleaseResult failed: %v", pubErr)
+			}
+		}
 		if cmd.SyncPackages != nil {
 			if pkgCache == nil {
 				logf("received sync_packages plan_run=%d but pkgcache is nil", cmd.SyncPackages.PlanRunID)
@@ -735,25 +820,34 @@ func buildCommandHandler(
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 
 		case *agentv2.Envelope_AgentReleaseNotice:
+			notice := p.AgentReleaseNotice
 			if updMgr == nil {
-				logf("ignoring AgentReleaseNotice release=%s (updater disabled: empty BinaryPath)", p.AgentReleaseNotice.GetReleaseId())
+				logf("ignoring AgentReleaseNotice release=%s (updater disabled: empty BinaryPath)", notice.GetReleaseId())
 				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 			}
+			// Guard BEFORE ApplyRelease(): never replace the live binary or write
+			// pending_release.json while any job is active on this host.
+			if engMgr != nil {
+				if active := engMgr.ActiveJobCount(); active > 0 {
+					outcome, deferErr := updMgr.DeferRelease(notice, active)
+					if deferErr != nil {
+						logf("release notice %s rejected while %d active job(s) running: %v", notice.GetReleaseId(), active, deferErr)
+					} else {
+						logf("deferring release notice %s: %d active job(s) running; disk binary and pending state untouched", notice.GetReleaseId(), active)
+					}
+					publishReleaseResult(outcome)
+					return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+				}
+			}
 			applyCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			outcome, err := updMgr.ApplyRelease(applyCtx, p.AgentReleaseNotice)
+			outcome, err := updMgr.ApplyRelease(applyCtx, notice)
 			cancel()
 			if err != nil {
-				logf("release notice %s not applied: %v", p.AgentReleaseNotice.GetReleaseId(), err)
+				logf("release notice %s not applied: %v", notice.GetReleaseId(), err)
 			}
-			if outcome.Result != nil && relPub != nil {
-				pubCtx, cancelPub := context.WithTimeout(context.Background(), 5*time.Second)
-				if pubErr := updater.PublishReleaseResult(pubCtx, relPub, outcome.Result); pubErr != nil {
-					logf("publish AgentReleaseResult failed: %v", pubErr)
-				}
-				cancelPub()
-			}
+			publishReleaseResult(outcome)
 			if outcome.RestartRequired && requestRestart != nil {
-				logf("staged release %s (%s); initiating graceful restart", p.AgentReleaseNotice.GetReleaseId(), p.AgentReleaseNotice.GetTargetVersion())
+				logf("staged release %s (%s); initiating graceful restart", notice.GetReleaseId(), notice.GetTargetVersion())
 				requestRestart()
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
