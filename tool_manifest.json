@@ -2197,6 +2197,14 @@
           "retired": false,
           "script": "powercycle_adb_finish.py",
           "version": "1.0.0"
+        },
+        {
+          "artifact": "packages/powercycle_adb_finish/1.0.1.tar.gz",
+          "package_sha256": "6544d4e6ecdb6a8afac90df21ee537b8362ce3d8e1493e5b61848c08e12e5ab8",
+          "python": null,
+          "retired": false,
+          "script": "powercycle_adb_finish.py",
+          "version": "1.0.1"
         }
       ]
     },
@@ -2218,6 +2226,14 @@
           "retired": false,
           "script": "powercycle_adb_patrol.py",
           "version": "1.0.1"
+        },
+        {
+          "artifact": "packages/powercycle_adb_patrol/1.0.2.tar.gz",
+          "package_sha256": "c8efc280e8b7a07b6108f07650ef88b942ce2b1b19c22074d7ddbf84a2a1fb74",
+          "python": null,
+          "retired": false,
+          "script": "powercycle_adb_patrol.py",
+          "version": "1.0.2"
         }
       ]
     },
