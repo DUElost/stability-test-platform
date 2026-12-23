@@ -19,7 +19,7 @@ Class: feature
    - 复用 L1 `ensure_firmware(profile="unisoc_bsl")` 封包缓存与 `images/bsl/super_trimmed.img` 约束；刷后等待 ADB `sys.boot_completed=1`，回读 `version_prop` / build type / incremental / root 核验。
 3. **模板**：新增 `backend/schemas/pipeline_templates/flash_unisoc_bsl_vbus.json`（显示名「展锐 BSL VBUS 切电刷机」），`init` 为 `flash_firmware_unisoc_bsl_vbus`（`trigger_mode=vbus_cycle`、family/model P532AA 种子）→ `oobe_skip@1.1.4` → `check_device@1.0.2`；不设刷前 ADB 检查，刷后执行既有 `oobe_skip` / `check_device`。
 4. **平台契约**：`backend/agent/contracts/vbus_flash.py` 将新动作纳入 `is_vbus_flash_init`、`FLASH_LANE_ACTIONS`、`is_deferred_flash_step` 与 `deferred_flash_init_prefix_len`（支持 `[flash_vbus, oobe_skip]` 重置前缀）；`plan_dispatcher_core.FLASH_SCRIPT_NAMES` 与 `script_tags` 登记新脚本族。离线设备准入沿用 ADR-0063 D4。
-5. **槽位**：15.93 已按当前 sysfs 重新采集三台设备串号并通过 `ensure_usb_power_slots.yml` 更新 `/etc/stp-agent/usb-power-slots.json`：`1-10.1:4=JS2649808891`、`1-10.3:4=JS2649808946`、`1-10.4:2=JS2649808948`。
+5. **槽位**：15.93 已按当前 sysfs 重新采集三台设备串号并通过 `ensure_usb_power_slots.yml` 更新 `/etc/stp-agent/usb-power-slots.json`：`1-10.1:4=JS2649****8891`、`1-10.3:4=JS2649****8946`、`1-10.4:2=JS2649****8948`。
 6. **决策记录**：`docs/adr/ADR-0080-unisoc-bsl-vbus-flash-branch.md`。
 
 ## Alternatives
@@ -31,7 +31,7 @@ Class: feature
 ## Verification
 
 - 真机（15.93，三台 P532AA，Hub 上行改黑色 USB 2.0，槽位 `1-10.1:4` / `1-10.3:4` / `1-10.4:2`），目标 `P532AA_EVT_16.0_DailyBuild_userdebug_202612210001`：
-  - 全自动链路：`uhubctl off/on` → full-speed 入口 → `0x00d4` → `0x0081 SPRD4:AutoD` → high-speed 重枚举 → `BSL_CONNECT acknowledged` → FDL1/FDL2 → 24 分区别份 + `super_trimmed.img`（2,399,141,888 bytes）→ `reset` → ADB 回读 `ro.custom.build.version=P532AA_EVT_16.0_DailyBuild_userdebug_202612210001`、`ro.build.type=userdebug`、`incremental=231`，三台均启动到 Android（adb 序列号 `JS2649808891` / `JS2649808946` / `JS2649808948`）。
+  - 全自动链路：`uhubctl off/on` → full-speed 入口 → `0x00d4` → `0x0081 SPRD4:AutoD` → high-speed 重枚举 → `BSL_CONNECT acknowledged` → FDL1/FDL2 → 24 分区别份 + `super_trimmed.img`（2,399,141,888 bytes）→ `reset` → ADB 回读 `ro.custom.build.version=P532AA_EVT_16.0_DailyBuild_userdebug_202612210001`、`ro.build.type=userdebug`、`incremental=231`，三台均启动到 Android（adb 序列号 `JS2649****8891` / `JS2649****8946` / `JS2649****8948`）。
   - 第二台首轮因 high-speed 重枚举后立即 CONNECT 超时失败，加入 control + CONNECT 就绪轮询后重试成功；第三台全自动一次通过。
   - 新 C 工具 `spd_dump_vbus --vbus-entry` 已在设备 `1-10.1:4` 上从 adb 关机状态完成整包刷写验证（C 入口握手日志 `step1 ack` / `SPRD4:AutoD` / `high-speed re-enumerated` / `BSL_CONNECT acknowledged` 后 FDL 写包成功）。
 - 单测：`backend/agent/tests/test_flash_firmware_unisoc_bsl_vbus.py`（12 passed）；`test_flash_lane_contract.py`、`test_vbus_flash_admission_3892.py`、`test_atomic_group_gate_u9_4206.py`、`test_pipeline_templates_stages.py`、`test_pipeline_template_script_pins_2865.py` 同步更新并通过。

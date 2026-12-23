@@ -56,7 +56,7 @@
 - 全自动路径（第三台）实际顺序：uhubctl off/on → full-speed 入口 → `step1 ack (0x00d4)` → `BSL_REP_VER (SPRD4:AutoD)` → high-speed 重枚举 → `BSL_CONNECT acknowledged` → FDL1/FDL2 → 24 分区 + 裁剪 super 2,399,141,888 字节 → `reset` → ADB 核验成功；第二台首轮仅因 high-speed 重枚举后未先做 CONNECT 就绪探测而失败，readiness 轮询后重试成功。
 - 新工具 `spd_dump_vbus --vbus-entry` 已用真实设备完成同一全包刷写（C 入口握手 + FDL/写包/复位全部成功）。
 - 单测：`backend/agent/tests/test_flash_firmware_unisoc_bsl_vbus.py`（12 例）以及 vbus 判据/刷机通道/模板 pin/模板阶段测试通过。
-- 15.93 槽位文件已按当前 sysfs 更新为三台设备串号（`JS2649808891` / `JS2649808946` / `JS2649808948`）。
+- 15.93 槽位文件已按当前 sysfs 更新为三台设备串号（`JS2649****8891` / `JS2649****8946` / `JS2649****8948`）。
 
 ## 5. 后续与复议
 
