@@ -530,6 +530,27 @@ func TestU2Monitor4ABootCompletedRestartBudget(t *testing.T) {
 
 // ── §4.2 U2 #4: Stage 1 flash lane queue vs critical-section cancel split ───
 
+// u2BlockingSkippedSink pauses the Stage 1 init_return_check SKIPPED progress
+// publish so a test can deterministically land an abort during the skip, before
+// any flash critical-section step starts.
+type u2BlockingSkippedSink struct {
+	memSink
+	skipped chan struct{}
+	release chan struct{}
+}
+
+func (s *u2BlockingSkippedSink) PutJobProgress(ctx context.Context, ev *agentv2.StageProgressEvent) (uint64, error) {
+	if ev.GetOutcome() == agentv2.StageExecutionOutcome_STAGE_OUTCOME_SKIPPED && ev.GetStepId() == "init_return_check" {
+		select {
+		case <-s.skipped:
+		default:
+			close(s.skipped)
+		}
+		<-s.release
+	}
+	return s.memSink.PutJobProgress(ctx, ev)
+}
+
 func TestU2Stage1FlashLaneQueueAndCriticalSectionAbort(t *testing.T) {
 	t.Run("queued_flash_acquire_cancels_on_graceful_abort", func(t *testing.T) {
 		startedA := make(chan struct{})
@@ -790,6 +811,119 @@ func TestU2Stage1FlashLaneQueueAndCriticalSectionAbort(t *testing.T) {
 			rep.GetDisarmResults()[0].GetObligationFamily() != FamilyFlashIntegrity ||
 			rep.GetDisarmResults()[0].GetResult() != agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE {
 			t.Fatalf("grace-expired flash_integrity = %v, want INCOMPLETE debt + terminal report in outbox", rep.GetDisarmResults())
+		}
+	})
+
+	t.Run("graceful_abort_during_init_return_check_skip_leaves_no_flash_integrity_debt", func(t *testing.T) {
+		var flashRan atomic.Bool
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			if sctx.Step.GetStepId() == "flash-step" {
+				flashRan.Store(true)
+			}
+			return StepResult{ExitCode: 0}, nil
+		}}
+		sink := &u2BlockingSkippedSink{
+			skipped: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{HostID: "h-u2-pre-critical"}, exec, sink, ob, nil, nil)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		initCheck := &agentv2.StageStepSpec{
+			StepId:     "init_return_check",
+			Stage:      agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH,
+			ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT,
+			ActionName: "init_return_check",
+		}
+		if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+			CommandId: "u2-flash-pre-critical", PlanRunId: 1, RootPlanRunId: 1, JobId: 8441,
+			HostId: "h-u2-pre-critical", DeviceSerial: "S-FLASH-PRE", ExecutionEpoch: 1, LeaseFencingToken: 77,
+			Steps: []*agentv2.StageStepSpec{initCheck, u2FlashStep("flash-step")},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		<-sink.skipped
+
+		if err := mgr.HandleAbort(&agentv2.AbortCommand{
+			JobId: 8441, DeviceSerial: "S-FLASH-PRE", ExecutionEpoch: 1, LeaseFencingToken: 77,
+			Force: false, Reason: "user_stop",
+		}); err != nil {
+			t.Fatalf("HandleAbort: %v", err)
+		}
+		close(sink.release)
+
+		rep := ob.waitReport(t, 2*time.Second)
+		mgr.Wait()
+		if flashRan.Load() {
+			t.Fatalf("flash step must not execute when abort landed before the critical section")
+		}
+		if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED {
+			t.Fatalf("terminal status = %v, want ABORTED", rep.GetTerminalStatus())
+		}
+		for _, dr := range rep.GetDisarmResults() {
+			if dr.GetObligationFamily() == FamilyFlashIntegrity {
+				t.Fatalf("zero-hardware-touch abort must not register flash_integrity, got %v", dr)
+			}
+		}
+		if rep.GetTeardownStatus() != "clean" {
+			t.Fatalf("teardown status = %q, want clean (no flash_integrity MAINTENANCE debt)", rep.GetTeardownStatus())
+		}
+	})
+
+	t.Run("running_flash_natural_failure_after_graceful_abort_is_failed", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ctxErrCh := make(chan error, 1)
+		exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+			if sctx.Step.GetStepId() == "flash" {
+				close(started)
+				<-release
+				ctxErrCh <- ctx.Err()
+				return StepResult{ExitCode: 1, Message: "flash_natural_failure"}, nil
+			}
+			return StepResult{ExitCode: 0}, nil
+		}}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{HostID: "h-u2-flash-fail"}, exec, &memSink{}, ob, nil, nil)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+			CommandId: "u2-flash-natural-fail", PlanRunId: 1, RootPlanRunId: 1, JobId: 8442,
+			HostId: "h-u2-flash-fail", DeviceSerial: "S-FLASH-FAIL", ExecutionEpoch: 1, LeaseFencingToken: 78,
+			Steps: []*agentv2.StageStepSpec{u2FlashStep("flash")},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		<-started
+
+		if err := mgr.HandleAbort(&agentv2.AbortCommand{
+			JobId: 8442, DeviceSerial: "S-FLASH-FAIL", ExecutionEpoch: 1, LeaseFencingToken: 78,
+			Force: false, Reason: "user_stop",
+		}); err != nil {
+			t.Fatalf("HandleAbort: %v", err)
+		}
+		select {
+		case rep := <-ob.ch:
+			t.Fatalf("job completed before flash critical section finished: %+v", rep)
+		default:
+		}
+
+		close(release)
+		if err := <-ctxErrCh; err != nil {
+			t.Fatalf("force=false abort cancelled flash critical section context: %v", err)
+		}
+		rep := ob.waitReport(t, 2*time.Second)
+		mgr.Wait()
+		if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED {
+			t.Fatalf("terminal status = %v, want ABORTED (operator abort)", rep.GetTerminalStatus())
+		}
+		if len(rep.GetDisarmResults()) != 1 ||
+			rep.GetDisarmResults()[0].GetObligationFamily() != FamilyFlashIntegrity ||
+			rep.GetDisarmResults()[0].GetResult() != agentv2.DisarmResultStatus_DISARM_RESULT_FAILED {
+			t.Fatalf("natural failure after force=false abort must report FAILED, got %v", rep.GetDisarmResults())
 		}
 	})
 }

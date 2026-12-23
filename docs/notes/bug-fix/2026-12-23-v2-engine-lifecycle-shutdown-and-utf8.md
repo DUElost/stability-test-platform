@@ -32,7 +32,15 @@ Class: bug-fix
    - 进入首个刷机步骤执行后改在 `flashCtx` 上运行，普通 `abort(force=false)` 只取消 Stages 2–4，
      刷机步骤继续跑完（剩余刷机成员步骤也继续执行），仅 `force=true` 经 `applyAbort` 取消 `flashCtx` 立即中止；
    - `Shutdown()` 在宽限内不取消正在执行的刷机临界区，宽限期满才取消 `flashRootCtx` 并记录
-     `flash_integrity=INCOMPLETE` 欠账，仍经 500ms 收尾窗写入 outbox 终态报告。
+     `flash_integrity=INCOMPLETE` 欠账，仍经 500ms 收尾窗写入 outbox 终态报告；
+   - `flash_integrity` 足迹仅在真正进入刷机临界步骤时登记，`disarmResults` 也仅在该分支内结算：
+     排队取消或跳过 `init_return_check` 期间（尚未触碰硬件）的 `abort(force=false)`/`Shutdown()`
+     不产生任何 `flash_integrity` 欠账，仅含 `init_return_check` 的 `parts.flash` 不再误记 `CONFIRMED`；
+   - 刷机失败归类按临界区是否真实被取消判定（`flashCtx.Err() != nil || errors.Is(err, context.Canceled) ||
+     res.KilledByCancel` 时记 `flashCancelled` 并落 `INCOMPLETE`），`force=false` 后自然非零退出保持
+     `DISARM_RESULT_FAILED`。
+   - Stage 5C 清理循环在 `cleanupCtx.Err() != nil` 时前置 `break` 并记 `cleanupDegraded`（与 5B 一致），
+     避免停机时对剩余清理步骤再产生无意义的进度事件。
 5. **UTF-8 安全截断（#4608 P1 #1 actions 部分）**：`truncateText` 改为按字节预算在 UTF-8 rune
    边界截断（`truncateUTF8Prefix`，参照 `exporter.truncateUTF8Runes`），保留 ASCII 与 `...`
    语义，确保 `utf8.ValidString` 为真且 `StageProgressEvent` 可被 `proto.Marshal`。
@@ -61,12 +69,19 @@ Class: bug-fix
   5A 无步骤产出 `DISARM_RESULT_INCOMPLETE`、4 条 hung NATS/5C 停机 `Shutdown` 返回
   `context deadline exceeded`、4A 在 3 轮内提前终止/无法推进虚拟时钟、`force=false` 与 `Shutdown`
   取消刷机 ctx、`truncateText(maxLen=1)` 产出非法 UTF-8。
-- 修复后：`cd agent-go && go test -race -count=1 ./...` → 全部包 **ok**；`go vet ./...` → 通过。
+- 第 1 轮复核返修先红后绿：新增
+  `graceful_abort_during_init_return_check_skip_leaves_no_flash_integrity_debt` 与
+  `running_flash_natural_failure_after_graceful_abort_is_failed` 后，在原实现上实跑
+  `cd agent-go && go test -race -count=1 -run 'TestU2Stage1FlashLaneQueueAndCriticalSectionAbort' ./internal/engine/`
+  两条新子测均失败（前者对零硬件触碰的提前取消产出 `flash_integrity:DISARM_RESULT_INCOMPLETE`；
+  后者对 `force=false` 后自然 `exit=1` 产出 `DISARM_RESULT_INCOMPLETE`）；修复后同一命令 7/7
+  子测试通过，随后 `go vet ./...` 通过、`go test -race -count=1 ./...` 全部包 **ok**。
 - `./scripts/project_python.sh scripts/run_gates.py check:quick` → `schema-at-head` WARN
   （worktree 未配 `DATABASE_URL`），`env-inventory`/`ruff`/`eslint`/`tsc` 通过，在 `knip` 停止：
   `Unused devDependencies (1) openapi-typescript` + `Unlisted binaries (1) openapi-typescript`；
   该 worktree 的 `frontend/node_modules` 符号链接复用主检出旧安装（knip 6.44.2 且缺
   `openapi-typescript`），与 `origin/main` lock 的 knip 6.48.0 不一致，且本分支未改 frontend 文件。
+  返修后复跑同一命令结果一致（仍停在 `knip`）。
 - 单独续跑 `check:quick` 中 knip 之后的全部门禁：`layering`/`orphan-models`/`gov-surface`/
   `ai-work`/`god-files`/`inner-imports`/`tool-contract-fixture`/`tool-manifest`/`transitions`/
   `proto-drift`/`sync-db-ratchet` 全部通过；`openapi-drift` 因同一共享 `node_modules` 缺

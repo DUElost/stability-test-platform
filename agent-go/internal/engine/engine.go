@@ -602,9 +602,9 @@ func (m *Manager) runJob(
 		if err := m.flashLanes.Acquire(mainCtx); err != nil {
 			mainFailedReason = "flash_lane_acquire_aborted:" + err.Error()
 		} else {
-			footprints[FamilyFlashIntegrity] = true
 			flashOK := true
 			enteredCritical := false
+			flashCancelled := false
 			for _, st := range parts.flash {
 				if strings.EqualFold(NormalizeActionName(st.GetActionName()), "init_return_check") {
 					// ADR-0073 D2.2: skip software init_return_check in Stage 1 FLASH (#4004/#4368).
@@ -622,15 +622,22 @@ func (m *Manager) runJob(
 				} else if ctxErr := flashCtx.Err(); ctxErr != nil {
 					// Only force=true abort or shutdown grace expiry cancels flashCtx.
 					flashOK = false
+					flashCancelled = true
 					mainFailedReason = fmt.Sprintf("flash_step_error:%s:%v", st.GetStepId(), ctxErr)
 					break
 				}
 				enteredCritical = true
+				// Record the flash_integrity footprint only when hardware is actually
+				// about to be touched; an abort before this point leaves zero debt.
+				footprints[FamilyFlashIntegrity] = true
 				// Once the flash critical section is entered, execution runs on
 				// flashCtx so force=false abort waits for completion (ADR-0065 D2/D3).
 				res, err := m.runTrackedStep(flashCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH, st)
 				if err != nil || res.ExitCode != 0 {
 					flashOK = false
+					if flashCtx.Err() != nil || errors.Is(err, context.Canceled) || res.KilledByCancel {
+						flashCancelled = true
+					}
 					if err != nil {
 						mainFailedReason = fmt.Sprintf("flash_step_error:%s:%v", st.GetStepId(), err)
 					} else {
@@ -641,23 +648,28 @@ func (m *Manager) runJob(
 			}
 			m.flashLanes.Release()
 			flashSucceeded = flashOK
-			if flashSucceeded {
-				disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
-					ObligationFamily: FamilyFlashIntegrity,
-					Result:           agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED,
-					ProbeEvidence:    "flash_stage_succeeded",
-					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
-				}
-			} else {
-				status := agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
-				if handle.snapshotAbort() != nil || mainCtx.Err() != nil {
-					status = agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE
-				}
-				disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
-					ObligationFamily: FamilyFlashIntegrity,
-					Result:           status,
-					ProbeEvidence:    mainFailedReason,
-					VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+			if enteredCritical {
+				if flashSucceeded {
+					disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
+						ObligationFamily: FamilyFlashIntegrity,
+						Result:           agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED,
+						ProbeEvidence:    "flash_stage_succeeded",
+						VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+					}
+				} else {
+					// INCOMPLETE is reserved for a flash critical section that was
+					// actually cancelled (force abort / shutdown grace expiry); a
+					// natural non-zero exit remains FAILED even after force=false abort.
+					status := agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
+					if flashCancelled {
+						status = agentv2.DisarmResultStatus_DISARM_RESULT_INCOMPLETE
+					}
+					disarmResults[FamilyFlashIntegrity] = &agentv2.FamilyDisarmResult{
+						ObligationFamily: FamilyFlashIntegrity,
+						Result:           status,
+						ProbeEvidence:    mainFailedReason,
+						VerifiedAtUnixMs: m.cfg.Clock().UnixMilli(),
+					}
 				}
 			}
 		}
@@ -1081,6 +1093,10 @@ func (m *Manager) runJob(
 		// and the terminal report still reaches the durable outbox within ShutdownGrace.
 		cleanupCtx, cancelCleanup := context.WithTimeout(m.mainRootCtx, DefaultCleanupStepTimeout*time.Duration(len(parts.cleanup5C)))
 		for _, st := range parts.cleanup5C {
+			if cleanupCtx.Err() != nil {
+				cleanupDegraded = true
+				break
+			}
 			res, err := m.runTrackedStep(cleanupCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5C_CLEANUP, st)
 			if err != nil || res.ExitCode != 0 {
 				cleanupDegraded = true
