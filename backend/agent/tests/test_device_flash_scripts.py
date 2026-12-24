@@ -86,6 +86,7 @@ def test_pipeline_flash_terminate_grace():
     from backend.agent.pipeline_engine import _script_terminate_grace_seconds
 
     assert _script_terminate_grace_seconds("flash_firmware") == 8.0
+    assert _script_terminate_grace_seconds("flash_firmware_unisoc_bsl_vbus") == 8.0
     assert _script_terminate_grace_seconds("oobe_skip") == 2.0
     assert _script_terminate_grace_seconds("/opt/agent/scripts/flash_firmware/flash_firmware.py") == 2.0
     assert _script_terminate_grace_seconds(None) == 2.0

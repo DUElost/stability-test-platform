@@ -342,20 +342,21 @@ def _validate_ipv4_unicast(value: Any, label: str) -> str:
             f"{label} must be a non-empty IPv4 string",
         )
     try:
-        addr = ipaddress.IPv4Address(value.strip())
+        return str(ipaddress.IPv4Address(validate_usbnet_ipv4_unicast(value.strip())))
     except ValueError as exc:
         raise CapabilityServiceError(
             422,
             "INVALID_EGRESS_PROFILES",
-            f"{label} is not a valid IPv4 address: {exc}",
+            f"{label} {exc}",
         ) from exc
-    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local:
-        raise CapabilityServiceError(
-            422,
-            "INVALID_EGRESS_PROFILES",
-            f"{label} must be a routable IPv4 unicast address, got {addr}",
-        )
-    return str(addr)
+
+
+# 契约单源：USB-Net 出口校验（RFC 1918/不重叠/单播）由 backend/agent/contracts/usb_net.py 提供（#4606-3）。
+from backend.agent.contracts.usb_net import (  # noqa: E402
+    validate_usbnet_egress_subnets_disjoint,
+    validate_usbnet_ipv4_unicast,
+    validate_usbnet_subnet_cidr,
+)
 
 
 def _normalize_egress_profiles(
@@ -440,25 +441,13 @@ def _normalize_egress_profiles(
                 f"egress_profiles[{egress}].subnet_cidr must be a string",
             )
         try:
-            net = ipaddress.IPv4Network(cidr_raw.strip(), strict=True)
+            subnet_cidr = validate_usbnet_subnet_cidr(cidr_raw.strip())
         except ValueError as exc:
             raise CapabilityServiceError(
                 422,
                 "INVALID_EGRESS_PROFILES",
-                f"egress_profiles[{egress}].subnet_cidr invalid: {exc}",
+                f"egress_profiles[{egress}].subnet_cidr {exc}",
             ) from exc
-        if not net.is_private or net.is_loopback or net.is_link_local or net.is_multicast:
-            raise CapabilityServiceError(
-                422,
-                "INVALID_EGRESS_PROFILES",
-                f"egress_profiles[{egress}].subnet_cidr must be a private IPv4 subnet",
-            )
-        if net.prefixlen > 29 or net.prefixlen < 16:
-            raise CapabilityServiceError(
-                422,
-                "INVALID_EGRESS_PROFILES",
-                f"egress_profiles[{egress}].subnet_cidr prefixlen must be in 16..29",
-            )
 
         dns_list = profile.get("upstream_dns")
         if not isinstance(dns_list, list) or not (1 <= len(dns_list) <= 8):
@@ -509,12 +498,23 @@ def _normalize_egress_profiles(
 
         normalized[egress] = {
             "bridge": bridge,
-            "subnet_cidr": str(net),
+            "subnet_cidr": subnet_cidr,
             "upstream_dns": validated_dns,
             "uplink_iface": uplink,
             "local_dns_forward": local_dns_forward,
             "vpn_gateway_ips": vpn_gateways,
         }
+
+    try:
+        validate_usbnet_egress_subnets_disjoint(
+            {egress: profile_doc["subnet_cidr"] for egress, profile_doc in normalized.items()}
+        )
+    except ValueError as exc:
+        raise CapabilityServiceError(
+            422,
+            "INVALID_EGRESS_PROFILES",
+            f"egress_profiles {exc}",
+        ) from exc
 
     if require_allowed_coverage and allowed_egresses is not None:
         for egress in allowed_egresses:

@@ -14,6 +14,7 @@ import { TEXT } from '@/design-system/tokens';
 import { cn } from '@/lib/utils';
 import type { PlanRun } from '@/utils/api/types';
 import { planRunOffersForceAbort } from './planRunAbortFeedback';
+import { V2AbortDialogContent } from './V2AbortDialogContent';
 
 export interface PlanRunAbortPayload {
   reason: string;
@@ -35,7 +36,7 @@ interface Props {
  * force 第二步与首阶段「强制立即中断…」按钮结构隔离：须勾选风险确认后，
  * 才启用位于独立确认区的「确认强制立即中断」，防止同坐标连击误提交。
  */
-export function PlanRunAbortDialog({
+function V1PlanRunAbortDialog({
   open,
   onOpenChange,
   run,
@@ -210,4 +211,26 @@ export function PlanRunAbortDialog({
       </AlertDialogContent>
     </AlertDialog>
   );
+}
+
+/**
+ * #4576 §1 I6 / §3 U3：按 `run_context.execution_engine` 零 N+1 分流。
+ *
+ * - 纯 V1（无标记或 `execution_engine === 'v1'`）：保持既有 ADR-0065 finishing 弹窗逻辑不变；
+ * - V2（`execution_engine === 'v2'`）：挂载独立三档分级强停内容 `V2AbortDialogContent`，
+ *   自动覆盖 `PlanRunHero` 与 `PlanRunListPage` 两处调用点。
+ */
+export function PlanRunAbortDialog(props: Props) {
+  const engine = String(props.run?.run_context?.execution_engine ?? '').trim().toLowerCase();
+  if (props.run && engine === 'v2') {
+    return (
+      <V2AbortDialogContent
+        open={props.open}
+        onOpenChange={props.onOpenChange}
+        run={props.run}
+        testIdPrefix={`${props.testIdPrefix ?? 'plan-run-abort'}-v2`}
+      />
+    );
+  }
+  return <V1PlanRunAbortDialog {...props} />;
 }
