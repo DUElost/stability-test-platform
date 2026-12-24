@@ -27,7 +27,10 @@ def git(*args):
 
 
 def full_history():
-    refs = [bundle.U1, *compat.TREES.values()]
+    refs = [*compat.TREES.values()]
+    identity = git("show", "HEAD:backend/agent/host_registry.py")
+    if identity.returncode == 0 and b"STP_AGENT_REPORT_IP" not in identity.stdout:
+        refs.append(bundle.U1)
     return git("rev-parse", "HEAD").returncode == 0 and all(
         git("cat-file", "-e", ref).returncode == 0 for ref in refs)
 
@@ -221,6 +224,7 @@ def test_real_candidate_allows_single_override_and_rejects_bad_input(tmp_path):
         ({"powercycle_adb_patrol": "9.9.9"}, "unregistered package powercycle_adb_patrol@9.9.9"),
         ({"unknown": "1.0.0"}, "package not selected by template unknown"),
         ({"powercycle_adb_patrol": "1.0.0"}, "unverified package powercycle_adb_patrol@1.0.0"),
+        ({"teardown_network": "1.0.2"}, "package not selected by template teardown_network"),
     ]):
         folder = tmp_path / f"bad-{index}"
         folder.mkdir(mode=0o700)
@@ -253,3 +257,22 @@ def test_standard_prepare_repeats_selected_candidate(tmp_path):
     for run in runs:
         for stage in layout.STAGES:
             lab.load(run, stage)
+
+
+def test_onboarded_return_package_is_not_selectable(tmp_path, monkeypatch):
+    root, scripts, manifest, _, _ = fake_repo(tmp_path, monkeypatch)
+    tree = scripts / "return_a"
+    tree.mkdir(parents=True)
+    (tree / "return_a.py").write_text("print('return v1')\n")
+    digest = package_hash(tree)
+    manifest["tools"]["return_a"] = {"kind": "script", "versions": [
+        dict(version="1.0.0", package_sha256=digest, script="return_a.py", retired=False, artifact=""),
+        dict(version="1.0.1", package_sha256="0" * 64, script="return_a.py", retired=False, artifact=""),
+    ]}
+    (root / "tool_manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(compat, "ONBOARDED", {
+        "return": {"init_check_enabled": True, "disarm_script": "return_a", "disarm_min_version": "1.0.0"}})
+    identities = compat.prepare(output(tmp_path), {"step_b": "1.0.0"})
+    assert identities["return_a"]["version"] == "1.0.0"
+    with pytest.raises(ValueError, match="package not selected by template return_a"):
+        compat.prepare(output(tmp_path), {"return_a": "1.0.1"})

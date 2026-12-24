@@ -57,6 +57,16 @@ def choices(manifest, steps, selection):
             raise ValueError("duplicate template step")
         registered(manifest, name, version)
         selected[name] = version
+    if selection is not None:
+        if not isinstance(selection, dict):
+            raise ValueError("invalid selection")
+        for name, version in selection.items():
+            if name not in selected:
+                raise ValueError(f"package not selected by template {name}")
+            if not isinstance(version, str) or not version or version != version.strip():
+                raise ValueError(f"invalid selection {name}")
+            registered(manifest, name, version)
+            selected[name] = version
     for spec in ONBOARDED.values():
         if spec.get("init_check_enabled", True):
             name, version = spec["disarm_script"], spec["disarm_min_version"]
@@ -64,17 +74,6 @@ def choices(manifest, steps, selection):
             if name in selected:
                 raise ValueError("duplicate disarm package")
             selected[name] = version
-    if selection is None:
-        return selected
-    if not isinstance(selection, dict):
-        raise ValueError("invalid selection")
-    for name, version in selection.items():
-        if name not in selected:
-            raise ValueError(f"package not selected by template {name}")
-        if not isinstance(version, str) or not version or version != version.strip():
-            raise ValueError(f"invalid selection {name}")
-        registered(manifest, name, version)
-        selected[name] = version
     return selected
 
 

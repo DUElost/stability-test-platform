@@ -19,7 +19,7 @@ U3 组装在候选上下文中同步模板副本的巡检和收尾版本、`cata
 
 ## Verification
 
-- 离线与常规运行 `./scripts/project_python.sh scripts/run_pytest.py tests/test_stp_selftest_candidate.py tests/test_stp_selftest_compose.py tests/test_virtual_adb.py -q --tb=short`，63 项通过。新增用例覆盖默认模板选版、只换一项、选择文件格式、未登记、未选择包、已退役、内容与摘要不符、包源缺失、不可核验旧版、模板与清单漂移、默认与显式候选重复组装，以及基础提交/候选指纹/完整摘要记录；历史对象不可用或缺少 Compose V2 时相关真实组装用例跳过。
+- 离线与常规运行 `./scripts/project_python.sh scripts/run_pytest.py tests/test_stp_selftest_candidate.py tests/test_stp_selftest_compose.py tests/test_virtual_adb.py -q --tb=short`，64 项通过。新增用例覆盖默认模板选版、只换一项、选择文件格式、模板已选包限制（ONBOARDED 固定归还包不可覆盖）、未登记、未选择包、已退役、内容与摘要不符、包源缺失、不可核验旧版、模板与清单漂移、默认与显式候选重复组装，以及基础提交/候选指纹/完整摘要记录；历史对象不可用或缺少 Compose V2 时相关真实组装用例跳过。
 - 实测默认模板与显式新组合均组装 10 个包。巡检 `1.0.2` 摘要 `c8efc280e8b7a07b6108f07650ef88b942ce2b1b19c22074d7ddbf84a2a1fb74`，收尾 `1.0.1` 摘要 `6544d4e6ecdb6a8afac90df21ee537b8362ce3d8e1493e5b61848c08e12e5ab8`；默认模板旧包巡检 `1.0.1` 为 `eece1384a362251e4807948dcb4f5551053888079d58a628c7583542d6735fa3`、收尾 `1.0.0` 为 `08e31bb9990b50f3696b7ba8c926788c1955c43ea9b99e4ab0e1a9d0eadec5eb`，历史 `teardown_network@1.0.0` 为 `56158860d206b8ba9f909644ce494fa0b016083e13b99037e694be812a5b18d3`。生产模板未改动，SHA-256 `7190c91ac13f039aeb8107102c4c17c0076a360ea86bb58ab962aaf92d20a857`；新组合候选模板副本 SHA-256 `e5ede50272fd00b75e35ae69e0870ffe84c766f0de9fa8eeec088c95f1b83987`。
 - 用选择文件连续执行两次 `deploy.stp-selftest.lab prepare`，两次 `evidence/versions.json` 逐字段相同，候选指纹与基础提交一致；`validate` 通过 `1x1`、`1x10`、`5x10` 三档 Compose 解析。
 - 用 B3 组装的隔离候选运行 U4 1×1 真实 API `proof`（巡检 2 秒、等待 1 秒、确认 5 秒、正常组）：建单、预览与执行通过，`effective=3`，设备 `P1H01D01` 为 `COMPLETED`，无失败或缺证。轮次模板、清单和包目录均指向巡检 `1.0.2` 与收尾 `1.0.1`。另用 U4 计划核对确认旧版本计划在复用校验中报 `step_drift`。
