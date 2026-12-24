@@ -564,3 +564,88 @@ def test_failure_after_power_on_writes_marker_and_success_clears_it(
     result = mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
     assert result["metrics"]["post_version"] == "P532AA_TEST_V1"
     assert not _marker_path().exists()
+
+
+def test_sigterm_in_pre_on_window_reaps_child_without_power_or_marker(
+    tmp_path, monkeypatch, mod,
+):
+    version_dir, _images = _write_firmware(tmp_path)
+    calls: list = []
+    real_run_spd_dump_vbus = mod.run_spd_dump_vbus
+    pid_file = tmp_path / "pre_on_child.pid"
+    child_script = (
+        "import os, sys, time\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    _patch_run_env(monkeypatch, mod, calls=calls)
+    monkeypatch.setattr(
+        mod,
+        "build_spd_dump_args",
+        lambda *a, **k: [sys.executable, "-u", "-c", child_script, str(pid_file)],
+    )
+    monkeypatch.setattr(mod, "run_spd_dump_vbus", real_run_spd_dump_vbus)
+    released: list = []
+    cs_exits: list = []
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda *a, **k: 99)
+    monkeypatch.setattr(mod, "_release_host_lock", lambda *a, **k: released.append(True))
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: "rid-pre-on")
+    monkeypatch.setattr(
+        mod, "_cs_request_exit",
+        lambda rid, timeout_seconds=10.0: cs_exits.append((rid, timeout_seconds)),
+    )
+
+    def fire_signal():
+        for _ in range(250):
+            if pid_file.exists():
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            time.sleep(0.01)
+
+    sender = threading.Thread(target=fire_signal, daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(mod._TerminationSignal) as exc_info:
+            mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+    finally:
+        sender.join(timeout=2.0)
+
+    assert exc_info.value.signal_name == "SIGTERM"
+    assert exc_info.value.isolation_result == {"isolated": False, "skipped": True}
+    assert calls == ["off"], "临界区前/上电前 SIGTERM 不得执行 usb-power on 或隔离 off"
+    assert released
+    assert cs_exits and cs_exits[0][0] == "rid-pre-on"
+    assert not _marker_path().exists()
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_main_reports_accurate_signal_isolation_message(monkeypatch, capsys, mod):
+    exc = mod._TerminationSignal(signal.SIGTERM)
+    exc.isolation_result = {
+        "isolated": True,
+        "power_off_ok": True,
+        "marker": {"serial": "JS123", "slot": "1-10.1:4", "job_id": "1",
+                   "time": "2026-12-24T00:00:00+00:00", "reason": "signal:SIGTERM",
+                   "power_off_ok": True},
+    }
+    monkeypatch.setattr(mod, "_params", lambda: {})
+    monkeypatch.setattr(mod, "run", lambda *a, **k: (_ for _ in ()).throw(exc))
+    monkeypatch.setenv("STP_DEVICE_SERIAL", "JS123")
+    monkeypatch.setattr(sys, "argv", ["flash_firmware_unisoc_bsl_vbus.py"])
+
+    mod.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert "slot isolated by usb-power off" in payload["error_message"]
+    assert payload["metrics"]["isolated"] is True
+    assert payload["metrics"]["isolation_marker"]["slot"] == "1-10.1:4"
+
+    exc2 = mod._TerminationSignal(signal.SIGTERM)
+    exc2.isolation_result = {"isolated": False, "power_off_ok": False, "marker": None}
+    monkeypatch.setattr(mod, "run", lambda *a, **k: (_ for _ in ()).throw(exc2))
+    mod.main()
+    payload2 = json.loads(capsys.readouterr().out)
+    assert "slot isolation FAILED" in payload2["error_message"]
+    assert payload2["metrics"]["isolated"] is False

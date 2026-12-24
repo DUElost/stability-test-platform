@@ -41,8 +41,8 @@ Class: feature
 ## Revisit
 
 - **已完成（2026-12-23）**：`packages/spd_dump_vbus/20261223.tar.gz` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 已发布到站点包源并完成 `POST /api/v1/scripts/scan`；`P532AA_EVT_16.0_DailyBuild_userdebug_202612230002` / `202612220001` / `202612200001` 三个版本均已用 `tools/dev/stage_firmware_manifest.py` 封包；生产控制面已切换，并在 11 台 host、170 台 P532AA 设备上完成批量刷机（15.93 两个例外端口补刷后共 16/16，170 台全部 ONLINE 且版本匹配）。
-- **全速入口 gadget 打开竞态**：批量中 7 次失败为 `failed to open full-speed entry gadget on <port>`；根因与事件驱动根治方案（工具就绪握手、libusb hotplug/netlink、稳定可打开判据/短窗重试）见 issue #4660，待新工具版本发布后由脚本新版本更新 `requires_tools` 与模板 pin；旧 20261223/1.0.0 已发布单元保持不可变；1.0.1 待发布。
-- **SIGTERM 即时断电隔离已实现（2026-12-24）**：`flash_firmware_unisoc_bsl_vbus@1.0.1` 仅在已上电且处于临界区刷机阶段时，先回收 `spd_dump_vbus` 再 `usb-power off` 隔离，并写入 host 隔离标记；心跳 `capacity.usb_power_isolated` 暴露，非 VBUS 预检返回 `usb_power_isolated` 阻断，成功 VBUS 重刷自动清除标记；详见 [2026-12-24-unisoc-vbus-sigterm-isolation.md](../bug-fix/2026-12-24-unisoc-vbus-sigterm-isolation.md)。
+- **全速入口 gadget 打开竞态**：批量中 7 次失败为 `failed to open full-speed entry gadget on <port>`；根因与事件驱动根治方案（工具就绪握手、libusb hotplug/netlink、稳定可打开判据/短窗重试）见 issue #4660，待新工具版本发布后由脚本新版本更新 `requires_tools` 与模板 pin；旧 20261223/1.0.0 已发布单元保持不可变；1.0.1/1.0.2 待发布。
+- **SIGTERM 即时断电隔离已实现（2026-12-24）**：`flash_firmware_unisoc_bsl_vbus@1.0.1`（复核后以 `1.0.2` 补强）仅在已上电且处于临界区刷机阶段时，先回收 `spd_dump_vbus` 再 `usb-power off` 隔离，并写入 host 隔离标记；心跳 `capacity.usb_power_isolated` 暴露，非 VBUS 预检返回 `usb_power_isolated` 阻断，成功 VBUS 重刷自动清除标记；详见 [2026-12-24-unisoc-vbus-sigterm-isolation.md](../bug-fix/2026-12-24-unisoc-vbus-sigterm-isolation.md)。
 - **控制面连接池根因已定位、暂不补兜底**：2026-12-23 18:17 的 `critical_section_enter_denied:pre_register_failed` 对应后端 `sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 5 reached, connection timed out, timeout 2.00`（同步池默认 5+5/2s，异步池 20+10），属控制面批量请求饱和；应治理同步池/路由负载，不先增加脚本重试兜底。
 - **槽位采集与主机恢复待产品化**：槽位采集/写入已立 issue #4656；主机 USB 异常恢复（2026-12-23 15.126 的 high-speed `1782:4d00` 残留 + `uhubctl` D 状态）目前写入 `docs/operations/unisoc-bsl-vbus-flash-runbook.md` §5 作为临时运维流程，平台内命令是否补充待评估。
 - **范围复议**：当前仅验证 P532AA（UMS9632）三个 userdebug 版本；若未来入口握手协议对所有展锐模式通用，再按新 ADR 裁决是否收敛回单一工具族。
