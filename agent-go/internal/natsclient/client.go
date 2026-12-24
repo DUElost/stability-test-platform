@@ -22,6 +22,17 @@ const (
 	DefaultReconnectWait  = 500 * time.Millisecond
 	DefaultStreamMaxBytes = 2 * 1024 * 1024 * 1024 // 2 GiB
 	DefaultPresenceTTL    = 45 * time.Second
+
+	// DefaultSlowCommandWorkers bounds concurrent execution of slow STP_COMMANDS
+	// (sync_packages / RepresentativeUploadGrant / AgentReleaseNotice) so they
+	// never block the ordered fast path.
+	DefaultSlowCommandWorkers = 4
+	// DefaultSlowCommandQueueSize bounds queued slow commands waiting for a worker.
+	DefaultSlowCommandQueueSize = 16
+
+	// slowQueueBusyNakDelay avoids a tight redelivery loop when the bounded slow
+	// queue is saturated while preserving delivery for a later retry.
+	slowQueueBusyNakDelay = time.Second
 )
 
 // Config configures a V2 Go Agent NATS JetStream client connection.
@@ -81,6 +92,35 @@ type CommandConsumeOptions struct {
 	AckWait            time.Duration
 	InProgressInterval time.Duration
 	FetchMaxWait       time.Duration
+	// SlowWorkers / SlowQueueSize bound asynchronous execution of slow commands.
+	// Zero values use DefaultSlowCommandWorkers / DefaultSlowCommandQueueSize.
+	SlowWorkers   int
+	SlowQueueSize int
+	// SlowClassifier optionally overrides DefaultSlowCommandClassifier.
+	SlowClassifier SlowCommandClassifier
+}
+
+// SlowCommandClassifier reports whether a decoded command may block for minutes
+// and must run outside the ordered fast-path loop in bounded async workers.
+type SlowCommandClassifier func(cmd ReceivedCommand) bool
+
+// DefaultSlowCommandClassifier classifies the long-running STP_COMMANDS:
+// sync_packages (up to 2m), RepresentativeUploadGrant (up to 5m), and
+// AgentReleaseNotice (up to 2m). StageDispatch, AbortCommand, JobCompletionAck
+// and JobResumeResponse remain on the strictly ordered fast path.
+func DefaultSlowCommandClassifier(cmd ReceivedCommand) bool {
+	if cmd.SyncPackages != nil {
+		return true
+	}
+	if cmd.Envelope == nil {
+		return false
+	}
+	switch cmd.Envelope.Payload.(type) {
+	case *agentv2.Envelope_RepresentativeUploadGrant,
+		*agentv2.Envelope_AgentReleaseNotice:
+		return true
+	}
+	return false
 }
 
 // CommandDisposition instructs ConsumeHostCommands how to acknowledge a message.
@@ -96,6 +136,12 @@ const (
 type CommandOutcome struct {
 	Disposition CommandDisposition
 	NakDelay    time.Duration
+	// AfterAck, when non-nil, runs only after a CommandAck disposition has
+	// actually been applied to the message. It is never invoked for Nak/Term
+	// outcomes or when shutdown overrides an unfinished slow command to Nak.
+	// Use it for side effects such as requesting a restart that would cancel
+	// the consumer itself, so they cannot race the fast-path or slow-path Ack.
+	AfterAck func()
 }
 
 // CommandHandler processes one command delivered from STP_COMMANDS.
@@ -579,9 +625,12 @@ func (c *Client) ConsumeHostCommands(
 }
 
 // ConsumeHostCommandsWithOptions runs the durable JetStream pull consumer using
-// strictly non-overlapping single-message Fetch(1) requests so queued messages
-// never start their AckWait timer while a long-running handler (e.g. sync_packages
-// or AgentReleaseNotice) is executing with active InProgress() heartbeats.
+// non-overlapping Fetch(1) requests. Fast-path control commands (StageDispatch,
+// AbortCommand, JobCompletionAck, JobResumeResponse) are processed strictly in
+// stream order in the consume loop. Slow commands (sync_packages,
+// RepresentativeUploadGrant, AgentReleaseNotice) are offloaded to bounded async
+// workers with per-message InProgress() heartbeats so they never block the fast
+// path. On shutdown unfinished slow messages are Nak'd (never prematurely Ack'd).
 func (c *Client) ConsumeHostCommandsWithOptions(
 	ctx context.Context,
 	opts CommandConsumeOptions,
@@ -635,6 +684,53 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 	if err != nil {
 		return err
 	}
+
+	slowWorkers := opts.SlowWorkers
+	if slowWorkers <= 0 {
+		slowWorkers = DefaultSlowCommandWorkers
+	}
+	slowQueueSize := opts.SlowQueueSize
+	if slowQueueSize <= 0 {
+		slowQueueSize = DefaultSlowCommandQueueSize
+	}
+	classifier := opts.SlowClassifier
+	if classifier == nil {
+		classifier = DefaultSlowCommandClassifier
+	}
+
+	// Slow handlers are canceled explicitly only after the consume loop has
+	// stopped and any in-flight Fetch has settled, so a shutdown never Naks a
+	// slow message while a stale pull request could re-deliver it Ack-pending.
+	slowCtx, cancelSlow := context.WithCancel(context.WithoutCancel(ctx))
+	slowQueue := make(chan *queuedSlowCommand, slowQueueSize)
+	var slowWG sync.WaitGroup
+	for i := 0; i < slowWorkers; i++ {
+		slowWG.Add(1)
+		go func() {
+			defer slowWG.Done()
+			for job := range slowQueue {
+				if slowCtx.Err() != nil {
+					job.finalize(func() { _ = job.msg.Nak() })
+					continue
+				}
+				outcome := handler(slowCtx, job.cmd)
+				job.finalize(func() {
+					if slowCtx.Err() != nil {
+						// Shutdown: never Ack an unfinished slow message; Nak so
+						// a restarted consumer redelivers it instead of losing it.
+						_ = job.msg.Nak()
+						return
+					}
+					applyCommandOutcome(job.msg, outcome)
+				})
+			}
+		}()
+	}
+	defer func() {
+		cancelSlow()
+		close(slowQueue)
+		slowWG.Wait()
+	}()
 
 	const (
 		initialRetryBackoff = 50 * time.Millisecond
@@ -694,7 +790,8 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 		}
 
 		// Pull strictly 1 message at a time with zero overlapping prefetch so
-		// messages waiting behind a slow handler never time out in a local buffer.
+		// ordered fast-path handlers process commands in stream order and queued
+		// messages never start their AckWait timer in a local buffer.
 		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(fetchWait))
 		if err != nil {
 			if isFatalConsumeError(ctx, c.nc, err) {
@@ -713,15 +810,24 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 		var msg jetstream.Msg
 		select {
 		case <-ctx.Done():
-			// If a message raced into the channel right at cancellation, NAK it cleanly.
-			select {
-			case m, ok := <-batch.Messages():
-				if ok && m != nil {
+			// Let the in-flight Fetch request reach its server-side expiry before
+			// slow workers Nak unfinished messages in the deferred shutdown: an
+			// outstanding pull request could otherwise be satisfied by a Naked
+			// message and leave it Ack-pending. Any message raced into the batch
+			// is NAK'd cleanly.
+			drainDeadline := time.NewTimer(fetchWait + 100*time.Millisecond)
+			defer drainDeadline.Stop()
+			for {
+				select {
+				case m, ok := <-batch.Messages():
+					if !ok || m == nil {
+						return ctx.Err()
+					}
 					_ = m.Nak()
+				case <-drainDeadline.C:
+					return ctx.Err()
 				}
-			default:
 			}
-			return ctx.Err()
 		case <-c.closedCh:
 			return fmt.Errorf("natsclient: consume command: %w", nats.ErrConnectionClosed)
 		case m, ok := <-batch.Messages():
@@ -759,43 +865,96 @@ func (c *Client) ConsumeHostCommandsWithOptions(
 			continue
 		}
 
-		// Extend JetStream AckWait while long-running handlers (e.g. sync_packages
-		// or AgentReleaseNotice downloads) execute without redelivery races.
-		inProgDone := make(chan struct{})
-		var inProgWG sync.WaitGroup
-		inProgWG.Add(1)
-		go func(m jetstream.Msg) {
-			defer inProgWG.Done()
-			t := time.NewTicker(inProgInterval)
-			defer t.Stop()
-			for {
-				select {
-				case <-inProgDone:
-					return
-				case <-t.C:
-					_ = m.InProgress()
-				}
+		if classifier(cmd) {
+			job := &queuedSlowCommand{
+				msg:           msg,
+				cmd:           cmd,
+				stopHeartbeat: startInProgressHeartbeat(msg, inProgInterval),
 			}
-		}(msg)
-
-		outcome := handler(ctx, cmd)
-		close(inProgDone)
-		inProgWG.Wait()
-
-		switch outcome.Disposition {
-		case CommandAck:
-			_ = msg.Ack()
-		case CommandNak:
-			if outcome.NakDelay > 0 {
-				_ = msg.NakWithDelay(outcome.NakDelay)
-			} else {
-				_ = msg.Nak()
+			select {
+			case slowQueue <- job:
+				continue
+			default:
+				// Bounded queue saturated: never Ack; Nak with delay so fast-path
+				// messages behind this slow command keep flowing and the slow
+				// command is redelivered after workers free up.
+				job.finalize(func() { _ = msg.NakWithDelay(slowQueueBusyNakDelay) })
+				continue
 			}
-		case CommandTerm:
-			_ = msg.Term()
-		default:
-			_ = msg.Ack()
 		}
+
+		// Extend JetStream AckWait while ordered handlers (e.g. StageDispatch)
+		// execute without redelivery races.
+		stopHeartbeat := startInProgressHeartbeat(msg, inProgInterval)
+		outcome := handler(ctx, cmd)
+		stopHeartbeat()
+		applyCommandOutcome(msg, outcome)
+	}
+}
+
+type queuedSlowCommand struct {
+	msg           jetstream.Msg
+	cmd           ReceivedCommand
+	stopHeartbeat func()
+	finishOnce    sync.Once
+}
+
+func (q *queuedSlowCommand) finalize(fn func()) {
+	q.finishOnce.Do(func() {
+		if q.stopHeartbeat != nil {
+			q.stopHeartbeat()
+		}
+		fn()
+	})
+}
+
+func applyCommandOutcome(msg jetstream.Msg, outcome CommandOutcome) {
+	switch outcome.Disposition {
+	case CommandAck:
+		_ = msg.Ack()
+		if outcome.AfterAck != nil {
+			outcome.AfterAck()
+		}
+	case CommandNak:
+		if outcome.NakDelay > 0 {
+			_ = msg.NakWithDelay(outcome.NakDelay)
+		} else {
+			_ = msg.Nak()
+		}
+	case CommandTerm:
+		_ = msg.Term()
+	default:
+		_ = msg.Ack()
+		if outcome.AfterAck != nil {
+			outcome.AfterAck()
+		}
+	}
+}
+
+// startInProgressHeartbeat extends JetStream AckWait with periodic InProgress()
+// calls until the returned stop func is invoked (idempotent and synchronous:
+// it returns only after the heartbeat goroutine has exited).
+func startInProgressHeartbeat(msg jetstream.Msg, interval time.Duration) func() {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				_ = msg.InProgress()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(done) })
+		wg.Wait()
 	}
 }
 

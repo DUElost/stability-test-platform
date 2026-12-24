@@ -1,0 +1,18 @@
+{
+  "candidate": "d7afff5cd28e45aaf99962c90fd083e1cef09f1e",
+  "stage": "1x10",
+  "case": "normal",
+  "interval_s": 55,
+  "settle_s": 180,
+  "poll_s": 1.5,
+  "duration_s": 70,
+  "concurrency": 2,
+  "pools": [
+    [
+      "P1H01D01"
+    ],
+    [
+      "P1H01D06"
+    ]
+  ]
+}

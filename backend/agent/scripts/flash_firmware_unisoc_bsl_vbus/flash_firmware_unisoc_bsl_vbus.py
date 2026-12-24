@@ -16,11 +16,17 @@ whose slot is mapped in ``/etc/stp-agent/usb-power-slots.json``:
    the full-speed PC-tool handshake (10x 0x7e -> 0x00d4 -> step2 packet ->
    0x0081 SPRD4:AutoD), waits for high-speed re-enumeration, sends BSL CONNECT,
    and runs the existing Scheme 2 FDL1/FDL2 + write_part + reset sequence.
-5. On any failure after power-on, isolate the slot by powering it off again.
+5. On any failure after power-on (including SIGTERM/SIGINT/SIGHUP while the
+   critical flash phase is active), first terminate/reap ``spd_dump_vbus``,
+   isolate the slot by powering it off again, and write a host isolation marker
+   (``usb-power-isolated/<serial>.json``) exposed through heartbeat
+   ``capacity.usb_power_isolated``.  Signals before power-on or after post-flash
+   verification must not touch slot power.
 6. After reset, wait for ADB ``sys.boot_completed=1`` and verify
-   ``manifest.version_prop`` / build type / incremental / root.  OOBE skipping
-   and the post-flash device check are pipeline steps (``oobe_skip`` /
-   ``check_device``) in the product template.
+   ``manifest.version_prop`` / build type / incremental / root; a successful
+   verification clears the isolation marker.  OOBE skipping and the post-flash
+   device check are pipeline steps (``oobe_skip`` / ``check_device``) in the
+   product template.
 
 STP agent script contract:
     env  STP_DEVICE_SERIAL          target serial (required)
@@ -66,6 +72,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -346,6 +353,113 @@ def _output(success: bool, **kwargs) -> None:
     payload = {"success": success, "skipped": False, **kwargs}
     print(json.dumps(payload, ensure_ascii=False))
     sys.stdout.flush()
+
+
+class _TerminationSignal(BaseException):
+    """SIGTERM/SIGINT/SIGHUP 转为可展开异常；由 run()/finally 统一回收资源。"""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        try:
+            self.signal_name = signal.Signals(self.signum).name
+        except (ValueError, AttributeError):
+            self.signal_name = str(self.signum)
+        super().__init__(f"terminated by signal {self.signal_name}")
+
+
+def _install_termination_signal_handlers(state: dict):
+    """安装终止信号处理器并返回恢复函数（仅主线程可注册）。
+
+    首个信号记录 signum 并抛出 ``_TerminationSignal``，让现有 finally/except 按
+    栈序先回收 ``spd_dump_vbus`` 子进程、再执行隔离断电与释放锁/临界区；后续信号
+    不再重入清理（仍由引擎 SIGKILL 宽限兜底）。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    previous: List[Tuple[int, object]] = []
+
+    def _handle(signum, _frame):
+        if not state.get("cleaning"):
+            state["signum"] = int(signum)
+            state["cleaning"] = True
+            raise _TerminationSignal(signum)
+        if not state.get("signum"):
+            state["signum"] = int(signum)
+
+    for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, _handle)
+        except (ValueError, OSError):
+            pass
+
+    def _restore() -> None:
+        for sig, handler in previous:
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    return _restore
+
+
+def _usb_power_isolation_api():
+    try:
+        from agent.contracts import usb_power_isolation as api  # type: ignore
+    except Exception:
+        try:
+            from backend.agent.contracts import usb_power_isolation as api  # type: ignore
+        except Exception:
+            return None
+    return api
+
+
+def _write_isolation_marker(
+    serial: str,
+    slot: dict,
+    reason: str,
+    *,
+    power_off_ok: Optional[bool] = None,
+    power_off_tail: str = "",
+    log: Optional[list] = None,
+) -> Optional[dict]:
+    """写 host 侧隔离标记（失败只告警，不阻断断电隔离）。"""
+    api = _usb_power_isolation_api()
+    if api is None:
+        if log is not None:
+            log.append("WARNING: usb power isolation contract unavailable; marker not written")
+        return None
+    try:
+        marker = api.build_marker(
+            serial=serial,
+            slot=f"{slot['hub_location']}:{slot['port']}",
+            job_id=_env("STP_JOB_ID", ""),
+            reason=reason,
+            power_off_ok=power_off_ok,
+            power_off_tail=power_off_tail,
+        )
+        api.write_marker(marker)
+        return marker
+    except Exception as exc:
+        if log is not None:
+            log.append(f"WARNING: failed to write usb power isolation marker: {exc}")
+        return None
+
+
+def _clear_isolation_marker(serial: str, log: Optional[list] = None) -> bool:
+    """成功刷机核验后清除该 serial 的隔离标记；清理失败只告警。"""
+    api = _usb_power_isolation_api()
+    if api is None:
+        return False
+    try:
+        return bool(api.clear_marker(serial))
+    except Exception as exc:
+        if log is not None:
+            log.append(f"WARNING: failed to clear usb power isolation marker: {exc}")
+        return False
 
 
 def is_protected_partition(part: str) -> bool:
@@ -1256,6 +1370,7 @@ def run_spd_dump_vbus(
     timeout_seconds: float = _DEFAULT_SPD_DUMP_TIMEOUT_SECONDS,
     expected_usb_port: Optional[str] = None,
     vbus_report: Optional[dict] = None,
+    flash_state: Optional[dict] = None,
 ) -> float:
     """Launch spd_dump_vbus (--vbus-entry), power the slot on after startup, and enforce total timeout."""
     if (
@@ -1333,6 +1448,8 @@ def run_spd_dump_vbus(
         if time.monotonic() >= deadline:
             raise RuntimeError(f"spd_dump_vbus timed out after {timeout_seconds}s before power-on")
 
+        if flash_state is not None:
+            flash_state["power_on_issued"] = True
         progress.stamp(stage="vbus-power-on")
         on = _usb_power(serial, "on", slot)
         if vbus_report is not None:
@@ -1343,6 +1460,8 @@ def run_spd_dump_vbus(
             raise RuntimeError(
                 f"vbus usb-power on echo slot mismatch: expected {slot['gate_port']!r}, "
                 f"got {on.get('echo')!r}")
+        if flash_state is not None:
+            flash_state["power_on_ok"] = True
 
         while True:
             remaining = deadline - time.monotonic()
@@ -1593,6 +1712,21 @@ def _should_flash_spl(
 
 
 def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
+    signal_state = {"signum": 0, "cleaning": False}
+    restore_signals = _install_termination_signal_handlers(signal_state)
+    try:
+        return _run_impl(args, serial, progress, log, signal_state)
+    finally:
+        restore_signals()
+
+
+def _run_impl(
+    args: dict,
+    serial: str,
+    progress: Progress,
+    log: list,
+    signal_state: dict,
+) -> dict:
     t0 = time.time()
     # ① 零设备访问启动自检（任何固件缓存/主机锁之前）
     ensure_firmware, FirmwareCacheError, api_err = _load_firmware_cache_api()
@@ -1726,7 +1860,11 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         allow_bypass = _bool(args.get("allow_permit_bypass"), False)
 
         cache_t0 = time.time()
-        power_on_attempted = False
+        flash_state = {
+            "power_on_issued": False,
+            "power_on_ok": False,
+            "critical_active": False,
+        }
         success = False
         boot_seconds: Optional[float] = None
         stabilize_actual = 0.0
@@ -1821,7 +1959,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                             fallback_fw_dir=fw_dir,
                             entry_wait_seconds=vbus_cfg["entry_wait_seconds"],
                         )
-                        power_on_attempted = True
+                        flash_state["critical_active"] = True
                         try:
                             flash_seconds = run_spd_dump_vbus(
                                 cmd,
@@ -1832,29 +1970,63 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                                 timeout_seconds=spd_dump_timeout,
                                 expected_usb_port=slot["gate_port"],
                                 vbus_report=vbus_report,
+                                flash_state=flash_state,
                             )
-                        finally:
-                            # Never leave a slot powered by this script on failure.
-                            if not success:
-                                power_on_attempted = any(
-                                    a.get("action") == "on"
-                                    for a in vbus_report.get("power_actions") or []
+                            _wait_download_port_clear(slot["gate_port"], log)
+                            if hold_lock_until_boot:
+                                boot_seconds = wait_boot_completed(
+                                    adb_bin, serial, progress, verify_wait)
+                                stabilize_actual = _wait_boot_stabilize(
+                                    boot_stabilize_seconds, progress)
+                        except BaseException as exc:
+                            if (
+                                flash_state.get("power_on_issued")
+                                and flash_state.get("critical_active")
+                            ):
+                                signal_state["cleaning"] = True
+                                if isinstance(exc, _TerminationSignal):
+                                    reason = f"signal:{exc.signal_name}"
+                                    progress.stamp(
+                                        stage="signal-cleanup", signal=exc.signal_name)
+                                else:
+                                    reason = f"failure:{type(exc).__name__}"
+                                marker = _write_isolation_marker(
+                                    serial, slot, reason, power_off_ok=None, log=log)
+                                iso_ok = False
+                                iso_tail = ""
+                                try:
+                                    iso = _usb_power(serial, "off", slot)
+                                    vbus_report["power_actions"].append(
+                                        dict(iso, phase="isolate"))
+                                    iso_ok = bool(
+                                        iso.get("ok")
+                                        and _usb_power_echo_matches(iso, slot)
+                                    )
+                                    iso_tail = str(iso.get("tail") or "")
+                                    vbus_report["isolated"] = iso_ok
+                                except Exception as iso_exc:
+                                    iso_tail = str(iso_exc)
+                                if marker is not None:
+                                    updated = _write_isolation_marker(
+                                        serial,
+                                        slot,
+                                        reason,
+                                        power_off_ok=iso_ok,
+                                        power_off_tail=iso_tail,
+                                        log=log,
+                                    )
+                                    if updated is not None:
+                                        marker = updated
+                                    vbus_report["isolation_marker"] = marker
+                                progress.stamp(
+                                    stage="vbus-isolate",
+                                    reason=reason,
+                                    isolated=iso_ok,
                                 )
-                        _wait_download_port_clear(slot["gate_port"], log)
-                        if hold_lock_until_boot:
-                            boot_seconds = wait_boot_completed(
-                                adb_bin, serial, progress, verify_wait)
-                            stabilize_actual = _wait_boot_stabilize(
-                                boot_stabilize_seconds, progress)
+                            raise
+                        finally:
+                            flash_state["critical_active"] = False
                     except BaseException:
-                        if power_on_attempted:
-                            try:
-                                iso = _usb_power(serial, "off", slot)
-                                vbus_report["power_actions"].append(dict(iso, phase="isolate"))
-                                vbus_report["isolated"] = bool(
-                                    iso.get("ok") and _usb_power_echo_matches(iso, slot))
-                            except Exception:
-                                pass
                         raise
                 finally:
                     _release_host_lock(lock_fd, locked=True)
@@ -1889,13 +2061,17 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         raise FlashRejectedError(
                             f"post-flash adb root failed: {root_uid!r}", route=route)
                 success = True
+                _clear_isolation_marker(serial, log)
         except FirmwareCacheError as exc:
             code = getattr(exc, "code", None) or str(exc)
             raise FlashRejectedError(code, route=route) from exc
 
         if cs_rid is not None:
-            _cs_request_exit(cs_rid)
             cs_exited = True
+            _cs_request_exit(
+                cs_rid,
+                timeout_seconds=3.0 if signal_state.get("signum") else 10.0,
+            )
             progress.stamp(stage="critical-section-exit", request_id=cs_rid)
 
         return {
@@ -1942,8 +2118,13 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 pass
         raise
     finally:
+        signal_state["cleaning"] = True
         if cs_rid is not None and not cs_exited:
-            _cs_request_exit(cs_rid)
+            cs_exited = True
+            _cs_request_exit(
+                cs_rid,
+                timeout_seconds=3.0 if signal_state.get("signum") else 10.0,
+            )
 
 
 def main() -> None:
@@ -1981,6 +2162,15 @@ def main() -> None:
             _output(True, skipped=True, metrics=result.get("metrics", {}), error_message="")
         else:
             _output(True, metrics=result["metrics"])
+    except _TerminationSignal as exc:
+        _output(
+            False,
+            error_message=(
+                f"terminated by {exc.signal_name} during VBUS flash; "
+                "slot isolation cleanup completed"
+            ),
+            metrics={"signal": exc.signal_name, "log_tail": log[-10:]},
+        )
     except Exception as exc:  # noqa: BLE001 - contract: always emit JSON
         err_metrics: dict = {"log_tail": log[-10:]}
         route = getattr(exc, "route", None)

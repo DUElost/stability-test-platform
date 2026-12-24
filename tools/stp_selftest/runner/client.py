@@ -1,0 +1,111 @@
+"""User-facing API only. Never retry a dispatch with an uncertain response."""
+
+import json
+import re
+
+from .scenario import STEPS, check, verify_plan, verify_preview
+
+TERMINAL = {"FAILED", "SUCCESS", "PARTIAL_SUCCESS"}
+
+
+def select(obj, keys):
+    return {k: obj[k] for k in keys.split() if k in obj}
+
+
+def inventory(rows, devices):
+    check(len(rows) == len(devices) and {d["serial"] for d in rows} == set(devices)
+          and len({d["id"] for d in rows}) == len(rows), "inventory_mismatch")
+    result = {}
+    for d in rows:
+        sn = d["serial"]
+        check(d["host_id"] == devices[sn]["host_id"] and d["project_key"] == "stp-p1", "device_misbound")
+        result[sn] = select(d, "id host_id adb_connected adb_state status active_lease_type last_seen")
+        result[sn]["returns"] = {k: select(v, "state job_id disarm_result") for k, v in
+                                 (d.get("return_state") or {}).items() if k in ("gpu", "usb_net", "power-cycle")}
+    return result
+
+
+def trace(t):
+    clean = select(t, "id job_id stage step_id event_type status exit_code original_ts")
+    if t["step_id"] not in STEPS[4:] or not t.get("output"):
+        return clean
+    try:
+        output = json.loads(t["output"])
+    except (TypeError, ValueError):
+        return clean
+    if t["step_id"] == STEPS[5]:
+        clean["progress"] = select(output.get("progress", {}), "observed cycles_done expected_cycles")
+    metrics = output.get("metrics", {})
+    clean["metrics"] = select(metrics, "test_times initial_boot_id expected_cycles cycles_done final_status "
+                              "run_id driver reboot_failures result_bytes device_online_on_finish")
+    if "detail_uri" in output:
+        path = output["detail_uri"]
+        check(isinstance(path, str) and re.fullmatch(
+            r"/shared/control/power-cycle/legacy/results/powercycle_adb_\d{8}_\d{6}_P1H0[1-5]D\d{2}\.json", path),
+            "foreign_artifact")
+        clean["filename"] = path.rsplit("/", 1)[1]
+    return clean
+
+
+def job_record(j):
+    data = select(j, "id device_id device_serial host_id plan_id plan_run_id status started_at ended_at "
+                     "last_execution_heartbeat_at last_progress_at")
+    data["traces"] = [trace(t) for t in j["step_traces"]
+                      if (t["step_id"] in STEPS or t["step_id"].startswith("return_check."))
+                      and t["event_type"] != "STARTED"]
+    if j["status"] in ("ABORTED", "FAILED"):
+        reasons = " ".join([str(j.get("status_reason"))] +
+                           [str(t.get("error_message")) for t in j["step_traces"]]).lower()
+        data["failure"] = next((s for s in ("package_unavailable", "init_return_check", "lease_lost",
+                                             "offline", "force_abort", "patrol_failure", "abort", "timeout")
+                                if s in reasons), "other")
+    return data
+
+
+class Client:
+    def __init__(self, exchange):
+        self.exchange = exchange
+        self.token = ""
+        self.token = self.call("/auth/token")["access_token"]
+
+    def call(self, path, body=None):
+        result = self.exchange(path, body, self.token)
+        if isinstance(result, dict) and "http_error" in result:
+            raise RuntimeError(f"HTTP {result['http_error']}")
+        return result["data"] if isinstance(result, dict) and "data" in result else result
+
+    def plan(self, payload, plan_id):
+        actual = self.call(f"/plans/{plan_id}") if plan_id else self.call("/plans", payload)
+        verify_plan(payload, actual)
+        check(not plan_id or actual["id"] == plan_id, "plan_id")
+        return actual["id"]
+
+    def devices(self, devices):
+        return inventory(self.call("/devices?projection=list&include_stale=true&include_retired=true"), devices)
+
+    def preview(self, plan_id, expected, ids):
+        verify_plan(expected, self.call(f"/plans/{plan_id}"))
+        raw = self.call(f"/plans/{plan_id}/run/preview", {"device_ids": ids})
+        fingerprint = verify_preview(expected, raw, plan_id, ids)
+        return {"device_ids": ids, "confirmation_fingerprint": fingerprint}
+
+    def dispatch(self, plan_id, payload):
+        return self.call(f"/plans/{plan_id}/run", payload)["id"]
+
+    def abort(self, run_id):
+        return self.call(f"/plan-runs/{run_id}/abort", {"force": False, "reason": "stp_selftest_after_progress"})
+
+    def read(self, run_id, plan_id):
+        path = f"/plan-runs/{run_id}"
+        run = self.call(path + "?include_jobs=false")
+        check(run["id"] == run_id and run["plan_id"] == plan_id, "cross_run")
+        result = select(run, "id plan_id status device_count started_at ended_at enqueued_at")
+        result["summary"] = select(run.get("result_summary") or {},
+                                   "total completed failed failed_only aborted abort_requested unknown cycles_done")
+        matrix = self.call(path + "/devices")
+        check(matrix["plan_run_id"] == run_id, "cross_matrix")
+        result["devices"] = [select(x, "job_id device_id device_serial host_id job_status busy_lease_job_id "
+                                    "patrol_cycle_count current_step last_heartbeat_at") for x in matrix["devices"]]
+        if run["status"] in TERMINAL:
+            result["jobs"] = [job_record(j) for j in self.call(path + "/jobs")]
+        return result

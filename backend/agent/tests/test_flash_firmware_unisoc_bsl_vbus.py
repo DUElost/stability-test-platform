@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -28,11 +32,12 @@ def _load_module():
 
 
 @pytest.fixture(autouse=True)
-def mod(monkeypatch):
+def mod(monkeypatch, tmp_path_factory):
     from backend.agent.tests.firmware_cache_testkit import install_identity_firmware_cache
 
     loaded = _load_module()
     install_identity_firmware_cache(monkeypatch, loaded, arity=3)
+    monkeypatch.setenv("STP_AGENT_INSTALL_DIR", str(tmp_path_factory.mktemp("agent-install")))
     return loaded
 
 
@@ -131,7 +136,12 @@ def _patch_run_env(monkeypatch, mod, *, slot=None, tool_side_effect=None, calls=
     monkeypatch.setattr(mod, "_usb_power", fake_usb_power)
 
     def fake_run_tool(cmd, serial, s, progress, log, **kw):
+        flash_state = kw.get("flash_state")
+        if flash_state is not None:
+            flash_state["power_on_issued"] = True
         on = fake_usb_power(serial, "on", s)
+        if flash_state is not None and on.get("ok"):
+            flash_state["power_on_ok"] = True
         if kw.get("vbus_report") is not None:
             kw["vbus_report"]["power_actions"].append(dict(on, phase="on"))
         calls.append(("cmd", list(cmd)))
@@ -369,3 +379,188 @@ def test_run_spd_dump_vbus_early_exit_does_not_power_on(mod, monkeypatch):
             mod.Progress(), [], timeout_seconds=10, expected_usb_port="1-10.1.4",
         )
     assert called == []
+
+
+def _marker_path() -> Path:
+    return Path(os.environ["STP_AGENT_INSTALL_DIR"]) / "usb-power-isolated" / "JS123.json"
+
+
+def _read_marker() -> dict:
+    return json.loads(_marker_path().read_text(encoding="utf-8"))
+
+
+def _run_args(version_dir: Path) -> dict:
+    return {
+        "trigger_mode": "vbus_cycle",
+        "firmware_dir": str(version_dir),
+        "verify_build_type": "userdebug",
+        "verify_wait_seconds": 10,
+        "lock_timeout_seconds": 60,
+        "spd_dump_timeout_seconds": 60,
+    }
+
+
+def test_sigterm_during_critical_flash_reaps_child_then_isolates_and_marks(
+    tmp_path, monkeypatch, mod,
+):
+    version_dir, _images = _write_firmware(tmp_path)
+    calls: list = []
+    monkeypatch.setenv("STP_JOB_ID", "4242")
+    real_run_spd_dump_vbus = mod.run_spd_dump_vbus
+
+    pid_file = tmp_path / "child.pid"
+    child_script = (
+        "import os, sys, time\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "print('Opened 1782:4d00 on usb-port 1-10.1.4', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    _patch_run_env(monkeypatch, mod, calls=calls)
+    monkeypatch.setattr(
+        mod,
+        "build_spd_dump_args",
+        lambda *a, **k: [sys.executable, "-u", "-c", child_script, str(pid_file)],
+    )
+    monkeypatch.setattr(mod, "run_spd_dump_vbus", real_run_spd_dump_vbus)
+
+    released: list = []
+    cs_exits: list = []
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda *a, **k: 99)
+    monkeypatch.setattr(mod, "_release_host_lock", lambda *a, **k: released.append(True))
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: "rid-critical")
+    monkeypatch.setattr(
+        mod, "_cs_request_exit",
+        lambda rid, timeout_seconds=10.0: cs_exits.append((rid, timeout_seconds)),
+    )
+
+    on_called = threading.Event()
+    child_alive_at_isolate: list = []
+    base_power = mod._usb_power
+
+    def tracking_power(serial, action, slot):
+        if action == "off" and on_called.is_set() and pid_file.exists():
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            try:
+                os.kill(pid, 0)
+                child_alive_at_isolate.append(True)
+            except ProcessLookupError:
+                child_alive_at_isolate.append(False)
+        result = base_power(serial, action, slot)
+        if action == "on":
+            on_called.set()
+        return result
+
+    monkeypatch.setattr(mod, "_usb_power", tracking_power)
+
+    def fire_signal():
+        assert on_called.wait(timeout=5.0)
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=fire_signal, daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(mod._TerminationSignal) as exc_info:
+            mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+    finally:
+        sender.join(timeout=2.0)
+
+    assert exc_info.value.signal_name == "SIGTERM"
+    assert child_alive_at_isolate == [False]
+    assert calls.count("on") == 1
+    assert calls.count("off") >= 2
+    assert released
+    assert cs_exits and cs_exits[0][0] == "rid-critical"
+    marker = _read_marker()
+    assert marker["serial"] == "JS123"
+    assert marker["slot"] == "1-10.1:4"
+    assert marker["job_id"] == "4242"
+    assert marker["reason"] == "signal:SIGTERM"
+    assert marker["power_off_ok"] is True
+    assert marker["time"]
+
+
+def test_sigterm_before_critical_section_does_not_touch_power_or_marker(
+    tmp_path, monkeypatch, mod,
+):
+    version_dir, _images = _write_firmware(tmp_path)
+    calls: list = []
+    released: list = []
+    cs_exits: list = []
+    _patch_run_env(monkeypatch, mod, calls=calls)
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda *a, **k: 99)
+    monkeypatch.setattr(mod, "_release_host_lock", lambda *a, **k: released.append(True))
+    monkeypatch.setattr(
+        mod, "_cs_request_exit",
+        lambda rid, timeout_seconds=10.0: cs_exits.append((rid, timeout_seconds)),
+    )
+
+    def signal_before_cs(**kw):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return "rid-never"
+
+    monkeypatch.setattr(mod, "_cs_request_enter", signal_before_cs)
+    with pytest.raises(mod._TerminationSignal):
+        mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+
+    assert calls == []
+    assert released
+    assert cs_exits == []
+    assert not _marker_path().exists()
+
+
+def test_sigterm_after_successful_verification_does_not_isolate_and_clears_marker(
+    tmp_path, monkeypatch, mod,
+):
+    version_dir, _images = _write_firmware(tmp_path)
+    calls: list = []
+    released: list = []
+    cs_exits: list = []
+    _patch_run_env(monkeypatch, mod, calls=calls)
+    monkeypatch.setattr(mod, "acquire_host_lock", lambda *a, **k: 99)
+    monkeypatch.setattr(mod, "_release_host_lock", lambda *a, **k: released.append(True))
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: "rid-success")
+
+    marker_api = mod._usb_power_isolation_api()
+    marker_api.write_marker(marker_api.build_marker(
+        serial="JS123", slot="1-10.1:4", job_id="1", reason="failure:RuntimeError",
+    ))
+    assert _marker_path().exists()
+
+    def signal_after_success(rid, timeout_seconds=10.0):
+        cs_exits.append((rid, timeout_seconds))
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(mod, "_cs_request_exit", signal_after_success)
+    with pytest.raises(mod._TerminationSignal):
+        mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+
+    assert calls.count("on") == 1
+    assert calls.count("off") == 1, "成功核验后不得再执行 usb-power off 隔离"
+    assert released
+    assert len(cs_exits) == 1
+    assert not _marker_path().exists()
+
+
+def test_failure_after_power_on_writes_marker_and_success_clears_it(
+    tmp_path, monkeypatch, mod,
+):
+    version_dir, _images = _write_firmware(tmp_path)
+    monkeypatch.setenv("STP_JOB_ID", "5151")
+    calls: list = []
+    _patch_run_env(
+        monkeypatch, mod, calls=calls,
+        tool_side_effect=lambda cmd: (_ for _ in ()).throw(RuntimeError("tool failed")),
+    )
+    with pytest.raises(RuntimeError, match="tool failed"):
+        mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+    marker = _read_marker()
+    assert marker["reason"] == "failure:RuntimeError"
+    assert marker["job_id"] == "5151"
+    assert marker["power_off_ok"] is True
+
+    calls2: list = []
+    _patch_run_env(monkeypatch, mod, calls=calls2)
+    result = mod.run(_run_args(version_dir), "JS123", mod.Progress(), [])
+    assert result["metrics"]["post_version"] == "P532AA_TEST_V1"
+    assert not _marker_path().exists()

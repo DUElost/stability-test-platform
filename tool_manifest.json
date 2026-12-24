@@ -96,6 +96,22 @@
           "retired": false,
           "script": "scan_result.py",
           "version": "2.1.1"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.2.tar.gz",
+          "package_sha256": "965e15f7aea9a6ec45f2d7d469ce895caa22ba4fdf5824c2234ecac1729c9035",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.2"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.3.tar.gz",
+          "package_sha256": "5b3eaa2fd9ae6efbe5773a1ac9c83088d7f0548b85b395c55b3fb201c42a6646",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.3"
         }
       ]
     },
@@ -983,6 +999,14 @@
           "retired": false,
           "script": "flash_firmware_unisoc_bsl_vbus.py",
           "version": "1.0.0"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc_bsl_vbus/1.0.1.tar.gz",
+          "package_sha256": "86ba48eaf85ee57325eb4e9452ed72b0102cbcc9b47102a444f726bc36470f42",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc_bsl_vbus.py",
+          "version": "1.0.1"
         }
       ]
     },
