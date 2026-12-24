@@ -276,21 +276,20 @@ Docker build 由手工 full workflow 或 `main-ci-backstop.yml` 夜间兜底，�
 
 - **PR 侧 required**：`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、
   `pr-agent-tests`、`pr-migrate-empty-db`；
-- **PR 侧信息性（已裁决·待实现）**：`backend-test` —— 2026-10-01 评估（#3572）结论。
-  ⚠️ **CI 改动尚未落地**：`ci.yml` 目前仍把 `backend-test` 排除在 PR 路径外，以下是裁决
-  内容而非当前生效状态。触发条件已响 4 次且全部经重跑判定为**确定性缺陷**
-  （#2628/#2970/#3060/#3247），但**不转 required**：#2333 事实 3 明确 `backend-test` 类
+- **PR 侧信息性（已落地，非 required）**：`pr-backend-tests-informational`（`backend-test`
+  的信息性副本）—— 2026-10-01 评估（#3572）结论，已在 `.github/workflows/ci.yml` 的 PR 路径运行；
+  全量 `backend-test` job 仍只在非 PR 路径运行。该 job 不在 required 集合内，也不设
+  `continue-on-error`，红灯如实保留供 flake 率采集。触发条件已响 4 次且全部经重跑判定为
+  **确定性缺陷**（#2628/#2970/#3060/#3247），但**不转 required**：#2333 事实 3 明确 `backend-test` 类
   红灯混有 flake，其边界第三条同时写明 flake 占比**至今无法断言**；让 flake 率未知的
   检查阻塞合入＝把 flakiness 引进合入路径，正是本节当初驳回全量前移的同一条理由。
   另实测 job 合计 **33~39 min**（step 级：`Run backend tests` **16~23 min**、`Run agent
   tests` ~4.5 min、`Run repo-level tests` 10~15 min），会成为 PR 关键路径上唯一超过 30min
-  的检查（现有 required 均 ≤30min）。
+  的检查（现有 required 均 ≤30min）；信息性 job 的 `timeout-minutes` 为 90。
   （口径更正：初稿记作「16~60 min」是 job 级口径——60min 来自 job `timeout-minutes`
   被撞而非测试跑满；step 级复测见 #3576 与评估 note。）
-  实现后观察期取**两个自然月或 ≥60 PR**（先到者），届期按预注册判据落结论：flake 率 <1%
-  且墙钟 ≤30min → 转 required；flake 率 ≥1% → 不转，转入「去 flake」队列；墙钟压不进
-  30min → 保持信息性并记录「成本不可接受」。**届期必须落结论，不允许静默续期。**
-  依据与实测数据见
+  `#3572` 已于 2026-12-02 关闭，Owner 裁定保持非阻塞、不转 required（复议条件见
+  [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。依据与实测数据见
   [`2026-10-01-backend-test-promotion-eval-3572.md`](../notes/process/2026-10-01-backend-test-promotion-eval-3572.md)。
 - **PR 排除**（main push / 手工 dispatch / 夜间兜底跑）：`frontend-check`、
   `docker-build`；
