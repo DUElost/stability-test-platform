@@ -44,6 +44,20 @@ const mocks = vi.hoisted(() => ({
   triggerExtract: vi.fn().mockResolvedValue({ plan_run_id: 12, extracted_count: 0 }),
   triggerScan: vi.fn().mockResolvedValue({ plan_run_id: 12, triggered_hosts: [], skipped_offline: [] }),
   triggerMerge: vi.fn().mockResolvedValue({ status: 'ok', plan_run_id: 12 }),
+  v2LiveState: vi.fn(),
+  v2LogMonitor: vi.fn(),
+  v2Abort: vi.fn(),
+  v2DeliveryProjection: vi.fn(),
+  v2DeliveryListFreezePackages: vi.fn(),
+  v2DeliveryGetFreezePackage: vi.fn(),
+  v2DeliveryListExports: vi.fn(),
+  v2DeliveryCreateFreezePackage: vi.fn(),
+  v2DeliveryRequestExport: vi.fn(),
+  v2DeliveryCancelExport: vi.fn(),
+  v2DeliveryFreezeFileUrl: vi.fn(
+    (packageId: string, artifactKind: string, opts?: { slice_key?: string | null }) =>
+      `/api/v2/delivery/freeze-packages/${packageId}/files/${artifactKind}${opts?.slice_key ? `?slice_key=${opts.slice_key}` : ''}`,
+  ),
   socketCallback: { current: undefined as undefined | ((msg: any) => void) },
   toast: {
     success: vi.fn(),
@@ -100,6 +114,38 @@ vi.mock('@/utils/api', () => ({
   },
 }));
 
+vi.mock('@/utils/api/v2Client', () => ({
+  v2Api: {
+    monitoring: {
+      planRunLiveState: (...args: unknown[]) => mocks.v2LiveState(...args),
+      planRunLogMonitor: (...args: unknown[]) => mocks.v2LogMonitor(...args),
+    },
+    planRuns: {
+      abort: (...args: unknown[]) => mocks.v2Abort(...args),
+    },
+    delivery: {
+      projection: (...args: unknown[]) => mocks.v2DeliveryProjection(...args),
+      listFreezePackages: (...args: unknown[]) => mocks.v2DeliveryListFreezePackages(...args),
+      getFreezePackage: (...args: unknown[]) => mocks.v2DeliveryGetFreezePackage(...args),
+      listExports: (...args: unknown[]) => mocks.v2DeliveryListExports(...args),
+      createFreezePackage: (...args: unknown[]) =>
+        mocks.v2DeliveryCreateFreezePackage(...args),
+      requestExport: (...args: unknown[]) => mocks.v2DeliveryRequestExport(...args),
+      cancelExport: (...args: unknown[]) => mocks.v2DeliveryCancelExport(...args),
+      freezePackageFileUrl: (...args: unknown[]) =>
+        mocks.v2DeliveryFreezeFileUrl(
+          args[0] as string,
+          args[1] as string,
+          args[2] as { slice_key?: string | null } | undefined,
+        ),
+    },
+  },
+}));
+
+vi.mock('@/hooks/useAuthSession', () => ({
+  useAuthSession: () => ({ data: { role: 'admin' } }),
+}));
+
 vi.mock('@/hooks/useSocketIO', () => ({
   useSocketIO: (_url: string, opts?: { onMessage?: (m: any) => void }) => {
     if (opts?.onMessage) mocks.socketCallback.current = opts.onMessage;
@@ -147,6 +193,64 @@ function renderPage(
 beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
+  mocks.v2LiveState.mockResolvedValue({
+    plan_run_id: 12,
+    v2_enabled: false,
+    kv_available: false,
+    execution_engine: 'v1',
+    status: null,
+    blind_job_count: 0,
+    collector_health_blind: false,
+    launch_receipt_count: 0,
+  });
+  mocks.v2LogMonitor.mockResolvedValue({
+    plan_run_id: 12,
+    v2_enabled: false,
+    execution_engine: 'v1',
+    blind_host_count: 0,
+    occurrence_count: 0,
+    device_count: 0,
+  });
+  mocks.v2DeliveryProjection.mockResolvedValue({
+    root_plan_run_id: 12,
+    plan_run_ids: [12],
+    execution_engine: 'v2',
+    execution_state: 'SETTLED',
+    log_convergence_state: 'CONVERGED',
+    delivery_state: 'READY',
+    requires_gap_confirmation: false,
+    generated_at: '2026-12-22T01:00:00Z',
+    execution: {
+      runs_total: 1,
+      runs_terminal: 1,
+      jobs_total: 0,
+      jobs_terminal: 0,
+      jobs_active: 0,
+      runs: [],
+      active_job_ids: [],
+      pending_effects_run_ids: [],
+    },
+    log_convergence: {
+      build_version_missing_occurrence_count: 0,
+      expected_hosts: [],
+      hosts_with_log_state: [],
+      missing_hosts: [],
+      issue_groups_total: 0,
+      jobs_total: 0,
+      jobs_with_stream_state: 0,
+      occurrence_count: 0,
+      representative_groups_missing: 0,
+      representative_groups_pending: 0,
+      representative_groups_verified: 0,
+      stream_converged_jobs: 0,
+      slices: [],
+    },
+    gaps: [],
+    latest_package: null,
+  });
+  mocks.v2DeliveryListFreezePackages.mockResolvedValue([]);
+  mocks.v2DeliveryGetFreezePackage.mockResolvedValue(null);
+  mocks.v2DeliveryListExports.mockResolvedValue([]);
   mocks.getTree.mockResolvedValue({
     root_plan_run_id: 12,
     request_plan_run_id: 12,
@@ -1933,5 +2037,212 @@ describe('PlanRunDetailPage', () => {
     fireEvent.click(screen.getByTestId('tree-node-select-12'));
     expect(await screen.findByTestId('device-overview')).toBeInTheDocument();
     expect(screen.queryByTestId('plan-run-tree-summary-view')).not.toBeInTheDocument();
+  });
+
+  it('#4574 U3: pure V1 run never mounts V2RunMonitoringPanel or calls V2 monitoring APIs', async () => {
+    renderPage();
+
+    expect(await screen.findByTestId('plan-run-section-monitoring')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getRun).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
+    expect(mocks.v2LogMonitor).not.toHaveBeenCalled();
+  });
+
+  it('#4574 U3: V2 run mounts V2RunMonitoringPanel only on monitoring section with six stages', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+    mocks.v2LiveState.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: true,
+      kv_available: true,
+      execution_engine: 'v2',
+      status: 'RUNNING',
+      blind_job_count: 0,
+      collector_health_blind: false,
+      launch_receipt_count: 0,
+      effective_timing_start: null,
+      stages: {
+        FLASH: 'RUNNING',
+        PRE_TEST: 'PENDING',
+        TEST_LAUNCH: 'PENDING',
+        LOOP: 'PENDING',
+        POST_TEST: 'PENDING',
+        FINALIZATION: 'PENDING',
+      },
+      jobs: [],
+    });
+    mocks.v2LogMonitor.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: true,
+      execution_engine: 'v2',
+      blind_host_count: 0,
+      occurrence_count: 0,
+      device_count: 0,
+      host_alerts: [],
+      issue_groups: [],
+      streams: [],
+      risk_counts: { S: 0, A: 0, B: 0, UNKNOWN: 0 },
+      representative_upload_counts: { VERIFIED: 0, GRANTED: 0, FAILED: 0, NONE: 0 },
+    });
+
+    renderPage();
+
+    expect(await screen.findByTestId('v2-run-monitoring-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('v2-six-stage-progress')).toBeInTheDocument();
+    expect(screen.getByTestId('watcher-summary')).toBeInTheDocument();
+    expect(mocks.v2LiveState).toHaveBeenCalledWith(12);
+    expect(mocks.v2LogMonitor).toHaveBeenCalledWith(12);
+  });
+
+  it('#4574 U3: V2 run does not mount the monitoring panel outside ?section=monitoring', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+
+    renderPage(['/execution/plan-runs/12?section=diagnostics']);
+
+    expect(await screen.findByTestId('plan-run-section-monitoring')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getRun).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
+  });
+
+  it('#4574 U3: V2 run abort button routes to the tiered V2 abort dialog', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+    mocks.v2LiveState.mockResolvedValue({
+      plan_run_id: 12,
+      v2_enabled: false,
+      kv_available: false,
+      execution_engine: 'v2',
+      blind_job_count: 0,
+      collector_health_blind: false,
+      launch_receipt_count: 0,
+    });
+
+    renderPage();
+
+    const abortBtn = await screen.findByTestId('plan-run-abort-btn');
+    fireEvent.click(abortBtn);
+    expect(await screen.findByTestId('plan-run-abort-v2-graceful')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-abort-v2-force')).toBeInTheDocument();
+    expect(screen.getByTestId('plan-run-abort-v2-kill-open')).toBeInTheDocument();
+    expect(screen.queryByTestId('plan-run-abort-confirm')).not.toBeInTheDocument();
+  });
+
+  it('#4575 U4: pure V1 run on ?section=delivery keeps V1 cards and never mounts V2DeliveryWorkbench or calls delivery APIs', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      status: 'SUCCESS',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: '2026-05-08T11:00:00Z',
+      ended_at: '2026-05-08T11:30:00Z',
+      run_context: null,
+    });
+
+    renderPage(['/execution/plan-runs/12?section=delivery']);
+
+    expect(await screen.findByTestId('log-events-card')).toBeInTheDocument();
+    expect(screen.queryByTestId('v2-delivery-workbench')).not.toBeInTheDocument();
+    expect(mocks.v2DeliveryProjection).not.toHaveBeenCalled();
+    expect(mocks.v2DeliveryListFreezePackages).not.toHaveBeenCalled();
+  });
+
+  it('#4575 U4: V2 run mounts V2DeliveryWorkbench on ?section=delivery and consumes delivery projection', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+
+    renderPage(['/execution/plan-runs/12?section=delivery']);
+
+    expect(await screen.findByTestId('v2-delivery-workbench')).toBeInTheDocument();
+    expect(screen.getByTestId('v2-delivery-projection-states')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.v2DeliveryProjection).toHaveBeenCalledWith(12));
+    await waitFor(() =>
+      expect(mocks.v2DeliveryListFreezePackages).toHaveBeenCalledWith({
+        root_plan_run_id: 12,
+        limit: 20,
+      }),
+    );
+    expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
+  });
+
+  it('#4575 U4: mixed engine run mounts V2DeliveryWorkbench on ?section=delivery', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'mixed' },
+    });
+
+    renderPage(['/execution/plan-runs/12?section=delivery']);
+
+    expect(await screen.findByTestId('v2-delivery-workbench')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.v2DeliveryProjection).toHaveBeenCalledWith(12));
+  });
+
+  it('#4575 U4: V2 run outside ?section=delivery never mounts V2DeliveryWorkbench or calls delivery projection', async () => {
+    mocks.getRun.mockResolvedValueOnce({
+      id: 12,
+      plan_id: 7,
+      plan_name: '24h 烧机',
+      status: 'RUNNING',
+      run_type: 'MANUAL',
+      triggered_by: 'tester@local',
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      run_context: { execution_engine: 'v2' },
+    });
+
+    renderPage(['/execution/plan-runs/12?section=diagnostics']);
+
+    expect(await screen.findByTestId('plan-run-section-monitoring')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getRun).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-delivery-workbench')).not.toBeInTheDocument();
+    expect(mocks.v2DeliveryProjection).not.toHaveBeenCalled();
+    expect(mocks.v2LiveState).not.toHaveBeenCalled();
   });
 });

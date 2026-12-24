@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from . import device_discovery
+from .config import BASE_DIR
 from .contracts.capabilities import AGENT_CAPABILITIES
 from .heartbeat import send_heartbeat
 from .heartbeat_timing import HeartbeatTiming
@@ -20,7 +21,7 @@ from .kernel_usb_faults import KernelUsbWatch
 from .mount_health_probe import MountHealthProbe, normalize_mount_point
 from .outbound_guard import OutboundDispatchGate, bind_heartbeat_stale_check
 from .usb_net_manager import scan_usb_devpaths_by_serial
-from .usb_power_slots import read_usb_power_presence
+from .usb_power_slots import read_usb_power_isolation, read_usb_power_presence
 from .settings import get_heartbeat_settings
 from .startup_guards import single_instance_guard_degraded
 from .startup_identity import resolve_monitored_mount_points
@@ -859,6 +860,11 @@ class HeartbeatThread:
         except Exception as exc:
             logger.debug("usb_power_presence_failed: %s", exc)
             usb_power_slots = None
+        try:
+            usb_power_isolated = read_usb_power_isolation(install_dir=str(BASE_DIR))
+        except Exception as exc:
+            logger.debug("usb_power_isolation_failed: %s", exc)
+            usb_power_isolated = None
 
         # S1：零权限 sysfs 级联 Hub 拓扑、主控/端口硬件体检与 1h 内核 USB 错误数值计数（纯观测）
         try:
@@ -944,6 +950,7 @@ class HeartbeatThread:
                 # #3092：启动期常量——守卫降级时让「第二个实例可能静默叠加」随心跳可见
                 single_instance_degraded=single_instance_guard_degraded(),
                 usb_power_slots=usb_power_slots,
+                usb_power_isolated=usb_power_isolated,
                 usb_hub_topology=usb_hub_topology,
                 usb_kernel_errors_1h=usb_kernel_errors_1h,
                 usb_controller_health=usb_controller_health,
