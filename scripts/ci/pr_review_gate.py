@@ -79,6 +79,7 @@ TRUSTED_AUTHOR_ASSOCIATIONS: frozenset[str] = frozenset(
 REVIEW_REQUIRED_LABEL = "review/required"
 REVIEW_VERIFIED_LABEL = "review/verified"
 NOTICE_MARKER_PREFIX = "<!-- stp-review-gate-notice:"
+GATE_BOT_LOGIN = "github-actions"
 
 FILES_FAST_PATH_LIMIT = 100
 COMMITS_PAGE_SIZE = 20
@@ -94,6 +95,9 @@ _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+)?")
 _DOOR_TYPE_LINE_RE = re.compile(r"^门型\s*[：:]\s*(.+)$")
 _REVIEW_REQ_LINE_RE = re.compile(r"^合入前复核\s*[：:]\s*(.+)$")
 _REQUIRE_REVIEW_MARKER_RE = re.compile(r"<!--\s*stp-require-review\s*-->")
+_NOTICE_STANDALONE_LINE_RE = re.compile(
+    r"^\s*<!--\s*stp-review-gate-notice:\s+head=\S+\s+reason=\S+\s*-->\s*$"
+)
 
 # 兼容 <!-- stp-review-pass -->、<!-- stp-review-pass: sha=<hex> -->、<!-- stp-review-pass sha=<hex> -->
 _REVIEW_PASS_MARKER_RE = re.compile(
@@ -148,6 +152,10 @@ query($owner:String!, $repo:String!, $number:Int!, $commitsLast:Int!, $commentsL
           databaseId
           createdAt
           authorAssociation
+          author {
+            __typename
+            login
+          }
           body
         }
       }
@@ -351,6 +359,35 @@ def is_github_update_branch_commit(commit: dict[str, Any]) -> bool:
     return True
 
 
+def is_bot_notice_author(comment: dict[str, Any]) -> bool:
+    """判定评论作者是否为 GitHub Actions 机器人（绝不匹配维护者或外部 User 账号）。"""
+    author = comment.get("author")
+    if not isinstance(author, dict):
+        return False
+    return (
+        author.get("__typename") == "Bot"
+        and author.get("login") == GATE_BOT_LOGIN
+    )
+
+
+def has_standalone_notice_marker(body: str) -> bool:
+    """剥离围栏代码块与引用行后，检查是否存在独立整行的闸门提示标记。"""
+    for line in strip_markdown_fences_and_quotes(body):
+        if _NOTICE_STANDALONE_LINE_RE.match(line):
+            return True
+    return False
+
+
+def is_gate_notice_comment(comment: dict[str, Any]) -> bool:
+    """判定评论是否为本闸门由 github-actions[bot] 发布的提示评论。"""
+    if not isinstance(comment, dict):
+        return False
+    body = comment.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return False
+    return is_bot_notice_author(comment) and has_standalone_notice_marker(body)
+
+
 def classify_review_comment(comment: dict[str, Any]) -> tuple[str | None, str | None]:
     """将单条 PR 评论归类为 ('notice' | 'pass' | 'reject' | None, bound_sha)。"""
     if not isinstance(comment, dict):
@@ -359,8 +396,8 @@ def classify_review_comment(comment: dict[str, Any]) -> tuple[str | None, str | 
     if not isinstance(body, str) or not body.strip():
         return None, None
 
-    # 闸门自身提示评论：无条件跳过判定（优先于身份检查）
-    if NOTICE_MARKER_PREFIX in body:
+    # 闸门自身提示评论（必须同时为 github-actions[bot] + 独立整行标记）：无条件跳过判定
+    if is_gate_notice_comment(comment):
         return "notice", None
 
     # 公开仓库硬防线：仅认可维护者/协作者评论
@@ -407,13 +444,10 @@ def find_latest_code_commit(commits_chronological: list[dict[str, Any]]) -> dict
 
 
 def find_existing_notice(comments: list[dict[str, Any]]) -> tuple[int | None, str | None]:
-    """返回最近一条带 stp-review-gate-notice 标记的评论 (databaseId, body)。"""
+    """返回最近一条由 github-actions[bot] 发布的闸门提示评论 (databaseId, body)。"""
     matched: list[tuple[datetime, int, str]] = []
     for comment in comments:
-        if not isinstance(comment, dict):
-            continue
-        body = comment.get("body")
-        if not isinstance(body, str) or NOTICE_MARKER_PREFIX not in body:
+        if not is_gate_notice_comment(comment):
             continue
         db_id = comment.get("databaseId")
         if not isinstance(db_id, int):
@@ -421,7 +455,7 @@ def find_existing_notice(comments: list[dict[str, Any]]) -> tuple[int | None, st
         dt = parse_iso8601(comment.get("createdAt")) or datetime.min.replace(
             tzinfo=timezone.utc
         )
-        matched.append((dt, db_id, body))
+        matched.append((dt, db_id, comment["body"]))
     if not matched:
         return None, None
     matched.sort(key=lambda item: (item[0], item[1]))
@@ -689,9 +723,10 @@ def run_gh_json(
     args: list[str],
     *,
     attempts: int = API_RETRY_ATTEMPTS,
+    check_graphql_errors: bool = False,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> Any:
-    """调用 gh 并解析 JSON；失败时做短退避重试，仍失败抛 ApiError。"""
+    """调用 gh 并解析 JSON；失败或 GraphQL 含 errors 时做短退避重试，仍失败抛 ApiError。"""
     exec_fn = runner or (
         lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False)
     )
@@ -701,9 +736,19 @@ def run_gh_json(
         proc = exec_fn(["gh", *args])
         if proc.returncode == 0:
             try:
-                return json.loads(proc.stdout)
+                payload = json.loads(proc.stdout)
             except json.JSONDecodeError as exc:
                 last_err = f"invalid JSON from gh {args[:3]}: {exc}"
+            else:
+                if check_graphql_errors:
+                    if not isinstance(payload, dict):
+                        last_err = f"GraphQL response is not an object for gh {args[:3]}"
+                    elif payload.get("errors"):
+                        last_err = f"GraphQL errors from gh {args[:3]}: {payload['errors']}"
+                    else:
+                        return payload
+                else:
+                    return payload
         else:
             last_err = f"gh {args[:3]} exited {proc.returncode}: {proc.stderr.strip()}"
         if attempt < attempts and sleep_sec > 0:
@@ -711,9 +756,32 @@ def run_gh_json(
     raise ApiError(last_err)
 
 
+def extract_graphql_pull_request(payload: Any, number: int) -> dict[str, Any]:
+    """空安全解析 GraphQL pullRequest 节点；遇到 errors 或任一层为 null 一律抛 ApiError。"""
+    if not isinstance(payload, dict):
+        raise ApiError(f"PR #{number} GraphQL response is not an object")
+    if payload.get("errors"):
+        raise ApiError(f"PR #{number} GraphQL response contains errors: {payload['errors']}")
+    data_obj = payload.get("data")
+    if not isinstance(data_obj, dict):
+        raise ApiError(f"PR #{number} GraphQL data is null or malformed")
+    repo_obj = data_obj.get("repository")
+    if not isinstance(repo_obj, dict):
+        raise ApiError(f"PR #{number} GraphQL repository is null or malformed")
+    pr_node = repo_obj.get("pullRequest")
+    if not isinstance(pr_node, dict):
+        raise ApiError(f"PR #{number} missing from GraphQL response")
+    return pr_node
+
+
 def fetch_pr_files_rest(repo: str, number: int) -> list[str]:
     payload = run_gh_json(
-        ["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files"]
+        [
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/pulls/{number}/files?per_page=100",
+        ]
     )
     return extract_paths_from_rest_files(payload)
 
@@ -739,24 +807,21 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
             f"commentsLast={COMMENTS_LAST_N}",
             "-F",
             f"forcePushLast={FORCE_PUSH_LAST_N}",
-        ]
+        ],
+        check_graphql_errors=True,
     )
-    pr_node = (
-        data.get("data", {}).get("repository", {}).get("pullRequest")
-        if isinstance(data, dict)
-        else None
-    )
-    if not isinstance(pr_node, dict):
-        raise ApiError(f"PR #{number} missing from GraphQL response")
+    pr_node = extract_graphql_pull_request(data, number)
 
     head_ref_oid = pr_node.get("headRefOid") or ""
     commits_conn = pr_node.get("commits")
     if not isinstance(commits_conn, dict):
         raise ApiError(f"PR #{number} commits missing from GraphQL response")
 
+    timeline = pr_node.get("timelineItems")
+    if not isinstance(timeline, dict) or not isinstance(timeline.get("nodes"), list):
+        raise ApiError(f"PR #{number} timelineItems missing or malformed from GraphQL response")
     force_push_times: list[str] = []
-    timeline = pr_node.get("timelineItems") or {}
-    for node in timeline.get("nodes") or []:
+    for node in timeline["nodes"]:
         if isinstance(node, dict) and isinstance(node.get("createdAt"), str):
             force_push_times.append(node["createdAt"])
 
@@ -782,7 +847,9 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
         code_commit = find_latest_code_commit(page_commits)
         if code_commit is not None:
             break
-        page_info = cur_conn.get("pageInfo") or {}
+        page_info = cur_conn.get("pageInfo")
+        if not isinstance(page_info, dict):
+            break
         has_prev = page_info.get("hasPreviousPage") is True
         cursor = page_info.get("startCursor")
         if not has_prev or not isinstance(cursor, str) or not cursor:
@@ -805,14 +872,11 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
                 f"commitsLast={COMMITS_PAGE_SIZE}",
                 "-F",
                 f"before={cursor}",
-            ]
+            ],
+            check_graphql_errors=True,
         )
-        next_pr = (
-            next_data.get("data", {}).get("repository", {}).get("pullRequest")
-            if isinstance(next_data, dict)
-            else None
-        )
-        if not isinstance(next_pr, dict) or not isinstance(next_pr.get("commits"), dict):
+        next_pr = extract_graphql_pull_request(next_data, number)
+        if not isinstance(next_pr.get("commits"), dict):
             raise ApiError(f"PR #{number} paginated commits missing")
         cur_conn = next_pr["commits"]
 

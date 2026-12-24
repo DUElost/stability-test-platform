@@ -32,14 +32,15 @@ Class: process
 - `bash -n scripts/ci/pr-automerge-queue.sh` → 通过（exit 0）
 - `./scripts/project_python.sh -m py_compile scripts/ci/pr_review_gate.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py` → 通过（exit 0）
 - `./scripts/project_python.sh -m ruff check scripts/ci/pr_review_gate.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py` → `All checks passed!`
-- `./scripts/project_python.sh scripts/run_pytest.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py -q` → `77 passed in 11.09s`（覆盖 v1.1 第五节全部 20 项红/绿清单、workflow YAML 契约及既有 33 项告警/自愈回归）
-- `./scripts/project_python.sh scripts/run_pytest.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py tests/test_approve_pending_workflow_runs.py tests/test_queue_head_telemetry_bootstrap.py tests/test_main_ci_backstop_guards.py tests/test_source_scan_anchor_ratchet.py -q` → `101 passed in 26.03s`
+- `./scripts/project_python.sh scripts/run_pytest.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py -q` → `80 passed in 11.45s`（覆盖 v1.1 第五节全部 20 项红/绿清单、第 1 轮复核新增 GraphQL `data: null`/局部 `errors` 与 bot-notice 隔离回归、workflow YAML 契约及既有 33 项告警/自愈回归）
+- `./scripts/project_python.sh scripts/run_pytest.py tests/test_automerge_review_gate.py tests/test_automerge_queue_alerts.py tests/test_approve_pending_workflow_runs.py tests/test_queue_head_telemetry_bootstrap.py tests/test_main_ci_backstop_guards.py tests/test_source_scan_anchor_ratchet.py -q` → `104 passed in 26.39s`
 - `./scripts/project_python.sh scripts/run_gates.py check:quick` → `schema-at-head`（WARN 跳过，无 `DATABASE_URL`）、`env-inventory`、`ruff`、`eslint`、`tsc` 全通过，在 `knip` 处因本机共享 `frontend/node_modules` 缺 `openapi-typescript` 失败（与本次改动无关）；随后逐项运行剩余全部静态门禁：`compileall`、`layering`（C1–C5）、`orphan-models`、`gov-surface`（S1–S15/S5x）、`ai-work`、`god-files`、`inner-imports`、`tool-contract-fixture`、`tool-manifest`、`transitions`、`proto-drift`、`sync-db-ratchet`、`ip-leak`、`invariant-diff` 全部 `[OK]` 通过。
 - pending：PR required CI（`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、`pr-agent-tests`、`pr-migrate-empty-db`）及上线后首个高危 PR 的真实 GitHub `issue_comment` / `labeled` 秒级解封实测。
 
 ## Revisit
 
 - 本 PR 合入生效后，立即另开独立文档 PR 落地 `ADR-0058` v1.9 修订注及 S12 联动治理文档更新。
+- 若冲刺期同时挂起 40–100 个含长正文与大量文件的 open PR，导致 `gh pr list --limit 100 --json ...,body,files` 触发 GraphQL 超时或 502，应拆出 `files` 延迟按需查询或收窄单次拉取字段。
 - 若后续再出现非轴 1 业务批次 PR 漏写 `合入前复核：必须` 且零复核直合的复发，按 `#855` 棘轮评估在 `pr_review_gate.py` 追加轴 3。
 - 若仓库未来启用 GitHub Web UI `Resolve conflicts`（与 `update-branch` 同具 `wasSignedByGitHub == true` 签名特征），需评估是否收紧或改用其他提交溯源判据。
 - 若仓库迁移至 GitHub 原生 Merge Queue 或启用多账号独立复核身份隔离，同步调整放行判据与触发入口。

@@ -41,9 +41,10 @@ jobs:
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-        !contains(format('{0}', github.event.comment.body), 'stp-review-gate-notice') &&
+        github.event.comment.user.login != 'github-actions[bot]' &&
         (
           github.event.action == 'deleted' ||
+          github.event.action == 'edited' ||
           contains(format('{0}', github.event.comment.body), '结论') ||
           contains(format('{0}', github.event.comment.body), 'stp-review-pass')
         )

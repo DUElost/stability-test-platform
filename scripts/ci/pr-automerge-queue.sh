@@ -396,8 +396,11 @@ if [ "${#candidates[@]}" -gt 0 ]; then
       triggers_csv="$(jq -r ".results[$i].triggers | join(\", \")" <<<"$gate_out")"
       echo "Review gate blocked PR #${num} (${reason}; triggers: ${triggers_csv}); skipping without blocking queue."
       if [ "$has_auto" = "yes" ]; then
-        gh pr merge "$url" --disable-auto || true
-        echo "Disabled auto-merge on #${num} (blocked by review gate: ${reason})"
+        if gh pr merge "$url" --disable-auto; then
+          echo "Disabled auto-merge on #${num} (blocked by review gate: ${reason})"
+        else
+          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); continuing." >&2
+        fi
       fi
       notice_fp="$(jq -r ".results[$i].notice_fingerprint // \"\"" <<<"$gate_out")"
       notice_body="$(jq -r ".results[$i].notice_body // \"\"" <<<"$gate_out")"

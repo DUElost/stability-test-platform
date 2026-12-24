@@ -116,13 +116,31 @@ def _comment(
     created_at: str = "2026-12-24T02:00:00Z",
     db_id: int = 1001,
     author_association: str = "OWNER",
+    author: dict | None = None,
 ) -> dict:
     return {
         "databaseId": db_id,
         "createdAt": created_at,
         "authorAssociation": author_association,
+        "author": author if author is not None else {"__typename": "User", "login": "DUElost"},
         "body": body,
     }
+
+
+def _bot_notice_comment(
+    body: str,
+    *,
+    created_at: str = "2026-12-24T00:30:00Z",
+    db_id: int = 777888,
+) -> dict:
+    """实测 GitHub GraphQL github-actions[bot] 评论真实形状。"""
+    return _comment(
+        body,
+        created_at=created_at,
+        db_id=db_id,
+        author_association="CONTRIBUTOR",
+        author={"__typename": "Bot", "login": "github-actions"},
+    )
 
 
 def _gql_pr_response(
@@ -281,8 +299,9 @@ if args[0] == "api":
         print(f"unexpected graphql for PR {{pr_num}}", file=sys.stderr)
         sys.exit(1)
 
-    if "/pulls/" in endpoint and endpoint.endswith("/files"):
-        pr_num = endpoint.split("/pulls/")[1].split("/")[0]
+    endpoint_path = endpoint.split("?", 1)[0]
+    if "/pulls/" in endpoint_path and endpoint_path.endswith("/files"):
+        pr_num = endpoint_path.split("/pulls/")[1].split("/")[0]
         if scenario.get("files_fail_prs") and pr_num in [str(x) for x in scenario["files_fail_prs"]]:
             print("HTTP 502 Bad Gateway", file=sys.stderr)
             sys.exit(1)
@@ -667,8 +686,8 @@ def test_false_pass_sources_rejected_including_body_quotes_progress_and_own_noti
         triggers=["path:tool_manifest.json"],
         code_sha="aaaa1111bbbb2222",
     )
-    # 自身提示评论直接归类为 notice，绝不归类为 pass
-    assert gate.classify_review_comment(_comment(notice_body)) == ("notice", None)
+    # github-actions[bot] 自身提示评论直接归类为 notice，绝不归类为 pass
+    assert gate.classify_review_comment(_bot_notice_comment(notice_body)) == ("notice", None)
 
     non_pass_comments = [
         _comment("结论：第 1 轮复核发现的唯一阻塞项已修复（PR head `ea9fb5655`），待第 2 轮复核。"),
@@ -894,11 +913,10 @@ def test_e2e_blocked_pr_disables_automerge_and_patches_notice_by_database_id(tmp
         auto_merge=True,
         files=[{"path": "tool_manifest.json", "changeType": "MODIFIED"}],
     )
-    stale_notice = _comment(
+    stale_notice = _bot_notice_comment(
         "旧提示\n<!-- stp-review-gate-notice: head=000000000000 reason=missing-review -->",
         created_at="2026-12-24T00:30:00Z",
         db_id=777888,
-        author_association="NONE",
     )
     result, calls, argv_calls = _run_queue(
         tmp_path,
@@ -938,7 +956,7 @@ def test_e2e_blocked_pr_disables_automerge_and_patches_notice_by_database_id(tmp
             "gql_evidence": {
                 "201": _gql_pr_response(
                     commits=[_code_commit("aaaa1111bbbb2222")],
-                    comments=[_comment(patch_body, db_id=777888, author_association="NONE")],
+                    comments=[_bot_notice_comment(patch_body, db_id=777888)],
                 )
             },
         },
@@ -1026,6 +1044,155 @@ def test_e2e_missing_review_gate_script_fails_closed_preserving_order(tmp_path: 
     assert "issue comment" not in calls
 
 
+def test_owner_review_quoting_notice_marker_passes_and_never_patched(tmp_path: Path):
+    """复核必改 #2a：OWNER 复核评论在反引号/代码块中引用 notice marker 正常通过，且绝不被选作 PATCH 目标。"""
+    owner_pass_quoting_notice = _comment(
+        "结论：通过\n\nA. 逐项核对：\n"
+        "- 提示评论含 `<!-- stp-review-gate-notice: head=aaaa1111bbbb reason=missing-review -->` ✓\n"
+        "```html\n<!-- stp-review-gate-notice: head=aaaa1111bbbb reason=missing-review -->\n```\n",
+        created_at="2026-12-24T02:00:00Z",
+        db_id=999999,
+        author_association="OWNER",
+    )
+    assert gate.classify_review_comment(owner_pass_quoting_notice) == ("pass", None)
+    assert gate.find_existing_notice([owner_pass_quoting_notice]) == (None, None)
+
+    ev = gate.evaluate_review_evidence(
+        number=201,
+        triggers=["path:scripts/ci/pr_review_gate.py"],
+        code_commit=_code_commit("aaaa1111bbbb2222", committed_date="2026-12-24T01:00:00Z"),
+        force_push_times=[],
+        comments=[owner_pass_quoting_notice],
+        fallback_head_sha="aaaa1111bbbb2222",
+    )
+    assert ev["decision"] == "allow"
+    assert ev["existing_notice_id"] is None
+
+    # OWNER 发出「结论：需修改」且正文中提及 notice marker → 拦截时必须新建提示，严禁 PATCH 覆写 OWNER 评论
+    owner_reject_quoting_notice = _comment(
+        "结论：需修改\n\n"
+        "请核对 `<!-- stp-review-gate-notice: head=aaaa1111bbbb reason=missing-review -->` 格式。\n",
+        created_at="2026-12-24T02:10:00Z",
+        db_id=888888,
+        author_association="OWNER",
+    )
+    pr = _pr_row(
+        201,
+        ref="fix/gate-201",
+        files=[{"path": "scripts/ci/pr_review_gate.py", "changeType": "MODIFIED"}],
+    )
+    res, calls, _ = _run_queue(
+        tmp_path,
+        {
+            "pr_rows": [pr],
+            "gql_evidence": {
+                "201": _gql_pr_response(
+                    commits=[_code_commit("aaaa1111bbbb2222")],
+                    comments=[owner_reject_quoting_notice],
+                )
+            },
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    assert "Review gate blocked PR #201" in res.stdout
+    assert "PATCH" not in calls
+    assert "888888" not in calls
+    assert "issue comment 201" in calls
+
+
+def test_external_user_forged_notice_marker_cannot_hijack_patch_target():
+    """复核必改 #2b：公开仓外部 User 伪造独立整行 notice marker，不得劫持 find_existing_notice。"""
+    real_bot_notice = _bot_notice_comment(
+        "真实 bot 提示\n<!-- stp-review-gate-notice: head=000000000000 reason=missing-review -->",
+        created_at="2026-12-24T01:00:00Z",
+        db_id=100,
+    )
+    forged_external = _comment(
+        "伪造提示\n<!-- stp-review-gate-notice: head=aaaa1111bbbb reason=missing-review -->",
+        created_at="2026-12-24T02:00:00Z",
+        db_id=200,
+        author_association="NONE",
+        author={"__typename": "User", "login": "random-stranger"},
+    )
+    assert gate.is_gate_notice_comment(real_bot_notice) is True
+    assert gate.is_gate_notice_comment(forged_external) is False
+    assert gate.find_existing_notice([real_bot_notice, forged_external]) == (
+        100,
+        real_bot_notice["body"],
+    )
+
+
+def test_graphql_data_null_and_partial_errors_handled_as_api_error_fail_closed(tmp_path: Path):
+    """复核必改 #1：GraphQL 返回 data: null 或局部 errors / timelineItems: null 不崩溃且不吞错。"""
+    # 1. 纯函数校验：data=null、errors 非空均抛 ApiError（而非 AttributeError）
+    with pytest.raises(gate.ApiError):
+        gate.extract_graphql_pull_request(
+            {"data": None, "errors": [{"message": "API rate limit exceeded"}]}, 201
+        )
+    with pytest.raises(gate.ApiError):
+        gate.extract_graphql_pull_request(
+            {
+                "data": {"repository": {"pullRequest": {"headRefOid": "abc"}}},
+                "errors": [{"message": "partial failure", "path": ["timelineItems"]}],
+            },
+            201,
+        )
+
+    # 2. 端到端：未挂 auto-merge 的 PR #201 遇 GraphQL data: null → 优雅转 api_error（不崩溃），
+    #    不发评论，且不阻塞其后的普通 PR #202 入队
+    dir_null = tmp_path / "data_null"
+    dir_null.mkdir()
+    pr1 = _pr_row(
+        201,
+        ref="fix/csrf-201",
+        created_at="2026-12-24T01:00:00Z",
+        files=[{"path": "backend/api/middleware/csrf.py", "changeType": "MODIFIED"}],
+    )
+    pr2 = _pr_row(
+        202,
+        ref="fix/ordinary-202",
+        created_at="2026-12-24T01:05:00Z",
+    )
+    res1, calls1, _ = _run_queue(
+        dir_null,
+        {
+            "pr_rows": [pr1, pr2],
+            "gql_evidence": {
+                "201": {"data": None, "errors": [{"message": "API rate limit exceeded"}]}
+            },
+            "head_details": {"202": _all_green_head_detail("fix/ordinary-202")},
+        },
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert "Queue head: PR #202" in res1.stdout
+    assert "Review gate transient API error on PR #201" in res1.stderr
+    assert "issue comment" not in calls1
+
+    # 3. 端到端：局部 errors（timelineItems=null 但评论已通过）→ 严禁静默绕过强推校验，必须转 api_error 拦截
+    dir_partial = tmp_path / "partial_err"
+    dir_partial.mkdir()
+    partial_resp = _gql_pr_response(
+        commits=[_code_commit("aaaa1111bbbb2222", committed_date="2026-12-24T01:00:00Z")],
+        comments=[_comment("结论：通过", created_at="2026-12-24T02:00:00Z")],
+    )
+    partial_resp["data"]["repository"]["pullRequest"]["timelineItems"] = None
+    partial_resp["errors"] = [
+        {"message": "Something went wrong", "path": ["repository", "pullRequest", "timelineItems"]}
+    ]
+    res2, calls2, _ = _run_queue(
+        dir_partial,
+        {
+            "pr_rows": [pr1],
+            "gql_evidence": {"201": partial_resp},
+        },
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert "No eligible PRs in auto-merge queue." in res2.stdout
+    assert "Review gate transient API error on PR #201" in res2.stderr
+    assert "--auto" not in calls2
+    assert "issue comment" not in calls2
+
+
 def test_workflows_contract_pin_main_and_checkout_review_gate():
     """验证两条队列 workflow 均检出 pr_review_gate.py，且 enable-auto-merge 固定 ref: main 与双层校验。"""
     enable_wf = yaml.safe_load(
@@ -1047,7 +1214,8 @@ def test_workflows_contract_pin_main_and_checkout_review_gate():
     job = enable_wf["jobs"]["reconcile-queue"]
     job_if = job["if"]
     assert "author_association" in job_if
-    assert "stp-review-gate-notice" in job_if
+    assert "github-actions[bot]" in job_if
+    assert "github.event.action == 'edited'" in job_if
     assert "head.repo.full_name == github.repository" in job_if
 
     enable_checkout = job["steps"][0]["with"]
