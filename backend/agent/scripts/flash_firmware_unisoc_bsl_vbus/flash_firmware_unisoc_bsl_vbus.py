@@ -364,6 +364,7 @@ class _TerminationSignal(BaseException):
             self.signal_name = signal.Signals(self.signum).name
         except (ValueError, AttributeError):
             self.signal_name = str(self.signum)
+        self.isolation_result = None
         super().__init__(f"terminated by signal {self.signal_name}")
 
 
@@ -1343,20 +1344,21 @@ def build_spd_dump_args(
 
 
 def _terminate_and_reap(proc: subprocess.Popen) -> None:
+    """SIGTERM→1s 宽限→SIGKILL→2s；总上界 3s，给引擎 8s 宽限内的隔离断电留余量。"""
     if proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=2)
+            proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
         except Exception:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
 
@@ -1425,6 +1427,8 @@ def run_spd_dump_vbus(
             return f": {' | '.join(tail[-5:])}"
         return ""
 
+    completed = False
+    pending_reason = "isolation_pending"
     try:
         reader = threading.Thread(target=_read_stdout, daemon=True)
         reader.start()
@@ -1494,8 +1498,24 @@ def run_spd_dump_vbus(
             if any(p != expected_usb_port for p in opened_ports):
                 raise RuntimeError(
                     f"spd_dump_vbus bound unexpected USB port {opened_ports!r} != expected {expected_usb_port!r}")
+        completed = True
         return elapsed
+    except BaseException as exc:
+        if isinstance(exc, _TerminationSignal):
+            pending_reason = f"signal:{exc.signal_name}"
+        else:
+            pending_reason = f"failure:{type(exc).__name__}"
+        raise
     finally:
+        if (
+            not completed
+            and flash_state is not None
+            and flash_state.get("power_on_issued")
+            and flash_state.get("critical_active")
+        ):
+            flash_state["pending_reason"] = pending_reason
+            _write_isolation_marker(
+                serial, slot, pending_reason, power_off_ok=None, log=log)
         _terminate_and_reap(proc)
         if proc.stdout is not None:
             try:
@@ -1716,6 +1736,10 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     restore_signals = _install_termination_signal_handlers(signal_state)
     try:
         return _run_impl(args, serial, progress, log, signal_state)
+    except _TerminationSignal as exc:
+        if getattr(exc, "isolation_result", None) is None:
+            exc.isolation_result = {"isolated": False, "skipped": True}
+        raise
     finally:
         restore_signals()
 
@@ -2023,6 +2047,12 @@ def _run_impl(
                                     reason=reason,
                                     isolated=iso_ok,
                                 )
+                                if isinstance(exc, _TerminationSignal):
+                                    exc.isolation_result = {
+                                        "isolated": iso_ok,
+                                        "power_off_ok": iso_ok,
+                                        "marker": marker,
+                                    }
                             raise
                         finally:
                             flash_state["critical_active"] = False
@@ -2163,13 +2193,24 @@ def main() -> None:
         else:
             _output(True, metrics=result["metrics"])
     except _TerminationSignal as exc:
+        iso = getattr(exc, "isolation_result", None) or {}
+        if not iso or iso.get("skipped"):
+            detail = "no slot power change"
+        elif iso.get("isolated"):
+            detail = "slot isolated by usb-power off"
+        else:
+            detail = "slot isolation FAILED (usb-power off not confirmed)"
+        metrics: dict = {
+            "signal": exc.signal_name,
+            "isolated": bool(iso.get("isolated")),
+            "log_tail": log[-10:],
+        }
+        if iso.get("marker") is not None:
+            metrics["isolation_marker"] = iso["marker"]
         _output(
             False,
-            error_message=(
-                f"terminated by {exc.signal_name} during VBUS flash; "
-                "slot isolation cleanup completed"
-            ),
-            metrics={"signal": exc.signal_name, "log_tail": log[-10:]},
+            error_message=f"terminated by {exc.signal_name} during VBUS flash; {detail}",
+            metrics=metrics,
         )
     except Exception as exc:  # noqa: BLE001 - contract: always emit JSON
         err_metrics: dict = {"log_tail": log[-10:]}

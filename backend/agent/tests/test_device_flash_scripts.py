@@ -90,3 +90,39 @@ def test_pipeline_flash_terminate_grace():
     assert _script_terminate_grace_seconds("oobe_skip") == 2.0
     assert _script_terminate_grace_seconds("/opt/agent/scripts/flash_firmware/flash_firmware.py") == 2.0
     assert _script_terminate_grace_seconds(None) == 2.0
+
+def test_pipeline_cancel_uses_script_name_grace_for_unisoc_vbus(monkeypatch):
+    """复核 #4661：cancel()/`_set_active_process()` 必须按脚本名给 8s 宽限。"""
+    import threading
+
+    import backend.agent.pipeline_engine as pe
+
+    class _Proc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+    engine = object.__new__(pe.PipelineEngine)
+    engine._process_lock = threading.Lock()
+    engine._active_process = _Proc()
+    engine._active_phase = "init"
+    engine._active_script_path = "/tools/flash_firmware_unisoc_bsl_vbus/1.0.2/flash_firmware_unisoc_bsl_vbus.py"
+    engine._active_script_name = "flash_firmware_unisoc_bsl_vbus"
+    engine._critical_section = None
+    engine._canceled = False
+    calls = []
+    monkeypatch.setattr(
+        pe, "_terminate_process_tree",
+        lambda proc, *, grace_seconds=2.0: calls.append(grace_seconds),
+    )
+    engine.cancel(force=False)
+    assert calls == [8.0]
+    engine._active_process = None
+    engine._set_active_process(
+        _Proc(),
+        script_path=engine._active_script_path,
+        script_name="flash_firmware_unisoc_bsl_vbus",
+        phase="init",
+    )
+    assert calls == [8.0, 8.0]

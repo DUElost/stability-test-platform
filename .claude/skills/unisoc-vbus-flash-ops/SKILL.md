@@ -31,8 +31,8 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
    `docs/operations/agent-version-and-hot-update.md` 完成控制面发布或目标 host 的
    hot-update，再复跑第 1 步；不得在 Agent 代码漂移时触发刷机 PlanRun。
 3. 确认脚本与包：`GET /api/v1/scripts?name=flash_firmware_unisoc_bsl_vbus`，
-   预期目标版本 `1.0.1` 为 `is_active=true` 且 `package_sha256` 非空；确认站点包源有
-   `spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.1`。
+   预期目标版本 `1.0.2` 为 `is_active=true` 且 `package_sha256` 非空；确认站点包源有
+   `spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.2`。
 4. 确认目标固件目录同时存在 `staging_manifest.json`、`manifest.json` 与
    `images/bsl/super_trimmed.img`；缺文件时停止本流程，先按 ADR-0064 封包。
 5. 检查 host 能力：`which uhubctl`、`sudo -n /usr/local/sbin/stp-agent-priv selftest`、

@@ -326,3 +326,30 @@ def test_usb_power_isolation_marker_roundtrip_and_capacity(tmp_path):
     assert clear_marker("ISO-1", install_dir=str(install)) is True
     assert read_markers(install_dir=str(install)) == {}
     assert clear_marker("ISO-1", install_dir=str(install)) is False
+
+
+def test_isolation_marker_requires_filename_serial_consistency(tmp_path):
+    from backend.agent.contracts.usb_power_isolation import (
+        build_marker,
+        read_markers,
+        write_marker,
+    )
+
+    install = tmp_path / "install"
+    marker = build_marker(
+        serial="ISO-1", slot="1-5.2:3", job_id="9001", reason="signal:SIGTERM",
+    )
+    write_marker(marker, install_dir=str(install))
+    backup = install / "usb-power-isolated" / "backup.json"
+    backup.write_text(
+        json.dumps(dict(marker, reason="backup-should-not-override")),
+        encoding="utf-8",
+    )
+    other = install / "usb-power-isolated" / "renamed.json"
+    other.write_text(
+        json.dumps(dict(marker, serial="ISO-2")),
+        encoding="utf-8",
+    )
+    markers = read_markers(install_dir=str(install))
+    assert set(markers) == {"ISO-1"}
+    assert markers["ISO-1"]["reason"] == "signal:SIGTERM"
