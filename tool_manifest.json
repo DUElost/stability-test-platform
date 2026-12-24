@@ -125,6 +125,14 @@
           "retired": false,
           "script": "start_log_scan.py",
           "version": "2026.09.22"
+        },
+        {
+          "artifact": "packages/Start-Log-Scan/2.1.2-runtime-20261224.tar.gz",
+          "package_sha256": "a4fa800260c636f7f31f32483a74b3c63d4e786690ba52414de6173ed76f7d47",
+          "python": "venv/bin/python",
+          "retired": false,
+          "script": "start_log_scan.py",
+          "version": "2.1.2-runtime-20261224"
         }
       ]
     },
