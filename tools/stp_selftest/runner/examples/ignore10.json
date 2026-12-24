@@ -1,0 +1,11 @@
+{
+  "candidate": "d7afff5cd28e45aaf99962c90fd083e1cef09f1e",
+  "stage": "1x10",
+  "case": "ignore-reboot",
+  "interval_s": 90,
+  "settle_s": 180,
+  "rounds": 1,
+  "poll_s": 1.5,
+  "target": "P1H01D07",
+  "window_s": 135
+}

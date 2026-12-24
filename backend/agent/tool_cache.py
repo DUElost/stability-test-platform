@@ -17,17 +17,20 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
-import shutil
+import re
+import stat
 import sys
 import tarfile
 import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Mapping, Optional, Sequence
+from typing import BinaryIO, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +78,10 @@ def _entry_for(packages_root: Path, name: str, version: str) -> Optional[dict]:
     return None
 
 
-def _sha256_of(path: Path) -> str:
+def _sha256_of(archive: BinaryIO) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: archive.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
 
 
@@ -164,55 +166,84 @@ def _relative_member_error(value: object) -> Optional[str]:
     return None
 
 
-def ensure_package(
-    name: str, version: str, package_sha256: str, packages_root: Path, cache_root: Path
-) -> Optional[Path]:
-    """把 ``packages_root`` 中的包拉取并核验到 ``cache_root/{name}/{version}/``。
-
-    返回解出的目录；任何不满足（含 sha 不符）返回 None 且不留下半成品目录。
-    """
-    dest = cache_root / name / version
+def _verified_digest(dest: Path) -> Optional[str]:
+    """Missing/malformed markers are repairable. An I/O error is not proof of a stale tree."""
     marker = dest / _VERIFY_MARKER
-    if marker.exists():
-        try:
-            if marker.read_text(encoding="utf-8").strip() == package_sha256:
-                return dest
-            logger.warning("tool_cache_marker_stale %s@%s，重新拉取", name, version)
-        except OSError:
-            pass
-    tarball = packages_root / name / f"{version}.tar.gz"
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return None
+        raw = marker.read_bytes().strip()
+    except FileNotFoundError:
+        return None
+    return raw.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", raw) else None
+
+
+def _publish_package(dest: Path, tarball: Path, package_sha256: str) -> Optional[Path]:
+    """Called only by the lock holder, after rechecking the target."""
+    name, version = dest.parent.name, dest.name
     if not tarball.is_file():
         logger.warning("tool_cache_tarball_missing %s", tarball)
         return None
-    actual = _sha256_of(tarball)
-    if actual != package_sha256:
-        logger.error(
-            "tool_cache_sha_mismatch %s@%s expected=%s actual=%s——拒绝使用，回退 env 路径",
-            name, version, package_sha256[:12], actual[:12],
-        )
-        return None
-    cache_root.mkdir(parents=True, exist_ok=True)
-    (cache_root / name).mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=f".{version}.tmp-", dir=cache_root / name))
-    try:
-        with tarfile.open(tarball, "r:gz") as tar:
-            bad = _archive_rejection(tar.getmembers())
-            if bad:
-                logger.error("tool_cache_unsafe_member %s@%s: %s——整包拒绝", name, version, bad)
+    with tempfile.TemporaryDirectory(prefix=f".{version}.tmp-", dir=dest.parent, ignore_cleanup_errors=True) as tmp:
+        stage = Path(tmp) / "ready"
+        with tarball.open("rb") as archive:
+            actual = _sha256_of(archive)
+            if actual != package_sha256:
+                logger.error("tool_cache_sha_mismatch %s@%s expected=%s actual=%s",
+                             name, version, package_sha256[:12], actual[:12])
                 return None
-            # 摘要只证内容身份、不证解包边界（#3169）：整包预检之外，能用 filter 就再加一道
-            tar.extractall(path=tmp, **_extract_kwargs())
-        (tmp / _VERIFY_MARKER).write_text(package_sha256 + "\n", encoding="utf-8")
+            # Hash and unpack the same open file even if the source path changes.
+            archive.seek(0)
+            with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+                bad = _archive_rejection(tar.getmembers())
+                if bad:
+                    logger.error("tool_cache_unsafe_member %s@%s: %s——整包拒绝", name, version, bad)
+                    return None
+                stage.mkdir(mode=0o700)
+                tar.extractall(path=stage, **_extract_kwargs())
+        # Only the publisher may create this file, never an archive member.
+        with (stage / _VERIFY_MARKER).open("x", encoding="ascii") as marker:
+            marker.write(package_sha256 + "\n")
         if dest.exists():
-            shutil.rmtree(dest)
-        os.replace(tmp, dest)
-        logger.info("tool_cache_verified %s@%s → %s", name, version, dest)
-        return dest
-    except (OSError, tarfile.TarError) as exc:
+            os.replace(dest, Path(tmp) / "stale")
+        os.replace(stage, dest)
+    logger.info("tool_cache_verified %s@%s → %s", name, version, dest)
+    return dest
+
+
+def ensure_package(
+    name: str, version: str, package_sha256: str, packages_root: Path, cache_root: Path
+) -> Optional[Path]:
+    """Return a verified local package or None. Published versions are immutable (ADR-0051)."""
+    if not package_sha256 or any(
+        not part or part.startswith(".") or "/" in part or "\x00" in part for part in (name, version)
+    ):
+        return None
+    dest = cache_root / name / version
+    try:
+        if dest.parent.is_symlink() or dest.is_symlink():
+            return None
+        if _verified_digest(dest) == package_sha256:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Linux flock is per open file description. Open separately on every miss
+        # so threads and processes contend alike. Never unlink the lock inode.
+        fd = os.open(dest.parent / f".{version}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            current = _verified_digest(dest)
+            if current is not None:
+                if current == package_sha256:
+                    return dest
+                # A reader may still be opening the previously returned script.
+                logger.error("tool_cache_digest_conflict %s@%s", name, version)
+                return None
+            return _publish_package(dest, packages_root / name / f"{version}.tar.gz", package_sha256)
+        finally:
+            os.close(fd)
+    except (OSError, tarfile.TarError, EOFError, zlib.error) as exc:
         logger.error("tool_cache_extract_failed %s@%s: %s", name, version, exc)
         return None
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _packages_root(env: Mapping[str, str]) -> Optional[Path]:

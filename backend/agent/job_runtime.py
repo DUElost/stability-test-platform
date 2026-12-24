@@ -96,7 +96,7 @@ def start_job_runtime(
         agent_instance_id=agent_instance_id,
         boot_id=boot_id,
         local_db=local_db,
-        execute_actions=execute_recovery_actions,
+        lease_renewer=lease_renewer,
     )
 
     # StepTrace HTTP 批量上报（Phase 3.7: acked=0 补传 → Phase 4: 唯一上报路径）
