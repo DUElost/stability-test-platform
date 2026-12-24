@@ -286,12 +286,47 @@ resolve_queue_blocked() {
   return 0
 }
 
+# ── #4622：高危与声明自证 PR 机械复核闸门（零队头阻塞 + fail-closed）────────
+# 幂等提示评论：同指纹零写入；指纹变化按 databaseId 原地 PATCH（严禁 --edit-last，
+# 防误覆盖 github-actions[bot] 的其他评论）；评论失败容错，不中断 reconcile。
+upsert_review_gate_notice() {
+  local num="$1" fingerprint="$2" notice_body="$3" existing_id="${4:-}" existing_body="${5:-}"
+  if [ -n "$existing_id" ]; then
+    if printf '%s' "$existing_body" | grep -qF "stp-review-gate-notice: ${fingerprint} -->"; then
+      echo "Review gate notice on #${num} unchanged (fingerprint match)."
+      return 0
+    fi
+    if issue_gh api -X PATCH "repos/${REPO}/issues/comments/${existing_id}" \
+        -f "body=${notice_body}" >/dev/null 2>&1; then
+      echo "Updated review gate notice comment ${existing_id} on #${num}."
+    else
+      echo "Review gate notice update failed on #${num}; continuing." >&2
+    fi
+    return 0
+  fi
+  if issue_gh issue comment "$num" --repo "$REPO" --body "$notice_body" >/dev/null 2>&1; then
+    echo "Posted review gate notice on #${num}."
+  else
+    echo "Review gate notice post failed on #${num}; continuing." >&2
+  fi
+  return 0
+}
+
+run_review_gate() {
+  local gate_script="$1"
+  if [ -n "${ALERT_TOKEN:-}" ]; then
+    GH_TOKEN="$ALERT_TOKEN" python3 "$gate_script" --repo "$REPO"
+  else
+    python3 "$gate_script" --repo "$REPO"
+  fi
+}
+
 owner="${REPO%/*}"
 name="${REPO#*/}"
 
 mapfile -t eligible < <(
   gh pr list --repo "$REPO" --state open --limit 100 \
-    --json number,url,headRefName,createdAt,isDraft,isCrossRepository,autoMergeRequest \
+    --json number,url,headRefName,headRefOid,createdAt,isDraft,isCrossRepository,autoMergeRequest,title,body,labels,files \
     --jq '
       sort_by(.createdAt)
       | .[]
@@ -301,18 +336,85 @@ mapfile -t eligible < <(
     '
 )
 
-head_number=""
-filtered=()
+candidates=()
 for row in "${eligible[@]}"; do
   ref="$(jq -r '.headRefName' <<<"$row")"
   if is_excluded_ref "$ref"; then
     continue
   fi
-  filtered+=("$row")
-  if [ -z "$head_number" ]; then
-    head_number="$(jq -r '.number' <<<"$row")"
-  fi
+  candidates+=("$row")
 done
+
+head_number=""
+filtered=()
+if [ "${#candidates[@]}" -gt 0 ]; then
+  REVIEW_GATE_SCRIPT="${REVIEW_GATE_SCRIPT:-${SCRIPT_DIR}/pr_review_gate.py}"
+  if [ ! -f "$REVIEW_GATE_SCRIPT" ]; then
+    echo "Review gate script missing (${REVIEW_GATE_SCRIPT}); aborting reconcile to fail closed and preserve FIFO order." >&2
+    exit 0
+  fi
+
+  gate_input="$(printf '%s\n' "${candidates[@]}" | jq -s '.')"
+  gate_rc=0
+  gate_out="$(printf '%s' "$gate_input" | run_review_gate "$REVIEW_GATE_SCRIPT")" || gate_rc=$?
+  if [ "$gate_rc" -ne 0 ] || ! jq -e '.results | type == "array"' <<<"$gate_out" >/dev/null 2>&1; then
+    echo "Review gate evaluator failed (rc=${gate_rc}); aborting reconcile to fail closed and preserve FIFO order." >&2
+    exit 0
+  fi
+
+  if [ "$(jq -r '.abort_preserve_order // false' <<<"$gate_out")" = "true" ]; then
+    echo "$(jq -r '.abort_reason // "Review gate transient API error; aborting reconcile to preserve FIFO order."' <<<"$gate_out")" >&2
+    exit 0
+  fi
+
+  result_count="$(jq -r '.results | length' <<<"$gate_out")"
+  if [ "$result_count" -ne "${#candidates[@]}" ]; then
+    echo "Review gate result count mismatch (${result_count} != ${#candidates[@]}); aborting reconcile to preserve FIFO order." >&2
+    exit 0
+  fi
+
+  for ((i = 0; i < result_count; i++)); do
+    decision="$(jq -r ".results[$i].decision // \"\"" <<<"$gate_out")"
+    reason="$(jq -r ".results[$i].reason // \"\"" <<<"$gate_out")"
+    num="$(jq -r ".results[$i].number" <<<"$gate_out")"
+    url="$(jq -r ".results[$i].url // \"\"" <<<"$gate_out")"
+    has_auto="$(jq -r "if .results[$i].has_auto then \"yes\" else \"no\" end" <<<"$gate_out")"
+
+    if [ "$decision" = "allow" ]; then
+      filtered+=("${candidates[$i]}")
+      if [ -z "$head_number" ]; then
+        head_number="$num"
+      fi
+    elif [ "$decision" = "api_error" ]; then
+      # 瞬时 API 读取失败：严禁发/改提示评论；已挂 auto-merge 时保序退出不踢飞队首
+      echo "Review gate transient API error on PR #${num} (${reason}); skipping without comment (fail-closed)." >&2
+      if [ "$has_auto" = "yes" ]; then
+        echo "PR #${num} already has auto-merge enabled; aborting reconcile to preserve FIFO order." >&2
+        exit 0
+      fi
+    elif [ "$decision" = "block" ]; then
+      triggers_csv="$(jq -r ".results[$i].triggers | join(\", \")" <<<"$gate_out")"
+      echo "Review gate blocked PR #${num} (${reason}; triggers: ${triggers_csv}); skipping without blocking queue."
+      if [ "$has_auto" = "yes" ]; then
+        if gh pr merge "$url" --disable-auto; then
+          echo "Disabled auto-merge on #${num} (blocked by review gate: ${reason})"
+        else
+          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); continuing." >&2
+        fi
+      fi
+      notice_fp="$(jq -r ".results[$i].notice_fingerprint // \"\"" <<<"$gate_out")"
+      notice_body="$(jq -r ".results[$i].notice_body // \"\"" <<<"$gate_out")"
+      existing_id="$(jq -r ".results[$i].existing_notice_id // \"\"" <<<"$gate_out")"
+      existing_body="$(jq -r ".results[$i].existing_notice_body // \"\"" <<<"$gate_out")"
+      if [ -n "$notice_fp" ] && [ -n "$notice_body" ]; then
+        upsert_review_gate_notice "$num" "$notice_fp" "$notice_body" "$existing_id" "$existing_body"
+      fi
+    else
+      echo "Review gate returned unexpected decision '${decision}' on PR #${num}; aborting reconcile to preserve FIFO order." >&2
+      exit 0
+    fi
+  done
+fi
 
 if [ -z "$head_number" ]; then
   echo "No eligible PRs in auto-merge queue."
