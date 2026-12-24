@@ -43,6 +43,8 @@ description: >-
   时提供「强制立即中断」二次确认。操作者不得假定界面中止等于 force abort。
 - 普通 abort 应尽量跑完 teardown 解除；force abort 会跳过收尾保护并阻断后续 teardown。
   操作者选择 force 前必须接受批量「归还欠账」与后续人工放行成本。
+- AI Agent 或 Harness 不得在未取得 Owner 授权时执行 force abort、Agent 停机等进程树终止路径；
+  普通 abort 不受此限制。未经授权的终止会绕过刷机脚本的 SIGTERM 清理，可能导致半刷设备保持上电。
 - 误拆组合链或错池开跑后，操作者必须先 force/普通中止错误 PlanRun，再对受影响设备做
   return-override（证据写明 Owner 授权与原因），确认无未关闭欠账后，才允许按
   `stability-plan-launch` 重新派发。

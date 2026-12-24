@@ -3,9 +3,10 @@ name: unisoc-vbus-flash-ops
 description: >-
   展锐（Unisoc）关机态设备走 flash_firmware_unisoc_bsl_vbus 与 spd_dump_vbus 的
   VBUS 切电刷机作业 SOP（控制面/Agent 版本核查 → 1782:4d00 入口与槽位准备 →
-  单机验证 → 批量放量与失败处理 → 主机 USB 异常恢复）。触发时机：准备或执行展锐
-  VBUS 批量刷机、排查 1782:4d00 full-speed 入口/槽位映射问题、或处理刷机后 host
-  USB 枚举异常。
+  单机验证 → 批量放量与失败处理 → 断电隔离标记恢复 → 主机 USB 异常恢复）。
+  触发时机：准备或执行展锐 VBUS 批量刷机、排查 1782:4d00 full-speed 入口/槽位映射
+  问题、处理 SIGTERM 或失败后的 `usb_power_isolated` 阻断、或处理刷机后 host USB
+  枚举异常。
 ---
 
 # 展锐 BSL VBUS 切电刷机 SOP
@@ -30,8 +31,8 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
    `docs/operations/agent-version-and-hot-update.md` 完成控制面发布或目标 host 的
    hot-update，再复跑第 1 步；不得在 Agent 代码漂移时触发刷机 PlanRun。
 3. 确认脚本与包：`GET /api/v1/scripts?name=flash_firmware_unisoc_bsl_vbus`，
-   预期目标版本 `is_active=true` 且 `package_sha256` 非空；确认站点包源有
-   `spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0`。
+   预期目标版本 `1.0.1` 为 `is_active=true` 且 `package_sha256` 非空；确认站点包源有
+   `spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.1`。
 4. 确认目标固件目录同时存在 `staging_manifest.json`、`manifest.json` 与
    `images/bsl/super_trimmed.img`；缺文件时停止本流程，先按 ADR-0064 封包。
 5. 检查 host 能力：`which uhubctl`、`sudo -n /usr/local/sbin/stp-agent-priv selftest`、
@@ -45,9 +46,15 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
    `flash_firmware_unisoc_bsl`，不得切电刷写。
 8. 确认控制面后端日志无持续 `QueuePool limit` / 数据库连接池超时；存在时延迟批量放量并
    先治理连接池，避免 `critical_section_enter_denied:pre_register_failed`。
+9. 核对目标 host 是否上报 `extra.capacity.usb_power_isolated`；如果包含目标 serial，
+   按第三节的隔离标记恢复流程处理。预期：待刷目标无遗留隔离标记，或已确认本次是 VBUS 补刷。
 
 > 警告：主机拓扑或线缆换接后，槽位映射与 hub 路径会漂移。不得沿用旧槽位或在未重新
 > 核对 sysfs 串号的情况下触发 PlanRun。
+
+> 警告：AI Agent 或 Harness 不得在未取得 Owner 授权时执行 force abort、Agent 停机等
+> 会终止刷机进程树的路径；普通 abort 不受此限制。未经授权的终止会绕过信号清理，导致
+> 半刷设备保持上电且无隔离标记。
 
 ## 二、单机验证与放量
 
@@ -61,13 +68,32 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
 ## 三、常见失败与处置
 
 - `failed to open full-speed entry gadget on <port>`：`spd_dump_vbus@20261223` 已知入口
-  打开竞态（2026-12-23 批量约 4%）。确认无残留刷机进程后，对单台设备新建重试 PlanRun
-  （可以设 `vbus_off_settle_seconds=12`）；修复前的重试不得视为批量常规步骤。
+  打开竞态（2026-12-23 批量约 4%，根因与事件驱动根治方案见 #4660）。确认无残留刷机进程后，
+  对单台设备新建重试 PlanRun（可以设 `vbus_off_settle_seconds=12`）；修复前的重试不得视为
+  批量常规步骤。
 - `critical_section_enter_denied:pre_register_failed`：先查后端日志是否为
   `QueuePool limit of size 5 overflow 5`；待控制面连接池恢复后重试，不添加脚本兜底。
 - 失败 Job 留下 `flash_integrity` 欠账时，先确认 host 无残留 `spd_dump`/刷机进程，再调用
   `POST /api/v1/devices/{id}/return-override` 放行后新建补刷 PlanRun。
-- 失败隔离留下 `0000 off` 槽位时，按 `honor-flash-runbook.md §10.4` 恢复供电并核对无半刷状态。
+- 失败隔离留下 `0000 off` 槽位或 `capacity.usb_power_isolated` 标记时，按本节隔离标记恢复
+  流程处理，不得直接对半刷设备运行非 VBUS 计划。
+- 非 VBUS 计划预检/派发返回 `code=usb_power_isolated` 时，按本节隔离标记恢复流程处理。
+
+### 隔离标记恢复（`usb_power_isolated`）
+
+1. 查询 `GET /api/v1/hosts/<host_id>` 的 `extra.capacity.usb_power_isolated`，或在 host 上读取
+   `/opt/stability-test-agent/usb-power-isolated/<serial>.json`；核对 `serial`、`slot`、
+   `job_id`、`time`、`reason`、`power_off_ok`。
+2. 执行 `pgrep -af 'spd_dump_vbus|flash_firmware_unisoc_bsl_vbus'` 确认 host 无残留刷机进程；
+   有输出时停止恢复流程。预期：无输出。
+3. 优先对同一设备新建 VBUS 刷机 PlanRun，让脚本自动覆盖隔离态并在成功后清除标记；如果
+   要手动恢复供电，先核对槽位映射，再执行
+   `sudo -n /usr/local/sbin/stp-agent-priv usb-power --serial <serial> --expect-slot <hub_location>:<port> --action on`
+   （必要时使用 `--action cycle`）。预期：输出 `STP_USB_POWER_OK ... action=on`。
+4. 如果已确认设备开机且版本回读正常、确认不再重刷，可以执行
+   `rm /opt/stability-test-agent/usb-power-isolated/<serial>.json` 删除对应标记文件并等待一个
+   心跳周期，再复核 `capacity.usb_power_isolated` 已清空。预期：非 VBUS 计划预检不再返回
+   `usb_power_isolated`。
 
 ## 四、主机 USB 异常恢复
 

@@ -31,9 +31,9 @@
    或目标 host 的 hot-update，再回到第 1 步复查；不得在代码版本漂移时直接触发刷机 PlanRun。
 3. 确认脚本版本在控制面处于激活态：查询
    `GET /api/v1/scripts?name=flash_firmware_unisoc_bsl_vbus`。
-   预期：目标版本 `1.0.0` 存在、`is_active=true` 且 `package_sha256` 非空。
+   预期：目标版本 `1.0.1` 存在、`is_active=true` 且 `package_sha256` 非空。
 4. 确认站点包源 `/mnt/stp-aee/packages/` 中存在 `spd_dump_vbus@20261223` 与
-   `flash_firmware_unisoc_bsl_vbus@1.0.0` 包文件；确认目标固件版本目录同时存在
+   `flash_firmware_unisoc_bsl_vbus@1.0.1` 包文件；确认目标固件版本目录同时存在
    `manifest.json`、`staging_manifest.json` 与 `images/bsl/super_trimmed.img`。
    预期：文件齐全；缺文件时停止本流程，先按 ADR-0064 封包与按 ADR-0051 发布，不得现场改包。
 5. 检查目标 host 的 USB 能力：执行
@@ -81,11 +81,30 @@
 
 | 失败现象 | 判定与根因 | 处置 |
 |---|---|---|
-| `spd_dump_vbus exited rc=1 ... failed to open full-speed entry gadget on <port>` | `spd_dump_vbus@20261223` 在 sysfs 出现 full-speed `1782:4d00` 后单次 `libusb_open` 与约 2 秒入口窗口存在竞态（2026-12-23 批量约 4% 设备命中） | 操作者可以先确认无残留刷机进程，对单台设备新建重试 PlanRun（建议设 `vbus_off_settle_seconds=12`）；入口打开竞态修复计划见 ADR-0080 §5，修复前不得跳过单机验证直接大批量重试 |
+| `spd_dump_vbus exited rc=1 ... failed to open full-speed entry gadget on <port>` | `spd_dump_vbus@20261223` 以 500ms sysfs 轮询 + 单次 `libusb_open` 打开约 2 秒 full-speed 入口窗口，设备重枚举/描述符读取抖动即失败（2026-12-23 批量约 4% 设备命中） | 操作者可以先确认无残留刷机进程，对单台设备新建重试 PlanRun（建议设 `vbus_off_settle_seconds=12`）；根治方案（事件驱动入口 + 就绪握手）见 issue #4660 与 ADR-0080 §5，新工具版本发布前不得跳过单机验证直接大批量重试 |
 | `critical_section_enter_denied:pre_register_failed` | 控制面同步数据库连接池饱和：后端日志出现 `QueuePool limit of size 5 overflow 5 reached, timeout 2.00`，`/api/v1/agent/jobs/{id}/finishing-guard/pre-register` 失败 | 先等待控制面连接池恢复并确认后端日志无持续 `QueuePool` 超时，再新建 PlanRun 重试；根因治理归 ADR-0080 后续，不把重试作为常规兜底 |
 | 失败后留下 `flash_integrity` 归还欠账 | 失败 Job 的 `atomic_pre_register` 记录未闭合 | 操作者先确认对应 host 无残留 `spd_dump`/刷机进程，再通过 `POST /api/v1/devices/{id}/return-override` 放行，随后新建补刷 PlanRun |
-| 失败或中止后槽位为 `0000 off` | 刷机脚本对已上电失败的设备执行 `usb-power off` 隔离 | 操作者按 [`honor-flash-runbook.md` §10.4](./honor-flash-runbook.md#104-批次收尾恢复-0000-off-端口供电) 恢复供电；确认设备无半刷状态后再安排后续测试 |
+| 失败或中止后槽位为 `0000 off` / `USB_POWER_ISOLATED` | 刷机脚本对已上电失败的设备执行 `usb-power off` 隔离，并写入 host 隔离标记（含 SIGTERM 路径） | 操作者按 §4.1 核对隔离标记与残留进程，再安排 VBUS 补刷或显式恢复供电；不得对半刷设备直接运行非 VBUS 计划 |
+| 非 VBUS 计划预检/派发返回 `code=usb_power_isolated` | 目标设备所在 host 存在 VBUS 断电隔离标记，说明该槽位曾被脚本断电隔离 | 操作者按 §4.1 核对并处理；不得绕过预检或直接清理标记后继续跑非 VBUS 计划 |
 | 槽位口出现 `1782:4001`（MTP）或 `18d1:4ee8`（ADB） | 设备未关机或仍为 Android 模式，展锐 VBUS 脚本会 fail-closed 拒绝 | 操作者先人工关机或改用既有 `flash_firmware_unisoc_bsl`（`adb reboot autoloader`）分支 |
+
+### 4.1 断电隔离标记与显式恢复
+
+适用条件：`flash_firmware_unisoc_bsl_vbus@1.0.1` 在临界区刷机阶段因失败或 SIGTERM 执行 `usb-power off` 隔离，主机存在隔离标记。
+
+> 警告：AI Agent 或 Harness 不得在未取得 Owner 授权时执行 force abort、Agent 停机等会终止刷机进程树的路径；普通 abort 不受此限制。未经授权的终止会绕过信号清理，导致半刷设备保持上电且无隔离标记。
+
+按顺序执行以下步骤：
+
+1. 读取隔离标记：查询 `GET /api/v1/hosts/<host_id>` 的 `extra.capacity.usb_power_isolated`，或在 host 上读取 `/opt/stability-test-agent/usb-power-isolated/<serial>.json`。
+   预期：标记包含 `serial`、`slot`、`job_id`、`time`、`reason` 与 `power_off_ok`；`reason` 为 `signal:SIGTERM` 或 `failure:<异常类型>`。
+2. 确认 host 无残留刷机进程：`pgrep -af 'spd_dump_vbus|flash_firmware_unisoc_bsl_vbus'`。
+   预期：无输出；存在进程时停止恢复流程，先确认其归属与状态。
+3. 确认设备恢复或重刷路径：优先对同一设备新建 VBUS 刷机 PlanRun（脚本自动执行 `usb-power off` → `usb-power on` 覆盖隔离态，并在刷后核验成功时清除标记）；如果要手动恢复供电，先核对槽位映射，再执行 `sudo -n /usr/local/sbin/stp-agent-priv usb-power --serial <serial> --expect-slot <hub_location>:<port> --action on`（必要时用 `--action cycle`）。wrapper 实际参数是 `--expect-slot`，不得写成 `--require-slot`。
+   预期：命令输出 `STP_USB_POWER_OK ... action=on`；后续 VBUS 刷机成功后 `/opt/stability-test-agent/usb-power-isolated/<serial>.json` 不存在。
+4. 如果操作者已确认设备开机、版本回读正常且确认不再重刷，可以执行 `rm /opt/stability-test-agent/usb-power-isolated/<serial>.json` 删除对应标记文件，并等待下一个心跳周期，再复核 `GET /api/v1/hosts/<host_id>` 的 `capacity.usb_power_isolated` 不再包含该 serial。
+   预期：标记文件删除、心跳上报清空；随后非 VBUS 计划预检不再返回 `usb_power_isolated`。
+5. 未完成上述恢复步骤前，操作者不得对标记设备派发非 VBUS 计划，也不得直接对处于隔离态的槽位盲目上电。
 
 ## 5. 主机 USB 异常恢复（运维手册流程）
 
@@ -114,7 +133,8 @@
 
 ## 6. 现有边界与后续
 
-- 入口打开竞态、SIGTERM 断电隔离、槽位采集工具化（#4656）、控制面同步 DB 池饱和治理
-  与主机 USB 恢复平台化尚未完成；详见 [ADR-0080 §5](../adr/ADR-0080-unisoc-bsl-vbus-flash-branch.md)。
+- 入口打开竞态根治（#4660）、槽位采集工具化（#4656）、控制面同步 DB 池饱和治理
+  与主机 USB 恢复平台化尚未完成；SIGTERM 断电隔离与 host 隔离标记已在
+  `flash_firmware_unisoc_bsl_vbus@1.0.1` 实现。详见 [ADR-0080 §5](../adr/ADR-0080-unisoc-bsl-vbus-flash-branch.md)。
 - 本链路已在 P532AA（UMS9632）三个 userdebug 版本、11 台 host、170 台设备上验证；
   其它展锐机型、构建类型及 Hub 型号需先按本手册单机验证后再放量。
