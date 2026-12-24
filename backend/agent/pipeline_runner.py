@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .config import get_run_log_dir
 from .patrol_heartbeat_uploader import PatrolHeartbeatUploader
+from .patrol_recovery import HeartbeatRecovery
 from .pipeline_engine import PipelineEngine
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def execute_pipeline_run(
     local_db: Optional[Any] = None,
     is_aborted: Optional[Callable[[], bool]] = None,
     fencing_token: str = "",
-    on_job_not_running_recovery: Optional[Callable[[int], None]] = None,
+    on_job_not_running_recovery: Optional[HeartbeatRecovery] = None,
     watcher_capability: Optional[str] = None,
     patrol_cycle_checkpoint_store: Optional[Any] = None,
     on_engine_started: Optional[Callable[[PipelineEngine], None]] = None,
@@ -162,6 +163,8 @@ def execute_pipeline_run(
         # 实时查看：SocketIO → 控制面 log_writer；事后取证：SSH POST /api/v1/agent/logs。
         "artifact": None,
     }
+    if engine.patrol_fenced is True:
+        out["patrol_fenced"] = True
     # #3723 §3.2.5: forward disarm_results into the job complete payload.
     meta = getattr(result, "metadata", None)
     if isinstance(meta, dict) and isinstance(meta.get("disarm_results"), dict):
