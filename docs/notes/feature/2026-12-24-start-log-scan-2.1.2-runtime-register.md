@@ -59,8 +59,8 @@ tag `start-log-scan/v2.1.2`（`V2.1.2_20261214`）。版本内容包括：
   `STP_AGENT_DEDUP_SCAN_*` 到 `2.1.2-runtime-20261224`；重启 `stability-backend` 后 `/health`
   200 healthy，`resolve_scan_tool()` 返回新运行副本且 `supports_merge_files_list=True`。
 - Agent 下发：`batch_hot_update --direct --force` → `ok=46 fail=0 skipped=32`
-  （32 台有在途 Job，保持旧路径）；抽查 `172.21.15.43` Agent `.env` 已为
-  `STP_DEDUP_SCAN_{PYTHON,SCRIPT}` → 新运行副本路径；`172.21.15.56`（跳过）仍为 2.1.1 路径。
+  （32 台有在途 Job，保持旧路径）；抽查 `172.21.x.x` Agent `.env` 已为
+  `STP_DEDUP_SCAN_{PYTHON,SCRIPT}` → 新运行副本路径；`172.21.x.x`（跳过）仍为 2.1.1 路径。
 - 平台门禁：`check_tool_manifest.py --self-test`、`--base origin/main`、
   `check_script_packages.py` 均通过。
 
