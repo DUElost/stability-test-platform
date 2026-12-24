@@ -120,6 +120,11 @@ EXCEPTIONS: dict[str, tuple[str, str]] = {
         "#4597 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc@1.0.10 后，"
         "将 flash_unisoc.json 模板 pin 追平至 1.0.10 并移除此例外",
     ),
+    "script:flash_firmware_unisoc_bsl_vbus": (
+        "1.0.0",
+        "#4659 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl_vbus@1.0.1 后，"
+        "将 flash_unisoc_bsl_vbus.json 模板 pin 追平至 1.0.1 并移除此例外",
+    ),
 }
 
 
