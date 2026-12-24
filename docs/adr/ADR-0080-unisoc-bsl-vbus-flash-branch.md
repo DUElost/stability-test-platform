@@ -60,6 +60,11 @@
 
 ## 5. 后续与复议
 
-- 生产激活仍需按 ADR-0051 流程：发布 `spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 到站点包源 → `POST /api/v1/scripts/scan` → 按需重指/新建 Plan。
-- 现有 NFS 固件目录需先补 `staging_manifest.json` 与 `images/bsl/super_trimmed.img`（`tools/dev/stage_firmware_manifest.py`）才能被新脚本的封包缓存接受。
-- 若未来 `spd_dump` 入口协议被验证对所有展锐模式通用，再由新 ADR 裁决是否收敛回单一工具族；在此之前保持分支隔离。
+- **已完成（2026-12-23）**：`spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 已发布到站点包源并完成 `POST /api/v1/scripts/scan`；`P532AA_EVT_16.0_DailyBuild_userdebug_202612230002` / `202612220001` / `202612200001` 三个版本已用 `tools/dev/stage_firmware_manifest.py` 封包。生产控制面已切换并完成 11 台 host / 170 台设备批量刷机（含 `oobe_skip` 与 `check_device`；其中 15.93 两个端口设备在补连接后补刷），设备均回读目标 `build_display_id` 并 ONLINE。
+- **未完成与后续（截至 2026-12-24）**：
+  - `spd_dump_vbus@20261223` 的全速入口 gadget 打开竞态（批量中出现 `failed to open full-speed entry gadget`）需发布新工具版本修复；
+  - SIGTERM 即时断电隔离方案待定（需兼顾隔离后槽位保持断电对后续测试的影响与可见恢复路径）；
+  - 展锐 VBUS 槽位采集/写入工具化需求已登记 #4656；
+  - 控制面同步 DB 连接池饱和导致 `critical_section_enter_denied:pre_register_failed` 已定位到 `QueuePool`（`STP_DB_SYNC_POOL_SIZE` / `STP_DB_SYNC_MAX_OVERFLOW` 默认 5/5，`STP_DB_POOL_TIMEOUT` 默认 2s），待治理根因，暂不补脚本兜底；
+  - 主机 USB 异常恢复目前为运维手册临时流程，是否产品化为平台命令待评估；
+  - 其他展锐机型/构建类型以及“入口协议通用化后收敛单一工具族”的复议仍未进行。
