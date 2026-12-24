@@ -827,6 +827,15 @@ async def scan_task(
     logger.info("saq_scan_done plan_run=%d", plan_run_id)
 
 
+def _effective_platform_sql(column: str) -> str:
+    """SQL 表达式：空/UNKNOWN 平台归入 ``mtk``，其余取小写去空白（#4601-4）。"""
+    normalized = f"lower(trim(coalesce({column}, '')))"
+    return (
+        f"CASE WHEN {normalized} IN ('', 'unknown') "
+        f"THEN 'mtk' ELSE {normalized} END"
+    )
+
+
 async def upload_task(
     ctx: dict,
     *,
@@ -919,7 +928,10 @@ async def upload_task(
                     ]
                     if safe_held:
                         held_literals = ", ".join(f"'{p}'" for p in safe_held)
-                        hold_clause = f"AND lower(device_log_event.platform) NOT IN ({held_literals}) "
+                        hold_clause = (
+                            f"AND {_effective_platform_sql('device_log_event.platform')} "
+                            f"NOT IN ({held_literals}) "
+                        )
                 result = db.execute(
                     sa_text(
                         f"UPDATE device_log_event SET state = 'UPLOAD_PENDING', "
@@ -929,7 +941,8 @@ async def upload_task(
                         f"AND NOT EXISTS ("
                         f"SELECT 1 FROM partition_mode pm "
                         f"WHERE pm.plan_run_id = device_log_event.plan_run_id "
-                        f"AND lower(pm.platform) = lower(device_log_event.platform) "
+                        f"AND {_effective_platform_sql('pm.platform')} = "
+                        f"{_effective_platform_sql('device_log_event.platform')} "
                         f"AND pm.mode = 'DEDUP_FIRST')"
                     ),
                     {"pid": plan_run_id, **params},
