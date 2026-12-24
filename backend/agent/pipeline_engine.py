@@ -945,8 +945,15 @@ def _script_terminate_grace_seconds(script_name: str | None) -> float:
 
     ADR-0051 D4：按脚本 **名** 判定（曾按 ``nfs_path`` 子串判定——路径形态被当契约；
     包路径 ``tools_cache/flash_firmware/<ver>/`` 恰好仍含该子串只是侥幸）。
+
+    展锐 VBUS 刷机脚本（``flash_firmware_unisoc_bsl_vbus``）在 SIGTERM 路径必须先
+    终止/回收 ``spd_dump_vbus`` 子进程、执行 ``usb-power off`` 隔离并写隔离标记；
+    2s 默认宽限会被引擎 SIGKILL 打断，故与 MTK 刷机同样给 8s。
     """
-    return 8.0 if (script_name or "") == "flash_firmware" else 2.0
+    return 8.0 if (script_name or "") in (
+        "flash_firmware",
+        "flash_firmware_unisoc_bsl_vbus",
+    ) else 2.0
 
 
 def _terminate_process_tree(proc: subprocess.Popen, *, grace_seconds: float = 2.0) -> None:
@@ -1334,6 +1341,7 @@ class PipelineEngine:
         with self._process_lock:
             proc = self._active_process
             script_path = getattr(self, "_active_script_path", None)
+            script_name = getattr(self, "_active_script_name", None)
             phase = getattr(self, "_active_phase", None)
         protect = (
             gate is not None
@@ -1343,12 +1351,15 @@ class PipelineEngine:
         # Ordinary abort still skips teardown kill (ADR-0061); force kills all.
         if proc is not None and not protect and (force or phase != "teardown"):
             _terminate_process_tree(
-                proc, grace_seconds=_script_terminate_grace_seconds(script_path),
+                proc, grace_seconds=_script_terminate_grace_seconds(
+                    script_name or script_path,
+                ),
             )
 
     def _set_active_process(
         self, proc: subprocess.Popen, *, allow_after_cancel: bool = False,
         script_path: str | None = None,
+        script_name: str | None = None,
         phase: str | None = None,
     ) -> None:
         if not hasattr(self, "_process_lock"):
@@ -1363,6 +1374,7 @@ class PipelineEngine:
         with self._process_lock:
             self._active_process = proc
             self._active_script_path = script_path
+            self._active_script_name = script_name
             if phase is not None:
                 self._active_phase = phase
             should_terminate = (
@@ -1372,7 +1384,9 @@ class PipelineEngine:
             )
         if should_terminate:
             _terminate_process_tree(
-                proc, grace_seconds=_script_terminate_grace_seconds(script_path),
+                proc, grace_seconds=_script_terminate_grace_seconds(
+                    script_name or script_path,
+                ),
             )
 
     def _clear_active_process(self, proc: subprocess.Popen) -> None:
@@ -1382,6 +1396,7 @@ class PipelineEngine:
             if self._active_process is proc:
                 self._active_process = None
                 self._active_script_path = None
+                self._active_script_name = None
                 # Keep _active_phase until the step wrapper clears it — cancel()
                 # races need the phase while the process handle is still set.
 
@@ -2794,6 +2809,7 @@ class PipelineEngine:
                 proc,
                 allow_after_cancel=allow_teardown,
                 script_path=script_path,
+                script_name=name,
                 phase=ctx.phase,
             )
             try:
