@@ -16,6 +16,14 @@
    - ``LEGACY_SYNC_DB_FILES`` 中存在已迁清或已删除的陈旧条目 → 退出 1（强制同 PR 下调基线，
      直至清零退役同步引擎）；
    - 扫描文件数异常塌陷（< 50）→ 退出 2。
+3. V2 异步路由同步鉴权守卫（#4608-8 / #4624 U1，ADR-0074 D2）：
+   - 对 ``backend/api/routes/*.py`` 中非 ``LEGACY_SYNC_DB_FILES`` 的 V2 路由（文件名
+     ``*_v2.py``、或顶层 ``APIRouter(prefix="/api/v2...")``、或路由装饰器首参数路径字面量
+     以 ``"/api/v2"`` 开头），禁止通过 ``ast.ImportFrom``（含别名）、``ast.Name`` 或
+     ``ast.Attribute`` 引用同步鉴权依赖 ``get_current_user`` / ``get_current_active_user`` /
+     ``require_admin`` → 退出 1；
+   - 支持形态以外的动态前缀/路径形状引用同步鉴权依赖时 fail-closed 标
+     ``manual_classify:*`` → 退出 1（交人工分类，不静默放行）。
 
 用法::
 
@@ -57,6 +65,16 @@ _SYNC_DB_IMPORTS: frozenset[str] = frozenset(
     {"SessionLocal", "get_db", "engine", "get_sync_engine_kwargs"}
 )
 _SYNC_DB_NAMES: frozenset[str] = frozenset({"SessionLocal", "get_db"})
+
+#: V2 异步路由禁止引用的同步鉴权依赖（#4608-8 / #4624 U1，ADR-0074 D2）。
+_SYNC_AUTH_DEPENDENCIES: frozenset[str] = frozenset(
+    {"get_current_user", "get_current_active_user", "require_admin"}
+)
+_AUTH_ROUTES_MODULE = "backend.api.routes.auth"
+_ROUTES_DIR_PREFIX = "backend/api/routes/"
+_V2_ROUTE_DECORATOR_METHODS: frozenset[str] = frozenset(
+    {"get", "post", "put", "patch", "delete", "head", "options", "api_route", "websocket"}
+)
 
 #: 存量同步 DB 消费方冻结基线（2026-12-11 ADR-0074 D2 第一阶段盘点：77 个文件）。
 #: 棘轮规则：只许删、不许增；某文件迁清至 AsyncSessionLocal / get_async_db 后须同 PR 删除本表条目。
@@ -264,6 +282,145 @@ def sync_db_hits(source: str, rel: str = "<snippet>") -> list[tuple[int, str]]:
     return sorted(set(hits))
 
 
+def _is_v2_api_literal(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.startswith("/api/v2")
+    )
+
+
+def _is_str_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _iter_apirouter_calls(tree: ast.AST):
+    """顶层 ``router = APIRouter(...)`` 调用。"""
+    if not isinstance(tree, ast.Module):
+        return
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = node.value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "APIRouter"
+        ):
+            yield value
+
+
+def _is_route_decorator_call(decorator: ast.AST) -> bool:
+    return (
+        isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and decorator.func.attr in _V2_ROUTE_DECORATOR_METHODS
+    )
+
+
+def _declares_v2_router(tree: ast.AST) -> bool:
+    """顶层 ``APIRouter(prefix="/api/v2...")`` 声明。"""
+    for value in _iter_apirouter_calls(tree):
+        for kw in value.keywords:
+            if kw.arg == "prefix" and _is_v2_api_literal(kw.value):
+                return True
+    return False
+
+
+def _has_v2_route_decorator(tree: ast.AST) -> bool:
+    """路由装饰器首参数路径字面量以 ``"/api/v2"`` 开头。"""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            if not _is_route_decorator_call(decorator):
+                continue
+            if decorator.args and _is_v2_api_literal(decorator.args[0]):
+                return True
+    return False
+
+
+def _has_indeterminate_route_shape(tree: ast.AST) -> bool:
+    """存在无法静态判定是否 V2 的前缀/路径表达式（fail-closed 交人工分类）。"""
+    for value in _iter_apirouter_calls(tree):
+        for kw in value.keywords:
+            if (
+                kw.arg == "prefix"
+                and not _is_str_literal(kw.value)
+            ):
+                return True
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            if not _is_route_decorator_call(decorator):
+                continue
+            if not decorator.args or not _is_str_literal(decorator.args[0]):
+                return True
+    return False
+
+
+def _sync_auth_reference_hits(tree: ast.AST, rel: str) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if _resolve_import_from(rel, node.module, node.level) != _AUTH_ROUTES_MODULE:
+                continue
+            for alias in node.names:
+                if alias.name in _SYNC_AUTH_DEPENDENCIES:
+                    hits.append((node.lineno, f"import:{alias.name}"))
+        elif isinstance(node, ast.Name):
+            if node.id in _SYNC_AUTH_DEPENDENCIES:
+                hits.append((node.lineno, f"name:{node.id}"))
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _SYNC_AUTH_DEPENDENCIES:
+                hits.append((node.lineno, f"attr:{node.attr}"))
+    return sorted(set(hits))
+
+
+def v2_sync_auth_hits(source: str, rel: str = "<snippet>") -> list[tuple[int, str]]:
+    """纯 AST 扫描 V2 异步路由文件中的同步鉴权依赖引用，返回 ``[(lineno, kind), ...]``。
+
+    输入形态（#4624 §3.1 有限清单）：``backend/api/routes/*.py`` 且不在
+    ``LEGACY_SYNC_DB_FILES`` 中的模块，满足 ① 文件名 ``*_v2.py``、② 顶层
+    ``APIRouter(prefix="/api/v2...")``、③ 路由装饰器首参数路径字面量以 ``"/api/v2"``
+    开头 任一条件；引用形态覆盖 ``ast.ImportFrom``（含 ``as`` 别名）、``ast.Name``
+    与 ``ast.Attribute``。
+
+    支持形态以外但无法静态判定是否为 V2 的路由形状（如前缀/路径为变量表达式）且引用
+    同步鉴权依赖时，fail-closed 返回 ``manual_classify:*`` 命中，交人工分类。
+    """
+    if rel in LEGACY_SYNC_DB_FILES:
+        return []
+    if not (rel.startswith(_ROUTES_DIR_PREFIX) and rel.endswith(".py")):
+        return []
+    tree = ast.parse(source, filename=rel)
+    if Path(rel).name.endswith("_v2.py") or _declares_v2_router(tree) or _has_v2_route_decorator(tree):
+        return _sync_auth_reference_hits(tree, rel)
+    if _has_indeterminate_route_shape(tree):
+        return [
+            (lineno, f"manual_classify:{kind}")
+            for lineno, kind in _sync_auth_reference_hits(tree, rel)
+        ]
+    return []
+
+
+def scan_v2_sync_auth(root: Path = ROOT) -> dict[str, list[tuple[int, str]]]:
+    """扫描 ``backend/api/routes/*.py`` 中的 V2 同步鉴权引用。"""
+    routes_dir = root / "backend" / "api" / "routes"
+    found: dict[str, list[tuple[int, str]]] = {}
+    if not routes_dir.is_dir():
+        return found
+    for path in sorted(routes_dir.glob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if is_excluded(rel, path.name):
+            continue
+        hits = v2_sync_auth_hits(path.read_text(encoding="utf-8"), rel)
+        if hits:
+            found[rel] = hits
+    return found
+
+
 def scan_repo(root: Path = ROOT) -> tuple[int, dict[str, list[tuple[int, str]]]]:
     """扫描仓库 ``backend/``，返回 ``(扫描文件总数, {rel_path: hits})``。"""
     backend_dir = root / "backend"
@@ -388,7 +545,130 @@ eng = create_engine("postgresql+psycopg://u:p@h/db")
     assert stale == ["backend/services/migrated.py"]
     assert evaluate_ratchet({"backend/services/a.py": [(1, "name:SessionLocal")]}, baseline={"backend/services/a.py"}) == ([], [])
 
-    print("[OK] check_sync_db_ratchet self-test 通过（纯异步绿 / get_db·SessionLocal·engine·create_engine·新增·陈旧基线红）")
+    # 7) V2 异步路由同步鉴权守卫（#4624 §3.1 有限 5 红 / 4 绿清单）
+    red_cases = [
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes.auth import get_current_active_user\n",
+        ),
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes.auth import require_admin as _ra\n",
+        ),
+        (
+            "backend/api/routes/bar.py",
+            "from fastapi import APIRouter\n"
+            "from backend.api.routes.auth import get_current_user\n"
+            "router = APIRouter(prefix=\"/api/v2\")\n",
+        ),
+        (
+            "backend/api/routes/baz.py",
+            "from fastapi import APIRouter\n"
+            "from backend.api.routes.auth import get_current_active_user\n"
+            "router = APIRouter()\n"
+            "@router.post(\"/api/v2/items\")\n"
+            "async def create_item(user=Depends(get_current_active_user)):\n"
+            "    return user\n",
+        ),
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes import auth\n"
+            "def endpoint(user=auth.get_current_active_user):\n"
+            "    return user\n",
+        ),
+    ]
+    for path, snippet in red_cases:
+        assert v2_sync_auth_hits(snippet, path), f"V2 同步鉴权守卫漏检: {path} -> {snippet!r}"
+
+    # 绿 1：迁移后的 delivery_v2 / monitoring_v2 / abort_v2 使用纯异步依赖
+    migrated_async = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import (\n"
+        "    User,\n"
+        "    get_current_active_user_async,\n"
+        "    require_admin_async,\n"
+        ")\n"
+        "router = APIRouter(prefix=\"/api/v2\")\n"
+        "@router.get(\"/live\")\n"
+        "async def live(\n"
+        "    user: User = Depends(get_current_active_user_async),\n"
+        "    admin: User = Depends(require_admin_async),\n"
+        "):\n"
+        "    return user, admin\n"
+    )
+    for name in ("delivery_v2.py", "monitoring_v2.py", "abort_v2.py"):
+        assert v2_sync_auth_hits(
+            migrated_async, f"backend/api/routes/{name}"
+        ) == [], f"迁移后异步路由误报: {name}"
+
+    # 绿 2：ws_v2.py 使用 authenticate_token_async
+    ws_async = (
+        "from fastapi import APIRouter\n"
+        "from backend.services.auth_session import authenticate_token_async\n"
+        "router = APIRouter(tags=[\"realtime-v2\"])\n"
+        "@router.get(\"/api/v2/events/stream\")\n"
+        "async def stream(token: str):\n"
+        "    return await authenticate_token_async(None, token, expected_type=\"access\")\n"
+    )
+    assert v2_sync_auth_hits(ws_async, "backend/api/routes/ws_v2.py") == []
+
+    # 绿 3：存量 V1 文件 plan_run_devices_v2.py（LEGACY_SYNC_DB_FILES 且 prefix="/api/v1"）
+    assert "backend/api/routes/plan_run_devices_v2.py" in LEGACY_SYNC_DB_FILES
+    legacy_v1 = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import User, get_current_active_user\n"
+        "router = APIRouter(prefix=\"/api/v1\")\n"
+        "@router.get(\"/plan-runs/{run_id}/devices\")\n"
+        "def devices(_user: User = Depends(get_current_active_user)):\n"
+        "    return []\n"
+    )
+    assert v2_sync_auth_hits(
+        legacy_v1, "backend/api/routes/plan_run_devices_v2.py"
+    ) == [], "存量 V1 文件 plan_run_devices_v2.py 误报"
+
+    # 绿 4：artifacts_v2 / telemetry_v2 使用 verify_agent_secret
+    agent_secret_routes = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import verify_agent_secret\n"
+        "router = APIRouter(prefix=\"/api/v2\")\n"
+        "@router.post(\"/heartbeat\")\n"
+        "async def heartbeat(_: bool = Depends(verify_agent_secret)):\n"
+        "    return {}\n"
+    )
+    for name in ("artifacts_v2.py", "telemetry_v2.py"):
+        assert v2_sync_auth_hits(
+            agent_secret_routes, f"backend/api/routes/{name}"
+        ) == [], f"verify_agent_secret 路由误报: {name}"
+
+    # fail-closed：无法静态判定前缀字面量的路由引用同步鉴权 → 需人工分类（必红）
+    indeterminate_prefix = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import get_current_active_user\n"
+        "API_PREFIX = \"/api/v2\"\n"
+        "router = APIRouter(prefix=API_PREFIX)\n"
+        "@router.get(\"/items\")\n"
+        "def items(user=Depends(get_current_active_user)):\n"
+        "    return user\n"
+    )
+    manual_hits = v2_sync_auth_hits(indeterminate_prefix, "backend/api/routes/ambiguous.py")
+    assert manual_hits and all(
+        kind.startswith("manual_classify:") for _, kind in manual_hits
+    ), "动态前缀路由未 fail-closed 交人工分类"
+    # 明确的 V1 字面量前缀不属于 V2 路由 → 绿（不迁移 V1）
+    literal_v1 = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import get_current_active_user\n"
+        "router = APIRouter(prefix=\"/api/v1\")\n"
+        "@router.get(\"/items\")\n"
+        "def items(user=Depends(get_current_active_user)):\n"
+        "    return user\n"
+    )
+    assert v2_sync_auth_hits(literal_v1, "backend/api/routes/legacy_v1.py") == []
+
+    print(
+        "[OK] check_sync_db_ratchet self-test 通过（纯异步绿 / get_db·SessionLocal·engine·"
+        "create_engine·新增·陈旧基线红 / V2 同步鉴权 5 红 4 绿 + 动态前缀 fail-closed）"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -413,7 +693,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     new_regressions, stale_entries = evaluate_ratchet(found, LEGACY_SYNC_DB_FILES)
-    if new_regressions or stale_entries:
+    v2_auth_hits = scan_v2_sync_auth(ROOT)
+    if new_regressions or stale_entries or v2_auth_hits:
         if new_regressions:
             print("[FAIL] 检测到新增同步 DB 消费方（违反 ADR-0074 D2，必须改用 AsyncSessionLocal / get_async_db）：", file=sys.stderr)
             for rel in new_regressions:
@@ -423,11 +704,21 @@ def main(argv: list[str] | None = None) -> int:
             print("[FAIL] LEGACY_SYNC_DB_FILES 存在已迁清/已删除的陈旧条目，请同 PR 从基线移除（棘轮只降不升）：", file=sys.stderr)
             for rel in stale_entries:
                 print(f"  - {rel}", file=sys.stderr)
+        if v2_auth_hits:
+            print(
+                "[FAIL] V2 异步路由（或无法静态判定前缀、需人工分类的路由）引用了同步鉴权依赖"
+                "（违反 ADR-0074 D2，必须改用 get_current_user_async / "
+                "get_current_active_user_async / require_admin_async）：",
+                file=sys.stderr,
+            )
+            for rel, hits in sorted(v2_auth_hits.items()):
+                sample = ", ".join(f"L{ln}:{kind}" for ln, kind in hits[:5])
+                print(f"  + {rel} ({sample})", file=sys.stderr)
         return 1
 
     print(
         f"[OK] sync-db-ratchet 通过：存量同步 DB 消费方 {len(found)} / 基线 {len(LEGACY_SYNC_DB_FILES)} 个文件"
-        f"（共扫描 {scanned} 个控制面生产文件，零新增回流）"
+        f"（共扫描 {scanned} 个控制面生产文件，零新增回流；V2 同步鉴权引用 0）"
     )
     return 0
 

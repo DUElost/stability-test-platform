@@ -1025,3 +1025,287 @@ func TestR2TransientRetryAndCreateNewResumeAndN4Flock(t *testing.T) {
 		}
 	})
 }
+
+func TestRunAEEExtractToolRC255AndFourFoldOutputVerification(t *testing.T) {
+	writeTool := func(name, body string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	makeEntryWithDbg := func() string {
+		d := filepath.Join(t.TempDir(), "db.00.JE")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "db.00.JE.dbg"), []byte("fake-dbg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	// 1. MTK vendor aee_extract exits 255 AFTER producing a valid non-empty *.DEC/__exp_main.txt -> MUST SUCCEED (#4199 B11-U5).
+	t.Run("RC255WithValidOutputSucceeds", func(t *testing.T) {
+		tool := writeTool("aee_rc255_ok", `
+mkdir -p "$1.DEC"
+printf "Exception Class: Java (JE)\nProcess: com.myos.camera\n" > "$1.DEC/__exp_main.txt"
+exit 255
+`)
+		entry := makeEntryWithDbg()
+		dec, expMain, extracted, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if err != nil {
+			t.Fatalf("expected rc=255 with valid .DEC/__exp_main.txt to succeed, got: %v", err)
+		}
+		if !extracted || dec != "db.00.JE.dbg.DEC" || !strings.HasSuffix(expMain, "__exp_main.txt") {
+			t.Fatalf("unexpected extraction result: dec=%q expMain=%q extracted=%v", dec, expMain, extracted)
+		}
+	})
+
+	// 2. rc=255 with NO .DEC or blank __exp_main.txt -> MUST FAIL CLOSED with ErrDecMissing (R1: preserve sentinel!).
+	t.Run("RC255WithoutOutputFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc255_fail", `exit 255`)
+		entry := makeEntryWithDbg()
+		_, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on rc=255 without .DEC output, got: %v", err)
+		}
+		if got := classifyErrorCode(err); got != "delivery_dec_missing" {
+			t.Fatalf("expected classifyErrorCode=delivery_dec_missing, got %q", got)
+		}
+	})
+
+	// 2b. R1: rc=255 + blank __exp_main.txt -> MUST preserve ErrDecMissing sentinel and classify as delivery_dec_missing.
+	t.Run("RC255BlankExpMainPreservesErrDecMissing", func(t *testing.T) {
+		tool := writeTool("aee_rc255_blank", `
+mkdir -p "$1.DEC"
+printf "   \n\t\n" > "$1.DEC/__exp_main.txt"
+exit 255
+`)
+		entry := makeEntryWithDbg()
+		_, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on rc=255 blank __exp_main.txt, got: %v", err)
+		}
+		if got := classifyErrorCode(err); got != "delivery_dec_missing" {
+			t.Fatalf("expected classifyErrorCode=delivery_dec_missing, got %q", got)
+		}
+	})
+
+	// 2c. R1: rc=255 + symlink inside .DEC -> MUST preserve ErrSymlinkRejected sentinel and classify as delivery_symlink_rejected.
+	t.Run("RC255SymlinkInsideDecPreservesErrSymlinkRejected", func(t *testing.T) {
+		tool := writeTool("aee_rc255_symlink", `
+mkdir -p "$1.DEC"
+printf "Exception Class: Java\n" > "$1.DEC/__exp_main.txt"
+ln -s /etc/passwd "$1.DEC/evil_link"
+exit 255
+`)
+		entry := makeEntryWithDbg()
+		_, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on rc=255 symlink inside .DEC, got: %v", err)
+		}
+		if got := classifyErrorCode(err); got != "delivery_symlink_rejected" {
+			t.Fatalf("expected classifyErrorCode=delivery_symlink_rejected, got %q", got)
+		}
+	})
+
+	// 3. rc=0 with blank __exp_main.txt -> MUST FAIL CLOSED.
+	t.Run("RC0BlankExpMainFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_blank", `
+mkdir -p "$1.DEC"
+printf "   \n\t\n" > "$1.DEC/__exp_main.txt"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on blank __exp_main.txt, got: %v", err)
+		}
+	})
+
+	// 4. rc=0 with invalid UTF-8 __exp_main.txt -> MUST FAIL CLOSED.
+	t.Run("RC0InvalidUTF8ExpMainFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_badutf8", `
+mkdir -p "$1.DEC"
+printf '\377\376\000' > "$1.DEC/__exp_main.txt"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on non-UTF8 __exp_main.txt, got: %v", err)
+		}
+	})
+
+	// 5. rc=0 with symlink inside .DEC tree -> MUST FAIL CLOSED with ErrSymlinkRejected.
+	t.Run("RC0SymlinkInsideDecFailsClosed", func(t *testing.T) {
+		tool := writeTool("aee_rc0_symlink", `
+mkdir -p "$1.DEC"
+printf "ok\n" > "$1.DEC/__exp_main.txt"
+ln -s /etc/passwd "$1.DEC/evil_link"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		if _, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on symlink inside .DEC, got: %v", err)
+		}
+	})
+
+	// 6. R2 (#4199 v1.3 B11-U6): chmod 000 nested dir inside .DEC fails closed with ErrDecMissing
+	// AND leaves ZERO orphaned /tmp/stp-aee-extract-* directories behind.
+	t.Run("R2_Chmod000NestedDirWrapsErrDecMissingAndCleansWorkDir", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 000 EACCES check requires non-root euid")
+		}
+		customTmp := t.TempDir()
+		t.Setenv("TMPDIR", customTmp)
+		tool := writeTool("aee_chmod000", `
+mkdir -p "$1.DEC/locked_sub/inner"
+printf "Exception Class: Java\n" > "$1.DEC/__exp_main.txt"
+printf "nested\n" > "$1.DEC/locked_sub/inner/file.txt"
+chmod 000 "$1.DEC/locked_sub/inner"
+chmod 000 "$1.DEC/locked_sub"
+exit 0
+`)
+		entry := makeEntryWithDbg()
+		_, _, _, err := EnsureMTKDecExtracted(context.Background(), entry, tool, filepath.Join(t.TempDir(), "locks"), nil)
+		if !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on chmod 000 nested dir, got: %v", err)
+		}
+		if got := classifyErrorCode(err); got != "delivery_dec_missing" {
+			t.Fatalf("expected classifyErrorCode=delivery_dec_missing, got %q", got)
+		}
+		leftovers, rerr := os.ReadDir(customTmp)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("expected zero leftover stp-aee-extract-* temp dirs after chmod 000 failure, found %d", len(leftovers))
+		}
+	})
+
+	// 7. R2 + N3: Direct unit coverage of resolveValidAEEExtractDecDir (preferred/fallback/WalkDir/EACCES).
+	t.Run("DirectResolveValidAEEExtractDecDirBranches", func(t *testing.T) {
+		// 7a. Direct WalkDir symlink rejection (independent of copyTreeNoSymlinks).
+		w1 := t.TempDir()
+		d1 := filepath.Join(w1, "db.00.JE.dbg.DEC")
+		if err := os.MkdirAll(d1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d1, "__exp_main.txt"), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/etc/passwd", filepath.Join(d1, "sneaky_link")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveValidAEEExtractDecDir(w1, "db.00.JE.dbg"); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected direct ErrSymlinkRejected from resolveValidAEEExtractDecDir, got: %v", err)
+		}
+
+		// 7b. Preferred .DEC is a symlink -> ErrSymlinkRejected.
+		w2 := t.TempDir()
+		realDir := filepath.Join(t.TempDir(), "outside")
+		_ = os.MkdirAll(realDir, 0o755)
+		_ = os.Symlink(realDir, filepath.Join(w2, "db.00.JE.dbg.DEC"))
+		if _, err := resolveValidAEEExtractDecDir(w2, "db.00.JE.dbg"); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on symlinked preferred .DEC, got: %v", err)
+		}
+
+		// 7c. Preferred .DEC is a regular file -> ErrDecMissing.
+		w3 := t.TempDir()
+		_ = os.WriteFile(filepath.Join(w3, "db.00.JE.dbg.DEC"), []byte("not-a-dir"), 0o644)
+		if _, err := resolveValidAEEExtractDecDir(w3, "db.00.JE.dbg"); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on non-dir preferred .DEC, got: %v", err)
+		}
+
+		// 7d. Fallback to single unique alt.DEC when preferred is absent -> succeeds.
+		w4 := t.TempDir()
+		altDec := filepath.Join(w4, "alt.DEC")
+		_ = os.MkdirAll(altDec, 0o755)
+		_ = os.WriteFile(filepath.Join(altDec, "__exp_main.txt"), []byte("fallback ok\n"), 0o644)
+		if got, err := resolveValidAEEExtractDecDir(w4, "db.00.JE.dbg"); err != nil || got != altDec {
+			t.Fatalf("expected fallback unique alt.DEC to succeed, got=%q err=%v", got, err)
+		}
+
+		// 7e. Fallback with two *.DEC dirs -> ambiguous -> ErrDecMissing.
+		_ = os.MkdirAll(filepath.Join(w4, "alt2.DEC"), 0o755)
+		if _, err := resolveValidAEEExtractDecDir(w4, "db.00.JE.dbg"); !errors.Is(err, ErrDecMissing) {
+			t.Fatalf("expected ErrDecMissing on ambiguous 2 *.DEC dirs, got: %v", err)
+		}
+
+		// 7f. Fallback with *.DEC symlink -> ErrSymlinkRejected.
+		w5 := t.TempDir()
+		_ = os.Symlink(realDir, filepath.Join(w5, "alt.DEC"))
+		if _, err := resolveValidAEEExtractDecDir(w5, "db.00.JE.dbg"); !errors.Is(err, ErrSymlinkRejected) {
+			t.Fatalf("expected ErrSymlinkRejected on symlinked fallback *.DEC, got: %v", err)
+		}
+
+		// 7g. Non-ENOENT on Lstat(preferred) (chmod 000 workDir) -> ErrDecMissing without falling through.
+		if os.Geteuid() != 0 {
+			w6 := filepath.Join(t.TempDir(), "unsearchable")
+			_ = os.MkdirAll(filepath.Join(w6, "alt.DEC"), 0o755)
+			_ = os.Chmod(w6, 0o000)
+			defer func() { _ = safeRemoveAllNoFollow(w6) }()
+			if _, err := resolveValidAEEExtractDecDir(w6, "db.00.JE.dbg"); !errors.Is(err, ErrDecMissing) {
+				t.Fatalf("expected ErrDecMissing on EACCES Lstat(preferred), got: %v", err)
+			}
+		}
+	})
+
+	// 8. R2: safeRemoveAllNoFollow removes chmod 000 trees while NEVER touching symlink targets outside root.
+	t.Run("SafeRemoveAllNoFollowDoesNotFollowSymlinks", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outside, []byte("keep-me"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "rm_root")
+		sub := filepath.Join(target, "locked")
+		_ = os.MkdirAll(sub, 0o755)
+		_ = os.Symlink(outside, filepath.Join(sub, "link_out"))
+		_ = os.Chmod(sub, 0o000)
+		if err := safeRemoveAllNoFollow(target); err != nil {
+			t.Fatalf("safeRemoveAllNoFollow failed: %v", err)
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected target removed, lstat err=%v", err)
+		}
+		fi, err := os.Lstat(outside)
+		if err != nil {
+			t.Fatalf("outside file disappeared: %v", err)
+		}
+		if fi.Mode().Perm() != 0o400 {
+			t.Fatalf("outside symlink target mode was mutated: got %o want 400", fi.Mode().Perm())
+		}
+	})
+
+	// 9. N1: Streaming UTF-8 validation supports > 16 MiB __exp_main.txt including multi-byte runes across 64 KiB boundary.
+	t.Run("N1_StreamingUTF8AcceptsOver16MiBExpMain", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "__exp_main.txt")
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Place a 3-byte Chinese UTF-8 rune spanning the exact 65536-byte chunk boundary.
+		chunk := bytes.Repeat([]byte("a"), 65535)
+		if _, err := f.Write(chunk); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("中")); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		pad := bytes.Repeat([]byte("b"), 1024*1024)
+		for i := 0; i < 16; i++ {
+			if _, err := f.Write(pad); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyValidUTF8NonBlankFileNoFollow(p); err != nil {
+			t.Fatalf("expected >16MiB valid UTF-8 __exp_main.txt to pass streaming verification, got: %v", err)
+		}
+	})
+}

@@ -22,6 +22,11 @@ from backend.core.artifact_paths import (
     ArtifactPathError,
     resolve_device_event_remote_path,
 )
+from backend.core.dedup_platform import (
+    DEDUP_PLATFORM_MTK,
+    DEDUP_PLATFORM_UNISOC,
+    dedup_platform_for_device_platform,
+)
 from backend.core.settings.scheduler import get_scheduler_settings
 from backend.models.device_log_event import DeviceLogEvent
 from backend.models.enums import EventState
@@ -169,6 +174,9 @@ def _validated_remote_path(
         ) from exc
 
 
+_MTK_EVENT_TYPES = frozenset({"AEE", "DB", "JE", "NE", "ANR", "KE", "SWT"})
+
+
 async def _should_suppress_auto_upload(
     db: AsyncSession,
     *,
@@ -176,18 +184,23 @@ async def _should_suppress_auto_upload(
     platform: str,
     plan_run_id: Optional[int],
 ) -> bool:
-    """ADR-0062 阶段 C / D8.2：展锐 DEDUP_FIRST 或获批候选分区禁止入库直提 UPLOAD_PENDING。"""
-    norm_type = str(event_type or "").strip().upper()
-    norm_platform = str(platform or "").strip().lower()
-    if norm_type != "UNIVIEW" and norm_platform != "unisoc":
-        return False
+    """ADR-0062 D8.2：MTK 与 UNISOC 的 DEDUP_FIRST 或获批候选分区对称禁止入库进入 UPLOAD_PENDING。"""
     if plan_run_id is None:
         return False
+    scope = dedup_platform_for_device_platform(platform)
+    if scope is None:
+        norm_type = str(event_type or "").strip().upper()
+        if norm_type == "UNIVIEW":
+            scope = DEDUP_PLATFORM_UNISOC
+        elif norm_type in _MTK_EVENT_TYPES:
+            scope = DEDUP_PLATFORM_MTK
+        else:
+            return False
     recorded = (
         await db.execute(
             select(PartitionMode.mode).where(
                 PartitionMode.plan_run_id == int(plan_run_id),
-                func.lower(PartitionMode.platform) == "unisoc",
+                func.lower(PartitionMode.platform) == scope,
             )
         )
     ).scalar_one_or_none()
@@ -195,9 +208,9 @@ async def _should_suppress_auto_upload(
         return str(recorded) == "DEDUP_FIRST"
     conf = get_scheduler_settings()
     return bool(
-        conf.stp_dedup_first_unisoc_enabled
+        conf.is_dedup_first_enabled(scope)
         and conf.stp_scan_round_shadow_enabled
-        and conf.is_dedup_first_run_approved(int(plan_run_id), platform="unisoc")
+        and conf.is_dedup_first_run_approved(int(plan_run_id), platform=scope)
     )
 
 

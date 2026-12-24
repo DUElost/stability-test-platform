@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import xlwt
 
-from backend.agent.scan_runner import ScanRunner
+from backend.agent.scan_runner import ScanRunner, _ScanJob
 
 
 def _write_empty_report(path):
@@ -632,3 +632,55 @@ class TestReclaimScanStaging:
         )
         import os
         assert os.stat(event).st_nlink == 1
+
+
+class TestDualPlatformScanIsolation:
+    """第一性原理隔离：fact_round 严禁跨平台穿透，入队合并键必须包含 platform。"""
+
+    def test_fact_round_mtk_never_invokes_unisoc_runner_or_adb_probe(self):
+        mtk_runner = MagicMock()
+        mtk_runner.is_configured.return_value = True
+        unisoc_runner = MagicMock()
+        unisoc_runner.is_offline_s4_configured.return_value = True
+        unisoc_runner.is_configured.return_value = True
+
+        for plat in ("mtk", None):
+            mtk_runner.reset_mock()
+            unisoc_runner.reset_mock()
+            job = _ScanJob(
+                plan_run_id=2350,
+                host_id="host-1",
+                is_final=False,
+                device_serials=("SN_MTK_1", "SN_MTK_2"),
+                run_date_stamps=("1219",),
+                fact_round_id=77,
+                spill_inputs=(),
+                platform=plat,
+            )
+            with patch.object(ScanRunner, "instance", return_value=mtk_runner), \
+                 patch("backend.agent.unisoc_scan_runner.UnisocScanRunner.instance", return_value=unisoc_runner), \
+                 patch("backend.agent.scan_runner.detect_device_platform") as mock_detect:
+                ScanRunner._execute_job(job)
+
+            mtk_runner.run_scan_and_upload.assert_called_once()
+            unisoc_runner.run_scan_and_upload.assert_not_called()
+            mock_detect.assert_not_called()
+
+    def test_enqueue_scan_now_coalesce_key_includes_platform(self):
+        with ScanRunner._queue_lock:
+            ScanRunner._pending.clear()
+        with patch.object(ScanRunner, "_ensure_worker"):
+            ScanRunner.enqueue_scan_now(
+                42, "host-1", is_final=False, device_serials=["SN_M"], platform="mtk",
+            )
+            ScanRunner.enqueue_scan_now(
+                42, "host-1", is_final=False, device_serials=["SN_U"], platform="unisoc",
+            )
+            assert ScanRunner.pending_count() == 2
+            # 同 (plan_run_id, fact_round_id, platform) 才合并覆盖
+            ScanRunner.enqueue_scan_now(
+                42, "host-1", is_final=True, device_serials=["SN_M"], platform="mtk",
+            )
+            assert ScanRunner.pending_count() == 2
+            with ScanRunner._queue_lock:
+                ScanRunner._pending.clear()

@@ -2104,6 +2104,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hosts/hot-update-precheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Precheck Host Hot Update Batch
+         * @description 安全批量热更新预检（只读）：单请求判定多台主机的可热更新与跳过原因，消除前端 2N 扇出。
+         */
+        post: operations["precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/hosts/selection-preview": {
         parameters: {
             query?: never;
@@ -5444,6 +5464,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/delivery/exports/{export_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Cancel Delivery Export
+         * @description 取消僵死导出任务释放局部唯一索引锁（保持冻结包 PENDING_EXPORT 可立即重发）。
+         */
+        post: operations["post_cancel_delivery_export_api_v2_delivery_exports__export_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/delivery/exports/{export_id}/claim": {
         parameters: {
             query?: never;
@@ -5624,6 +5664,106 @@ export interface paths {
          * @description V2 代理兼容备选 SSE 增量事件流（与 ``/ws/v2/dashboard`` 共用 EventHub 与鉴权）。
          */
         get: operations["v2_events_sse_stream_api_v2_events_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/fleet/live-telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 Fleet Live Telemetry
+         * @description 有界读取机队实时 KV 遥测（强制显式过滤且单次 ≤ 200 选择器）。
+         */
+        get: operations["get_v2_fleet_live_telemetry_api_v2_fleet_live_telemetry_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/plan-runs/{plan_run_id}/abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Abort Plan Run V2
+         * @description 分级 force 中止 V2 PlanRun：PENDING 双子态分流 + 提交后 AbortCommand 发布。
+         */
+        post: operations["post_abort_plan_run_v2_api_v2_plan_runs__plan_run_id__abort_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/plan-runs/{plan_run_id}/live-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 Plan Run Live State
+         * @description 聚合 KV job_progress + v2_job_stream_state 的六阶段进度、LaunchReceipt 与盲态。
+         */
+        get: operations["get_v2_plan_run_live_state_api_v2_plan_runs__plan_run_id__live_state_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/plan-runs/{plan_run_id}/log-monitor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 Plan Run Log Monitor
+         * @description 聚合主机盲态告警、实时去重 Count/DeviceCount、风险分级与代表证据直传状态。
+         */
+        get: operations["get_v2_plan_run_log_monitor_api_v2_plan_runs__plan_run_id__log_monitor_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/system/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 System Health
+         * @description 聚合 V2 全消费器健康与导出计数；非 admin 服务端剔除 URL/endpoint/原始错误。
+         */
+        get: operations["get_v2_system_health_api_v2_system_health_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6656,6 +6796,11 @@ export interface components {
             data?: components["schemas"]["ExportResultOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[FleetLiveTelemetryOut] */
+        ApiResponse_FleetLiveTelemetryOut_: {
+            data?: components["schemas"]["FleetLiveTelemetryOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[HandoffBundleOut] */
         ApiResponse_HandoffBundleOut_: {
             data?: components["schemas"]["HandoffBundleOut"] | null;
@@ -6684,6 +6829,11 @@ export interface components {
         /** ApiResponse[HostFacetsOut] */
         ApiResponse_HostFacetsOut_: {
             data?: components["schemas"]["HostFacetsOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[HostHotUpdatePrecheckOut] */
+        ApiResponse_HostHotUpdatePrecheckOut_: {
+            data?: components["schemas"]["HostHotUpdatePrecheckOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[HostPresenceOut] */
@@ -6977,9 +7127,19 @@ export interface components {
             data?: components["schemas"]["PlanRunListPageOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[PlanRunLiveStateOut] */
+        ApiResponse_PlanRunLiveStateOut_: {
+            data?: components["schemas"]["PlanRunLiveStateOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[PlanRunLogEventsOut] */
         ApiResponse_PlanRunLogEventsOut_: {
             data?: components["schemas"]["PlanRunLogEventsOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[PlanRunLogMonitorOut] */
+        ApiResponse_PlanRunLogMonitorOut_: {
+            data?: components["schemas"]["PlanRunLogMonitorOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[PlanRunSummaryOut] */
@@ -7112,6 +7272,11 @@ export interface components {
             data?: components["schemas"]["UsbnetGrantRenewOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
+        /** ApiResponse[V2AbortPlanRunOut] */
+        ApiResponse_V2AbortPlanRunOut_: {
+            data?: components["schemas"]["V2AbortPlanRunOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
         /** ApiResponse[V2HeartbeatOut] */
         ApiResponse_V2HeartbeatOut_: {
             data?: components["schemas"]["V2HeartbeatOut"] | null;
@@ -7120,6 +7285,11 @@ export interface components {
         /** ApiResponse[V2InfraHealthOut] */
         ApiResponse_V2InfraHealthOut_: {
             data?: components["schemas"]["V2InfraHealthOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[V2SystemHealthOut] */
+        ApiResponse_V2SystemHealthOut_: {
+            data?: components["schemas"]["V2SystemHealthOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[ValidateOut] */
@@ -7702,6 +7872,30 @@ export interface components {
             /** Source */
             source?: string | null;
         };
+        /** CollectorHealthOut */
+        CollectorHealthOut: {
+            /**
+             * Alert Active
+             * @default false
+             */
+            alert_active: boolean;
+            /** Baseline Frozen At */
+            baseline_frozen_at?: string | null;
+            /**
+             * Blind
+             * @default false
+             */
+            blind: boolean;
+            /** Detail */
+            detail?: string | null;
+            /** Last Poll Ok At */
+            last_poll_ok_at?: string | null;
+            /**
+             * Status
+             * @default UNSPECIFIED
+             */
+            status: string;
+        };
         /**
          * CompatRerunOut
          * @description ``GET /plan-runs/{id}/dedup/compat-reruns`` 单条兼容补跑登记。
@@ -7889,7 +8083,7 @@ export interface components {
         };
         /**
          * ControlPlanePanel
-         * @description Health page left column: the control plane machine (8.202).
+         * @description Health page left column: the control plane machine (15.200).
          */
         ControlPlanePanel: {
             client_mount: components["schemas"]["ClientMount"];
@@ -8193,6 +8387,29 @@ export interface components {
              */
             scan_failed: boolean;
         };
+        /** DeliveryExportMonitorCountsOut */
+        DeliveryExportMonitorCountsOut: {
+            /**
+             * In Flight
+             * @default 0
+             */
+            in_flight: number;
+            /**
+             * Pending
+             * @default 0
+             */
+            pending: number;
+            /**
+             * Running
+             * @default 0
+             */
+            running: number;
+            /**
+             * Stale
+             * @default 0
+             */
+            stale: number;
+        };
         /** DeliveryV2ArtifactMetaOut */
         DeliveryV2ArtifactMetaOut: {
             /** Filename */
@@ -8227,6 +8444,17 @@ export interface components {
             runs_terminal: number;
             /** Runs Total */
             runs_total: number;
+        };
+        /** DeliveryV2ExportCancelIn */
+        DeliveryV2ExportCancelIn: {
+            /**
+             * Force
+             * @description 仅 admin 可用：显式强撤尚未过期的 RUNNING 导出任务
+             * @default false
+             */
+            force: boolean;
+            /** Reason */
+            reason?: string | null;
         };
         /** DeliveryV2ExportClaimIn */
         DeliveryV2ExportClaimIn: {
@@ -8640,6 +8868,11 @@ export interface components {
             /** Delivery State */
             delivery_state: string;
             execution: components["schemas"]["DeliveryV2ExecutionOut"];
+            /**
+             * Execution Engine
+             * @default v1
+             */
+            execution_engine: string;
             /** Execution State */
             execution_state: string;
             /** Gaps */
@@ -9973,6 +10206,39 @@ export interface components {
             /** Used Pct */
             used_pct: number;
         };
+        /**
+         * FleetLiveTelemetryOut
+         * @description ``GET /api/v2/fleet/live-telemetry`` 有界 KV 实时遥测响应（降级恒 HTTP 200）。
+         */
+        FleetLiveTelemetryOut: {
+            /**
+             * Degraded
+             * @default false
+             */
+            degraded: boolean;
+            /** Degraded Code */
+            degraded_code?: string | null;
+            /** Devices */
+            devices?: components["schemas"]["DevicePresenceView"][];
+            /** Generated At */
+            generated_at?: string | null;
+            /** Hosts */
+            hosts?: components["schemas"]["HostPresenceOut"][];
+            /**
+             * Kv Available
+             * @default false
+             */
+            kv_available: boolean;
+            /** Missing Host Ids */
+            missing_host_ids?: string[];
+            /** Missing Serials */
+            missing_serials?: string[];
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+        };
         /** GuardHeartbeatIn */
         GuardHeartbeatIn: {
             /** Client Time */
@@ -10932,6 +11198,59 @@ export interface components {
             items: components["schemas"]["HostFailureRateItem"][];
         };
         /**
+         * HostHotUpdatePrecheckEligibleItem
+         * @description 可进入安全批量热更新队列的主机条目。
+         */
+        HostHotUpdatePrecheckEligibleItem: {
+            /** Host Id */
+            host_id: string;
+            /** Label */
+            label: string;
+        };
+        /**
+         * HostHotUpdatePrecheckIn
+         * @description ``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检请求体。
+         */
+        HostHotUpdatePrecheckIn: {
+            /** Host Ids */
+            host_ids: string[];
+        };
+        /**
+         * HostHotUpdatePrecheckOut
+         * @description ``POST /api/v1/hosts/hot-update-precheck`` 批量热更新预检响应体。
+         */
+        HostHotUpdatePrecheckOut: {
+            /** Eligible */
+            eligible?: components["schemas"]["HostHotUpdatePrecheckEligibleItem"][];
+            /** Skipped */
+            skipped?: components["schemas"]["HostHotUpdatePrecheckSkippedItem"][];
+        };
+        /**
+         * HostHotUpdatePrecheckSkippedItem
+         * @description 被安全批量热更新预检跳过的主机条目。
+         */
+        HostHotUpdatePrecheckSkippedItem: {
+            /**
+             * Active Job Count
+             * @default 0
+             */
+            active_job_count: number;
+            /** Host Id */
+            host_id: string;
+            /** Label */
+            label: string;
+            /**
+             * Manual Session Count
+             * @default 0
+             */
+            manual_session_count: number;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "retired" | "offline" | "not_installed" | "active_jobs" | "manual_network_session" | "precheck_failed";
+        };
+        /**
          * HostInstallIn
          * @description POST /hosts/{id}/install 请求体：无字段时与旧的无请求体调用等价。
          */
@@ -11611,6 +11930,47 @@ export interface components {
              */
             step_traces: components["schemas"]["StepTraceOut"][];
         };
+        /** JobLiveStateOut */
+        JobLiveStateOut: {
+            collector_health?: components["schemas"]["CollectorHealthOut"];
+            current_stage?: components["schemas"]["StageProgressOut"] | null;
+            /**
+             * Device Serial
+             * @default
+             */
+            device_serial: string;
+            /** Effective Timing Start */
+            effective_timing_start?: string | null;
+            /**
+             * Execution Epoch
+             * @default 0
+             */
+            execution_epoch: number;
+            /**
+             * Host Id
+             * @default
+             */
+            host_id: string;
+            /** Job Id */
+            job_id: number;
+            launch_receipt?: components["schemas"]["LaunchReceiptOut"];
+            /**
+             * Lease Fencing Token
+             * @default 0
+             */
+            lease_fencing_token: number;
+            /** Six Stage Progress */
+            six_stage_progress?: components["schemas"]["StageProgressOut"][];
+            /**
+             * Status
+             * @default
+             */
+            status: string;
+            /** Stream State */
+            stream_state?: {
+                [key: string]: unknown;
+            };
+        };
         /** JobManualActionIn */
         JobManualActionIn: {
             /** Reason */
@@ -11689,6 +12049,29 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** LaunchReceiptOut */
+        LaunchReceiptOut: {
+            /** Active Pid */
+            active_pid?: number | null;
+            /** Launched At */
+            launched_at?: string | null;
+            /**
+             * Present
+             * @default false
+             */
+            present: boolean;
+            /** Probe Evidence */
+            probe_evidence?: string | null;
+            /** Segment Id */
+            segment_id?: string | null;
+            /** Specialty Key */
+            specialty_key?: string | null;
+            /**
+             * Verified
+             * @default false
+             */
+            verified: boolean;
+        };
         /** LogArtifactOut */
         LogArtifactOut: {
             /** Artifact Type */
@@ -11705,6 +12088,156 @@ export interface components {
             size_bytes?: unknown;
             /** Storage Uri */
             storage_uri: unknown;
+        };
+        /** LogMonitorHostAlertOut */
+        LogMonitorHostAlertOut: {
+            /**
+             * Alert Active
+             * @default false
+             */
+            alert_active: boolean;
+            /**
+             * Blind
+             * @default false
+             */
+            blind: boolean;
+            /** Collector Health Detail */
+            collector_health_detail?: string | null;
+            /**
+             * Collector Health Status
+             * @default
+             */
+            collector_health_status: string;
+            /** Host Id */
+            host_id: string;
+            /** Job Ids */
+            job_ids?: number[];
+            /**
+             * Jobs Total
+             * @default 0
+             */
+            jobs_total: number;
+            /**
+             * Jobs With State
+             * @default 0
+             */
+            jobs_with_state: number;
+            /** Reasons */
+            reasons?: string[];
+            /**
+             * State
+             * @default NO_STATE
+             */
+            state: string;
+        };
+        /** LogMonitorIssueGroupOut */
+        LogMonitorIssueGroupOut: {
+            /**
+             * Build Version
+             * @default
+             */
+            build_version: string;
+            /**
+             * Build Version Missing
+             * @default false
+             */
+            build_version_missing: boolean;
+            /**
+             * Count
+             * @default 0
+             */
+            count: number;
+            /**
+             * Device Count
+             * @default 0
+             */
+            device_count: number;
+            /** Device Ids */
+            device_ids?: string[];
+            /**
+             * Event Subtype
+             * @default
+             */
+            event_subtype: string;
+            /** Host Ids */
+            host_ids?: string[];
+            /**
+             * Issue Signature
+             * @default
+             */
+            issue_signature: string;
+            /** Issue Signature Id */
+            issue_signature_id: number;
+            /** Occurred First At */
+            occurred_first_at?: string | null;
+            /** Occurred Last At */
+            occurred_last_at?: string | null;
+            /** Platform */
+            platform: string;
+            /**
+             * Process Name
+             * @default
+             */
+            process_name: string;
+            /** Representative */
+            representative?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Risk Level
+             * @default UNKNOWN
+             */
+            risk_level: string;
+        };
+        /** LogMonitorStreamOut */
+        LogMonitorStreamOut: {
+            /** Ack Status */
+            ack_status?: string | null;
+            /**
+             * Alert Active
+             * @default false
+             */
+            alert_active: boolean;
+            /**
+             * Blind
+             * @default false
+             */
+            blind: boolean;
+            /**
+             * Collector Health Status
+             * @default UNSPECIFIED
+             */
+            collector_health_status: string;
+            /**
+             * Device Serial
+             * @default
+             */
+            device_serial: string;
+            /**
+             * Host Id
+             * @default
+             */
+            host_id: string;
+            /** Job Id */
+            job_id: number;
+            /** Log Occurrence Count */
+            log_occurrence_count?: number | null;
+            /** Log Stream Complete */
+            log_stream_complete?: boolean | null;
+            /** Log Stream Final Seq */
+            log_stream_final_seq?: number | null;
+            /**
+             * Max Received Seq
+             * @default 0
+             */
+            max_received_seq: number;
+            /**
+             * Received Occurrence Count
+             * @default 0
+             */
+            received_occurrence_count: number;
+            /** Terminal Status */
+            terminal_status?: string | null;
         };
         /** LogSignalBatchIn */
         LogSignalBatchIn: {
@@ -11794,6 +12327,23 @@ export interface components {
              * @default true
              */
             read: boolean;
+        };
+        /** MonitoringComponentStateOut */
+        MonitoringComponentStateOut: {
+            /** Detail */
+            detail?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Running
+             * @default false
+             */
+            running: boolean;
         };
         /** NetworkSessionAuditOverrideIn */
         NetworkSessionAuditOverrideIn: {
@@ -12997,6 +13547,61 @@ export interface components {
             total: number;
         };
         /**
+         * PlanRunLiveStateOut
+         * @description ``GET /api/v2/plan-runs/{plan_run_id}/live-state`` 响应。
+         */
+        PlanRunLiveStateOut: {
+            /**
+             * Blind Job Count
+             * @default 0
+             */
+            blind_job_count: number;
+            /**
+             * Collector Health Blind
+             * @default false
+             */
+            collector_health_blind: boolean;
+            /** Effective Timing Start */
+            effective_timing_start?: string | null;
+            /**
+             * Execution Engine
+             * @default v1
+             */
+            execution_engine: string;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Jobs */
+            jobs?: components["schemas"]["JobLiveStateOut"][];
+            /**
+             * Kv Available
+             * @default false
+             */
+            kv_available: boolean;
+            /**
+             * Launch Receipt Count
+             * @default 0
+             */
+            launch_receipt_count: number;
+            /**
+             * Plan Run Id
+             * @default 0
+             */
+            plan_run_id: number;
+            /** Root Plan Run Id */
+            root_plan_run_id?: number | null;
+            /** Stages */
+            stages?: {
+                [key: string]: string;
+            };
+            /** Status */
+            status?: string | null;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+        };
+        /**
          * PlanRunLogEventOut
          * @description Single device log event row — archive authority (#529).
          */
@@ -13061,6 +13666,60 @@ export interface components {
             platforms: string[];
             /** Total */
             total: number;
+        };
+        /**
+         * PlanRunLogMonitorOut
+         * @description ``GET /api/v2/plan-runs/{plan_run_id}/log-monitor`` 响应。
+         */
+        PlanRunLogMonitorOut: {
+            /**
+             * Blind Host Count
+             * @default 0
+             */
+            blind_host_count: number;
+            /**
+             * Device Count
+             * @default 0
+             */
+            device_count: number;
+            /**
+             * Execution Engine
+             * @default v1
+             */
+            execution_engine: string;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Host Alerts */
+            host_alerts?: components["schemas"]["LogMonitorHostAlertOut"][];
+            /** Issue Groups */
+            issue_groups?: components["schemas"]["LogMonitorIssueGroupOut"][];
+            /**
+             * Occurrence Count
+             * @default 0
+             */
+            occurrence_count: number;
+            /**
+             * Plan Run Id
+             * @default 0
+             */
+            plan_run_id: number;
+            /** Representative Upload Counts */
+            representative_upload_counts?: {
+                [key: string]: number;
+            };
+            /** Risk Counts */
+            risk_counts?: {
+                [key: string]: number;
+            };
+            /** Root Plan Run Id */
+            root_plan_run_id?: number | null;
+            /** Streams */
+            streams?: components["schemas"]["LogMonitorStreamOut"][];
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
         };
         /**
          * PlanRunMinimapDeviceOut
@@ -14905,6 +15564,61 @@ export interface components {
              */
             steps: components["schemas"]["StageStepOut"][];
         };
+        /** StageProgressOut */
+        StageProgressOut: {
+            /**
+             * Emitted At Unix Ms
+             * @default 0
+             */
+            emitted_at_unix_ms: number;
+            /**
+             * Execution Epoch
+             * @default 0
+             */
+            execution_epoch: number;
+            /**
+             * Lease Fencing Token
+             * @default 0
+             */
+            lease_fencing_token: number;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /**
+             * Observed
+             * @default false
+             */
+            observed: boolean;
+            /**
+             * Outcome
+             * @default
+             */
+            outcome: string;
+            /**
+             * Proto Stage
+             * @default
+             */
+            proto_stage: string;
+            /** Stage */
+            stage: string;
+            /**
+             * Status
+             * @default PENDING
+             */
+            status: string;
+            /**
+             * Step Id
+             * @default
+             */
+            step_id: string;
+            /**
+             * Track
+             * @default
+             */
+            track: string;
+        };
         /** StageStepOut */
         StageStepOut: {
             /** Device Failed */
@@ -15039,7 +15753,7 @@ export interface components {
          *
          *     During the co-located transition (share still on the control plane) this
          *     reuses the control plane's exporter and ``same_source`` is True. After the
-         *     share migrates off 8.202 it must scrape its own Prometheus job.
+         *     share migrates off the control plane it must scrape its own Prometheus job.
          */
         StorageServerPanel: {
             disk: components["schemas"]["FileServerStorage"];
@@ -15665,6 +16379,143 @@ export interface components {
             /** Username */
             username?: string | null;
         };
+        /**
+         * V2AbortCommandResultOut
+         * @description 单作业 AbortCommand 下发回执（失败时带明确错误，绝不静默伪称已发送）。
+         */
+        V2AbortCommandResultOut: {
+            /**
+             * Command Id
+             * @default
+             */
+            command_id: string;
+            /**
+             * Device Serial
+             * @default
+             */
+            device_serial: string;
+            /** Error */
+            error?: string | null;
+            /**
+             * Execution Epoch
+             * @default 0
+             */
+            execution_epoch: number;
+            /**
+             * Host Id
+             * @default
+             */
+            host_id: string;
+            /** Job Id */
+            job_id: number;
+            /**
+             * Lease Fencing Token
+             * @default 0
+             */
+            lease_fencing_token: number;
+            /**
+             * Published
+             * @default false
+             */
+            published: boolean;
+            /**
+             * Subject
+             * @default
+             */
+            subject: string;
+        };
+        /**
+         * V2AbortPlanRunOut
+         * @description ``POST /api/v2/plan-runs/{plan_run_id}/abort`` 响应。
+         */
+        V2AbortPlanRunOut: {
+            /** Abort Requested Jobs */
+            abort_requested_jobs?: number[];
+            /** Aborted Jobs */
+            aborted_jobs?: number[];
+            /** Command Results */
+            command_results?: components["schemas"]["V2AbortCommandResultOut"][];
+            /**
+             * Commands Failed
+             * @default 0
+             */
+            commands_failed: number;
+            /**
+             * Commands Published
+             * @default 0
+             */
+            commands_published: number;
+            /** Delivery Error */
+            delivery_error?: string | null;
+            /**
+             * Delivery Status
+             * @default not_required
+             */
+            delivery_status: string;
+            /**
+             * Disarm Timeout Seconds
+             * @default 30
+             */
+            disarm_timeout_seconds: number;
+            /**
+             * Execution Engine
+             * @default v2
+             */
+            execution_engine: string;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Skip Disarm
+             * @default false
+             */
+            skip_disarm: boolean;
+            /** Skipped Jobs */
+            skipped_jobs?: components["schemas"]["V2AbortSkippedJobOut"][];
+            /** Status */
+            status: string;
+        };
+        /**
+         * V2AbortRequest
+         * @description ``POST /api/v2/plan-runs/{plan_run_id}/abort`` 请求体（强校验）。
+         */
+        V2AbortRequest: {
+            /**
+             * Disarm Timeout Seconds
+             * @default 30
+             */
+            disarm_timeout_seconds: number;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Skip Disarm
+             * @default false
+             */
+            skip_disarm: boolean;
+        };
+        /**
+         * V2AbortSkippedJobOut
+         * @description 未下发中止指令的作业及原因（已终态 / 无活跃租约 / 零围栏代次）。
+         */
+        V2AbortSkippedJobOut: {
+            /** Host Id */
+            host_id?: string | null;
+            /** Job Id */
+            job_id: number;
+            /** Reason */
+            reason: string;
+        };
         /** V2HeartbeatOut */
         V2HeartbeatOut: {
             /** Capabilities Updated */
@@ -15747,6 +16598,33 @@ export interface components {
             object_store_enabled: boolean;
             /** Object Store Ready */
             object_store_ready: boolean;
+        };
+        /**
+         * V2SystemHealthOut
+         * @description ``GET /api/v2/system/health`` 响应（非 admin 已由服务端脱敏）。
+         */
+        V2SystemHealthOut: {
+            /** Components */
+            components?: {
+                [key: string]: components["schemas"]["MonitoringComponentStateOut"];
+            };
+            delivery_exports?: components["schemas"]["DeliveryExportMonitorCountsOut"];
+            /** Generated At */
+            generated_at?: string | null;
+            /** Infrastructure */
+            infrastructure?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Sanitized
+             * @default false
+             */
+            sanitized: boolean;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
         };
         /** ValidateOut */
         ValidateOut: {
@@ -19618,6 +20496,39 @@ export interface operations {
             };
         };
     };
+    precheck_host_hot_update_batch_api_v1_hosts_hot_update_precheck_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostHotUpdatePrecheckIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_HostHotUpdatePrecheckOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     preview_host_selection_api_v1_hosts_selection_preview_post: {
         parameters: {
             query?: never;
@@ -21377,6 +22288,8 @@ export interface operations {
                 /** @description 可选：仅对指定 host_id 子集定向补扫（重复传参如 ?host_ids=h1&host_ids=h2）；省略时扫描该 PlanRun 全部主机。 */
                 host_ids?: string[] | null;
                 is_final?: boolean;
+                /** @description 可选：仅补齐中心扫描报表，跳过 upload_task 对 DLE 标记 UPLOAD_PENDING（#4495）。 */
+                skip_upload_mark?: boolean;
             };
             header?: never;
             path: {
@@ -25671,6 +26584,41 @@ export interface operations {
             };
         };
     };
+    post_cancel_delivery_export_api_v2_delivery_exports__export_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                export_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DeliveryV2ExportCancelIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_DeliveryV2ExportOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_claim_delivery_export_api_v2_delivery_exports__export_id__claim_post: {
         parameters: {
             query?: never;
@@ -26039,6 +26987,155 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_fleet_live_telemetry_api_v2_fleet_live_telemetry_get: {
+        parameters: {
+            query?: {
+                host_ids?: string[] | null;
+                serials?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_FleetLiveTelemetryOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_abort_plan_run_v2_api_v2_plan_runs__plan_run_id__abort_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["V2AbortRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_V2AbortPlanRunOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_plan_run_live_state_api_v2_plan_runs__plan_run_id__live_state_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PlanRunLiveStateOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_plan_run_log_monitor_api_v2_plan_runs__plan_run_id__log_monitor_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PlanRunLogMonitorOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_system_health_api_v2_system_health_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_V2SystemHealthOut_"];
                 };
             };
         };

@@ -111,7 +111,8 @@ def test_host_without_capability_is_rolling_degradation(caps):
 
 @pytest.mark.parametrize(
     "script_name",
-    ["flash_firmware", "flash_firmware_unisoc", "flash_firmware_unisoc_bsl"],
+    ["flash_firmware", "flash_firmware_unisoc", "flash_firmware_unisoc_bsl",
+     "flash_firmware_unisoc_bsl_vbus"],
 )
 @pytest.mark.parametrize("caps", [CAPABLE, CAPABLE_LITERAL])
 def test_groupless_flash_rejected_on_capable_host(script_name, caps):

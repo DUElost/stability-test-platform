@@ -24,6 +24,19 @@ import (
 // Version is overridden at link time via -ldflags "-X main.Version=...".
 var Version = "2.0.0-dev"
 
+// isReleaseBuildVersion reports whether Version was pinned at link time to a
+// non-development release version. Empty, "dev" and "*-dev" development builds
+// keep the historical STP_AGENT_VERSION env override; release builds ignore
+// residual host env values so startup health verification cannot force every
+// self-update to roll back.
+func isReleaseBuildVersion(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "dev" {
+		return false
+	}
+	return !strings.HasSuffix(v, "-dev")
+}
+
 // Config holds runtime configuration for the stp-agent V2 Go daemon.
 type Config struct {
 	HostID                 string
@@ -117,10 +130,15 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		defaultStateDir = filepath.Join(home, ".local", "state", "stp-agent")
 	}
 
+	agentVersion := getEnv("STP_AGENT_VERSION", Version)
+	if isReleaseBuildVersion(Version) {
+		agentVersion = strings.TrimSpace(Version)
+	}
+
 	cfg := Config{
 		HostID:          getEnv("STP_HOST_ID", defaultHost),
 		AgentInstanceID: getEnv("STP_AGENT_INSTANCE_ID", ""),
-		AgentVersion:    getEnv("STP_AGENT_VERSION", Version),
+		AgentVersion:    agentVersion,
 		PrivVersion:     getEnv("STP_PRIV_VERSION", ""),
 		NATSURL:         getEnv("STP_NATS_URL", ""),
 		NATSAuth: natsclient.AuthConfig{

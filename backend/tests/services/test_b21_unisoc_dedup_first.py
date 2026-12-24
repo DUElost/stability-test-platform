@@ -18,7 +18,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import xlwt
@@ -206,6 +206,69 @@ def test_resolve_initial_upload_state_suppress_flag():
     assert resolve_initial_upload_state("UNIVIEW", "LOCAL") == "UPLOAD_PENDING"
     assert resolve_initial_upload_state("UNIVIEW", "LOCAL", suppress_auto_upload=True) == "LOCAL"
     assert resolve_initial_upload_state("UNIVIEW", "DETECTED", suppress_auto_upload=True) == "DETECTED"
+    # MTK 与 UNISOC 对称：DEDUP_FIRST/获批候选即使上游误传 UPLOAD_PENDING 也强制压回 LOCAL
+    assert resolve_initial_upload_state("AEE", "UPLOAD_PENDING", suppress_auto_upload=True) == "LOCAL"
+    assert resolve_initial_upload_state("UNIVIEW", "UPLOAD_PENDING", suppress_auto_upload=True) == "LOCAL"
+    assert resolve_initial_upload_state("AEE", "UPLOAD_PENDING", suppress_auto_upload=False) == "UPLOAD_PENDING"
+
+
+@pytest.mark.asyncio
+async def test_mtk_ingest_suppresses_upload_pending_symmetrically_for_dedup_first_and_candidate(
+    db_session, monkeypatch,
+):
+    """MTK DEDUP_FIRST 与获批候选分区必须与展锐对称，在入库入口显式拦截 UPLOAD_PENDING。"""
+    host = _create_host(db_session, capabilities=[SCAN_ROUND_V1])
+    current_run = _create_run(db_session)
+    candidate_run = _create_run(db_session)
+    dedup_run = _create_run(db_session)
+    facts.insert_partition_mode_if_absent(
+        db_session, plan_run_id=dedup_run.id, platform="mtk", mode=facts.PARTITION_MODE_DEDUP_FIRST,
+    )
+    db_session.commit()
+
+    monkeypatch.setenv("STP_SCAN_ROUND_SHADOW_ENABLED", "true")
+    monkeypatch.setenv("STP_DEDUP_FIRST_ENABLED", "true")
+    monkeypatch.setenv("STP_DEDUP_FIRST_MTK_ALL_RUNS", "false")
+    monkeypatch.setenv("STP_DEDUP_FIRST_PLAN_RUN_IDS", str(candidate_run.id))
+    reset_scheduler_settings_cache()
+
+    ev_current_id = str(uuid4())
+    ev_cand_id = str(uuid4())
+    ev_dedup_id = str(uuid4())
+    now_iso = _now().isoformat()
+
+    def _mtk_ev(eid: str, run_id: int, suffix: str) -> DeviceLogEventIn:
+        return DeviceLogEventIn(
+            id=eid,
+            serial=f"SN-MTK-{suffix}",
+            platform="MTK",
+            event_type="AEE",
+            event_subtype="JE",
+            detected_at=now_iso,
+            state="UPLOAD_PENDING",
+            local_path=f"/hdd/X6851_1219_MonkeyAEEinfo/SN-MTK-{suffix}/db.fatal.00.JE",
+            occurrence_key=hashlib.sha256(f"mtk-{run_id}-{suffix}".encode()).hexdigest(),
+            plan_run_id=run_id,
+            host_id=host.id,
+        )
+
+    try:
+        async with AsyncSessionLocal() as adb:
+            await ingest_agent_device_log_events(
+                adb,
+                DeviceLogEventBatchIn(events=[
+                    _mtk_ev(ev_current_id, current_run.id, "cur"),
+                    _mtk_ev(ev_cand_id, candidate_run.id, "cand"),
+                    _mtk_ev(ev_dedup_id, dedup_run.id, "dedup"),
+                ]),
+            )
+    finally:
+        reset_scheduler_settings_cache()
+
+    db_session.expire_all()
+    assert db_session.get(DeviceLogEvent, UUID(ev_current_id)).state == "UPLOAD_PENDING"
+    assert db_session.get(DeviceLogEvent, UUID(ev_cand_id)).state == "LOCAL"
+    assert db_session.get(DeviceLogEvent, UUID(ev_dedup_id)).state == "LOCAL"
 
 
 @pytest.mark.asyncio
@@ -660,3 +723,29 @@ async def test_pure_unisoc_dedup_first_skips_legacy_scan_and_extract(db_session,
     dispatch.assert_not_called()
     hosts_probe.assert_not_called()
     assert dedup_extract.run_extract_sync(run.id) == -3
+
+
+def test_build_request_includes_exp_type_and_defaults_missing():
+    from backend.services.scan_membership import build_request
+
+    existing = [
+        {"id": 7, "signature_raw": json.dumps({
+            "exp_class": "ANR", "exp_type": "data_app_anr",
+            "package": "com.demo", "caused_by": "timeout",
+        })},
+        {"id": 8, "signature_raw": json.dumps({
+            "exp_class": "JE", "package": "com.legacy", "caused_by": "NPE",
+        })},
+    ]
+    groups = [
+        {"host_id": 1, "filename": "b.xls", "org_row": 2, "ref": "r2", "path": "/p/2",
+         "signature": {"exp_class": "ANR", "exp_type": "system_app_anr",
+                       "package": "com.demo", "caused_by": "timeout"}},
+        {"host_id": 1, "filename": "a.xls", "org_row": 1, "ref": "r1", "path": "/p/1",
+         "signature": {"exp_class": "JE", "package": "com.legacy", "caused_by": "NPE"}},
+    ]
+    request = build_request(existing, groups)
+    assert [(item["issue_id"], item["exp_type"]) for item in request["existing"]] == [
+        ("7", "data_app_anr"), ("8", "")]
+    assert [(row["ref"], row["exp_type"]) for row in request["rows"]] == [
+        ("r1", ""), ("r2", "system_app_anr")]

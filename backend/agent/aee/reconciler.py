@@ -778,6 +778,9 @@ class AeeDbHistoryReconciler:
             self._cfg,
             state_key_prefix=baseline_prefix,
             max_entries_per_run=self._baseline_chunk_size,
+            # #4521: baseline 补拉的是历史积压 db_history，现场上下文已滚出，
+            # 严禁对历史事件实时执行 60-120s adb bugreport。
+            export_bugreport=False,
         )
         baseline_lines_by_type: Dict[str, Set[str]] = {
             "aee_exp": set(),

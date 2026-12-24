@@ -293,3 +293,55 @@ def test_ui_and_agent_limiters_are_separate_instances():
     assert lim.RATE_LIMIT_REQUESTS == lim.UI_RATE_LIMIT_REQUESTS
     assert lim.rate_limiter.max_requests == lim.UI_RATE_LIMIT_REQUESTS
     assert lim.agent_rate_limiter.max_requests == lim.AGENT_RATE_LIMIT_REQUESTS
+
+
+@pytest.mark.parametrize("disabled_limit", [0, -1])
+def test_non_positive_max_requests_disables_limiter(disabled_limit: int):
+    """max_requests <= 0 显式关闭限流，既不拒绝请求也不写入 IP 跟踪表。"""
+    rl = RateLimiter(max_requests=disabled_limit, window_seconds=60)
+    for _ in range(10):
+        allowed, remaining, reset_time = rl.is_allowed("10.0.0.1")
+        assert allowed is True
+        assert remaining == 0
+        assert reset_time == 0
+    assert rl.tracked_ip_count == 0
+    assert rl.get_limit_info("10.0.0.1") == (0, 0, 0)
+
+
+def test_middleware_bypasses_when_ui_bucket_disabled(monkeypatch):
+    """STP_UI_RATE_LIMIT_REQUESTS <= 0 时中间件必须放行而非全量 429。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.api.middleware import limiter as lim
+
+    app = FastAPI()
+    app.add_middleware(lim.RateLimitMiddleware)
+
+    @app.get("/api/v1/ping")
+    def _ping():
+        return {"ok": True}
+
+    monkeypatch.setattr(lim, "UI_RATE_LIMIT_REQUESTS", 0)
+    monkeypatch.setattr(lim, "rate_limiter", RateLimiter(max_requests=0))
+
+    client = TestClient(app)
+    for _ in range(5):
+        resp = client.get("/api/v1/ping")
+        assert resp.status_code == 200
+        assert "X-RateLimit-Limit" not in resp.headers
+
+
+def test_default_ui_rate_limit_is_circuit_breaker_level(monkeypatch):
+    """未配置 env 时 UI 桶默认值为 3000/60s 兜底保险丝量级，避免误伤正常批量操作。"""
+    import importlib
+
+    from backend.api.middleware import limiter as lim
+
+    monkeypatch.delenv("STP_UI_RATE_LIMIT_REQUESTS", raising=False)
+    reloaded = importlib.reload(lim)
+    try:
+        assert reloaded.UI_RATE_LIMIT_REQUESTS == 3000
+        assert reloaded.rate_limiter.max_requests == 3000
+    finally:
+        importlib.reload(lim)

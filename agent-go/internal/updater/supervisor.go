@@ -69,7 +69,8 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 
 		pending, err := store.LoadPendingRelease()
 		if err != nil {
-			cfg.Logf("supervisor: failed reading pending_release.json: %v", err)
+			cfg.Logf("supervisor: fail-closed: unreadable pending_release.json: %v", err)
+			return fmt.Errorf("%w: %w", ErrPendingReleaseState, err)
 		}
 
 		// Clear any prior child's ready marker before spawning a new process so
@@ -189,7 +190,12 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 			}
 			if waitErr == nil {
 				// Clean exit (code 0) with no pending update -> exit supervisor cleanly.
-				if p, _ := store.LoadPendingRelease(); p != nil {
+				p, pErr := store.LoadPendingRelease()
+				if pErr != nil {
+					cfg.Logf("supervisor: fail-closed: unreadable pending_release.json: %v", pErr)
+					return fmt.Errorf("%w: %w", ErrPendingReleaseState, pErr)
+				}
+				if p != nil {
 					continue
 				}
 				return nil

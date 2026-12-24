@@ -5,7 +5,6 @@ description: >-
   force abort / 解除未执行后设备页显示「归还欠账」、新 PlanRun 准入被阻断时执行。
   触发时机：设备租约异常 / 紧急释放、PlanRun 卡住需强制让出设备、设备复用前清理租约、
   force abort 后批量「归还欠账」、开跑前发现 MAINTENANCE 欠账租约。
-type: event  # 低频事件场景（#2785 分型：HOLLOW 观察窗 60 天）
 ---
 
 # 设备租约紧急释放与归还欠账分流
@@ -44,6 +43,8 @@ type: event  # 低频事件场景（#2785 分型：HOLLOW 观察窗 60 天）
   时提供「强制立即中断」二次确认。操作者不得假定界面中止等于 force abort。
 - 普通 abort 应尽量跑完 teardown 解除；force abort 会跳过收尾保护并阻断后续 teardown。
   操作者选择 force 前必须接受批量「归还欠账」与后续人工放行成本。
+- AI Agent 或 Harness 不得在未取得 Owner 授权时执行 force abort、Agent 停机等进程树终止路径；
+  普通 abort 不受此限制。未经授权的终止会绕过刷机脚本的 SIGTERM 清理，可能导致半刷设备保持上电。
 - 误拆组合链或错池开跑后，操作者必须先 force/普通中止错误 PlanRun，再对受影响设备做
   return-override（证据写明 Owner 授权与原因），确认无未关闭欠账后，才允许按
   `stability-plan-launch` 重新派发。
