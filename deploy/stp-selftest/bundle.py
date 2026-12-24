@@ -13,7 +13,7 @@ from pathlib import Path
 from .layout import HERE, POSTGRES, REDIS, digest, require, write
 
 REPO = HERE.parents[1]
-U1 = "737da7f065f46b36ea6cff7a3059318d30b37759"
+U1 = "1c6872e0aa6cc3389632da763d7574bd3324660e"
 U2 = "d63f83368443ad9613c935c22576cefe69b0ab56"
 IDENTITY = ["backend/agent/host_registry.py", "backend/agent/startup_identity.py"]
 
