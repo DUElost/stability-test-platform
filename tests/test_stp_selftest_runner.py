@@ -16,6 +16,7 @@ from tools.stp_selftest.runner import (
     campaign,
     client,
     environment,
+    evidence,
     execute,
     judge,
     report,
@@ -272,6 +273,17 @@ def test_clock_no_catchup_deadline_and_rounds():
     assert ticks.due(121)[0:2] == (3, 2) and ticks.next >= ticks.limit
 
 
+def add_terminal_audits(manifest, data):
+    audits = [
+        dict(kind="job_terminalized", job=j["id"], at="2026-12-21T07:32:39.325Z",
+             before="RUNNING", after=j["status"], released=True, debt=False)
+        for j in data["platform"]["jobs"]
+    ]
+    env = SimpleNamespace(manifest=manifest, audit=lambda run: audits, signals=lambda host, since: [])
+    data["started_at"] = 1
+    data["diagnostics"] = evidence.capture(env, data)
+
+
 def sample(negative=False, *, stage="1x1"):
     cfg = (
         config(stage="5x10", case="ignore-reboot", target=TARGET, window_s=40)
@@ -320,7 +332,8 @@ def sample(negative=False, *, stage="1x1"):
         injections=[],
         dispatch_s=0,
         elapsed_s=30,
-        preview=dict(device_ids=list(range(1, n + 1))),
+        # Legacy U4 preview. Current rounds also carry the patrol interval and Job samples.
+        preview=dict(device_ids=list(range(1, n + 1)), confirmed=True, test_times=3),
     )
     for i, (sn, host) in enumerate(targets.items(), 1):
         bad = negative and sn == TARGET
@@ -343,6 +356,8 @@ def sample(negative=False, *, stage="1x1"):
             id=i,
             host_id=row["host_id"],
             active_lease_type=None,
+            returns={"gpu": {"state": "unverified"}, "power-cycle": {"state": "unverified"},
+                     "usb_net": {"state": "returned"}},
         )
         r["agents"][sn] = dict(
             serial=sn,
@@ -587,6 +602,7 @@ def timed_sample(profile="diagnostic", rounds=1):
         returned_s=23,
         timing=dict(plan=clocks, preview=copy.deepcopy(clocks), requested=cfg.model_dump()),
     )
+    add_terminal_audits(manifest, data)
     return cfg, manifest, data
 
 
@@ -606,6 +622,7 @@ def test_busy_slot_skipped_while_previous_pool_runs(monkeypatch, tmp_path):
 
     def work(env, config, payload, plan_id, devices, pool, record, accepting, publish, *_):
         record.update(copy.deepcopy(data))
+        add_terminal_audits(manifest, record)
         publish(record)
 
     class Executor:
