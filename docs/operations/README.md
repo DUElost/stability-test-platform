@@ -31,7 +31,8 @@
 | [`device-log-event-recovery.md`](./device-log-event-recovery.md) | 无 DLE 行的存量事件目录补录与重提取 |
 | [`host-device-visibility-triage.md`](./host-device-visibility-triage.md) | 设备从 adb 消失 / 页面上「在线 vs USB」差值的四层判别（内核 · adb server · adbd · USB 功能集），含只读命令与 2026-09-14 实证 |
 | [`memleak-monitor-fleet-ops.md`](./memleak-monitor-fleet-ops.md) | 内存泄漏监测工具（automation-toolkit）在 Agent 主机上的批量下发、窗口收口与只读巡检 SOP；含 2026-11-16 至 11-19 机队实证与远程取数的 16 条坑（判据仍以模块 readme 为权威） |
-| [`honor-flash-runbook.md`](./honor-flash-runbook.md) | Honor 刷机：固件上架（manifest/latest.json）、MLD 刷机 Plan、单台验证与放量 |
+| [`honor-flash-runbook.md`](./honor-flash-runbook.md) | Honor 刷机：固件上架（manifest/latest.json）、MLD 刷机 Plan、单台验证与放量；§10 为 MTK VBUS 切电规程 |
+| [`unisoc-bsl-vbus-flash-runbook.md`](./unisoc-bsl-vbus-flash-runbook.md) | 展锐 BSL VBUS 切电刷机：`1782:4d00` 入口、控制面/Agent 对齐前检、槽位与批量放量、失败分型与主机 USB 异常恢复 |
 | [`powercycle-chain-disarm-runbook.md`](./powercycle-chain-disarm-runbook.md) | 开关机专项设备归还排障：按 §1 读取归还证据、排查清偿与组合核验，执行人工放行及后续 init 检查 |
 | [`powercycle-apk-unexpected-poweroff-triage.md`](./powercycle-apk-unexpected-poweroff-triage.md) | APK 开关机专项设备冷关机失联与人工开机不续跑：三类分型对照、重启掉电/`powercycle_check` 盲区/`AutoTestTool` 机制拆解、只读取证与集中放行 SOP、模板加固与选型 |
 | [`zte-v537a-powercycle-apk-debugging.md`](./zte-v537a-powercycle-apk-debugging.md) | 中兴 V537A 项目自动化测试专项排障与适配手册（ROM 平台签名对齐、ZTE MyOS 自启动拦截、NFC Empty tag 焦点抢占排障及自愈 SOP） |
@@ -78,6 +79,8 @@ deploy/
 |------|------|
 | `scripts/pg_backup.sh` | PostgreSQL 备份 |
 | `scripts/pg_restore_test.sh` | 恢复演练 |
+| `tools/ops/wizard_lib.sh` | 运维向导公共库（默认交互确认 + `--yes` 授权非交互 + `--dry-run` 演练） |
+| `tools/ops/wizard_control_plane_cutover.sh` | 控制面阶段 B 切流向导（原子切 `current`、重启、`/health` 轮询与可选前端同盘双 rename） |
 
 ---
 
@@ -111,16 +114,6 @@ deploy/
   健康页 `/storage` 的「进程内存 Top 10」面板经后端代理读取
   （`backend/services/file_server_monitor.py`）。采样器落地背景见
   [`notes/feature/2026-09-14-hostproc-memory-metrics.md`](../notes/feature/2026-09-14-hostproc-memory-metrics.md)
-- skill 用量探针（HOLLOW 检测，#2785）：`deploy/control-plane/systemd/stp-skill-usage.{service,timer}`——
-  每周一 09:30 跑 `tools/dev/skill_usage_probe.py --home /home/<deploy-user> --deploy-root <deploy-root>`
-  （强信号=Claude Skill 工具调用、弱信号=Codex SKILL.md 读取，观察窗按 SKILL.md frontmatter `type`
-  分型：persistent 14 天 / event 60 天；root 跑，源目录走 CLI 显式指路）。**退出码契约（#2881 起反转，
-  #2984 同步文档）：`0`=跑完**——无洞 / 有洞 / 缺转录源都算跑完，「有洞」的出口是下面那组指标与告警，
-  不再靠 unit failed；**`1`=探针自身异常**（判据崩溃 / 指标写不出去）→ unit failed，由
-  `systemctl --failed` / journal 承接人审。指标出口：textfile
-  `/var/lib/prometheus/node-exporter/stp-skill-usage.prom`（`stp_skill_usage_{hollow,unknown,broken,last_run}`），
-  消费方 `StabilitySkillUsageHollow` / `StabilitySkillUsageUntrusted` 两条规则；`--strict` 只在
-  `python scripts/run_gates.py check:gov`（深挖跑它）
 - **host 脚本在位矩阵（第五道闸，#2958）**：常设 sweep 每天 09:30（`SCRIPT_PRESENCE_SWEEP_CRON`，
   控制面进程内作业）对「未退役 host × 目标版本集（`plan_step.enabled` ∩ `script.is_active`）」
   跑一轮 `verify_scripts` RPC（只读 sha256 核验，不占维护窗），结果落 `host_script_presence`

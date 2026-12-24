@@ -88,6 +88,30 @@
           "retired": false,
           "script": "scan_result.py",
           "version": "2.1.0"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.1.tar.gz",
+          "package_sha256": "04138a73b479f49deb5534f2b67ca0007bdcfe73d69d773212f0f63358744ca7",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.1"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.2.tar.gz",
+          "package_sha256": "965e15f7aea9a6ec45f2d7d469ce895caa22ba4fdf5824c2234ecac1729c9035",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.2"
+        },
+        {
+          "artifact": "packages/Scan-Result-GT/2.1.3.tar.gz",
+          "package_sha256": "5b3eaa2fd9ae6efbe5773a1ac9c83088d7f0548b85b395c55b3fb201c42a6646",
+          "python": null,
+          "retired": false,
+          "script": "scan_result.py",
+          "version": "2.1.3"
         }
       ]
     },
@@ -962,6 +986,19 @@
           "retired": false,
           "script": "flash_firmware_unisoc_bsl.py",
           "version": "1.0.12"
+        }
+      ]
+    },
+    "flash_firmware_unisoc_bsl_vbus": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/flash_firmware_unisoc_bsl_vbus/1.0.0.tar.gz",
+          "package_sha256": "82dfea79975fc326d8fc22c4db010c868fe87a35b0a195fa89b87102006ccd43",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc_bsl_vbus.py",
+          "version": "1.0.0"
         }
       ]
     },
@@ -2987,6 +3024,19 @@
           "retired": false,
           "script": "spd_dump",
           "version": "20261119"
+        }
+      ]
+    },
+    "spd_dump_vbus": {
+      "kind": "tool",
+      "versions": [
+        {
+          "artifact": "packages/spd_dump_vbus/20261223.tar.gz",
+          "package_sha256": "9bddc20190cf79a0b7496c49ba634a094c463209c082796c238e1ab691588c75",
+          "python": null,
+          "retired": false,
+          "script": "spd_dump_vbus",
+          "version": "20261223"
         }
       ]
     },

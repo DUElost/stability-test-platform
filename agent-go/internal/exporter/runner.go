@@ -30,11 +30,11 @@ type RunnerConfig struct {
 
 // Runner executes Stage B controlled exports on the local storage host (15.4 / 8.31).
 type Runner struct {
-	cfg        RunnerConfig
-	cp         *ControlPlaneClient
-	s3HTTP     *http.Client
-	clock      func() time.Time
-	limits     ExtractLimits
+	cfg    RunnerConfig
+	cp     *ControlPlaneClient
+	s3HTTP *http.Client
+	clock  func() time.Time
+	limits ExtractLimits
 }
 
 // NewRunner constructs a validated Stage B export runner.
@@ -260,10 +260,31 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		verifiedLocals []string
 	}
 
-	seenSliceDirs := make(map[string]struct{}, len(claim.Slices))
-	states := make([]*sliceWorkState, 0, len(claim.Slices))
-	renderSliceReqs := make([]RenderFinalXlsSliceRequest, 0, len(claim.Slices))
+	type repPlan struct {
+		rep         ClaimRepresentative
+		serial      string
+		entry       string
+		wantSHA     string
+		archivePath string
+		extractDir  string
+	}
+	type slicePlan struct {
+		slice        ClaimSlice
+		platform     string
+		sliceDirName string
+		sliceDirPath string
+		reps         []*repPlan
+	}
+	type publishedEntry struct {
+		vendorEntry string
+		destDir     string
+	}
 
+	seenSliceDirs := make(map[string]struct{}, len(claim.Slices))
+	slicePlans := make([]*slicePlan, 0, len(claim.Slices))
+	var totalArchiveBytes int64
+
+	// Phase 1 validation: validate every slice/representative and bound aggregate scratch peak.
 	for sIdx, sl := range claim.Slices {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -289,7 +310,88 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		}
 		seenSliceDirs[sliceDirName] = struct{}{}
 
-		sliceDirPath := filepath.Join(targetDir, sliceDirName)
+		sp := &slicePlan{
+			slice:        sl,
+			platform:     platform,
+			sliceDirName: sliceDirName,
+			sliceDirPath: filepath.Join(targetDir, sliceDirName),
+			reps:         make([]*repPlan, 0, len(sl.Representatives)),
+		}
+		for rIdx, rep := range sl.Representatives {
+			serial, err := ValidateSafeSegment(rep.Serial, "representative.serial")
+			if err != nil {
+				return nil, err
+			}
+			entry, err := ValidateSafeSegment(rep.Entry, "representative.entry")
+			if err != nil {
+				return nil, err
+			}
+			wantSHA, err := ValidateSHA256Hex(rep.SHA256)
+			if err != nil {
+				return nil, err
+			}
+			if rep.SizeBytes <= 0 {
+				return nil, fmt.Errorf(
+					"slice=%s occ=%s: %w: expectedSize must be positive (%d)",
+					sl.SliceKey, rep.OccurrenceKey, ErrDigestMismatch, rep.SizeBytes,
+				)
+			}
+			if rep.SizeBytes > r.limits.MaxArchiveBytes {
+				return nil, fmt.Errorf(
+					"slice=%s occ=%s: %w: archive size %d exceeds cap %d",
+					sl.SliceKey, rep.OccurrenceKey, ErrArchiveLimitExceeded, rep.SizeBytes, r.limits.MaxArchiveBytes,
+				)
+			}
+			// All slices' archives are staged in scratchDir before any aee_extract (presign TTL fix),
+			// so bound the aggregate compressed footprint by the existing scratch/extract limit budget.
+			if rep.SizeBytes > r.limits.MaxExtractedBytes ||
+				totalArchiveBytes > r.limits.MaxExtractedBytes-rep.SizeBytes {
+				return nil, fmt.Errorf(
+					"slice=%s occ=%s: %w: aggregate scratch archive bytes %d + %d exceed cap %d",
+					sl.SliceKey, rep.OccurrenceKey, ErrArchiveLimitExceeded,
+					totalArchiveBytes, rep.SizeBytes, r.limits.MaxExtractedBytes,
+				)
+			}
+			totalArchiveBytes += rep.SizeBytes
+			sp.reps = append(sp.reps, &repPlan{
+				rep:         rep,
+				serial:      serial,
+				entry:       entry,
+				wantSHA:     wantSHA,
+				archivePath: filepath.Join(scratchDir, fmt.Sprintf("s%d_r%d.tar.zst", sIdx, rIdx)),
+				extractDir:  filepath.Join(scratchDir, fmt.Sprintf("s%d_r%d_extract", sIdx, rIdx)),
+			})
+		}
+		slicePlans = append(slicePlans, sp)
+	}
+
+	// Phase 2 pre-download: download & SHA-256 verify ALL slices' archives BEFORE any
+	// long-running aee_extract, so later slices never hit an expired 900s presigned GET URL.
+	for _, sp := range slicePlans {
+		for _, rp := range sp.reps {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := DownloadAndVerifyArchive(
+				ctx, r.s3HTTP, rp.rep.PresignedGetURL, rp.archivePath, rp.wantSHA, rp.rep.SizeBytes, r.limits.MaxArchiveBytes,
+			); err != nil {
+				return nil, fmt.Errorf("slice=%s occ=%s: %w", sp.slice.SliceKey, rp.rep.OccurrenceKey, err)
+			}
+		}
+	}
+
+	states := make([]*sliceWorkState, 0, len(claim.Slices))
+	renderSliceReqs := make([]RenderFinalXlsSliceRequest, 0, len(claim.Slices))
+
+	// Phase 3 serial extraction / publish / DEC extraction / local path verification.
+	for _, sp := range slicePlans {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sl := sp.slice
+		platform := sp.platform
+		sliceDirName := sp.sliceDirName
+		sliceDirPath := sp.sliceDirPath
 		if err := AssertNoSymlinkInAncestors(sliceDirPath); err != nil {
 			return nil, err
 		}
@@ -311,58 +413,63 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 			resolvedPaths: make([]ResolvedPathItem, 0, len(sl.Representatives)),
 			repActions:    make([]ExportReceiptRepAction, 0, len(sl.Representatives)),
 		}
+		seenEntries := make(map[string]publishedEntry, len(sp.reps))
 
-		for rIdx, rep := range sl.Representatives {
+		for _, rp := range sp.reps {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			serial, err := ValidateSafeSegment(rep.Serial, "representative.serial")
-			if err != nil {
-				return nil, err
-			}
-			entry, err := ValidateSafeSegment(rep.Entry, "representative.entry")
-			if err != nil {
-				return nil, err
-			}
-			wantSHA, err := ValidateSHA256Hex(rep.SHA256)
-			if err != nil {
-				return nil, err
-			}
-
-			archivePath := filepath.Join(scratchDir, fmt.Sprintf("s%d_r%d.tar.zst", sIdx, rIdx))
-			extractDir := filepath.Join(scratchDir, fmt.Sprintf("s%d_r%d_extract", sIdx, rIdx))
-
-			if err := DownloadAndVerifyArchive(
-				ctx, r.s3HTTP, rep.PresignedGetURL, archivePath, wantSHA, rep.SizeBytes, r.limits.MaxArchiveBytes,
-			); err != nil {
-				return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
-			}
-			if _, err := ExtractTarZstdSafe(ctx, archivePath, extractDir, r.limits); err != nil {
-				return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
+			if _, err := ExtractTarZstdSafe(ctx, rp.archivePath, rp.extractDir, r.limits); err != nil {
+				return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 			}
 			// Remove archive immediately after extraction to minimize scratch disk footprint.
-			_ = os.Remove(archivePath)
+			_ = os.Remove(rp.archivePath)
 
-			var destEntryDir string
-			if platform == "unisoc" {
-				destEntryDir = filepath.Join(sliceDirPath, serial, entry)
+			key := rp.serial + "\x00" + rp.entry
+			var vendorEntry, destEntryDir, action string
+			if prev, seen := seenEntries[key]; seen {
+				act, perr := PublishRepresentativeDirSafe(rp.extractDir, prev.destDir)
+				switch {
+				case perr == nil:
+					// Identical non-.DEC inventory: reuse the first published directory.
+					vendorEntry, destEntryDir, action = prev.vendorEntry, prev.destDir, act
+				case errors.Is(perr, ErrOverwriteRejected):
+					// Same (serial, entry) within this slice but divergent content: disambiguate with
+					// the deterministic whitelist-safe suffix <entry>__<archive sha256[:8]>.
+					suffixed, serr := suffixedRepresentativeEntry(rp.entry, rp.wantSHA)
+					if serr != nil {
+						return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, serr)
+					}
+					vendorEntry = suffixed
+					destEntryDir = representativeDestDir(sliceDirPath, platform, rp.serial, suffixed)
+					act2, perr2 := PublishRepresentativeDirSafe(rp.extractDir, destEntryDir)
+					if perr2 != nil {
+						return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, perr2)
+					}
+					action = act2
+				default:
+					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, perr)
+				}
 			} else {
-				destEntryDir = filepath.Join(sliceDirPath, serial, "aee_exp", entry)
+				vendorEntry = rp.entry
+				destEntryDir = representativeDestDir(sliceDirPath, platform, rp.serial, rp.entry)
+				act, perr := PublishRepresentativeDirSafe(rp.extractDir, destEntryDir)
+				if perr != nil {
+					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, perr)
+				}
+				action = act
+				seenEntries[key] = publishedEntry{vendorEntry: vendorEntry, destDir: destEntryDir}
 			}
-			action, err := PublishRepresentativeDirSafe(extractDir, destEntryDir)
-			if err != nil {
-				return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
-			}
-			_ = os.RemoveAll(extractDir)
+			_ = os.RemoveAll(rp.extractDir)
 
 			var vendorPath string
 			decExtracted := false
 			if platform == "unisoc" {
 				// UNISOC Yloginfo layout has no .dbg/.DEC — NEVER invoke aee_extract.
 				if err := verifyLocalUNISOCDir(destEntryDir, resolvedExportRoot); err != nil {
-					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
+					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 				}
-				vendorPath = fmt.Sprintf("%s/%s/%s/%s/%s/", vendorPrefix, targetFolder, sliceDirName, serial, entry)
+				vendorPath = fmt.Sprintf("%s/%s/%s/%s/%s/", vendorPrefix, targetFolder, sliceDirName, rp.serial, vendorEntry)
 				mappedLocal, err := mapVendorPathToLocal(strings.TrimRight(vendorPath, "/"), r.cfg.ExportRoot, vendorPrefix)
 				if err != nil {
 					return nil, err
@@ -376,34 +483,34 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 					ctx, destEntryDir, r.cfg.AEEExtractTool, r.cfg.DecLockDir, r.cfg.DecExtractHook,
 				)
 				if err != nil {
-					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
+					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 				}
 				decExtracted = didExtract
 				vendorPath = fmt.Sprintf(
 					"%s/%s/%s/%s/aee_exp/%s/%s/__exp_main.txt",
-					vendorPrefix, targetFolder, sliceDirName, serial, entry, decName,
+					vendorPrefix, targetFolder, sliceDirName, rp.serial, vendorEntry, decName,
 				)
 				mappedLocal, err := mapVendorPathToLocal(vendorPath, r.cfg.ExportRoot, vendorPrefix)
 				if err != nil {
 					return nil, err
 				}
 				if err := verifyLocalRegularFile(mappedLocal, resolvedExportRoot); err != nil {
-					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rep.OccurrenceKey, err)
+					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 				}
 				st.verifiedLocals = append(st.verifiedLocals, mappedLocal)
 			}
 
 			st.resolvedPaths = append(st.resolvedPaths, ResolvedPathItem{
-				OccurrenceKey: rep.OccurrenceKey,
+				OccurrenceKey: rp.rep.OccurrenceKey,
 				VendorPath:    vendorPath,
 			})
 			st.repActions = append(st.repActions, ExportReceiptRepAction{
-				OccurrenceKey: rep.OccurrenceKey,
-				Serial:        serial,
-				Entry:         entry,
+				OccurrenceKey: rp.rep.OccurrenceKey,
+				Serial:        rp.serial,
+				Entry:         rp.entry,
 				Action:        action,
 				VendorPath:    vendorPath,
-				ArchiveSHA256: wantSHA,
+				ArchiveSHA256: rp.wantSHA,
 				DecExtracted:  decExtracted,
 			})
 		}
@@ -821,4 +928,26 @@ func isSubpath(base, target string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// representativeDestDir maps a (platform, serial, entry) triple to the isolated slice
+// destination directory. Both layouts must stay aligned with CP
+// delivery_export_v2._validate_resolved_vendor_path.
+func representativeDestDir(sliceDirPath, platform, serial, entryName string) string {
+	if platform == "unisoc" {
+		return filepath.Join(sliceDirPath, serial, entryName)
+	}
+	return filepath.Join(sliceDirPath, serial, "aee_exp", entryName)
+}
+
+// suffixedRepresentativeEntry returns the deterministic, whitelist-safe directory suffix
+// "<entry>__<archive sha256[:8]>" used only when two issue groups inside one slice reuse
+// the same (serial, entry) with divergent non-.DEC content (#4608 P1 #2 / #4624 U5).
+// CP validates the exact same deterministic suffix against the representative's sha256.
+func suffixedRepresentativeEntry(entry, archiveSHA256 string) (string, error) {
+	sha := strings.ToLower(strings.TrimSpace(archiveSHA256))
+	if len(sha) < 8 {
+		return "", fmt.Errorf("exporter: archive sha256 too short for reuse suffix: %q", archiveSHA256)
+	}
+	return ValidateSafeSegment(entry+"__"+sha[:8], "representative.entry_suffixed")
 }
