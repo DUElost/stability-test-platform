@@ -10,6 +10,7 @@ from .api_client import TerminalReportLostError, complete_job, update_job
 from .config import get_run_log_dir
 from .critical_section import TerminalCasRegistry
 from .job_session import JobSession, JobStartupError
+from .patrol_recovery import PatrolStop, PatrolWorker, Retry
 from .pipeline_runner import execute_pipeline_run
 from .usb_net_manager import UsbNetLedger, confirm_usbnet_session_settled
 from .watcher.enable import job_wants_watcher
@@ -33,7 +34,7 @@ class JobRunnerState:
     # device_id → 占用它的 active job_id（main 与 _active_device_ids 同锁维护；
     # None = 未启用归属跟踪（fixture/旧形态），回退到既有启发式行为）。
     active_device_owner: Optional[MutableMapping[int, int]] = None
-    on_job_not_running_recovery: Optional[Callable[[int], None]] = None
+    on_job_not_running_recovery: Optional[Callable[[PatrolWorker, Retry], Optional[PatrolStop]]] = None
     active_runners: MutableMapping[int, tuple[str, Any]] = field(default_factory=dict)
     abort_requested_job_ids: set[int] = field(default_factory=set)
     #: ADR-0065 D2 / U5：force=true 与普通 abort 分轨；授予临界区后仅 force 立即杀组。
@@ -66,6 +67,27 @@ class JobRunnerState:
     def is_force_abort(self, job_id: int) -> bool:
         with self.active_jobs_lock:
             return job_id in self.force_abort_job_ids
+
+    def patrol_stop(self, job_id: int, device_id: int, worker_token: str) -> Optional[PatrolStop]:
+        """Check ownership and cancel flags together, without holding a lock over HTTP."""
+        with self.active_jobs_lock:
+            runner = self.active_runners.get(job_id)
+            if (
+                job_id not in self.active_job_ids
+                or self.active_job_tokens.get(job_id) != worker_token
+                or self.running_worker_tokens.get(job_id) != worker_token
+                or not runner or runner[0] != worker_token
+                or self.active_device_owner is None
+                or self.active_device_owner.get(device_id) != job_id
+                or device_id not in self.active_device_ids
+                or self.terminal_cas.owner(job_id) is not None
+            ):
+                return PatrolStop.FENCED
+            if job_id in self.force_abort_job_ids:
+                return PatrolStop.FORCE_ABORT
+            if job_id in self.abort_requested_job_ids:
+                return PatrolStop.ABORT
+            return None
 
     def is_current_worker(self, job_id: int, worker_token: str) -> bool:
         with self.active_jobs_lock:
@@ -155,7 +177,7 @@ class JobRunnerState:
             return False
         return False
 
-    def request_abort(self, job_id: int, *, force: bool = False) -> bool:
+    def request_abort(self, job_id: int, *, force: bool = False, from_control: bool = False) -> bool:
         """Keep worker ownership until it uploads the post-termination ACK."""
         with self.active_jobs_lock:
             if job_id not in self.active_job_ids:
@@ -163,6 +185,16 @@ class JobRunnerState:
             self.abort_requested_job_ids.add(job_id)
             if force:
                 self.force_abort_job_ids.add(job_id)
+            # Recovery and shutdown also call request_abort. Only a control addressed
+            # to this particular attached worker authorizes an abort readback.
+            current = self.active_runners.get(job_id)
+            if (from_control and job_id not in self.force_abort_job_ids and current
+                    and current[0] == self.active_job_tokens.get(job_id)):
+                mark = getattr(current[1], "mark_control_abort", None)
+            else:
+                mark = None
+        if callable(mark):
+            mark()
         self.cancel_runner(job_id, force=force)
         return True
 
@@ -456,6 +488,16 @@ def run_task_wrapper(
             "disarm_results": run.get("disarm_results") or {},
         }
 
+    def recover_patrol(jid: int, token: str, retry: Retry) -> Optional[PatrolStop]:
+        handler = state.on_job_not_running_recovery
+        if not handler or jid != job_id or token != fencing_token or device_id is None:
+            return PatrolStop.FENCED
+        worker = PatrolWorker(
+            job_id, device_id, device_serial, fencing_token,
+            lambda: state.patrol_stop(job_id, device_id, local_worker_token),
+        )
+        return handler(worker, retry)
+
     try:
         result = execute_pipeline_run(
             pipeline_def,
@@ -469,7 +511,7 @@ def run_task_wrapper(
             local_db=local_db,
             is_aborted=lambda: state.is_lease_lost(job_id, local_worker_token),
             fencing_token=fencing_token,
-            on_job_not_running_recovery=state.on_job_not_running_recovery,
+            on_job_not_running_recovery=recover_patrol,
             watcher_capability=(
                 session.summary.watcher_capability if session is not None else None
             ),
@@ -501,6 +543,10 @@ def run_task_wrapper(
                 logger.exception("job_session_exit_failed job_id=%d", job_id)
             finally:
                 session = None
+
+        if result.get("patrol_fenced"):
+            logger.warning("patrol_fenced_skip_complete job=%d", job_id)
+            return
 
         complete_payload = {
             "status": result["status"],
@@ -598,5 +644,9 @@ def run_task_wrapper(
         )
     finally:
         if coordinator is not None:
-            coordinator.deregister_job(job_id)
+            # The coordinator indexes by job alone. Serialize this removal
+            # with active-worker registration so it cannot evict a successor.
+            with state.active_jobs_lock:
+                if state.active_job_tokens.get(job_id) in (None, local_worker_token):
+                    coordinator.deregister_job(job_id)
         state.release(job_id, fencing_token, device_id, local_worker_token=local_worker_token)

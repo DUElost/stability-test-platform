@@ -3,7 +3,7 @@
 
 Covers compute_backoff_seconds() formula and the synchronous send() path:
   - 200 OK ACK is unwrapped from the {"data": {...}} envelope
-  - 4xx (lease invalid / bad request) returns None
+  - 409 stops unowned workers, other 4xx responses return None
   - Network exception returns None
   - Optional fields (current_step / next_retry_at / manual_action_observed)
     are only included when set
@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from backend.agent.patrol_recovery import PatrolStop
 from backend.agent.patrol_heartbeat_uploader import (
     PatrolHeartbeatUploader,
     compute_backoff_seconds,
@@ -174,31 +175,22 @@ class TestPatrolHeartbeatSend:
             result = uploader.send(
                 job_id=42, fencing_token="tok", cycle_index=1,
             )
-        assert result == {"_job_not_running": True}
-        callback.assert_called_once_with(42)
+        assert result == {"_job_not_running": True, "_patrol_stop": PatrolStop.FENCED}
+        callback.assert_called_once()
+        assert callback.call_args.args[:2] == (42, "tok")
 
-    def test_409_other_returns_none(self, uploader):
-        """Non-JOB_NOT_RUNNING 409 (lease invalid) still returns None."""
+    @pytest.mark.parametrize("invalid_json", [False, True])
+    def test_409_invalid_lease_fences_without_sync(self, uploader, invalid_json):
+        callback = uploader._on_job_not_running = MagicMock()
         with patch("backend.agent.patrol_heartbeat_uploader.requests.post") as mock_post:
-            mock_post.return_value = MagicMock(
-                status_code=409,
-                text="invalid lease",
-                json=lambda: {"detail": "invalid or expired fencing_token"},
-            )
-            result = uploader.send(
-                job_id=42, fencing_token="tok", cycle_index=1,
-            )
-        assert result is None
-
-    def test_409_returns_none_legacy(self, uploader):
-        """Lease invalid without parseable code: best-effort returns None."""
-        with patch("backend.agent.patrol_heartbeat_uploader.requests.post") as mock_post:
-            mock_post.return_value = MagicMock(status_code=409, text="invalid lease")
-            mock_post.return_value.json.side_effect = ValueError("bad json")
-            result = uploader.send(
-                job_id=42, fencing_token="tok", cycle_index=1,
-            )
-        assert result is None
+            resp = mock_post.return_value
+            resp.status_code = 409
+            resp.json.return_value = {"detail": "invalid or expired fencing_token"}
+            if invalid_json:
+                resp.json.side_effect = ValueError("bad json")
+            result = uploader.send(job_id=42, fencing_token="tok", cycle_index=1)
+        assert result["_patrol_stop"] is PatrolStop.FENCED
+        callback.assert_not_called()
 
     def test_400_returns_none(self, uploader):
         with patch("backend.agent.patrol_heartbeat_uploader.requests.post") as mock_post:

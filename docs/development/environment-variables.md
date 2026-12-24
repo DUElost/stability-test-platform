@@ -694,6 +694,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_SMOKE_HOST_ID` | 真机冒烟脚本（sprint4_real_device_verify）的 `--host-id` 等价项，无内置默认 |
 | `STP_SMOKE_ORIGIN` | 测试用：smoke 夹具断言 origin |
 | `STP_STEP_PARAMS` | 脚本运行时注入：步骤参数 JSON（Agent→脚本协议） |
+| `STP_POWER_CYCLE_ABORT_FD` | 仅由 Python Agent 为宿主 ADB 收尾子进程注入。普通中止时为私有套接字描述符，供每轮只读核实和提交前校验当前执行权。`normal` 保留常规收尾，`denied` 禁止设备访问。运维不配置。 |
 | `STP_TEST_NATS_URL` | 仅 V2 NATS JetStream 实机容器集成测试使用的隔离地址开关，非部署配置 |
 | `STP_TEST_S3_ACCESS_KEY` | 仅 V2 S3 对象存储实机容器集成测试使用的开关凭据，非部署配置 |
 | `STP_TEST_S3_ENDPOINT` | 仅 V2 S3 对象存储实机容器集成测试使用的隔离端点开关，非部署配置 |
