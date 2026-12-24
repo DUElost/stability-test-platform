@@ -5,7 +5,7 @@ import json
 
 from .judge import Findings, verdict
 from .reclaim import check_reclaim
-from .scenario import Scenario
+from .scenario import Mismatch, Scenario
 from .timing import measurements
 
 EXIT = {"PASS": 0, "FAIL": 1, "UNVERIFIED": 2}
@@ -278,6 +278,8 @@ def paired(output, reclaim):
         issues.fail.update(follow["failures"])
         issues.missing.update(follow["missing"])
         devices = check_reclaim(output, reclaim, issues)
+    except Mismatch as exc:
+        issues.fail.add(str(exc))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         issues.missing.add("reclaim_evidence")
     rounds = follow["rounds"] if follow else []

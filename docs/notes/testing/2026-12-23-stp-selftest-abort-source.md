@@ -7,7 +7,7 @@ Class: testing
 
 ## Decision
 
-在 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637) 的逐 Job 证据、终态审计和归还结论之上，统一普通中止来源、请求前确认快照与再认领的判定。普通中止轮中每个 `ABORTED` Job 都必须来自本轮普通控制：来源为失租、换主、强制中止、非本次中止的 `ABORT_LOCAL`、`lease_invalid`、非 `abort` 的收尾或终态原因，或 Agent 控制日志没有本轮 `requested=true` 时判 `FAIL`，回执和后续再认领成功不消除原失败。来源不明或只有其余缺证时为 `UNVERIFIED`；已证实的错误优先。
+在 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637) 的逐 Job 证据、终态审计和归还结论之上，统一普通中止来源、请求前确认快照与再认领的判定。普通中止轮中每个 `ABORTED` Job 都必须来自本轮普通控制：来源为失租、换主、强制中止、非本次中止的 `ABORT_LOCAL`、`CLEANUP`、`lease_invalid`、非 `abort` 的收尾或终态原因，或 Agent 控制日志没有本轮 `requested=true` 时判 `FAIL`，回执和后续再认领成功不消除原失败。来源不明或只有其余缺证时为 `UNVERIFIED`；已证实的错误优先。
 
 含 `abort_request` 或内嵌 `diagnostics` 的新版中止轮必须保存整段及逐设备的请求前确认快照。整段或单个设备快照缺失、置空、请求/回执/控制/收尾时钟不可比时判 `UNVERIFIED`；不退回旧版宽松路径。旧版样本仍按原证据范围复判，历史 1/1 对照不需要新增快照。已证实的确认回退、前缀丢失、错误归属、重复确认或已证实停止后新发令继续判 `FAIL`；回执后就绪本身不推断停止后发令。
 
@@ -30,7 +30,7 @@ Class: testing
   tests/test_inner_import_ratchet.py -q -p no:cacheprovider --tb=short
 ```
 
-210 项通过。新增用例覆盖失租、换主、强制中止、非本次 `ABORT_LOCAL`、`lease_invalid`、非中止收尾/终态原因和控制未受理；整段/单设备/空/空值快照；旧版无快照兼容；`can_reclaim`、单轮、`replay --reclaim` 和 `proof.verify_reclaim` 的结论与原因一致；后续轮候选和租约核对。原有 10/5、2/1、1/1 断言、时钟、前缀、重复和停止后发令用例保持通过。改动文件 `ruff check`、`git diff --check` 和文档相对链接检查通过。按本分支前置基线 `STP_GATE_BASE_REF=d656e00a0` 运行 `check:quick`，19 项通过；未配置数据库连接，schema 对齐探针跳过。
+213 项通过。新增用例覆盖失租、换主、强制中止、非本次 `ABORT_LOCAL`、`CLEANUP`、`lease_invalid`、非中止收尾/终态原因和控制未受理；整段/单设备/空/空值快照；旧版无快照兼容；`can_reclaim`、单轮、`replay --reclaim` 和 `proof.verify_reclaim` 的结论与原因一致；后续轮候选和租约核对；再认领输入的候选/清单校验冲突判失败而不降级为缺证。原有 10/5、2/1、1/1 断言、时钟、前缀、重复和停止后发令用例保持通过。改动文件 `ruff check`、`git diff --check` 和文档相对链接检查通过。按本分支前置基线 `STP_GATE_BASE_REF=d656e00a0` 运行 `check:quick`，19 项通过；未配置数据库连接，schema 对齐探针跳过。
 
 ### 真实归档复判
 
@@ -54,11 +54,12 @@ Class: testing
 | --- | --- | ---: |
 | 原样样本 | PASS，可再认领 | 0 |
 | 终态原因改为 `lease_lost` / `device_lease_not_held` | FAIL，`abort_source_conflict`，`can_reclaim=false` | 1 |
-| 加入 `ABORT_LOCAL`；控制 `requested=false` | FAIL，`abort_source_conflict` | 1 |
+| 加入 `ABORT_LOCAL` 或 `CLEANUP`；控制 `requested=false` | FAIL，`abort_source_conflict` | 1 |
 | 删除整段快照或单设备快照 | UNVERIFIED，`abort_snapshot_missing`，`can_reclaim=false` | 2 |
 | 快照 Job/序列号错误、确认回退、前缀丢失 | FAIL，保留原有对应原因 | 1 |
 | 强制中止（`force=true`） | FAIL，`force_abort` | 1 |
 | 缺失请求或收尾事件 | UNVERIFIED，对应时钟/来源缺口 | 2 |
+| 再认领副本候选或清单校验矛盾 | FAIL，保留对应 `candidate_mismatch` / `foreign_manifest` | 1 |
 
 `proof.verify_reclaim` 在来源冲突和缺快照样本上不再投放后续轮；`replay --reclaim` 顶层保留原先失败或缺失的原因，后续轮自身的 PASS 只作为独立结果列在 `reclaim` 中，不覆盖第一轮判定。单轮通过仍不代表已验证再认领。
 

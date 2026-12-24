@@ -366,7 +366,8 @@ def test_independent_followup_respects_stop_or_unsafe_evidence(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "fault",
     ["lease_lost", "device_lease_not_held", "force_reason", "timeout_reason", "abort_local",
-     "lease_invalid", "teardown_lease", "teardown_timeout", "requested_false", "terminal_reason"],
+     "cleanup", "lease_invalid", "teardown_lease", "teardown_timeout", "requested_false",
+     "terminal_reason"],
 )
 def test_ordinary_abort_source_conflicts_fail(fault):
     cfg, _, r = halted()
@@ -377,6 +378,8 @@ def test_ordinary_abort_source_conflicts_fail(fault):
             fault, fault)
     elif fault == "abort_local":
         events.insert(1, dict(kind="ABORT_LOCAL", job=101, at=at(11.4)))
+    elif fault == "cleanup":
+        events.insert(1, dict(kind="CLEANUP", job=101, at=at(11.4)))
     elif fault == "lease_invalid":
         events.insert(1, dict(kind="lease_invalid", job=101, at=at(11.4), cycle=3))
     elif fault == "teardown_lease":
@@ -478,3 +481,24 @@ def test_reclaim_checks_same_candidate_and_follow_lease(tmp_path, fault, code):
         data["returned"][SN]["active_lease_type"] = "held"
     save_follow(child, cfg, manifest, data)
     assert code in report.paired(tmp_path, child)["failures"]
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [("candidate", "candidate_mismatch"), ("manifest", "foreign_manifest")],
+)
+def test_paired_reclaim_validation_mismatch_is_failure(tmp_path, change, code):
+    archive(tmp_path, *halted())
+    child = tmp_path / "child"
+    save_follow(child, *subsequent())
+    index = json.loads((child / "index.json").read_bytes())
+    if change == "candidate":
+        index["config"]["candidate"] = "f" * 40
+    else:
+        index["manifest"]["stage"] = "5x10"
+    campaign.save(child / "index.json", index)
+    paired = report.paired(tmp_path, child)
+    assert code in paired["failures"] and not paired["missing"]
+    assert report.render(tmp_path, reclaim=child) == 1
+    result = json.loads((tmp_path / "report.json").read_bytes())
+    assert result["status"] == "FAIL" and code in result["failures"]

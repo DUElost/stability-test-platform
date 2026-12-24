@@ -89,7 +89,7 @@ ROUND="$BASE/p07/next-01"
 | 时间与停止 | 请求、API 回执、Agent 处理控制、该 Job 因中止进入收尾是四个独立观测。进入收尾证明巡检已经停止。旧样本仅用回执前匹配进度的末次采样作为请求下界。回执后才就绪本身不能证明新发命令。 |
 | 停止后的命令 | 仅按同一 Job 的中止收尾日志和 U2 新命令受理核对，留出日志毫秒截断区间。若能匹配到更早的发令记录则标出时序不确定。已证实停止后新受理判失败。缺时间或时钟不可比记未验证，保留其他已证实的错误。 |
 
-自 [#4638](https://github.com/DUElost/stability-test-platform/issues/4638) 起，受中止影响的 Job 必须由本轮普通控制发起：来源为失租、换主、强制中止、非本次普通中止的 `ABORT_LOCAL` 或其他明确来源冲突时判 `FAIL`，回执和后续再认领成功不消除原失败。新版（含 `abort_request` 或内嵌 `diagnostics`）缺少整段或逐设备的 `abort_snapshot`、请求/控制/收尾时钟不可比时判 `UNVERIFIED`；已证实的确认回退、前缀丢失、错误归属、重复计数或停止后新发令仍判 `FAIL`。`replay --reclaim` 另核对后续轮使用同一候选、清单、计划、主机实例、设备 ID 和连续启动标识，归还审计沿用 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637)。
+自 [#4638](https://github.com/DUElost/stability-test-platform/issues/4638) 起，受中止影响的 Job 必须由本轮普通控制发起：来源为失租、换主、强制中止、非本次普通中止的 `ABORT_LOCAL`、`CLEANUP` 或其他明确来源冲突时判 `FAIL`，回执和后续再认领成功不消除原失败。新版（含 `abort_request` 或内嵌 `diagnostics`）缺少整段或逐设备的 `abort_snapshot`、请求/控制/收尾时钟不可比时判 `UNVERIFIED`；已证实的确认回退、前缀丢失、错误归属、重复计数或停止后新发令仍判 `FAIL`。`replay --reclaim` 另核对后续轮使用同一候选、清单、计划、主机实例、设备 ID 和连续启动标识，归还审计沿用 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637)；后续目录的候选或清单校验冲突判失败，不降级为缺证。
 
 `report.json` 的 `rounds[].abort` 列出专项确认、成功明细、平台计数和差额，`devices[].abort.attempts` 保留周期、重试序号、启动标识、时序及明细命中情况。相对时间以轮次开始为零点。在本机隔离环境用请求的 UTC 和单调时钟锚点对齐，跨时钟不一致时不推断先后。专项状态仅保留末次发令时刻，只有能与当前周期和重试序号匹配时才列出。详见 [#4581 复判样本](../../../docs/notes/testing/2026-12-23-stp-selftest-p07.md)。
 
@@ -118,7 +118,7 @@ OUT="$RUN/evidence/u4-p02"
 - `round-*.json` 保存预览参数、派发时间、主机和设备归属、故障时间线、去除普通命令后的 U2 事件、Agent 进度、Job 和步骤、专项文件字段与摘要、归还及采样。采集时先校验事件流连续性。复判按实例和序号去重，只把新 `boot_id` 及对应的系统就绪合计一次。自 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637) 起，新轮次还在索引条目和轮次文件写入 `audit_schema=1`；版本不符或缺失时标记未验证，旧版归档按显式预览特征单独识别。
 - 终端逐次打印在线、持租约和有实际进度的设备数。`report.md` 汇总每轮和每台设备，`report.json` 列出失败和缺证原因。自 [#4577](https://github.com/DUElost/stability-test-platform/issues/4577) 起，诊断字段随轮次写入并参与摘要计算。旧版根目录的 `diagnostics.json` 没有逐轮身份，复判时不自动合并。
 - `PASS` 退出 0，`FAIL` 退出 1，`UNVERIFIED` 退出 2。只有预设故障范围、重试、失败原因、终态审计、归还和清除均符合预期才通过。已证实的错误优先于缺证。未到终态的轮次不据此推断实际次数。设备在线、租约清空与物理解除效果分开记录。`unverified` 的解除回读仍待验证。
-- 本期计划使用 `stp-p1` 和 `power-cycle`，保留 7 个步骤并校验 3 个归还包。setup 和 patrol 的 `test_times=3`、等待 1 秒、重启确认 5 秒，巡检间隔 1 秒。当前 U2 未覆盖默认 watcher 和 MTK 子日志命令，计划显式设 `watcher_policy.enabled=false`、`log_prepare.mtk_sublog_cmd=null`。这两条默认路径未验证。脚本包、默认参数、预检和 Agent 保持候选原样。
+- 本期计划使用 `stp-p1` 和 `power-cycle`，保留 7 个步骤并校验 3 个归还包。当前 U2 未覆盖默认 watcher 和 MTK 子日志命令，计划显式设 `watcher_policy.enabled=false`、`log_prepare.mtk_sublog_cmd=null`。这两条默认路径未验证。脚本包、默认参数、预检和 Agent 保持候选原样。
 - 沙箱观测进程 CPU、RSS、进程数、文件描述符和临时空间。Compose 另采样 cgroup CPU 节流、内存、进程、可见文件描述符、可用的 I/O 压力和专用卷余量。心跳、租约、等待与查询时延使用采样值。现场资源上限、真实硬件、完整 Go Agent 业务和长期容量均需另验。
 
 ### 核对生效参数和诊断结果

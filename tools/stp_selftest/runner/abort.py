@@ -59,7 +59,7 @@ def boundaries(record, job, issues):
             issues.fail.add("abort_source_conflict")
         if job.get("terminal_reason") not in (None, "abort"):
             issues.fail.add("abort_source_conflict")
-        if any(e["kind"] in ("ABORT_LOCAL", "lease_invalid") for e in events):
+        if any(e["kind"] in ("ABORT_LOCAL", "CLEANUP", "lease_invalid") for e in events):
             issues.fail.add("abort_source_conflict")
         if any(e["kind"] in ("teardown", "terminal_reason") and e.get("reason") not in (None, "abort")
                for e in events):
