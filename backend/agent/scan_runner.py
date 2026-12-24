@@ -27,7 +27,8 @@ from typing import List, Optional, Sequence
 
 from .aee.paths import get_aee_local_root, get_aee_nfs_root
 from .aee.scan_scope import (
-    ScanReportMappingError, load_scan_events, report_mapping, scan_sources, stage_spill_inputs,
+    ScanReportMappingError, dedup_partition_for_platform, load_scan_events,
+    report_mapping, scan_sources, stage_spill_inputs,
 )
 from .contracts.round_report_layout import round_report_dir
 from .device_platform import detect_device_platform
@@ -478,7 +479,7 @@ class ScanRunner:
         events = (
             [
                 e for e in raw_events
-                if str(e.get("platform") or "mtk").strip().lower() == "mtk"
+                if dedup_partition_for_platform(e.get("platform")) == "mtk"
             ]
             if raw_events is not None
             else None
