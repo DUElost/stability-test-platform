@@ -36,10 +36,13 @@ Class: feature
   - 新 C 工具 `spd_dump_vbus --vbus-entry` 已在设备 `1-10.1:4` 上从 adb 关机状态完成整包刷写验证（C 入口握手日志 `step1 ack` / `SPRD4:AutoD` / `high-speed re-enumerated` / `BSL_CONNECT acknowledged` 后 FDL 写包成功）。
 - 单测：`backend/agent/tests/test_flash_firmware_unisoc_bsl_vbus.py`（12 passed）；`test_flash_lane_contract.py`、`test_vbus_flash_admission_3892.py`、`test_atomic_group_gate_u9_4206.py`、`test_pipeline_templates_stages.py`、`test_pipeline_template_script_pins_2865.py` 同步更新并通过。
 - 包/清单门禁：`check_script_packages.py --register flash_firmware_unisoc_bsl_vbus 1.0.0` 通过；`check_tool_manifest.py --base origin/main` 绿（63 族 / 352 条，相对 origin/main append-only）；`package_tool_asset.py` 登记 `spd_dump_vbus@20261223` sha `9bddc201…`。
+- 2026-12-23 生产批量验证：11 台 host、170 台 P532AA（`202612230002` 62 台、`202612220001` 61 台、`202612200001` 47 台）全部刷写成功并回读目标版本；首次批量中有 9 次失败（7 次入口打开竞态、2 次 `critical_section_enter_denied:pre_register_failed`，涉及 8 台设备），经单台补刷后全部 ONLINE；其中 15.93 的 `1-10.3.3` 与 `1-10.2.2` 设备分别经重连和下电后补刷成功。
 
 ## Revisit
 
-- 生产激活前需发布 `packages/spd_dump_vbus/20261223.tar.gz` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 到站点包源、跑 `POST /api/v1/scripts/scan`，并按需更新 Plan pin；合入不等于生效。
-- 当前 NFS 上 `P532AA_EVT_16.0_DailyBuild_userdebug_202612210001` 目录尚无 `staging_manifest.json` / `images/bsl/super_trimmed.img`，执行前需运行 `tools/dev/stage_firmware_manifest.py` 封包（本分支脚本继续按 ADR-0064 fail-closed）。
-- 存量为用户/产线若需对新脚本中断（SIGTERM）做即时断电隔离，可在后续版本补信号结算（当前异常路径已隔离，但 SIGTERM 默认终止不会走 `except`）；待真实批量任务验证后再决定是否补齐。
-- 若未来入口握手协议对所有展锐模式通用，再按新 ADR 收敛回单一工具族。
+- **已完成（2026-12-23）**：`packages/spd_dump_vbus/20261223.tar.gz` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 已发布到站点包源并完成 `POST /api/v1/scripts/scan`；`P532AA_EVT_16.0_DailyBuild_userdebug_202612230002` / `202612220001` / `202612200001` 三个版本均已用 `tools/dev/stage_firmware_manifest.py` 封包；生产控制面已切换，并在 11 台 host、170 台 P532AA 设备上完成批量刷机（15.93 两个例外端口补刷后共 16/16，170 台全部 ONLINE 且版本匹配）。
+- **全速入口 gadget 打开竞态待修**：批量中 7 次失败为 `failed to open full-speed entry gadget on <port>`（`spd_dump_vbus@20261223` 单次 `libusb_open` 与约 2 秒 full-speed 窗口竞态）；计划发布新工具版本在 full-speed 窗口内重试 open，并由新脚本版本更新 `requires_tools` 与模板 pin；旧 20261223/1.0.0 保持不可变。
+- **SIGTERM 即时断电隔离待设计**：当前异常路径会 `usb-power off` 隔离，但 SIGTERM 默认终止不走 `except`；直接补信号 `off` 会使计划结束后槽位保持断电，影响后续非 VBUS 测试，需先设计可见状态标记、恢复入口与清理顺序后再实施。
+- **控制面连接池根因已定位、暂不补兜底**：2026-12-23 18:17 的 `critical_section_enter_denied:pre_register_failed` 对应后端 `sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 5 reached, connection timed out, timeout 2.00`（同步池默认 5+5/2s，异步池 20+10），属控制面批量请求饱和；应治理同步池/路由负载，不先增加脚本重试兜底。
+- **槽位采集与主机恢复待产品化**：槽位采集/写入已立 issue #4656；主机 USB 异常恢复（2026-12-23 15.126 的 high-speed `1782:4d00` 残留 + `uhubctl` D 状态）目前写入 `docs/operations/unisoc-bsl-vbus-flash-runbook.md` §5 作为临时运维流程，平台内命令是否补充待评估。
+- **范围复议**：当前仅验证 P532AA（UMS9632）三个 userdebug 版本；若未来入口握手协议对所有展锐模式通用，再按新 ADR 裁决是否收敛回单一工具族。
