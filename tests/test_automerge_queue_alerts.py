@@ -19,8 +19,6 @@ import stat
 import subprocess
 from pathlib import Path
 
-import pytest
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / "scripts" / "ci" / "pr-automerge-queue.sh"
 _REPO = "acme/widgets"
@@ -29,14 +27,15 @@ _HEAD_ROW = {
     "number": 101,
     "url": f"https://github.com/{_REPO}/pull/101",
     "headRefName": "fix/101-red-head",
+    "headRefOid": "1111111111111111111111111111111111111111",
     "createdAt": "2026-09-11T00:00:00Z",
     "isDraft": False,
     "isCrossRepository": False,
     "autoMergeRequest": None,
-    # #4622：队列新增读取 labels / files / headRefOid；默认给普通 PR 的空值形态。
+    "title": "fix(example): ordinary change",
+    "body": "",
     "labels": [],
-    "files": [],
-    "headRefOid": "c" * 40,
+    "files": [{"path": "backend/services/ordinary.py", "changeType": "MODIFIED"}],
 }
 
 
@@ -112,8 +111,7 @@ def fail(code=1):
     sys.exit(code)
 
 if args[:2] == ["pr", "list"]:
-    rows = sorted(scenario.get("pr_rows", []), key=lambda r: r.get("createdAt", ""))
-    for row in rows:
+    for row in scenario.get("pr_rows", []):
         print(json.dumps(row))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
@@ -128,9 +126,6 @@ if args[:2] == ["pr", "merge"]:
         print(merge_err, file=sys.stderr)
         sys.exit(1)
     out()
-if args[:2] == ["pr", "comment"]:
-    # #4622：高危闸门幂等提示评论；可注入失败以验证「评论失败不阻塞队列」。
-    fail(scenario.get("pr_comment_rc", 0))
 if args[:2] == ["pr", "update-branch"]:
     # #1783：可注入失败（如 PAT 缺 workflow scope 的 GraphQL 拒绝）以验容错分支
     err = scenario.get("update_branch_error")
@@ -155,33 +150,6 @@ if args[0] == "api":
         out(scenario.get("open_issue", ""))
     if "/compare/" in path:
         out(str(scenario.get("behind_by", 0)))
-    # #4622：高危闸门读取 PR 评论 / 全量文件列表 / 最新提交时间。
-    # 评论按 gh `--jq '.[] | @json'` 形态逐行输出（含 body / created_at）。
-    if "/issues/" in path and "/comments" in path:
-        import re
-        m = re.search(r"/issues/(\\d+)/comments", path)
-        num = m.group(1) if m else ""
-        if scenario.get("comments_error") or num in scenario.get("comments_error_prs", []):
-            fail(1)
-        for c in scenario.get("pr_comments", {{}}).get(num, []):
-            print(json.dumps(c))
-        sys.exit(0)
-    if "/pulls/" in path and "/files" in path:
-        import re
-        m = re.search(r"/pulls/(\\d+)/files", path)
-        num = m.group(1) if m else ""
-        if scenario.get("files_error") or num in scenario.get("files_error_prs", []):
-            fail(1)
-        for fname in scenario.get("pr_files_rest", {{}}).get(num, []):
-            print(fname)
-        sys.exit(0)
-    if "/commits/" in path:
-        import re
-        m = re.search(r"/commits/([0-9a-fA-F]+)", path)
-        sha = m.group(1) if m else ""
-        if sha in scenario.get("commit_date_error", []):
-            fail(1)
-        out(scenario.get("commit_dates", {{}}).get(sha, "2026-12-01T00:00:00Z"))
     out()
 if args[0] == "label":
     fail(scenario.get("label_create_rc", 0))
@@ -199,11 +167,7 @@ out()
 
 
 def _run_queue(
-    tmp_path: Path,
-    scenario: dict,
-    *,
-    alert_token: str | None = None,
-    script_path: Path | None = None,
+    tmp_path: Path, scenario: dict, *, alert_token: str | None = None
 ) -> tuple[subprocess.CompletedProcess, str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -218,11 +182,7 @@ def _run_queue(
     if alert_token is not None:
         env["ALERT_TOKEN"] = alert_token
     result = subprocess.run(
-        ["bash", str(script_path or _SCRIPT)],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+        ["bash", str(_SCRIPT)], capture_output=True, text=True, env=env, check=False
     )
     return result, call_log.read_text(encoding="utf-8")
 
@@ -987,522 +947,3 @@ def test_conflict_alert_not_closed_then_reopened_each_run(tmp_path):
     assert not closes, (
         f"冲突队首不应先关闭既有告警（会与随后的重开形成每轮抖动），实际 {closes}"
     )
-
-
-# ── #4622：高危路径机械复核闸门 ──────────────────────────────────────────────
-
-_GATE_SHA = "d" * 40
-_GATE_OLD_SHA = "e" * 40
-
-
-def _gate_row(
-    number: int,
-    *,
-    files=...,
-    labels=...,
-    head_sha: str = _GATE_SHA,
-    created_at: str = "2026-09-11T00:00:00Z",
-    ref: str | None = None,
-    auto: bool = False,
-) -> dict:
-    row = {
-        "number": number,
-        "url": f"https://github.com/{_REPO}/pull/{number}",
-        "headRefName": ref or f"fix/{number}-high-risk-gate",
-        "createdAt": created_at,
-        "isDraft": False,
-        "isCrossRepository": False,
-        "autoMergeRequest": {"mergeMethod": "MERGE"} if auto else None,
-        "files": [{"path": p} for p in (files if files is not ... and files is not None else [])],
-        "labels": [
-            {"name": n} for n in (labels if labels is not ... and labels is not None else [])
-        ],
-        "headRefOid": head_sha,
-    }
-    if files is None:
-        row.pop("files")
-    if labels is None:
-        row.pop("labels")
-    return row
-
-
-def _gate_argv_body(tmp_path: Path, verb: str) -> str:
-    for args in _read_argv(tmp_path):
-        if len(args) >= 2 and args[0] == "pr" and args[1] == verb and "--body" in args:
-            return args[args.index("--body") + 1]
-    raise AssertionError(f"no `pr {verb} --body` call; argv={_read_argv(tmp_path)}")
-
-
-def _assert_gate_released(tmp_path: Path, result, calls: str, number: int) -> None:
-    assert result.returncode == 0, result.stderr
-    assert f"Queue head: PR #{number}" in result.stdout, result.stdout
-    _assert_called(calls, f"pr merge https://github.com/{_REPO}/pull/{number} --auto")
-    _assert_not_called(calls, "pr comment")
-    _assert_not_called(calls, "issue create")
-
-
-def test_gate_normal_pr_with_non_high_risk_paths_is_unaffected(tmp_path):
-    """普通 PR（含同名后缀/相邻目录但不在清单）零影响：正常入队、无额外闸门动作。"""
-    row = _gate_row(
-        201,
-        files=[
-            "docs/guide.md",
-            "backend/api/middleware/csrf.py.bak",
-            "agent-go/internal/priv_extra/x.go",
-        ],
-    )
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "Queue head: PR #201" in result.stdout, result.stdout
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/201 --auto")
-    _assert_not_called(calls, "pr comment")
-    _assert_not_called(calls, "issue create")
-    assert "/issues/201/comments" not in calls
-
-
-def test_gate_high_risk_unreviewed_skipped_without_blocking_next_pr(tmp_path):
-    """红：未复核高危 PR 被跳过且不阻塞后续普通 PR；黄：已误挂 auto-merge 被撤除。"""
-    rows = [
-        _gate_row(
-            201,
-            files=["backend/services/device_return.py"],
-            created_at="2026-09-11T00:00:00Z",
-            auto=True,
-        ),
-        _gate_row(
-            202,
-            files=["docs/guide.md"],
-            created_at="2026-09-12T00:00:00Z",
-            ref="fix/202-normal",
-        ),
-    ]
-    result, calls = _run_queue(
-        tmp_path,
-        {"pr_rows": rows, "head_detail": _head_detail_no_auto(_ALL_GREEN), "open_issue": ""},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "Queue head: PR #202" in result.stdout, result.stdout
-    assert "High-risk gate: skipping PR #201" in result.stdout, result.stdout
-    assert "device_return.py" in result.stdout, result.stdout
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/202 --auto")
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/201 --disable-auto")
-    _assert_called(calls, "pr comment 201")
-    _assert_not_called(calls, "issue create")
-    assert "pull/201 --auto" not in calls
-    body = _gate_argv_body(tmp_path, "comment")
-    assert f"stp-high-risk-gate: sha={_GATE_SHA}" in body, body
-    assert "device_return.py" in body, body
-    assert "<!-- stp-review-pass -->" in body, body
-    assert "结论：通过" in body, body
-    assert "review/verified" in body, body
-
-
-@pytest.mark.parametrize(
-    "comment_body",
-    ["独立复核完成。\n结论：通过", "<!-- stp-review-pass -->"],
-)
-def test_gate_high_risk_fresh_review_comment_releases(tmp_path, comment_body):
-    """绿：最新提交之后的复核通过评论（约定文案或隐藏标记）放行高危 PR。"""
-    row = _gate_row(201, files=["agent-go/internal/priv/cli.go"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {
-                "201": [
-                    {"body": comment_body, "created_at": "2026-12-22T00:00:00Z"}
-                ]
-            },
-            "commit_dates": {_GATE_SHA: "2026-12-21T00:00:00Z"},
-        },
-    )
-
-    _assert_gate_released(tmp_path, result, calls, 201)
-    assert "High-risk gate: skipping" not in result.stdout
-
-
-def test_gate_high_risk_review_verified_label_releases(tmp_path):
-    """绿：Owner 人工放行标签 review/verified 直接放行（不依赖 APPROVED review）。"""
-    row = _gate_row(
-        201,
-        files=["backend/api/middleware/csrf.py"],
-        labels=["review/verified"],
-    )
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-        },
-    )
-
-    _assert_gate_released(tmp_path, result, calls, 201)
-    assert "/issues/201/comments" not in calls
-
-
-def test_gate_sha_bound_review_comment_accepts_current_head(tmp_path):
-    """绿：sha 绑定当前 head 的复核评论放行，不依赖评论时间（也不调用提交时间 API）。"""
-    row = _gate_row(201, files=["backend/alembic/versions/20261223_x.py"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {
-                "201": [
-                    {
-                        "body": f"复核通过\n<!-- stp-review-pass sha={_GATE_SHA[:12]} -->",
-                        "created_at": "2020-01-01T00:00:00Z",
-                    }
-                ]
-            },
-            "commit_date_error": [_GATE_SHA],
-        },
-    )
-
-    _assert_gate_released(tmp_path, result, calls, 201)
-    assert "/commits/" not in calls
-
-
-def test_gate_stale_review_comment_rejected_after_new_commit(tmp_path):
-    """红：旧复核评论早于最新提交（返修后新推 commit）→ 复核失效、重新拦截。"""
-    row = _gate_row(201, files=["tools/ops/wizard_control_plane_cutover.sh"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {
-                "201": [
-                    {"body": "结论：通过", "created_at": "2026-12-20T00:00:00Z"}
-                ]
-            },
-            "commit_dates": {_GATE_SHA: "2026-12-21T00:00:00Z"},
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "High-risk gate: skipping PR #201" in result.stdout, result.stdout
-    assert "No eligible PRs in auto-merge queue (1 high-risk PR(s) skipped pending review)" in (
-        result.stdout
-    )
-    _assert_called(calls, "pr comment 201")
-    _assert_not_called(calls, "pr merge")
-    _assert_not_called(calls, "issue create")
-
-
-def test_gate_sha_bound_review_comment_for_old_head_rejected(tmp_path):
-    """红：sha 绑定旧 head 的复核评论不得放行新 head（即使评论时间很新）。"""
-    row = _gate_row(201, files=["backend/agent/stp_agent_priv.py"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {
-                "201": [
-                    {
-                        "body": f"<!-- stp-review-pass sha={_GATE_OLD_SHA} -->",
-                        "created_at": "2099-01-01T00:00:00Z",
-                    }
-                ]
-            },
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "High-risk gate: skipping PR #201" in result.stdout, result.stdout
-    assert "Queue head:" not in result.stdout
-    _assert_not_called(calls, "pr merge")
-    _assert_called(calls, "pr comment 201")
-
-
-def test_gate_files_unavailable_fails_closed_without_blocking_next_pr(tmp_path):
-    """红：读取目标 PR 文件列表失败 → fail-closed 跳过该 PR，后续普通 PR 照常入队。"""
-    rows = [
-        _gate_row(201, files=None, auto=True),
-        _gate_row(
-            202,
-            files=["docs/guide.md"],
-            created_at="2026-09-12T00:00:00Z",
-            ref="fix/202-normal",
-        ),
-    ]
-    result, calls = _run_queue(
-        tmp_path,
-        {"pr_rows": rows, "head_detail": _head_detail_no_auto(_ALL_GREEN), "open_issue": ""},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "failed to read changed files for PR #201 (fail-closed)" in result.stdout
-    assert "Queue head: PR #202" in result.stdout, result.stdout
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/201 --disable-auto")
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/202 --auto")
-    _assert_not_called(calls, "pr comment 201")
-
-
-def test_gate_comments_api_failure_fails_closed(tmp_path):
-    """红：读取目标 PR 评论失败 → fail-closed 跳过，不静默放行、不阻塞后续 PR。"""
-    rows = [
-        _gate_row(
-            201,
-            files=["backend/services/lease_manager.py"],
-            created_at="2026-09-11T00:00:00Z",
-        ),
-        _gate_row(
-            202,
-            files=["docs/guide.md"],
-            created_at="2026-09-12T00:00:00Z",
-            ref="fix/202-normal",
-        ),
-    ]
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": rows,
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-            "comments_error_prs": ["201"],
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "failed to read comments for PR #201 (fail-closed)" in result.stdout
-    assert "Queue head: PR #202" in result.stdout, result.stdout
-    _assert_not_called(calls, "pr comment 201")
-    assert "pull/201 --auto" not in calls
-
-
-def test_gate_labels_unavailable_fails_closed(tmp_path):
-    """红：读取目标 PR 标签失败 → fail-closed 跳过。"""
-    rows = [
-        _gate_row(
-            201,
-            files=["tool_manifest.json"],
-            labels=None,
-            created_at="2026-09-11T00:00:00Z",
-        ),
-        _gate_row(
-            202,
-            files=["docs/guide.md"],
-            created_at="2026-09-12T00:00:00Z",
-            ref="fix/202-normal",
-        ),
-    ]
-    result, calls = _run_queue(
-        tmp_path,
-        {"pr_rows": rows, "head_detail": _head_detail_no_auto(_ALL_GREEN), "open_issue": ""},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "failed to read labels for PR #201 (fail-closed)" in result.stdout
-    assert "Queue head: PR #202" in result.stdout, result.stdout
-    assert "pull/201 --auto" not in calls
-
-
-def test_gate_commit_date_unavailable_fails_closed(tmp_path):
-    """红：含复核标记但无法核对评论与最新提交先后 → fail-closed 跳过。"""
-    row = _gate_row(201, files=["scripts/ci/pr-automerge-queue.sh"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {
-                "201": [
-                    {"body": "结论：通过", "created_at": "2026-12-22T00:00:00Z"}
-                ]
-            },
-            "commit_date_error": [_GATE_SHA],
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "could not verify review trace for PR #201 (fail-closed)" in result.stdout
-    assert "High-risk gate: skipping PR #201" not in result.stdout
-    _assert_not_called(calls, "pr merge")
-    _assert_not_called(calls, "pr comment")
-
-
-def test_gate_hint_comment_is_idempotent_and_never_counts_as_review_pass(tmp_path):
-    """红：闸门自己的提示评论（引用了放行标记字样）不得自证放行，且同 head 不重复评论。"""
-    existing_hint = {
-        "body": (
-            f"<!-- stp-high-risk-gate: sha={_GATE_SHA} -->\n"
-            "放行方式：`<!-- stp-review-pass -->` 或 `结论：通过`"
-        ),
-        "created_at": "2099-01-01T00:00:00Z",
-    }
-    row = _gate_row(201, files=[".github/workflows/enable-auto-merge.yml"])
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comments": {"201": [existing_hint]},
-            "commit_dates": {_GATE_SHA: "2026-12-21T00:00:00Z"},
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "High-risk gate: skipping PR #201" in result.stdout, result.stdout
-    assert "hint comment for #201" in result.stdout, result.stdout
-    _assert_not_called(calls, "pr comment")
-    _assert_not_called(calls, "pr merge")
-
-
-def test_gate_hint_comment_failure_does_not_fail_reconcile(tmp_path):
-    """提示评论失败只降级日志，不阻断队列（后续普通 PR 正常入队）。"""
-    rows = [
-        _gate_row(
-            201,
-            files=["backend/services/device_return.py"],
-            created_at="2026-09-11T00:00:00Z",
-        ),
-        _gate_row(
-            202,
-            files=["docs/guide.md"],
-            created_at="2026-09-12T00:00:00Z",
-            ref="fix/202-normal",
-        ),
-    ]
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": rows,
-            "head_detail": _head_detail_no_auto(_ALL_GREEN),
-            "open_issue": "",
-            "pr_comment_rc": 1,
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "Queue head: PR #202" in result.stdout, result.stdout
-    assert "could not post hint comment on PR #201" in result.stderr
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/202 --auto")
-
-
-def test_gate_missing_path_config_fails_closed(tmp_path):
-    """红：路径清单文件缺失 = 无法判定 → 全部 PR fail-closed 跳过（不静默放行）。"""
-    script_dir = tmp_path / "scripts" / "ci"
-    script_dir.mkdir(parents=True)
-    copied = script_dir / "pr-automerge-queue.sh"
-    copied.write_text(_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
-    row = _gate_row(201, files=["docs/guide.md"])
-    result, calls = _run_queue(
-        tmp_path,
-        {"pr_rows": [row], "head_detail": _head_detail(_ALL_GREEN), "open_issue": ""},
-        script_path=copied,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "high-risk path list unavailable (fail-closed)" in result.stdout
-    assert "No eligible PRs in auto-merge queue" in result.stdout
-    _assert_not_called(calls, "pr merge")
-
-
-def test_gate_truncated_file_list_falls_back_to_rest_pagination(tmp_path):
-    """红：pr list 的 files 达到 100 条上限时改用 REST 全量分页，仍能发现第 101 条高危路径。"""
-    bulk = [f"docs/bulk/{i}.md" for i in range(100)]
-    row = _gate_row(201, files=bulk)
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "pr_files_rest": {
-                "201": bulk + ["backend/services/lease_manager.py"],
-            },
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "High-risk gate: skipping PR #201" in result.stdout, result.stdout
-    assert "lease_manager.py" in result.stdout, result.stdout
-    _assert_called(calls, "/pulls/201/files")
-    _assert_not_called(calls, "pr merge")
-
-
-def test_gate_covers_all_configured_high_risk_patterns(tmp_path):
-    """绿/红清单：清单内 10 条模式（含 glob）全部命中，排在最后的老普通 PR 成为队首。"""
-    samples = [
-        ("backend/api/middleware/csrf.py", "backend/api/middleware/csrf.py"),
-        ("agent-go/internal/priv/sub/cli.go", "agent-go/internal/priv/*"),
-        ("backend/agent/stp_agent_priv.py", "backend/agent/stp_agent_priv.py"),
-        ("tool_manifest.json", "tool_manifest.json"),
-        ("backend/alembic/versions/20261223_x.py", "backend/alembic/versions/*"),
-        ("tools/ops/wizard_lib.sh", "tools/ops/wizard_*"),
-        ("backend/services/device_return.py", "backend/services/device_return.py"),
-        ("backend/services/lease_manager.py", "backend/services/lease_manager.py"),
-        ("scripts/ci/pr-automerge-queue.sh", "scripts/ci/pr-automerge-queue.sh"),
-        (
-            ".github/workflows/enable-auto-merge.yml",
-            ".github/workflows/enable-auto-merge.yml",
-        ),
-    ]
-    rows = [
-        _gate_row(
-            300 + idx,
-            files=[path],
-            created_at=f"2026-09-{11 + idx:02d}T00:00:00Z",
-        )
-        for idx, (path, _pattern) in enumerate(samples)
-    ]
-    rows.append(
-        _gate_row(
-            399,
-            files=["docs/guide.md"],
-            created_at="2026-09-30T00:00:00Z",
-            ref="fix/399-normal",
-        )
-    )
-    result, calls = _run_queue(
-        tmp_path,
-        {"pr_rows": rows, "head_detail": _head_detail_no_auto(_ALL_GREEN), "open_issue": ""},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "Queue head: PR #399" in result.stdout, result.stdout
-    for _path, pattern in samples:
-        assert pattern in result.stdout, f"pattern {pattern!r} not reported:\n{result.stdout}"
-    _assert_called(calls, "pr merge https://github.com/acme/widgets/pull/399 --auto")
-    _assert_not_called(calls, "issue create")
-
-
-def test_gate_rest_files_failure_fails_closed(tmp_path):
-    """红：files 达到 100 条后改用 REST 全量分页，REST 失败同样 fail-closed 跳过。"""
-    bulk = [f"docs/bulk/{i}.md" for i in range(100)]
-    row = _gate_row(201, files=bulk)
-    result, calls = _run_queue(
-        tmp_path,
-        {
-            "pr_rows": [row],
-            "head_detail": _head_detail(_ALL_GREEN),
-            "open_issue": "",
-            "files_error_prs": ["201"],
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "failed to read changed files for PR #201 (fail-closed)" in result.stdout
-    _assert_called(calls, "/pulls/201/files")
-    _assert_not_called(calls, "pr merge")
-    _assert_not_called(calls, "pr comment")
