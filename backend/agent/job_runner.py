@@ -177,7 +177,7 @@ class JobRunnerState:
             return False
         return False
 
-    def request_abort(self, job_id: int, *, force: bool = False) -> bool:
+    def request_abort(self, job_id: int, *, force: bool = False, from_control: bool = False) -> bool:
         """Keep worker ownership until it uploads the post-termination ACK."""
         with self.active_jobs_lock:
             if job_id not in self.active_job_ids:
@@ -185,6 +185,16 @@ class JobRunnerState:
             self.abort_requested_job_ids.add(job_id)
             if force:
                 self.force_abort_job_ids.add(job_id)
+            # Recovery and shutdown also call request_abort. Only a control addressed
+            # to this particular attached worker authorizes an abort readback.
+            current = self.active_runners.get(job_id)
+            if (from_control and job_id not in self.force_abort_job_ids and current
+                    and current[0] == self.active_job_tokens.get(job_id)):
+                mark = getattr(current[1], "mark_control_abort", None)
+            else:
+                mark = None
+        if callable(mark):
+            mark()
         self.cancel_runner(job_id, force=force)
         return True
 

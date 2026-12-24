@@ -728,7 +728,7 @@ def build_control_handler(
                 # ADR-0065: force=true 立即杀临界区进程组；普通 abort 保 grant。
                 job_runner_state = deps.job_runner_state
                 if job_runner_state is not None:
-                    requested = job_runner_state.request_abort(job_id, force=force)
+                    requested = job_runner_state.request_abort(job_id, force=force, from_control=True)
                 else:
                     requested = False
                 deps.coordinator.cancel_waiting_job(job_id)
