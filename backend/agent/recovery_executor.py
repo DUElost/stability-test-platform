@@ -149,7 +149,11 @@ def _cleanup_after_job_exit(
         if job_was_active:
             active_job_ids.discard(job_id)
             active_job_tokens.pop(job_id, None)
-            if device_id is not None:
+            # A different job may already occupy this device when the old
+            # patrol returns from recovery HTTP (#4578).
+            if device_id is not None and (
+                active_device_owner is None or active_device_owner.get(device_id) in (None, job_id)
+            ):
                 active_device_ids.discard(device_id)
                 if active_device_owner is not None and active_device_owner.get(device_id) == job_id:
                     active_device_owner.pop(device_id, None)

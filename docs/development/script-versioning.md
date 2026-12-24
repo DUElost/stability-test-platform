@@ -38,6 +38,13 @@ tool_manifest.json                                # Git 唯一事实源：<name>
   可选覆盖 `STP_TOOL_MANIFEST` / `STP_PACKAGES_ROOT`，运行机路径锚仍由 `STP_SCRIPT_RUNTIME_ROOT` 决定；
 - **执行**：Agent 按行上 `package_sha256` 拉包到 `tools_cache` 执行（`STP_SCRIPT_PACKAGES=strict`，
   fleet 已于 2026-09-23 全部切换）；`verify_scripts` 按整包核验并预热；主机上不再有脚本目录。
+  预热只减少首次执行的开销。Python Agent 的并发调用可以从空缓存直接开始。
+  - 本机缓存按根目录、包名和版本分别发布。未命中时，Agent 在包名目录下对
+    `.<version>.lock` 取得独占文件锁，再检查 `.stp-verified`。同一版本的线程和进程
+    复用先到者的结果。锁文件随缓存保留，持锁进程退出后内核释放锁。
+  - 标记缺失或格式损坏时，Agent 在私有目录完成整包摘要校验、归档成员检查和解包，
+    写入标记后才将完整目录移到版本路径。有效标记与请求摘要冲突或标记读取出错时，
+    Agent 必须保留原目录并拒绝本次请求。已发布版本的内容变更必须使用新版本号。
 
 - **待激活对账（#2931）**：「合入 → 到部署树 → scan 注册 → `plan_step` 重指」四道里，
   第 3 道做没做此前无任何东西会喊（`check_unreferenced_script_versions` 的输入是

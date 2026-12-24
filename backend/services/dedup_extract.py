@@ -211,8 +211,9 @@ def run_extract_sync(plan_run_id: int) -> int:
       -1    no merge artifact
       -2    NFS root not configured
       -3    no CURRENT partition (dedup-first only) -- ADR-0062 D13 第 4 条
-      -4    MTK 分区是 Owner 点名候选、正在等能力证据，模式尚未固化 —— 本次不提取
-            （#4043 规划裁决第 2 项）。混合运行的展锐现行分区仍照常提取。
+      -4    存在候选分区（MTK / UNISOC）等待能力证据、模式尚未固化，且没有其它现行
+            分区 —— 本次不提取（#4043 规划裁决第 2 项、#4533）；混合运行仍照常提取
+            其余现行分区。
     """
     # CodeQL py/path-injection (#70): all callers pass an int (FastAPI path
     # param / SAQ task), but normalize defensively before any DB query or path
