@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import copy
 import hashlib
 import ipaddress
 import json
@@ -1407,9 +1408,13 @@ def _build_ansible_inventory_file(
     inv_fd, inv_path = tempfile.mkstemp(
         prefix=".stp-cap-inv-", suffix=".json", dir=str(ansible_dir), text=True
     )
-    with os.fdopen(inv_fd, "w", encoding="utf-8") as fh:
-        json.dump(inventory_doc, fh, ensure_ascii=False)
-        fh.write("\n")
+    try:
+        with os.fdopen(inv_fd, "w", encoding="utf-8") as fh:
+            json.dump(inventory_doc, fh, ensure_ascii=False)
+            fh.write("\n")
+    except BaseException:
+        _unlink_quietly(inv_path)
+        raise
     return inv_path
 
 
@@ -1417,9 +1422,20 @@ def _build_extra_vars_file(*, ansible_dir: Path, extra_vars: dict[str, Any]) -> 
     ev_fd, ev_path = tempfile.mkstemp(
         prefix=".stp-cap-vars-", suffix=".json", dir=str(ansible_dir), text=True
     )
-    with os.fdopen(ev_fd, "w", encoding="utf-8") as fh:
-        json.dump(extra_vars, fh, ensure_ascii=False)
+    try:
+        with os.fdopen(ev_fd, "w", encoding="utf-8") as fh:
+            json.dump(extra_vars, fh, ensure_ascii=False)
+    except BaseException:
+        _unlink_quietly(ev_path)
+        raise
     return ev_path
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def prepare_capability_converge(
@@ -1524,21 +1540,28 @@ def prepare_capability_converge(
     inv_path = _build_ansible_inventory_file(
         ansible_dir=ansible_dir, ip=ip, port=port, creds=creds
     )
-    extra_vars = {
-        "agent_host_id": host_id,
-        "agent_install_dir": REMOTE_INSTALL_DIR_DEFAULT,
-        "agent_cap_action": action,
-        "agent_ensure_flash_prereqs": want_flash,
-        "agent_configure_usbnet": want_usbnet,
-        "agent_usbnet_enabled": usbnet_enabled,
-        "agent_usbnet_verify_pubkey": usbnet_pubkey,
-        "agent_usbnet_allowed_usb_ports": usbnet_ports,
-        "agent_usbnet_allowed_egresses": usbnet_egresses,
-        "agent_usbnet_max_devices": usbnet_max_dev,
-        "agent_usbnet_egress_profiles": usbnet_profiles,
-        "agent_usbnet_env_value": "true" if usbnet_enabled else "false",
-    }
-    ev_path = _build_extra_vars_file(ansible_dir=ansible_dir, extra_vars=extra_vars)
+    created_paths: list[str] = [inv_path]
+    try:
+        extra_vars = {
+            "agent_host_id": host_id,
+            "agent_install_dir": REMOTE_INSTALL_DIR_DEFAULT,
+            "agent_cap_action": action,
+            "agent_ensure_flash_prereqs": want_flash,
+            "agent_configure_usbnet": want_usbnet,
+            "agent_usbnet_enabled": usbnet_enabled,
+            "agent_usbnet_verify_pubkey": usbnet_pubkey,
+            "agent_usbnet_allowed_usb_ports": usbnet_ports,
+            "agent_usbnet_allowed_egresses": usbnet_egresses,
+            "agent_usbnet_max_devices": usbnet_max_dev,
+            "agent_usbnet_egress_profiles": usbnet_profiles,
+            "agent_usbnet_env_value": "true" if usbnet_enabled else "false",
+        }
+        ev_path = _build_extra_vars_file(ansible_dir=ansible_dir, extra_vars=extra_vars)
+        created_paths.append(ev_path)
+    except BaseException:
+        for p in created_paths:
+            _unlink_quietly(p)
+        raise
 
     env = dict(os.environ)
     if ansible_cfg.exists():
@@ -1557,11 +1580,8 @@ def prepare_capability_converge(
     ]
 
     def cleanup() -> None:
-        for p in (inv_path, ev_path):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+        for p in created_paths:
+            _unlink_quietly(p)
 
     return {
         "ok": True,
@@ -1804,6 +1824,76 @@ def _mark_policies_in_progress(
     db.commit()
 
 
+_POLICY_PROGRESS_SNAPSHOT_FIELDS = (
+    "target_state",
+    "policy_version",
+    "updated_by",
+    "updated_at",
+    "target_digest",
+    "target_version",
+    "rollback_snapshot",
+    "rollback_snapshot_digest",
+    "convergence_stage",
+    "last_error",
+)
+
+
+def _capture_policy_progress_snapshot(
+    db: Session,
+    host_id: str,
+    *,
+    capabilities: list[str],
+) -> dict[str, Optional[dict[str, Any]]]:
+    """Capture targeted policy state before ``_mark_policies_in_progress`` (#4606-2)."""
+    rows = _policy_rows_by_cap(db, host_id)
+    snapshot: dict[str, Optional[dict[str, Any]]] = {}
+    for cap_id in capabilities:
+        policy = rows.get(cap_id)
+        if policy is None:
+            snapshot[cap_id] = None
+            continue
+        snapshot[cap_id] = {
+            field: copy.deepcopy(getattr(policy, field))
+            for field in _POLICY_PROGRESS_SNAPSHOT_FIELDS
+        }
+    return snapshot
+
+
+def _restore_policy_progress_snapshot(
+    host_id: str,
+    snapshot: Optional[dict[str, Optional[dict[str, Any]]]],
+) -> None:
+    """Restore pre-mark policy state after ``RunConsole.start`` fails (#4606-2)."""
+    if snapshot is None:
+        return
+    db = _core_database.SessionLocal()
+    try:
+        host = db.get(Host, host_id)
+        if host is None:
+            return
+        rows = _policy_rows_by_cap(db, host_id)
+        for cap_id, prev in snapshot.items():
+            policy = rows.get(cap_id)
+            if policy is None:
+                continue
+            if prev is None:
+                db.delete(policy)
+                continue
+            for field, value in prev.items():
+                setattr(policy, field, value)
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            "capability_progress_rollback_failed host=%s", host_id, exc_info=True
+        )
+    finally:
+        db.close()
+
+
 def start_capability_runconsole(
     host_id: str,
     *,
@@ -1834,23 +1924,35 @@ def start_capability_runconsole(
             "message": prep.get("message", "prepare failed"),
         }
 
-    # Persist snapshot and mark targeted capability rows in_progress before spawning RunConsole
-    mark_db = _core_database.SessionLocal()
-    try:
-        host = mark_db.get(Host, host_id)
-        if host is not None:
-            _mark_policies_in_progress(
-                mark_db,
-                host,
-                capabilities=capabilities,
-                action=action,
-                initiated_by=initiated_by,
-                upsert_missing=not compat_flash_audit,
-            )
-    finally:
-        mark_db.close()
-
     cleanup: Callable[[], None] = prep["cleanup"]
+
+    # Persist snapshot and mark targeted capability rows in_progress before spawning RunConsole.
+    # Capture pre-mark state so a failed start rolls convergence_stage back instead of leaving
+    # rows permanently stuck in in_progress; any DB exception before handoff must also release
+    # the credential-bearing temporary files created by prepare.
+    progress_snapshot: Optional[dict[str, Optional[dict[str, Any]]]] = None
+    try:
+        mark_db = _core_database.SessionLocal()
+        try:
+            host = mark_db.get(Host, host_id)
+            if host is not None:
+                progress_snapshot = _capture_policy_progress_snapshot(
+                    mark_db, host_id, capabilities=capabilities
+                )
+                _mark_policies_in_progress(
+                    mark_db,
+                    host,
+                    capabilities=capabilities,
+                    action=action,
+                    initiated_by=initiated_by,
+                    upsert_missing=not compat_flash_audit,
+                )
+        finally:
+            mark_db.close()
+    except BaseException:
+        cleanup()
+        raise
+
     run_key = f"capabilities:{host_id}"
     label = f"capabilities({','.join(capabilities)}) {prep.get('ip') or host_id}"
 
@@ -1875,18 +1977,23 @@ def start_capability_runconsole(
                 completed.set()
                 _ACTIVE_CONSOLE_BY_HOST.pop(host_id, None)
 
-    wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
-        host_id,
-        gate_holder,
-        on_complete,
-        session_factory=lambda: _core_database.SessionLocal(),
-        on_limit=lambda: (
-            RunConsole.instance().cancel(started_run_id[0], wait=False)
-            if started_run_id
-            else None
-        ),
-        on_after_release=on_after_release,
-    )
+    try:
+        wrapped_on_complete, abort_gate = wrap_runconsole_with_upgrade_gate(
+            host_id,
+            gate_holder,
+            on_complete,
+            session_factory=lambda: _core_database.SessionLocal(),
+            on_limit=lambda: (
+                RunConsole.instance().cancel(started_run_id[0], wait=False)
+                if started_run_id
+                else None
+            ),
+            on_after_release=on_after_release,
+        )
+    except BaseException:
+        cleanup()
+        _restore_policy_progress_snapshot(host_id, progress_snapshot)
+        raise
 
     try:
         console_run_id = RunConsole.instance().start(
@@ -1900,6 +2007,7 @@ def start_capability_runconsole(
     except RunKeyBusyError:
         cleanup()
         abort_gate()
+        _restore_policy_progress_snapshot(host_id, progress_snapshot)
         existing = get_active_capability_console_id(host_id)
         busy_msg = (
             "flash prereqs already in progress"
@@ -1915,7 +2023,13 @@ def start_capability_runconsole(
     except RunConsoleError as exc:
         cleanup()
         abort_gate()
+        _restore_policy_progress_snapshot(host_id, progress_snapshot)
         return {"ok": False, "code": "RUN_CONSOLE_ERROR", "message": str(exc)}
+    except BaseException:
+        cleanup()
+        abort_gate()
+        _restore_policy_progress_snapshot(host_id, progress_snapshot)
+        raise
 
     started_run_id.append(console_run_id)
     register_active_runconsole_if_running(
