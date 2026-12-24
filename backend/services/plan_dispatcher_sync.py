@@ -20,8 +20,10 @@ from backend.agent.contracts.legacy_aee import LEGACY_AEE_SCRIPT_NAMES
 from backend.agent.contracts.pipeline_validator import validate_pipeline_def
 from backend.services.vbus_flash_admission import (
     is_vbus_flash_lifecycle,
+    is_vbus_flash_plan_steps,
     is_vbus_flash_snapshot,
 )
+from backend.services.vbus_usb_presence import usb_power_isolation_for
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import DeviceStatus, HostStatus, JobStatus, LeaseStatus, PlanRunStatus
 from backend.models.host import Device, Host
@@ -834,6 +836,63 @@ def assert_atomic_protection_gate(
     )
 
 
+def assert_usb_power_isolation_gate(
+    db: Session,
+    plan_id: int,
+    device_ids: list[int],
+    steps: list[PlanStep] | None = None,
+) -> None:
+    """展锐 VBUS 断电隔离标记硬闸：非 VBUS 计划不得派发到被隔离槽位。
+
+    VBUS 刷机步骤本身会执行 off → on 并自然覆盖隔离态，放行；其它计划（稳定性、
+    ADB 刷机、OOBE 等）若命中隔离设备则明确阻断，操作者必须先确认设备状态并按运行
+    手册显式恢复供电或安排 VBUS 重刷（不允许默默失败/上电）。
+    """
+    if not device_ids:
+        return
+    if steps is None:
+        steps = (
+            db.query(PlanStep)
+            .filter(PlanStep.plan_id == plan_id)
+            .order_by(PlanStep.stage, PlanStep.sort_order)
+            .all()
+        )
+    if is_vbus_flash_plan_steps(steps):
+        return
+    rows = (
+        db.query(Device.id, Device.serial, Device.host_id)
+        .filter(Device.id.in_(device_ids))
+        .all()
+    )
+    host_ids = {str(row.host_id) for row in rows if row.host_id is not None}
+    hosts = {}
+    if host_ids:
+        for host in db.query(Host).filter(Host.id.in_(host_ids)).all():
+            hosts[str(host.id)] = host
+    isolated: list[dict] = []
+    for row in rows:
+        host = hosts.get(str(row.host_id)) if row.host_id is not None else None
+        marker = usb_power_isolation_for(host, row.serial) if host is not None else None
+        if marker is None:
+            continue
+        isolated.append({
+            "device_id": row.id,
+            "serial": row.serial,
+            "host_id": row.host_id,
+            "slot": marker.get("slot"),
+            "job_id": marker.get("job_id"),
+            "time": marker.get("time"),
+            "reason": marker.get("reason"),
+            "power_off_ok": marker.get("power_off_ok"),
+        })
+    if isolated:
+        raise PlanDispatchError(
+            f"Plan {plan_id}: {len(isolated)} device(s) are isolated by VBUS flash "
+            "power-off; non-VBUS dispatch is blocked until explicit recovery or VBUS reflash",
+            usb_power_isolated=isolated,
+        )
+
+
 def preview_plan_dispatch_sync(
     plan_id: int,
     device_ids: list[int],
@@ -863,6 +922,7 @@ def preview_plan_dispatch_sync(
             f"Plan {plan_id}: legacy AEE scripts disabled at preview: {', '.join(disabled)}",
             disabled_legacy_scripts=disabled,
         )
+    assert_usb_power_isolation_gate(db, plan_id, list(device_ids), steps=steps)
 
     unbound_mtbf = _check_suite_binding_required(plan, steps)
     if unbound_mtbf:
@@ -1014,6 +1074,7 @@ def prepare_plan_run(
     # dispatch_plan_sync）与 HTTP preview/run 共用同一闸；capable 主机 + 无组
     # 刷机 fail-closed，无能力主机滚动降级。
     assert_atomic_protection_gate(db, plan_id, list(device_ids))
+    assert_usb_power_isolation_gate(db, plan_id, list(device_ids), steps=steps)
 
     disabled = _check_legacy_aee_script_refs(steps)
     if disabled:

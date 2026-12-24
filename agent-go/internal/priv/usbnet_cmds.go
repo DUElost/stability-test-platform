@@ -407,18 +407,119 @@ func (rt *Runtime) iptablesChainExists(table, chain string) (bool, error) {
 	return rc == 0, nil
 }
 
-func (rt *Runtime) iptablesEnsureChain(table, chain string) error {
+type usbnetJump struct {
+	table    string
+	parent   string
+	ruleArgs []string
+}
+
+func usbnetStagingChainName(chain string) string {
+	return chain + "_STG"
+}
+
+func (rt *Runtime) iptablesJumpExists(table, parentChain string, ruleArgs []string, targetChain string) (bool, error) {
+	checkArgv := append([]string{rt.IPTablesBin, "-w", "-t", table, "-C", parentChain}, ruleArgs...)
+	checkArgv = append(checkArgv, "-j", targetChain)
+	rc, _, _, err := rt.runUSBNetCmd(checkArgv, false)
+	if err != nil {
+		return false, err
+	}
+	return rc == 0, nil
+}
+
+func (rt *Runtime) cleanupUSBNetChain(table, chain string) {
 	exists, err := rt.iptablesChainExists(table, chain)
+	if err != nil || !exists {
+		return
+	}
+	_, _, _, _ = rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-F", chain}, false)
+	_, _, _, _ = rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-X", chain}, false)
+}
+
+// installUSBNetChainAtomic replaces liveChain rules without ever leaving a
+// parent jump pointing at an empty/partial chain. Rules are built in a staging
+// chain first; an existing live chain is only flushed/deleted after every
+// parent jump has been switched to the complete staging chain, then the
+// staging chain is renamed in place (kernel updates jump references).
+func (rt *Runtime) installUSBNetChainAtomic(table, liveChain string, rules [][]string, jumps []usbnetJump) error {
+	staging := usbnetStagingChainName(liveChain)
+	liveExists, err := rt.iptablesChainExists(table, liveChain)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-N", chain}, true); err != nil {
+	stagingExists, err := rt.iptablesChainExists(table, staging)
+	if err != nil {
+		return err
+	}
+	stagingReferenced := false
+	if stagingExists {
+		for _, j := range jumps {
+			present, err := rt.iptablesJumpExists(j.table, j.parent, j.ruleArgs, staging)
+			if err != nil {
+				return err
+			}
+			if present {
+				stagingReferenced = true
+				break
+			}
+		}
+	}
+	resumed := stagingReferenced
+	if !stagingReferenced {
+		// Staging is unreferenced, so flushing/rebuilding it cannot open a fail-open window.
+		if !stagingExists {
+			if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-N", staging}, true); err != nil {
+				return err
+			}
+		} else if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-F", staging}, true); err != nil {
+			return err
+		}
+		for _, argv := range rules {
+			if len(argv) < 6 || argv[4] != "-A" || argv[5] != liveChain {
+				rt.cleanupUSBNetChain(table, staging)
+				return privFail("malformed iptables rule argv for %s: %v", liveChain, argv)
+			}
+			stagingArgv := append([]string{argv[0], argv[1], argv[2], argv[3], "-A", staging}, argv[6:]...)
+			if _, _, _, err := rt.runUSBNetCmd(stagingArgv, true); err != nil {
+				rt.cleanupUSBNetChain(table, staging)
+				return err
+			}
+		}
+	}
+	// staging now holds a complete rule set (freshly built, or resumed from an
+	// interrupted swap where jumps already reference it).
+	for _, j := range jumps {
+		if err := rt.iptablesEnsureJump(j.table, j.parent, j.ruleArgs, staging); err != nil {
 			return err
 		}
 	}
-	_, _, _, err = rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-F", chain}, true)
-	return err
+	if liveExists {
+		for _, j := range jumps {
+			if err := rt.iptablesDeleteJumps(j.table, j.parent, j.ruleArgs, liveChain); err != nil {
+				return err
+			}
+		}
+		if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-F", liveChain}, true); err != nil {
+			return err
+		}
+		if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-X", liveChain}, true); err != nil {
+			return err
+		}
+	}
+	if _, _, _, err := rt.runUSBNetCmd([]string{rt.IPTablesBin, "-w", "-t", table, "-E", staging, liveChain}, true); err != nil {
+		return err
+	}
+	for _, j := range jumps {
+		if err := rt.iptablesEnsureJump(j.table, j.parent, j.ruleArgs, liveChain); err != nil {
+			return err
+		}
+	}
+	if resumed {
+		// The interrupted staging chain may carry an older configuration; once
+		// the live chain is safely restored, rebuild it from the current rules.
+		return rt.installUSBNetChainAtomic(table, liveChain, rules, jumps)
+	}
+	return nil
 }
 
 func (rt *Runtime) iptablesEnsureJump(table, parentChain string, ruleArgs []string, targetChain string) error {
@@ -462,10 +563,12 @@ func (rt *Runtime) installUSBNetFirewall(egress string, profile *USBNetProfile) 
 	bridge := profile.Bridge
 	inChain, fwdChain, natChain := usbnetChainNames(egress)
 
-	// (1) INPUT chain
-	if err := rt.iptablesEnsureChain("filter", inChain); err != nil {
+	// (0) Disable IPv6 on the managed bridge (ADR-0037 D10.6 / #4607 P1 #4).
+	if err := rt.disableUSBNetIPv6(bridge); err != nil {
 		return err
 	}
+
+	// (1) INPUT chain
 	inputRules := [][]string{
 		{rt.IPTablesBin, "-w", "-t", "filter", "-A", inChain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"},
 		{rt.IPTablesBin, "-w", "-t", "filter", "-A", inChain, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"},
@@ -481,19 +584,13 @@ func (rt *Runtime) installUSBNetFirewall(egress string, profile *USBNetProfile) 
 		}
 	}
 	inputRules = append(inputRules, []string{rt.IPTablesBin, "-w", "-t", "filter", "-A", inChain, "-j", "DROP"})
-	for _, argv := range inputRules {
-		if _, _, _, err := rt.runUSBNetCmd(argv, true); err != nil {
-			return err
-		}
-	}
-	if err := rt.iptablesEnsureJump("filter", "INPUT", []string{"-i", bridge}, inChain); err != nil {
+	if err := rt.installUSBNetChainAtomic("filter", inChain, inputRules, []usbnetJump{
+		{table: "filter", parent: "INPUT", ruleArgs: []string{"-i", bridge}},
+	}); err != nil {
 		return err
 	}
 
 	// (2) FORWARD / DOCKER-USER chain
-	if err := rt.iptablesEnsureChain("filter", fwdChain); err != nil {
-		return err
-	}
 	fwdRules := [][]string{
 		{rt.IPTablesBin, "-w", "-t", "filter", "-A", fwdChain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
 		{rt.IPTablesBin, "-w", "-t", "filter", "-A", fwdChain, "-i", bridge, "-o", bridge, "-j", "DROP"},
@@ -534,34 +631,25 @@ func (rt *Runtime) installUSBNetFirewall(egress string, profile *USBNetProfile) 
 		})
 	}
 	fwdRules = append(fwdRules, []string{rt.IPTablesBin, "-w", "-t", "filter", "-A", fwdChain, "-j", "DROP"})
-	for _, argv := range fwdRules {
-		if _, _, _, err := rt.runUSBNetCmd(argv, true); err != nil {
-			return err
-		}
-	}
-	if err := rt.iptablesEnsureJump("filter", "FORWARD", []string{"-o", bridge}, fwdChain); err != nil {
-		return err
-	}
-	if err := rt.iptablesEnsureJump("filter", "FORWARD", []string{"-i", bridge}, fwdChain); err != nil {
-		return err
+	fwdJumps := []usbnetJump{
+		{table: "filter", parent: "FORWARD", ruleArgs: []string{"-o", bridge}},
+		{table: "filter", parent: "FORWARD", ruleArgs: []string{"-i", bridge}},
 	}
 	hasDockerUser, err := rt.iptablesChainExists("filter", "DOCKER-USER")
 	if err != nil {
 		return err
 	}
 	if hasDockerUser {
-		if err := rt.iptablesEnsureJump("filter", "DOCKER-USER", []string{"-o", bridge}, fwdChain); err != nil {
-			return err
-		}
-		if err := rt.iptablesEnsureJump("filter", "DOCKER-USER", []string{"-i", bridge}, fwdChain); err != nil {
-			return err
-		}
+		fwdJumps = append(fwdJumps,
+			usbnetJump{table: "filter", parent: "DOCKER-USER", ruleArgs: []string{"-o", bridge}},
+			usbnetJump{table: "filter", parent: "DOCKER-USER", ruleArgs: []string{"-i", bridge}},
+		)
+	}
+	if err := rt.installUSBNetChainAtomic("filter", fwdChain, fwdRules, fwdJumps); err != nil {
+		return err
 	}
 
 	// (3) NAT chain
-	if err := rt.iptablesEnsureChain("nat", natChain); err != nil {
-		return err
-	}
 	var natRule []string
 	if profile.UplinkIface != "" {
 		natRule = []string{
@@ -574,10 +662,40 @@ func (rt *Runtime) installUSBNetFirewall(egress string, profile *USBNetProfile) 
 			"-s", profile.SubnetCIDR, "!", "-o", bridge, "-j", "MASQUERADE",
 		}
 	}
-	if _, _, _, err := rt.runUSBNetCmd(natRule, true); err != nil {
-		return err
+	return rt.installUSBNetChainAtomic("nat", natChain, [][]string{natRule}, []usbnetJump{
+		{table: "nat", parent: "POSTROUTING", ruleArgs: []string{"-s", profile.SubnetCIDR, "!", "-o", bridge}},
+	})
+}
+
+func (rt *Runtime) disableUSBNetIPv6(bridge string) error {
+	if !reUSBNetBridge.MatchString(bridge) {
+		return privFail("invalid usbnet bridge name %q", bridge)
 	}
-	return rt.iptablesEnsureJump("nat", "POSTROUTING", []string{"-s", profile.SubnetCIDR, "!", "-o", bridge}, natChain)
+	base := rt.IPv6SysctlBase
+	if base == "" {
+		base = DefaultIPv6SysctlBase
+	}
+	if _, err := os.Stat(base); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Kernel without IPv6 support: nothing to disable on the bridge.
+			return nil
+		}
+		return &usbnetCmdError{Msg: fmt.Sprintf("cannot stat %s: %v", base, err)}
+	}
+	path := filepath.Join(base, bridge, "disable_ipv6")
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &usbnetCmdError{Msg: fmt.Sprintf("cannot open %s: %v", path, err)}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || (st.Mode&unix.S_IFMT) != unix.S_IFREG {
+		return &usbnetCmdError{Msg: fmt.Sprintf("%s is not a regular file", path)}
+	}
+	if err := writeAllFD(fd, []byte("1\n")); err != nil {
+		return &usbnetCmdError{Msg: fmt.Sprintf("cannot write %s: %v", path, err)}
+	}
+	return nil
 }
 
 func (rt *Runtime) removeUSBNetFirewall(egress string, profile *USBNetProfile) error {
@@ -608,11 +726,37 @@ func (rt *Runtime) removeUSBNetFirewall(egress string, profile *USBNetProfile) e
 	if err := rt.iptablesDeleteJumps("nat", "POSTROUTING", []string{"-s", profile.SubnetCIDR, "!", "-o", bridge}, natChain); err != nil {
 		return err
 	}
+	inStaging := usbnetStagingChainName(inChain)
+	fwdStaging := usbnetStagingChainName(fwdChain)
+	natStaging := usbnetStagingChainName(natChain)
+	if err := rt.iptablesDeleteJumps("filter", "INPUT", []string{"-i", bridge}, inStaging); err != nil {
+		return err
+	}
+	if err := rt.iptablesDeleteJumps("filter", "FORWARD", []string{"-i", bridge}, fwdStaging); err != nil {
+		return err
+	}
+	if err := rt.iptablesDeleteJumps("filter", "FORWARD", []string{"-o", bridge}, fwdStaging); err != nil {
+		return err
+	}
+	if hasDockerUser {
+		if err := rt.iptablesDeleteJumps("filter", "DOCKER-USER", []string{"-i", bridge}, fwdStaging); err != nil {
+			return err
+		}
+		if err := rt.iptablesDeleteJumps("filter", "DOCKER-USER", []string{"-o", bridge}, fwdStaging); err != nil {
+			return err
+		}
+	}
+	if err := rt.iptablesDeleteJumps("nat", "POSTROUTING", []string{"-s", profile.SubnetCIDR, "!", "-o", bridge}, natStaging); err != nil {
+		return err
+	}
 
 	for _, item := range []struct{ table, chain string }{
 		{"filter", inChain},
 		{"filter", fwdChain},
 		{"nat", natChain},
+		{"filter", inStaging},
+		{"filter", fwdStaging},
+		{"nat", natStaging},
 	} {
 		exists, err := rt.iptablesChainExists(item.table, item.chain)
 		if err != nil {
@@ -1379,6 +1523,9 @@ func cmdUSBNetTeardown(rt *Runtime, args *parsedArgs, _ *Conf) (int, error) {
 			{"filter", inChain},
 			{"filter", fwdChain},
 			{"nat", natChain},
+			{"filter", usbnetStagingChainName(inChain)},
+			{"filter", usbnetStagingChainName(fwdChain)},
+			{"nat", usbnetStagingChainName(natChain)},
 		} {
 			exists, cErr := rt.iptablesChainExists(item.table, item.chain)
 			if cErr != nil {

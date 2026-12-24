@@ -107,6 +107,97 @@ def test_sync_db_ratchet_does_not_skip_test_prefixed_production_routes_and_catch
     ]
 
 
+def test_v2_async_auth_guard_blocks_five_sync_forms_and_accepts_real_routes():
+    """#4624 §3.1 有限红 / 绿清单：5 种同步鉴权引用必红，真实 V2 路由与存量基线必绿。"""
+    mod = _load(TOOL, "check_sync_db_ratchet_v2_auth")
+    red_cases = [
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes.auth import get_current_active_user\n",
+        ),
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes.auth import require_admin as _ra\n",
+        ),
+        (
+            "backend/api/routes/bar.py",
+            "from fastapi import APIRouter\n"
+            "from backend.api.routes.auth import get_current_user\n"
+            "router = APIRouter(prefix=\"/api/v2\")\n",
+        ),
+        (
+            "backend/api/routes/baz.py",
+            "from fastapi import APIRouter\n"
+            "from backend.api.routes.auth import get_current_active_user\n"
+            "router = APIRouter()\n"
+            "@router.post(\"/api/v2/items\")\n"
+            "async def create_item(user=Depends(get_current_active_user)):\n"
+            "    return user\n",
+        ),
+        (
+            "backend/api/routes/foo_v2.py",
+            "from backend.api.routes import auth\n"
+            "def endpoint(user=auth.get_current_active_user):\n"
+            "    return user\n",
+        ),
+    ]
+    for rel, source in red_cases:
+        assert mod.v2_sync_auth_hits(source, rel), f"漏检 {rel}: {source!r}"
+
+    # 真实仓内全部 V2 路由零命中（绿 1/2/4 + 存量 V1 绿 3）
+    assert mod.scan_v2_sync_auth(ROOT) == {}
+    for rel in (
+        "backend/api/routes/delivery_v2.py",
+        "backend/api/routes/monitoring_v2.py",
+        "backend/api/routes/abort_v2.py",
+        "backend/api/routes/ws_v2.py",
+        "backend/api/routes/artifacts_v2.py",
+        "backend/api/routes/telemetry_v2.py",
+    ):
+        source = (ROOT / rel).read_text(encoding="utf-8")
+        assert mod.v2_sync_auth_hits(source, rel) == [], rel
+
+    legacy_rel = "backend/api/routes/plan_run_devices_v2.py"
+    assert legacy_rel in mod.LEGACY_SYNC_DB_FILES
+    legacy_source = (ROOT / legacy_rel).read_text(encoding="utf-8")
+    assert mod.v2_sync_auth_hits(legacy_source, legacy_rel) == []
+
+    # 不支持形态 fail-closed：动态前缀 + 同步鉴权引用 → manual_classify 命中
+    indeterminate = (
+        "from fastapi import APIRouter, Depends\n"
+        "from backend.api.routes.auth import get_current_active_user\n"
+        "API_PREFIX = \"/api/v2\"\n"
+        "router = APIRouter(prefix=API_PREFIX)\n"
+        "@router.get(\"/items\")\n"
+        "def items(user=Depends(get_current_active_user)):\n"
+        "    return user\n"
+    )
+    hits = mod.v2_sync_auth_hits(indeterminate, "backend/api/routes/ambiguous.py")
+    assert hits and all(kind.startswith("manual_classify:") for _, kind in hits)
+
+
+def test_v2_async_auth_guard_is_wired_into_main_cli(tmp_path, monkeypatch, capsys):
+    """main() 必须把 V2 同步鉴权命中当作阻断（退出 1），干净 V2 路由退出 0。"""
+    mod = _load(TOOL, "check_sync_db_ratchet_v2_auth_main")
+    routes = tmp_path / "backend" / "api" / "routes"
+    routes.mkdir(parents=True)
+    for i in range(52):
+        (routes / f"clean_{i}.py").write_text(
+            "from backend.core.database import AsyncSessionLocal\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    monkeypatch.setattr(mod, "LEGACY_SYNC_DB_FILES", frozenset())
+
+    assert mod.main([]) == 0
+    capsys.readouterr()
+
+    (routes / "bad_v2.py").write_text(
+        "from backend.api.routes.auth import get_current_active_user\n", encoding="utf-8"
+    )
+    assert mod.main([]) == 1
+    assert "引用了同步鉴权依赖" in capsys.readouterr().err
+
+
 def test_sync_db_ratchet_wired_into_run_gates_and_ci():
     """门禁接线对齐：run_gates check:quick / check:pr / check:full 与 ci.yml lint 同步启用。"""
     gates_mod = _load(RUN_GATES, "run_gates_sync_db_check")

@@ -250,3 +250,31 @@ export const aiAssistantKeys = {
   /** 长命令日志——running 时由调用方开 refetchInterval 轮询。 */
   actionLog: (actionId: number) => ['ai-assistant-action-log', actionId] as const,
 } as const;
+
+/**
+ * V2 控制面规范 Query Key 工厂（#4576 / #4573，供 useRealtimeV2 与 U3/U4 共用）。
+ * 统一挂在 ['v2'] 前缀下，便于按域精细失效而不触碰 V1 缓存命名空间。
+ */
+export const v2Keys = {
+  all: () => ['v2'] as const,
+  systemHealth: () => ['v2', 'system-health'] as const,
+  fleetLiveTelemetry: (params: Record<string, unknown> = {}) =>
+    ['v2', 'fleet-live-telemetry', params] as const,
+  fleetLiveTelemetryAll: () => ['v2', 'fleet-live-telemetry'] as const,
+  planRunLiveState: (planRunId: number) =>
+    ['v2', 'plan-run-live-state', planRunId] as const,
+  planRunLogMonitor: (planRunId: number) =>
+    ['v2', 'plan-run-log-monitor', planRunId] as const,
+  deliveryProjection: (planRunId: number) =>
+    ['v2', 'delivery-projection', planRunId] as const,
+  deliveryProjectionAll: () => ['v2', 'delivery-projection'] as const,
+  freezePackages: (rootPlanRunId?: number | null) =>
+    ['v2', 'delivery-freeze-packages', rootPlanRunId ?? null] as const,
+  freezePackagesAll: () => ['v2', 'delivery-freeze-packages'] as const,
+  freezePackage: (packageId: string) =>
+    ['v2', 'delivery-freeze-package', packageId] as const,
+  deliveryExports: (packageId: string) =>
+    ['v2', 'delivery-exports', packageId] as const,
+  deliveryExport: (exportId: string) =>
+    ['v2', 'delivery-export', exportId] as const,
+} as const;

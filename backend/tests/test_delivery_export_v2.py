@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 import xlrd
 
-from backend.api.routes.auth import get_current_active_user
+from backend.api.routes.auth import get_current_active_user_async
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 import backend.core.nats_bus as nats_bus_mod
 import backend.core.object_store as obj_store_mod
@@ -34,6 +34,7 @@ from backend.core.object_store import (
     validate_object_key,
 )
 from backend.core.settings.v2_infra import ObjectStoreSettings, reset_v2_infra_settings_cache
+from backend.models.audit import AuditLog
 from backend.models.delivery_v2 import V2DeliveryExport, V2DeliveryPackage
 from backend.models.enums import JobStatus, PlanRunStatus
 from backend.models.host import Device, Host
@@ -46,10 +47,12 @@ import backend.services.delivery_export_v2 as export_v2_mod
 import backend.services.delivery_v2 as delivery_v2_mod
 from backend.services.delivery_export_v2 import (
     EXPORT_DISPATCH_SCHEMA,
+    EXPORT_ERROR_CANCELLED_BY_OPERATOR,
     EXPORT_RECEIPT_SCHEMA,
     EXPORT_STATUS_FAILED,
     EXPORT_STATUS_PENDING,
     EXPORT_STATUS_SUCCEEDED,
+    cancel_delivery_export,
     claim_delivery_export,
     complete_delivery_export,
     get_delivery_export,
@@ -724,7 +727,7 @@ async def test_http_stage_b_routes_zero_mount_download_and_exporter_token_auth(
 
     app.dependency_overrides[get_async_db] = _override_async_db
     app.dependency_overrides[get_db] = _dummy_sync_db
-    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
         id=None, username="qa_admin", role="admin", is_active=True,
     )
 
@@ -1159,3 +1162,243 @@ async def test_r5_vendor_path_prefix_canonical_normalization_parity(async_db_fac
             slices=render_slices, object_store=fake_store,
         )
     assert len(rendered["slices"]) == 3
+
+
+# ── I5：v2_delivery_export 僵死导出取消逃生门与事件推送 ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_cancel_stale_export_escape_hatch_releases_lock_and_allows_reissue(
+    async_db_factory, monkeypatch,
+):
+    fake_store = FakeObjectStore()
+    fake_nats = FakeNatsBus()
+    _, root_id = await _seed_dual_platform_multi_build_tree(async_db_factory)
+    events: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _record(room: str, event_type: str, payload: dict[str, Any]):
+        events.append((room, event_type, dict(payload)))
+        return None
+
+    monkeypatch.setattr(export_v2_mod, "is_ws_v2_enabled", lambda: True)
+    monkeypatch.setattr(export_v2_mod, "publish_ui_event", _record)
+
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, object_store=fake_store, username="qa",
+        )
+    package_id = manifest["package_id"]
+    msha = manifest["manifest_sha256"]
+
+    # 1) PENDING 可直接取消，冻结包保持 PENDING_EXPORT，随后可立即重发
+    async with async_db_factory() as session:
+        exp1 = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Cancel_Target_1", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa",
+        )
+        cancelled = await cancel_delivery_export(
+            session, exp1["export_id"], force=False, is_admin=False, username="qa",
+            reason="operator abort stale pending",
+        )
+        pkg = (
+            await session.execute(
+                select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == package_id)
+            )
+        ).scalar_one()
+    assert cancelled["status"] == EXPORT_STATUS_FAILED
+    assert cancelled["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR
+    assert cancelled["completed_at"] is not None
+    assert pkg.status == PACKAGE_STATUS_PENDING_EXPORT
+    async with async_db_factory() as session:
+        audit_rows = (
+            await session.execute(
+                select(AuditLog).where(
+                    AuditLog.action == "v2_delivery_export_cancelled",
+                    AuditLog.resource_id == exp1["export_id"],
+                )
+            )
+        ).scalars().all()
+    assert len(audit_rows) == 1
+    assert audit_rows[0].details["previous_status"] == EXPORT_STATUS_PENDING
+
+    # 已终态行再次取消 409
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_terminal:
+            await cancel_delivery_export(session, exp1["export_id"], is_admin=True, force=True)
+    assert exc_terminal.value.status_code == 409
+    assert exc_terminal.value.code == "delivery_export_terminal"
+
+    # 2) RUNNING 未过期：非 admin force 403、无 force 409，均不改行；已过期可普通取消
+    t0 = datetime.now(timezone.utc)
+    async with async_db_factory() as session:
+        exp2 = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Cancel_Target_2", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa", now=t0,
+        )
+        claim = await claim_delivery_export(
+            session, exp2["export_id"], exporter_host_id="storage-831",
+            object_store=fake_store, now=t0,
+        )
+    assert claim["attempt"] == 1
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_force:
+            await cancel_delivery_export(
+                session, exp2["export_id"], force=True, is_admin=False, now=t0 + timedelta(seconds=10),
+            )
+    assert exc_force.value.status_code == 403
+    assert exc_force.value.code == "delivery_export_force_forbidden"
+
+    async with async_db_factory() as session:
+        with pytest.raises(DeliveryV2Error) as exc_active:
+            await cancel_delivery_export(
+                session, exp2["export_id"], force=False, is_admin=False, now=t0 + timedelta(seconds=10),
+            )
+    assert exc_active.value.status_code == 409
+    assert exc_active.value.code == "delivery_export_claim_active"
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2DeliveryExport).where(V2DeliveryExport.export_id == exp2["export_id"])
+            )
+        ).scalar_one()
+        assert row.status == "RUNNING"
+
+    async with async_db_factory() as session:
+        expired_cancel = await cancel_delivery_export(
+            session, exp2["export_id"], force=False, is_admin=False,
+            now=t0 + timedelta(seconds=2000), username="qa",
+        )
+        pkg2 = (
+            await session.execute(
+                select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == package_id)
+            )
+        ).scalar_one()
+    assert expired_cancel["status"] == EXPORT_STATUS_FAILED
+    assert expired_cancel["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR
+    assert pkg2.status == PACKAGE_STATUS_PENDING_EXPORT
+
+    # 3) admin 显式强撤未过期 RUNNING，且取消后可立即重发导出
+    async with async_db_factory() as session:
+        exp3 = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Cancel_Target_3", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa", now=t0,
+        )
+        await claim_delivery_export(
+            session, exp3["export_id"], exporter_host_id="storage-831",
+            object_store=fake_store, now=t0,
+        )
+        admin_cancelled = await cancel_delivery_export(
+            session, exp3["export_id"], force=True, is_admin=True,
+            now=t0 + timedelta(seconds=1), username="superadmin",
+            reason="manual force revoke",
+        )
+        pkg3 = (
+            await session.execute(
+                select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == package_id)
+            )
+        ).scalar_one()
+    assert admin_cancelled["status"] == EXPORT_STATUS_FAILED
+    assert admin_cancelled["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR
+    assert pkg3.status == PACKAGE_STATUS_PENDING_EXPORT
+
+    async with async_db_factory() as session:
+        reissued = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Cancel_Target_4", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa",
+        )
+    assert reissued["status"] == EXPORT_STATUS_PENDING
+
+    status_events = [e for e in events if e[1] == "v2.delivery.export_status"]
+    assert status_events, "取消路径必须发布 v2.delivery.export_status"
+    assert all(e[0] == f"plan_run:{root_id}" for e in status_events)
+    cancelled_events = [
+        e[2] for e in status_events
+        if e[2]["status"] == EXPORT_STATUS_FAILED
+        and e[2]["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR
+    ]
+    assert len(cancelled_events) == 3
+    assert any(e["event_reason"] == "cancelled" for e in cancelled_events)
+
+
+@pytest.mark.asyncio
+async def test_http_cancel_export_endpoint_role_rules_and_reissue(
+    async_db_factory, monkeypatch,
+):
+    fake_store = FakeObjectStore()
+    fake_nats = FakeNatsBus()
+    _, root_id = await _seed_dual_platform_multi_build_tree(async_db_factory)
+    async with async_db_factory() as session:
+        manifest = await create_freeze_package(
+            session, root_plan_run_id=root_id, object_store=fake_store, username="qa",
+        )
+        package_id = manifest["package_id"]
+        msha = manifest["manifest_sha256"]
+        exp = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Http_Cancel_Target", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa",
+        )
+    export_id = exp["export_id"]
+
+    app = FastAPI()
+    app.include_router(delivery_v2_router)
+    holder = {"role": "user"}
+
+    async def _override_async_db():
+        async with async_db_factory() as session:
+            yield session
+
+    def _dummy_sync_db():
+        yield None
+
+    app.dependency_overrides[get_async_db] = _override_async_db
+    app.dependency_overrides[get_db] = _dummy_sync_db
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
+        id=None, username="qb_user", role=holder["role"], is_active=True,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        r_cancel = await client.post(f"/api/v2/delivery/exports/{export_id}/cancel")
+        assert r_cancel.status_code == 200, r_cancel.text
+        data = r_cancel.json()["data"]
+        assert data["status"] == EXPORT_STATUS_FAILED
+        assert data["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR
+
+    async with async_db_factory() as session:
+        pkg = (
+            await session.execute(
+                select(V2DeliveryPackage).where(V2DeliveryPackage.package_id == package_id)
+            )
+        ).scalar_one()
+        assert pkg.status == PACKAGE_STATUS_PENDING_EXPORT
+        exp2 = await request_delivery_export(
+            session, package_id, manifest_sha256=msha,
+            target_folder_name="Http_Cancel_Target_2", merge_strategy="create_new",
+            object_store=fake_store, nats_bus=fake_nats, username="qa",
+        )
+        await claim_delivery_export(
+            session, exp2["export_id"], exporter_host_id="storage-831",
+            object_store=fake_store,
+        )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        r_force_user = await client.post(
+            f"/api/v2/delivery/exports/{exp2['export_id']}/cancel",
+            json={"force": True, "reason": "try force"},
+        )
+        assert r_force_user.status_code == 403
+        assert r_force_user.json()["detail"]["code"] == "delivery_export_force_forbidden"
+
+        holder["role"] = "admin"
+        r_force_admin = await client.post(
+            f"/api/v2/delivery/exports/{exp2['export_id']}/cancel",
+            json={"force": True, "reason": "admin revoke"},
+        )
+        assert r_force_admin.status_code == 200, r_force_admin.text
+        assert r_force_admin.json()["data"]["status"] == EXPORT_STATUS_FAILED
+        assert r_force_admin.json()["data"]["error_code"] == EXPORT_ERROR_CANCELLED_BY_OPERATOR

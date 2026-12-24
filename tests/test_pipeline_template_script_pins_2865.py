@@ -41,6 +41,7 @@ PINNED_SCRIPTS: dict[str, str] = {
     "script:ensure_root": "ensure_root",
     "script:flash_firmware_unisoc": "flash_firmware_unisoc",
     "script:flash_firmware_unisoc_bsl": "flash_firmware_unisoc_bsl",
+    "script:flash_firmware_unisoc_bsl_vbus": "flash_firmware_unisoc_bsl_vbus",
     "script:flash_preflight_unisoc": "flash_preflight_unisoc",
     "script:oobe_skip": "oobe_skip",
     "script:gpu_check": "gpu_check",
@@ -110,6 +111,11 @@ EXCEPTIONS: dict[str, tuple[str, str]] = {
         "1.0.11",
         "#4387 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl@1.0.12 后，"
         "将 flash_unisoc_bsl.json 模板 pin 追平至 1.0.12 并移除此例外",
+    ),
+    "script:flash_firmware_unisoc_bsl_vbus": (
+        "1.0.0",
+        "#4659 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl_vbus@1.0.1 后，"
+        "将 flash_unisoc_bsl_vbus.json 模板 pin 追平至 1.0.1 并移除此例外",
     ),
 }
 
