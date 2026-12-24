@@ -30,6 +30,7 @@ from backend.services.plan_dispatcher_sync import (
     _classify_dispatch_devices_sync,
     complete_plan_run_dispatch,
     prepare_plan_run,
+    preview_plan_dispatch_sync,
 )
 from backend.services.vbus_flash_admission import (
     is_vbus_flash_lifecycle,
@@ -44,6 +45,8 @@ def _step(action="script:flash_firmware", **params):
 
 @pytest.mark.parametrize("lifecycle,expected", [
     ({"init": [_step(trigger_mode="vbus_cycle")]}, True),
+    ({"init": [_step(action="script:flash_firmware_unisoc_bsl_vbus", trigger_mode="vbus_cycle")]}, True),
+    ({"init": [_step(action="script:flash_firmware_unisoc_bsl_vbus")]}, False),
     ({"init": [_step(trigger_mode="adb_reboot")]}, False),
     ({"init": [_step()]}, False),
     ({"init": [_step(action="script:flash_firmware_unisoc", trigger_mode="vbus_cycle")]}, False),
@@ -162,3 +165,55 @@ def test_complete_dispatch_allows_offline_only_for_vbus(db_session, vbus_env,
     else:
         assert pr.status == "FAILED"
         assert jobs == []
+
+
+def _install_isolation_marker(host, serial="S-vbus-adm"):
+    host.extra = {
+        "capacity": {
+            "effective_slots": 0,
+            "usb_power_isolated": {
+                serial: {
+                    "schema": 1,
+                    "serial": serial,
+                    "slot": "1-5.2:3",
+                    "job_id": "777",
+                    "time": "2026-12-24T01:02:03+00:00",
+                    "reason": "signal:SIGTERM",
+                    "power_off_ok": True,
+                }
+            },
+        }
+    }
+
+
+def test_non_vbus_plan_blocked_on_isolated_device(db_session, vbus_env):
+    host, device, plan = vbus_env
+    _install_isolation_marker(host)
+    db_session.commit()
+    with pytest.raises(PlanDispatchError) as exc:
+        prepare_plan_run(plan_id=plan("adb_reboot").id, device_ids=[device.id],
+                         triggered_by="pytest", db=db_session, run_type="MANUAL")
+    detail = exc.value.detail()
+    assert detail["code"] == "usb_power_isolated"
+    assert detail["devices"][0]["serial"] == "S-vbus-adm"
+    assert detail["devices"][0]["slot"] == "1-5.2:3"
+    assert detail["devices"][0]["job_id"] == "777"
+    assert detail["devices"][0]["reason"] == "signal:SIGTERM"
+
+
+def test_vbus_plan_allowed_on_isolated_device(db_session, vbus_env):
+    host, device, plan = vbus_env
+    _install_isolation_marker(host)
+    db_session.commit()
+    pr = prepare_plan_run(plan_id=plan("vbus_cycle").id, device_ids=[device.id],
+                          triggered_by="pytest", db=db_session, run_type="MANUAL")
+    assert pr.status == "QUEUED"
+
+
+def test_preview_blocks_non_vbus_on_isolated_device(db_session, vbus_env):
+    host, device, plan = vbus_env
+    _install_isolation_marker(host)
+    db_session.commit()
+    with pytest.raises(PlanDispatchError) as exc:
+        preview_plan_dispatch_sync(plan("adb_reboot").id, [device.id], db_session)
+    assert exc.value.detail()["code"] == "usb_power_isolated"

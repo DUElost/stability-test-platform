@@ -90,8 +90,8 @@ flowchart LR
 | 维度 | ADB 刷机（在线触发） | VBUS 刷机（无 ADB / 关机切电触发，ADR-0063） |
 |---|---|---|
 | **适用设备态** | 开机且 ADB 处于健康在线态（`ONLINE` + `adb_state=device`） | 关机态（如 MTK `0e8d:2046`）、User 版本禁调试、或系统假死无 ADB |
-| **平台与现行脚本** | MTK `flash_firmware`（`trigger_mode="adb_reboot"`）；展锐 fastboot `flash_firmware_unisoc`；展锐 BSL 静默直刷 `flash_firmware_unisoc_bsl` | MTK `flash_firmware`（`trigger_mode="vbus_cycle"`）；支持 V5（`flash_tool` 行缓冲 + tty 历史合并核对）与 V6（`SPFlashToolV6`） |
-| **进下载模式方式** | 经 `adb reboot` / fastboot / autodloader 协议切入烧录口 | 经 root 属主槽位映射 `/etc/stp-agent/usb-power-slots.json` + 窄提权 `stp-agent-priv usb-power`（ADR-0037 D8）逐口断电放电（默认 12s）后，在工具就绪回调中重新上电触发 BROM/Preloader |
+| **平台与现行脚本** | MTK `flash_firmware`（`trigger_mode="adb_reboot"`）；展锐 fastboot `flash_firmware_unisoc`；展锐 BSL 静默直刷 `flash_firmware_unisoc_bsl` | MTK `flash_firmware`（`trigger_mode="vbus_cycle"`）；支持 V5（`flash_tool` 行缓冲 + tty 历史合并核对）与 V6（`SPFlashToolV6`）；展锐 BSL VBUS 分支 `flash_firmware_unisoc_bsl_vbus`（`trigger_mode="vbus_cycle"`，ADR-0080） |
+| **进下载模式方式** | 经 `adb reboot` / fastboot / autodloader 协议切入烧录口 | 经 root 属主槽位映射 `/etc/stp-agent/usb-power-slots.json` + 窄提权 `stp-agent-priv usb-power`（ADR-0037 D8）逐口断电放电（默认 12s）后，在工具就绪回调中重新上电触发；MTK 触达 BROM/Preloader，展锐 BSL VBUS 走 PC-tool 入口握手进入 high-speed autoloader（ADR-0080） |
 | **端口隔离与防误刷** | 刷机前可做 `flash_preflight` / 指纹路由（`2026-08-honor-flash-firmware-routing.md`）与邻口门控 | 强制端口绑定 `-p <槽位口>`，逐行校验工具回显绑定口；非 Linux 或关绑定直接取锁前失败；任何绑定歧义或刷后异常立即止损并断电隔离 |
 | **派发与认领准入** | 常规在线健康设备准入 | 仅对 VBUS 刷机步骤放行关机 `OFFLINE` 设备（排除 `ERROR` / `unauthorized`），受 `vbus_slots > 0` 主机能力门控；ADR-0061 init 残留检查推迟至刷机成功后执行（ADR-0063 D5.3） |
 | **刷后闭环** | 烧录 → 等待开机 ADB → `oobe_skip` →（可选 `ensure_root` / `check_device`）→ 版本核验 | 整链持主机锁完成：切电 → 烧录 → 等开机 ADB → 脚本内跳过 OOBE → 版本核验（`verify_version` 默认 true，按 ADR-0063 v1.5 必要时可设 false，关闭时以写包 + 开机 + OOBE 为成功判据） |

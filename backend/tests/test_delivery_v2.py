@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 import xlrd
 
-from backend.api.routes.auth import get_current_active_user
+from backend.api.routes.auth import get_current_active_user_async
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.api.schemas.delivery_v2 import (
     DeliveryV2PackageListItemOut,
@@ -841,7 +841,7 @@ async def _build_api_app(async_db_factory, *, authed: bool = True) -> FastAPI:
 
     app.dependency_overrides[get_async_db] = _override_async_db
     if authed:
-        app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+        app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
             id=None, username="qa_owner", role="admin", is_active=True,
         )
     else:

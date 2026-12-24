@@ -12,6 +12,7 @@ init -> patrol loop -> teardown.
 from .device_discovery import discover_devices
 from .device_platform import detect_device_platform
 from .device_return import run_init_checks
+from .patrol_recovery import PatrolStop
 from .segment_evidence_runtime import SegmentEvidenceRuntime
 from .contracts.vbus_flash import (
     FLASH_PREFLIGHT_ACTION,
@@ -943,8 +944,15 @@ def _script_terminate_grace_seconds(script_name: str | None) -> float:
 
     ADR-0051 D4：按脚本 **名** 判定（曾按 ``nfs_path`` 子串判定——路径形态被当契约；
     包路径 ``tools_cache/flash_firmware/<ver>/`` 恰好仍含该子串只是侥幸）。
+
+    展锐 VBUS 刷机脚本（``flash_firmware_unisoc_bsl_vbus``）在 SIGTERM 路径必须先
+    终止/回收 ``spd_dump_vbus`` 子进程、执行 ``usb-power off`` 隔离并写隔离标记；
+    2s 默认宽限会被引擎 SIGKILL 打断，故与 MTK 刷机同样给 8s。
     """
-    return 8.0 if (script_name or "") == "flash_firmware" else 2.0
+    return 8.0 if (script_name or "") in (
+        "flash_firmware",
+        "flash_firmware_unisoc_bsl_vbus",
+    ) else 2.0
 
 
 def _terminate_process_tree(proc: subprocess.Popen, *, grace_seconds: float = 2.0) -> None:
@@ -1179,6 +1187,7 @@ class PipelineEngine:
         self._is_aborted = is_aborted
         self._fencing_token = fencing_token or ""  # ADR-0019 Phase 2b
         self._patrol_heartbeat = patrol_heartbeat_uploader  # ADR-0022
+        self.patrol_fenced = False
         self._watcher_capability = watcher_capability or None
         self._patrol_cycle_checkpoint_store = patrol_cycle_checkpoint_store
         self._patrol_cycle_checkpoint: Optional[dict] = None
@@ -1327,6 +1336,7 @@ class PipelineEngine:
         with self._process_lock:
             proc = self._active_process
             script_path = getattr(self, "_active_script_path", None)
+            script_name = getattr(self, "_active_script_name", None)
             phase = getattr(self, "_active_phase", None)
         protect = (
             gate is not None
@@ -1336,12 +1346,15 @@ class PipelineEngine:
         # Ordinary abort still skips teardown kill (ADR-0061); force kills all.
         if proc is not None and not protect and (force or phase != "teardown"):
             _terminate_process_tree(
-                proc, grace_seconds=_script_terminate_grace_seconds(script_path),
+                proc, grace_seconds=_script_terminate_grace_seconds(
+                    script_name or script_path,
+                ),
             )
 
     def _set_active_process(
         self, proc: subprocess.Popen, *, allow_after_cancel: bool = False,
         script_path: str | None = None,
+        script_name: str | None = None,
         phase: str | None = None,
     ) -> None:
         if not hasattr(self, "_process_lock"):
@@ -1356,6 +1369,7 @@ class PipelineEngine:
         with self._process_lock:
             self._active_process = proc
             self._active_script_path = script_path
+            self._active_script_name = script_name
             if phase is not None:
                 self._active_phase = phase
             should_terminate = (
@@ -1365,7 +1379,9 @@ class PipelineEngine:
             )
         if should_terminate:
             _terminate_process_tree(
-                proc, grace_seconds=_script_terminate_grace_seconds(script_path),
+                proc, grace_seconds=_script_terminate_grace_seconds(
+                    script_name or script_path,
+                ),
             )
 
     def _clear_active_process(self, proc: subprocess.Popen) -> None:
@@ -1375,6 +1391,7 @@ class PipelineEngine:
             if self._active_process is proc:
                 self._active_process = None
                 self._active_script_path = None
+                self._active_script_name = None
                 # Keep _active_phase until the step wrapper clears it — cancel()
                 # races need the phase while the process handle is still set.
 
@@ -2783,6 +2800,7 @@ class PipelineEngine:
                 proc,
                 allow_after_cancel=allow_teardown,
                 script_path=script_path,
+                script_name=name,
                 phase=ctx.phase,
             )
             try:
@@ -3319,10 +3337,11 @@ class PipelineEngine:
             # ADR-0061 D3.4 / #3723 §3.2.3: manual_exit must still run disarm
             # (may skip collection-only steps when the family is ONBOARDED).
             try:
-                self._report_job_status_mq(
-                    "TEARDOWN_RUNNING",
-                    reason=f"termination_reason={termination_reason}",
-                )
+                if not self.patrol_fenced:
+                    self._report_job_status_mq(
+                        "TEARDOWN_RUNNING",
+                        reason=f"termination_reason={termination_reason}",
+                    )
                 if getattr(self, "_force_abort", False) or getattr(self, "_teardown_blocked", False):
                     # B6: force=true blocks teardown launch after cancel.
                     teardown_result = StepResult(
@@ -3360,7 +3379,8 @@ class PipelineEngine:
                         teardown_result = self._execute_teardown_best_effort(teardown_def)
             finally:
                 self._current_lifecycle_steps = None
-                self._drop_patrol_cycle_checkpoint_row()
+                if not self.patrol_fenced:
+                    self._drop_patrol_cycle_checkpoint_row()
 
         # ── Unified exit: terminal MQ + artifact + StepResult ──
         # #483: 终态前必须排空 step-trace 上传队列——异步批量上传器可能
@@ -3395,10 +3415,11 @@ class PipelineEngine:
             mq_status = "FAILED"
         assert mq_status in ("COMPLETED", "FAILED", "ABORTED"), mq_status
 
-        self._report_job_status_mq(
-            mq_status,
-            reason=f"termination_reason={termination_reason}",
-        )
+        if not self.patrol_fenced:
+            self._report_job_status_mq(
+                mq_status,
+                reason=f"termination_reason={termination_reason}",
+            )
 
         # Merge teardown metadata into final result
         final_metadata = {"termination_reason": termination_reason}
@@ -3529,16 +3550,34 @@ class PipelineEngine:
                 failure_streak,
             )
 
+        heartbeat_error = ""
+
         def _accept_heartbeat_ack(
             ack: Any, observed_sent: Optional[str]
         ) -> bool:
-            """Update manual-action state; return True for JOB_NOT_RUNNING."""
-            nonlocal last_observed_action, pending_manual_action_ack
-            if not isinstance(ack, dict):
-                return False
-            if ack.get("_job_not_running"):
+            """Consume control ACKs only while still entitled to run."""
+            nonlocal last_observed_action, pending_manual_action_ack, heartbeat_error
+            stop = ack.get("_patrol_stop") if isinstance(ack, dict) else None
+            if isinstance(ack, dict) and ack.get("_job_not_running") and stop is None:
+                stop = PatrolStop.FENCED
+            if stop is PatrolStop.FENCED or (self._is_aborted is not None and self._is_aborted()):
+                # Never tear down or drop a checkpoint a successor may own.
+                self.patrol_fenced = True
+                self._teardown_blocked = True
+                heartbeat_error = "lease_lost"
+                if isinstance(ack, dict) and ack.get("_job_not_running"):
+                    heartbeat_error = "job_not_running"
+                    logger.warning(
+                        "[Lifecycle] run=%d — patrol heartbeat rejected JOB_NOT_RUNNING, stopping patrol",
+                        self._run_id,
+                    )
+            elif stop is PatrolStop.FORCE_ABORT:
+                self.cancel(force=True)
+            if self.patrol_fenced or stop is PatrolStop.ABORT or self._canceled:
                 self._canceled = True
                 return True
+            if not isinstance(ack, dict):
+                return False
             # A structured response proves the observed value reached the
             # server. Until this point it must remain pending across cycles.
             if observed_sent:
@@ -3589,7 +3628,8 @@ class PipelineEngine:
 
             if last_observed_action == "EXIT_REQUESTED":
                 logger.info("[Lifecycle] run=%d — manual EXIT_REQUESTED observed, ending patrol", self._run_id)
-                _poll_patrol_control(current_step=None, next_retry_at=None)
+                if _poll_patrol_control(current_step=None, next_retry_at=None):
+                    return _end_patrol("abort", heartbeat_error)
                 return _end_patrol("manual_exit", "")
 
             # Periodic lease re-verification: defense-in-depth
@@ -3672,11 +3712,7 @@ class PipelineEngine:
                     manual_action_observed=observed_sent,
                 )
                 if _accept_heartbeat_ack(ack, observed_sent):
-                    logger.warning(
-                        "[Lifecycle] run=%d — patrol heartbeat rejected JOB_NOT_RUNNING, stopping patrol",
-                        self._run_id,
-                    )
-                    return _end_patrol("abort", "job_not_running")
+                    return _end_patrol("abort", heartbeat_error)
 
             # ── Status MQ update for live UI ──
             time_elapsed = time.time() - init_completed_at
@@ -3725,7 +3761,7 @@ class PipelineEngine:
                     current_step=current_step_for_ui,
                     next_retry_at=next_retry_dt if had_failure else None,
                 ):
-                    return _end_patrol("abort", "job_not_running")
+                    return _end_patrol("abort", heartbeat_error)
                 return _end_patrol("manual_exit", "")
             if last_observed_action == "RETRY_NOW":
                 # Skip sleep; loop immediately
@@ -3749,12 +3785,13 @@ class PipelineEngine:
                         current_step=current_step_for_ui,
                         next_retry_at=next_retry_dt,
                     ):
-                        return _end_patrol("abort", "job_not_running")
+                        return _end_patrol("abort", heartbeat_error)
                     if last_observed_action == "EXIT_REQUESTED":
-                        _poll_patrol_control(
+                        if _poll_patrol_control(
                             current_step=current_step_for_ui,
                             next_retry_at=next_retry_dt,
-                        )
+                        ):
+                            return _end_patrol("abort", heartbeat_error)
                         return _end_patrol("manual_exit", "")
                     if last_observed_action == "RETRY_NOW":
                         logger.info(

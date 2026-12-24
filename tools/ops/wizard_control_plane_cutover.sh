@@ -218,21 +218,21 @@ run_cutover() {
     exit 1
   fi
 
+  local target_real
+  target_real=$(readlink -f "$target_dir")
   if [[ -L "$current_link" || -d "$current_link" ]]; then
     old_target=$(readlink -f "$current_link")
     old_rev_label=$(basename "$old_target")
   fi
 
+  if [[ -n "$old_target" && "$target_real" == "$old_target" ]]; then
+    wizard_fail "目标 --rev（${REV}）与当前 current 指向相同（${old_target}），拒绝无意义同 rev 切流"
+    exit 1
+  fi
+
   wizard_ok "目标目录校验通过：${target_dir}"
   wizard_say "当前基线：${old_target:-<none>} (${old_rev_label})"
   wizard_say "目标 env 真身：${env_real}"
-
-  if [[ -n "$old_target" ]]; then
-    if [[ "$HAS_MIGRATIONS" == "1" ]]; then
-      wizard_add_rollback "# ⚠ 本次含新增 DB 迁移：旧 rev 的 ExecStartPre 不认识新修订，切回旧 rev 前必须经 Owner 裁决迁移回退方案"
-    fi
-    wizard_add_rollback "ln -sfn '${old_target}' '${current_tmp}' && mv -Tf '${current_tmp}' '${current_link}' && ${SERVICE_RESTART_CMD}"
-  fi
 
   if [[ "$WITH_FRONTEND" == "1" ]]; then
     if [[ ! -f "${FRONTEND_DIST}/index.html" ]]; then
@@ -260,14 +260,22 @@ run_cutover() {
   fi
 
   if ! wizard_run ln -sfn "$target_dir" "$current_tmp"; then
-    wizard_fail "创建临时链接 ${current_tmp} 失败，硬停。"
-    wizard_print_rollback
+    [[ "$WIZARD_DRY_RUN" != "1" ]] && rm -f "$current_tmp"
+    wizard_fail "创建临时链接 ${current_tmp} 失败（current 未改动），硬停。"
     exit 1
   fi
   if ! wizard_run mv -Tf "$current_tmp" "$current_link"; then
-    wizard_fail "原子切换 ${current_link} 失败，硬停。"
-    wizard_print_rollback
+    [[ "$WIZARD_DRY_RUN" != "1" ]] && rm -f "$current_tmp"
+    wizard_fail "原子切换 ${current_link} 失败（current 未改动，已清理 ${current_tmp}），硬停。"
     exit 1
+  fi
+
+  # 仅在 current 已切换（或 dry-run 演练通过此步）后登记后端回滚命令
+  if [[ -n "$old_target" ]]; then
+    if [[ "$HAS_MIGRATIONS" == "1" ]]; then
+      wizard_add_rollback "# ⚠ 本次含新增 DB 迁移：旧 rev 的 ExecStartPre 不认识新修订，切回旧 rev 前必须经 Owner 裁决迁移回退方案"
+    fi
+    wizard_add_rollback "ln -sfn '${old_target}' '${current_tmp}' && mv -Tf '${current_tmp}' '${current_link}' && ${SERVICE_RESTART_CMD}"
   fi
 
   if ! wizard_run bash -c "$SERVICE_RESTART_CMD"; then
@@ -306,7 +314,8 @@ run_cutover() {
     if ! wizard_run mkdir -p "$fe_dir" \
       || ! wizard_run rm -rf "$dist_new" \
       || ! wizard_run cp -a "$FRONTEND_DIST" "$dist_new"; then
-      wizard_fail "准备同盘前端目录失败（原 dist-prod 未改动），硬停。"
+      [[ "$WIZARD_DRY_RUN" != "1" ]] && rm -rf "$dist_new"
+      wizard_fail "准备同盘前端目录失败（原 dist-prod 未改动，已清理临时目录），硬停。"
       wizard_print_rollback
       exit 1
     fi
@@ -314,42 +323,31 @@ run_cutover() {
     local had_dist_prod=0
     if [[ -e "$dist_prod" ]]; then
       had_dist_prod=1
-      if ! wizard_run mv "$dist_prod" "$dist_bak"; then
-        wizard_fail "备份原 dist-prod 失败，硬停。"
+      if ! wizard_run mv -T "$dist_prod" "$dist_bak"; then
+        [[ "$WIZARD_DRY_RUN" != "1" ]] && rm -rf "$dist_new"
+        wizard_fail "备份原 dist-prod 失败（已清理临时目录），硬停。"
         wizard_print_rollback
         exit 1
       fi
     fi
 
-    if ! wizard_run mv "$dist_new" "$dist_prod"; then
+    if ! wizard_run mv -T "$dist_new" "$dist_prod"; then
       wizard_fail "落位新 dist-prod 失败，尝试自动复原旧 dist-prod。"
       if [[ "$had_dist_prod" == "1" && "$WIZARD_DRY_RUN" != "1" && -e "$dist_bak" && ! -e "$dist_prod" ]]; then
-        if mv "$dist_bak" "$dist_prod"; then
+        if mv -T "$dist_bak" "$dist_prod"; then
           wizard_warn "已自动将 ${dist_bak} 复原为 ${dist_prod}，线上前端目录未留空窗。"
         else
-          wizard_fail "自动复原失败！请立即手动恢复：mv '${dist_bak}' '${dist_prod}'"
-          wizard_add_rollback "mv '${dist_bak}' '${dist_prod}' && ${NGINX_RELOAD_CMD}"
+          wizard_fail "自动复原失败！请立即手动恢复：mv -T '${dist_bak}' '${dist_prod}'"
+          wizard_add_rollback "mv -T '${dist_bak}' '${dist_prod}' && ${NGINX_RELOAD_CMD}"
         fi
       fi
+      [[ "$WIZARD_DRY_RUN" != "1" ]] && rm -rf "$dist_new"
       wizard_print_rollback
       exit 1
     fi
 
     if [[ "$had_dist_prod" == "1" ]]; then
-      wizard_add_rollback "cd '${fe_dir}' && mv dist-prod dist-prod.rollback-\$(date +%Y%m%d-%H%M) && mv '${bak_name}' dist-prod && ${NGINX_RELOAD_CMD}"
-    fi
-
-    if [[ "$WIZARD_DRY_RUN" == "1" ]]; then
-      wizard_note "[dry-run] 清理多余备份：仅保留最近 2 个 ${fe_dir}/dist-prod.bak-*"
-    else
-      # 仅保留最近 2 个 dist-prod.bak-*
-      local old_baks
-      old_baks=$(ls -dt "${fe_dir}"/dist-prod.bak-* 2>/dev/null | tail -n +3 || true)
-      if [[ -n "$old_baks" ]]; then
-        while IFS= read -r b; do
-          [[ -n "$b" ]] && rm -rf "$b"
-        done <<< "$old_baks"
-      fi
+      wizard_add_rollback "cd '${fe_dir}' && mv -T dist-prod dist-prod.rollback-\$(date +%Y%m%d-%H%M) && mv -T '${bak_name}' dist-prod && ${NGINX_RELOAD_CMD}"
     fi
 
     if ! wizard_run bash -c "$NGINX_RELOAD_CMD"; then
@@ -361,6 +359,27 @@ run_cutover() {
       wizard_fail "前端入口校验失败，请按下方回滚命令恢复前端。"
       wizard_print_rollback
       exit 1
+    fi
+
+    # 仅在 nginx reload 与前端入口校验全部通过后再裁剪旧备份；
+    # 按备份目录名时间戳倒序保留，并显式排除本次刚生成的 $bak_name（不依赖目录 mtime，#4598）
+    if [[ "$WIZARD_DRY_RUN" == "1" ]]; then
+      wizard_note "[dry-run] 清理多余备份：按名称时间戳仅保留最近 2 个 ${fe_dir}/dist-prod.bak-*（强制保留 ${bak_name}）"
+    else
+      local keep_others=1
+      [[ "$had_dist_prod" == "1" ]] || keep_others=2
+      local other_baks
+      other_baks=$(
+        find "$fe_dir" -maxdepth 1 -mindepth 1 -name 'dist-prod.bak-*' -printf '%f\n' 2>/dev/null \
+          | grep -Fxv -- "$bak_name" \
+          | LC_ALL=C sort -r \
+          | tail -n +"$((keep_others + 1))" || true
+      )
+      if [[ -n "$other_baks" ]]; then
+        while IFS= read -r b; do
+          [[ -n "$b" ]] && rm -rf "${fe_dir}/${b}"
+        done <<< "$other_baks"
+      fi
     fi
   fi
 
