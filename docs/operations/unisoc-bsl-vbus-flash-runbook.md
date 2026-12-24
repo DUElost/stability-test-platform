@@ -31,9 +31,10 @@
    或目标 host 的 hot-update，再回到第 1 步复查；不得在代码版本漂移时直接触发刷机 PlanRun。
 3. 确认脚本版本在控制面处于激活态：查询
    `GET /api/v1/scripts?name=flash_firmware_unisoc_bsl_vbus`。
-   预期：目标版本 `1.0.1` 存在、`is_active=true` 且 `package_sha256` 非空。
+   预期：目标版本 `1.0.2` 存在、`is_active=true` 且 `package_sha256` 非空。
+   如果 `1.0.2` 尚未激活（例如合入后尚未完成发包与 `POST /api/v1/scripts/scan`），操作者必须停止本流程，不得在线上仍为 `1.0.0` 时直接触发新批次。
 4. 确认站点包源 `/mnt/stp-aee/packages/` 中存在 `spd_dump_vbus@20261223` 与
-   `flash_firmware_unisoc_bsl_vbus@1.0.1` 包文件；确认目标固件版本目录同时存在
+   `flash_firmware_unisoc_bsl_vbus@1.0.2` 包文件；确认目标固件版本目录同时存在
    `manifest.json`、`staging_manifest.json` 与 `images/bsl/super_trimmed.img`。
    预期：文件齐全；缺文件时停止本流程，先按 ADR-0064 封包与按 ADR-0051 发布，不得现场改包。
 5. 检查目标 host 的 USB 能力：执行
@@ -90,7 +91,7 @@
 
 ### 4.1 断电隔离标记与显式恢复
 
-适用条件：`flash_firmware_unisoc_bsl_vbus@1.0.1` 在临界区刷机阶段因失败或 SIGTERM 执行 `usb-power off` 隔离，主机存在隔离标记。
+适用条件：`flash_firmware_unisoc_bsl_vbus@1.0.2` 在临界区刷机阶段因失败或 SIGTERM 执行 `usb-power off` 隔离，主机存在隔离标记。
 
 > 警告：AI Agent 或 Harness 不得在未取得 Owner 授权时执行 force abort、Agent 停机等会终止刷机进程树的路径；普通 abort 不受此限制。未经授权的终止会绕过信号清理，导致半刷设备保持上电且无隔离标记。
 
@@ -135,6 +136,6 @@
 
 - 入口打开竞态根治（#4660）、槽位采集工具化（#4656）、控制面同步 DB 池饱和治理
   与主机 USB 恢复平台化尚未完成；SIGTERM 断电隔离与 host 隔离标记已在
-  `flash_firmware_unisoc_bsl_vbus@1.0.1` 实现。详见 [ADR-0080 §5](../adr/ADR-0080-unisoc-bsl-vbus-flash-branch.md)。
+  `flash_firmware_unisoc_bsl_vbus@1.0.2` 实现。详见 [ADR-0080 §5](../adr/ADR-0080-unisoc-bsl-vbus-flash-branch.md)。
 - 本链路已在 P532AA（UMS9632）三个 userdebug 版本、11 台 host、170 台设备上验证；
   其它展锐机型、构建类型及 Hub 型号需先按本手册单机验证后再放量。
