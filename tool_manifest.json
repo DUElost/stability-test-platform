@@ -3113,9 +3113,17 @@
           "artifact": "packages/teardown_network/1.0.2.tar.gz",
           "package_sha256": "d18bd93004ded384baaf434b5cc0d7906aefd3bb1d396b03cafe8e5ac84377fd",
           "python": null,
-          "retired": false,
+          "retired": true,
           "script": "teardown_network.py",
           "version": "1.0.2"
+        },
+        {
+          "artifact": "packages/teardown_network/1.0.3.tar.gz",
+          "package_sha256": "6e1d735f2eb3863bae13aa88f99f59fe91ccfe2a09e633ae59042bcff22969a5",
+          "python": null,
+          "retired": false,
+          "script": "teardown_network.py",
+          "version": "1.0.3"
         }
       ]
     },
