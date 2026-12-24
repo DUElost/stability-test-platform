@@ -1,6 +1,6 @@
 # ADR-0080：展锐 BSL VBUS 切电刷机独立分支（`flash_firmware_unisoc_bsl_vbus` / `spd_dump_vbus`）
 
-- 状态：**Accepted** v1.0（2026-12-23 Owner 决策：展锐平台新增无 ADB 的 VBUS 切电刷机链路，作为现有 spd_dump/BSL 脚本族的独立分支产品化；原 `adb reboot autoloader` 模式保留）
+- 状态：**Accepted** v1.1（2026-12-24 Owner 批准 SIGTERM 即时断电隔离、host 隔离标记与非 VBUS 阻断；v1.0 2026-12-23 展锐平台新增无 ADB 的 VBUS 切电刷机链路，作为现有 spd_dump/BSL 脚本族的独立分支产品化，原 `adb reboot autoloader` 模式保留）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-12-23
@@ -41,6 +41,8 @@
 5. **平台准入**：`backend/agent/contracts/vbus_flash.py` 必须把 `script:flash_firmware_unisoc_bsl_vbus`（`trigger_mode=vbus_cycle`）纳入 vbus 刷机判据、`FLASH_LANE_ACTIONS` 与推迟 init 残留检查前缀（支持 `[flash_firmware_unisoc_bsl_vbus, oobe_skip]`）；`plan_dispatcher_core.FLASH_SCRIPT_NAMES` 与 `script_tags` 必须登记该脚本族；离线设备准入沿用 ADR-0063 D4 的 `allow_device_offline` 机制。
 6. **模板编排**：`flash_unisoc_bsl_vbus` 模板的 `init` 必须依次为 `flash_firmware_unisoc_bsl_vbus` → `oobe_skip` → `check_device`；不得包含刷前 `check_device`/ADB 类预检步骤；刷后必须复用既有 `oobe_skip` 与 `check_device` 步骤。
 7. **固件缓存**：新脚本必须继续使用 Agent L1 `ensure_firmware(profile="unisoc_bsl")` 的封包缓存与 `images/bsl/super_trimmed.img` 约束；上架侧必须按 ADR-0064 生成 `staging_manifest.json` 与裁剪 super 后才允许执行（未封包按既有 fail-closed 语义拒绝）。
+8. **SIGTERM 即时断电隔离与可见恢复**：`flash_firmware_unisoc_bsl_vbus@1.0.1` 必须为 SIGTERM/SIGINT/SIGHUP 安装信号处理器：仅当本轮已执行 `usb-power on` 且处于临界区刷机阶段时，处理器必须让 `spd_dump_vbus` 子进程先终止并回收，再执行 `usb-power off` 隔离，并在 host 写入包含 `serial`/`slot`/`job_id`/`time`/`reason`/`power_off_ok` 的隔离标记；进入刷机前或刷后核验成功后收到信号不得改动电源。隔离标记必须经心跳 `capacity.usb_power_isolated` 暴露，控制面预检与非 VBUS 派发必须返回 `code=usb_power_isolated` 并阻断；后续 VBUS 刷机必须执行 `usb-power off` → `usb-power on` 覆盖隔离态并在核验成功后清除标记；操作者不得依赖自动上电，必须按运行手册显式恢复或重刷。
+9. **进程树终止授权**：AI Agent 或 Harness 执行 force abort、Agent 停机等进程树终止路径前必须取得 Owner 授权；普通 abort 不受此限制。Agent 引擎对 `flash_firmware_unisoc_bsl_vbus` 的 SIGTERM 宽限必须为 8 秒，以容纳子进程回收、隔离断电与标记写入。
 
 ## 3. 备选方案
 
@@ -61,9 +63,9 @@
 ## 5. 后续与复议
 
 - **已完成（2026-12-23）**：`spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 已发布到站点包源并完成 `POST /api/v1/scripts/scan`；`P532AA_EVT_16.0_DailyBuild_userdebug_202612230002` / `202612220001` / `202612200001` 三个版本已用 `tools/dev/stage_firmware_manifest.py` 封包。生产控制面已切换并完成 11 台 host / 170 台设备批量刷机（含 `oobe_skip` 与 `check_device`；其中 15.93 两个端口设备在补连接后补刷），设备均回读目标 `build_display_id` 并 ONLINE。
+- **已完成（2026-12-24）**：`flash_firmware_unisoc_bsl_vbus@1.0.1` 实现 SIGTERM 即时断电隔离、host 隔离标记（`usb_power_isolated`）、心跳暴露与非 VBUS 预检阻断，并补充临界区内/临界区前/成功后 SIGTERM 与失败/恢复测试。
 - **未完成与后续（截至 2026-12-24）**：
-  - `spd_dump_vbus@20261223` 的全速入口 gadget 打开竞态（批量中出现 `failed to open full-speed entry gadget`）需发布新工具版本修复；
-  - SIGTERM 即时断电隔离方案待定（需兼顾隔离后槽位保持断电对后续测试的影响与可见恢复路径）；
+  - `spd_dump_vbus@20261223` 的全速入口 gadget 打开竞态（批量中出现 `failed to open full-speed entry gadget`）需发布新工具版本根治；根因与事件驱动方案见 issue #4660（就绪握手 + libusb hotplug/netlink + 稳定可打开判据/短窗重试）；
   - 展锐 VBUS 槽位采集/写入工具化需求已登记 #4656；
   - 控制面同步 DB 连接池饱和导致 `critical_section_enter_denied:pre_register_failed` 已定位到 `QueuePool`（`STP_DB_SYNC_POOL_SIZE` / `STP_DB_SYNC_MAX_OVERFLOW` 默认 5/5，`STP_DB_POOL_TIMEOUT` 默认 2s），待治理根因，暂不补脚本兜底；
   - 主机 USB 异常恢复目前为运维手册临时流程，是否产品化为平台命令待评估；
