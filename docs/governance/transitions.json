@@ -27,7 +27,7 @@
     },
     {
       "id": "dedup-scan-env-fallback-window",
-      "what": "ScanRunner 的「包面失败→env 路径」C3 回退窗口（#3075：回退保留一个版本窗口）。2026-11-01 短续期至 2026-11-23；2026-11-24 复核后短续期至 2026-12-15；2026-12-16 复核：UnisocScanRunner 侧回退已随 Phase 4b 移除，但生产 env.backend 仍通过 STP_AGENT_DEDUP_SCAN_{PYTHON,SCRIPT} 运行 Start-Log-Scan-releases/2.1.1-runtime-20261106（未设 STP_AGENT_DEDUP_SCAN_PACKAGE_REF，且 tool_manifest.json 仅登记至 2026.09.22），EvidenceUploader._resolve_aee_extract_tool 亦读取 STP_DEDUP_SCAN_SCRIPT，#3075 仍 OPEN——窄化为 ScanRunner/Start-Log-Scan 专属并短续期至 2026-12-31",
+      "what": "ScanRunner 的「包面失败→env 路径」C3 回退窗口（#3075：回退保留一个版本窗口）。2026-11-01 短续期至 2026-11-23；2026-11-24 复核后短续期至 2026-12-15；2026-12-16 窄化为 ScanRunner/Start-Log-Scan 专属并短续期至 2026-12-31；2026-12-25 代码收口：移除 ScanRunner env 回退与 EvidenceUploader env 候选，退役 STP_DEDUP_SCAN_{PYTHON,SCRIPT} 与源键（已移除，§6/RETIRED_ENV_KEYS），包引用为唯一配置通道；生产包引用已启并完成 38 台空闲主机验证，余下忙碌主机待收敛",
       "exit": "issue:#3075",
       "due": "2026-12-31",
       "status": "active"
