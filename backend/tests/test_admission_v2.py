@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import itertools
 import json
 import os
 import time
@@ -103,6 +104,15 @@ async def async_db_factory(db_session):  # noqa: ARG001
         await engine.dispose()
 
 
+_PRECHECK_HOST_IP_SEQ = itertools.count(1)
+
+
+def _next_precheck_host_ip() -> str:
+    """顺序分配 RFC 5737 TEST-NET-2 IP，避免 PYTHONHASHSEED 触发 uq_host_ip 碰撞。"""
+    octet = ((next(_PRECHECK_HOST_IP_SEQ) - 1) % 250) + 1
+    return f"198.51.100.{octet}"
+
+
 async def _seed_precheck_run(
     factory: async_sessionmaker[AsyncSession],
     *,
@@ -119,7 +129,7 @@ async def _seed_precheck_run(
             id=host_id,
             hostname=host_id,
             name=host_id,
-            ip=f"198.51.100.{abs(hash(host_id)) % 200 + 1}",
+            ip=_next_precheck_host_ip(),
             status="ONLINE",
             last_heartbeat=now,
             last_agent_instance_id="inst-1",
@@ -132,7 +142,7 @@ async def _seed_precheck_run(
                     id=device_host_override,
                     hostname=device_host_override,
                     name=device_host_override,
-                    ip="198.51.100.222",
+                    ip=_next_precheck_host_ip(),
                     status="ONLINE",
                     last_heartbeat=now,
                 )
