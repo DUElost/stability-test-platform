@@ -1721,7 +1721,8 @@ class TestHostHotUpdatePrecheckBatch:
     ):
         from sqlalchemy import event
 
-        from backend.models.enums import JobStatus
+        from backend.models.device_lease import DeviceLease
+        from backend.models.enums import JobStatus, LeaseStatus, LeaseType
         from backend.models.host import Device, Host
         from backend.models.job import JobInstance
         from backend.models.network_session import DeviceNetworkSession
@@ -1736,6 +1737,8 @@ class TestHostHotUpdatePrecheckBatch:
         h_noinst = f"{prefix}-noinst"
         h_job = f"{prefix}-job"
         h_manual = f"{prefix}-manual"
+        h_stale = f"{prefix}-stale"
+        h_job_sess = f"{prefix}-jobsess"
         h_missing = f"{prefix}-missing"
 
         db_session.add_all(
@@ -1772,7 +1775,7 @@ class TestHostHotUpdatePrecheckBatch:
                 Host(
                     id=h_noinst,
                     hostname=h_noinst,
-                    name="Node-NoAgent",
+                    name="Node-NoHeartbeat",
                     ip="10.90.0.4",
                     status="ONLINE",
                     last_heartbeat=None,
@@ -1796,14 +1799,33 @@ class TestHostHotUpdatePrecheckBatch:
                     last_heartbeat=now,
                     extra={"agent_installed": True},
                 ),
+                Host(
+                    id=h_stale,
+                    hostname=h_stale,
+                    name="Node-StaleHeartbeat",
+                    ip="10.90.0.7",
+                    status="ONLINE",
+                    last_heartbeat=now - timedelta(hours=2),
+                    extra={"agent_installed": True},
+                ),
+                Host(
+                    id=h_job_sess,
+                    hostname=h_job_sess,
+                    name="Node-JobSession",
+                    ip="10.90.0.8",
+                    status="ONLINE",
+                    last_heartbeat=now,
+                    extra={"agent_installed": True},
+                ),
             ]
         )
         db_session.flush()
 
         dev_job = Device(serial=f"SN-{prefix}-1", host_id=h_job, status="ONLINE")
         dev_manual = Device(serial=f"SN-{prefix}-2", host_id=h_manual, status="ONLINE")
+        dev_job_sess = Device(serial=f"SN-{prefix}-4", host_id=h_job_sess, status="ONLINE")
         plan = Plan(name=f"plan-{prefix}", description="precheck test")
-        db_session.add_all([dev_job, dev_manual, plan])
+        db_session.add_all([dev_job, dev_manual, dev_job_sess, plan])
         db_session.flush()
 
         run = PlanRun(
@@ -1825,6 +1847,40 @@ class TestHostHotUpdatePrecheckBatch:
                 pipeline_def={"lifecycle": {"init": [], "teardown": []}},
             )
         )
+        # 任务源残留未释放会话：已终态 Job + 已释放租约，但 session 仍为 RELEASE_FAILED
+        run_done = PlanRun(
+            plan_id=plan.id,
+            status="FAILED",
+            plan_snapshot={"name": plan.name},
+            run_type="MANUAL",
+        )
+        db_session.add(run_done)
+        db_session.flush()
+        job_done = JobInstance(
+            plan_run_id=run_done.id,
+            plan_id=plan.id,
+            device_id=dev_job_sess.id,
+            host_id=h_job_sess,
+            status=JobStatus.FAILED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+        )
+        db_session.add(job_done)
+        db_session.flush()
+        lease_done = DeviceLease(
+            device_id=dev_job_sess.id,
+            host_id=h_job_sess,
+            job_id=job_done.id,
+            lease_type=LeaseType.JOB.value,
+            status=LeaseStatus.RELEASED.value,
+            lease_generation=1,
+            fencing_token=f"{dev_job_sess.id}:1",
+            agent_instance_id=f"agent-{h_job_sess}",
+            acquired_at=now - timedelta(minutes=2),
+            renewed_at=now - timedelta(minutes=1),
+            expires_at=now + timedelta(minutes=5),
+        )
+        db_session.add(lease_done)
+        db_session.flush()
         # 已释放的手动会话不阻断 h_ok；未释放的手动会话阻断 h_manual
         dev_ok = Device(serial=f"SN-{prefix}-3", host_id=h_ok, status="ONLINE")
         db_session.add(dev_ok)
@@ -1846,6 +1902,21 @@ class TestHostHotUpdatePrecheckBatch:
                     source="manual",
                     status="ACTIVE",
                     generation=1,
+                ),
+                # 任务源残留未释放会话（source="job"）同样阻断（ADR-0071 v1.1 §4.2）
+                DeviceNetworkSession(
+                    host_id=h_job_sess,
+                    device_id=dev_job_sess.id,
+                    resource_pool_id=None,
+                    resource_type="usb_net",
+                    egress="direct",
+                    source="job",
+                    plan_run_id=run_done.id,
+                    job_instance_id=job_done.id,
+                    lease_id=lease_done.id,
+                    generation=1,
+                    status="RELEASE_FAILED",
+                    usb_devpath="1-2.1",
                 ),
             ]
         )
@@ -1889,6 +1960,8 @@ class TestHostHotUpdatePrecheckBatch:
                         h_noinst,
                         h_job,
                         h_manual,
+                        h_stale,
+                        h_job_sess,
                         h_missing,
                     ]
                 },
@@ -1907,15 +1980,23 @@ class TestHostHotUpdatePrecheckBatch:
             h_noinst,
             h_job,
             h_manual,
+            h_stale,
+            h_job_sess,
             h_missing,
         ]
         assert skipped_by_id[h_ret]["reason"] == "retired"
         assert skipped_by_id[h_off]["reason"] == "offline"
-        assert skipped_by_id[h_noinst]["reason"] == "not_installed"
+        # 缺失心跳按 effective_host_status 判 offline（不再落到 not_installed）
+        assert skipped_by_id[h_noinst]["reason"] == "offline"
         assert skipped_by_id[h_job]["reason"] == "active_jobs"
         assert skipped_by_id[h_job]["active_job_count"] == 1
         assert skipped_by_id[h_manual]["reason"] == "manual_network_session"
         assert skipped_by_id[h_manual]["manual_session_count"] == 1
+        # 心跳超时（DB 仍存 ONLINE）必须按 effective_host_status 判 offline
+        assert skipped_by_id[h_stale]["reason"] == "offline"
+        # source="job" 未释放会话同样不可升级
+        assert skipped_by_id[h_job_sess]["reason"] == "manual_network_session"
+        assert skipped_by_id[h_job_sess]["manual_session_count"] == 1
         assert skipped_by_id[h_missing]["reason"] == "precheck_failed"
         # auth 1 次 + hosts 1 次 + jobs 聚合 1 次 + manual sessions 聚合 1 次（含少量鉴权查表）
         assert select_count <= 6, f"expected constant SQL queries, got {select_count}"

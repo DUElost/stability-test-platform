@@ -540,6 +540,12 @@ def inspect_usbnet_host_state(
                     and ("No such file or directory" in combined or "Errno 2" in combined)
                 )
                 if "STP_USBNET_DISABLED" in combined:
+                    if os.geteuid() != 0 and priv_run_dir_exists:
+                        return {
+                            "status": "probe_failed",
+                            "reason": "priv_run_dir_unreadable_nonroot",
+                            "residuals": [],
+                        }
                     if not os.path.lexists(usbnet_conf):
                         return {
                             "status": "probe_failed",
