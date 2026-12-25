@@ -1031,6 +1031,14 @@
           "retired": false,
           "script": "flash_firmware_unisoc_bsl_vbus.py",
           "version": "1.0.2"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc_bsl_vbus/1.0.3.tar.gz",
+          "package_sha256": "06be8710d2b2258964181469fd6386a856e4ebade4f1ea12f72c408e718ec976",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc_bsl_vbus.py",
+          "version": "1.0.3"
         }
       ]
     },
@@ -3109,6 +3117,14 @@
           "retired": false,
           "script": "spd_dump_vbus",
           "version": "20261223"
+        },
+        {
+          "artifact": "packages/spd_dump_vbus/20261225.tar.gz",
+          "package_sha256": "46d1c7f881d54f917de8ba5443bcd02b82f39313a514b3cbab4c217e9c223a0c",
+          "python": null,
+          "retired": false,
+          "script": "spd_dump_vbus",
+          "version": "20261225"
         }
       ]
     },
