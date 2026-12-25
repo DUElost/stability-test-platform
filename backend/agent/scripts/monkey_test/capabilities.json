@@ -2,7 +2,7 @@
   "capabilities": [],
   "requires_tools": {
     "aimonkey": {
-      "version": "20260317",
+      "version": "20261225",
       "env": "AIMONKEY_RESOURCE_DIR"
     }
   }
