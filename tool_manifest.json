@@ -2232,6 +2232,14 @@
           "retired": false,
           "script": "oobe_skip.py",
           "version": "1.1.4"
+        },
+        {
+          "artifact": "packages/oobe_skip/1.1.5.tar.gz",
+          "package_sha256": "71a93092c1793bb7b214a7e68e8eb298b5f23d34c93f2aaad5ffc2d1fea966c5",
+          "python": null,
+          "retired": false,
+          "script": "oobe_skip.py",
+          "version": "1.1.5"
         }
       ]
     },
