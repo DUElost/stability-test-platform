@@ -254,6 +254,7 @@ _SKIP_PLAN_TYPES = frozenset({"FDL", "NAND_FDL", "EraseFlash2"})
 _LOAD_PART_RE = re.compile(r"load_partition:\s*([^,\s]+)")
 _USB_PORT_RE = re.compile(r"^[1-9][0-9]*-[1-9][0-9]*(?:\.[1-9][0-9]*){0,6}\Z")
 _SPD_OPENED_PORT_RE = re.compile(r"Opened\s+1782:4d00\s+on\s+usb-port\s+([^\s]+)")
+_VBUS_READY_TIMEOUT_SECONDS = 10.0
 
 
 class FlashRejectedError(RuntimeError):
@@ -1389,10 +1390,12 @@ def run_spd_dump_vbus(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     tail: List[str] = []
     opened_ports: List[str] = []
+    ready_event = threading.Event()
     reader: Optional[threading.Thread] = None
 
     def _read_stdout() -> None:
@@ -1406,6 +1409,10 @@ def run_spd_dump_vbus(
                 tail.append(line)
                 if len(tail) > 40:
                     tail.pop(0)
+                if "vbus entry: ready" in line:
+                    progress.stamp(stage="vbus-entry-ready", detail=line[:120])
+                    ready_event.set()
+                    continue
                 pm = _SPD_OPENED_PORT_RE.search(line)
                 if pm:
                     opened_ports.append(pm.group(1))
@@ -1427,30 +1434,49 @@ def run_spd_dump_vbus(
             return f": {' | '.join(tail[-5:])}"
         return ""
 
+    def _stop_and_flush_tail() -> str:
+        # Timeout paths must stop/reap a live child before draining its pipe;
+        # joining the reader while the child still holds stdout otherwise blocks
+        # the full reader timeout and leaves a concurrent tail writer.
+        _terminate_and_reap(proc)
+        return _flush_early_tail()
+
     completed = False
     pending_reason = "isolation_pending"
     try:
         reader = threading.Thread(target=_read_stdout, daemon=True)
         reader.start()
 
-        # Let the tool enter its libusb wait loop before applying VBUS.
-        sleep_s = min(0.5, max(0.0, deadline - time.monotonic()))
-        if sleep_s > 0:
-            try:
-                early_rc = proc.wait(timeout=sleep_s)
+        # Wait for the tool's readiness handshake before applying VBUS: its hotplug
+        # listener is registered only when it prints "vbus entry: ready".
+        ready_deadline = min(deadline, time.monotonic() + _VBUS_READY_TIMEOUT_SECONDS)
+        while not ready_event.is_set():
+            early_rc = proc.poll()
+            if early_rc is not None:
                 detail = _flush_early_tail()
                 raise RuntimeError(
                     f"spd_dump_vbus exited prematurely (rc={early_rc}) before vbus power-on{detail}"
                 )
-            except subprocess.TimeoutExpired:
-                pass
+            now = time.monotonic()
+            if now >= deadline:
+                detail = _stop_and_flush_tail()
+                raise RuntimeError(
+                    f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
+            if now >= ready_deadline:
+                detail = _stop_and_flush_tail()
+                raise RuntimeError(
+                    "spd_dump_vbus did not report vbus entry ready before power-on "
+                    f"(timeout after {_VBUS_READY_TIMEOUT_SECONDS:.1f}s){detail}")
+            ready_event.wait(timeout=min(0.05, max(0.0, ready_deadline - now)))
         if proc.poll() is not None:
             detail = _flush_early_tail()
             raise RuntimeError(
                 f"spd_dump_vbus exited prematurely (rc={proc.poll()}) before vbus power-on{detail}"
             )
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"spd_dump_vbus timed out after {timeout_seconds}s before power-on")
+            detail = _stop_and_flush_tail()
+            raise RuntimeError(
+                f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
 
         if flash_state is not None:
             flash_state["power_on_issued"] = True

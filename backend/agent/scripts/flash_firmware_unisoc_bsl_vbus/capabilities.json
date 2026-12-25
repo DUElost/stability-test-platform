@@ -10,7 +10,7 @@
   ],
   "requires_tools": {
     "spd_dump_vbus": {
-      "version": "20261223",
+      "version": "20261225",
       "env": "STP_SPD_DUMP_VBUS_DIR"
     }
   }
