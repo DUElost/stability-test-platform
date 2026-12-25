@@ -30,9 +30,11 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
 2. 如果第 1 步为 `drift`，操作者必须先按
    `docs/operations/agent-version-and-hot-update.md` 完成控制面发布或目标 host 的
    hot-update，再复跑第 1 步；不得在 Agent 代码漂移时触发刷机 PlanRun。
-3. 确认脚本与包：`GET /api/v1/scripts?name=flash_firmware_unisoc_bsl_vbus`，
-   预期目标版本 `1.0.3` 为 `is_active=true` 且 `package_sha256` 非空；确认站点包源有
-   `spd_dump_vbus@20261225` 与 `flash_firmware_unisoc_bsl_vbus@1.0.3`。
+3. 确认脚本与包：执行 `GET /api/v1/scripts?is_active=true` 并按 `(name, version)` 核对
+   `flash_firmware_unisoc_bsl_vbus`；预期现行目标版本 `1.0.2` 为 `is_active=true` 且
+   `package_sha256` 非空（`1.0.3` 仅在 `--publish` + `scan` 激活后使用）。确认站点包源有对应
+   `spd_dump_vbus`（现行 `20261223`；`1.0.3` 需 `20261225`）与
+   `flash_firmware_unisoc_bsl_vbus`（现行 `1.0.2`；`1.0.3` 需 `1.0.3`）包。
 4. 确认目标固件目录同时存在 `staging_manifest.json`、`manifest.json` 与
    `images/bsl/super_trimmed.img`；缺文件时停止本流程，先按 ADR-0064 封包。
 5. 检查 host 能力：`which uhubctl`、`sudo -n /usr/local/sbin/stp-agent-priv selftest`、
@@ -68,9 +70,9 @@ MTK 设备走 `flash_firmware` 时使用 `vbus-flash-ops`，不得把两套入�
 ## 三、常见失败与处置
 
 - `failed to open full-speed entry gadget on <port>`：`spd_dump_vbus@20261223` 已知入口
-  打开竞态（2026-12-23 批量约 4%）；`spd_dump_vbus@20261225` 已改用事件驱动入口 + 就绪握手
-  修复（#4660）。使用旧工具时，确认无残留刷机进程后可以对单台设备新建重试 PlanRun（设
-  `vbus_off_settle_seconds=12`），且不得视为批量常规步骤。
+  打开竞态（2026-12-23 批量约 4%）。`spd_dump_vbus@20261225`（脚本 `1.0.3`）改用事件驱动入口 +
+  就绪握手，但尚未完成真机验证与激活；使用旧工具时，确认无残留刷机进程后可以对单台设备新建
+  重试 PlanRun（设 `vbus_off_settle_seconds=12`），且不得视为批量常规步骤。
 - `critical_section_enter_denied:pre_register_failed`：先查后端日志是否为
   `QueuePool limit of size 5 overflow 5`；待控制面连接池恢复后重试，不添加脚本兜底。
 - 失败 Job 留下 `flash_integrity` 欠账时，先确认 host 无残留 `spd_dump`/刷机进程，再调用

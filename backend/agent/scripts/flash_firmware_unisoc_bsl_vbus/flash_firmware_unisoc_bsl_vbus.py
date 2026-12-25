@@ -1390,6 +1390,7 @@ def run_spd_dump_vbus(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     tail: List[str] = []
@@ -1409,8 +1410,8 @@ def run_spd_dump_vbus(
                 if len(tail) > 40:
                     tail.pop(0)
                 if "vbus entry: ready" in line:
-                    ready_event.set()
                     progress.stamp(stage="vbus-entry-ready", detail=line[:120])
+                    ready_event.set()
                     continue
                 pm = _SPD_OPENED_PORT_RE.search(line)
                 if pm:
@@ -1433,6 +1434,13 @@ def run_spd_dump_vbus(
             return f": {' | '.join(tail[-5:])}"
         return ""
 
+    def _stop_and_flush_tail() -> str:
+        # Timeout paths must stop/reap a live child before draining its pipe;
+        # joining the reader while the child still holds stdout otherwise blocks
+        # the full reader timeout and leaves a concurrent tail writer.
+        _terminate_and_reap(proc)
+        return _flush_early_tail()
+
     completed = False
     pending_reason = "isolation_pending"
     try:
@@ -1451,10 +1459,11 @@ def run_spd_dump_vbus(
                 )
             now = time.monotonic()
             if now >= deadline:
+                detail = _stop_and_flush_tail()
                 raise RuntimeError(
-                    f"spd_dump_vbus timed out after {timeout_seconds}s before power-on")
+                    f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
             if now >= ready_deadline:
-                detail = _flush_early_tail()
+                detail = _stop_and_flush_tail()
                 raise RuntimeError(
                     "spd_dump_vbus did not report vbus entry ready before power-on "
                     f"(timeout after {_VBUS_READY_TIMEOUT_SECONDS:.1f}s){detail}")
@@ -1465,7 +1474,9 @@ def run_spd_dump_vbus(
                 f"spd_dump_vbus exited prematurely (rc={proc.poll()}) before vbus power-on{detail}"
             )
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"spd_dump_vbus timed out after {timeout_seconds}s before power-on")
+            detail = _stop_and_flush_tail()
+            raise RuntimeError(
+                f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
 
         if flash_state is not None:
             flash_state["power_on_issued"] = True
