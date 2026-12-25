@@ -338,6 +338,7 @@ def test_run_spd_dump_vbus_verifies_port_binding_and_powers_on(monkeypatch, mod)
     )
     script = (
         "import sys, time\n"
+        "print('vbus entry: ready hotplug=1 port=1-10.1.4', flush=True)\n"
         "print('Opened 1782:4d00 on usb-port 1-10.1.4', flush=True)\n"
         "print('vbus entry: step1 ack (0x00d4)', flush=True)\n"
         "print('load_partition: boot_a, target: 0x0, written: 0x10', flush=True)\n"
@@ -357,6 +358,7 @@ def test_run_spd_dump_vbus_wrong_port_fails(mod, monkeypatch):
     slot = _slot()
     monkeypatch.setattr(mod, "_usb_power", lambda serial, action, s: _power_result(action, s, serial))
     script = ("import time\n"
+              "print('vbus entry: ready hotplug=1 port=1-10.2.4', flush=True)\n"
               "print('Opened 1782:4d00 on usb-port 1-10.2.4', flush=True)\n"
               "time.sleep(0.7)\n")
     with pytest.raises(RuntimeError, match="unexpected USB port"):
@@ -412,6 +414,7 @@ def test_sigterm_during_critical_flash_reaps_child_then_isolates_and_marks(
     child_script = (
         "import os, sys, time\n"
         "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "print('vbus entry: ready hotplug=1 port=1-10.1.4', flush=True)\n"
         "print('Opened 1782:4d00 on usb-port 1-10.1.4', flush=True)\n"
         "time.sleep(60)\n"
     )
@@ -576,6 +579,8 @@ def test_sigterm_in_pre_on_window_reaps_child_without_power_or_marker(
     child_script = (
         "import os, sys, time\n"
         "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "time.sleep(0.3)\n"
+        "print('vbus entry: ready hotplug=1 port=1-10.1.4', flush=True)\n"
         "time.sleep(60)\n"
     )
     _patch_run_env(monkeypatch, mod, calls=calls)
@@ -649,3 +654,20 @@ def test_main_reports_accurate_signal_isolation_message(monkeypatch, capsys, mod
     payload2 = json.loads(capsys.readouterr().out)
     assert "slot isolation FAILED" in payload2["error_message"]
     assert payload2["metrics"]["isolated"] is False
+
+
+def test_run_spd_dump_vbus_requires_ready_before_power_on(monkeypatch, mod):
+    slot = _slot()
+    called = []
+    monkeypatch.setattr(
+        mod, "_usb_power",
+        lambda serial, action, s: (called.append(action) or _power_result(action, s, serial)),
+    )
+    monkeypatch.setattr(mod, "_VBUS_READY_TIMEOUT_SECONDS", 0.2)
+    with pytest.raises(RuntimeError, match="did not report vbus entry ready"):
+        mod.run_spd_dump_vbus(
+            [sys.executable, "-u", "-c", "import time; time.sleep(5)"],
+            "JS123", slot, mod.Progress(), [],
+            timeout_seconds=5, expected_usb_port="1-10.1.4",
+        )
+    assert called == []
