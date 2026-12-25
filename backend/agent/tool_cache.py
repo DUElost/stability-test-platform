@@ -7,10 +7,11 @@
 
 纪律：
 
-- **失败即回退，绝不阻断扫描**（C3：env 回退保留一个版本窗口）——任何一步不满足
-  都返回 ``None`` 并打一条 ``tool_cache_*`` 日志，scan_runner 沿用原 env 路径。
-- **逃生阀默认关**：``STP_DEDUP_SCAN_PACKAGE_REF`` 未设 = 本模块整体 no-op，
-  现行为零变化。
+- **失败即 fail-closed**（#3075 收口，已撤 C3 env 回退窗口）——任何一步不满足
+  都返回 ``None`` 并打一条 ``tool_cache_*`` 日志，ScanRunner 保持未配置、
+  EvidenceUploader 按缺失可观测降级，不再回退 env 路径。
+- **引用键即唯一通道**：``STP_DEDUP_SCAN_PACKAGE_REF`` 未设 = 本模块整体 no-op，
+  ScanRunner 保持未配置。
 - 核验不过（sha 不符 / manifest 无条目 / 已退役 / 包体越界成员）一律拒绝落缓存；
   校验通过的目录写 ``.stp-verified`` 标记，命中即免重拷（幂等，只信 sha 不信 mtime）。
 """
@@ -269,9 +270,9 @@ def _cache_root(env: Mapping[str, str]) -> Optional[Path]:
 
 
 def resolve_packaged_tool(ref_env_key: str, env: Optional[Mapping[str, str]] = None) -> Optional[PackageTool]:
-    """按 ``ref_env_key``（值为 ``"Name/version"``）解析包工具：拉取核验成功 → 包内路径，否则 None（回退 env）。
+    """按 ``ref_env_key``（值为 ``"Name/version"``）解析包工具：拉取核验成功 → 包内路径，否则 None。
 
-    每个族一个独立引用键（#3075 C6 同款逃生阀：键为空 = 整体 no-op）；
+    每个族一个独立引用键（#3075 C6 同款唯一通道：键为空 = 整体 no-op）；
     ADR-0051 Phase 4a 起 scan_runner 与 UnisocScanRunner 共用本泛化入口。
     """
     environ = env if env is not None else os.environ
@@ -286,21 +287,21 @@ def resolve_packaged_tool_ref(
 ) -> Optional[PackageTool]:
     """按 ``(name, version)`` 解析包工具：站点副本登记条目 → 整包 sha 核验拉取 → 入口字段包内校验。
 
-    失败一律 None——回退还是失败由调用方决定：env 引用键路径（展锐 / dedup）回退 env，
-    脚本包声明的工具依赖（ADR-0051 v1.7 D7，``script_packages.inject_required_tools``）fail-closed。
+    失败一律 None——调用方负责 fail-closed：env 引用键路径（展锐 / dedup）保持未配置，
+    脚本包声明的工具依赖（ADR-0051 v1.7 D7，``script_packages.inject_required_tools``）同样拒绝执行。
     """
     environ = env if env is not None else os.environ
     packages_root = _packages_root(environ)
     cache_root = _cache_root(environ)
     if not packages_root or not cache_root:
-        logger.warning("tool_cache_roots_undefined ref=%s——STP_PACKAGES_ROOT/AGENT_INSTALL_DIR 缺失，回退 env", version)
+        logger.warning("tool_cache_roots_undefined ref=%s——STP_PACKAGES_ROOT/AGENT_INSTALL_DIR 缺失，保持未配置", version)
         return None
     entry = _entry_for(packages_root, name, version)
     if not entry:
         return None
     sha = str(entry.get("package_sha256", ""))
     if not (len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower())):
-        logger.warning("tool_cache_bad_sha %s@%s=%r，回退 env", name, version, sha[:16])
+        logger.warning("tool_cache_bad_sha %s@%s=%r，拒绝使用", name, version, sha[:16])
         return None
     pkg_dir = ensure_package(name, version, sha, packages_root, cache_root)
     if not pkg_dir:
@@ -313,7 +314,7 @@ def resolve_packaged_tool_ref(
             continue  # ADR-0051 D4：``python: null`` = 包内无解释器，用 Agent 自身解释器
         err = _relative_member_error(value)
         if err:
-            logger.error("tool_cache_entry_path_invalid %s@%s %s=%r：%s——拒绝使用，回退 env",
+            logger.error("tool_cache_entry_path_invalid %s@%s %s=%r：%s——拒绝使用",
                          name, version, field, value, err)
             return None
     # 解释器只做字面 containment：venv 的 python 按约定是指向系统解释器的软链，解析后必在包外。

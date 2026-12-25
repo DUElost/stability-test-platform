@@ -170,7 +170,8 @@ Job 执行期间 `JobSession` 绑定 `DeviceLogWatcher`：
 | 变量 | 说明 |
 |------|------|
 | `STP_BACKEND_DEDUP_SCAN_PYTHON` / `_SCRIPT` | **仅控制面**：merge/scan 工具解释器与 `start_log_scan.py` 路径（`services/dedup_scan.py`）。**#518 起不再回落**旧无前缀键（#295 引入的回落 + WARNING 已删除） |
-| `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | **仅 Agent**：Agent 侧 scan 工具路径（`agent/scan_runner.py`；hot-update 经 `STP_AGENT_*` 源键写入） |
+| ~~`STP_DEDUP_SCAN_PYTHON` / `STP_DEDUP_SCAN_SCRIPT`~~ | 已移除（#3075 收口）：Agent 侧 scan 工具改由 `STP_DEDUP_SCAN_PACKAGE_REF` + `tools_cache` 解析 |
+| `STP_DEDUP_SCAN_PACKAGE_REF` | **仅 Agent**：Start-Log-Scan 包引用（唯一配置通道；空/核验失败保持未配置） |
 | `STP_JIRA_TOOL_PYTHON` | Jira-Automation 解释器（**2026-09-13 核查：控制面代码中已无读取点**，本行保留待裁） |
 | `STP_JIRA_TOOL_DIR` | 厂商 Jira 工具目录（同上，无读取点） |
 | `STP_DEDUP_AUTO_SCAN` | 终态自动触发 scan（**2026-09-13 核查：控制面代码中无读取点**；仅见于 `deploy/control-plane/env/*.example` 与热更新下发说明） |
