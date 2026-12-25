@@ -88,10 +88,9 @@ _FLEET_ENV_KEYS: tuple[str, ...] = (
 # agents, so syncing the control plane's own value breaks every agent.
 _AGENT_SCOPED_ENV_KEYS: dict[str, str] = {
     "STP_AGENT_PIP_INDEX_URL": "PIP_INDEX_URL",
-    "STP_AGENT_DEDUP_SCAN_PYTHON": "STP_DEDUP_SCAN_PYTHON",
-    "STP_AGENT_DEDUP_SCAN_SCRIPT": "STP_DEDUP_SCAN_SCRIPT",
-    # ADR-0033 Phase B（#3075）：包引用（"Name/version"），非路径——不进
-    # AGENT_PATH_ENV_KEYS；空值不推＝逃生阀默认关（#3075 C3：env 切换一律走本链路）。
+    # ADR-0033 Phase B（#3075 收口）：包引用（"Name/version"）是 Start-Log-Scan
+    # 的唯一配置通道，非路径——不进 AGENT_PATH_ENV_KEYS；空值不推（未配置时
+    # ScanRunner 保持未配置，已撤 STP_DEDUP_SCAN_{PYTHON,SCRIPT} env 回退）。
     "STP_AGENT_DEDUP_SCAN_PACKAGE_REF": "STP_DEDUP_SCAN_PACKAGE_REF",
     # ADR-0051 Phase 2b：脚本包执行开关 off|on|strict（非路径）；空值不推＝逃生阀默认关。
     "STP_AGENT_SCRIPT_PACKAGES": "STP_SCRIPT_PACKAGES",
@@ -108,8 +107,6 @@ AGENT_PATH_ENV_KEYS: frozenset[str] = frozenset(
         "STP_AEE_LOCAL_ROOT",
         "STP_AEE_NFS_ROOT",
         "STP_CONTROL_PLANE_STORAGE_ROOT",
-        "STP_DEDUP_SCAN_PYTHON",
-        "STP_DEDUP_SCAN_SCRIPT",
         "STP_NFS_ROOT",
         "STP_FLASH_FIRMWARE_ROOT",
     }
@@ -130,6 +127,10 @@ RETIRED_ENV_KEYS: frozenset[str] = frozenset(
         "BACKPRESSURE_RELEASE_THRESHOLD",  # 已移除（§6）
         "BACKPRESSURE_LOG_RATE_LIMIT",  # 已移除（§6）
         "ENABLE_CRON_SCHEDULER",  # 已移除（§6）
+        "STP_DEDUP_SCAN_PYTHON",  # 已移除（§6，#3075 收口）
+        "STP_DEDUP_SCAN_SCRIPT",  # 已移除（§6，#3075 收口）
+        "STP_AGENT_DEDUP_SCAN_PYTHON",  # 已移除（§6，#3075 收口）
+        "STP_AGENT_DEDUP_SCAN_SCRIPT",  # 已移除（§6，#3075 收口）
         "STP_UNISOC_LOG_SCAN_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）
         "STP_UNISOC_LOG_SCAN_SCRIPT",  # 已移除（§6，ADR-0051 Phase 4b）
         "STP_UNISOC_SCAN_RESULT_PYTHON",  # 已移除（§6，ADR-0051 Phase 4b）

@@ -161,6 +161,29 @@ PR/CI 恒 no-op，故**不接入**，留痕靠下述收窗纪律（论证见 iss
   `closed`**，合入事实在独立字段 `.merged` / `.merged_at`。轮询监控合入、或判「关闭未合」
   时按 REST `.state` 会误判，REST 侧必须写 `state==closed and merged==false`；
 - fork、`frontend-major` 和 `github_actions` 更新不进入自动合入；
+- **高危与声明自证机械复核闸门（#4622）**：队列脚本调用
+  [`scripts/ci/pr_review_gate.py`](../../scripts/ci/pr_review_gate.py) 对非 draft 同仓 PR
+  执行极窄双轴过滤——命中任一静态高危路径（`backend/api/middleware/csrf.py`、
+  `agent-go/internal/priv/`、`backend/agent/stp_agent_priv.py`、`tool_manifest.json`、
+  `backend/alembic/versions/`、`tools/ops/wizard_`、`backend/services/device_return.py`、
+  `backend/services/lease_manager.py`、`scripts/ci/pr-automerge-queue.sh`、
+  `scripts/ci/pr_review_gate.py`、`.github/workflows/enable-auto-merge.yml`、
+  `.github/workflows/pr-update-branch.yml`，含重命名 `previous_filename` 与分页兜底），
+  或命中 PR 声明自证（正文独立行 `门型` 仅含 `单向门`、正文独立行 `合入前复核：必须`、
+  `<!-- stp-require-review -->` 或 `review/required` 标签）的 PR，必须满足以下任一条件，
+  队列脚本才可以将其纳入 FIFO 候选：
+  1. PR 带有 Owner 添加的 `review/verified` 标签；
+  2. PR 存在来自维护者或协作者（`authorAssociation` 为 `OWNER`、`MEMBER` 或
+     `COLLABORATOR`）的独立复核通过评论（独立行 `结论：通过` 或 `<!-- stp-review-pass -->`
+     / `<!-- stp-review-pass: sha=<7–40 位十六进制> -->`），且评论晚于最新真实代码提交与
+     强推事件（自动跳过 GitHub 服务端签名的 `update-branch` 合并提交；合法 `sha=` 绑定
+     优先于时间戳比对），且之后不存在更新的 `结论：需修改` 或 `结论：退回规划者` 评论。
+  未满足条件的高危或声明必复核 PR 不得进入 FIFO 队首选举，队列脚本必须撤除其已误挂的
+  auto-merge 并发布或按 `databaseId` 原地更新幂等提示评论，不得阻塞后续普通 PR，也不得
+  触发 `ci/queue-blocked` 告警。只读查询经重试仍失败时，队列脚本必须按 fail-closed 跳过
+  未挂 auto-merge 的 PR 且不得发送提示评论；如果目标 PR 已持有 auto-merge，队列脚本必须
+  保序退出本轮 reconcile，不得撤除其 auto-merge 或放行后续 PR 插队。
+  `enable-auto-merge.yml` 全事件必须固定检出 `main`，防止未审 PR 使用自身未审代码放行自己；
 - required checks：`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、
   `pr-agent-tests`、`pr-migrate-empty-db`；
 - PR-Agent advisory review 已下线（2026-09-16）：无自动 LLM 审查、无 `/review`

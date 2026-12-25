@@ -1,7 +1,7 @@
 """oobe_skip：boot_completed 就绪门 + 通用向导探测/禁用 + 焦点诊断。
 
-覆盖 v1.1.0–v1.1.4：boot 门、force-stop/disable、Tinno SetupWizard 探测、
-wizard_cleared 硬校验、设备侧 focus grep。
+覆盖 v1.1.0–v1.1.5：boot 门、force-stop/disable、Tinno SetupWizard 探测、
+wizard_cleared 硬校验、设备侧 focus grep、P532 Tinno 入口组件先禁后停与桌面等待。
 """
 
 from __future__ import annotations
@@ -42,7 +42,11 @@ class _DeviceStub:
         *,
         boot_completed: "list[str] | None" = None,
         readback: "dict[str, str] | None" = None,
-        focus_line: str = "",
+        focus_line: str = (
+            "mCurrentFocus=Window{1 u0 "
+            "com.android.launcher3/Launcher3QuickStepGo}"
+        ),
+        focus_lines: "list[str] | None" = None,
         installed_packages: "list[str] | None" = None,
         home_package: str = "com.android.launcher3",
         disabled_packages: "set[str] | None" = None,
@@ -52,6 +56,8 @@ class _DeviceStub:
         self.boot_completed = list(boot_completed or ["1"])
         self.readback = readback or {}
         self.focus_line = focus_line
+        self.focus_lines = list(focus_lines) if focus_lines is not None else None
+        self.focus_calls = 0
         self.installed_packages = list(
             installed_packages
             if installed_packages is not None
@@ -80,6 +86,10 @@ class _DeviceStub:
         if len(argv) == 5 and argv[3] == "shell" and isinstance(argv[4], str):
             script = argv[4]
             if "dumpsys window" in script and "mCurrentFocus" in script:
+                if self.focus_lines is not None:
+                    idx = min(self.focus_calls, len(self.focus_lines) - 1)
+                    self.focus_calls += 1
+                    return _Proc(stdout=self.focus_lines[idx])
                 return _Proc(stdout=self.focus_line)
             if "dumpsys package" in script and "User 0:" in script:
                 pkg = ""
@@ -227,9 +237,11 @@ class TestSuwForceStopAndKeys:
 
 
 class TestFocusDiagnostic:
-    def test_focus_on_setupwizard_recorded_not_fatal_after_clear(
+    def test_focus_on_setupwizard_fails_tinno_desktop_gate(
             self, env, capsys):
-        """清场成功后，短暂仍停在 SUW 的 focus 仅留痕，不单独判失败。"""
+        """P532 Tinno 路径：清场后焦点仍停在向导 → 桌面等待超时判失败。"""
+        env.setenv("STP_STEP_PARAMS",
+                   json.dumps({"wait_for_desktop_seconds": 2}))
         stub = _DeviceStub(
             focus_line="mCurrentFocus=Window{.. "
                        "com.google.android.setupwizard/"
@@ -239,8 +251,10 @@ class TestFocusDiagnostic:
         env.setattr(oskip.subprocess, "run", stub)
         oskip.main()
         payload = json.loads(capsys.readouterr().out.strip())
-        assert payload["success"] is True
+        assert payload["success"] is False
         assert payload["metrics"]["ui_focus"]["on_setupwizard"] is True
+        assert payload["metrics"]["desktop"]["ok"] is False
+        assert "desktop not reached" in payload["error_message"]
 
     def test_focus_launcher_recorded(self, env, capsys):
         stub = _DeviceStub(focus_line="mCurrentFocus=Window{.. "
@@ -324,10 +338,6 @@ class TestOobeSkip114GenericWizard:
         stub = _DeviceStub(
             installed_packages=["com.tinno.setupwizard"],
             home_package="com.tinno.setupwizard",
-            focus_line=(
-                "mCurrentFocus=Window{1 u0 "
-                "com.tinno.setupwizard/.ui.WelcomeActivity}"
-            ),
         )
         env.setattr(oskip.subprocess, "run", stub)
         oskip.main()
@@ -338,9 +348,21 @@ class TestOobeSkip114GenericWizard:
         assert any(
             "settings put global setup_wizard_has_run 1" in j for j in joined
         )
-        assert any("am force-stop com.tinno.setupwizard" in j for j in joined)
-        assert any("pm disable com.tinno.setupwizard" in j for j in joined)
+        assert any(
+            "am force-stop --user 0 com.tinno.setupwizard" in j
+            for j in joined
+        )
+        assert any(
+            "pm disable --user 0 com.tinno.setupwizard" in j for j in joined
+        )
+        for comp in (
+            "com.tinno.setupwizard/.ui.WelcomeActivity",
+            "com.tinno.setupwizard/.receiver.BootReceiver",
+            "com.tinno.setupwizard/.receiver.UserUnlockReceiver",
+        ):
+            assert any(f"pm disable --user 0 {comp}" in j for j in joined), comp
         assert payload["metrics"]["wizard_cleared"]["ok"] is True
+        assert payload["metrics"]["desktop"]["ok"] is True
         assert payload["metrics"]["wizard_cleared"]["home_package"] == (
             "com.android.launcher3"
         )
@@ -369,4 +391,70 @@ class TestOobeSkip114GenericWizard:
         # Google SUW 未安装 → 不得对其发 disable
         assert "pm disable com.google.android.setupwizard" not in joined
         assert "pm disable-user --user 0 com.google.android.setupwizard" not in joined
-        assert "pm disable com.tinno.setupwizard" in joined
+        assert "pm disable --user 0 com.tinno.setupwizard" in joined
+
+
+class TestOobeSkip115P532EntryOrder:
+    def test_tinno_disables_entry_components_before_force_stop(
+            self, env, capsys):
+        """P532：先禁三个入口组件，再 --user 0 force-stop，最后整包禁用。"""
+        stub = _DeviceStub(
+            installed_packages=["com.tinno.setupwizard"],
+            home_package="com.tinno.setupwizard",
+        )
+        env.setattr(oskip.subprocess, "run", stub)
+        oskip.main()
+        payload = json.loads(capsys.readouterr().out.strip())
+        assert payload["success"] is True
+        cmds = stub.shell_joined()
+        i_welcome = cmds.index(
+            "pm disable --user 0 com.tinno.setupwizard/.ui.WelcomeActivity")
+        i_boot = cmds.index(
+            "pm disable --user 0 com.tinno.setupwizard/.receiver.BootReceiver")
+        i_unlock = cmds.index(
+            "pm disable --user 0 com.tinno.setupwizard/.receiver.UserUnlockReceiver")
+        i_stop = cmds.index(
+            "am force-stop --user 0 com.tinno.setupwizard")
+        i_pkg = cmds.index(
+            "pm disable --user 0 com.tinno.setupwizard")
+        assert i_welcome < i_boot < i_unlock < i_stop < i_pkg
+        names = [c["name"] for c in payload["metrics"]["commands"]]
+        assert any(n.startswith("disable-entry:") for n in names)
+
+    def test_tinno_desktop_wait_polls_until_launcher(self, env, capsys):
+        """先读到非桌面焦点，有界轮询等到 launcher 才成功。"""
+        stub = _DeviceStub(
+            installed_packages=["com.tinno.setupwizard"],
+            home_package="com.tinno.setupwizard",
+            focus_lines=[
+                "mCurrentFocus=Window{1 u0 com.android.systemui/.SystemUIService}",
+                "mCurrentFocus=Window{1 u0 com.android.systemui/.SystemUIService}",
+                "mCurrentFocus=Window{2 u0 com.android.launcher3/Launcher3QuickStepGo}",
+            ],
+        )
+        env.setattr(oskip.subprocess, "run", stub)
+        oskip.main()
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out.strip())
+        assert payload["success"] is True
+        assert payload["metrics"]["desktop"]["enabled"] is True
+        assert payload["metrics"]["desktop"]["ok"] is True
+        assert "launcher3" in payload["metrics"]["ui_focus"]["line"]
+        assert "desktop-ready" in captured.err
+
+    def test_non_tinno_keeps_force_stop_then_disable_order(
+            self, env, capsys):
+        """其他项目向导包维持 1.1.4 原顺序，不受 P532 调整影响。"""
+        stub = _DeviceStub(
+            installed_packages=["com.google.android.setupwizard"],
+            home_package="com.android.launcher3",
+        )
+        env.setattr(oskip.subprocess, "run", stub)
+        oskip.main()
+        payload = json.loads(capsys.readouterr().out.strip())
+        assert payload["success"] is True
+        assert payload["metrics"]["desktop"]["enabled"] is False
+        cmds = stub.shell_joined()
+        assert cmds.index("am force-stop com.google.android.setupwizard") < (
+            cmds.index("pm disable com.google.android.setupwizard"))
+        assert not any("--user 0" in c for c in cmds)

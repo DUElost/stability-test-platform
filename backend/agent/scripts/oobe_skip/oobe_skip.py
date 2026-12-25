@@ -1,5 +1,13 @@
 """Skip Android OOBE (out-of-box experience) on ONE target device via ADB.
 
+v1.1.5（P532AA SetupWizard JE）：仅对命中 com.tinno.setupwizard 的设备调整清场顺序——
+  先按 user 0 禁用三个入口组件（.ui.WelcomeActivity / .receiver.BootReceiver /
+  .receiver.UserUnlockReceiver），再 `am force-stop --user 0 <pkg>`，最后才做整包
+  禁用（此时进程已停、入口已禁，不会再有拉起竞态），避免 force-stop 后向导被系统
+  重新拉起、紧接的 `pm disable` 撞上启动过程产生 JE；清场后新增正常桌面等待
+  （wait_for_desktop_seconds，默认 30），焦点仍停在向导或未落到桌面判失败。
+  其他向导包路径保持 1.1.4 行为不变。
+
 v1.1.4：通用向导包探测 + 清场硬校验（P532AA 实证）。
   - 种子名单扩到 Tinno SetupWizard / Pixel SUW；并按机探测已安装
     setup|oobe|wizard 包与占用 HOME 的非桌面包，避免机型专属硬编码。
@@ -47,6 +55,9 @@ STP_STEP_PARAMS schema:
                           com.google.android.setupwizard)
     extra_setupwizard_packages : list|str (optional; 追加种子向导包)
     disable_setupwizard     : bool (optional, default true)
+    wait_for_desktop_seconds : int (optional, default 30; 仅 Tinno SetupWizard
+                          路径：清场后等待设备落到正常桌面（launcher）聚焦的上限，
+                          0 = 仅观测一次)
 
 v1.1.0 相对 v1.0.0（真机实证配方，2026-08-26 .66 双机）：
   - **就绪判定加等 sys.boot_completed=1**：get-state==device 在 DA 混合态
@@ -69,6 +80,12 @@ import time
 
 _PROGRESS_PREFIX = "PROGRESS "
 _DEFAULT_SUW_PACKAGE = "com.google.android.setupwizard"
+_TINNO_SUW_PACKAGE = "com.tinno.setupwizard"
+_TINNO_ENTRY_COMPONENTS = (
+    ".ui.WelcomeActivity",
+    ".receiver.BootReceiver",
+    ".receiver.UserUnlockReceiver",
+)
 _DEFAULT_EXTRA_SUW_PACKAGES = (
     "com.tinno.factoryoobe",
     "com.tinno.setupwizard",
@@ -387,15 +404,36 @@ def _package_disabled(serial: str, adb_path: str, package: str) -> bool:
 
 
 def _disable_package(
-    serial: str, adb_path: str, package: str,
+    serial: str, adb_path: str, package: str, *,
+    user: "str | None" = None,
 ) -> "tuple[int, str, str]":
     """优先 pm disable（跨重启更稳），失败再 disable-user。"""
-    rc, tail = _adb_shell(serial, adb_path, ["pm", "disable", package])
+    disable_cmd = ["pm", "disable"]
+    if user is not None:
+        disable_cmd += ["--user", user]
+    rc, tail = _adb_shell(serial, adb_path, disable_cmd + [package])
     if rc == 0:
         return rc, tail, "pm-disable"
     rc2, tail2 = _adb_shell(
         serial, adb_path, ["pm", "disable-user", "--user", "0", package])
     return rc2, tail2, "pm-disable-user"
+
+
+def _disable_tinno_entries(
+    serial: str, adb_path: str, package: str, metrics: dict, seq: "list[int]",
+) -> None:
+    """P532 实证顺序：先禁用入口组件，阻止 force-stop 后系统重新拉起向导。"""
+    for suffix in _TINNO_ENTRY_COMPONENTS:
+        component = f"{package}/{suffix}"
+        rc, tail = _adb_shell(
+            serial, adb_path,
+            ["pm", "disable", "--user", "0", component],
+        )
+        metrics["commands"].append({
+            "name": f"disable-entry:{component}", "rc": rc, "tail": tail,
+        })
+        _emit_progress(seq, stage="disable-entry",
+                       component=component, ok=rc == 0)
 
 
 def _clear_suw_and_home(
@@ -408,13 +446,21 @@ def _clear_suw_and_home(
 ) -> None:
     """停止/禁用向导包并发送唤醒→解锁→HOME 键序。"""
     for idx, pkg in enumerate(suw_packages):
-        rc, tail = _adb_shell(serial, adb_path, ["am", "force-stop", pkg])
+        is_tinno = pkg == _TINNO_SUW_PACKAGE
+        if is_tinno and disable_suw:
+            _disable_tinno_entries(serial, adb_path, pkg, metrics, seq)
+        stop_args = ["am", "force-stop"]
+        if is_tinno:
+            stop_args += ["--user", "0"]
+        stop_args.append(pkg)
+        rc, tail = _adb_shell(serial, adb_path, stop_args)
         cmd_name = "force-stop-setupwizard" if idx == 0 else f"force-stop-extra:{pkg}"
         metrics["commands"].append({"name": cmd_name, "rc": rc, "tail": tail})
         if idx == 0:
             _emit_progress(seq, stage="force-stop-setupwizard", ok=rc == 0)
         if disable_suw:
-            d_rc, d_tail, method = _disable_package(serial, adb_path, pkg)
+            d_rc, d_tail, method = _disable_package(
+                serial, adb_path, pkg, user="0" if is_tinno else None)
             d_name = "disable-setupwizard" if idx == 0 else f"disable-extra:{pkg}"
             metrics["commands"].append({
                 "name": d_name, "rc": d_rc, "tail": d_tail, "method": method,
@@ -426,6 +472,49 @@ def _clear_suw_and_home(
         rc, tail = _adb_shell(serial, adb_path, ["input", "keyevent", keycode])
         metrics["commands"].append({"name": name, "rc": rc, "tail": tail})
         _emit_progress(seq, stage=name.replace("_", "-"), ok=rc == 0)
+
+
+def _is_desktop_focus(
+    focus_line: str, home_package: str, suw_packages: "list[str]",
+) -> bool:
+    """焦点是否已落到正常桌面（HOME 解析包或已知 launcher），且不在向导上。"""
+    line = (focus_line or "").lower()
+    if not line:
+        return False
+    if any(pkg.lower() in line for pkg in suw_packages):
+        return False
+    if home_package and home_package.lower() in line:
+        return True
+    return any(pkg.lower() in line for pkg in _LAUNCHER_PACKAGES)
+
+
+def _wait_for_desktop(
+    serial: str, adb_path: str, suw_packages: "list[str]",
+    home_package: str, timeout_seconds: int, seq: "list[int]",
+) -> "tuple[str, bool, bool]":
+    """有界轮询 mCurrentFocus，等待设备离开向导并落到正常桌面。
+
+    返回 (focus_line, desktop_ready, on_setupwizard)。按轮数而非单调钟控制上限，
+    便于单测用 sleeping stub 覆盖且不会因假时钟自旋。
+    """
+    interval = 2.0
+    if timeout_seconds <= 0:
+        attempts = 1
+    else:
+        attempts = max(1, int(timeout_seconds // interval)
+                       + (1 if timeout_seconds % interval else 0))
+    focus_line = ""
+    for attempt in range(1, attempts + 1):
+        focus_line = _read_current_focus(serial, adb_path)
+        if _is_desktop_focus(focus_line, home_package, suw_packages):
+            _emit_progress(seq, stage="desktop-ready", attempts=attempt)
+            return focus_line, True, False
+        if attempt < attempts:
+            time.sleep(interval)
+    on_wizard = any(pkg.lower() in focus_line.lower() for pkg in suw_packages)
+    _emit_progress(seq, stage="desktop-timeout", attempts=attempts,
+                   on_setupwizard=on_wizard)
+    return focus_line, False, on_wizard
 
 
 def _boot_completed(serial: str, adb_path: str) -> bool:
@@ -517,6 +606,11 @@ def main() -> None:
     seed_packages = _parse_suw_packages(
         suw_package, args.get("extra_setupwizard_packages"))
     disable_suw = _as_bool(args.get("disable_setupwizard"), default=True)
+    try:
+        desktop_wait_seconds = max(0, int(_param_or_env(
+            args, "wait_for_desktop_seconds", "", 30)))
+    except (TypeError, ValueError):
+        desktop_wait_seconds = 30
 
     # ── 等设备回到 adb 且 boot_completed（刷完重启需要时间）───────────
     device_ready = _wait_device_ready(serial, adb_path, wait_seconds, seq)
@@ -632,6 +726,7 @@ def main() -> None:
         _emit_progress(seq, stage="verify-wizard", ok=wizard_report.get("ok"))
 
     # ── UI 焦点诊断（设备侧 grep；若仍停在向导则补清一次）────────────
+    tinno_present = _TINNO_SUW_PACKAGE in suw_packages
     focus_line = _read_current_focus(serial, adb_path)
     ui_on_su = any(pkg.lower() in focus_line.lower() for pkg in suw_packages)
     if ui_on_su:
@@ -643,6 +738,21 @@ def main() -> None:
             wizard_report.update(
                 _verify_wizard_cleared(serial, adb_path, suw_packages))
             oobe_done = oobe_done and bool(wizard_report.get("ok"))
+
+    desktop_report: dict = {"enabled": tinno_present}
+    if tinno_present:
+        home_pkg = _resolve_home_package(serial, adb_path)
+        focus_line, desktop_ready, ui_on_su = _wait_for_desktop(
+            serial, adb_path, suw_packages, home_pkg,
+            desktop_wait_seconds, seq)
+        desktop_report.update({
+            "ok": desktop_ready,
+            "home_package": home_pkg,
+            "wait_seconds": desktop_wait_seconds,
+        })
+        if not desktop_ready:
+            oobe_done = False
+
     metrics["ui_focus"] = {
         "line": focus_line.split("mCurrentFocus=")[-1][:160] if focus_line else "",
         "on_setupwizard": ui_on_su,
@@ -651,6 +761,7 @@ def main() -> None:
 
     metrics["verify"] = verify_report
     metrics["wizard_cleared"] = wizard_report
+    metrics["desktop"] = desktop_report
     metrics["duration_seconds"] = round(time.time() - started_at, 2)
     _emit_progress(seq, stage="done", ok=oobe_done)
 
@@ -667,9 +778,14 @@ def main() -> None:
         hint = (
             " (UI still on setupwizard; flags may have been reset by a "
             "later re-flash — re-run this step)" if ui_on_su else "")
+        desktop_hint = ""
+        if tinno_present and not desktop_report.get("ok", True):
+            desktop_hint = (
+                f"; desktop not reached within {desktop_wait_seconds}s "
+                f"(focus: {metrics['ui_focus']['line']})")
         _output(False, error_message=(
             f"OOBE skip verification failed: {failed} (values: {values})"
-            + wizard_hint + hint),
+            + wizard_hint + hint + desktop_hint),
                 metrics=metrics)
         return
 

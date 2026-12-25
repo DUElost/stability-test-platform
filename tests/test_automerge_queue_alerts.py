@@ -27,10 +27,15 @@ _HEAD_ROW = {
     "number": 101,
     "url": f"https://github.com/{_REPO}/pull/101",
     "headRefName": "fix/101-red-head",
+    "headRefOid": "1111111111111111111111111111111111111111",
     "createdAt": "2026-09-11T00:00:00Z",
     "isDraft": False,
     "isCrossRepository": False,
     "autoMergeRequest": None,
+    "title": "fix(example): ordinary change",
+    "body": "",
+    "labels": [],
+    "files": [{"path": "backend/services/ordinary.py", "changeType": "MODIFIED"}],
 }
 
 
