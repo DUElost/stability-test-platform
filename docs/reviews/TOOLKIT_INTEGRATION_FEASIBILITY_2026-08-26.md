@@ -107,7 +107,7 @@ Jira 自动化提单 ←→ 平台现有 scan → upload → merge → jira 链�
 | G6 | unisoc collector 为 stub（detect 恒 False、parse_metadata 抛错） | `backend/agent/aee/collectors/unisoc.py` |
 | G7 | AEE 监测目录硬编码 MTK（`/data/aee_exp` + `/data/vendor/aee_exp`），展锐需换 uniview/dropbox/ylog 源 | `backend/agent/aee/CLAUDE.md`「监测目录」节 |
 | G8 | 平台白名单 `STP_WATCHER_AEE_RECONCILE_PLATFORMS` 默认 MTK；#220 明令禁止扩白名单直至真实采集实现——**P1（采集 Agent 化）的启动前提就是重议此决策** | `backend/agent/job_session.py:292-326` |
-| G9 | scan 工具链 `-m 0` 为 AEE_TNE 模式识别 MTK 产物；GT&SPRD 工具是独立采集路径（`-m auto/sprd/qcom/mtk/none`），不能直接套用现有 `STP_DEDUP_SCAN_SCRIPT` 参数契约 | 仓库外厂商工具 |
+| G9 | scan 工具链 `-m 0` 为 AEE_TNE 模式识别 MTK 产物；GT&SPRD 工具是独立采集路径（`-m auto/sprd/qcom/mtk/none`），不能直接套用现有 `STP_DEDUP_SCAN_SCRIPT` 参数契约（该键已移除，#3075 收口改为 `STP_BACKEND_*` / 包引用） | 仓库外厂商工具 |
 | G10 | 风险评级规则表 `_RISK_RATING_RULES` 按 `event_subtype` 定级，无展锐 subtype 映射（uniview/dropbox 类型段 → S/A/B 规则需新增） | `services/report_service.py` |
 | G11 | DLE/extract 解析链 ZZ_INTERNAL 权威（ADR-0028）为 MTK 特化 | `device_log_event` 链路 |
 
