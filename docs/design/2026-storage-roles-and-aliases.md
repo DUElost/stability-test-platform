@@ -160,8 +160,9 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 |--------|----------|------|
 | 扫描工具 | `start_log_scan.py`、Start-Log-Scan、AEE_TNE、`-m 0` | Agent 上 **scan**；控制面上 **merge** |
 | `STP_BACKEND_DEDUP_SCAN_PYTHON` / `_SCRIPT` | **仅控制面** | merge/scan 工具解释器与 `start_log_scan.py` 路径（`services/dedup_scan.py`）；#518 起不再回落无前缀键 |
-| `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | **仅 Agent** | Agent 侧 scan 工具路径（`agent/scan_runner.py`；hot-update 经 `STP_AGENT_*` 源键写入）。控制面**不读**同名键（角色分离口径见 [`01-execution-pipeline.md`](./01-execution-pipeline.md) §8.3） |
-| `STP_AGENT_DEDUP_SCAN_*` | **仅控制面** | hot-update 写成 Agent 无前缀键 |
+| ~~`STP_DEDUP_SCAN_PYTHON` / `STP_DEDUP_SCAN_SCRIPT`~~ | **已移除**（#3075 收口） | 原 Agent 侧 scan 工具路径；改由 `STP_DEDUP_SCAN_PACKAGE_REF` + `tools_cache` 解析（角色分离口径见 [`01-execution-pipeline.md`](./01-execution-pipeline.md) §8.3） |
+| `STP_DEDUP_SCAN_PACKAGE_REF` | **仅 Agent** | Start-Log-Scan 包引用（唯一配置通道） |
+| `STP_AGENT_DEDUP_SCAN_PACKAGE_REF` | **仅控制面** | hot-update 写成 Agent 无前缀 `STP_DEDUP_SCAN_PACKAGE_REF` |
 | `dedup/` | 中心存储上的目录 | ≠ 扫描工具 ≠ SAQ 整条链 |
 
 推荐：工具叫**扫描工具**，目录叫 **`dedup/`**，SAQ 叫 **归档链**（scan→upload→merge→extract）。
@@ -213,8 +214,8 @@ legacy 例外，见 ADR-0033 v1.2 §5.4）；**终态（已触发、待实现）
 | `STP_NFS_ROOT` | Agent 脚本 env 镜像控制面根；CP 本机同名值不下发 | 本机路径 |
 | `STP_CONTROL_PLANE_STORAGE_ROOT` | 控制面根；未设置时回落 `STP_AEE_NFS_ROOT` | 本机路径，控制面与 Agent 同值 |
 | `STP_LEGACY_LOG_STORAGE_ROOT` | 只读旧日志根；未设置不增加下载候选 | 本机路径，写入与清理不使用 |
-| `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | 扫描工具（本角色路径） | 控制面 = merge；Agent = scan |
-| `STP_AGENT_DEDUP_SCAN_*` | 控制面持有的 **Agent 侧**扫描工具路径 | hot-update 源键 |
+| ~~`STP_DEDUP_SCAN_PYTHON` / `STP_DEDUP_SCAN_SCRIPT`~~ | 已移除（#3075 收口） | 控制面 = merge（`STP_BACKEND_DEDUP_SCAN_*`）；Agent = 包引用 `STP_DEDUP_SCAN_PACKAGE_REF` |
+| `STP_DEDUP_SCAN_PACKAGE_REF` | 控制面持有的 **Agent 侧** Start-Log-Scan 包引用 | hot-update 源键 `STP_AGENT_DEDUP_SCAN_PACKAGE_REF` |
 | `STP_AEE_SHARE_ADDRESS` / `_UNC` | 健康页 B 栏中心存储机；现网已设 | CIFS 机 IP / UNC |
 
 `batch_hot_update` 只推 env，**不会**改 fstab。迁 CIFS 必须 remount。

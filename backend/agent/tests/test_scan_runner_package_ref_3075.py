@@ -1,6 +1,7 @@
 """ScanRunner × tool_cache 集成（ADR-0033 Phase B 第一切片，#3075 / C6）。
 
-只测切接语义：显式传参 > 包面 > env 路径；包面任何失败必须原样保留 env 路径。
+只测切接语义：显式传参 > 包面；包面任何失败 fail-closed（保持未配置），
+已撤 env 路径回退（#3075 收口）。
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ VERSION = "2026.09.22"
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
     for key in (
-        "STP_DEDUP_SCAN_PYTHON", "STP_DEDUP_SCAN_SCRIPT", "STP_DEDUP_SCAN_PACKAGE_REF",
+        "STP_DEDUP_SCAN_PACKAGE_REF",
         "STP_PACKAGES_ROOT", "STP_TOOLS_CACHE_ROOT", "STP_AEE_NFS_ROOT", "AGENT_INSTALL_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -70,15 +71,16 @@ def _configure_from_env():
 
 
 class TestScanRunnerPackageSwitch:
-    def test_no_ref_keeps_env_paths(self, monkeypatch):
-        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")
-        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")
+    def test_no_ref_is_unconfigured_even_with_removed_env_paths(self, monkeypatch):
+        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")  # 已移除
+        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")  # 已移除
         py, sc = _configure_from_env()
-        assert (py, sc) == ("/site/python", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")
+        assert (py, sc) == ("", "")
+        assert not ScanRunner.instance().is_configured()
 
     def test_ref_switches_both_paths_to_cache(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")
-        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")
+        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")  # 已移除
+        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")  # 已移除
         monkeypatch.setenv("STP_DEDUP_SCAN_PACKAGE_REF", f"{NAME}/{VERSION}")
         _publish_pkg(tmp_path, monkeypatch)
         py, sc = _configure_from_env()
@@ -86,16 +88,17 @@ class TestScanRunnerPackageSwitch:
         assert py == f"{cache}/venv/bin/python"
         assert sc == f"{cache}/start_log_scan.py"
 
-    def test_sha_mismatch_falls_back_to_env(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")
-        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")
+    def test_sha_mismatch_fails_closed(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/site/python")  # 已移除
+        monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")  # 已移除
         monkeypatch.setenv("STP_DEDUP_SCAN_PACKAGE_REF", f"{NAME}/{VERSION}")
         _publish_pkg(tmp_path, monkeypatch, corrupt=True)
         py, sc = _configure_from_env()
-        assert (py, sc) == ("/site/python", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")
+        assert (py, sc) == ("", "")
+        assert not ScanRunner.instance().is_configured()
 
     def test_explicit_args_beat_package(self, tmp_path, monkeypatch):
-        """受控/测试调用显式传参时包面不得改写（优先级：显式 > 包 > env）。"""
+        """受控/测试调用显式传参时包面不得改写（优先级：显式 > 包；env 回退已移除）。"""
         monkeypatch.setenv("STP_DEDUP_SCAN_PACKAGE_REF", f"{NAME}/{VERSION}")
         _publish_pkg(tmp_path, monkeypatch)
         ScanRunner.instance().configure(

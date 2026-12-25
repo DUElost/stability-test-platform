@@ -59,8 +59,9 @@ _SCAN_TASK_SAQ_TIMEOUT = 2400
 def _read_backend_scan_tool_env() -> Tuple[str, str]:
     """控制面专用 scan 工具键（#295 / #518）。
 
-    Agent 侧仍读无前缀 ``STP_DEDUP_SCAN_PYTHON/_SCRIPT``（hot-update 经
-    ``STP_AGENT_*`` 源键映射下发）；控制面只认 ``STP_BACKEND_DEDUP_SCAN_*``。
+    Agent 侧 scan 工具改由 ``STP_DEDUP_SCAN_PACKAGE_REF`` + ``tools_cache`` 解析
+    （#3075 收口）；无前缀 ``STP_DEDUP_SCAN_PYTHON`` / ``STP_DEDUP_SCAN_SCRIPT`` 已移除。
+    控制面只认 ``STP_BACKEND_DEDUP_SCAN_*``。
     """
     python = os.getenv("STP_BACKEND_DEDUP_SCAN_PYTHON", "").strip()
     script = os.getenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", "").strip()

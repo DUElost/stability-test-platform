@@ -398,7 +398,7 @@ Watcher 路径 B（Reconciler / inotifyd）
 #### **P2-1：控制面与 Agent 共用 `STP_DEDUP_SCAN_*` 的角色混淆**
 
 **证据**：
-- `backend/services/dedup_scan.py:36-40`（控制面读 `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT`）
+- `backend/services/dedup_scan.py:36-40`（控制面读 `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT`；已移除，#3075 收口）
 - `backend/agent/scan_runner.py:237-238`（Agent 读同名 env）
 - `AGENTS.md` §scan/upload/merge 跨进程契约：控制面须经 `STP_AGENT_DEDUP_SCAN_*` 映射
 
@@ -408,7 +408,7 @@ Watcher 路径 B（Reconciler / inotifyd）
 - 生产表现：此 bug 在首次 `merge_task` 就会暴露（控制面找不到 `-merge_files_list` 或路径不对），但 Agent scan 可能静默失败（只有本地 WARNING）
 
 **建议修法（最小改动）**：
-1. Agent **继续读** `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT`（不改前缀——hot-update 已按 `STP_AGENT_` 前缀映射下发，Agent 侧 `STP_DEDUP_SCAN_*` = 控制面 `STP_AGENT_DEDUP_SCAN_*`，循环改会破坏现有映射）
+1. Agent **继续读** `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT`（不改前缀——hot-update 已按 `STP_AGENT_` 前缀映射下发，Agent 侧 `STP_DEDUP_SCAN_*` = 控制面 `STP_AGENT_DEDUP_SCAN_*`，循环改会破坏现有映射；该键已移除，#3075 收口改走包引用）
 2. 控制面 `dedup_scan.py` 改为读 `STP_BACKEND_DEDUP_SCAN_PYTHON` / `_SCRIPT`（或新增专门的本地路径 env），与 Agent 侧值不同
 3. 另增：`ScanRunner.configure` 读 `STP_DEDUP_SCAN_TAG`（当前固定 `side=shanghai`——P1-2）
 
@@ -646,7 +646,7 @@ Watcher 路径 B（Reconciler / inotifyd）
 | `jira/` bundle 完整性校验 | extract_task best-effort，部分 host 上送失败仍继续 | extract 完成后校验：`hosts_triggered` vs `hosts_in_bundle`，缺口写入 `run_context` |
 | `jira/` 产物留存策略 | 无自动清理 | 按 PlanRun 终态时间 + 保留期（如 30 天）自动 prune |
 | 跨 host 设备目录去重 | 无——同一设备可能被多个 PlanRun 引用 | 按 `{serial}_{timestamp}` 组织，避免同名覆盖 |
-| **`merge_result/` 控制面本地中间产物** | 14 个子目录，5 月至今累积 ~8MB，无清理。路径：`{STP_DEDUP_SCAN_SCRIPT 父目录}/merge_result/`。merge 子进程在控制面本地执行，产物在此目录下，注册 `merge_result_xls` artifact（`storage_uri` 指向本地路径）后即遗留。extract 阶段从此目录读取 merge xls 汇入 `jira/` bundle | ① merge 仍跑在控制面本地（依赖 scan tool 脚本，无法迁 CIFS），但 `merge_result/` 子目录在 extract 完成后按保留期清理（如 30 天）；② artifact 注册后，`jira/` bundle 里的 merge xls 是最终交付物，本地 `merge_result/` 降级为可丢弃缓存 |
+| **`merge_result/` 控制面本地中间产物** | 14 个子目录，5 月至今累积 ~8MB，无清理。路径：`{STP_DEDUP_SCAN_SCRIPT 父目录}/merge_result/`（该键已移除，#3075 收口改为 `STP_BACKEND_DEDUP_SCAN_SCRIPT`）。merge 子进程在控制面本地执行，产物在此目录下，注册 `merge_result_xls` artifact（`storage_uri` 指向本地路径）后即遗留。extract 阶段从此目录读取 merge xls 汇入 `jira/` bundle | ① merge 仍跑在控制面本地（依赖 scan tool 脚本，无法迁 CIFS），但 `merge_result/` 子目录在 extract 完成后按保留期清理（如 30 天）；② artifact 注册后，`jira/` bundle 里的 merge xls 是最终交付物，本地 `merge_result/` 降级为可丢弃缓存 |
 | **`logs/console/` RunConsole 日志** | `STP_RUN_CONSOLE_LOG_ROOT` 默认 `logs/console`（相对路径，生产指向 `/home/debian13/stability-test-platform/logs/console`），当前 ~242MB、~20 个文件（含 ansible 安装输出）。**无自动清理，无限增长** | RunConsole 日志按 30 天自动清理（`con-{uuid}.log` 文件，按 mtime 判定） |
 
 ### 4.4 可观测性

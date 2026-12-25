@@ -80,7 +80,7 @@ PlanRun 活跃期间按 **`device.platform`** 路由；两层 **共享路由键�
 
 | 角色 | MTK | UNISOC |
 |------|-----|--------|
-| Agent 归档采集 | `STP_DEDUP_SCAN_PYTHON` / `_SCRIPT` | ~~`STP_UNISOC_LOG_SCAN_PYTHON` / `STP_UNISOC_LOG_SCAN_SCRIPT`~~（已移除，ADR-0051 Phase 4b 改走 `STP_UNISOC_LOG_SCAN_PACKAGE_REF`） |
+| Agent 归档采集 | ~~`STP_DEDUP_SCAN_PYTHON` / `STP_DEDUP_SCAN_SCRIPT`~~（已移除，#3075 收口改走 `STP_DEDUP_SCAN_PACKAGE_REF`） | ~~`STP_UNISOC_LOG_SCAN_PYTHON` / `STP_UNISOC_LOG_SCAN_SCRIPT`~~（已移除，ADR-0051 Phase 4b 改走 `STP_UNISOC_LOG_SCAN_PACKAGE_REF`） |
 | Agent 归档汇总 | `run_dedup_org`（同脚本） | ~~`STP_UNISOC_SCAN_RESULT_PYTHON` / `STP_UNISOC_SCAN_RESULT_SCRIPT`~~（已移除，ADR-0051 Phase 4b 改走 `STP_UNISOC_SCAN_RESULT_PACKAGE_REF`） |
 | Agent Watcher | 内置于 Agent | **(w1) 内置于 Agent**，**不**另设外置 Watcher 脚本 env 键 |
 | 控制面 merge | `STP_BACKEND_DEDUP_SCAN_*` | Scan-Result-GT 自有 merge 链（D11）；不得使用 `STP_BACKEND_DEDUP_SCAN_*`；输入按 B1 子目录 |

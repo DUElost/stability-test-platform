@@ -202,9 +202,9 @@ def test_parse_env_synced_reads_sentinel():
 
 
 def test_parse_env_paths_missing_reads_sentinel():
-    missing = {"STP_DEDUP_SCAN_SCRIPT": "/home/debian13/a,b/start_log_scan.py"}
+    missing = {"STP_AEE_NFS_ROOT": "/home/debian13/a,b/aee_events"}
     payload = base64.b64encode(json.dumps(missing).encode()).decode()
-    out = f"STP_ENV_SYNCED=STP_DEDUP_SCAN_SCRIPT\nSTP_ENV_PATH_MISSING={payload}\nOK"
+    out = f"STP_ENV_SYNCED=STP_AEE_NFS_ROOT\nSTP_ENV_PATH_MISSING={payload}\nOK"
 
     assert _parse_env_paths_missing(out) == missing
     assert _parse_env_paths_missing("STP_ENV_PATH_MISSING=\nOK") == {}
@@ -213,9 +213,7 @@ def test_parse_env_paths_missing_reads_sentinel():
 
 
 def test_build_remote_script_verifies_agent_path_keys(monkeypatch):
-    monkeypatch.setenv(
-        "STP_AGENT_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py"
-    )
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", "/mnt/stp-aee")
     script = _build_remote_script(
         install_dir="/opt/stability-test-agent",
         service_name="stability-test-agent",
@@ -231,7 +229,7 @@ def test_build_remote_script_verifies_agent_path_keys(monkeypatch):
     else:
         raise AssertionError("ENV_PATH_KEYS_B64 not injected")
 
-    assert "STP_DEDUP_SCAN_SCRIPT" in json.loads(base64.b64decode(payload).decode())
+    assert "STP_AEE_NFS_ROOT" in json.loads(base64.b64decode(payload).decode())
     # #2180：路径核验结果哨兵由 wrapper sync-env 发射（--path-keys-b64 入参保留）
     assert 'sync-env --overrides-b64 "$ENV_OVERRIDES_B64" --path-keys-b64 "$ENV_PATH_KEYS_B64"' in script
     assert "STP_ENV_PATH_MISSING=" not in script
