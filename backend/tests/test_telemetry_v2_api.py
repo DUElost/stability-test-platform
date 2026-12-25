@@ -58,7 +58,15 @@ def test_v2_telemetry_and_admission_routes_require_agent_auth(monkeypatch):
     monkeypatch.setenv("AGENT_SECRET", "test-v2-telemetry-secret")
     client = TestClient(fastapi_app)
     assert client.get("/api/v2/telemetry/hosts/host-1/presence").status_code == 401
-    assert client.post("/api/v2/admission/evaluate/1").status_code == 401
+    # #4596：/api/v2/* 非安全方法先过 CSRFOriginMiddleware；带白名单 Origin 才能
+    # 到达鉴权依赖（无 agent secret → 401 而非 403）。
+    assert (
+        client.post(
+            "/api/v2/admission/evaluate/1",
+            headers={"Origin": "http://localhost:5173"},
+        ).status_code
+        == 401
+    )
 
 
 def test_v2_telemetry_and_admission_routes_return_503_when_disabled(monkeypatch, agent_headers):
