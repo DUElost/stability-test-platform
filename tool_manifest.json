@@ -1026,7 +1026,7 @@
         },
         {
           "artifact": "packages/flash_firmware_unisoc_bsl_vbus/1.0.3.tar.gz",
-          "package_sha256": "ecbea4ff68173efc7b4f75aecd26682cb2d6543ef9f29e1ab9ae4bdfde2edc67",
+          "package_sha256": "06be8710d2b2258964181469fd6386a856e4ebade4f1ea12f72c408e718ec976",
           "python": null,
           "retired": false,
           "script": "flash_firmware_unisoc_bsl_vbus.py",
