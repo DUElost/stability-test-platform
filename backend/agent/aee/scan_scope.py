@@ -251,6 +251,21 @@ def load_scan_events(host_id: str, plan_run_id: int) -> list[dict] | None:
     return [ev for ev in events if ev.get("plan_run_id") == plan_run_id and ev.get("host_id") == host_id]
 
 
+def dedup_partition_for_platform(platform: object) -> str | None:
+    """``device.platform`` → 归档分区键；仅 MTK/UNISOC 有分区。
+
+    与控制面 ``backend/core/dedup_platform.py::dedup_platform_for_device_platform``
+    同词表（Agent 侧不得导入控制面包）：``UNKNOWN`` / 空值按 MTK 兜底（adb 抖动
+    探测失败不应丢弃 MTK 的 DLE 事件），QCOM 等无采集实现平台无分区。
+    """
+    return {
+        "": "mtk",
+        "UNKNOWN": "mtk",
+        "MTK": "mtk",
+        "UNISOC": "unisoc",
+    }.get(str(platform or "").strip().upper())
+
+
 def scan_sources(
     hdd: Path,
     scan_root: Path,
@@ -269,10 +284,10 @@ def scan_sources(
     for ev in events:
         if not ev.get("local_path"):
             continue
-        ev_platform = str(ev.get("platform") or "").strip().lower()
-        if norm == "unisoc" and ev_platform and ev_platform != "unisoc":
+        ev_platform = dedup_partition_for_platform(ev.get("platform"))
+        if norm == "unisoc" and ev_platform != "unisoc":
             continue
-        if norm == "mtk" and ev_platform and ev_platform != "mtk":
+        if norm == "mtk" and ev_platform != "mtk":
             continue
         local = Path(ev["local_path"])
         try:
@@ -297,7 +312,7 @@ def stage_spill_inputs(
     its verified remote location and occurrence key. Neither is inferred from xls.
     """
     norm = (platform or "mtk").strip().lower()
-    expected_platform = "UNISOC" if norm == "unisoc" else "MTK"
+    expected_partition = "unisoc" if norm == "unisoc" else "mtk"
     by_id = {str(ev["id"]): ev for ev in events}
     sources = []
     temporary_bytes = 0
@@ -309,7 +324,7 @@ def stage_spill_inputs(
         if (
             ev is None
             or ev.get("serial") not in serials
-            or str(ev.get("platform") or "").strip().upper() != expected_platform
+            or dedup_partition_for_platform(ev.get("platform")) != expected_partition
         ):
             raise ValueError(f"spill observation unavailable or outside partition: {dle_id}")
         remote = Path(item["remote_path"])
