@@ -20,7 +20,11 @@ from backend.api.schemas.case_result import (
     TestCaseResultsPayload,
 )
 from backend.api.schemas.plan_run import PlanRunLogEventOut, PlanRunLogEventsOut
-from backend.core.artifact_paths import ArtifactPathError, resolve_local_artifact_path
+from backend.core.artifact_paths import (
+    ArtifactPathError,
+    get_local_artifact_roots,
+    resolve_local_artifact_path,
+)
 from backend.models.job import JobInstance
 from backend.services import issue_fact_store as facts
 from backend.services.case_result_ingest import list_plan_run_test_case_results
@@ -48,15 +52,22 @@ def _read_dle_uniview_summary(
     parsed: dict[str, Any] = {}
     try:
         resolved = resolve_local_artifact_path(raw_path, must_exist=False)
-        entry_dir = resolved if resolved.is_dir() else resolved.parent
-        if entry_dir.is_dir():
-            for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
-                info_path = entry_dir / name
-                if not info_path.is_file():
-                    continue
-                text_content = info_path.read_text(encoding="utf-8", errors="replace")
-                parsed = summarize_unievent_info_text(text_content)
-                break
+        # #4609-2：路径不存在时不得上浮到父目录（白名单根未挂载时会越出 allowlist
+        # 一级）；entry_dir 亦须复检仍在白名单存储根内。
+        if resolved.exists():
+            entry_dir = resolved if resolved.is_dir() else resolved.parent
+            allowed_roots = get_local_artifact_roots()
+            if (
+                entry_dir.is_dir()
+                and any(entry_dir.is_relative_to(root) for root in allowed_roots)
+            ):
+                for name in (UNIVIEW_INFO_FILENAME, UNIVIEW_INFO_LEGACY_FILENAME):
+                    info_path = entry_dir / name
+                    if not info_path.is_file():
+                        continue
+                    text_content = info_path.read_text(encoding="utf-8", errors="replace")
+                    parsed = summarize_unievent_info_text(text_content)
+                    break
     except (ArtifactPathError, OSError):
         parsed = {}
 

@@ -966,3 +966,82 @@ def test_b11_u7_dec_extract_low_disk_space_fail_closed(tmp_path, monkeypatch):
     assert ei.value.code == "handoff_dec_extract_disk_low"
     assert called["n"] == 0
     assert get_active_extract_peak_for_tests() == 0
+
+
+# ── #4611 T1-5a-cp（#4602-1）：manifest 路径段与 merge_existing 软链祖先 ──
+
+
+@pytest.mark.parametrize("field", ["entry", "serial"])
+def test_b11_u3_4611_rejects_dotdot_representative_segments(
+    field, tmp_path, monkeypatch,
+):
+    storage = tmp_path / "center"
+    export_root = tmp_path / "export"
+    export_root.mkdir()
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_EXPORT_ROOT", str(export_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX", "/home/jxtinno/sonic_tinno")
+
+    folder = "MLD_V100_1127_MonkeyAEEinfo"
+    bundle_dir, manifest, _, _ = _seed_frozen_manifest(storage, handoff_id="hf_4611_dotdot")
+    raw = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    raw["builds"][0]["issues"][0]["representative"][field] = ".."
+    digest = compute_manifest_sha256(raw)
+    raw["manifest_sha256"] = digest
+    _atomic_write_bytes(bundle_dir / "manifest.json", _canonical_json_bytes(raw))
+    set_extract_hook_for_tests(_extract_hook_factory())
+
+    with pytest.raises(JiraHandoffError) as ei:
+        export_handoff_bundle(
+            _DummyDB(),
+            manifest["handoff_id"],
+            manifest_sha256=digest,
+            builds=[{
+                "build": "V100",
+                "target_folder_name": folder,
+                "merge_strategy": "create_new",
+            }],
+            storage_root=str(storage),
+            export_root=str(export_root),
+        )
+    assert ei.value.status_code == 400
+    assert ei.value.code == "handoff_invalid_manifest_path"
+    assert not (export_root / folder).exists()
+    assert not (export_root / "aee_exp").exists()
+
+
+def test_b11_u3_4611_merge_existing_rejects_symlink_serial_ancestor(tmp_path, monkeypatch):
+    storage = tmp_path / "center"
+    export_root = tmp_path / "export"
+    export_root.mkdir()
+    monkeypatch.setenv("STP_AEE_NFS_ROOT", str(storage))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_EXPORT_ROOT", str(export_root))
+    monkeypatch.setenv("STP_JIRA_HANDOFF_VENDOR_PATH_PREFIX", "/home/jxtinno/sonic_tinno")
+
+    _, manifest, digest, evidence_dir = _seed_frozen_manifest(storage, handoff_id="hf_4611_link")
+    folder = "MLD_V100_1127_MonkeyAEEinfo"
+    folder_dir = export_root / folder
+    folder_dir.mkdir()
+    outside_serial = tmp_path / "outside" / "SN001"
+    outside_entry = outside_serial / "e1"
+    outside_entry.mkdir(parents=True)
+    for name in ("BUILD_INFO", "sample.dbg"):
+        (outside_entry / name).write_bytes((evidence_dir / name).read_bytes())
+    (folder_dir / "SN001").symlink_to(outside_serial, target_is_directory=True)
+    set_extract_hook_for_tests(_extract_hook_factory())
+
+    with pytest.raises(JiraHandoffError) as ei:
+        export_handoff_bundle(
+            _DummyDB(),
+            manifest["handoff_id"],
+            manifest_sha256=digest,
+            builds=[{
+                "build": "V100",
+                "target_folder_name": folder,
+                "merge_strategy": "merge_existing",
+            }],
+            storage_root=str(storage),
+            export_root=str(export_root),
+        )
+    assert ei.value.code == "handoff_symlink_rejected"
+    assert not list(outside_entry.glob("*.DEC"))

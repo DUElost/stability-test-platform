@@ -1115,3 +1115,48 @@ def test_collect_upload_event_dir_names_prefers_dedup_org_over_raw_org_per_host(
         db_session, sample_plan_run.id, target_host_ids=["host-b"],
     )
     assert targeted_names == ["2026_1219_100010_010_db.01.ANR"]
+
+
+def test_collect_upload_event_dir_names_target_filter_keeps_legacy_null_host_rows(
+    db_session, sample_plan_run, tmp_path, monkeypatch,
+):
+    """#4601-3: target_host_ids 过滤须兼容 host_id IS NULL 历史行（按文件名主机键匹配）。"""
+    from backend.services.dedup_extract import collect_upload_event_dir_names
+
+    serial = "SN4601NULL"
+    monkeypatch.setattr(
+        "backend.services.plan_run_scan_scope.load_plan_run_device_serials",
+        lambda _db, _pid: [serial],
+    )
+    mtk_dir = tmp_path / "dedup" / str(sample_plan_run.id) / "mtk"
+    legacy_raw = mtk_dir / "host-legacy_Result_None_None_MonkeyAEE_SH_20261219_100000_org.xls"
+    _write_scan_xls(legacy_raw, [
+        (
+            f"/hdd/f/{serial}/aee_exp/2026_1219_100001_001_db.01.JE/__exp_main.txt",
+            f"Device_id: {serial}",
+        ),
+    ])
+    other_raw = mtk_dir / "host-other_Result_None_None_MonkeyAEE_SH_20261219_100000_org.xls"
+    _write_scan_xls(other_raw, [
+        (
+            f"/hdd/f/{serial}/aee_exp/2026_1219_100002_002_db.02.JE/__exp_main.txt",
+            f"Device_id: {serial}",
+        ),
+    ])
+    db_session.add_all([
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id=None,
+            storage_uri=str(legacy_raw), artifact_type="scan_result_xls",
+            size_bytes=legacy_raw.stat().st_size,
+        ),
+        PlanRunArtifact(
+            plan_run_id=sample_plan_run.id, host_id="host-other",
+            storage_uri=str(other_raw), artifact_type="scan_result_xls",
+            size_bytes=other_raw.stat().st_size,
+        ),
+    ])
+    db_session.commit()
+
+    assert collect_upload_event_dir_names(
+        db_session, sample_plan_run.id, target_host_ids=["host-legacy"],
+    ) == ["2026_1219_100001_001_db.01.JE"]

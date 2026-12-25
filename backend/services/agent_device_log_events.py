@@ -187,15 +187,18 @@ async def _should_suppress_auto_upload(
     """ADR-0062 D8.2：MTK 与 UNISOC 的 DEDUP_FIRST 或获批候选分区对称禁止入库进入 UPLOAD_PENDING。"""
     if plan_run_id is None:
         return False
-    scope = dedup_platform_for_device_platform(platform)
-    if scope is None:
-        norm_type = str(event_type or "").strip().upper()
-        if norm_type == "UNIVIEW":
-            scope = DEDUP_PLATFORM_UNISOC
-        elif norm_type in _MTK_EVENT_TYPES:
-            scope = DEDUP_PLATFORM_MTK
-        else:
-            return False
+    norm_type = str(event_type or "").strip().upper()
+    if norm_type == "UNIVIEW":
+        # #4601-1：UNIVIEW 恒属 unisoc，须先于平台词表判定；平台为空/UNKNOWN 时
+        # dedup_platform_for_device_platform 会兜底成 mtk，令 UNIVIEW 误入 MTK 策略。
+        scope = DEDUP_PLATFORM_UNISOC
+    else:
+        scope = dedup_platform_for_device_platform(platform)
+        if scope is None:
+            if norm_type in _MTK_EVENT_TYPES:
+                scope = DEDUP_PLATFORM_MTK
+            else:
+                return False
     recorded = (
         await db.execute(
             select(PartitionMode.mode).where(

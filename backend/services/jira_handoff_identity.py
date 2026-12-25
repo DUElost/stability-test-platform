@@ -57,6 +57,7 @@ from backend.services.plan_run_scan_scope import (
     load_expected_scan_platforms,
     load_plan_run_scan_host_ids,
 )
+from backend.services.scan_membership import DETAIL_DEVICE_ID_RE as _DETAIL_DEVICE_ID_RE
 
 SUPPORTED_HANDOFF_PLATFORMS = frozenset({"mtk", "unisoc"})
 HANDOFF_STATUS_PENDING_EXPORT = "PENDING_EXPORT"
@@ -117,7 +118,6 @@ _REQUIRED_ORG_BASE_COLUMNS = frozenset(
     }
 )
 _REQUIRED_ORG_COLUMNS = _REQUIRED_ORG_BASE_COLUMNS | frozenset({"deviceid"})
-_DETAIL_DEVICE_ID_RE = re.compile(r"(?im)^\s*Device_id\s*:\s*([^\s\r\n]+)")
 _UNISOC_TS_DIR_RE = re.compile(r"^.+[._-]\d{4}-\d{2}-\d{2}-\d{6}(?:_s\d+)?$")
 _SUGGEST_FOLDER_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SPECIALTY_FOLDER_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -280,16 +280,32 @@ def is_placeholder_org_row(row_fields: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _is_safe_path_segment(value: str) -> bool:
+    """单一安全路径段：非空、非 ``.``/``..``、不含路径分隔符（#4602-1）。"""
+    return (
+        bool(value)
+        and value not in (".", "..")
+        and "/" not in value
+        and "\\" not in value
+    )
+
+
 def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, str]:
     """从报表 Path 或 DLE 路径提取 ``(serial, event_entry)``；失败返回空串对。"""
     clean_device_id = normalize_device_id(device_id) or ""
+    if not _is_safe_path_segment(clean_device_id):
+        clean_device_id = ""
     normalized = str(raw_path or "").replace("\\", "/").strip()
     if normalized:
         match = _AEE_EXP_ENTRY_RE.search(normalized)
         if match:
             serial = match.group(1).strip()
             entry = match.group(2).strip()
-            if serial and entry and not entry.endswith("_temp"):
+            if (
+                _is_safe_path_segment(serial)
+                and _is_safe_path_segment(entry)
+                and not entry.endswith("_temp")
+            ):
                 return serial, entry
         parts = [p for p in normalized.split("/") if p]
         for idx, part in enumerate(parts):
@@ -299,11 +315,20 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
                 if path_serial in ("aee_exp", "vendor_aee_exp"):
                     path_serial = parts[idx - 3].strip() if idx >= 3 else ""
                 serial = (clean_device_id or path_serial).strip()
-                if serial and entry and not entry.endswith("_temp"):
+                if (
+                    _is_safe_path_segment(serial)
+                    and _is_safe_path_segment(entry)
+                    and not entry.endswith("_temp")
+                ):
                     return serial, entry
         if len(parts) >= 2 and clean_device_id:
             for part in reversed(parts):
-                if "db." in part and not part.endswith(".DEC") and not part.endswith(".dbg"):
+                if (
+                    "db." in part
+                    and not part.endswith(".DEC")
+                    and not part.endswith(".dbg")
+                    and _is_safe_path_segment(part.strip())
+                ):
                     return clean_device_id, part.strip()
         # UNISOC 路径形态（无 aee_exp / .DEC）：
         # 1) 不可变时间戳事件目录：.../{serial}/{orig_dir}-{YYYY-MM-DD-HHMMSS}[_s{seq}][/...]
@@ -312,7 +337,7 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
             if _UNISOC_TS_DIR_RE.match(candidate) and not candidate.endswith("_temp"):
                 path_serial = parts[idx - 1].strip()
                 serial = (clean_device_id or path_serial).strip()
-                if serial:
+                if _is_safe_path_segment(serial) and _is_safe_path_segment(candidate):
                     return serial, candidate
         # 2) 已知串号定位紧随事件目录（兼容无时间戳后缀的存量展锐目录如 Reboot.103000002）
         if clean_device_id:
@@ -320,7 +345,7 @@ def extract_serial_and_entry(raw_path: str, device_id: str = "") -> tuple[str, s
                 if part == clean_device_id and idx + 1 < len(parts):
                     entry = parts[idx + 1].strip()
                     if (
-                        entry
+                        _is_safe_path_segment(entry)
                         and entry not in ("aee_exp", "vendor_aee_exp")
                         and not entry.endswith("_temp")
                     ):
