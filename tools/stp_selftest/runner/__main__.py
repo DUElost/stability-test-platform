@@ -32,6 +32,8 @@ def main():
             sub.add_argument("config", type=Path)
             sub.add_argument("lab", type=Path)
             sub.add_argument("--u3", type=Path, default=HERE.parents[2], help="已核验的 U3 仓库根目录")
+        if action == "replay":
+            sub.add_argument("--diagnostics", type=Path, help="仅对旧版轮次补充同摘要的脱敏取证 JSON")
         sub.add_argument("output", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -50,7 +52,19 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return campaign(Compose(root, config.stage, args.u3), config, output)
     if args.action == "replay":
-        return render(output)
+        extra = None
+        if args.diagnostics:
+            path = args.diagnostics.absolute()
+            # An unreadable optional source must not short-circuit proven business failures.
+            try:
+                if path.resolve() != path or not path.is_file() or path.stat().st_size > 1024 * 1024:
+                    raise ValueError("invalid_diagnostics")
+                extra = json.loads(path.read_bytes())
+                if not isinstance(extra, dict):
+                    extra = {}
+            except (OSError, ValueError, RecursionError):
+                extra = {}
+        return render(output, extra)
     index = json.loads((output / "index.json").read_text())
     if args.action == "stop":
         (output / "STOP").touch()

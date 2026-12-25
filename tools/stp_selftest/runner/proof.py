@@ -5,7 +5,6 @@ import importlib
 import io
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -15,6 +14,7 @@ from pathlib import Path
 
 from . import bridge
 from .campaign import campaign
+from .diagnostics import AgentJournal, audit_events
 from .environment import HERE, READ_STATE, snapshot, u3
 from .scenario import Scenario, check
 
@@ -60,25 +60,7 @@ def sandbox(repo, root, scenarios, output):
                 "PYTHONPATH=/opt/stp:/project", "PYTHONDONTWRITEBYTECODE=1", "./scripts/project_python.sh", "-m",
                 "runner.proof", os.readlink("/proc/self/ns/net"), os.readlink("/proc/self/ns/pid")]
         # The only exported writable mount is the new, private report directory.
-        with tempfile.TemporaryFile() as logs:
-            status = subprocess.run(cmd, stderr=logs).returncode
-            logs.seek(0)
-            errors = []
-            for line in logs:
-                failure = re.search(rb"run=(\d+) .*init failed: package_unavailable", line)
-                extract = re.search(rb"tool_cache_extract_failed (\w+)@([0-9.]+): .Errno (\d+)", line)
-                match = re.search(rb"run=(\d+) .*executing teardown .reason: (abort|lease_lost|timeout|patrol_failure)", line)
-                if match:
-                    errors.append(dict(job=int(match[1]), teardown=match[2].decode()))
-                http = re.search(rb"(GET|POST) /api/v1/(?:plan-runs|plans|devices)[^ ]* HTTP/1.1.*?([45]\d\d) ", line)
-                if http:
-                    errors.append(dict(method=http[1].decode(), status=int(http[2])))
-                if failure:
-                    errors.append(dict(job=int(failure[1]), reason="package_unavailable"))
-                if extract:
-                    errors.append(dict(tool=extract[1].decode(), version=extract[2].decode(), errno=int(extract[3])))
-            if errors:
-                (output / "diagnostics.json").write_text(json.dumps(errors))
+        status = subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode
         return status if status in (0, 1, 2) and (output / "report.json").exists() else 2
 
 
@@ -92,17 +74,27 @@ class Sandbox:
         self.manifest = json.loads(Path("/input.json").read_bytes())
         self.versions = json.loads((self.context / "versions.json").read_bytes())
         self.nodes = {}
+        self.journals = {}
+        self.psql = [exercise.PG + "psql", "-h", "/tmp"]
         self.control_client = importlib.import_module("tools.stp_selftest.__main__")
         services = exercise.compose(Path("/tmp"), self.manifest, "test", "1000:1000")["services"]
         env = dict(os.environ, **services["server"]["environment"])
         self.server = exercise.service(stack, env)
         for i, row in enumerate(self.manifest["hosts"]):
             sample = services[row["service"]]["environment"]
-            self.nodes[row["name"]] = exercise.launch(stack, row, sample, self.manifest["stage"], 5037 + i)
+            journal = self.journals[row["name"]] = AgentJournal()
+            with journal.capture(stack):
+                self.nodes[row["name"]] = exercise.launch(stack, row, sample, self.manifest["stage"], 5037 + i)
         with redirect_stdout(io.StringIO()):
             exercise.snapshot(self.manifest, env, self.nodes)
         self.instances = {name: node["instance"] for name, node in self.nodes.items()}
         self.paths = {name: node["directory"] / "events.jsonl" for name, node in self.nodes.items()}
+
+    def audit(self, run):
+        return audit_events(self.psql, run)
+
+    def signals(self, name, start):
+        return self.journals[name].since(start)
 
     def control(self, name, command="status", serial=None):
         async def send():

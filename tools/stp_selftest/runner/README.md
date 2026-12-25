@@ -71,9 +71,43 @@ OUT="$RUN/evidence/u4-p02"
 
 - `index.json` 保存场景、身份清单、候选和包摘要、镜像 ID（仅 Compose）、计划编号、应发实发及逐轮摘要。
 - `round-*.json` 保存预览参数、派发时间、主机和设备归属、故障时间线、去除普通命令后的 U2 事件、Agent 进度、Job 和步骤、专项文件字段与摘要、归还及采样。采集时先校验事件流连续性。复判按实例和序号去重，只把新 `boot_id` 及对应的系统就绪合计一次。
-- 终端逐次打印在线、持租约和有实际进度的设备数。`report.md` 汇总每轮和每台设备，`report.json` 列出失败和缺证原因。`proof` 发现已知错误时只提取白名单字段写 `diagnostics.json`。避免收集原始认证响应、完整日志、命令文本或凭据。
+- 终端逐次打印在线、持租约和有实际进度的设备数。`report.md` 汇总每轮和每台设备，`report.json` 列出失败和缺证原因。自 [#4577](https://github.com/DUElost/stability-test-platform/issues/4577) 起，诊断字段随轮次写入并参与摘要计算。旧版根目录的 `diagnostics.json` 没有逐轮身份，复判时不自动合并。
 - `PASS` 退出 0，`FAIL` 退出 1，`UNVERIFIED` 退出 2。只有预设故障范围、重试、失败原因、归还和清除均符合预期才通过。已证实的错误优先于缺证。未到终态的轮次不据此推断实际次数。设备在线、租约清空与物理解除效果分开记录。`unverified` 的解除回读仍待验证。
 - 本期计划使用 `stp-p1` 和 `power-cycle`，保留 7 个步骤并校验 3 个归还包。setup 和 patrol 的 `test_times=3`、等待 1 秒、重启确认 5 秒，巡检间隔 1 秒。当前 U2 未覆盖默认 watcher 和 MTK 子日志命令，计划显式设 `watcher_policy.enabled=false`、`log_prepare.mtk_sublog_cmd=null`。这两条默认路径未验证。脚本包、默认参数、预检和 Agent 保持候选原样。
 - 沙箱观测进程 CPU、RSS、进程数、文件描述符和临时空间。Compose 另采样 cgroup CPU 节流、内存、进程、可见文件描述符、可用的 I/O 压力和专用卷余量。心跳、租约、等待与查询时延使用采样值。现场资源上限、真实硬件、完整 Go Agent 业务和长期容量均需另验。
 
-运行离线契约测试用 `./scripts/project_python.sh scripts/run_pytest.py tests/test_stp_selftest_runner.py -q`。
+## 逐 Job 取证和复判
+
+先看 `report.md` 的异常记录，再到 `report.json` 的 `rounds[].evidence.jobs[]` 查看时间线。用项目、轮次、PlanRun、Job、主机及 U2 实例、设备 ID 和序列号联合定位。不同临时环境都会从低编号开始，单独的 Job 号不足以关联。触发、裁决、恢复到 RUNNING 和最终中止是各自独立的事实。
+
+| 字段 | 数据来源与解释 |
+| --- | --- |
+| `preview.patrol_interval_s`、`evidence.patrol_interval_s` | 运行前已核对的计划巡检周期。回收审计的 `interval_s`、`age_s`、`multiplier`、`pre_heartbeat` 记录实际判定输入。年龄为服务端取整秒数 |
+| `samples[].jobs[序列号]`、`evidence.jobs[].history` | 计划详情提供执行状态、执行心跳和进度。设备矩阵提供巡检心跳、巡检次数、Job 状态及持租约情况。两个请求有先后，采样只代表当次观测。history 合并连续相同值 |
+| `observed_patrol_gaps_s` | 相邻不同且递增的可见巡检心跳之间的秒数。漏采时可能跨多轮，不代表精确的发送间隔。执行心跳、进度与巡检心跳不能互相替代 |
+| `events`、`prior`、`terminal_reason` | 区分 `patrol_stall_detected`、`job_running_timeout`、心跳 409 的 `JOB_NOT_RUNNING` 和 `lease_invalid`、恢复触发、收尾与终态。终态审计记录前后状态、前因、释放与欠账，最终原因取可识别的 Job 原因码。最终租约观测见 `no_active_lease`，设备解除回读另看 `devices[].releases` |
+| `actions`、`gaps` | 只接受同一 Job 有直接记录的恢复动作。当前 Agent 的执行日志可识别 RESUME、ABORT_LOCAL 和 CLEANUP，没有逐 Job 的 NOOP 日志。同步触发、批量成功和 `recovery_resume_unknown` 都不能证明 NOOP。无明细时保留空数组和 `recovery_action` 缺口 |
+| `request`、`receipt_s`、`receipt_utc_ns`、`runner_acknowledged`、`source` | U4 发出普通中止和收到回执分别打点。回执关联以 Job 列表为准。`control_abort` 是 Agent 处理指令的日志，`patrol_stop` 表示停止巡检，`teardown` 表示进入收尾。没有直接证据时不据此还原精确的停止时刻 |
+| `unassigned` | 只有主机和实例的解包失败保留包名、版本与 errno。即便同一主机同时出现 `package_unavailable`，也不按时间邻近分配给 Job |
+
+轮次 `elapsed_s` 取单调时钟，记录至 0.0001 秒。`utc_ns` 是运行器墙钟的 Unix 纳秒读数。API 和隔离 PostgreSQL 时间保留源时间戳精度，Agent 日志按 U3 镜像和 proof 的 UTC 时钟解析到毫秒。跨源先核实时钟，字段精度不代表实际同步精度。旧证据没有时间戳时留空。
+
+`proof` 在私有命名空间中通过本轮临时 PostgreSQL 套接字查询审计。`run` 只对已准入的 U3 容器 ID 读取当前轮次的 Agent 日志和数据库容器内的本地套接字。查询固定数据库、只读事务和 PlanRun 条件，不使用宿主连接配置。日志逐行筛选，只留允许的事件字段。诊断源不可用、需要的裁决缺失或补充文件无法读取时标记未验证，已证实的失败优先。
+
+### 复判 #4570 的失败样本
+
+在归档的工作副本执行，`replay` 只重建两份报告，不访问平台。下例的 `ORIGINAL` 指向含原 `series` 的证据目录，`RECHECK` 指向含独立复验 `same` 的目录。两条命令的预期退出码均为 1。
+
+```bash
+./scripts/project_python.sh -m tools.stp_selftest.runner replay "$ORIGINAL/series/next-02"
+./scripts/project_python.sh -m tools.stp_selftest.runner replay "$RECHECK/same/next-02" \
+  --diagnostics tools/stp_selftest/runner/samples/recovery-4577.json
+```
+
+第一组保留 144 次有效、138 次确认和 6 个来源不明的中止。第二组保留 150 次有效、145 次确认和 5 个中止。[补充文件](samples/recovery-4577.json) 只含 [#4525 复验](https://github.com/DUElost/stability-test-platform/issues/4525#issuecomment-7905333087) 的 5 个 Job 脱敏事件。它需要原始 `round-00001.json` 及其 `index.json`，没有包含整份业务数据。
+
+`--diagnostics` 仅用于补充一个旧版轮次。使用可信的脱敏 JSON，核对 `round_sha256` 与索引及原文件完全相同，再核对完整身份。摘要用于防止错配，不能认证补充内容。补充文件不能覆盖新版内嵌证据。缺少原档时，可以单独运行离线回归，其中包含 50 台 150/145 反例和上述 5 个 Job 的取证样本。
+
+```bash
+./scripts/project_python.sh scripts/run_pytest.py tests/test_stp_selftest_runner.py tests/test_stp_selftest_evidence.py -q
+```

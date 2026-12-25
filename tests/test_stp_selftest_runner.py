@@ -234,11 +234,11 @@ def test_clock_no_catchup_deadline_and_rounds():
     assert ticks.due(121)[0:2] == (3, 2) and ticks.next >= ticks.limit
 
 
-def sample(negative=False):
+def sample(negative=False, *, stage="1x1"):
     cfg = (
         config(stage="5x10", case="ignore-reboot", target=TARGET, window_s=40)
         if negative
-        else config()
+        else config(stage=stage)
     )
     manifest = inventory(cfg.stage)
     _, targets = cfg.resolve(manifest, dict(candidate=cfg.candidate))

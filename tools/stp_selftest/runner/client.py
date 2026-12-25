@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import datetime
 
 from .scenario import STEPS, check, verify_plan, verify_preview
 
@@ -47,19 +48,64 @@ def trace(t):
     return clean
 
 
+REASONS = ("job_not_running", "recovery_resume_unknown", "patrol_stall", "job_running_timeout",
+           "unknown_grace_timeout", "package_unavailable", "init_return_check", "lease_lost",
+           "device_lease_not_held", "offline", "force_abort", "patrol_failure", "abort", "timeout")
+STATES = {"WAITING_EXECUTION_SLOT", "EXECUTING_STEP", "PATROL_SLEEP", "WAITING_BARRIER", "EXECUTING_DISARM"}
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            return dt if dt.utcoffset() is not None else None
+        except ValueError:
+            pass
+    return None
+
+
+def job_clocks(job, fields):
+    return {field: dt.isoformat() if (dt := timestamp(job.get(field))) else None
+            for field in fields if field in job}
+
+
+def reason_code(reason):
+    # Free text can contain paths, output and secrets. Never export it.
+    if not reason:
+        return None
+    value = str(reason).lower()
+    return next((code for code in REASONS if re.search(rf"\b{code}\b", value)), "other")
+
+
 def job_record(j):
-    data = select(j, "id device_id device_serial host_id plan_id plan_run_id status started_at ended_at "
-                     "last_execution_heartbeat_at last_progress_at")
+    data = select(j, "id device_id device_serial host_id plan_id plan_run_id status started_at ended_at")
+    data.update(job_clocks(j, ("last_execution_heartbeat_at", "last_progress_at")))
     data["traces"] = [trace(t) for t in j["step_traces"]
                       if (t["step_id"] in STEPS or t["step_id"].startswith("return_check."))
                       and t["event_type"] != "STARTED"]
     if j["status"] in ("ABORTED", "FAILED"):
-        reasons = " ".join([str(j.get("status_reason"))] +
-                           [str(t.get("error_message")) for t in j["step_traces"]]).lower()
-        data["failure"] = next((s for s in ("package_unavailable", "init_return_check", "lease_lost",
-                                             "offline", "force_abort", "patrol_failure", "abort", "timeout")
-                                if s in reasons), "other")
+        terminal = reason_code(j.get("status_reason"))
+        if terminal and terminal != "other":
+            data["terminal_reason"] = data["failure"] = terminal
+        else:
+            reasons = " ".join(str(t.get("error_message")) for t in j["step_traces"])
+            data["failure"] = reason_code(reasons) or "other"
     return data
+
+
+def matrix_record(item, job, run_id, plan_id):
+    row = select(item, "job_id device_id device_serial host_id job_status busy_lease_job_id "
+                       "patrol_cycle_count current_step")
+    row.update(job_clocks(item, ("last_heartbeat_at",)))
+    row["reason"] = reason_code(item.get("status_reason"))
+    # The two HTTP reads are not atomic. A newly created job can be absent from the first.
+    if job:
+        check((job["plan_run_id"], job["plan_id"], job["host_id"], job["device_id"]) ==
+              (run_id, plan_id, item["host_id"], item["device_id"]), "foreign_execution")
+        row.update(job_clocks(job, ("last_execution_heartbeat_at", "last_progress_at")))
+        state = job.get("execution_state")
+        row["execution_state"] = state if state in STATES else None
+    return row
 
 
 class Client:
@@ -97,15 +143,16 @@ class Client:
 
     def read(self, run_id, plan_id):
         path = f"/plan-runs/{run_id}"
-        run = self.call(path + "?include_jobs=false")
+        run = self.call(path + "?include_jobs=true")
         check(run["id"] == run_id and run["plan_id"] == plan_id, "cross_run")
         result = select(run, "id plan_id status device_count started_at ended_at enqueued_at")
         result["summary"] = select(run.get("result_summary") or {},
                                    "total completed failed failed_only aborted abort_requested unknown cycles_done")
         matrix = self.call(path + "/devices")
         check(matrix["plan_run_id"] == run_id, "cross_matrix")
-        result["devices"] = [select(x, "job_id device_id device_serial host_id job_status busy_lease_job_id "
-                                    "patrol_cycle_count current_step last_heartbeat_at") for x in matrix["devices"]]
+        jobs = {job["id"]: job for job in run.get("jobs", [])}
+        check(len(jobs) == len(run.get("jobs", [])), "duplicate_execution")
+        result["devices"] = [matrix_record(x, jobs.get(x["job_id"]), run_id, plan_id) for x in matrix["devices"]]
         if run["status"] in TERMINAL:
             result["jobs"] = [job_record(j) for j in self.call(path + "/jobs")]
         return result
