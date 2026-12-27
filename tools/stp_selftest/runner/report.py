@@ -18,12 +18,16 @@ def trend(samples):
                 max_query_ms=peak("query_ms"), oldest_wait_s=max(waiting, default=0))
 
 
-def summarize(directory):
+def summarize(directory, supplement=None):
     index = json.loads((directory / "index.json").read_bytes())
     cfg = Scenario.model_validate(index["config"])
     pools, devices = cfg.resolve(index["manifest"], index["versions"])
     issues = Findings()
     reports = []
+    supplemented = False
+    if supplement is not None and not supplement.get("round_sha256"):
+        issues.missing.add("invalid_diagnostics")
+        supplement = None
     previous_runs, jobs, files, history = set(), set(), set(), {}
     issues.require(index["complete"] and index["sent"], "incomplete_campaign")
     if index.get("stopped") and cfg.duration_s and index.get("elapsed_s", 0) < cfg.duration_s:
@@ -38,11 +42,17 @@ def summarize(directory):
             issues.missing.add("round_file")
             continue
         raw = path.read_bytes()
-        issues.require(hashlib.sha256(raw).hexdigest() == entry.get("sha256"), "round_digest")
+        digest = hashlib.sha256(raw).hexdigest()
+        issues.require(digest == entry.get("sha256"), "round_digest")
         try:
             record = json.loads(raw)
             issues.fail.update(record.get("failures", []))
-            result = verdict(cfg, record)
+            extra = None
+            if supplement is not None and digest == entry.get("sha256") == supplement.get("round_sha256"):
+                extra = supplement
+                supplemented = True
+            issues.compare(record.get("number"), number, "round_identity")
+            result = verdict(cfg, record, project=index["manifest"]["project"], supplement=extra)
             result["peaks"] = trend(record["samples"])
             result["dispatch_late_s"] = entry.get("dispatch_late_s")
             reports.append(result)
@@ -80,9 +90,36 @@ def summarize(directory):
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             issues.missing.add("invalid_round")
     issues.require(len(previous_runs) == index["sent"], "dispatch_record_missing")
+    if supplement is not None and not supplemented:
+        issues.fail.add("foreign_diagnostics")
     return dict(**issues.result(), rounds=reports, plan=index["plan_id"],
                 case=cfg.case, candidate=cfg.candidate, performance_budget_s=cfg.max_stall_s,
                 scheduled=index["scheduled"], sent=index["sent"], missed=index["missed"])
+
+
+def diagnostic_lines(evidence):
+    lines = []
+    for job in evidence["jobs"]:
+        events = job["events"]
+        if job["status"] == "COMPLETED" and not job["gaps"] and all(
+                e["kind"] == "job_terminalized" for e in events):
+            continue
+        chain = "、".join(e["kind"] for e in events) or "无事件"
+        lines.append(f"- {job['serial']} · Job {job['job']} · {job['status']} · {chain}。"
+                     f"终态前因 {job['prior'] or '未知'}，终态原因 {job['terminal_reason'] or '未知'}，"
+                     f"中止来源 {job['source'] or '未知'}，恢复裁决 {', '.join(job['actions']) or '未观测'}。"
+                     + ("缺证 " + "、".join(job["gaps"]) if job["gaps"] else ""))
+    for row in evidence["unassigned"]:
+        e = row["event"]
+        lines.append(f"- {row['host']} 解包错误 {e['tool']}@{e['version']} errno={e['errno']}，没有 Job 归属。")
+    if not lines:
+        return []
+    request = evidence["request"].get("elapsed_s")
+    receipt = evidence["receipt_s"]
+    if request is not None or receipt is not None:
+        lines.insert(0, f"- 普通中止请求 {request if request is not None else '未知'} 秒，"
+                        f"收到回执 {receipt if receipt is not None else '未知'} 秒，均相对轮次开始。")
+    return ["", "### 逐 Job 异常证据", "", *lines]
 
 
 def markdown(result):
@@ -112,11 +149,12 @@ def markdown(result):
         for d in r["devices"]:
             lines.append(f"| {d['serial']} | {d['job']} | {d['expected'] if d['expected'] is not None else '中止'} "
                          f"| {d['attempts']} | {d['retries']} | {d['effective']} | {d['platform']} | {d['status']} |")
+        lines.extend(diagnostic_lines(r["evidence"]))
     return "\n".join(lines) + "\n"
 
 
-def render(output):
-    result = summarize(output)
+def render(output, supplement=None):
+    result = summarize(output, supplement)
     for name, text in (("report.json", json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n"),
                        ("report.md", markdown(result))):
         dest = output / name
