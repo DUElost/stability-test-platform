@@ -27,8 +27,8 @@
 ```text
 STP_BACKEND_DEDUP_SCAN_PYTHON=/home/debian13/Start-Log-Scan/venv/bin/python
 STP_BACKEND_DEDUP_SCAN_SCRIPT=/home/debian13/Start-Log-Scan/start_log_scan.py
-STP_AGENT_DEDUP_SCAN_PYTHON=/mnt/stp-aee/tools/Start-Log-Scan/venv/bin/python
-STP_AGENT_DEDUP_SCAN_SCRIPT=/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py
+STP_AGENT_DEDUP_SCAN_PYTHON=/mnt/stp-aee/tools/Start-Log-Scan/venv/bin/python  # 已移除（#3075 收口）
+STP_AGENT_DEDUP_SCAN_SCRIPT=/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py  # 已移除（#3075 收口）
 STP_AGENT_PIP_INDEX_URL=https://pypi.org/simple
 ```
 
