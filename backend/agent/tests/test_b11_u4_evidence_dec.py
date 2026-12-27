@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,7 +47,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("STP_AEE_NFS_ROOT", str(log_root))
     monkeypatch.delenv("STP_AGENT_STATE_DB", raising=False)
     monkeypatch.delenv("STP_DEVICE_LOG_EVENT_ENABLED", raising=False)
-    monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)
+    monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)  # 已移除
+    monkeypatch.delenv("STP_DEDUP_SCAN_PACKAGE_REF", raising=False)
     uploader = EvidenceUploader()
     uploader.configure(
         api_url="http://cp", agent_secret="s", host_id="101",
@@ -239,6 +241,38 @@ def test_copytree_symlink_in_src_still_rejected(env, monkeypatch):
     ).exists()
     assert set(_file_inventory(event)) == before_files
     assert calls and calls[-1]["reason"] == "copy_failed"
+
+
+def _make_aee_extract(root: Path) -> Path:
+    tool = root / "tools" / "aee_extract" / "aee_extract"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    tool.chmod(0o755)
+    return tool
+
+
+def test_resolve_aee_extract_tool_uses_package_root_only(tmp_path, monkeypatch):
+    """#3075 收口：只认包面同树的 aee_extract，忽略旧 env 路径。"""
+    pkg_root = tmp_path / "pkg"
+    pkg_tool = _make_aee_extract(pkg_root)
+    legacy_root = tmp_path / "legacy"
+    _make_aee_extract(legacy_root)
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", str(legacy_root / "start_log_scan.py"))  # 已移除
+    monkeypatch.setattr(
+        module, "resolve_packaged_scan_tool",
+        lambda: SimpleNamespace(root=str(pkg_root)),
+    )
+
+    assert EvidenceUploader._resolve_aee_extract_tool() == pkg_tool
+
+
+def test_resolve_aee_extract_tool_returns_none_without_package(tmp_path, monkeypatch):
+    legacy_root = tmp_path / "legacy"
+    _make_aee_extract(legacy_root)
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", str(legacy_root / "start_log_scan.py"))  # 已移除
+    monkeypatch.setattr(module, "resolve_packaged_scan_tool", lambda: None)
+
+    assert EvidenceUploader._resolve_aee_extract_tool() is None
 
 
 def test_materialize_skips_without_tool_and_keeps_src(env, monkeypatch):

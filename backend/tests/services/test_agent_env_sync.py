@@ -122,35 +122,60 @@ def test_mtbf_task_times_never_synced(monkeypatch):
 def test_control_plane_scan_tool_paths_are_not_synced_to_agents(monkeypatch):
     """The scan tool sits elsewhere on the agents; syncing the control plane's
     own path made every agent scan fail instantly (runs 124-129)."""
-    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/home/debian13/Start-Log-Scan/venv/bin/python")
-    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/home/debian13/Start-Log-Scan/start_log_scan.py")
-    monkeypatch.delenv("STP_AGENT_DEDUP_SCAN_PYTHON", raising=False)
-    monkeypatch.delenv("STP_AGENT_DEDUP_SCAN_SCRIPT", raising=False)
+    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/home/debian13/Start-Log-Scan/venv/bin/python")  # 已移除
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/home/debian13/Start-Log-Scan/start_log_scan.py")  # 已移除
+    monkeypatch.setenv("STP_AGENT_DEDUP_SCAN_PYTHON", "/mnt/old/python")  # 已移除
+    monkeypatch.setenv("STP_AGENT_DEDUP_SCAN_SCRIPT", "/mnt/old/start_log_scan.py")  # 已移除
 
     overrides = hot_update_env_overrides("/opt/stability-test-agent")
 
-    assert "STP_DEDUP_SCAN_PYTHON" not in overrides
-    assert "STP_DEDUP_SCAN_SCRIPT" not in overrides
+    assert "STP_DEDUP_SCAN_PYTHON" not in overrides  # 已移除
+    assert "STP_DEDUP_SCAN_SCRIPT" not in overrides  # 已移除
 
 
-def test_agent_scoped_keys_are_written_to_unprefixed_agent_keys(monkeypatch):
-    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/home/debian13/Start-Log-Scan/venv/bin/python")
-    monkeypatch.setenv(
-        "STP_AGENT_DEDUP_SCAN_PYTHON", "/mnt/stp-aee/tools/Start-Log-Scan/venv/bin/python"
-    )
-    monkeypatch.setenv(
-        "STP_AGENT_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py"
-    )
-
+def test_retired_dedup_scan_path_keys_are_neither_synced_nor_retained(monkeypatch):
+    """#3075 收口：旧 MTK scan 路径源键/代理键已移除，不再渲染下发且从主机 .env 清除。"""
+    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/home/debian13/Start-Log-Scan/venv/bin/python")  # 已移除
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/home/debian13/Start-Log-Scan/start_log_scan.py")  # 已移除
+    monkeypatch.setenv("STP_AGENT_DEDUP_SCAN_PYTHON", "/mnt/stp-aee/tools/Start-Log-Scan/venv/bin/python")  # 已移除
+    monkeypatch.setenv("STP_AGENT_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py")  # 已移除
     overrides = hot_update_env_overrides("/opt/stability-test-agent")
+    for retired in (
+        "STP_DEDUP_SCAN_PYTHON",  # 已移除
+        "STP_DEDUP_SCAN_SCRIPT",  # 已移除
+        "STP_AGENT_DEDUP_SCAN_PYTHON",  # 已移除
+        "STP_AGENT_DEDUP_SCAN_SCRIPT",  # 已移除
+    ):
+        assert retired not in overrides
+        assert retired in RETIRED_ENV_KEYS
 
-    assert overrides["STP_DEDUP_SCAN_PYTHON"] == (
-        "/mnt/stp-aee/tools/Start-Log-Scan/venv/bin/python"
+    new_lines, _updated, removed = merge_env_overrides(
+        [
+            "HOST_ID=1",
+            "STP_DEDUP_SCAN_PYTHON=/usr/bin/python3",  # 已移除
+            "STP_DEDUP_SCAN_SCRIPT=/old/start_log_scan.py",  # 已移除
+        ],
+        overrides,
     )
-    assert overrides["STP_DEDUP_SCAN_SCRIPT"] == (
-        "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py"
+    assert removed == [
+        "STP_DEDUP_SCAN_PYTHON",  # 已移除
+        "STP_DEDUP_SCAN_SCRIPT",  # 已移除
+    ]
+    assert not any(
+        ln.startswith(("STP_DEDUP_SCAN_PYTHON=", "STP_DEDUP_SCAN_SCRIPT="))  # 已移除
+        for ln in new_lines
     )
-    assert "STP_AGENT_DEDUP_SCAN_PYTHON" not in overrides
+
+
+def test_dedup_scan_package_ref_is_agent_scoped(monkeypatch):
+    """#3075 收口：包引用是 Start-Log-Scan 唯一配置通道，仍经源键映射下发。"""
+    monkeypatch.delenv("STP_DEDUP_SCAN_PACKAGE_REF", raising=False)
+    monkeypatch.setenv(
+        "STP_AGENT_DEDUP_SCAN_PACKAGE_REF", "Start-Log-Scan/2.1.2-runtime-20261224"
+    )
+    overrides = hot_update_env_overrides("/opt/stability-test-agent")
+    assert overrides["STP_DEDUP_SCAN_PACKAGE_REF"] == "Start-Log-Scan/2.1.2-runtime-20261224"
+    assert "STP_AGENT_DEDUP_SCAN_PACKAGE_REF" not in overrides
 
 
 def test_control_plane_nfs_root_never_leaks_to_agents(monkeypatch):
@@ -175,15 +200,13 @@ def test_agent_nfs_root_source_key_is_ignored(monkeypatch):
 
 
 def test_agent_path_keys_to_verify_covers_synced_paths(monkeypatch):
-    monkeypatch.setenv(
-        "STP_AGENT_DEDUP_SCAN_SCRIPT", "/mnt/stp-aee/tools/Start-Log-Scan/start_log_scan.py"
-    )
     monkeypatch.setenv("STP_AEE_NFS_ROOT", "/mnt/stp-aee")
+    monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)  # 已移除
 
     overrides = hot_update_env_overrides("/opt/stability-test-agent")
     keys = agent_path_keys_to_verify(overrides)
 
-    assert "STP_DEDUP_SCAN_SCRIPT" in keys
+    assert "STP_DEDUP_SCAN_SCRIPT" not in keys  # 已移除
     assert "STP_FLASH_TOOL_DIR" not in keys  # D7 第 4 片：工具目录由步骤级注入（fail-closed）承担，不再做推送时路径核验
     assert "STP_AEE_NFS_ROOT" in keys
     assert "LOG_DIR" not in keys

@@ -160,6 +160,7 @@ _INTERNAL_ONLY: dict[str, str] = {
     # 静默不导出（prometheus_client 明确 Info 不支持多进程），届时必须换成带 label 的 Gauge。
     "PROMETHEUS_MULTIPROC_DIR": "prometheus_client 多进程约定键（第三方；仅用于启动期自检，非本平台配置）",
     "STP_AGENT_VERSION": "hot-update 写入的版本标记（派生值，不自设）",
+    "STP_AGENT_INSTALL_DIR": "PipelineEngine 注入脚本子进程的 Agent 安装根（隔离标记路径等内部契约，非运维配置）",
     "STP_ALLOW_UNSAFE_TEST_DATABASE_URL": "测试守卫逃生门：仅本地测试库用，生产禁止设置",
     "STP_ARTIFACT_DIGEST_CACHE": "制品摘要缓存的紧急关闭开关（内部实现细节）",
     # ADR-0051 Phase 2b：pipeline_engine 给脚本子进程拼 PYTHONPATH（读父进程值再前置 agent 目录）

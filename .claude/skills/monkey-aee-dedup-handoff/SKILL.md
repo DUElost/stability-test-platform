@@ -128,20 +128,29 @@ UNC 写作 `\\172.21.x.x\jxtinno\sonic_tinno\<folder>\`（脱敏形态，实际�
 
 > 警告：只读扁平目录 `dedup/<run>/mtk/` 会漏掉 `dedup/<run>/_rounds/<round_id>/mtk/` 已完成的扫描报表，并把已扫事件误判为缺失而拉回控制面重解。执行者不得跳过本阶段直接全量拉取 `.dbg` 到控制面。
 
-3a. 联合扫描目标 PlanRun 在中心存储日志根 `/mnt/stp-log/dedup/<run>/mtk/` 与 `/mnt/stp-log/dedup/<run>/_rounds/*/mtk/` 下的全部 `*_org.xls`，跳过 0 字节文件与损坏工作簿，按 `(serial, entry)` 与最新 mtime 聚合既有解析行。
+3a. 联合扫描目标 PlanRun 在中心存储日志根 `/mnt/stp-log/dedup/<run>/mtk/` 与 `/mnt/stp-log/dedup/<run>/_rounds/*/mtk/` 下的全部 `*_org.xls`。
     查法：
     ```bash
-    find /mnt/stp-log/dedup/<run>/mtk /mnt/stp-log/dedup/<run>/_rounds -name '*_org.xls' -size +0c 2>/dev/null | sort
+    find /mnt/stp-log/dedup/<run>/mtk /mnt/stp-log/dedup/<run>/_rounds -name '*_org.xls' 2>/dev/null | sort
     ```
-    预期：得到中心存储已覆盖的 `(serial, entry)` 集合与真实缺失差集；执行者必须同时记录被跳过的 0 字节 `*_org.xls` 路径。
+    预期：得到全部 `*_org.xls` 路径清单（含 0 字节文件）。
 
-3b. 如果真实缺失差集为空，停止阶段 B 与阶段 C，直接携中心存储已有解析行进入阶段 D。
+3b. 跳过 0 字节文件与损坏工作簿，得到可用工作簿清单。
+    预期：可用工作簿清单不含 0 字节文件与无法打开的文件。
 
-3c. 如果真实缺失差集超过 500 条，停止本机控制面拉取，改为通过控制面触发缺失 Agent host 本地补扫（`POST /api/v1/plan-runs/<run_id>/dedup/scan`）；只有远端补扫不可用且经 Owner 确认后，执行者才可以进入阶段 B 与阶段 C。
+3c. 记录被跳过的 0 字节 `*_org.xls` 路径。
+    预期：0 字节路径单独留档。
+
+3d. 按 `(serial, entry)` 与最新 mtime 聚合可用工作簿中的既有解析行。
+    预期：得到中心存储已覆盖的 `(serial, entry)` 集合与真实缺失差集。
+
+3e. 如果真实缺失差集为空，停止阶段 B 与阶段 C，直接携中心存储已有解析行进入阶段 D。
+
+3f. 如果真实缺失差集超过 500 条，停止本机控制面拉取，改为通过控制面触发缺失 Agent host 本地补扫（`POST /api/v1/plan-runs/<run_id>/dedup/scan`）；只有远端补扫不可用且经 Owner 确认后，执行者才可以进入阶段 B 与阶段 C。
 
 ### 阶段 B：暂存差集事件目录
 
-> 警告：以下阶段 B 与阶段 C 仅对阶段 A2 确认的真实缺失差集执行。执行者不得把已在中心存储 `*_org.xls` 中存在的事件重复拉回控制面解压。
+> 警告：执行者必须仅对阶段 A2 确认的真实缺失差集执行以下阶段 B 与阶段 C，不得把已在中心存储 `*_org.xls` 中存在的事件重复拉回控制面解压；重复拉取会占用控制面磁盘与解压时间。
 
 4. 对每个「中心存储已有」的差集事件，复制 `BUILD_INFO`、`ZZ_INTERNAL` 与 `*.dbg` 到 `$STAGING/<serial>/aee_exp/<entry>/`。
    预期：每个事件目录至少有一个 `.dbg`；`-m 0` 扫描只需这三样即可产出 `_org.xls` 与 `.DEC/__exp_main.txt`（2026-11-12 最小文件集实测）。
@@ -169,18 +178,29 @@ UNC 写作 `\\172.21.x.x\jxtinno\sonic_tinno\<folder>\`（脱敏形态，实际�
 
 > 警告：MTK `.dbg` 解压为 `.DEC` 体积膨胀约 7.3 倍，且本机根分区 `/` 与 Swap 及生产 PostgreSQL 共用同一块系统 NVMe。执行者不得在同一目录并发启动多个 `start_log_scan.py` 实例，也不得在 `/` 剩余空间不足「差集 `.dbg` 总大小 × 8 + 20 GB」时原地全量解压；否则会打满 `/` 并触发生产 PostgreSQL 异常恢复。
 
-7a. 检查目标磁盘余量并确认无同目录在途扫描进程（查法：`df -h "$STAGING" /mnt/stp-aee` 与 `ps -ef | grep start_log_scan.py | grep -v grep`）。
-    预期：目标盘剩余空间大于「差集 `.dbg` 总大小 × 8 + 20 GB」（流式清理模式大于 20 GB），且无同一目录的在途 `start_log_scan.py` 进程。
+7a. 检查目标磁盘余量（查法：`df -h "$STAGING" /mnt/stp-aee`）。
+    预期：目标盘剩余空间大于「差集 `.dbg` 总大小 × 8 + 20 GB」（流式清理模式大于 20 GB）。
 
-7b. 以单实例方式运行 `-m 0` 扫描（使用 V2.1.2+ 时必须加 `--clean-dec` 并将 `--work-dir` 指向独立物理盘 `/mnt/stp-aee` 下的临时目录，配合 `nice -n 15` 降权）：
+7b. 确认无同目录在途扫描进程（查法：`ps -ef | grep start_log_scan.py | grep -v grep`）。
+    预期：输出中没有使用同一目标目录的 `start_log_scan.py` 进程。
+
+7c. 如果已部署 V2.1.2+，以单实例方式运行 `-m 0` 扫描，并加入 `--clean-dec`、独立物理盘临时目录 `--work-dir /mnt/stp-aee/tmp/scan_work` 与 `nice -n 15` 降权：
        ```bash
        cd /home/debian13/start-log-scan-releases/<version>
        nice -n 15 ./venv/bin/python start_log_scan.py -m 0 -d "$STAGING" -p SH -end \
          --clean-dec --work-dir /mnt/stp-aee/tmp/scan_work -w 2 \
          > "$WORK/scan.log" 2>&1
        ```
-       如果本机尚未部署 V2.1.2+，执行者必须把 `$STAGING` 迁至独立盘 `/mnt/stp-aee` 并按每批不超过 300 个 `.dbg` 分批扫描、每批产出 `_org.xls` 后立即清理该批 `.DEC`。
        预期：`$STAGING/Result_None_None_MonkeyAEE_SH_<ts>_org.xls` 存在且行数等于差集事件数；`/` 剩余空间始终高于 20 GB。
+
+7d. 如果未部署 V2.1.2+，执行者必须把 `$STAGING` 迁至独立盘 `/mnt/stp-aee`。
+    预期：`$STAGING` 位于独立盘 `/mnt/stp-aee` 下。
+
+7e. 如果未部署 V2.1.2+，执行者按每批不超过 300 个 `.dbg` 分批以单实例方式运行 `-m 0` 扫描。
+    预期：每批产出 `_org.xls` 且行数等于该批事件数；`/` 剩余空间始终高于 20 GB。
+
+7f. 如果未部署 V2.1.2+，执行者在每批产出 `_org.xls` 后立即清理该批 `.DEC`。
+    预期：该批 `.DEC` 已清理，`/` 剩余空间始终高于 20 GB。
 
 > 警告：下一步的 `-dedup_org` 只有 V2.1.0 安装产出 `*_members.json`。执行者不得用 `/home/debian13/Start-Log-Scan`（V2.0.9）跑 `-dedup_org` 后期待成员映射。
 

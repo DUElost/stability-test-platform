@@ -34,6 +34,7 @@ from backend.services.script_params import merge_effective_params
 
 
 ATOMIC_PROTECTION_LOST = "atomic_protection_lost"
+USB_POWER_ISOLATED = "usb_power_isolated"
 # Script-package capability that marks a step as entering a hardware
 # critical section (ADR-0065 D3.5, declared in capabilities.json).
 CRITICAL_SECTION_GUARD = "critical_section_guard"
@@ -62,6 +63,7 @@ class PlanDispatchError(Exception):
         disabled_legacy_scripts: list[str] | None = None,
         suite_binding_required: list[str] | None = None,
         atomic_protection_violations: list[dict] | None = None,
+        usb_power_isolated: list[dict] | None = None,
     ) -> None:
         super().__init__(message)
         self.missing_scripts = list(missing_scripts) if missing_scripts else None
@@ -69,6 +71,9 @@ class PlanDispatchError(Exception):
             list(atomic_protection_violations)
             if atomic_protection_violations
             else None
+        )
+        self.usb_power_isolated = (
+            list(usb_power_isolated) if usb_power_isolated else None
         )
         self.unavailable_devices = (
             list(unavailable_devices) if unavailable_devices else None
@@ -91,6 +96,12 @@ class PlanDispatchError(Exception):
                 "code": ATOMIC_PROTECTION_LOST,
                 "message": str(self),
                 "violations": self.atomic_protection_violations,
+            }
+        if self.usb_power_isolated:
+            return {
+                "code": USB_POWER_ISOLATED,
+                "message": str(self),
+                "devices": self.usb_power_isolated,
             }
         if self.disabled_legacy_scripts:
             return {
