@@ -19,33 +19,95 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "backend/schemas/pipeline_templates/powercycle_adb.json"
 # The init probe requests the frozen minimum, not today's teardown_network head.
 NETWORK_100 = "e4945887e75870e5df0dbdd890b6f87701eb0a78"
+# Content-addressed historical subtrees for versions still used by the production template.
+# Rebuilding from these trees must reproduce the registered package SHA-256; there is no fallback.
+TREES = {
+    ("teardown_network", "1.0.0"): NETWORK_100,
+    ("powercycle_adb_patrol", "1.0.1"): "2e187e71d643c54f7b7a719ac1d62ceb7587399b",
+    ("powercycle_adb_finish", "1.0.0"): "303b69c006140be46d0e4785e5871f1bd1443594",
+}
 
 
-def prepare(path: Path) -> dict:
-    manifest = json.loads((ROOT / "tool_manifest.json").read_text())["tools"]
-    lifecycle = json.loads(TEMPLATE.read_text())["lifecycle"]
-    steps = lifecycle["init"] + lifecycle["patrol"]["steps"] + lifecycle["teardown"]
-    selected = {s["action"].removeprefix("script:"): s["version"] for s in steps}
+def template_steps(lifecycle):
+    return lifecycle["init"] + lifecycle["patrol"]["steps"] + lifecycle["teardown"]
+
+
+def registered(manifest, name, version):
+    family = manifest.get(name)
+    if not isinstance(family, dict) or not isinstance(family.get("versions"), list):
+        raise ValueError(f"unregistered package {name}@{version}")
+    entries = [e for e in family["versions"] if isinstance(e, dict) and e.get("version") == version]
+    if not entries:
+        raise ValueError(f"unregistered package {name}@{version}")
+    if len(entries) != 1:
+        raise ValueError(f"ambiguous package {name}@{version}")
+    entry = entries[0]
+    if entry.get("retired"):
+        raise ValueError(f"retired package {name}@{version}")
+    return entry
+
+
+def choices(manifest, steps, selection):
+    selected = {}
+    for step in steps:
+        name, action, version = step.get("step_id"), step.get("action"), step.get("version")
+        if action != "script:" + str(name) or not isinstance(version, str) or not version:
+            raise ValueError("template drift")
+        if name in selected:
+            raise ValueError("duplicate template step")
+        registered(manifest, name, version)
+        selected[name] = version
+    if selection is not None:
+        if not isinstance(selection, dict):
+            raise ValueError("invalid selection")
+        for name, version in selection.items():
+            if name not in selected:
+                raise ValueError(f"package not selected by template {name}")
+            if not isinstance(version, str) or not version or version != version.strip():
+                raise ValueError(f"invalid selection {name}")
+            registered(manifest, name, version)
+            selected[name] = version
     for spec in ONBOARDED.values():
         if spec.get("init_check_enabled", True):
-            selected[spec["disarm_script"]] = spec["disarm_min_version"]
+            name, version = spec["disarm_script"], spec["disarm_min_version"]
+            registered(manifest, name, version)
+            if name in selected:
+                raise ValueError("duplicate disarm package")
+            selected[name] = version
+    return selected
+
+
+def prepare(path: Path, selection: dict[str, str] | None = None) -> dict:
+    manifest = json.loads((ROOT / "tool_manifest.json").read_text())["tools"]
+    lifecycle = json.loads(TEMPLATE.read_text())["lifecycle"]
+    steps = template_steps(lifecycle)
+    selected = choices(manifest, steps, selection)
+    selected_steps = [dict(step, version=selected[step["step_id"]]) for step in steps]
 
     packer = packages._load_packer()
     identities = {}
     for name, version in selected.items():
-        entry = next(e for e in manifest[name]["versions"] if e["version"] == version)
+        entry = registered(manifest, name, version)
         archive = path / f"{name}.tar.gz"
-        if (name, version) == ("teardown_network", "1.0.0"):
-            packages.rebuild_package_from_git_tree(NETWORK_100, packer, archive, repo_root=ROOT)
-        else:
-            packages.build_family(ROOT / "backend/agent/scripts" / name, packer, archive)
+        tree = TREES.get((name, version))
+        try:
+            if tree:
+                packages.rebuild_package_from_git_tree(tree, packer, archive, repo_root=ROOT)
+            else:
+                facts = packages.build_family(ROOT / "backend/agent/scripts" / name, packer, archive)
+                if facts is None:
+                    raise ValueError(f"missing package source {name}@{version}")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"unverifiable package source {name}@{version}") from exc
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        if entry["retired"] or digest != entry["package_sha256"]:
+        if digest != entry["package_sha256"]:
             raise ValueError(f"unverified package {name}@{version}")
         with tarfile.open(archive) as tar:
             tar.extractall(path / name, filter="data")
         identities[name] = dict(version=version, sha256=digest, script=entry["script"])
-    (path / "steps.json").write_text(json.dumps(steps))
+    (path / "steps.json").write_text(json.dumps(selected_steps))
     (path / "packages.json").write_text(json.dumps(identities, indent=2))
     return identities
 
