@@ -28,17 +28,17 @@ V1 完成的是 0→1 的业务可行性验证，「能用」是那一阶段的�
 | 哪些结果可信，哪些要补测？ | 分开看执行状态、已证实的执行量和专项结论。保留未知与冲突，能核对补跑覆盖了哪个原目标。 |
 | 设备能否复用，结果能否交付？ | 分别核对设备侧归还证据、日志缺口、报告归属和可读性。需要 Jira 交付的专项还能看到预检结果和缺失项。 |
 
-**V2 是实现上述目标的一部分。** 当前在 [8.31 独立预演场](../../deploy/staging-v2/README.md)验证 V2，
+**V2 是实现上述目标的一部分。** 当前在 [15.201（原 8.31）独立预演场](../../deploy/staging-v2/README.md)验证 V2，
 包括 [Go Agent](../adr/ADR-0075-v2-go-agent-and-privilege-runtime.md) 和[中心存储](../adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel.md)。
-中心存储的目标部署位置是 15.4，预演期间由 8.31 承担这个角色。预演使用独立的控制面、数据库和存储。
+中心存储的目标部署位置是 15.4，预演期间由 15.201（原 8.31）承担这个角色。预演使用独立的控制面、数据库和存储。
 跑通前不干扰生产环境，不接入现网设备池，不读写生产 15.4 共享目录。
 预演通过后，生产灰度和切换仍按[工作流总纲 §10.5](../design/2026-12-08-test-plan-workflow-skeleton.md)及相应批次另行决策。
 
 **执行触发不建重型编排前端。** V2 保留[六阶段编排设计](../adr/ADR-0073-v2-six-stage-workflow-and-execution-model.md)，
 用于清晰隔离操作职责与加速排障；摒弃的仅是高成本低回报的重型前端编排与执行界面构建：执行触发写面由
 「无前端 Agent」承接——Agent 经结构化询问收集测试信息，走只读查询与 `preview` 干跑预检，经使用者逐项确认后
-调用 V2 API 触发执行。该边界对 [ADR-0078](../adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md) 前端契约的
-正式修订随后续批次另行决策，完整构想见 [GitHub #4541](https://github.com/DUElost/stability-test-platform/issues/4541)。
+调用 V2 API 触发执行。该边界已在 [ADR-0078](../adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md)（Accepted v1.1）定稿，
+完整构想见 [GitHub #4541](https://github.com/DUElost/stability-test-platform/issues/4541)。
 
 **平台前端集中做三件实时掌控的事**：测试运行过程反馈、主机 / 设备 / 控制平面实时情况、测试结束时的
 平台链路结果收取，三者必须由平台前端直接实时承接，不依赖使用者反复驱动 Agent 查询。现网散落在平台外的
