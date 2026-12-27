@@ -1384,12 +1384,12 @@ def test_legacy_releasing_readback_restores_wifi_when_crashed_after_adb_reset(
 
 
 def test_script_docstrings_declare_agent_upgrade_prerequisite():
-    """Finding #5: setup_network@1.0.3 & teardown_network@1.0.2 must document Agent code dependency."""
+    """Finding #5: setup_network@1.0.3 & teardown_network@1.0.3 must document Agent code dependency."""
     setup_src = (SETUP_SCRIPT_DIR / "setup_network.py").read_text(encoding="utf-8")
     td_src = (TEARDOWN_SCRIPT_DIR / "teardown_network.py").read_text(encoding="utf-8")
     assert "setup_network@1.0.3" in setup_src and "provision_usbnet_session" in setup_src
     assert "Agent" in setup_src
-    assert "teardown_network@1.0.2" in td_src and "teardown_usbnet_session" in td_src
+    assert "teardown_network@1.0.3" in td_src and "teardown_usbnet_session" in td_src
     assert "Agent" in td_src
 
 

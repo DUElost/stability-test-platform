@@ -599,8 +599,8 @@ class TestMergeEndpoint:
 
         monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_PYTHON", raising=False)
         monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", raising=False)
-        monkeypatch.delenv("STP_DEDUP_SCAN_PYTHON", raising=False)
-        monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)
+        monkeypatch.delenv("STP_DEDUP_SCAN_PYTHON", raising=False)  # 已移除
+        monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)  # 已移除
         resp = client.post(
             f"/api/v1/plan-runs/{sample_plan_run.id}/dedup/merge",
             json={},

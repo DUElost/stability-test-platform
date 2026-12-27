@@ -268,9 +268,7 @@ func BuildIssueSignature(platform agentv2.DevicePlatform, subtype, processOrPkg,
 	}
 	sig := fmt.Sprintf("%s|%s|%s", PlatformTag(platform), st, proc)
 	if d := strings.TrimSpace(detail); d != "" {
-		if len(d) > 120 {
-			d = d[:120]
-		}
+		d = truncateUTF8Runes(d, 120)
 		sig += "|" + d
 	}
 	return sig
@@ -388,10 +386,24 @@ func detectPlatformFromProps(socManufacturer, boardPlatform, hardware string) ag
 	}
 }
 
+// truncateUTF8Runes truncates s to at most maxRunes runes without splitting a
+// multi-byte UTF-8 sequence, keeping proto3 string fields valid UTF-8 (#4624 U5).
+// Mirrors exporter/extract.go truncateUTF8Runes.
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
 func truncateSummary(s string, maxLen int) string {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxLen {
-		return trimmed
-	}
-	return trimmed[:maxLen]
+	return truncateUTF8Runes(trimmed, maxLen)
 }

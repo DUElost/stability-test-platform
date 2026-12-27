@@ -3,6 +3,7 @@
 import logging
 import os
 import socket
+from ipaddress import AddressValueError, IPv4Address
 from typing import Any, Dict, Optional
 
 import requests
@@ -11,7 +12,19 @@ logger = logging.getLogger(__name__)
 
 
 def get_host_info() -> Dict[str, Any]:
-    """Return the local network identity reported to the backend."""
+    """Resolve the reported IP once at startup, probing only when unset."""
+    report_ip = os.getenv("STP_AGENT_REPORT_IP")
+    if report_ip is not None:
+        try:
+            address = IPv4Address(report_ip)
+        except AddressValueError:
+            raise ValueError("STP_AGENT_REPORT_IP must be a valid IPv4 address") from None
+        if address.is_loopback or address.is_unspecified or address.is_multicast:
+            raise ValueError(
+                "STP_AGENT_REPORT_IP cannot be loopback, 0.0.0.0 or multicast"
+            )
+        return {"ip": str(address)}
+
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(0)

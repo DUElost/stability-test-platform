@@ -181,6 +181,33 @@ func addrFromU32(v uint32) netip.Addr {
 	return netip.AddrFrom4(b)
 }
 
+var usbnetRFC1918Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+}
+
+func usbnetIsRFC1918IPv4(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	for _, prefix := range usbnetRFC1918Prefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func usbnetIsReservedIPv4(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	// 240.0.0.0/4 is reserved (IETF protocol assignments + limited broadcast
+	// 255.255.255.255), matching Python ipaddress.IPv4Address.is_reserved.
+	return addr.As4()[0] >= 240
+}
+
 func validateIPv4Unicast(raw any, label string) (string, error) {
 	s, ok := raw.(string)
 	if !ok || strings.TrimSpace(s) == "" {
@@ -190,10 +217,68 @@ func validateIPv4Unicast(raw any, label string) (string, error) {
 	if err != nil || !addr.Is4() {
 		return "", privFail("%s is not a valid IPv4 address: %v", label, err)
 	}
-	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		usbnetIsReservedIPv4(addr) {
 		return "", privFail("%s must be a routable IPv4 unicast address, got %s", label, addr.String())
 	}
 	return addr.String(), nil
+}
+
+// validateUSBNetSubnetCIDR enforces strict RFC 1918 egress subnets shared with
+// backend/agent/contracts/usb_net.py: /16../29, no host bits, only 10/8,
+// 172.16/12 or 192.168/16 (rejecting documentation/benchmarking/240.0.0.0/4/
+// limited-broadcast ranges).
+func validateUSBNetSubnetCIDR(cidrRaw string) (netip.Prefix, error) {
+	cidrRaw = strings.TrimSpace(cidrRaw)
+	prefix, err := netip.ParsePrefix(cidrRaw)
+	if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() {
+		return netip.Prefix{}, privFail("invalid IPv4 CIDR: %s", cidrRaw)
+	}
+	bits := prefix.Bits()
+	if bits < 16 || bits > 29 {
+		return netip.Prefix{}, privFail("prefixlen must be in 16..29")
+	}
+	netAddr := prefix.Addr()
+	netBytes := netAddr.As4()
+	netU32 := binary.BigEndian.Uint32(netBytes[:])
+	maskU32 := uint32(0xffffffff) << uint(32-bits)
+	bcastAddr := addrFromU32(netU32 | ^maskU32)
+	limitedBroadcast := addrFromU32(0xffffffff)
+	if !usbnetIsRFC1918IPv4(netAddr) || !usbnetIsRFC1918IPv4(bcastAddr) ||
+		netAddr == limitedBroadcast || bcastAddr == limitedBroadcast ||
+		netAddr.IsUnspecified() || netAddr.IsLoopback() ||
+		netAddr.IsLinkLocalUnicast() || netAddr.IsMulticast() {
+		return netip.Prefix{}, privFail("must be an RFC 1918 IPv4 subnet")
+	}
+	return prefix, nil
+}
+
+func validateUSBNetSubnetsDisjoint(subnets map[string]string) error {
+	names := make([]string, 0, len(subnets))
+	for name := range subnets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	prefixes := make(map[string]netip.Prefix, len(names))
+	for _, name := range names {
+		prefix, err := validateUSBNetSubnetCIDR(subnets[name])
+		if err != nil {
+			return err
+		}
+		prefixes[name] = prefix
+	}
+	for i := 0; i < len(names); i++ {
+		for j := i + 1; j < len(names); j++ {
+			if prefixes[names[i]].Overlaps(prefixes[names[j]]) {
+				return privFail(
+					"egress_profiles[%s].subnet_cidr %s overlaps egress_profiles[%s].subnet_cidr %s",
+					names[i], prefixes[names[i]], names[j], prefixes[names[j]],
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func validateUSBNetProfile(egress string, raw any) (*USBNetProfile, error) {
@@ -229,24 +314,16 @@ func validateUSBNetProfile(egress string, raw any) (*USBNetProfile, error) {
 	if !okC {
 		return nil, privFail("egress_profiles[%s].subnet_cidr must be a string", egress)
 	}
-	prefix, err := netip.ParsePrefix(cidrRaw)
-	if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() {
-		return nil, privFail("egress_profiles[%s].subnet_cidr invalid: %s", egress, cidrRaw)
+	prefix, err := validateUSBNetSubnetCIDR(cidrRaw)
+	if err != nil {
+		return nil, privFail("egress_profiles[%s].subnet_cidr %v", egress, err)
 	}
 	bits := prefix.Bits()
-	if bits > 29 || bits < 16 {
-		return nil, privFail("egress_profiles[%s].subnet_cidr prefixlen must be in 16..29", egress)
-	}
 	netAddr := prefix.Addr()
 	netBytes := netAddr.As4()
 	netU32 := binary.BigEndian.Uint32(netBytes[:])
 	maskU32 := uint32(0xffffffff) << uint(32-bits)
 	bcastU32 := netU32 | ^maskU32
-	bcastAddr := addrFromU32(bcastU32)
-	if !netAddr.IsPrivate() || !bcastAddr.IsPrivate() ||
-		netAddr.IsLoopback() || netAddr.IsLinkLocalUnicast() || netAddr.IsMulticast() {
-		return nil, privFail("egress_profiles[%s].subnet_cidr must be a private IPv4 subnet", egress)
-	}
 
 	dnsListRaw, okD := profile["upstream_dns"].([]any)
 	if !okD || len(dnsListRaw) < 1 || len(dnsListRaw) > 8 {
@@ -445,6 +522,13 @@ func ParseUSBNetConf(body []byte) (*USBNetConf, error) {
 		if _, exists := profiles[eg]; !exists {
 			return nil, privFail("egress_profiles missing definition for allowed egress %q", eg)
 		}
+	}
+	subnets := make(map[string]string, len(profiles))
+	for eg, prof := range profiles {
+		subnets[eg] = prof.SubnetCIDR
+	}
+	if err := validateUSBNetSubnetsDisjoint(subnets); err != nil {
+		return nil, err
 	}
 
 	return &USBNetConf{

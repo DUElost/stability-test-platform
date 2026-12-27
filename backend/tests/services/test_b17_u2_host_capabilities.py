@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import shlex
@@ -904,13 +905,22 @@ def test_host_capabilities_residual_probe_subprocess_all_branches(tmp_path: Path
         )
         assert res_bad["status"] == "probe_failed", f"Root probe must fail-closed on {bad_mode}: {res_bad}"
 
-    # Non-root disabled host with valid conf and clean bridges/dnsmasq -> idle
+    # Non-root disabled host with priv_run_dir present cannot read it -> MUST fail-closed (#4606-1)
+    res_nonroot_disabled_run_dir = _run_structured(
+        "disabled_with_run_dir",
+        conf_content='{"usbnet_enabled": false}\n',
+        priv_script=disabled_priv,
+        priv_run_dir_mode="valid_empty",
+    )
+    assert res_nonroot_disabled_run_dir["status"] == "probe_failed"
+    assert res_nonroot_disabled_run_dir["reason"] == "priv_run_dir_unreadable_nonroot"
+    # Non-root disabled host with absent priv_run_dir and valid conf -> idle
     assert (
         _run_structured(
-            "disabled_with_run_dir",
+            "disabled_without_run_dir",
             conf_content='{"usbnet_enabled": false}\n',
             priv_script=disabled_priv,
-            priv_run_dir_mode="valid_empty",
+            priv_run_dir_mode="absent",
         )["status"]
         == "idle"
     )
@@ -1530,3 +1540,98 @@ def test_prepare_capability_converge_rejects_corrupted_db_egress_profiles(monkey
         finally:
             if callable(prep_rb_vpn.get("cleanup")):
                 prep_rb_vpn["cleanup"]()
+
+
+def test_start_capability_runconsole_restores_in_progress_stage_on_start_failure(
+    db_session, monkeypatch, tmp_path: Path
+):
+    """#4606-2: RunConsole.start 失败必须回退 convergence_stage，不滞留 in_progress。"""
+    from backend.models.host import HostCapabilityPolicy
+    from backend.services import host_capabilities as hc_mod
+    from backend.services.run_console import RunConsoleError
+
+    host = Host(
+        id="h-t1-5b-stage-rb",
+        hostname="h-t1-5b-stage-rb",
+        name="t1-5b-stage-rb",
+        ip="192.0.2.88",
+        status="ONLINE",
+        last_heartbeat=datetime.now(timezone.utc),
+        agent_capabilities=[],
+    )
+    db_session.add(host)
+    db_session.add(
+        HostCapabilityPolicy(
+            host_id=host.id,
+            capability_id="flash",
+            target_state="enabled",
+            policy_version=2,
+            convergence_stage="pending_verify",
+            last_error="previous_error",
+            updated_by="alice",
+        )
+    )
+    db_session.commit()
+
+    class _FailingConsole:
+        def start(self, **_kwargs):
+            raise RunConsoleError("spawn failed")
+
+    monkeypatch.setattr(hc_mod.RunConsole, "instance", classmethod(lambda cls: _FailingConsole()))
+
+    cleaned: list[bool] = []
+
+    def fake_prepare(host_id, **_kwargs):
+        return {
+            "ok": True,
+            "host_id": host_id,
+            "ip": host.ip,
+            "cmd": ["true"],
+            "env": {},
+            "cwd": str(tmp_path),
+            "cleanup": lambda: cleaned.append(True),
+            "cmd_line": "true",
+        }
+
+    result = hc_mod.start_capability_runconsole(
+        host.id,
+        capabilities=["flash"],
+        prepare_fn=fake_prepare,
+    )
+    assert result == {"ok": False, "code": "RUN_CONSOLE_ERROR", "message": "spawn failed"}
+    assert cleaned == [True]
+    db_session.expire_all()
+    row = (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=host.id, capability_id="flash")
+        .one()
+    )
+    assert row.convergence_stage == "pending_verify"
+    assert row.last_error == "previous_error"
+    assert row.rollback_snapshot is None
+
+    # 新插入行在启动失败后删除，避免留下 in_progress 孤儿
+    host2 = Host(
+        id="h-t1-5b-stage-rb-new",
+        hostname="h-t1-5b-stage-rb-new",
+        name="t1-5b-stage-rb-new",
+        ip="192.0.2.89",
+        status="ONLINE",
+        last_heartbeat=datetime.now(timezone.utc),
+        agent_capabilities=[],
+    )
+    db_session.add(host2)
+    db_session.commit()
+    result2 = hc_mod.start_capability_runconsole(
+        host2.id,
+        capabilities=["flash"],
+        prepare_fn=fake_prepare,
+    )
+    assert result2["code"] == "RUN_CONSOLE_ERROR"
+    db_session.expire_all()
+    assert (
+        db_session.query(HostCapabilityPolicy)
+        .filter_by(host_id=host2.id)
+        .all()
+        == []
+    )

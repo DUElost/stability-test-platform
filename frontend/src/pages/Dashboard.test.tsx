@@ -1,10 +1,19 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import type { PlanRun, ProjectSummary } from '@/utils/api/types';
 
 const mockNavigate = vi.fn();
+const systemHealthMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@/utils/api/v2Client', () => ({
+  v2Api: {
+    monitoring: {
+      systemHealth: systemHealthMock,
+    },
+  },
+}));
 
 vi.mock('react-router-dom', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-router-dom')>();
@@ -202,6 +211,14 @@ function renderDashboard(client: QueryClient = createQueryClient()) {
 describe('Dashboard (B20 W3-U1 运行概览)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    systemHealthMock.mockReset();
+    systemHealthMock.mockResolvedValue({
+      v2_enabled: false,
+      sanitized: true,
+      infrastructure: {},
+      components: {},
+      delivery_exports: { in_flight: 0, pending: 0, running: 0, stale: 0 },
+    });
     vi.mocked(api.stats.dashboardSummary).mockResolvedValue(BASE_SUMMARY);
     vi.mocked(api.planRuns.listPage).mockResolvedValue({
       items: SAMPLE_RUNS,
@@ -361,5 +378,31 @@ describe('Dashboard (B20 W3-U1 运行概览)', () => {
       await screen.findByText(/风险分布加载失败：请求超时（服务端繁忙或网络慢），请稍后重试/),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /重试/ })).toBeInTheDocument();
+  });
+
+  it('hides the V2 compact health strip when v2_enabled=false', async () => {
+    renderDashboard();
+    expect(await screen.findByText('10/12')).toBeInTheDocument();
+    await waitFor(() => expect(systemHealthMock).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-system-health-strip')).not.toBeInTheDocument();
+  });
+
+  it('renders the compact V2 health strip at the top when v2_enabled=true', async () => {
+    systemHealthMock.mockResolvedValueOnce({
+      v2_enabled: true,
+      sanitized: true,
+      infrastructure: {},
+      components: {
+        log_funnel_consumer: { enabled: true, running: true, detail: {} },
+      },
+      delivery_exports: { in_flight: 1, pending: 1, running: 0, stale: 0 },
+    });
+
+    renderDashboard();
+
+    const strip = await screen.findByTestId('v2-system-health-strip');
+    expect(strip).toHaveTextContent('V2 控制平面正常');
+    expect(strip).toHaveTextContent('导出在途 1');
+    expect(strip).not.toHaveTextContent('nats://');
   });
 });

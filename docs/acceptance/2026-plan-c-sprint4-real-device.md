@@ -35,8 +35,8 @@
 ```bash
 # 后端
 echo $STP_AEE_NFS_ROOT        # NFS 根目录
-echo $STP_DEDUP_SCAN_PYTHON   # scan tool 解释器
-echo $STP_DEDUP_SCAN_SCRIPT   # scan tool 脚本
+echo $STP_DEDUP_SCAN_PYTHON   # 已移除（#3075 收口）；scan tool 解释器
+echo $STP_DEDUP_SCAN_SCRIPT   # 已移除（#3075 收口）；scan tool 脚本
 echo $STP_DEDUP_AUTO_SCAN     # 终态自动触发开关
 
 # Agent
@@ -532,7 +532,7 @@ ls -la {nfs_root}/jira/{plan_run_id}/
 | 项 | 状态 | 说明 |
 |----|------|------|
 | `POST /plan-runs/41/dedup/scan` | ✅ 已修复 | scan tool 配置完成 |
-| Agent .env | ✅ 已修复 | 追加 `STP_DEDUP_SCAN_PYTHON/SCRIPT`、`STP_AEE_LOCAL_ROOT`、`STP_AEE_NFS_ROOT` |
+| Agent .env | ✅ 已修复 | 追加 `STP_DEDUP_SCAN_PYTHON` / `STP_DEDUP_SCAN_SCRIPT`（已移除，#3075 收口）、`STP_AEE_LOCAL_ROOT`、`STP_AEE_NFS_ROOT` |
 | `start_log_scan.py` | ✅ 已确认 | 15.4 CIFS 上 `stability_Start-Log-Scan_20260615` 可用 |
 | `plan_run_artifact` (Run 45) | ✅ 6 artifacts | 3 scan + 3 dedup |
 | scan tool 依赖 | ✅ openpyxl, pymysql, xlrd, xlwt 已安装 |

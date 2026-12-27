@@ -40,6 +40,28 @@ def test_placeholder_token_is_safe_token():
     assert "0123456789ABCDEF" in _mod.SAFE_TOKENS
 
 
+# ── #4577：recovery-4577.json 逐字面量放行合成虚拟 host_id，文件本体保持受扫 ────
+
+RECOVERY_4577_REL = "tools/stp_selftest/runner/samples/recovery-4577.json"
+
+
+def test_recovery_4577_sample_not_whole_file_allowlisted():
+    assert not _mod._is_allowlisted(RECOVERY_4577_REL), (
+        "recovery-4577.json 不得整文件放行——应仅放行合成虚拟 host_id 字面量，"
+        "保持真实资产扫描覆盖（#1655/#4577）"
+    )
+
+
+def test_recovery_4577_sample_scans_clean_and_still_catches_real_assets():
+    assert "10-203-46-14" in _mod.SAFE_LITERALS
+    text = (REPO_ROOT / RECOVERY_4577_REL).read_text(encoding="utf-8")
+    assert _mod.scan_text(text, RECOVERY_4577_REL) == []
+
+    # 同样本若被写入真实内网 host_id 或设备序列号，仍必须命中拦截
+    assert _mod.scan_text('{"host_id": "172-21-15-66"}', RECOVERY_4577_REL)
+    assert _mod.scan_text('{"serial": "AYCGNX6730000054"}', RECOVERY_4577_REL)
+
+
 # ── #2432：默认扫描集必须含未跟踪文件（提交前门禁的盲区）────────────────────
 
 def _git(root: Path, *args: str) -> None:

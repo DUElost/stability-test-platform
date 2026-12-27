@@ -1,6 +1,6 @@
 # 文档地图（Documentation Map）
 
-> **最后更新**：2026-12-10
+> **最后更新**：2026-12-21
 > **文档中心**：[`README.md`](./README.md)
 > **待删/归档清单**：[`DOC-RETIREMENT.md`](./DOC-RETIREMENT.md)
 
@@ -48,7 +48,7 @@ operations/README.md → production-minimum-deployment-checklist.md
 | **仓库首页** | [`../README.md`](../README.md) | 是什么、怎么跑起来、文档指针 |
 | **共享启动契约** | [`../AGENTS.md`](../AGENTS.md) | 总原则、跨模块硬不变量、安全红线与按需入口 |
 | **Claude 入口** | [`../CLAUDE.md`](../CLAUDE.md) | symlink → `AGENTS.md`（#857；薄壳，无独立内容） |
-| **需求 PRD** | [`prd/`](./prd/) | 做什么、成功标准、非目标 |
+| **需求 PRD** | [平台级 PRD](./prd/00-platform-overview.md) · [子域需求](./prd/) | 稳定性测试业务重构目标、用户旅程、成功标准、非目标 |
 | **架构 ADR** | [`adr/README.md`](./adr/README.md) | 全部 ADR 现态索引、里程碑看板与编号规范（为什么这样定） |
 | **技术设计** | [`design/`](./design/) | 模块、接口、数据流、执行协议与专项设计正本 |
 | **验收** | [`acceptance/`](./acceptance/) | 可测通过标准与测试映射 |
@@ -56,6 +56,7 @@ operations/README.md → production-minimum-deployment-checklist.md
 | **运维** | [`operations/README.md`](./operations/README.md) | 部署、Agent 热更新、排障手册与事故复盘 |
 | **执行契约** | [`development/ai/execution-contract.md`](./development/ai/execution-contract.md)（+[附录](./development/ai/execution-contract-annex.md)） | AI Execution Contract 唯一权威源（**Living v1.16**；Registry / scope / overlap / M2 云端前检） |
 | **写作约定** | [`development/writing-conventions.md`](./development/writing-conventions.md) | 契约类文档与 SOP 写作约定（ADR-0059：术语、强度词、SOP 步骤） |
+| **已裁定边界** | [`governance/out-of-scope.md`](./governance/out-of-scope.md) | Owner 已裁定不实施或维持现状的事项、出处与复议条件（防跨会话重复提议） |
 | **语义归属索引** | [`design/2026-semantic-ownership.md`](./design/2026-semantic-ownership.md) | 跨域概念/关系归属表（Living；S15 锚点门禁） |
 | **日志链路契约** | [`design/2026-device-log-chain-contract.md`](./design/2026-device-log-chain-contract.md) | 设备日志全链地图（展开见 [`2026-log-chain-global-semantics.md`](./design/2026-log-chain-global-semantics.md) 与 [`2026-scan-upload-merge-contract.md`](./design/2026-scan-upload-merge-contract.md)） |
 | **V2 工作流与架构总纲** | [`design/2026-12-08-test-plan-workflow-skeleton.md`](./design/2026-12-08-test-plan-workflow-skeleton.md) | V2 六阶段测试工作流骨架、技术栈总纲与演进路线（宪章见 `ADR-0073`–`ADR-0078`） |

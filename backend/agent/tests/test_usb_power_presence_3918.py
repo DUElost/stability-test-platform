@@ -128,6 +128,43 @@ def test_heartbeat_tick_passes_presence_to_capacity(monkeypatch, presence, raise
     assert cap_kwargs["usb_power_slots"] == presence
 
 
+def test_heartbeat_tick_passes_isolation_markers_to_capacity(monkeypatch):
+    from backend.agent.heartbeat_thread import HeartbeatThread
+
+    cap_kwargs = {}
+    markers = {
+        "ISO-HB": {
+            "schema": 1,
+            "serial": "ISO-HB",
+            "slot": "1-5.2:3",
+            "job_id": "88",
+            "time": "2026-12-24T01:02:03+00:00",
+            "reason": "signal:SIGTERM",
+            "power_off_ok": True,
+        }
+    }
+
+    def fake_compute_capacity(**kwargs):
+        cap_kwargs.update(kwargs)
+        return {"capacity": {"effective_slots": 0}, "health": {"status": "HEALTHY", "reasons": []}}
+
+    monkeypatch.setattr("backend.agent.heartbeat_thread.send_heartbeat", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr("backend.agent.heartbeat_thread.device_discovery.discover_devices", lambda adb: [])
+    monkeypatch.setattr("backend.agent.heartbeat_thread.device_discovery.get_adb_server_port", lambda: 5037)
+    monkeypatch.setattr("backend.agent.heartbeat_thread.device_discovery.list_adb_fork_servers", lambda: [])
+    monkeypatch.setattr("backend.agent.capacity_reporter.compute_capacity", fake_compute_capacity)
+    monkeypatch.setattr("backend.agent.heartbeat_thread.read_usb_power_presence", lambda: None)
+    monkeypatch.setattr(
+        "backend.agent.heartbeat_thread.read_usb_power_isolation",
+        lambda **kwargs: markers,
+    )
+
+    thread = HeartbeatThread(api_url="http://server", host_id="host-1", adb_path="adb", mount_points=[],
+                             host_info={}, poll_interval=60, get_active_job_count=lambda: 0)
+    thread._tick()
+    assert cap_kwargs["usb_power_isolated"] == markers
+
+
 # ── 复核 #3919 第 1 轮：观测读取器与 wrapper 的 D1 数据约束一致 ─────────────────
 
 from backend.agent import stp_agent_priv as _priv  # noqa: E402
@@ -242,3 +279,77 @@ def test_invalid_utf8_reports_nothing(tmp_path):
     path = tmp_path / "usb-power-slots.json"
     path.write_bytes(b'{"schema": 1, "slots": []}\xff')
     assert read_usb_power_presence(str(path), str(tmp_path)) is None
+
+
+def test_usb_power_isolation_marker_roundtrip_and_capacity(tmp_path):
+    from backend.agent.contracts.usb_power_isolation import (
+        build_marker,
+        clear_marker,
+        read_markers,
+        resolve_marker_dir,
+        write_marker,
+    )
+    from backend.agent.usb_power_slots import read_usb_power_isolation
+
+    install = tmp_path / "install"
+    path = write_marker(
+        build_marker(
+            serial="ISO-1",
+            slot="1-5.2:3",
+            job_id="9001",
+            reason="signal:SIGTERM",
+            time="2026-12-24T01:02:03+00:00",
+            power_off_ok=True,
+        ),
+        install_dir=str(install),
+    )
+    assert path.startswith(resolve_marker_dir(install_dir=str(install)))
+    markers = read_usb_power_isolation(install_dir=str(install))
+    assert markers == {
+        "ISO-1": {
+            "schema": 1,
+            "serial": "ISO-1",
+            "slot": "1-5.2:3",
+            "job_id": "9001",
+            "time": "2026-12-24T01:02:03+00:00",
+            "reason": "signal:SIGTERM",
+            "power_off_ok": True,
+        }
+    }
+    cap = _cap(usb_power_isolated=markers)
+    assert cap["usb_power_isolated"] == markers
+    assert "usb_power_isolated" not in _cap(usb_power_isolated={})
+
+    bad = install / "usb-power-isolated" / "junk.json"
+    bad.write_text("{broken", encoding="utf-8")
+    assert set(read_markers(install_dir=str(install))) == {"ISO-1"}
+    assert clear_marker("ISO-1", install_dir=str(install)) is True
+    assert read_markers(install_dir=str(install)) == {}
+    assert clear_marker("ISO-1", install_dir=str(install)) is False
+
+
+def test_isolation_marker_requires_filename_serial_consistency(tmp_path):
+    from backend.agent.contracts.usb_power_isolation import (
+        build_marker,
+        read_markers,
+        write_marker,
+    )
+
+    install = tmp_path / "install"
+    marker = build_marker(
+        serial="ISO-1", slot="1-5.2:3", job_id="9001", reason="signal:SIGTERM",
+    )
+    write_marker(marker, install_dir=str(install))
+    backup = install / "usb-power-isolated" / "backup.json"
+    backup.write_text(
+        json.dumps(dict(marker, reason="backup-should-not-override")),
+        encoding="utf-8",
+    )
+    other = install / "usb-power-isolated" / "renamed.json"
+    other.write_text(
+        json.dumps(dict(marker, serial="ISO-2")),
+        encoding="utf-8",
+    )
+    markers = read_markers(install_dir=str(install))
+    assert set(markers) == {"ISO-1"}
+    assert markers["ISO-1"]["reason"] == "signal:SIGTERM"

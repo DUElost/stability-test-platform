@@ -6,7 +6,7 @@
   3. subprocess 返回非零时返回 None
   4. org.xls 未找到时返回 None
   5. subprocess 超时时返回 None
-  6. configure 环境变量降级
+  6. configure 只认显式参数/包引用（已撤 env 路径回退）
   7. _build_argv 含/不含 -end
   8. 重复 configure 被忽略
 """
@@ -117,15 +117,16 @@ def test_run_local_scan_timeout():
     assert result is None
 
 
-def test_configure_env_fallback(monkeypatch):
-    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/env/python3")
-    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/env/scan.py")
+def test_configure_ignores_removed_env_path_fallback(monkeypatch):
+    """#3075 收口：旧 env 路径回退已移除，未配置包引用时保持未配置（fail-closed）。"""
+    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/env/python3")  # 已移除
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/env/scan.py")  # 已移除
     r = ScanRunner.instance()
     with patch("backend.agent.scan_runner.get_aee_local_root", return_value=Path("/env/hdd")):
         r.configure()
-    assert r.is_configured()
-    assert r._scan_tool_python == "/env/python3"
-    assert r._scan_tool_script == "/env/scan.py"
+    assert not r.is_configured()
+    assert r._scan_tool_python == ""
+    assert r._scan_tool_script == ""
 
 
 def test_configure_side_reads_env_tag(monkeypatch):
@@ -160,8 +161,6 @@ def test_configure_explicit_side_wins_over_env(monkeypatch):
 
 
 def test_queue_defers_until_configured(monkeypatch):
-    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/usr/bin/python3")
-    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/opt/scan/start_log_scan.py")
     executed: list[int] = []
     monkeypatch.setattr(
         ScanRunner,
@@ -183,7 +182,10 @@ def test_queue_defers_until_configured(monkeypatch):
     assert executed == []
 
     # configure 后 worker 继续消费
-    ScanRunner.instance().configure()
+    ScanRunner.instance().configure(
+        scan_tool_python="/usr/bin/python3",
+        scan_tool_script="/opt/scan/start_log_scan.py",
+    )
     deadline = time.time() + 5
     while not executed and time.time() < deadline:
         time.sleep(0.1)

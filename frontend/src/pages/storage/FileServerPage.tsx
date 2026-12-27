@@ -22,6 +22,7 @@ import {
   YAxis,
 } from 'recharts';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { V2SystemHealthCard } from '@/components/system/V2SystemHealthCard';
 import { FilterSearchInput } from '@/components/ui/filter-bar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -932,6 +933,8 @@ export default function FileServerPage() {
             aria-labelledby="panel-tab-control-plane"
             hidden={activePanel !== 'control-plane'}
           >
+            {/* #4576 §5.2 窄只读插槽：独立 V2 控制平面健康卡，纯 V1 时静默不渲染 */}
+            <V2SystemHealthCard mode="admin-detail" className="mb-3" />
             <div className="rounded-md border">
               <NodeHeader
                 title="控制面"

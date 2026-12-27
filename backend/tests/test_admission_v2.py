@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import itertools
 import json
 import os
 import time
@@ -27,12 +28,14 @@ from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus, PlanRunStatus
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance
+from backend.models.log_funnel_v2 import V2JobStreamState
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 import backend.services.admission_v2 as admission_v2_mod
 from backend.services.admission_v2 import (
     admit_plan_run_v2,
+    classify_plan_run_engine,
     evaluate_hosts_from_kv,
     evaluate_plan_run_readiness_v2,
     flush_pending_dispatches_v2,
@@ -101,6 +104,15 @@ async def async_db_factory(db_session):  # noqa: ARG001
         await engine.dispose()
 
 
+_PRECHECK_HOST_IP_SEQ = itertools.count(1)
+
+
+def _next_precheck_host_ip() -> str:
+    """顺序分配 RFC 5737 TEST-NET-2 IP，避免 PYTHONHASHSEED 触发 uq_host_ip 碰撞。"""
+    octet = ((next(_PRECHECK_HOST_IP_SEQ) - 1) % 250) + 1
+    return f"198.51.100.{octet}"
+
+
 async def _seed_precheck_run(
     factory: async_sessionmaker[AsyncSession],
     *,
@@ -117,7 +129,7 @@ async def _seed_precheck_run(
             id=host_id,
             hostname=host_id,
             name=host_id,
-            ip=f"198.51.100.{abs(hash(host_id)) % 200 + 1}",
+            ip=_next_precheck_host_ip(),
             status="ONLINE",
             last_heartbeat=now,
             last_agent_instance_id="inst-1",
@@ -130,7 +142,7 @@ async def _seed_precheck_run(
                     id=device_host_override,
                     hostname=device_host_override,
                     name=device_host_override,
-                    ip="198.51.100.222",
+                    ip=_next_precheck_host_ip(),
                     status="ONLINE",
                     last_heartbeat=now,
                 )
@@ -250,12 +262,26 @@ async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(
         assert pr is not None
         assert pr.status == PlanRunStatus.RUNNING.value
         assert pr.total_job_count == 1
+        assert pr.run_context["execution_engine"] == "v2"
         job = (await session.execute(select(JobInstance).where(JobInstance.plan_run_id == run_id))).scalar_one()
         assert job.status == JobStatus.PENDING.value
         assert job.device_id == dev_id
         lease = (await session.execute(select(DeviceLease).where(DeviceLease.device_id == dev_id))).scalar_one()
         assert lease.status == LeaseStatus.ACTIVE.value
         assert lease.lease_generation == 1
+        st = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job.id)
+            )
+        ).scalar_one()
+        assert st.plan_run_id == run_id
+        assert st.root_plan_run_id == (pr.root_plan_run_id or pr.id)
+        assert st.execution_epoch == 1
+        assert st.lease_fencing_token == 1
+        assert st.device_serial
+        assert st.host_id == "host-ready"
+        assert await classify_plan_run_engine(session, plan_run_id=run_id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=run_id) == "v2"
 
     # 校验发往 NATS STP_COMMANDS 的 Protobuf StageDispatchCommand 携带完整步骤、专项、有效时长与代次（R5）
     dispatch_msgs = [m for m in bus.js_events if ".dispatch" in m[0]]
@@ -281,6 +307,157 @@ async def test_admit_plan_run_v2_happy_path_materializes_job_lease_and_dispatch(
     assert step0.interval_seconds == 60
     assert len(step0.required_packages) == 1
     assert step0.required_packages[0].sha256 == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_classify_plan_run_engine_handles_explicit_v1_mixed_and_legacy_rows(async_db_factory):
+    """I2：统一引擎判据兼容显式 v1/v2 标记、混合根树与无标记的存量 V2 事实行。"""
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    async with async_db_factory() as session:
+        plan = Plan(name=f"engine-{uuid.uuid4().hex[:6]}", timeout_seconds=3600)
+        session.add(plan)
+        await session.flush()
+        v1_run = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v1"},
+            started_at=now,
+        )
+        session.add(v1_run)
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=v1_run.id) == "v1"
+
+        v2_child = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=v1_run.id,
+            parent_plan_run_id=v1_run.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=1,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v2"},
+            started_at=now,
+        )
+        session.add(v2_child)
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=v2_child.id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=v1_run.id) == "mixed"
+
+        # 存量数据：无 execution_engine 键，但存在 v2_job_stream_state 行 → v2
+        legacy_run = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.RUNNING.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+        )
+        session.add(legacy_run)
+        await session.flush()
+        session.add(V2JobStreamState(
+            job_id=990001,
+            plan_run_id=legacy_run.id,
+            root_plan_run_id=legacy_run.id,
+            host_id="host-legacy",
+            device_serial="SER-LEGACY",
+            platform="MTK",
+            execution_epoch=1,
+            lease_fencing_token=1,
+        ))
+        await session.flush()
+        assert await classify_plan_run_engine(session, plan_run_id=legacy_run.id) == "v2"
+        assert await classify_plan_run_engine(session, root_plan_run_id=legacy_run.id) == "v2"
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_classify_single_run_ignores_root_delivery_package(async_db_factory):
+    """v1.4 §1 I2：单 Run 模式仅查自身，根树冻结包不得污染纯 V1 子 Run。"""
+    from backend.models.delivery_v2 import V2DeliveryPackage
+    from backend.models.plan_run import PlanRun
+
+    now = datetime.now(timezone.utc)
+    async with async_db_factory() as session:
+        plan = Plan(name=f"engine-pkg-{uuid.uuid4().hex[:6]}", timeout_seconds=3600)
+        session.add(plan)
+        await session.flush()
+        root = PlanRun(
+            plan_id=plan.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="root",
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+            total_job_count=0,
+        )
+        session.add(root)
+        await session.flush()
+        child_marked = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=root.id,
+            parent_plan_run_id=root.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=1,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={"execution_engine": "v1"},
+            started_at=now,
+            total_job_count=0,
+        )
+        child_unmarked = PlanRun(
+            plan_id=plan.id,
+            root_plan_run_id=root.id,
+            parent_plan_run_id=root.id,
+            status=PlanRunStatus.SUCCESS.value,
+            run_type="MANUAL",
+            chain_role="catchup",
+            chain_index=2,
+            plan_snapshot={"plan": {}, "steps": []},
+            run_context={},
+            started_at=now,
+            total_job_count=0,
+        )
+        session.add_all([child_marked, child_unmarked])
+        await session.flush()
+        session.add(V2DeliveryPackage(
+            package_id=f"dlv_test_{uuid.uuid4().hex[:10]}",
+            root_plan_run_id=root.id,
+            plan_run_ids_json=[root.id, child_marked.id, child_unmarked.id],
+            manifest_sha256="d" * 64,
+            execution_state="SETTLED",
+            log_convergence_state="CONVERGED",
+            confirm_known_gaps=False,
+        ))
+        await session.flush()
+
+        seen_sql: list[str] = []
+        original_execute = session.execute
+
+        async def _spy_execute(statement, *args, **kwargs):
+            seen_sql.append(str(statement))
+            return await original_execute(statement, *args, **kwargs)
+
+        session.execute = _spy_execute  # type: ignore[method-assign]
+        assert await classify_plan_run_engine(session, plan_run_id=child_marked.id) == "v1"
+        assert await classify_plan_run_engine(session, plan_run_id=child_unmarked.id) == "v1"
+        assert all("v2_delivery_package" not in sql for sql in seen_sql), (
+            f"单 Run 模式不得查询根树级 V2DeliveryPackage: {seen_sql}"
+        )
+
+        seen_sql.clear()
+        # 根树模式仍兼容仅含 V2DeliveryPackage 的存量场景，并与显式 v1 子 Run 判 mixed
+        assert await classify_plan_run_engine(session, root_plan_run_id=root.id) == "mixed"
+        assert any("v2_delivery_package" in sql for sql in seen_sql)
+        await session.rollback()
 
 
 @pytest.mark.asyncio

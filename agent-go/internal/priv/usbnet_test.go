@@ -59,6 +59,16 @@ func newUSBNetFixture(t *testing.T, enabled bool) *usbnetTestFixture {
 
 	ipForward := filepath.Join(h.root, "ip_forward")
 	_ = os.WriteFile(ipForward, []byte("0\n"), 0o644)
+	ipv6Sysctl := filepath.Join(h.root, "proc-sys-net-ipv6-conf")
+	for _, bridge := range []string{"br-stpusb-dir", "br-stpusb-vpn"} {
+		bridgeDir := filepath.Join(ipv6Sysctl, bridge)
+		if err := os.MkdirAll(bridgeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bridgeDir, "disable_ipv6"), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	procRoute := filepath.Join(h.root, "proc_net_route")
 	_ = os.WriteFile(procRoute, []byte("Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0100000A\t0003\n"), 0o644)
 
@@ -82,6 +92,7 @@ func newUSBNetFixture(t *testing.T, enabled bool) *usbnetTestFixture {
 	h.rt.USBNetConfPath = filepath.Join(confDir, "stp-usbnet.conf")
 	h.rt.USBNetRunDir = filepath.Join(runParent, "stp-agent-priv")
 	h.rt.IPForwardPath = ipForward
+	h.rt.IPv6SysctlBase = ipv6Sysctl
 	h.rt.ProcNetRoute = procRoute
 	h.rt.ProcRoot = procRoot
 
@@ -422,6 +433,13 @@ func TestUSBNetEnsureBridgeFirewallDnsmasqAndTeardownZeroResidue(t *testing.T) {
 				delete(chains, spec.Argv[3]+"/"+spec.Argv[5])
 			}
 			return CmdResult{ExitCode: 0}
+		case strings.Contains(joined, " -E "):
+			if len(spec.Argv) >= 7 && chains[spec.Argv[3]+"/"+spec.Argv[5]] {
+				delete(chains, spec.Argv[3]+"/"+spec.Argv[5])
+				chains[spec.Argv[3]+"/"+spec.Argv[6]] = true
+				return CmdResult{ExitCode: 0}
+			}
+			return CmdResult{ExitCode: 1}
 		case strings.Contains(joined, " -C "):
 			return CmdResult{ExitCode: 1}
 		case spec.Argv[0] == f.rt.DnsmasqBin:
@@ -451,6 +469,10 @@ func TestUSBNetEnsureBridgeFirewallDnsmasqAndTeardownZeroResidue(t *testing.T) {
 	fwdVal, _ := os.ReadFile(f.ipForward)
 	if strings.TrimSpace(string(fwdVal)) != "1" {
 		t.Fatalf("expected ip_forward=1, got %q", string(fwdVal))
+	}
+	ipv6Val, err := os.ReadFile(filepath.Join(f.rt.IPv6SysctlBase, "br-stpusb-dir", "disable_ipv6"))
+	if err != nil || strings.TrimSpace(string(ipv6Val)) != "1" {
+		t.Fatalf("expected br-stpusb-dir disable_ipv6=1, got %q err=%v", string(ipv6Val), err)
 	}
 	sawDnsmasqPort0 := false
 	sawBlockedRFC1918 := false

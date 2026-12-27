@@ -279,22 +279,13 @@ class EvidenceUploader:
 
     @staticmethod
     def _resolve_aee_extract_tool() -> Optional[Path]:
-        """定位与扫描工具同树的 ``aee_extract``；缺失则返回 None（可观测降级）。"""
-        candidates: list[Path] = []
-        script = os.getenv("STP_DEDUP_SCAN_SCRIPT", "").strip()
-        if script:
-            candidates.append(
-                Path(script).resolve().parent / "tools" / "aee_extract" / "aee_extract"
-            )
+        """定位扫描工具包内同树的 ``aee_extract``；包未配置或缺失则返回 None（可观测降级）。"""
         try:
             pkg = resolve_packaged_scan_tool()
-        except Exception:  # pragma: no cover - 包面解析失败走 env 候选
+        except Exception:  # pragma: no cover - 包面解析失败按缺失降级
             pkg = None
         if pkg and getattr(pkg, "root", ""):
-            candidates.append(
-                Path(pkg.root) / "tools" / "aee_extract" / "aee_extract"
-            )
-        for candidate in candidates:
+            candidate = Path(pkg.root) / "tools" / "aee_extract" / "aee_extract"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
         return None

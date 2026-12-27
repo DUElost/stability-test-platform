@@ -87,6 +87,8 @@ from backend.api.routes.artifacts_v2 import router as artifacts_v2_router
 from backend.api.routes.telemetry_v2 import router as telemetry_v2_router
 from backend.api.routes.ws_v2 import router as ws_v2_router
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
+from backend.api.routes.monitoring_v2 import router as monitoring_v2_router
+from backend.api.routes.abort_v2 import router as abort_v2_router
 from backend.realtime.event_hub import (
     is_ws_v2_enabled,
     start_event_hub,
@@ -97,6 +99,10 @@ from backend.services.log_funnel_v2 import (
     is_log_funnel_v2_enabled,
     start_log_funnel_consumer,
     stop_log_funnel_consumer,
+)
+from backend.services.monitoring_v2 import (
+    start_job_progress_bridge,
+    stop_job_progress_bridge,
 )
 from backend.services.telemetry_kv import (
     is_telemetry_kv_enabled,
@@ -320,6 +326,8 @@ async def lifespan(app: FastAPI):
                     await init_object_store()
                 if is_nats_enabled() and is_log_funnel_v2_enabled():
                     await start_log_funnel_consumer()
+                if is_nats_enabled() and is_ws_v2_enabled():
+                    await start_job_progress_bridge()
 
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
@@ -409,6 +417,10 @@ async def _lifespan_cleanup(scheduler) -> None:
         await stop_log_funnel_consumer()
     except Exception:
         logger.exception("v2_log_funnel_consumer_stop_failed")
+    try:
+        await stop_job_progress_bridge()
+    except Exception:
+        logger.exception("v2_job_progress_bridge_stop_failed")
     try:
         await stop_event_hub()
     except Exception:
@@ -610,6 +622,8 @@ _fastapi_app.include_router(artifacts_v2_router)
 _fastapi_app.include_router(telemetry_v2_router)
 _fastapi_app.include_router(ws_v2_router)
 _fastapi_app.include_router(delivery_v2_router)
+_fastapi_app.include_router(monitoring_v2_router)
+_fastapi_app.include_router(abort_v2_router)
 
 
 @_fastapi_app.get("/")

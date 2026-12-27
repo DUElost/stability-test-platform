@@ -33,6 +33,7 @@ from backend.services.errors import Conflict, NotFound
 from backend.services.host_upgrade_gate import ACTIVE_JOB_STATUSES
 from backend.services.device_return import (
     has_only_debt_lease_sync,
+    open_debts_for_device_sync,
     release_debt_lease_for_retirement_sync,
     restore_debt_lease_on_unretire_sync,
 )
@@ -209,6 +210,14 @@ def unretire_device(
     device = _locked_device(db, device_id)
     if device.retired_at is None:
         return device  # 幂等：本就在役则原样返回
+
+    # D5.8 + #4610：DeviceLease.host_id 为 NOT NULL 外键，带未关闭归还欠账且无宿主绑定的
+    # 设备无法重建欠账租约；若放行解除退役会让脏设备无保护恢复在役（违反 I3）。
+    if open_debts_for_device_sync(db, device.id) and not device.host_id:
+        raise Conflict(
+            "设备存在未关闭归还欠账且未绑定宿主机（host_id 为空），无法重建欠账租约；"
+            "请先重新接入宿主机或人工放行欠账后再解除退役"
+        )
 
     before = _snapshot(device)
     device.retired_at = None

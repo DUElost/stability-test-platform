@@ -1,13 +1,15 @@
 """刷机作业判据（#3892 / ADR-0063 D4 & D5；#4222）。
 
 - ``is_vbus_flash_init`` / ``is_vbus_flash_lifecycle``：控制面（派发准入、认领）与
-  vbus 刷机共用判据，严格要求 ``lifecycle.init[0]`` 是 ``script:flash_firmware`` 且
-  ``trigger_mode == "vbus_cycle"``（ADR-0063 D4，不可放宽至 ``adb_reboot``）。
+  vbus 刷机共用判据，严格要求 ``lifecycle.init[0]`` 是 ``script:flash_firmware`` 或
+  ``script:flash_firmware_unisoc_bsl_vbus`` 且 ``trigger_mode == "vbus_cycle"``
+  （ADR-0063 D4 / ADR-0080，不可放宽至 ``adb_reboot``）。
 - ``deferred_flash_init_prefix_len``：Agent 侧 init 残留检查推迟判据（#4222），
-  覆盖 ``[script:flash_firmware, ...]`` 与 ``[script:flash_preflight, script:flash_firmware, ...]``
-  （``vbus_cycle`` 或 ``adb_reboot`` / 缺省），以及紧随 ``flash_firmware`` 之后的可选
-  ``script:oobe_skip``（避免刷后滞留 OOBE 触发 ``shutdown,provisioning_shutdown_req``
-  自动关机，与 ADR-0063 D3 第 6 条 ``vbus_cycle`` 刷后先跳 OOBE 再核验对齐）。
+  覆盖 ``[script:flash_firmware, ...]``、``[script:flash_preflight, script:flash_firmware, ...]``
+  与 ``[script:flash_firmware_unisoc_bsl_vbus, ...]``（``vbus_cycle`` 或 ``adb_reboot`` /
+  缺省），以及紧随刷机步骤之后的可选 ``script:oobe_skip``（避免刷后滞留 OOBE 触发
+  ``shutdown,provisioning_shutdown_req`` 自动关机，与 ADR-0063 D3 第 6 条 ``vbus_cycle``
+  刷后先跳 OOBE 再核验对齐）。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from typing import Any
 VBUS_FLASH_ACTION = "script:flash_firmware"
 UNISOC_FLASH_ACTION = "script:flash_firmware_unisoc"
 UNISOC_BSL_FLASH_ACTION = "script:flash_firmware_unisoc_bsl"
+UNISOC_BSL_VBUS_FLASH_ACTION = "script:flash_firmware_unisoc_bsl_vbus"
 VBUS_TRIGGER_MODE = "vbus_cycle"
 FLASH_PREFLIGHT_ACTION = "script:flash_preflight"
 OOBE_SKIP_ACTION = "script:oobe_skip"
@@ -30,6 +33,7 @@ FLASH_LANE_ACTIONS: frozenset[str] = frozenset((
     VBUS_FLASH_ACTION,
     UNISOC_FLASH_ACTION,
     UNISOC_BSL_FLASH_ACTION,
+    UNISOC_BSL_VBUS_FLASH_ACTION,
 ))
 
 # ADR-0069 D3.2：刷机步骤后允许连续持有同一通用 OperationScheduler permit 的后继动作集合。
@@ -41,11 +45,17 @@ FLASH_LANE_POST_ACTIONS: frozenset[str] = frozenset((
 
 
 def is_vbus_flash_init(init: Any) -> bool:
-    """``init[0]`` 是否为 ``trigger_mode=vbus_cycle`` 的 flash_firmware 步骤。"""
+    """``init[0]`` 是否为 ``trigger_mode=vbus_cycle`` 的 vbus 刷机步骤。
+
+    覆盖 MTK ``script:flash_firmware`` 与展锐 BSL VBUS 分支
+    ``script:flash_firmware_unisoc_bsl_vbus``（两者都以显式 ``trigger_mode`` 判定）。
+    """
     if not isinstance(init, list) or not init:
         return False
     first = init[0]
-    if not isinstance(first, dict) or first.get("action") != VBUS_FLASH_ACTION:
+    if not isinstance(first, dict) or first.get("action") not in (
+        VBUS_FLASH_ACTION, UNISOC_BSL_VBUS_FLASH_ACTION,
+    ):
         return False
     params = first.get("params")
     return isinstance(params, dict) and params.get("trigger_mode") == VBUS_TRIGGER_MODE
@@ -65,6 +75,9 @@ def is_deferred_flash_step(step: Any) -> bool:
     action = step.get("action")
     if action in (FLASH_PREFLIGHT_ACTION, OOBE_SKIP_ACTION):
         return True
+    if action == UNISOC_BSL_VBUS_FLASH_ACTION:
+        params = step.get("params")
+        return isinstance(params, dict) and params.get("trigger_mode") == VBUS_TRIGGER_MODE
     if action != VBUS_FLASH_ACTION:
         return False
     params = step.get("params")
@@ -92,7 +105,7 @@ def deferred_flash_init_prefix_len(init: Any) -> int:
     if not isinstance(first, dict):
         return 0
     prefix = 0
-    if first.get("action") == VBUS_FLASH_ACTION:
+    if first.get("action") in (VBUS_FLASH_ACTION, UNISOC_BSL_VBUS_FLASH_ACTION):
         prefix = 1 if is_deferred_flash_step(first) else 0
     elif (
         len(init) >= 2
