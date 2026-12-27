@@ -82,6 +82,16 @@ def test_scan_now_preserves_legacy_call_and_forwards_round_fields():
         handle({"command": "scan_now", "payload": {"plan_run_id": 7, "fact_round_id": 3, "spill_inputs": spill}})
         enq.assert_called_once_with(7, "h1", is_final=False, device_serials=[], run_date_stamps=[],
                                     fact_round_id=3, spill_inputs=spill)
+        enq.reset_mock()
+        handle({"command": "scan_now", "payload": {
+            "plan_run_id": 7, "fact_round_id": 4,
+            "device_serials": ["SN_LOCAL", "SN_REMOTE"],
+            "host_device_serials": ["SN_LOCAL"],
+        }})
+        enq.assert_called_once_with(
+            7, "h1", is_final=False, device_serials=["SN_LOCAL", "SN_REMOTE"],
+            run_date_stamps=[], fact_round_id=4, host_device_serials=["SN_LOCAL"],
+        )
 
 
 @pytest.mark.parametrize("fields", [
@@ -89,6 +99,8 @@ def test_scan_now_preserves_legacy_call_and_forwards_round_fields():
     {"fact_round_id": 7.0}, {"fact_round_id": 0}, {"fact_round_id": -1},
     {"spill_inputs": {}}, {"spill_inputs": None}, {"spill_inputs": "[]"},
     {"fact_round_id": 7, "spill_inputs": ()},
+    {"host_device_serials": []}, {"host_device_serials": "SN"},
+    {"host_device_serials": None}, {"fact_round_id": 7, "host_device_serials": {}},
 ])
 def test_bad_round_payload_is_rejected_without_legacy_fallback(fields, caplog):
     handle, _ = _handler()
