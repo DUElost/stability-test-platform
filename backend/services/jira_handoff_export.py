@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -76,6 +77,8 @@ _PRIVATE_IP_DASH_RE = re.compile(
 )
 _SAFE_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _DEC_EXTRACT_TIMEOUT_SECONDS = 300
+#: 过渡期 .dbg 补解膨胀估算系数（#4602-3）；仅用于工作盘剩余空间前检。
+_DEC_EXTRACT_EXPANSION_FACTOR = 8.3
 _ACTIVE_EXTRACT_COUNT = 0
 _ACTIVE_EXTRACT_LOCK = threading.Lock()
 _ACTIVE_EXTRACT_PEAK = 0
@@ -157,6 +160,25 @@ def validate_merge_strategy(strategy: str) -> str:
             "merge_strategy must be literal 'create_new' or 'merge_existing'",
         )
     return strategy
+
+
+def _validate_export_path_segment(value: Any, *, label: str) -> str:
+    """校验 manifest 中的 serial/entry 为单一安全路径段（#4602-1）。"""
+    raw = str(value if value is not None else "")
+    if (
+        not raw
+        or raw in (".", "..")
+        or raw != raw.strip()
+        or "/" in raw
+        or "\\" in raw
+        or _CONTROL_CHAR_RE.search(raw)
+    ):
+        raise JiraHandoffError(
+            400,
+            "handoff_invalid_manifest_path",
+            f"{label} must be a single safe path segment: {raw!r}",
+        )
+    return raw
 
 
 def resolve_export_root(*, export_root: Optional[str] = None) -> Path:
@@ -335,7 +357,8 @@ def _resolve_center_source(
 
 def _copy_representative_dir_safe(src: Path, dest: Path, *, export_root: Path) -> str:
     """不覆盖复制；临时叶子挂在 dest 父目录下，``dest_root=export_root``。"""
-    if dest.exists():
+    if dest.exists() or dest.is_symlink():
+        _assert_no_symlink_in_ancestors(dest, label="export destination")
         if dest.is_symlink() or not dest.is_dir():
             raise JiraHandoffError(
                 409,
@@ -357,6 +380,7 @@ def _copy_representative_dir_safe(src: Path, dest: Path, *, export_root: Path) -
             )
         return "skipped"
 
+    _assert_no_symlink_in_ancestors(dest.parent, label="export destination parent")
     dest.parent.mkdir(parents=True, exist_ok=True)
     _assert_no_symlink_in_ancestors(dest.parent, label="export destination parent")
     tmp_leaf = dest.parent / f".stp-handoff-copy-{os.getpid()}-{threading.get_ident()}.tmp"
@@ -468,18 +492,25 @@ def _truncate_aee_extract_output(raw: Optional[bytes], *, limit: int = 500) -> s
     return (raw or b"").decode("utf-8", "ignore")[:limit]
 
 
-def _resolve_dec_extract_work_base() -> Path:
+def _resolve_dec_extract_work_base(*, dbg_size_bytes: Optional[int] = None) -> Path:
     """解析过渡期 .DEC 补解临时工作目录并做符号链接与剩余空间前检。
 
     配置了 ``STP_JIRA_HANDOFF_DEC_EXTRACT_WORK_DIR`` 时将其作为临时目录父根（用于与
-    系统根盘/数据库盘隔离），并拒绝自身与祖先路径中的符号链接；未配置时回落系统临时目录。
-    补解前校验剩余空间不低于 ``STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB``，避免
-    将根盘或工作盘写满导致数据库故障。
+    系统根盘/数据库盘隔离），拒绝相对路径/``..`` 与自身、祖先路径中的符号链接；
+    未配置时回落系统临时目录。补解前校验剩余空间不低于
+    ``STP_JIRA_HANDOFF_DEC_EXTRACT_MIN_FREE_MB``，并同时按选中 ``.dbg`` 的
+    ``size * 8.3`` 膨胀估算校验，避免将根盘或工作盘写满导致数据库故障（#4602-3）。
     """
     settings = _settings()
     raw = settings.stp_jira_handoff_dec_extract_work_dir
     if raw:
         base = Path(raw)
+        if not base.is_absolute() or ".." in base.parts:
+            raise JiraHandoffError(
+                status_code=503,
+                code="handoff_dec_extract_work_dir_unavailable",
+                detail="dec extract work dir must be a normalized absolute path without '..'",
+            )
         _assert_no_symlink_in_ancestors(base, label="dec extract work dir")
         try:
             base.mkdir(parents=True, exist_ok=True)
@@ -503,15 +534,24 @@ def _resolve_dec_extract_work_base() -> Path:
                 code="handoff_dec_extract_work_dir_unavailable",
                 detail=f"failed to inspect free disk space for {base}: {exc}",
             ) from exc
-        required_bytes = min_free_mb * 1024 * 1024
+        min_free_bytes = min_free_mb * 1024 * 1024
+        estimate_bytes = (
+            math.ceil(int(dbg_size_bytes) * _DEC_EXTRACT_EXPANSION_FACTOR)
+            if dbg_size_bytes and int(dbg_size_bytes) > 0
+            else 0
+        )
+        required_bytes = max(min_free_bytes, estimate_bytes)
         if free_bytes < required_bytes:
             free_mb = free_bytes / (1024 * 1024)
+            required_mb = required_bytes / (1024 * 1024)
+            estimate_mb = estimate_bytes / (1024 * 1024)
             raise JiraHandoffError(
                 status_code=507,
                 code="handoff_dec_extract_disk_low",
                 detail=(
                     f"insufficient free disk space in dec extract work dir {base}: "
-                    f"{free_mb:.1f} MiB free < {min_free_mb} MiB required"
+                    f"{free_mb:.1f} MiB free < {required_mb:.1f} MiB required "
+                    f"(min_free={min_free_mb} MiB, dbg_estimate={estimate_mb:.1f} MiB)"
                 ),
             )
     return base
@@ -602,6 +642,10 @@ def ensure_dec_for_entry(
         )
     # 仅对缺失子集：选一个 .dbg（通常代表目录仅一个主 dbg），绝不扫整批。
     dbg = dbg_files[0]
+    try:
+        dbg_size_bytes = dbg.stat().st_size
+    except OSError:
+        dbg_size_bytes = 0
     tool: Optional[Path]
     if _EXTRACT_HOOK is not None:
         tool = aee_extract_tool
@@ -613,10 +657,13 @@ def ensure_dec_for_entry(
         existing = _find_dec_exp_main(entry_dir)
         if existing is not None:
             return existing
-        work_base = _resolve_dec_extract_work_base()
+        work_base = _resolve_dec_extract_work_base(dbg_size_bytes=dbg_size_bytes)
         _track_extract_enter()
-        work = Path(tempfile.mkdtemp(prefix="stp-handoff-dec-", dir=str(work_base)))
+        work: Optional[Path] = None
         try:
+            # mkdtemp 也纳入 try/finally：临时目录创建失败（如 ENOSPC）不得永久泄漏
+            # _ACTIVE_EXTRACT_COUNT（#4602-3）。
+            work = Path(tempfile.mkdtemp(prefix="stp-handoff-dec-", dir=str(work_base)))
             exp_main = _run_aee_extract_isolated(dbg, tool=tool, work_dir=work)
             dec_src = exp_main.parent
             dest_dec = entry_dir / dec_src.name
@@ -652,7 +699,8 @@ def ensure_dec_for_entry(
                 ) from exc
         finally:
             # 不得让 chmod 000 半成品的清理 PermissionError 覆盖 502（#4199 v1.3 B11-U6）。
-            safe_rmtree_no_follow(work)
+            if work is not None:
+                safe_rmtree_no_follow(work)
             _track_extract_exit()
 
 
@@ -670,13 +718,14 @@ def _prepare_final_form_issues(
     verified_local_paths: list[str] = []
     for item in issues:
         rep = item["representative"]
-        serial = str(rep["serial"])
-        entry = str(rep["entry"])
+        serial = _validate_export_path_segment(rep["serial"], label="representative serial")
+        entry = _validate_export_path_segment(rep["entry"], label="representative entry")
         if norm_platform == "unisoc":
             vendor_path = f"{vendor_prefix}/{folder_name}/{serial}/{entry}/"
             local_mapped = map_vendor_path_to_local(
                 vendor_path.rstrip("/"), export_root=export_root, vendor_prefix=vendor_prefix
             )
+            _assert_no_symlink_in_ancestors(local_mapped, label="mapped local UNISOC Path")
             try:
                 st = os.lstat(local_mapped)
             except OSError as exc:
@@ -710,6 +759,7 @@ def _prepare_final_form_issues(
             continue
 
         local_entry = export_root / folder_name / serial / "aee_exp" / entry
+        _assert_no_symlink_in_ancestors(local_entry, label="mapped local MTK entry")
         exp_main = _find_dec_exp_main(local_entry)
         if exp_main is None:
             raise JiraHandoffError(
@@ -727,6 +777,7 @@ def _prepare_final_form_issues(
         local_mapped = map_vendor_path_to_local(
             vendor_path, export_root=export_root, vendor_prefix=vendor_prefix
         )
+        _assert_no_symlink_in_ancestors(local_mapped, label="mapped local MTK Path")
         try:
             st = os.lstat(local_mapped)
         except OSError as exc:
@@ -879,6 +930,14 @@ def export_handoff_bundle(
             payload={"missing_builds": missing},
         )
 
+    # #4602-1：先校验全部 representative 路径段，避免非法 manifest 在目标目录
+    # 创建/复制产生任何副作用。
+    for build_name in sorted(targets):
+        for issue in manifest_builds[build_name].get("issues") or []:
+            rep = issue.get("representative") or {}
+            _validate_export_path_segment(rep.get("serial"), label="representative serial")
+            _validate_export_path_segment(rep.get("entry"), label="representative entry")
+
     root = resolve_export_root(export_root=export_root)
     if not root.exists():
         root.mkdir(parents=True, exist_ok=True)
@@ -933,8 +992,8 @@ def export_handoff_bundle(
             copy_actions: list[dict[str, Any]] = []
             for issue in issues:
                 rep = issue["representative"]
-                serial = str(rep["serial"])
-                entry = str(rep["entry"])
+                serial = _validate_export_path_segment(rep["serial"], label="representative serial")
+                entry = _validate_export_path_segment(rep["entry"], label="representative entry")
                 src = _resolve_center_source(
                     str(rep.get("evidence_location") or ""),
                     storage_root=center_root,

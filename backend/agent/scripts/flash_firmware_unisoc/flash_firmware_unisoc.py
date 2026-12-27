@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Flash one Unisoc (SPRD) device to a firmware version prepared from a .pac.
 
+v1.0.10（2026-12-23 / #4597 / #4611 T1-2）：修复封包固件刷完 `super` 后报
+`image missing: .../images/deltanv.bin` 半砖滞留 fastboot。① `flash_partitions` /
+`spl_decision` 支持 `fallback_fw_dir=fw_dir`（与 BSL 1.0.12 同口径）：存量已封包
+`staging_manifest.json` 的 `unisoc_fastboot` profile 不含 `deltanv.bin` 时回退源
+固件目录取镜像；② 进入 fastboot 前增加镜像完整性预检
+（`preflight_required_images`，在取主机锁与临界区握手之前执行，尊重
+`flash_deltanv=false`，缺镜像刷前报错）。1.0.9 因缺陷退役，不可原地修改
+（ADR-0051）。
+
 v1.0.9（2026-12-17）：新增 `flash_deltanv`（默认 `true`），与 BSL `1.0.12` 对齐——
 即使 `plan.json` 对 `Modem_*_DELTANV` / `*_deltanv*` 标了 `preserve`，仍写入
 `l_deltanv_a` 等分区；显式 `flash_deltanv=false` 可恢复旧的跳过行为。ProdNV /
@@ -632,9 +641,16 @@ def boot_slot(serial: str, progress: Progress, log: list) -> str:
     return m.group(1) if m else ""
 
 
-def image_for(fw_dir: str, entry: dict) -> str:
+def image_for(fw_dir: str, entry: dict, fallback_fw_dir: Optional[str] = None) -> str:
     rel = entry.get("raw") or entry["file"]
-    return rel if os.path.isabs(rel) else os.path.join(fw_dir, "images", rel)
+    if os.path.isabs(rel):
+        return rel
+    primary = os.path.join(fw_dir, "images", rel)
+    if fallback_fw_dir and not os.path.isfile(primary):
+        candidate = os.path.join(fallback_fw_dir, "images", rel)
+        if os.path.isfile(candidate):
+            return candidate
+    return primary
 
 
 _ORDER = [
@@ -707,8 +723,13 @@ def _flash_stream(part: str, path: str, serial: str, timeout: int,
         raise RuntimeError(f"fastboot flash {part} failed: {text.strip()[:400]}")
 
 
-def flash_partitions(fw_dir: str, entries: list, serial: str, args: dict,
-                     progress: Progress, log: list) -> dict:
+def _planned_partitions(entries: list, args: dict) -> list:
+    """Return ``[(part, entry), ...]`` in flash order for the active args switches.
+
+    单一事实源：``preflight_required_images`` 与 ``flash_partitions`` 共用，
+    预检放行/拒绝的集合必须与真正刷写的集合逐项一致（含 ``flash_deltanv`` /
+    ``flash_bootloader`` / ``flash_modem`` / ``flash_super`` 开关）。
+    """
     flash_bl = _bool(args.get("flash_bootloader"), True)
     flash_modem = _bool(args.get("flash_modem"), True)
     flash_super = _bool(args.get("flash_super"), True)
@@ -731,11 +752,43 @@ def flash_partitions(fw_dir: str, entries: list, serial: str, args: dict,
                 continue
             todo.append((part, e))
     todo.sort(key=lambda x: _rank(x[0]))
+    return todo
+
+
+def preflight_required_images(fw_dir: str, entries: list, args: dict,
+                              progress: Progress, log: list,
+                              *, fallback_fw_dir: Optional[str] = None) -> dict:
+    """Fail before entering fastboot when any planned image is missing.
+
+    在首次硬件写（SPL / reboot bootloader）之前调用。缺失镜像时一次性列出全部
+    缺失项；``fallback_fw_dir`` 让存量已封包 fastboot profile 缺失的 deltanv 等
+    镜像回退源固件目录解析。``flash_deltanv=false`` 时被跳过的 preserve 条目不在
+    ``_planned_partitions`` 中，因此不会因缺 ``deltanv.bin`` 被拦。
+    """
+    todo = _planned_partitions(entries, args)
+    missing = []
+    for part, entry in todo:
+        path = image_for(fw_dir, entry, fallback_fw_dir)
+        if not os.path.isfile(path):
+            missing.append(f"{part}: {path}")
+    progress.stamp(stage="image-preflight", required=len(todo),
+                   missing=len(missing), fallback_fw_dir=bool(fallback_fw_dir))
+    if missing:
+        raise RuntimeError(
+            "required firmware images missing before flash: " + "; ".join(missing)
+        )
+    return {"partitions": len(todo), "missing": 0}
+
+
+def flash_partitions(fw_dir: str, entries: list, serial: str, args: dict,
+                     progress: Progress, log: list,
+                     *, fallback_fw_dir: Optional[str] = None) -> dict:
+    todo = _planned_partitions(entries, args)
 
     total = len(todo)
     t0 = time.time()
     for idx, (part, entry) in enumerate(todo, 1):
-        path = image_for(fw_dir, entry)
+        path = image_for(fw_dir, entry, fallback_fw_dir)
         if not os.path.isfile(path):
             raise RuntimeError(f"image missing: {path}")
         progress.stamp(stage="flash", partition=part, index=idx, total=total,
@@ -760,7 +813,8 @@ def wipe(serial: str, progress: Progress, log: list, args: dict) -> dict:
 
 
 def spl_decision(fw_dir: str, entries: list, serial: str, args: dict,
-                 progress: Progress, log: list) -> dict:
+                 progress: Progress, log: list,
+                 *, fallback_fw_dir: Optional[str] = None) -> dict:
     mode = str(args.get("flash_spl") or "auto").lower()
     if mode == "never":
         return {"mode": mode, "action": "skip"}
@@ -775,7 +829,7 @@ def spl_decision(fw_dir: str, entries: list, serial: str, args: dict,
         or next((e for e in entries if _SPL_PART in (e.get("partitions") or [])), None)
     if entry is None:
         return {"mode": mode, "action": "no-image", "storage": storage}
-    image = image_for(fw_dir, entry)
+    image = image_for(fw_dir, entry, fallback_fw_dir)
     if mode == "always":
         return {"mode": mode, "action": "write", "image": image, "storage": storage}
     # auto: compare boot0 head with the image, never write silently
@@ -919,6 +973,11 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         ) as fw_cache:
             fc_metrics = _firmware_cache_metrics(fw_cache, time.time() - cache_t0)
             local_fw = str(fw_cache.local_dir)
+            # 镜像完整性预检：在取主机锁 / 临界区握手 / 首次硬件写之前；
+            # 存量已封包 fastboot profile 缺 deltanv.bin 时回退源固件目录 fw_dir。
+            image_preflight = preflight_required_images(
+                local_fw, entries, args, progress, log, fallback_fw_dir=fw_dir,
+            )
             # ④ 仅在持有条目 LOCK_SH 后再取主机刷机排他锁
             lock_fd = acquire_host_lock(progress)
 
@@ -942,7 +1001,8 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
 
             if mode == "adb":
                 root_uid = ensure_root(dev, progress, log)
-                spl = spl_decision(local_fw, entries, serial, args, progress, log)
+                spl = spl_decision(local_fw, entries, serial, args, progress, log,
+                                   fallback_fw_dir=fw_dir)
             else:
                 spl = {"mode": "auto", "action": "skipped",
                        "reason": "recovery: device started in fastboot, boot0 not touched"}
@@ -971,9 +1031,11 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 "fastboot": _FASTBOOT_BIN,
                 "host_lock_fd": lock_fd,
                 "firmware_cache": fc_metrics,
+                "image_preflight": image_preflight,
                 "critical_section_request_id": cs_rid,
             }
-            metrics.update(flash_partitions(local_fw, entries, serial, args, progress, log))
+            metrics.update(flash_partitions(local_fw, entries, serial, args, progress, log,
+                                            fallback_fw_dir=fw_dir))
             if _bool(args.get("wipe"), True):
                 metrics.update(wipe(serial, progress, log, args))
 
