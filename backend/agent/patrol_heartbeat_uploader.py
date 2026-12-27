@@ -9,25 +9,24 @@ Design choices:
   the cycle and we need its ACK to read the pending ``manual_action``
   back from the server.  Returning the server response inline is much
   simpler than a polling loop.
-- **No SQLite outbox**: heartbeats are "near-real-time" — losing one
-  is fine because the next cycle's GREATEST() update on the server
-  side reconciles the counter.  An outbox would add complexity for
-  zero benefit.
+- **No SQLite outbox**: GREATEST advances the cycle index, but success
+  and failure deltas are additive. Never repeat a possibly committed POST.
 - **Best-effort retries**: a failed POST logs and returns None; the
   next cycle retries naturally.  We do **not** block the patrol loop
   on network flakiness.
-- **409 JOB_NOT_RUNNING**: backend CAS 已把 Job 推到非 RUNNING(典型 UNKNOWN);
-  返回 ``{"_job_not_running": True}`` 供 pipeline_engine 终止 patrol 循环,
-  并可选触发 ``on_job_not_running`` 回调(如 recovery/sync)。
+- **409 JOB_NOT_RUNNING**: only the same worker may retry the rejected
+  heartbeat, once, after an explicit recovery decision (#4578).
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict, Optional
 
 import requests
+
+from .patrol_recovery import HeartbeatRecovery, PatrolStop
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +59,14 @@ class PatrolHeartbeatUploader:
     ``PatrolHeartbeatOut`` schema: callers can read
     ``manual_action`` to short-circuit patrol or pre-empt sleep.
 
-    On ``409 JOB_NOT_RUNNING`` returns :data:`JOB_NOT_RUNNING_SENTINEL`
-    instead of ``None`` so the patrol loop can stop promptly.
+    On a rejected heartbeat only a verified recovery can permit another cycle.
     """
 
     def __init__(
         self,
         api_url: str,
         agent_secret: str = "",
-        on_job_not_running: Optional[Callable[[int], None]] = None,
+        on_job_not_running: Optional[HeartbeatRecovery] = None,
     ) -> None:
         self._api_url = api_url.rstrip("/")
         self._agent_secret = agent_secret
@@ -92,9 +90,8 @@ class PatrolHeartbeatUploader:
         (containing ``manual_action`` etc.), ``JOB_NOT_RUNNING_SENTINEL``
         when the job is no longer RUNNING, or None on transient failure.
 
-        Failure modes (except JOB_NOT_RUNNING) return None so the patrol loop
-        continues; the next cycle's GREATEST() update on the server reconciles
-        missed counters.
+        A 409 is a hard stop unless the original worker receives a fresh ACK
+        after a job-specific decision. Ordinary transport failures return None.
         """
         url = f"{self._api_url}/api/v1/agent/jobs/{job_id}/patrol-heartbeat"
         headers: Dict[str, str] = {}
@@ -117,13 +114,35 @@ class PatrolHeartbeatUploader:
         if manual_action_observed:
             payload["manual_action_observed"] = manual_action_observed
 
+        def post() -> requests.Response:
+            return requests.post(url, json=payload, headers=headers, timeout=_TIMEOUT_SECONDS)
+
+        attempted = False
+        accepted = None
+
+        def retry() -> bool:
+            # This is a single HTTP call, never another send/recovery. A lost ACK
+            # may already have committed the additive deltas on the server.
+            nonlocal attempted, accepted
+            if attempted:
+                return False
+            attempted = True
+            reply = post()
+            if reply.status_code != 200:
+                logger.warning("patrol_retry_rejected job=%d cycle=%d status=%d",
+                               job_id, cycle_index, reply.status_code)
+                return False
+            body = reply.json()
+            data = body.get("data") if isinstance(body, dict) and not body.get("error") else None
+            if (not isinstance(data, dict) or type(data.get("job_id")) is not int
+                    or type(data.get("patrol_cycle_count")) is not int
+                    or data.get("job_id") != job_id or data.get("patrol_cycle_count") != cycle_index):
+                return False
+            accepted = data
+            return True
+
         try:
-            resp = requests.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=_TIMEOUT_SECONDS,
-            )
+            resp = post()
         except requests.RequestException as exc:
             logger.warning(
                 "patrol_heartbeat_post_failed job=%d cycle=%d err=%s",
@@ -133,6 +152,7 @@ class PatrolHeartbeatUploader:
 
         if resp.status_code == 409:
             code = _extract_error_code(resp)
+            decision = PatrolStop.FENCED
             if code == "JOB_NOT_RUNNING":
                 logger.warning(
                     "patrol_heartbeat_job_not_running job=%d cycle=%d",
@@ -140,19 +160,23 @@ class PatrolHeartbeatUploader:
                 )
                 if self._on_job_not_running is not None:
                     try:
-                        self._on_job_not_running(job_id)
+                        result = self._on_job_not_running(job_id, fencing_token, retry)
+                        if accepted is not None and result is None:
+                            return accepted
+                        if isinstance(result, PatrolStop):
+                            decision = result
                     except Exception:
                         logger.exception(
                             "patrol_heartbeat_on_job_not_running_failed job=%d",
                             job_id,
                         )
-                return dict(JOB_NOT_RUNNING_SENTINEL)
-            # Other 409 (invalid fencing_token) — lease lost; LeaseRenewer handles.
-            logger.warning(
-                "patrol_heartbeat_lease_invalid job=%d cycle=%d status=409",
-                job_id, cycle_index,
-            )
-            return None
+            else:
+                logger.warning(
+                    "patrol_heartbeat_lease_invalid job=%d cycle=%d status=409",
+                    job_id, cycle_index,
+                )
+                return {"_lease_invalid": True, "_patrol_stop": decision}
+            return dict(JOB_NOT_RUNNING_SENTINEL, _patrol_stop=decision)
 
         if resp.status_code >= 400:
             logger.warning(

@@ -25,7 +25,8 @@ import time
 from typing import Any, Callable, Optional
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -41,10 +42,12 @@ from backend.core.nats_bus import (
 )
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import get_telemetry_admission_v2_settings
+from backend.models.delivery_v2 import V2DeliveryPackage
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType, PlanRunStatus
 from backend.models.host import Device, Host
 from backend.models.job import JobInstance
+from backend.models.log_funnel_v2 import V2JobStreamState, V2LogOccurrence
 from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 from backend.services.errors import NotFound, ServiceUnavailable
@@ -67,6 +70,124 @@ _ACTIVE_JOB_STATUSES = (
 
 def is_admission_v2_enabled() -> bool:
     return bool(get_telemetry_admission_v2_settings().stp_v2_admission_enabled)
+
+
+async def classify_plan_run_engine(
+    session: AsyncSession,
+    *,
+    plan_run_id: Optional[int] = None,
+    root_plan_run_id: Optional[int] = None,
+) -> str:
+    """统一只读引擎判据：返回 ``v1`` / ``v2`` / ``mixed``。
+
+    - 根树模式（传 ``root_plan_run_id``）：聚合根任务树内全部 PlanRun，兼容仅含
+      ``v2_delivery_package`` 的存量单测；
+    - 单 Run 模式（仅传 ``plan_run_id``）：只查该 PlanRun 自身的
+      ``run_context["execution_engine"]`` 与 ``v2_job_stream_state`` / ``v2_log_occurrence``，
+      严禁查根树级 ``v2_delivery_package`` 污染纯 V1 子 Run；
+    - 认 ``run_context["execution_engine"] == "v2"`` 或存在对应模式内的 V2 事实行，
+      兼容无永久标记的存量单测与预演数据。
+    """
+    if (plan_run_id is None) == (root_plan_run_id is None):
+        raise ValueError("exactly one of plan_run_id or root_plan_run_id is required")
+
+    tree_mode = root_plan_run_id is not None
+    if tree_mode:
+        root_id = int(root_plan_run_id)
+        runs = (
+            await session.execute(
+                select(PlanRun).where(
+                    or_(PlanRun.id == root_id, PlanRun.root_plan_run_id == root_id)
+                )
+            )
+        ).scalars().all()
+        if not runs:
+            anchor = await session.get(PlanRun, root_id)
+            if anchor is None:
+                return "v1"
+            runs = [anchor]
+            root_id = int(anchor.root_plan_run_id or anchor.id)
+    else:
+        anchor = await session.get(PlanRun, int(plan_run_id))
+        if anchor is None:
+            return "v1"
+        runs = [anchor]
+        root_id = int(anchor.root_plan_run_id or anchor.id)
+
+    run_ids = [int(run.id) for run in runs]
+    job_rows = (
+        await session.execute(
+            select(JobInstance.id, JobInstance.plan_run_id).where(
+                JobInstance.plan_run_id.in_(run_ids)
+            )
+        )
+    ).mappings().all()
+    job_ids = [int(row["id"]) for row in job_rows]
+    job_to_run = {int(row["id"]): int(row["plan_run_id"]) for row in job_rows}
+
+    v2_run_ids: set[int] = set()
+    state_conditions = [V2JobStreamState.plan_run_id.in_(run_ids)]
+    if job_ids:
+        state_conditions.append(V2JobStreamState.job_id.in_(job_ids))
+    state_rows = (
+        await session.execute(
+            select(V2JobStreamState.plan_run_id, V2JobStreamState.job_id).where(
+                or_(*state_conditions)
+            )
+        )
+    ).mappings().all()
+    for row in state_rows:
+        rid = int(row["plan_run_id"] or 0)
+        if rid in run_ids:
+            v2_run_ids.add(rid)
+        jid = int(row["job_id"] or 0)
+        if jid in job_to_run:
+            v2_run_ids.add(job_to_run[jid])
+
+    occ_runs = (
+        await session.execute(
+            select(V2LogOccurrence.plan_run_id)
+            .where(V2LogOccurrence.plan_run_id.in_(run_ids))
+            .distinct()
+        )
+    ).scalars().all()
+    v2_run_ids.update(int(x) for x in occ_runs if int(x) in run_ids)
+
+    # 根树级冻结包仅在根树模式生效；单 Run 模式严禁被根树产物污染。
+    tree_v2_artifact = False
+    if tree_mode:
+        pkg_exists = (
+            await session.execute(
+                select(V2DeliveryPackage.id)
+                .where(V2DeliveryPackage.root_plan_run_id == root_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        tree_v2_artifact = pkg_exists is not None
+
+    # 兼容存量无 execution_engine 键但已有 V2 事实行的数据：
+    # 明确标记 v1 与 V2 证据并存才判 mixed；无任何标记的静默 Run 不稀释整棵 V2 树。
+    has_v2 = tree_v2_artifact
+    has_explicit_v1 = False
+    mixed = False
+    for run in runs:
+        rid = int(run.id)
+        ctx = run.run_context if isinstance(run.run_context, dict) else {}
+        marker = str(ctx.get("execution_engine") or "").strip().lower()
+        run_has_v2_artifact = rid in v2_run_ids
+        if marker == "v1" and (run_has_v2_artifact or tree_v2_artifact):
+            mixed = True
+            continue
+        if marker == "v2" or run_has_v2_artifact:
+            has_v2 = True
+        elif marker == "v1":
+            has_explicit_v1 = True
+        # marker 为空且无 V2 行的存量 Run 不计入显式 V1，避免 legacy 稀疏树误判 mixed
+    if mixed or (has_v2 and has_explicit_v1):
+        return "mixed"
+    if has_v2:
+        return "v2"
+    return "v1"
 
 
 def _require_nats_bus(bus: Optional[NatsBus]) -> NatsBus:
@@ -903,6 +1024,23 @@ async def _commit_admission_tx_async(
                 )
                 session.add(lease)
                 dev.status = "BUSY"
+                # I2：同事务幂等预种 V2 作业流状态行（execution_epoch=1, lease_fencing_token=lease_generation）
+                await session.execute(
+                    pg_insert(V2JobStreamState)
+                    .values(
+                        job_id=int(job.id),
+                        plan_run_id=int(pr.id),
+                        root_plan_run_id=int(pr.root_plan_run_id or pr.id),
+                        host_id=str(dev.host_id or ""),
+                        device_serial=str(dev.serial or ""),
+                        platform=str(dev.platform or ""),
+                        execution_epoch=1,
+                        lease_fencing_token=int(dev.lease_generation),
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_nothing(constraint="uq_v2_job_stream_state_job_id")
+                )
                 per_host_counts[dev.host_id] = per_host_counts.get(dev.host_id, 0) + 1
                 dispatches.append(
                     {
@@ -937,6 +1075,7 @@ async def _commit_admission_tx_async(
             dispatch_state["status"] = "publishing"
             dispatch_state["last_error"] = None
             run_ctx["dispatch_state"] = dispatch_state
+            run_ctx["execution_engine"] = "v2"
             run_ctx["v2_dispatch_outbox"] = dispatches
             pr.run_context = run_ctx
             flag_modified(pr, "run_context")

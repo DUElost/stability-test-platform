@@ -96,6 +96,7 @@ SCRIPT_TAG_REGISTRY: dict[str, ScriptTagSpec] = {
     "flash_preflight_unisoc": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
     "flash_firmware_unisoc": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
     "flash_firmware_unisoc_bsl": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
+    "flash_firmware_unisoc_bsl_vbus": ScriptTagSpec(role="ops", specialties=("flash",), platforms=("unisoc",)),
     "aee_signal_trigger": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("mtk",)),
     "unisoc_probe": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),
     "unisoc_signal_trigger": ScriptTagSpec(role="ops", specialties=("ops",), platforms=("unisoc",)),

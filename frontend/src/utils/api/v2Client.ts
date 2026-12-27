@@ -26,6 +26,35 @@ export type V2InfraHealthOut = V2SchemaComponents['V2InfraHealthOut'];
 export type V2HostPresenceOut = V2SchemaComponents['HostPresenceOut'];
 export type V2AdmissionEvaluateOut = V2SchemaComponents['AdmissionEvaluateOut'];
 
+// delivery_v2（A 段冻结预览 + B 段受控导出，ADR-0077）
+export type V2DeliveryProjectionOut = V2SchemaComponents['DeliveryV2ProjectionOut'];
+export type V2DeliveryFreezePackageIn = V2SchemaComponents['DeliveryV2FreezePackageIn'];
+export type V2DeliveryPackageOut = V2SchemaComponents['DeliveryV2PackageOut'];
+export type V2DeliveryPackageListItemOut =
+  V2SchemaComponents['DeliveryV2PackageListItemOut'];
+export type V2DeliveryExportRequestIn = V2SchemaComponents['DeliveryV2ExportRequestIn'];
+export type V2DeliveryExportOut = V2SchemaComponents['DeliveryV2ExportOut'];
+export type V2DeliveryExportCancelIn = V2SchemaComponents['DeliveryV2ExportCancelIn'];
+export type V2ListFreezePackagesQuery = NonNullable<
+  paths['/api/v2/delivery/freeze-packages']['get']['parameters']['query']
+>;
+export type V2ListDeliveryExportsQuery = NonNullable<
+  paths['/api/v2/delivery/freeze-packages/{package_id}/exports']['get']['parameters']['query']
+>;
+
+// monitoring_v2（U1 高频监控与健康读面）
+export type V2SystemHealthOut = V2SchemaComponents['V2SystemHealthOut'];
+export type V2FleetLiveTelemetryOut = V2SchemaComponents['FleetLiveTelemetryOut'];
+export type V2FleetLiveTelemetryQuery = NonNullable<
+  paths['/api/v2/fleet/live-telemetry']['get']['parameters']['query']
+>;
+export type V2PlanRunLiveStateOut = V2SchemaComponents['PlanRunLiveStateOut'];
+export type V2PlanRunLogMonitorOut = V2SchemaComponents['PlanRunLogMonitorOut'];
+
+// U2 分级 force 中止
+export type V2AbortRequest = V2SchemaComponents['V2AbortRequest'];
+export type V2AbortPlanRunOut = V2SchemaComponents['V2AbortPlanRunOut'];
+
 function v2Request<T>(config: AxiosRequestConfig): Promise<T> {
   return unwrapApiResponse<T>(
     apiClient.request({
@@ -105,6 +134,162 @@ export const v2Api = {
           opts?.publishSyncCommands !== undefined
             ? { ...(config?.params ?? {}), publish_sync_commands: opts.publishSyncCommands }
             : config?.params,
+      }),
+  },
+
+  delivery: {
+    projection: (
+      planRunId: number,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryProjectionOut> =>
+      v2Request<V2DeliveryProjectionOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/delivery/plan-runs/${planRunId}/projection`,
+      }),
+
+    listFreezePackages: (
+      query?: V2ListFreezePackagesQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryPackageListItemOut[]> =>
+      v2Request<V2DeliveryPackageListItemOut[]>({
+        ...config,
+        method: 'GET',
+        url: '/api/v2/delivery/freeze-packages',
+        params: query,
+      }),
+
+    createFreezePackage: (
+      body: V2DeliveryFreezePackageIn,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryPackageOut> =>
+      v2Request<V2DeliveryPackageOut>({
+        ...config,
+        method: 'POST',
+        url: '/api/v2/delivery/freeze-packages',
+        data: body,
+      }),
+
+    getFreezePackage: (
+      packageId: string,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryPackageOut> =>
+      v2Request<V2DeliveryPackageOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/delivery/freeze-packages/${encodeURIComponent(packageId)}`,
+      }),
+
+    /** 冻结产物下载地址（白名单 artifact_kind + 可选 slice_key，供 <a href> 直链下载）。 */
+    freezePackageFileUrl: (
+      packageId: string,
+      artifactKind: string,
+      opts?: { slice_key?: string | null },
+    ): string => {
+      const base = `/api/v2/delivery/freeze-packages/${encodeURIComponent(packageId)}/files/${encodeURIComponent(artifactKind)}`;
+      return opts?.slice_key
+        ? `${base}?slice_key=${encodeURIComponent(opts.slice_key)}`
+        : base;
+    },
+
+    listExports: (
+      packageId: string,
+      opts?: V2ListDeliveryExportsQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryExportOut[]> =>
+      v2Request<V2DeliveryExportOut[]>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/delivery/freeze-packages/${encodeURIComponent(packageId)}/exports`,
+        params: opts,
+      }),
+
+    requestExport: (
+      packageId: string,
+      body: V2DeliveryExportRequestIn,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryExportOut> =>
+      v2Request<V2DeliveryExportOut>({
+        ...config,
+        method: 'POST',
+        url: `/api/v2/delivery/freeze-packages/${encodeURIComponent(packageId)}/exports`,
+        data: body,
+      }),
+
+    getExport: (
+      exportId: string,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryExportOut> =>
+      v2Request<V2DeliveryExportOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/delivery/exports/${encodeURIComponent(exportId)}`,
+      }),
+
+    cancelExport: (
+      exportId: string,
+      body?: V2DeliveryExportCancelIn,
+      config?: AxiosRequestConfig,
+    ): Promise<V2DeliveryExportOut> =>
+      v2Request<V2DeliveryExportOut>({
+        ...config,
+        method: 'POST',
+        url: `/api/v2/delivery/exports/${encodeURIComponent(exportId)}/cancel`,
+        data: body ?? {},
+      }),
+  },
+
+  monitoring: {
+    systemHealth: (config?: AxiosRequestConfig): Promise<V2SystemHealthOut> =>
+      v2Request<V2SystemHealthOut>({
+        ...config,
+        method: 'GET',
+        url: '/api/v2/system/health',
+      }),
+
+    fleetLiveTelemetry: (
+      query: V2FleetLiveTelemetryQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2FleetLiveTelemetryOut> =>
+      v2Request<V2FleetLiveTelemetryOut>({
+        ...config,
+        method: 'GET',
+        url: '/api/v2/fleet/live-telemetry',
+        params: query,
+      }),
+
+    planRunLiveState: (
+      planRunId: number,
+      config?: AxiosRequestConfig,
+    ): Promise<V2PlanRunLiveStateOut> =>
+      v2Request<V2PlanRunLiveStateOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/plan-runs/${planRunId}/live-state`,
+      }),
+
+    planRunLogMonitor: (
+      planRunId: number,
+      config?: AxiosRequestConfig,
+    ): Promise<V2PlanRunLogMonitorOut> =>
+      v2Request<V2PlanRunLogMonitorOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/plan-runs/${planRunId}/log-monitor`,
+      }),
+  },
+
+  planRuns: {
+    abort: (
+      planRunId: number,
+      body: Partial<V2AbortRequest> = {},
+      config?: AxiosRequestConfig,
+    ): Promise<V2AbortPlanRunOut> =>
+      v2Request<V2AbortPlanRunOut>({
+        ...config,
+        method: 'POST',
+        url: `/api/v2/plan-runs/${planRunId}/abort`,
+        data: body,
       }),
   },
 } as const;
