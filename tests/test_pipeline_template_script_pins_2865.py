@@ -126,6 +126,14 @@ EXCEPTIONS: dict[str, tuple[str, str]] = {
         "#4387 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl@1.0.12 后，"
         "将 flash_unisoc_bsl.json 模板 pin 追平至 1.0.12 并移除此例外",
     ),
+    # 12-23 #4611 T1-2（#4597）新增 flash_firmware_unisoc@1.0.10（封包缺 deltanv
+    # 回退源目录 + 刷前镜像预检），1.0.9 退役且严禁发布；模板 pin 回退到已激活的 1.0.8，
+    # 待 1.0.10 `--publish` + `scan` 激活后追平。
+    "script:flash_firmware_unisoc": (
+        "1.0.8",
+        "#4597 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc@1.0.10 后，"
+        "将 flash_unisoc.json 模板 pin 追平至 1.0.10 并移除此例外",
+    ),
     "script:flash_firmware_unisoc_bsl_vbus": (
         "1.0.2",
         "#4660 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl_vbus@1.0.3 后，"

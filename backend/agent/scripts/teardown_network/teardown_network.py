@@ -14,10 +14,16 @@ Supports:
     pre-setup snapshot and reads back confirmation.
 
 Agent 代码前置依赖与发布顺序（#4212 2.6）：
-- ``teardown_network@1.0.2`` 依赖 PR 1 在 ``usb_net_manager.teardown_usbnet_session`` 新增的关键字参数
+- ``teardown_network@1.0.3`` 依赖 PR 1 在 ``usb_net_manager.teardown_usbnet_session`` 新增的关键字参数
   （``prior_root_uid``、``root_elevated_by_session``、``script_name``、``script_version``）；
-- 必须先将目标主机 Agent 代码热更新至包含 PR 1 的版本，再发布并激活 ``teardown_network@1.0.2``，
+- 必须先将目标主机 Agent 代码热更新至包含 PR 1 的版本，再发布并激活 ``teardown_network@1.0.3``，
   不得在旧版 Agent 主机上提前下发/启用该版本（否则将触发 ``TypeError``）。
+
+多会话 disarm（#4604）：
+- 无 ``STP_NETWORK_SESSION`` 且本机账本同 serial 存在多条会话（如旧 ``RELEASING`` 100 +
+  较新 ``ACTIVE`` 101）时，优先选择最新 ``ACTIVE`` 会话作为 primary，先把同 serial 全部会话
+  落账 ``RELEASING`` + ``auto_heal_enabled=False``，再完成全部 detach 与条件 ``adb unroot``，
+  防止心跳自愈协程复活 RNDIS。
 """
 
 from __future__ import annotations
@@ -74,7 +80,7 @@ except ImportError:
         )
 
 _SCRIPT_NAME = "teardown_network"
-_SCRIPT_VERSION = "1.0.2"
+_SCRIPT_VERSION = "1.0.3"
 
 
 def _load_wifi_snapshot() -> Optional[dict[str, Any]]:
@@ -301,14 +307,104 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
                 row.get("root_elevated_by_session"),
             )
 
-        primary = targets[0] if targets else {
-            "session_id": None,
-            "generation": None,
-            "usb_devpath": None,
-            "prior_wifi_on": None,
-            "prior_root_uid": None,
-            "root_elevated_by_session": None,
-        }
+        row_status: dict[int, str] = {}
+        for row in tracked_rows:
+            try:
+                row_status[int(row.get("session_id"))] = str(row.get("status") or "")
+            except (TypeError, ValueError):
+                continue
+
+        def _target_sid(entry: dict[str, Any]) -> int:
+            val = entry.get("session_id")
+            try:
+                return int(val) if val is not None else -1
+            except (TypeError, ValueError):
+                return -1
+
+        active_indices = [
+            idx for idx, entry in enumerate(targets)
+            if entry.get("session_id") is not None
+            and row_status.get(_target_sid(entry)) == "ACTIVE"
+        ]
+        provisioning_indices = [
+            idx for idx, entry in enumerate(targets)
+            if entry.get("session_id") is not None
+            and row_status.get(_target_sid(entry)) == "PROVISIONING"
+        ]
+        if active_indices:
+            primary_idx = max(active_indices, key=lambda idx: _target_sid(targets[idx]))
+        elif provisioning_indices:
+            primary_idx = max(provisioning_indices, key=lambda idx: _target_sid(targets[idx]))
+        else:
+            explicit_sid = _norm_int(sess.get("session_id"))
+            if explicit_sid is not None:
+                primary_idx = next(
+                    (
+                        idx for idx, entry in enumerate(targets)
+                        if entry.get("session_id") == explicit_sid
+                    ),
+                    0,
+                )
+            else:
+                tracked_indices = [
+                    idx for idx, entry in enumerate(targets)
+                    if entry.get("session_id") is not None
+                    and _target_sid(entry) in row_status
+                ]
+                primary_idx = (
+                    max(tracked_indices, key=lambda idx: _target_sid(targets[idx]))
+                    if tracked_indices else 0
+                )
+
+        if targets:
+            primary = dict(targets[primary_idx])
+            # Merge first-recovery snapshots across sibling sessions (#4604): an old
+            # RELEASING row may own prior_wifi_on / root elevation while the newest
+            # ACTIVE row drives teardown, and unroot must still run once all clear.
+            def _first_non_empty(field: str) -> Any:
+                for entry in targets:
+                    val = entry.get(field)
+                    if val not in (None, ""):
+                        return val
+                return None
+
+            if primary.get("usb_devpath") is None:
+                primary["usb_devpath"] = _first_non_empty("usb_devpath")
+            if primary.get("prior_wifi_on") is None:
+                primary["prior_wifi_on"] = _first_non_empty("prior_wifi_on")
+            if primary.get("prior_root_uid") in (None, "", "0"):
+                elevated_prior = next(
+                    (
+                        entry.get("prior_root_uid")
+                        for entry in targets
+                        if entry.get("root_elevated_by_session") is True
+                        and entry.get("prior_root_uid") not in (None, "", "0")
+                    ),
+                    None,
+                )
+                if elevated_prior is not None:
+                    primary["prior_root_uid"] = elevated_prior
+                elif primary.get("prior_root_uid") is None:
+                    primary["prior_root_uid"] = _first_non_empty("prior_root_uid")
+            if primary.get("root_elevated_by_session") is not True:
+                primary["root_elevated_by_session"] = any(
+                    entry.get("root_elevated_by_session") is True for entry in targets
+                )
+        else:
+            primary = {
+                "session_id": None,
+                "generation": None,
+                "usb_devpath": None,
+                "prior_wifi_on": None,
+                "prior_root_uid": None,
+                "root_elevated_by_session": None,
+            }
+
+        # Revoke auto-heal & mark EVERY ledger session on this serial RELEASING before
+        # touching hardware (ADR-0066 D5.2, #4604): unroot's "other active" guard must no
+        # longer skip, and heartbeat self-heal must not resurrect RNDIS mid-teardown.
+        ledger.mark_releasing(serial=serial)
+
         verdict = teardown_usbnet_session(
             adb_path=adb,
             serial=serial,
@@ -322,22 +418,64 @@ def _run_disarm(serial: str, args: dict[str, Any], sess: dict[str, Any]) -> None
             script_name=_SCRIPT_NAME,
             script_version=_SCRIPT_VERSION,
         )
-        # Detach any extra tracked sessions for this serial
+        # Detach & record every other target session for this serial (#4604)
         extra_ok = True
-        for extra in targets[1:]:
-            if extra["session_id"] is not None and extra["generation"] is not None:
-                with device_usbnet_lock(serial, ledger_path=ledger.path):
-                    det = run_priv_usbnet(
-                        [
-                            "usbnet-detach",
-                            "--session-id", str(extra["session_id"]),
-                            "--generation", str(extra["generation"]),
-                        ]
-                    )
-                if not det["ok"] and "STP_USBNET_DISABLED" not in (det.get("stderr") or ""):
-                    extra_ok = False
+        primary_sid = primary.get("session_id")
+        for idx, extra in enumerate(targets):
+            if idx == primary_idx:
+                continue
+            if extra["session_id"] is None or extra["generation"] is None:
+                continue
+            with device_usbnet_lock(serial, ledger_path=ledger.path):
+                det = run_priv_usbnet(
+                    [
+                        "usbnet-detach",
+                        "--session-id", str(extra["session_id"]),
+                        "--generation", str(extra["generation"]),
+                    ]
+                )
+            det_ok = bool(det["ok"] or "STP_USBNET_DISABLED" in (det.get("stderr") or ""))
+            if not det_ok:
+                extra_ok = False
+            extra_clear = bool(
+                det_ok
+                and verdict.get("success")
+                and verdict.get("device_usb_state") == "adb"
+                and bool(verdict.get("host_bridge_detached"))
+            )
+            extra_session_evidence: dict[str, Any] = {
+                "mode": "disarm",
+                "readback": "clear" if extra_clear else "footprint",
+                "kind": "ok" if extra_clear else "footprint",
+                "success": extra_clear,
+                "device_usb_state": verdict.get("device_usb_state"),
+                "host_bridge_detached": bool(det_ok and verdict.get("host_bridge_detached")),
+                "wifi_restore_attempted": bool(verdict.get("wifi_restore_attempted", False)),
+                "wifi_restore_ok": bool(verdict.get("wifi_restore_ok", True)),
+                "root_restore_attempted": bool(verdict.get("root_restore_attempted", False)),
+                "root_restore_ok": bool(verdict.get("root_restore_ok", True)),
+                "script_name": _SCRIPT_NAME,
+                "script_version": _SCRIPT_VERSION,
+                "primary_session_id": primary_sid,
+                "extra_session_detach": True,
+            }
+            ledger.update_entry(
+                int(extra["session_id"]),
+                auto_heal_enabled=False,
+                status="RELEASING",
+                local_teardown_confirmed=extra_clear,
+                local_teardown_evidence=extra_session_evidence if extra_clear else None,
+            )
 
         overall_ok = bool(verdict["success"] and extra_ok)
+        if not overall_ok and primary_sid is not None:
+            # Never leave the primary row locally confirmed when any sibling session
+            # (or the primary itself) is not fully clear.
+            ledger.update_entry(
+                int(primary_sid),
+                local_teardown_confirmed=False,
+                local_teardown_evidence=None,
+            )
         wifi_restore_ok = bool(verdict.get("wifi_restore_ok", True))
         extra_evidence: dict[str, Any] = {
             "wifi_restore_attempted": bool(verdict.get("wifi_restore_attempted", False)),

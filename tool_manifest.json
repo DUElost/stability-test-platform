@@ -264,6 +264,14 @@
           "retired": false,
           "script": "MonkeyTest.py",
           "version": "20260317"
+        },
+        {
+          "artifact": "packages/aimonkey/20261225.tar.gz",
+          "package_sha256": "011a00114d4c723b31c877b3aec303d00e57adae38f1fbbb90b6f23608c9e327",
+          "python": null,
+          "retired": false,
+          "script": "MonkeyTest.py",
+          "version": "20261225"
         }
       ]
     },
@@ -882,9 +890,17 @@
           "artifact": "packages/flash_firmware_unisoc/1.0.9.tar.gz",
           "package_sha256": "d2b5b59ed675fcad5970db99d8ea1ebaeca989e5c6886573f16cec0694649bb5",
           "python": null,
-          "retired": false,
+          "retired": true,
           "script": "flash_firmware_unisoc.py",
           "version": "1.0.9"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc/1.0.10.tar.gz",
+          "package_sha256": "8265fe715727b53079e04c77ec32dfc5102af6dc023851aaa49d1098800d7931",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc.py",
+          "version": "1.0.10"
         }
       ]
     },
@@ -1720,6 +1736,14 @@
           "retired": false,
           "script": "monkey_resource_push.py",
           "version": "1.1.2"
+        },
+        {
+          "artifact": "packages/monkey_resource_push/1.1.3.tar.gz",
+          "package_sha256": "1c231c9df3883d7b37f6c13182184a79d25c1771177b20406ae6beb250783a46",
+          "python": null,
+          "retired": false,
+          "script": "monkey_resource_push.py",
+          "version": "1.1.3"
         }
       ]
     },
@@ -1991,6 +2015,14 @@
           "retired": false,
           "script": "monkey_test.py",
           "version": "1.2.4"
+        },
+        {
+          "artifact": "packages/monkey_test/1.2.5.tar.gz",
+          "package_sha256": "354b7ead7dde464f9f77d06f89dafc347310d9ff035af150d73442e08a051edd",
+          "python": null,
+          "retired": false,
+          "script": "monkey_test.py",
+          "version": "1.2.5"
         }
       ]
     },
@@ -3169,9 +3201,17 @@
           "artifact": "packages/teardown_network/1.0.2.tar.gz",
           "package_sha256": "d18bd93004ded384baaf434b5cc0d7906aefd3bb1d396b03cafe8e5ac84377fd",
           "python": null,
-          "retired": false,
+          "retired": true,
           "script": "teardown_network.py",
           "version": "1.0.2"
+        },
+        {
+          "artifact": "packages/teardown_network/1.0.3.tar.gz",
+          "package_sha256": "6e1d735f2eb3863bae13aa88f99f59fe91ccfe2a09e633ae59042bcff22969a5",
+          "python": null,
+          "retired": false,
+          "script": "teardown_network.py",
+          "version": "1.0.3"
         }
       ]
     },
