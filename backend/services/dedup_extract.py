@@ -7,8 +7,9 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
+import xlrd
 
 from backend.agent.contracts.aee_event_dirs import event_dir_basename_from_path
 from backend.core.dedup_platform import scan_artifact_uri_platform
@@ -551,6 +552,31 @@ def _scan_artifact_partition_key(row: PlanRunArtifact) -> tuple[str, str]:
     return host_key, platform
 
 
+def _scan_artifact_round_key(row: PlanRunArtifact) -> str:
+    """轮次隔离键；``scan_round_id IS NULL`` 存量行自成一桶（#4601-3）。"""
+    return str(row.scan_round_id or "").strip()
+
+
+def _xls_is_readable(path: Path) -> bool:
+    """``path`` 可被 xlrd 打开且首表头可读（#4601-3 防损坏去重表屏蔽原始表）。"""
+    try:
+        book = xlrd.open_workbook(str(path), on_demand=True)
+    except Exception:
+        return False
+    try:
+        if book.nsheets < 1:
+            return False
+        sheet = book.sheet_by_index(0)
+        if sheet.nrows < 1:
+            return False
+        sheet.row_values(0)
+        return True
+    except Exception:
+        return False
+    finally:
+        book.release_resources()
+
+
 def _select_upload_scan_artifacts(
     scan_rows: list[PlanRunArtifact],
 ) -> list[PlanRunArtifact]:
@@ -561,18 +587,24 @@ def _select_upload_scan_artifacts(
     ``artifact_type='scan_result_xls'``. Unioning raw ``*_org.xls`` cancels
     out per-host deduplication and can inflate ``UPLOAD_PENDING`` by ~80x.
 
-    For each ``(host, platform)`` partition:
-    - If one or more usable (existing, non-empty) ``*_dedup_org_*.xls`` files
-      exist, consume only those deduplicated artifacts (plus any non-raw
+    For each ``(host, platform, scan_round_id)`` partition (#4601-3):
+    - If one or more usable (existing, non-empty, readable) ``*_dedup_org_*.xls``
+      files exist, consume only those deduplicated artifacts (plus any non-raw
       artifacts) and exclude raw ``*_org.xls`` for that partition.
-    - Otherwise (e.g. UNISOC ``Scan-Result-GT`` or legacy hosts that only emit
-      ``*_org.xls``), fall back to the partition's existing rows unchanged.
+    - Otherwise (e.g. UNISOC ``Scan-Result-GT``, legacy hosts that only emit
+      ``*_org.xls``, or corrupt/truncated dedup tables), fall back to the
+      partition's existing rows unchanged.
+
+    ``scan_round_id`` keeps rounds isolated so a prior round's dedup table cannot
+    mask a later round's raw table; legacy rows with ``scan_round_id IS NULL``
+    form their own round bucket (never raise, never dropped).
     """
-    grouped: dict[tuple[str, str], list[PlanRunArtifact]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str], list[PlanRunArtifact]] = defaultdict(list)
     for row in scan_rows:
         if not row.storage_uri:
             continue
-        grouped[_scan_artifact_partition_key(row)].append(row)
+        host_key, platform = _scan_artifact_partition_key(row)
+        grouped[(host_key, platform, _scan_artifact_round_key(row))].append(row)
 
     selected: list[PlanRunArtifact] = []
     skipped_raw = 0
@@ -583,8 +615,14 @@ def _select_upload_scan_artifacts(
                 continue
             path = Path(row.storage_uri)
             try:
-                if path.is_file() and path.stat().st_size > 0:
+                if not (path.is_file() and path.stat().st_size > 0):
+                    continue
+                if _xls_is_readable(path):
                     usable_dedup.append(row)
+                else:
+                    logger.warning(
+                        "dedup_upload_dedup_org_unreadable path=%s", path,
+                    )
             except OSError:
                 continue
         if usable_dedup:
@@ -629,9 +667,27 @@ def collect_upload_event_dir_names(
         {str(h).strip() for h in (target_host_ids or ()) if str(h).strip()}
     )
     if normalized_hosts:
-        stmt = stmt.where(PlanRunArtifact.host_id.in_(normalized_hosts))
+        stmt = stmt.where(
+            or_(
+                PlanRunArtifact.host_id.in_(normalized_hosts),
+                PlanRunArtifact.host_id.is_(None),
+                PlanRunArtifact.host_id == "",
+            )
+        )
 
     scan_rows = list(db.execute(stmt).scalars().all())
+    if normalized_hosts:
+        allowed = set(normalized_hosts)
+        # #4601-3：host_id IS NULL（或空串）的历史行按文件名推导主机键参与定向过滤，
+        # 与 _scan_artifact_partition_key 同一口径。
+        scan_rows = [
+            row for row in scan_rows
+            if (row.host_id or "").strip() in allowed
+            or (
+                not (row.host_id or "").strip()
+                and _scan_artifact_partition_key(row)[0] in allowed
+            )
+        ]
     for row in _select_upload_scan_artifacts(scan_rows):
         if not row.storage_uri:
             continue
