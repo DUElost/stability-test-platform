@@ -2,7 +2,10 @@ name: Enable auto-merge
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize, closed]
+    types: [opened, reopened, ready_for_review, synchronize, closed, labeled, unlabeled, edited]
+  # #4622：复核评论（通过 / 翻红 / 编辑 / 删除）秒级重算队列，不等待小时 cron
+  issue_comment:
+    types: [created, edited, deleted]
   # 队首合入后要给下一 PR 挂 auto-merge，但那一刻没有可用事件，只能靠 cron：
   # - pull_request closed：auto-merge 合入被级联限制抑制；
   # - workflow_run：main 上唯一的 workflow 是 CodeQL 默认 setup，其 run 不参与
@@ -24,7 +27,28 @@ permissions: {}
 
 jobs:
   reconcile-queue:
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    if: >-
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          github.event.pull_request.draft == false ||
+          github.event.action == 'closed'
+        )
+      ) ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        github.event.comment.user.login != 'github-actions[bot]' &&
+        (
+          github.event.action == 'deleted' ||
+          github.event.action == 'edited' ||
+          contains(format('{0}', github.event.comment.body), '结论') ||
+          contains(format('{0}', github.event.comment.body), 'stp-review-pass')
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -35,11 +59,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # pull_request：默认 merge commit（含本 PR 脚本；首合入 bootstrap 勿 pin main）。
-          # schedule：脚本以 main 为准。
-          ref: ${{ github.event_name == 'schedule' && 'main' || github.sha }}
+          # #4622：全事件统一固定 main，防止修改队列/闸门脚本的未审 PR 用自身未审代码自审自己
+          ref: main
           sparse-checkout: |
             scripts/ci/pr-automerge-queue.sh
+            scripts/ci/pr_review_gate.py
             scripts/ci/approve-pending-workflow-runs.sh
           sparse-checkout-cone-mode: false
       - name: Reconcile queue and update head if behind
