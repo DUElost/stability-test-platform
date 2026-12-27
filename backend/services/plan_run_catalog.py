@@ -87,6 +87,8 @@ def _project_run_context(pr: PlanRun) -> Optional[dict]:
     if not isinstance(pr.run_context, dict):
         return pr.run_context
     context = deepcopy(pr.run_context)
+    # H1 纵深防御（#4683）：永不向外部读面透出 V2 内部派发缓冲。
+    context.pop("v2_dispatch_outbox", None)
     state = context.get("dispatch_state")
     if not isinstance(state, dict):
         return context

@@ -28,6 +28,21 @@ from backend.agent.contracts.specialty_registry import (
 )
 from backend.models.script import Script as ScriptModel
 
+# V2 无前端触发系统锚点 Plan 标识（#4683 H3）：置于纯叶子模块，供 plans / schedules /
+# ai_assistant / trigger_v2 共享，不引入任何服务间环依赖（保 .importlinter C1–C5）。
+V2_TRIGGER_ANCHOR_CREATED_BY = "system:v2_trigger_anchor"
+
+
+def is_v2_trigger_anchor_plan(plan: Any) -> bool:
+    """判断给定 Plan 对象或映射是否为系统 V2 触发锚点 Plan（#4683 H3）。"""
+    if plan is None:
+        return False
+    if isinstance(plan, Mapping):
+        created_by = plan.get("created_by")
+    else:
+        created_by = getattr(plan, "created_by", None)
+    return created_by == V2_TRIGGER_ANCHOR_CREATED_BY
+
 
 def _step_attr(step: Any, name: str, default: Any = None) -> Any:
     if isinstance(step, Mapping):
