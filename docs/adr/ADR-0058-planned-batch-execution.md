@@ -1,6 +1,6 @@
 # ADR-0058: 规划—实施—复核分离的批次交付流程（既有模型与 Owner 批准的 Appetite 内，由规划者裁定修法）
-- 状态：**Accepted** v1.8（v1.8：新增 D13 双轨规划、Gate-0 入口复用与减法首审、垂直切片与前置探针、L4 真实用户入口验收及复核/授权留痕收口，合并 #3950–#3953，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.7：D12 经 B7 试行后转为常态，并增补判据前检与停止条件分级，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.6：D12 方案粒度与实施自由，只在 B7 试行；v1.0：2026-09-28 Owner 接受 D1–D10；v1.2：规划者设计权；v1.3：M2 云端实施，2026-09-29 Owner 裁决见 [#3516 评论](https://github.com/DUElost/stability-test-platform/issues/3516#issuecomment-5893263824)，本轮正式落地；v1.4：D11 有界验收与复核收敛，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.5：运行记录——验证期以 B5 闭合结束，B6 起为常态运行，决策无改动，见 §5 第 4 条）
-- 版本记录：v0.1 2026-09-28 起草 / v0.2 2026-09-28 修订 / v0.3 2026-09-28 收紧（#3489 合入）/ v1.0 2026-09-28 Accepted（#3490）/ v1.1 2026-09-29 落地记录勘误 / v1.2 2026-09-29 D2 设计权增补（见 §8） / v1.3 2026-09-30 M2 与对称前检 / v1.4 2026-10-10 D11 有界验收与复核收敛 / v1.5 2026-10-15 运行记录（验证期结束，B6 起常态运行） / v1.6 2026-10-26 D12 方案粒度与实施自由（B7 试行） / v1.7 2026-10-29 D12 转常态，增补判据前检与停止条件分级 / v1.8 2026-12-02 D13 双轨规划、Gate-0 入口首审、L4 真实入口验收与复核/授权留痕收口
+- 状态：**Accepted** v1.9（v1.9：D6 实证复发收口——按 §6 复议条件与 Owner 2026-12-24 裁决，在 FIFO 队列引入极窄双轴机械复核闸门，代码已随 PR #4648 合入，见 §8；v1.8：新增 D13 双轨规划、Gate-0 入口复用与减法首审、垂直切片与前置探针、L4 真实用户入口验收及复核/授权留痕收口，合并 #3950–#3953，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.7：D12 经 B7 试行后转为常态，并增补判据前检与停止条件分级，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.6：D12 方案粒度与实施自由，只在 B7 试行；v1.0：2026-09-28 Owner 接受 D1–D10；v1.2：规划者设计权；v1.3：M2 云端实施，2026-09-29 Owner 裁决见 [#3516 评论](https://github.com/DUElost/stability-test-platform/issues/3516#issuecomment-5893263824)，本轮正式落地；v1.4：D11 有界验收与复核收敛，随含本次修订的 PR 由 Owner 合入生效，见 §8；v1.5：运行记录——验证期以 B5 闭合结束，B6 起为常态运行，决策无改动，见 §5 第 4 条）
+- 版本记录：v0.1 2026-09-28 起草 / v0.2 2026-09-28 修订 / v0.3 2026-09-28 收紧（#3489 合入）/ v1.0 2026-09-28 Accepted（#3490）/ v1.1 2026-09-29 落地记录勘误 / v1.2 2026-09-29 D2 设计权增补（见 §8） / v1.3 2026-09-30 M2 与对称前检 / v1.4 2026-10-10 D11 有界验收与复核收敛 / v1.5 2026-10-15 运行记录（验证期结束，B6 起常态运行） / v1.6 2026-10-26 D12 方案粒度与实施自由（B7 试行） / v1.7 2026-10-29 D12 转常态，增补判据前检与停止条件分级 / v1.8 2026-12-02 D13 双轨规划、Gate-0 入口首审、L4 真实入口验收与复核/授权留痕收口 / v1.9 2026-12-25 D6 增补 FIFO 极窄双轴机械复核闸门（#4622 / PR #4648）
 - 优先级：P1
 - 目标里程碑：M7
 - 日期：2026-09-28
@@ -65,7 +65,7 @@ Registry（`tools/dev/ai_work.py`）只存在于宿主机本地，云端工作�
 ## 2. 决策
 
 以下 D1–D10 中，D1–D9 的做法已在 B1 实际执行过一遍（v0.2 按评审收窄了边界），D10 是执行层的配套收窄。
-**不新增 Registry 字段、不新增门禁、不改 FIFO 队列逻辑。**
+**任何人不得借本流程新增 Registry 字段或 required checks。除 D6 v1.9（#4622 / PR #4648）裁决落地的极窄双轴 FIFO 机械复核闸门外，任何人不得修改 FIFO 队列逻辑。**
 D11 是 v1.4 增补（2026-10-10），来源是批次 B4 G2 单元的复核循环（[#3649](https://github.com/DUElost/stability-test-platform/issues/3649)）。
 
 ### D1 承诺形态：Epic、批次、单点需求；开放 issue 不自动构成开发承诺
@@ -144,13 +144,14 @@ B1 §2「脚本族 helper 副本模型 A/B/C」即此类。
 
 ### D6 治理预算
 
-- 本流程**不新增** Registry 字段、门禁或自动化：方案是 issue 正文，职责靠文档、提示词与 draft 状态约束。
+- 任何人不得借本流程新增 Registry 字段或 required checks 门禁。方案以 issue 正文承载，职责靠文档、提示词与 draft 状态约束；唯一机械例外为下方 D6 v1.9（#4622 / PR #4648）极窄双轴 FIFO 机械复核闸门。
 - 实施者的模型档位记录在批次方案的分组表（「实施档位」列）与 PR 正文，**不写进 Registry `harness` 字段**——
   该字段按执行契约 §1.2 只记录承接的 Harness。模型档位是批次规划的证据，不是执行登记的元数据；
   若日后确需按档位统计返修率，另行裁决机器可读来源。
 - 复核按风险分档，不是每个 PR 都复核：数据丢失语义、安全（参数进 shell）、激活后难回退的单元
   **必须**复核；其余进入 FIFO 常规合入。
 - 新增机械约束（如「待复核」标签、FIFO 排除条件）只在实测复发后引入，触发条件见 §6。
+- **极窄双轴 FIFO 机械复核闸门（v1.9，2026-12-25，#4622 / PR #4648）**：因 B21（#4529）整批 8 个 PR 零复核直合与 PR #4618 复发触发 §6 复议条件，Owner 于 2026-12-24 裁决在 FIFO 自动合入队列引入极窄双轴机械复核闸门（`scripts/ci/pr_review_gate.py`，代码已随 PR #4648 合入 `main`）。队列脚本必须仅对命中静态高危路径（12 条路径/前缀，含重命名 `previous_filename` 与分页兜底）或命中 PR 声明自证（纯单向门行、`合入前复核：必须`、`<!-- stp-require-review -->` 或 `review/required` 标签）的非 draft 同仓 PR 校验放行条件。只有当命中该闸门的 PR 满足以下任一放行条件时，队列脚本才可以将其纳入 FIFO 候选：① PR 带有 `review/verified` 标签；② PR 存在来自 `OWNER`/`MEMBER`/`COLLABORATOR` 的独立复核通过评论（独立行 `结论：通过` 或 `<!-- stp-review-pass -->` / `<!-- stp-review-pass: sha=<7–40 位十六进制> -->`，兼容空格或冒号分隔 `sha=` 写法），之后不存在更新的 `结论：需修改` / `结论：退回规划者` 翻红评论，且通过新鲜度校验——携带合法 `sha=` 时按最新真实代码提交的 SHA 前缀绑定优先于时间戳比对，未携带 `sha=` 时评论创建时间不早于最新真实代码提交与强推事件（计算最新真实代码提交时自动跳过 GitHub 服务端签名的 `update-branch` 合并提交）。队列脚本不得阻塞普通双向门 PR 的正常 FIFO 合入。任何人不得借本闸门新增 Registry 字段或 required checks。
 
 ### D7 何时走批次：强判据与辅助信号
 
@@ -201,10 +202,9 @@ B1 §2「脚本族 helper 副本模型 A/B/C」即此类。
 
 ### D9 流程约束、激活闸门与验收
 
-**流程约束——待复核单元保持 draft**：需复核的单元以 draft 打开；FIFO 队列本就跳过 draft，
+**流程约束——待复核单元保持 draft**：需复核的单元（含 D13 第 8 条批外单点），实施者必须在 PR 正文写入独立行 `合入前复核：必须` 并以 draft 打开。FIFO 队列本就跳过 draft，
 因此 draft 是「待复核」的可见标记。复核者在 PR 下评论「通过」后，**由 Owner 转为 ready**；
-实施者修完 CI 也保持 draft。draft 状态本身不是安全边界：复核前合入属于**流程违规，但可恢复**——
-复核改到激活前补做。
+实施者修完 CI 也保持 draft。v1.9 起，高危路径与自证声明必复核的 PR 即使误转 ready，也会被 D6 v1.9 的极窄双轴 FIFO 机械复核闸门（#4622）拦截在队首之外（零队头阻塞）；对于该闸门范围之外的单元，draft 状态本身仍不是安全边界：复核前合入属于**流程违规，但可恢复**——复核改到激活前补做。
 
 **激活闸门（安全边界）**：部署、`--publish`、`POST /scripts/scan`、重指 plan_step 之前，
 方案中所有「必须复核」单元的结论均为「通过」；任一未通过即不进入激活。**复核前激活不允许发生。**
@@ -342,7 +342,7 @@ B7 试行结果（[#3809 关单记录](https://github.com/DUElost/stability-test
 
 来源：对 B1–B15 全部批次（539 个 PR）与 11 份流程/体验复盘单的实证复盘（[`B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md`](../reviews/B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md)），并合并收口 [#3950](https://github.com/DUElost/stability-test-platform/issues/3950)、[#3951](https://github.com/DUElost/stability-test-platform/issues/3951)、[#3952](https://github.com/DUElost/stability-test-platform/issues/3952)、[#3953](https://github.com/DUElost/stability-test-platform/issues/3953) 四项流程修订提案与 [#3939](https://github.com/DUElost/stability-test-platform/issues/3939) 的判据模型要求。实证显示：同形态缺陷收口与边界清晰的基础设施加固（B1/B2/B3/B7/B9/B10）均在 0.2–5.1 天内高质量闭环；但面向使用者的产品闭环与跨端重架构批次（B6/B8/B11/B12/B13）反复出现「单元全绿但原始用户入口不通或难用」、方案膨胀（B6 达 107.4 KB / 33 次修订，B8 达 25.2 天 / 43 版）、验收执行与判定合一及授权仅留聊天等结构缺口。Owner 于 2026-12-02 裁决落地 v1.8，并明确维持 D6 治理预算（不修改 FIFO 队列脚本，由现行激活闸门与全量 CI 兜底）。
 
-0. **适用范围与治理预算。** 本条适用于 B12–B15 在途批次纠偏及后续全部批次。任何人不得为本条新增 Registry 字段、标签、CI 门禁，也不得修改 FIFO 队列脚本（遵循 D6）。
+0. **适用范围与治理预算。** 本条适用于 B12–B15 在途批次纠偏及后续全部批次。任何人不得为本条新增 Registry 字段或 CI 门禁。除 D6 v1.9（#4622 / PR #4648）已裁决落地的极窄双轴 FIFO 机械复核闸门（含 `review/required`、`review/verified` 两枚标签）外，任何人不得为本条新增其他标签。除上述 D6 v1.9 极窄双轴机械复核闸门外，任何人不得为本条扩张 FIFO 队列脚本（遵循 D6）。
 1. **双轨分流与 Gate-0 入口首审。** 规划者在建批前必须将批次归入以下两轨之一：
    - **Track A（同形态缺陷收口或边界清晰的基础设施加固）**：规划者沿用 D4 形态压缩与 D11/D12 模板。
    - **Track B（面向使用者的产品闭环或跨端新架构演进）**：规划者不得硬套「N 个 issue → M 种缺陷形态」模板，必须在方案正文最顶部先写 1 页「原始诉求、入口复用与减法清单」，内容必须包含：① 原始场景（至多 3 句，写明谁、从哪个日常入口开始、要完成什么、当前卡在哪里）；② 现有入口复用声明（指出最接近的现有用户入口与执行模式；如果方案选择新建入口或新控制面抽象，规划者必须单列无法复用的理由并交 Owner 显式批准）；③ 减法测验（每个拟交付单元或新抽象回答「删掉这一项，哪条原始用户操作会失败，或哪项已接受的安全与恢复约束会被破坏」；理由仅为未来扩展的事项必须移出首期切片）。
@@ -357,7 +357,7 @@ B7 试行结果（[#3809 关单记录](https://github.com/DUElost/stability-test
    - **生产写入类验收的执行与判定分离（含 L2）**：生产写入类验收（含 L2 金丝雀 PlanRun、样本补跑与手动生产写入操作）必须由 Owner 指定的执行工作面（如运维或对拍工作面）执行，规划者不得执行生产写入类验收。该次验收的判定者不得是该次执行的执行者；执行者只回报实测证据，判定依据的脚本与输出必须可被第三方复核。执行者遇到任一级停止条件必须按 D12 第 8 条停止并报告，不得自行改判路径、前置或归类。规划者仍可以执行 L0 与 L1 的只读核验。规划者不得自行编写仓外脚本执行生产写入验收并自判通过，任何人不得以仓外临时脚本替代仓内可复现检查。
    - **L4 真实用户入口验收与四态汇报**：在 D9 的 L0–L3 之上，凡涉及界面交互或端到端用户操作流的 Track B 批次，关单前独立验证工作面（未参与该单元实现，含真实浏览器或真机）或 Owner 必须完成 **L4 真实用户入口验收**——从日常入口按原始场景完整走通，全程不得依赖工程师后台补命令、手工拼接隐藏参数或绕过界面调用接口；未通过 L4 的路径必须记为「未交付」。规划者与验收执行者在批次进度评论和关单评论中，必须分开报告「代码合入 / 线上部署 / 技术验收 L0–L3 / 用户入口验收 L4」四项状态。
 7. **Owner 授权载体留痕（#3952）。** 凡涉及生产写入、激活窗口、重指 `plan_step`、扩大 Appetite 或安全停止续行的 Owner 授权，必须留痕在对应批次 issue 评论中（由 Owner 直接评论，或由规划者发布授权摘要并由 Owner 在该 issue 下回复确认）。仅存在于会话聊天中的授权不得作为跨工作面执行依据。
-8. **批外高风险单点复用 draft 纪律（#3953）。** 批外单点需求如果在派单或下游链中声明需要独立复核，规划者必须在派单指令中明确要求实施者以 draft 打开 PR 并遵守「不得自行转 ready」条款。实施者发现派单下游链要求复核但派单本体缺少 draft 指令时，必须立即停止并按退回处理。
+8. **批外高风险单点复用 draft 纪律（#3953）。** 批外单点需求如果在派单或下游链中声明需要独立复核，规划者必须在派单指令中明确要求实施者在 PR 正文写入独立行 `合入前复核：必须`（D9）、以 draft 打开 PR 并遵守「不得自行转 ready」条款。实施者发现派单下游链要求复核但派单本体缺少 draft 指令时，必须立即停止并按退回处理。
 
 ### 与 ADR-0034 的关系
 
@@ -482,8 +482,7 @@ ADR-0034 无需知道规划者与复核者的存在。
 
 ## 6. 复议触发（Revisit）
 
-- **复核前合入再次发生**（任何需复核单元在复核通过前合入）→ 引入机器可读的「待复核」标记
-  （标签或 FIFO 排除条件）。
+- **复核前合入再次发生**（已于 2026-12-22 由 B21 `#4529` 与 PR `#4618` 触发，v1.9 落地极窄双轴 FIFO 机械复核闸门 `#4622` / PR `#4648`）→ 若后续仍出现非轴 1 业务批次 PR 漏写 `合入前复核：必须` 且零复核直合的复发，按 `#855` 棘轮评估在 `scripts/ci/pr_review_gate.py` 追加轴 3（业务批次标题兜底）。
 - **连续两个批次中，退回主要由实现问题引起**（而非方案问题）→ 复核实施档位的划分口径。
 - **Owner 对 helper 副本模型（B1 §2 A/B/C）作出 A 或 B 的裁决** → D4 同族扫描的范围与方式随之改变
   （共享库或一致性守卫之后，按族扫描可能不再必要），需复核 D4 与 D5。
@@ -494,7 +493,7 @@ ADR-0034 无需知道规划者与复核者的存在。
 - **D12 常态运行中**，若某个做法偏离事后被证实造成生产缺陷，或某批实现细节类方案修订占比超过一半 → 规划者必须报告 Owner，复议 D12。
 - **规划者按 D12 第 8 条裁定「判据不符」续行后，事后证实属安全停止** → 复议停止条件分级。
 - **D13 生效后，连续两个 Track B 批次通过 Gate-0 与 L4 验收后仍在上线首周暴露主操作入口不可用或架构过度升维** → 复议 Gate-0 清单问题集与 L4 验收执行口径。
-- **D13 第 5、8 条纯文档纪律生效后，再次发生「改判据漏重跑复核」或「补充复核翻红仍被自动合入」导致生产事故** → 复议是否在 FIFO 队列引入最小机械护栏（重新评估 Owner 2026-12-02 对 D6 的维持裁决）。
+- **D13 第 5、8 条纯文档纪律生效后，再次发生「改判据漏重跑复核」或「补充复核翻红仍被自动合入」导致生产事故**（2026-12-22 经 B21 `#4529` 与 `#4618` 复发触发，v1.9 已按 Owner 2026-12-24 裁决落地极窄双轴 FIFO 机械复核闸门 `#4622` / PR `#4648`，含翻红评论拦截）→ 若出现高并发大 PR 窗口下的嵌套查询超时/限流，或单人仓库之外新增多账号复核身份隔离需求，复议 `scripts/ci/pr_review_gate.py` 的查询拆分与作者隔离判据。
 
 ## 7. 裁决记录
 
@@ -507,6 +506,8 @@ ADR-0034 无需知道规划者与复核者的存在。
 裁决同时授权按 §4 同步执行契约、Harness 适配、ADR-0034 与仓库工作流文档（D10 改变现行执行语义，本 ADR 即其正式裁决）。
 
 ## 8. 修订记录
+
+- **v1.9（2026-12-25）**：因近一周 PR 审计（[#4611](https://github.com/DUElost/stability-test-platform/issues/4611)）披露批次 B21（[#4529](https://github.com/DUElost/stability-test-platform/issues/4529)）整批 8 个 PR 零复核直合与 PR `#4618` 复发，正式触发 §6 复议条件，Owner 于 2026-12-24 裁决采纳 [#4622](https://github.com/DUElost/stability-test-platform/issues/4622) 细化实现方案 v1.1（选项 A：静态 12 条高危路径/前缀 + PR 声明自证/标签；首期不纳入轴 3 标题正则；本修订拆独立文档 PR 在代码合入后同步）。代码实现已于 2026-12-24 经第 2 轮独立复核通过并随 PR `#4648`（`044d823f0`）合入 `main`：新增仅依赖 Python 3.10+ 标准库的 `scripts/ci/pr_review_gate.py`，接入 `scripts/ci/pr-automerge-queue.sh` 与两条队列 workflow（`enable-auto-merge.yml` 全事件统一固定 `ref: main` 并增加双层维护者身份校验与 `issue_comment`/`labeled`/`edited` 秒级重算），保持零队头阻塞、瞬时 API 失败保序退出与普通双向门 PR 2 分钟注意力预算。本修订同步更新 `## 2. 决策` 导语、D6、D9、D13 第 0 与第 8 条、§6 复议触发、§9 关联实现，以及 `docs/adr/README.md`（主表与 M7 看板）、`docs/design/2026-semantic-ownership.md`、`docs/design/2026-08-governance-surface-protection.md` 强制力覆盖图与修订记录、`docs/development/ai/role-cards.md`（Living v1.3）、`docs/development/ai/batch-planning.md`（Living v1.7）、`docs/development/ai/batch-review.md`（Living v1.6）与 `docs/development/repository-workflow.md` 批次交付流程一节。D1–D5、D7–D8、D10–D12 及 D13 第 1–7 条原文无改动。
 
 - **v1.8（2026-12-02）**：基于 B1–B15 全样本实证复盘（[`B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md`](../reviews/B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md)）新增 D13：区分 Track A（缺陷收口/基础设施加固）与 Track B（产品闭环/跨端架构演进），Track B 置顶 1 页「原始诉求、入口复用与减法清单」并由属于 D8 复核者角色的独立审查工作面与 Owner 完成 Gate-0 首审，设 15 KB / 5 单元软上限；确立垂直切片优先、底座未交付诚实标注、真机/外部依赖前置 Spike、并发单元单调基底与可回放交错测试（#3939）及 U0 架构复核 2 轮收敛上限；收口 #3950（复核判需修改后改判据必须落依据、计入方案退回且不得豁免、交同一权威复核重跑；已通过后改判据原通过失效须补增量复核）、#3951（L2 等生产写入类验收由 Owner 指定执行面执行，规划者不得执行且判定者不得为该次执行者，保留规划者 L0/L1 只读核验；增补 Track B 关单前置 L4 真实用户入口验收与四态分离汇报）、#3952（Owner 授权载体留痕）与 #3953（批外高风险单点复用 draft 纪律）。Owner 于 2026-12-02 裁决落地 v1.8、维持 D6 不修改 FIFO 队列脚本，并批准按新策略对在途批次 B12–B15 纠偏。同步 `batch-planning.md` Living v1.6、`batch-review.md` Living v1.5、`role-cards.md` Living v1.2、`methods/batch-activation-acceptance.md` Living v1.1、`repository-workflow.md` 批次交付流程一节、`docs/adr/README.md`、M7 看板、`docs/DOC-MAP.md` 与语义归属表。D1–D8、D10–D12 原文无改动；D9 验收分层与关单句补写指向 D13 第 6 条（生产写入类验收主体分离与 Track B L4 验收）。本条随含本次修订的 PR 由 Owner 合入生效；合入后由 Owner 显式关闭 #3950–#3953 四单。
 
@@ -555,3 +556,4 @@ ADR-0034 无需知道规划者与复核者的存在。
 - D12 的来源与载体：[#3798](https://github.com/DUElost/stability-test-platform/issues/3798)；角色契约卡 [`role-cards.md`](../development/ai/role-cards.md)；方法模块 [`methods/`](../development/ai/methods/README.md)
 - D11 的来源：[#3649](https://github.com/DUElost/stability-test-platform/issues/3649)（复盘与载体）、[#3601](https://github.com/DUElost/stability-test-platform/issues/3601)（B4 方案 v1.2 与 Owner 裁定）、[#3642](https://github.com/DUElost/stability-test-platform/pull/3642)（r9，关闭不合入）
 - D13 的来源与收口单：[`B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md`](../reviews/B1_B15_AI_CODING_STRATEGY_REVIEW_2026-12-02.md)、[#3939](https://github.com/DUElost/stability-test-platform/issues/3939)、[#3950](https://github.com/DUElost/stability-test-platform/issues/3950)、[#3951](https://github.com/DUElost/stability-test-platform/issues/3951)、[#3952](https://github.com/DUElost/stability-test-platform/issues/3952)、[#3953](https://github.com/DUElost/stability-test-platform/issues/3953)、[#3859](https://github.com/DUElost/stability-test-platform/issues/3859)
+- D6 v1.9 FIFO 极窄双轴机械复核闸门：[#4622](https://github.com/DUElost/stability-test-platform/issues/4622)、[#4611](https://github.com/DUElost/stability-test-platform/issues/4611)、PR #4648（`044d823f0`）、[`scripts/ci/pr_review_gate.py`](../../scripts/ci/pr_review_gate.py)、[`tests/test_automerge_review_gate.py`](../../tests/test_automerge_review_gate.py)
