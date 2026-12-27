@@ -89,12 +89,19 @@ SAFE_TOKENS: set[str] = {
     "0123456789ABCDEF",
 }
 
-# 与具体部署无关的标准地址，放行
+# 与具体部署无关的标准地址 / 公开隔离自测虚拟地址，放行
 SAFE_LITERALS = {
     "0.0.0.0",        # 通配监听
     "127.0.0.1",      # 回环
     "255.255.255.255",  # 广播
     "172.17.0.1",     # Docker 默认 bridge 网关（非本组织资产）
+    # #4577（PR #4593）：U3 隔离自测合成虚拟主机 H04 的 host_id（由仓库公开的
+    # deploy/stp-selftest/inventory.json 10.203.46.0/24 offset=14 与 layout.py
+    # 派生，verify_site 禁止与真实场地网段重叠，非真实内网资产）。
+    # tools/stp_selftest/runner/samples/recovery-4577.json 绑定归档 round_sha256，
+    # replay --diagnostics 严格校验 host_id 相等而不可改写；按 #1655 口径逐字面量
+    # 放行而非整文件白名单，保留该样本文件对真实内网 IP 与设备序列号的扫描覆盖。
+    "10-203-46-14",
 }
 
 # ── 路径白名单（前缀；理由见文件抬头「为什么白名单而不是清理」）────────
@@ -276,6 +283,22 @@ def _self_test() -> int:
         # 放行：版本号 / 更长的点分串不该被误判
         ("docs/tmp/x.md", "升级到 1.2.3.4.5 版本。", 0),
         ("docs/tmp/x.md", "sha 10.0.31558 无关。", 0),
+        # 放行：U3 隔离自测合成虚拟主机 H04 的 host_id（#4577）；同文件真实资产仍拦
+        (
+            "tools/stp_selftest/runner/samples/recovery-4577.json",
+            '"host_id": "10-203-46-14"',
+            0,
+        ),
+        (
+            "tools/stp_selftest/runner/samples/recovery-4577.json",
+            '"host_id": "172-21-15-66"',
+            1,
+        ),
+        (
+            "tools/stp_selftest/runner/samples/recovery-4577.json",
+            '"serial": "AYCGNX6730000054"',
+            1,
+        ),
         # 对照：同形态 token 在非 lockfile 路径仍应命中（#3620）
         ("docs/tmp/x.md", "WPZTIIZPWR3Q", 1),
     ]
