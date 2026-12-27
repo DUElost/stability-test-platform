@@ -207,7 +207,8 @@ def _dispatch_next_reboot(
     state: dict[str, Any],
     *,
     now_fn: Callable[[], float],
-) -> dict[str, Any]:
+    retry: int = 0,
+) -> None:
     """下发下一轮 adb reboot 并推进状态至 WAIT_REBOOT。
 
     注意：部分设备收到 adb reboot 后会立刻断开 USB，导致 adb 返回非零 rc；
@@ -215,16 +216,28 @@ def _dispatch_next_reboot(
     ``boot_id`` 变化与 ``reboot_confirm_timeout_seconds`` 做事实核验。
     """
     next_cycle = int(state.get("cycles_done", 0)) + 1
+    # An interrupted dispatch must not inherit proof from a previous try.
+    # The pre-command observation can veto accounting but never triggers a retry.
+    dispatch = {
+        "job_id": state["job_id"],
+        "serial": state["serial"],
+        "cycle": next_cycle,
+        "retry": retry,
+        "old_boot_id": read_boot_id(timeout=5),
+        "status": "prepared",
+    }
+    state["dispatch"] = dispatch
+    save_state(state, serial=state["serial"])
     sent_at = now_fn()
     rc, _, err = trigger_adb_reboot()
+    dispatch.update(status="sent" if rc == 0 else "unknown", sent_at=sent_at)
     state["current_cycle"] = next_cycle
     state["reboot_sent_at"] = sent_at
     state["ready_at"] = None
     state["phase"] = "WAIT_REBOOT"
-    state["reboot_retries_used"] = 0
+    state["reboot_retries_used"] = retry
     state["last_reboot_rc"] = rc
     state["last_reboot_err"] = err.strip()[:200] if err else ""
-    return {"rc": rc, "err": state["last_reboot_err"]}
 
 
 def _fail_terminal(
@@ -305,6 +318,8 @@ def _run(
     state = load_state(expected_job_id=cur_job_id, serial=serial)
     if state is None:
         state = _bootstrap_state(serial, cur_job_id, cfg, now)
+    elif state.get("serial") != serial:
+        raise RuntimeError("powercycle state belongs to another device")
 
     settings = _effective_settings(cfg, state)
     # 回写生效参数，供 teardown 统一消费
@@ -441,12 +456,8 @@ def _run(
                 max_retries = settings["reboot_retry_attempts"]
                 if retries_used < max_retries:
                     retries_used += 1
-                    rc, _, err = trigger_adb_reboot()
-                    state["reboot_sent_at"] = now_fn()
-                    state["reboot_retries_used"] = retries_used
+                    _dispatch_next_reboot(state, now_fn=now_fn, retry=retries_used)
                     state["reboot_retry_count"] = int(state.get("reboot_retry_count", 0)) + 1
-                    state["last_reboot_rc"] = rc
-                    state["last_reboot_err"] = err.strip()[:200] if err else ""
                     payload = _progress_payload(
                         state,
                         settings,
@@ -485,6 +496,7 @@ def _run(
             return {"success": True, "progress": payload}
 
         # boot_id 已变化 → 确认完成一次真实重启！
+        state.pop("dispatch", None)
         state["reboot_retries_used"] = 0
         unlock_applied = unlock_to_home() if settings["unlock_to_home"] else False
         ready_at = now_fn()
