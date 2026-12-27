@@ -65,11 +65,11 @@ def test_build_merge_argv_unsupported_tool_raises(tmp_path):
 
 
 def test_resolve_scan_tool_prefers_backend_keys(monkeypatch):
-    """#295: 控制面专用键优先；旧无前缀键同时存在也不使用。"""
+    """#295: 控制面专用键优先；旧无前缀键已移除（#3075 收口）且不使用。"""
     monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_PYTHON", "/backend/python")
     monkeypatch.setenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", "/backend/scan.py")
-    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/legacy/python")
-    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/legacy/scan.py")
+    monkeypatch.setenv("STP_DEDUP_SCAN_PYTHON", "/legacy/python")  # 已移除
+    monkeypatch.setenv("STP_DEDUP_SCAN_SCRIPT", "/legacy/scan.py")  # 已移除
 
     assert ds.resolve_scan_tool() == {
         "python": "/backend/python",
@@ -81,8 +81,8 @@ def test_resolve_scan_tool_none_when_unset(monkeypatch):
     """#518: 未配置 STP_BACKEND_DEDUP_SCAN_* → None（config-gated 503 语义不变）。"""
     monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_PYTHON", raising=False)
     monkeypatch.delenv("STP_BACKEND_DEDUP_SCAN_SCRIPT", raising=False)
-    monkeypatch.delenv("STP_DEDUP_SCAN_PYTHON", raising=False)
-    monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)
+    monkeypatch.delenv("STP_DEDUP_SCAN_PYTHON", raising=False)  # 已移除
+    monkeypatch.delenv("STP_DEDUP_SCAN_SCRIPT", raising=False)  # 已移除
 
     assert ds.resolve_scan_tool() is None
 

@@ -4,12 +4,16 @@ Why: 浏览器 cookie 会话切换后,所有 cookie-authed 写操作天然暴露
      SameSite=lax 默认值是基础防御,但不阻止 same-site 跨子域 / 富文本编辑器 / 旧浏览器。
      用 Origin/Referer 同源白名单做第二层硬护栏,白名单复用 CORS_ORIGINS 不双维护。
 
+保护范围默认覆盖 /api/v1/ 与 /api/v2/ 的全部非安全方法(#4596);protected_prefix
+可传单个前缀字符串(向后兼容)或前缀元组。
+
 判定顺序(任一命中放行,否则 403):
   1) method in {GET, HEAD, OPTIONS, TRACE}    → 只读 / preflight
   2) Authorization: Bearer ...                → 浏览器不会跨站自动重放 Bearer
   3) X-Agent-Secret header                    → Agent / server-to-server
-  4) Origin header in allowed_origins         → 严格 string match
-  5) Referer header → scheme://host[:port] in allowed_origins → 命中
+  4) X-STP-Exporter-Token header              → stp-exporter 回调(端点自验密钥)
+  5) Origin header in allowed_origins         → 严格 string match
+  6) Referer header → scheme://host[:port] in allowed_origins → 命中
 
 降级:STP_CSRF_ENABLED=0 / false / no 关闭整体中间件,便于排障。
 
@@ -30,7 +34,16 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from backend.core.metrics import csrf_rejected_total
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-DEFAULT_PROTECTED_PREFIX = "/api/v1/"
+DEFAULT_PROTECTED_PREFIX: tuple[str, ...] = ("/api/v1/", "/api/v2/")
+
+
+def _normalize_protected_prefixes(
+    protected_prefix: str | tuple[str, ...],
+) -> tuple[str, ...]:
+    """单 ``str`` 形态向后兼容（归一为单元素元组）；元组按前缀集合匹配。"""
+    if isinstance(protected_prefix, str):
+        return (protected_prefix,)
+    return tuple(protected_prefix)
 
 
 def is_csrf_enabled() -> bool:
@@ -55,12 +68,12 @@ class CSRFOriginMiddleware:
         *,
         allowed_origins: Iterable[str],
         enabled: bool = True,
-        protected_prefix: str = DEFAULT_PROTECTED_PREFIX,
+        protected_prefix: str | tuple[str, ...] = DEFAULT_PROTECTED_PREFIX,
     ) -> None:
         self.app = app
         self.allowed = frozenset(allowed_origins)
         self.enabled = enabled
-        self.protected_prefix = protected_prefix
+        self.protected_prefixes = _normalize_protected_prefixes(protected_prefix)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not self.enabled:
@@ -69,16 +82,20 @@ class CSRFOriginMiddleware:
         method = scope.get("method", "GET").upper()
         path = scope.get("path", "")
 
-        if method in SAFE_METHODS or not path.startswith(self.protected_prefix):
+        if method in SAFE_METHODS or not path.startswith(self.protected_prefixes):
             return await self.app(scope, receive, send)
 
         headers = Headers(scope=scope)
 
-        # 非浏览器凭据:Bearer / Agent secret 一律放行
+        # 非浏览器凭据:Bearer / Agent secret / stp-exporter 共享密钥一律放行
         auth = headers.get("authorization", "")
         if auth.startswith("Bearer "):
             return await self.app(scope, receive, send)
         if headers.get("x-agent-secret"):
+            return await self.app(scope, receive, send)
+        # stp-exporter 回调(claim/render-final-xls/complete)携带专用共享密钥头,
+        # 端点内 verify_exporter_token 常量时间核验;浏览器跨站无法预置自定义头。
+        if headers.get("x-stp-exporter-token"):
             return await self.app(scope, receive, send)
 
         origin = headers.get("origin")

@@ -6,8 +6,8 @@
 终态判据。DLE.remote_path 保持原语义（溢出补扫继续读 devices/），证据目的路径
 只存在于本台账。
 
-只覆盖 MTK 的 DEDUP_FIRST 分区；没有模式记录的存量分区按 CURRENT 解释，本模块
-不介入。运行模式选择仍由阶段二激活闸门控制。
+只覆盖 MTK / UNISOC 的 DEDUP_FIRST 分区；没有模式记录的存量分区按 CURRENT 解释，
+本模块不介入。运行模式选择仍由阶段二激活闸门控制。
 """
 
 from __future__ import annotations

@@ -161,6 +161,29 @@ PR/CI 恒 no-op，故**不接入**，留痕靠下述收窗纪律（论证见 iss
   `closed`**，合入事实在独立字段 `.merged` / `.merged_at`。轮询监控合入、或判「关闭未合」
   时按 REST `.state` 会误判，REST 侧必须写 `state==closed and merged==false`；
 - fork、`frontend-major` 和 `github_actions` 更新不进入自动合入；
+- **高危与声明自证机械复核闸门（#4622）**：队列脚本调用
+  [`scripts/ci/pr_review_gate.py`](../../scripts/ci/pr_review_gate.py) 对非 draft 同仓 PR
+  执行极窄双轴过滤——命中任一静态高危路径（`backend/api/middleware/csrf.py`、
+  `agent-go/internal/priv/`、`backend/agent/stp_agent_priv.py`、`tool_manifest.json`、
+  `backend/alembic/versions/`、`tools/ops/wizard_`、`backend/services/device_return.py`、
+  `backend/services/lease_manager.py`、`scripts/ci/pr-automerge-queue.sh`、
+  `scripts/ci/pr_review_gate.py`、`.github/workflows/enable-auto-merge.yml`、
+  `.github/workflows/pr-update-branch.yml`，含重命名 `previous_filename` 与分页兜底），
+  或命中 PR 声明自证（正文独立行 `门型` 仅含 `单向门`、正文独立行 `合入前复核：必须`、
+  `<!-- stp-require-review -->` 或 `review/required` 标签）的 PR，必须满足以下任一条件，
+  队列脚本才可以将其纳入 FIFO 候选：
+  1. PR 带有 Owner 添加的 `review/verified` 标签；
+  2. PR 存在来自维护者或协作者（`authorAssociation` 为 `OWNER`、`MEMBER` 或
+     `COLLABORATOR`）的独立复核通过评论（独立行 `结论：通过` 或 `<!-- stp-review-pass -->`
+     / `<!-- stp-review-pass: sha=<7–40 位十六进制> -->`），且评论晚于最新真实代码提交与
+     强推事件（自动跳过 GitHub 服务端签名的 `update-branch` 合并提交；合法 `sha=` 绑定
+     优先于时间戳比对），且之后不存在更新的 `结论：需修改` 或 `结论：退回规划者` 评论。
+  未满足条件的高危或声明必复核 PR 不得进入 FIFO 队首选举，队列脚本必须撤除其已误挂的
+  auto-merge 并发布或按 `databaseId` 原地更新幂等提示评论，不得阻塞后续普通 PR，也不得
+  触发 `ci/queue-blocked` 告警。只读查询经重试仍失败时，队列脚本必须按 fail-closed 跳过
+  未挂 auto-merge 的 PR 且不得发送提示评论；如果目标 PR 已持有 auto-merge，队列脚本必须
+  保序退出本轮 reconcile，不得撤除其 auto-merge 或放行后续 PR 插队。
+  `enable-auto-merge.yml` 全事件必须固定检出 `main`，防止未审 PR 使用自身未审代码放行自己；
 - required checks：`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、
   `pr-agent-tests`、`pr-migrate-empty-db`；
 - PR-Agent advisory review 已下线（2026-09-16）：无自动 LLM 审查、无 `/review`
@@ -276,21 +299,20 @@ Docker build 由手工 full workflow 或 `main-ci-backstop.yml` 夜间兜底，�
 
 - **PR 侧 required**：`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、
   `pr-agent-tests`、`pr-migrate-empty-db`；
-- **PR 侧信息性（已裁决·待实现）**：`backend-test` —— 2026-10-01 评估（#3572）结论。
-  ⚠️ **CI 改动尚未落地**：`ci.yml` 目前仍把 `backend-test` 排除在 PR 路径外，以下是裁决
-  内容而非当前生效状态。触发条件已响 4 次且全部经重跑判定为**确定性缺陷**
-  （#2628/#2970/#3060/#3247），但**不转 required**：#2333 事实 3 明确 `backend-test` 类
+- **PR 侧信息性（已落地，非 required）**：`pr-backend-tests-informational`（`backend-test`
+  的信息性副本）—— 2026-10-01 评估（#3572）结论，已在 `.github/workflows/ci.yml` 的 PR 路径运行；
+  全量 `backend-test` job 仍只在非 PR 路径运行。该 job 不在 required 集合内，也不设
+  `continue-on-error`，红灯如实保留供 flake 率采集。触发条件已响 4 次且全部经重跑判定为
+  **确定性缺陷**（#2628/#2970/#3060/#3247），但**不转 required**：#2333 事实 3 明确 `backend-test` 类
   红灯混有 flake，其边界第三条同时写明 flake 占比**至今无法断言**；让 flake 率未知的
   检查阻塞合入＝把 flakiness 引进合入路径，正是本节当初驳回全量前移的同一条理由。
   另实测 job 合计 **33~39 min**（step 级：`Run backend tests` **16~23 min**、`Run agent
   tests` ~4.5 min、`Run repo-level tests` 10~15 min），会成为 PR 关键路径上唯一超过 30min
-  的检查（现有 required 均 ≤30min）。
+  的检查（现有 required 均 ≤30min）；信息性 job 的 `timeout-minutes` 为 90。
   （口径更正：初稿记作「16~60 min」是 job 级口径——60min 来自 job `timeout-minutes`
   被撞而非测试跑满；step 级复测见 #3576 与评估 note。）
-  实现后观察期取**两个自然月或 ≥60 PR**（先到者），届期按预注册判据落结论：flake 率 <1%
-  且墙钟 ≤30min → 转 required；flake 率 ≥1% → 不转，转入「去 flake」队列；墙钟压不进
-  30min → 保持信息性并记录「成本不可接受」。**届期必须落结论，不允许静默续期。**
-  依据与实测数据见
+  `#3572` 已于 2026-12-02 关闭，Owner 裁定保持非阻塞、不转 required（复议条件见
+  [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。依据与实测数据见
   [`2026-10-01-backend-test-promotion-eval-3572.md`](../notes/process/2026-10-01-backend-test-promotion-eval-3572.md)。
 - **PR 排除**（main push / 手工 dispatch / 夜间兜底跑）：`frontend-check`、
   `docker-build`；

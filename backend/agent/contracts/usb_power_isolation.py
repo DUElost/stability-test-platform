@@ -176,7 +176,7 @@ def read_markers(
         except (UnicodeDecodeError, ValueError):
             continue
         marker = _valid_marker(doc)
-        if marker is not None:
+        if marker is not None and name == f"{marker['serial']}.json":
             markers[marker["serial"]] = marker
     return markers
 

@@ -254,6 +254,7 @@ _SKIP_PLAN_TYPES = frozenset({"FDL", "NAND_FDL", "EraseFlash2"})
 _LOAD_PART_RE = re.compile(r"load_partition:\s*([^,\s]+)")
 _USB_PORT_RE = re.compile(r"^[1-9][0-9]*-[1-9][0-9]*(?:\.[1-9][0-9]*){0,6}\Z")
 _SPD_OPENED_PORT_RE = re.compile(r"Opened\s+1782:4d00\s+on\s+usb-port\s+([^\s]+)")
+_VBUS_READY_TIMEOUT_SECONDS = 10.0
 
 
 class FlashRejectedError(RuntimeError):
@@ -364,6 +365,7 @@ class _TerminationSignal(BaseException):
             self.signal_name = signal.Signals(self.signum).name
         except (ValueError, AttributeError):
             self.signal_name = str(self.signum)
+        self.isolation_result = None
         super().__init__(f"terminated by signal {self.signal_name}")
 
 
@@ -1343,20 +1345,21 @@ def build_spd_dump_args(
 
 
 def _terminate_and_reap(proc: subprocess.Popen) -> None:
+    """SIGTERM→1s 宽限→SIGKILL→2s；总上界 3s，给引擎 8s 宽限内的隔离断电留余量。"""
     if proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=2)
+            proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
         except Exception:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
 
@@ -1387,10 +1390,12 @@ def run_spd_dump_vbus(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     tail: List[str] = []
     opened_ports: List[str] = []
+    ready_event = threading.Event()
     reader: Optional[threading.Thread] = None
 
     def _read_stdout() -> None:
@@ -1404,6 +1409,10 @@ def run_spd_dump_vbus(
                 tail.append(line)
                 if len(tail) > 40:
                     tail.pop(0)
+                if "vbus entry: ready" in line:
+                    progress.stamp(stage="vbus-entry-ready", detail=line[:120])
+                    ready_event.set()
+                    continue
                 pm = _SPD_OPENED_PORT_RE.search(line)
                 if pm:
                     opened_ports.append(pm.group(1))
@@ -1425,28 +1434,49 @@ def run_spd_dump_vbus(
             return f": {' | '.join(tail[-5:])}"
         return ""
 
+    def _stop_and_flush_tail() -> str:
+        # Timeout paths must stop/reap a live child before draining its pipe;
+        # joining the reader while the child still holds stdout otherwise blocks
+        # the full reader timeout and leaves a concurrent tail writer.
+        _terminate_and_reap(proc)
+        return _flush_early_tail()
+
+    completed = False
+    pending_reason = "isolation_pending"
     try:
         reader = threading.Thread(target=_read_stdout, daemon=True)
         reader.start()
 
-        # Let the tool enter its libusb wait loop before applying VBUS.
-        sleep_s = min(0.5, max(0.0, deadline - time.monotonic()))
-        if sleep_s > 0:
-            try:
-                early_rc = proc.wait(timeout=sleep_s)
+        # Wait for the tool's readiness handshake before applying VBUS: its hotplug
+        # listener is registered only when it prints "vbus entry: ready".
+        ready_deadline = min(deadline, time.monotonic() + _VBUS_READY_TIMEOUT_SECONDS)
+        while not ready_event.is_set():
+            early_rc = proc.poll()
+            if early_rc is not None:
                 detail = _flush_early_tail()
                 raise RuntimeError(
                     f"spd_dump_vbus exited prematurely (rc={early_rc}) before vbus power-on{detail}"
                 )
-            except subprocess.TimeoutExpired:
-                pass
+            now = time.monotonic()
+            if now >= deadline:
+                detail = _stop_and_flush_tail()
+                raise RuntimeError(
+                    f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
+            if now >= ready_deadline:
+                detail = _stop_and_flush_tail()
+                raise RuntimeError(
+                    "spd_dump_vbus did not report vbus entry ready before power-on "
+                    f"(timeout after {_VBUS_READY_TIMEOUT_SECONDS:.1f}s){detail}")
+            ready_event.wait(timeout=min(0.05, max(0.0, ready_deadline - now)))
         if proc.poll() is not None:
             detail = _flush_early_tail()
             raise RuntimeError(
                 f"spd_dump_vbus exited prematurely (rc={proc.poll()}) before vbus power-on{detail}"
             )
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"spd_dump_vbus timed out after {timeout_seconds}s before power-on")
+            detail = _stop_and_flush_tail()
+            raise RuntimeError(
+                f"spd_dump_vbus timed out after {timeout_seconds}s before power-on{detail}")
 
         if flash_state is not None:
             flash_state["power_on_issued"] = True
@@ -1494,8 +1524,24 @@ def run_spd_dump_vbus(
             if any(p != expected_usb_port for p in opened_ports):
                 raise RuntimeError(
                     f"spd_dump_vbus bound unexpected USB port {opened_ports!r} != expected {expected_usb_port!r}")
+        completed = True
         return elapsed
+    except BaseException as exc:
+        if isinstance(exc, _TerminationSignal):
+            pending_reason = f"signal:{exc.signal_name}"
+        else:
+            pending_reason = f"failure:{type(exc).__name__}"
+        raise
     finally:
+        if (
+            not completed
+            and flash_state is not None
+            and flash_state.get("power_on_issued")
+            and flash_state.get("critical_active")
+        ):
+            flash_state["pending_reason"] = pending_reason
+            _write_isolation_marker(
+                serial, slot, pending_reason, power_off_ok=None, log=log)
         _terminate_and_reap(proc)
         if proc.stdout is not None:
             try:
@@ -1716,6 +1762,10 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
     restore_signals = _install_termination_signal_handlers(signal_state)
     try:
         return _run_impl(args, serial, progress, log, signal_state)
+    except _TerminationSignal as exc:
+        if getattr(exc, "isolation_result", None) is None:
+            exc.isolation_result = {"isolated": False, "skipped": True}
+        raise
     finally:
         restore_signals()
 
@@ -2023,6 +2073,12 @@ def _run_impl(
                                     reason=reason,
                                     isolated=iso_ok,
                                 )
+                                if isinstance(exc, _TerminationSignal):
+                                    exc.isolation_result = {
+                                        "isolated": iso_ok,
+                                        "power_off_ok": iso_ok,
+                                        "marker": marker,
+                                    }
                             raise
                         finally:
                             flash_state["critical_active"] = False
@@ -2163,13 +2219,24 @@ def main() -> None:
         else:
             _output(True, metrics=result["metrics"])
     except _TerminationSignal as exc:
+        iso = getattr(exc, "isolation_result", None) or {}
+        if not iso or iso.get("skipped"):
+            detail = "no slot power change"
+        elif iso.get("isolated"):
+            detail = "slot isolated by usb-power off"
+        else:
+            detail = "slot isolation FAILED (usb-power off not confirmed)"
+        metrics: dict = {
+            "signal": exc.signal_name,
+            "isolated": bool(iso.get("isolated")),
+            "log_tail": log[-10:],
+        }
+        if iso.get("marker") is not None:
+            metrics["isolation_marker"] = iso["marker"]
         _output(
             False,
-            error_message=(
-                f"terminated by {exc.signal_name} during VBUS flash; "
-                "slot isolation cleanup completed"
-            ),
-            metrics={"signal": exc.signal_name, "log_tail": log[-10:]},
+            error_message=f"terminated by {exc.signal_name} during VBUS flash; {detail}",
+            metrics=metrics,
         )
     except Exception as exc:  # noqa: BLE001 - contract: always emit JSON
         err_metrics: dict = {"log_tail": log[-10:]}
