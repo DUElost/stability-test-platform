@@ -68,7 +68,8 @@ def campaign(env, config, output, clock=time.monotonic, sleep=time.sleep, *, gro
         return not interrupted() and clock() < schedule.end
 
     def submit(executor, pool, slot, late):
-        entry = dict(number=len(index["rounds"]) + 1, slot=slot, pool=pool, late_s=round(late, 4))
+        entry = dict(number=len(index["rounds"]) + 1, slot=slot, pool=pool, late_s=round(late, 4),
+                     audit_schema=1)
         path = output / f"round-{entry['number']:05d}.json"
         index["rounds"].append(entry)
         data = dict(entry, started_at=time.time())
@@ -84,7 +85,9 @@ def campaign(env, config, output, clock=time.monotonic, sleep=time.sleep, *, gro
         def work():
             try:
                 execute(env, config, expected, plan_id, devices, pools[pool], data, accepting, publish, clock, sleep)
-                if not data.get("missed") and verdict(config, data)["status"] != "PASS":
+                if not data.get("missed") and verdict(
+                    config, data, project=env.manifest["project"]
+                )["status"] != "PASS":
                     stop.set()
                 return data
             except Exception:
