@@ -41,7 +41,6 @@ from backend.services.agent_version_info import build_host_version_view
 from backend.services.host_capabilities import _is_capability_ready_from_policy
 from backend.services.host_upgrade_gate import (
     ACTIVE_JOB_STATUSES,
-    MANUAL_BLOCKING_SESSION_SOURCES,
     UNRELEASED_NETWORK_SESSION_STATUSES,
 )
 from backend.services.host_updater import get_agent_code_version
@@ -1224,7 +1223,8 @@ def precheck_hosts_for_hot_update(
     """批量判定多台主机的安全热更新准入资格（只读，固定至多 3 次 SQL 查询）。
 
     与单机 ``begin_host_upgrade`` / 前端 ``precheckBulkHotUpdate`` 严格同源：
-    退役 → 离线/非 ONLINE → 未安装 Agent → 存在活跃 Job → 存在未释放手动/设备级供网会话。
+    退役 → ``effective_host_status`` 非 ONLINE → 未安装 Agent → 存在活跃 Job →
+    存在任意来源未释放供网会话（含 ``source="job"`` 残留，ADR-0071 v1.1 §4.2）。
     """
     ordered_ids: List[str] = []
     seen: set[str] = set()
@@ -1243,9 +1243,12 @@ def precheck_hosts_for_hot_update(
 
     installed_by_id: Dict[str, bool] = {}
     candidate_ids: List[str] = []
+    now = datetime.now(timezone.utc)
     for hid in ordered_ids:
         host = hosts_by_id.get(hid)
-        if host is None or host.retired_at is not None or host.status != "ONLINE":
+        if host is None or host.retired_at is not None:
+            continue
+        if effective_host_status(host, now=now) != "ONLINE":
             continue
         installed, _installed_at = derive_agent_installed(host)
         installed_by_id[hid] = installed
@@ -1270,7 +1273,8 @@ def precheck_hosts_for_hot_update(
             db.query(DeviceNetworkSession.host_id, func.count(DeviceNetworkSession.id))
             .filter(
                 DeviceNetworkSession.host_id.in_(candidate_ids),
-                DeviceNetworkSession.source.in_(MANUAL_BLOCKING_SESSION_SOURCES),
+                # 拦截全源未释放会话（含 source="job" 残留，ADR-0071 v1.1 §4.2）；
+                # 响应字段与 reason 名保持 manual_* 以兼容既有 API 枚举。
                 DeviceNetworkSession.status.in_(UNRELEASED_NETWORK_SESSION_STATUSES),
             )
             .group_by(DeviceNetworkSession.host_id)
@@ -1305,7 +1309,7 @@ def precheck_hosts_for_hot_update(
                     "manual_session_count": 0,
                 }
             )
-        elif host.status != "ONLINE":
+        elif effective_host_status(host, now=now) != "ONLINE":
             skipped.append(
                 {
                     "host_id": hid,
