@@ -1,6 +1,6 @@
 # 独立负向证据
 
-- **状态**：Living v1.0（2026-10-26，自 `batch-review.md` v1.2 §4 原样迁出）
+- **状态**：Living v1.1（2026-12-28，收编 `tools/dev/verify_device_lease_model.py` 与 `tools/stp_selftest` 作为状态机/恢复类单元的独立负向验证手段；v1.0 2026-10-26，自 `batch-review.md` v1.2 §4 原样迁出）
 - **触发**：复核者给出结论之前
 - **权威**：ADR-0058 D8「复核者只回答两问」；复核者必须提供独立负向证据，本文只给做法
 
@@ -11,6 +11,7 @@
 | 对象 | 等价证据 |
 |---|---|
 | 配置契约 / 模板 | 篡改 fixture 或 pin 后守卫应红 |
+| 状态机 / 并发恢复 | 使用仓库现成模型检查器 `tools/dev/verify_device_lease_model.py`（有界 BFS 租约状态机反例）或 `tools/stp_selftest`（虚拟 ADB / Compose 闭环）复现交错反例 |
 | 部署 / 激活步骤 | dry-run，或与旧基线对照 |
 | 文档流程 | 事实对账（引用的数字、链接、状态逐条核实） |
 
