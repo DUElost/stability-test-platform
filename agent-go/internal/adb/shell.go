@@ -306,7 +306,7 @@ func (c *Client) CLIExec(ctx context.Context, serial string, args ...string) (Sh
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, bin, fullArgs...)
-	cmd.Env = withADBServerEnv(os.Environ(), c.Addr)
+	cmd.Env = withADBServerEnv(minimalCLIEnv(), c.Addr)
 	configureCLIExecProcessGroup(cmd)
 	var outBuf, errBuf bytes.Buffer
 	lim := &cappedPairWriter{remaining: DefaultMaxShellOutputBytes}
@@ -319,6 +319,7 @@ func (c *Client) CLIExec(ctx context.Context, serial string, args ...string) (Sh
 		Truncated: lim.truncated,
 	}
 	if err != nil {
+		res.ExitCode = -1
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			res.ExitCode = exitErr.ExitCode()
@@ -334,6 +335,34 @@ func (c *Client) CLIExec(ctx context.Context, serial string, args ...string) (Sh
 	return res, nil
 }
 
+// minimalCLIEnv returns only the small allowlist of host environment variables
+// needed by the adb CLI, preventing secret/token leakage into child processes.
+func minimalCLIEnv() []string {
+	allowed := map[string]bool{
+		"PATH":   true,
+		"HOME":   true,
+		"TMPDIR": true,
+		"LC_ALL": true,
+		"LANG":   true,
+	}
+	env := make([]string, 0, len(allowed)+1)
+	hasPath := false
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !allowed[key] {
+			continue
+		}
+		if key == "PATH" {
+			hasPath = true
+		}
+		env = append(env, kv)
+	}
+	if !hasPath {
+		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
+	}
+	return env
+}
+
 func withADBServerEnv(base []string, addr string) []string {
 	env := make([]string, 0, len(base)+1)
 	for _, kv := range base {
@@ -343,7 +372,7 @@ func withADBServerEnv(base []string, addr string) []string {
 		env = append(env, kv)
 	}
 	if host, port, err := net.SplitHostPort(addr); err == nil {
-		env = append(env, fmt.Sprintf("ADB_SERVER_SOCKET=tcp:%s:%s", host, port))
+		env = append(env, "ADB_SERVER_SOCKET=tcp:"+net.JoinHostPort(host, port))
 	}
 	return env
 }
