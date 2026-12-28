@@ -361,3 +361,144 @@ def test_independent_followup_respects_stop_or_unsafe_evidence(tmp_path, monkeyp
     assert proof.verify_reclaim(None, {}, tmp_path, step) == 1
     assert not (step / "reclaim").exists()
     assert "abort_effective_gap" in json.loads((step / "report.json").read_bytes())["failures"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["lease_lost", "device_lease_not_held", "force_reason", "timeout_reason", "abort_local",
+     "cleanup", "lease_invalid", "teardown_lease", "teardown_timeout", "requested_false",
+     "terminal_reason"],
+)
+def test_ordinary_abort_source_conflicts_fail(fault):
+    cfg, _, r = halted()
+    job = r["platform"]["jobs"][0]
+    events = r["diagnostics"]["jobs"][SN]["events"]
+    if fault in ("lease_lost", "device_lease_not_held", "force_reason", "timeout_reason"):
+        job["terminal_reason"] = {"force_reason": "force_abort", "timeout_reason": "timeout"}.get(
+            fault, fault)
+    elif fault == "abort_local":
+        events.insert(1, dict(kind="ABORT_LOCAL", job=101, at=at(11.4)))
+    elif fault == "cleanup":
+        events.insert(1, dict(kind="CLEANUP", job=101, at=at(11.4)))
+    elif fault == "lease_invalid":
+        events.insert(1, dict(kind="lease_invalid", job=101, at=at(11.4), cycle=3))
+    elif fault == "teardown_lease":
+        events[1]["reason"] = "lease_lost"
+    elif fault == "teardown_timeout":
+        events[1]["reason"] = "timeout"
+    elif fault == "requested_false":
+        events[0]["requested"] = False
+    else:
+        events.insert(1, dict(kind="terminal_reason", job=101, at=at(11.4), reason="lease_lost"))
+    result = judge.verdict(cfg, r)
+    assert result["status"] == "FAIL"
+    assert "abort_source_conflict" in result["failures"]
+
+
+@pytest.mark.parametrize("fault", ["whole", "device", "empty", "null"])
+def test_missing_abort_snapshot_is_unverified_for_modern_round(tmp_path, fault):
+    cfg, manifest, r = halted()
+    if fault == "whole":
+        del r["abort_snapshot"]
+    elif fault == "device":
+        r["abort_snapshot"].pop(SN)
+    elif fault == "empty":
+        r["abort_snapshot"] = {}
+    else:
+        r["abort_snapshot"] = None
+    archive(tmp_path, cfg, manifest, r)
+    result = report.summarize(tmp_path)
+    assert result["status"] == "UNVERIFIED"
+    assert result["missing"] == ["abort_snapshot_missing"]
+    assert not result["failures"]
+    assert not reclaim.can_reclaim(result)
+
+
+def test_legacy_abort_without_snapshot_keeps_original_scope():
+    cfg, _, r = halted()
+    for key in ("diagnostics", "abort_request", "abort_snapshot"):
+        r.pop(key)
+    r["abort"].pop("utc_ns")
+    result = judge.verdict(cfg, r)
+    assert result["status"] == "PASS"
+    assert "abort_snapshot_missing" not in result["missing"]
+
+
+def test_source_conflict_blocks_reclaim_and_replay_stays_failed(tmp_path, monkeypatch):
+    step = tmp_path / "abort"
+    step.mkdir()
+    cfg, manifest, r = halted()
+    r["platform"]["jobs"][0]["terminal_reason"] = "lease_lost"
+    archive(step, cfg, manifest, r)
+    summary = report.summarize(step)
+    assert summary["status"] == "FAIL" and "abort_source_conflict" in summary["failures"]
+    assert not reclaim.can_reclaim(summary)
+    assert report.render(step) == 1
+    child = step / "reclaim"
+    save_follow(child, *subsequent())
+    assert report.render(step, reclaim=child) == 1
+    paired = json.loads((step / "report.json").read_bytes())
+    assert paired["status"] == "FAIL" and "abort_source_conflict" in paired["failures"]
+    assert paired["reclaim"]["status"] == "PASS"
+    monkeypatch.setattr(proof, "campaign", lambda *_a, **_k: pytest.fail("unexpected dispatch"))
+    assert proof.verify_reclaim(None, {}, tmp_path, step) == 1
+    assert "abort_source_conflict" in json.loads(
+        (step / "report.json").read_bytes())["failures"]
+
+
+def test_missing_snapshot_blocks_reclaim_and_replay_stays_unverified(tmp_path, monkeypatch):
+    step = tmp_path / "abort"
+    step.mkdir()
+    cfg, manifest, r = halted()
+    del r["abort_snapshot"]
+    archive(step, cfg, manifest, r)
+    summary = report.summarize(step)
+    assert summary["status"] == "UNVERIFIED"
+    assert summary["missing"] == ["abort_snapshot_missing"]
+    assert not reclaim.can_reclaim(summary)
+    assert report.render(step) == 2
+    child = step / "reclaim"
+    save_follow(child, *subsequent())
+    assert report.render(step, reclaim=child) == 2
+    paired = json.loads((step / "report.json").read_bytes())
+    assert paired["status"] == "UNVERIFIED" and "abort_snapshot_missing" in paired["missing"]
+    monkeypatch.setattr(proof, "campaign", lambda *_a, **_k: pytest.fail("unexpected dispatch"))
+    assert proof.verify_reclaim(None, {}, tmp_path, step) == 2
+    assert "abort_snapshot_missing" in json.loads((step / "report.json").read_bytes())["missing"]
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [("candidate", "reclaim_candidate"), ("lease", "lease_retained")],
+)
+def test_reclaim_checks_same_candidate_and_follow_lease(tmp_path, fault, code):
+    archive(tmp_path, *halted())
+    child = tmp_path / "child"
+    cfg, manifest, data = subsequent()
+    if fault == "candidate":
+        cfg = cfg.model_copy(update={"candidate": "f" * 40})
+    else:
+        data["returned"][SN]["active_lease_type"] = "held"
+    save_follow(child, cfg, manifest, data)
+    assert code in report.paired(tmp_path, child)["failures"]
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [("candidate", "candidate_mismatch"), ("manifest", "foreign_manifest")],
+)
+def test_paired_reclaim_validation_mismatch_is_failure(tmp_path, change, code):
+    archive(tmp_path, *halted())
+    child = tmp_path / "child"
+    save_follow(child, *subsequent())
+    index = json.loads((child / "index.json").read_bytes())
+    if change == "candidate":
+        index["config"]["candidate"] = "f" * 40
+    else:
+        index["manifest"]["stage"] = "5x10"
+    campaign.save(child / "index.json", index)
+    paired = report.paired(tmp_path, child)
+    assert code in paired["failures"] and not paired["missing"]
+    assert report.render(tmp_path, reclaim=child) == 1
+    result = json.loads((tmp_path / "report.json").read_bytes())
+    assert result["status"] == "FAIL" and code in result["failures"]

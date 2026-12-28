@@ -713,4 +713,150 @@ describe('useHostOperations', () => {
       expect.objectContaining({ hostId: 'h1', batchSize: 2 }),
     );
   });
+
+  it('extends rate-limit gate when a concurrent worker receives a longer Retry-After (#4605)', async () => {
+    vi.useFakeTimers();
+
+    const make429 = (seconds: number) =>
+      Object.assign(new Error(`Rate limit exceeded. Try again in ${seconds} seconds.`), {
+        status: 429,
+        originalError: {
+          response: {
+            status: 429,
+            headers: { 'retry-after': String(seconds) },
+            data: { detail: `Rate limit exceeded. Try again in ${seconds} seconds.` },
+          },
+        },
+      });
+
+    let h1Calls = 0;
+    let h2Calls = 0;
+    let rejectH1!: (reason: unknown) => void;
+    let rejectH2!: (reason: unknown) => void;
+
+    vi.mocked(api.hotUpdate.trigger).mockImplementation((hostId) => {
+      if (String(hostId) === 'h1') {
+        h1Calls += 1;
+        if (h1Calls === 1) {
+          return new Promise((_, reject) => {
+            rejectH1 = reject;
+          });
+        }
+        return Promise.resolve({ ok: true, host_id: 'h1', message: 'ok' });
+      }
+      h2Calls += 1;
+      if (h2Calls === 1) {
+        return new Promise((_, reject) => {
+          rejectH2 = reject;
+        });
+      }
+      return Promise.resolve({ ok: true, host_id: 'h2', message: 'ok' });
+    });
+
+    const { result } = renderHook(() => useHostOperations({ concurrency: 2 }));
+
+    let batchPromise!: Promise<HotUpdateBatchResult | null>;
+    act(() => {
+      batchPromise = result.current.startHotUpdateBatch([
+        { hostId: 'h1', label: 'host-1' },
+        { hostId: 'h2', label: 'host-2' },
+      ]);
+    });
+
+    // Both concurrent workers have issued their first trigger request.
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(2);
+
+    // Worker 1 receives a shorter 1s Retry-After first; worker 2 concurrently receives a longer 5s Retry-After.
+    await act(async () => {
+      rejectH1(make429(1));
+      await Promise.resolve();
+      rejectH2(make429(5));
+      await Promise.resolve();
+    });
+
+    // After 1s (the shorter gate), neither worker may retry yet because the gate was extended to 5s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(2);
+
+    // Still gated just before 5s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3999);
+    });
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(2);
+
+    // At 5000ms total wait, both workers unblock, retry, and succeed.
+    let batchResult: HotUpdateBatchResult | null = null;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      batchResult = await batchPromise;
+    });
+
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(4);
+    expect(batchResult!.succeeded).toHaveLength(2);
+    expect(batchResult!.failed).toHaveLength(0);
+  });
+
+  it('does not shorten an active longer rate-limit gate when another worker gets a shorter Retry-After (#4605)', async () => {
+    vi.useFakeTimers();
+
+    const make429 = (seconds: number) =>
+      Object.assign(new Error(`Rate limit exceeded. Try again in ${seconds} seconds.`), {
+        status: 429,
+        originalError: {
+          response: {
+            status: 429,
+            headers: { 'retry-after': String(seconds) },
+          },
+        },
+      });
+
+    let h1Calls = 0;
+    let h2Calls = 0;
+    let rejectH1!: (reason: unknown) => void;
+    let rejectH2!: (reason: unknown) => void;
+
+    vi.mocked(api.hotUpdate.trigger).mockImplementation((hostId) => {
+      if (String(hostId) === 'h1') {
+        h1Calls += 1;
+        if (h1Calls === 1) return new Promise((_, reject) => { rejectH1 = reject; });
+        return Promise.resolve({ ok: true, host_id: 'h1', message: 'ok' });
+      }
+      h2Calls += 1;
+      if (h2Calls === 1) return new Promise((_, reject) => { rejectH2 = reject; });
+      return Promise.resolve({ ok: true, host_id: 'h2', message: 'ok' });
+    });
+
+    const { result } = renderHook(() => useHostOperations({ concurrency: 2 }));
+
+    let batchPromise!: Promise<HotUpdateBatchResult | null>;
+    act(() => {
+      batchPromise = result.current.startHotUpdateBatch([
+        { hostId: 'h1', label: 'host-1' },
+        { hostId: 'h2', label: 'host-2' },
+      ]);
+    });
+
+    await act(async () => {
+      rejectH1(make429(5));
+      await Promise.resolve();
+      rejectH2(make429(1));
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4999);
+    });
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(2);
+
+    let batchResult: HotUpdateBatchResult | null = null;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      batchResult = await batchPromise;
+    });
+
+    expect(api.hotUpdate.trigger).toHaveBeenCalledTimes(4);
+    expect(batchResult!.succeeded).toHaveLength(2);
+  });
 });

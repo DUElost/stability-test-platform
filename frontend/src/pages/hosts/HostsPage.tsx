@@ -36,6 +36,8 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { PageSkeleton } from '@/components/ui/loading-skeleton';
 import {
   BULK_HOT_UPDATE_SKIP_LABEL,
+  HOT_UPDATE_PRECHECK_CHUNK_SIZE,
+  chunkItems,
   type BulkHotUpdateSkipped,
   type BulkHotUpdateTarget,
 } from './bulkHotUpdate';
@@ -1202,42 +1204,49 @@ export default function HostsPage() {
     setBulkHotUpdateProgress({ phase: 'checking', completed: 0, total: targets.length });
     try {
       const targetByKey = new Map(targets.map((t) => [String(t.id), t]));
-      let precheck: {
+      const precheck: {
         eligible: BulkHotUpdateTarget[];
         skipped: BulkHotUpdateSkipped[];
+      } = {
+        eligible: [],
+        skipped: [],
       };
       try {
-        const res = await api.hosts.hotUpdatePrecheck(targets.map((t) => t.id));
-        precheck = {
-          eligible: (res.eligible ?? []).map((item) => {
+        const chunks = chunkItems(targets, HOT_UPDATE_PRECHECK_CHUNK_SIZE);
+        let checked = 0;
+        for (const chunk of chunks) {
+          const res = await api.hosts.hotUpdatePrecheck(chunk.map((t) => t.id));
+          for (const item of res.eligible ?? []) {
             const orig = targetByKey.get(String(item.host_id));
-            return {
+            precheck.eligible.push({
               id: orig ? orig.id : resolveSelectedHostId(item.host_id, hosts),
               label: item.label || orig?.label || String(item.host_id),
-            };
-          }),
-          skipped: (res.skipped ?? []).map((item) => {
+            });
+          }
+          for (const item of res.skipped ?? []) {
             const orig = targetByKey.get(String(item.host_id));
-            return {
+            precheck.skipped.push({
               id: orig ? orig.id : resolveSelectedHostId(item.host_id, hosts),
               label: item.label || orig?.label || String(item.host_id),
               reason: item.reason,
-            };
-          }),
-        };
+            });
+          }
+          checked += chunk.length;
+          setBulkHotUpdateProgress({
+            phase: 'checking',
+            completed: checked,
+            total: targets.length,
+          });
+        }
       } catch (err: unknown) {
         toast.error(`批量热更新预检失败: ${toApiError(err).message}`);
         return;
       }
-      setBulkHotUpdateProgress({
-        phase: 'checking',
-        completed: targets.length,
-        total: targets.length,
-      });
       const activeJobs = precheck.skipped.filter((item) => item.reason === 'active_jobs').length;
-      const manualBlocked = precheck.skipped.filter(
+      const networkSessionBlocked = precheck.skipped.filter(
         (item) => item.reason === 'manual_network_session',
       ).length;
+      const retired = precheck.skipped.filter((item) => item.reason === 'retired').length;
       const unavailable = precheck.skipped.filter(
         (item) => item.reason === 'offline' || item.reason === 'not_installed',
       ).length;
@@ -1251,7 +1260,7 @@ export default function HostsPage() {
 
       if (precheck.eligible.length === 0) {
         toast.info(
-          `没有可安全热更新的主机：活跃 Job ${activeJobs} 台，手动供网 ${manualBlocked} 台，离线/未安装 ${unavailable} 台，预检失败 ${checkFailed} 台`,
+          `没有可安全热更新的主机：活跃 Job ${activeJobs} 台，未释放供网会话 ${networkSessionBlocked} 台，已退役 ${retired} 台，离线/未安装 ${unavailable} 台，预检失败 ${checkFailed} 台`,
         );
         const skippedOnly = await startHotUpdateBatch([], { skipped: skippedSeeds });
         if (skippedOnly) {
@@ -1271,7 +1280,7 @@ export default function HostsPage() {
         title: '确认安全批量热更新',
         description:
           `预检完成${scopePrefix}：可热更新 ${precheck.eligible.length} 台；` +
-          `将跳过活跃 Job ${activeJobs} 台、手动供网 ${manualBlocked} 台、离线/未安装 ${unavailable} 台、预检失败 ${checkFailed} 台。` +
+          `将跳过活跃 Job ${activeJobs} 台、未释放供网会话 ${networkSessionBlocked} 台、已退役 ${retired} 台、离线/未安装 ${unavailable} 台、预检失败 ${checkFailed} 台。` +
           '系统将以并发 2 逐台执行代码热更新及能力前置收敛，执行期间不会中止任何 Job。是否继续？',
         confirmText: `热更新 ${precheck.eligible.length} 台`,
       });

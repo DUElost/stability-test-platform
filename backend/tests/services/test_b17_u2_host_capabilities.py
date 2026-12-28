@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -233,6 +234,13 @@ def test_converge_playbook_guards_shared_packages_and_wrapper_rollback():
     first_when = tasks[0].get("when") or []
     assert any("ansible_become_password | default('') | string | length" in str(w) for w in first_when)
     assert any("ansible_user | default('') | string" in str(w) for w in first_when)
+
+    # #4606-5 P3 regression: never reference unregistered agent_priv_wrapper_copy.changed
+    assert "agent_priv_wrapper_copy" not in rendered_tasks
+    registered_vars = {t["register"] for t in tasks if isinstance(t, dict) and t.get("register")}
+    restart_when = str(tasks[idx_restart].get("when") or "")
+    referenced_changed = set(re.findall(r"([a-zA-Z_][a-zA-Z0-9_]*)\.changed", restart_when))
+    assert referenced_changed and referenced_changed <= registered_vars
 
 
 @pytest.mark.parametrize(
@@ -1635,3 +1643,340 @@ def test_start_capability_runconsole_restores_in_progress_stage_on_start_failure
         .all()
         == []
     )
+
+
+def test_b17_u1_backfill_rollback_fails_closed_and_disabled_rollback_succeeds(
+    db_session, monkeypatch
+):
+    """#4606-4 (DB): 历史 B17-U1 回填主机回滚拒绝空 allowed_usb_ports；disabled 回滚正常放行。"""
+    from backend.models.host import HostCapabilityPolicy
+    from backend.services import host_capabilities as hc_mod
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    monkeypatch.setenv("STP_USBNET_GRANT_SIGNING_KEY", priv_pem)
+    reset_network_supply_settings_cache()
+
+    host = Host(
+        id="h-4606-legacy-backfill",
+        hostname="h-4606-legacy-backfill",
+        name="h-4606-legacy-backfill",
+        ip="192.0.2.91",
+        ssh_port=22,
+        ssh_user="android",
+        ssh_auth_type="key",
+        ssh_key_path="/tmp/fake.key",
+        status="ONLINE",
+        last_heartbeat=datetime.now(timezone.utc),
+        agent_capabilities=["usb_net"],
+    )
+    db_session.add(host)
+    legacy_policy = HostCapabilityPolicy(
+        host_id=host.id,
+        capability_id="usb_net",
+        target_state="enabled",
+        allowed_usb_ports=None,
+        allowed_egresses=["direct"],
+        usbnet_max_devices=8,
+        egress_profiles=None,
+        policy_version=1,
+        updated_by="migration:b17u1a2b3c4d",
+        convergence_stage="ready",
+        target_digest=None,
+        current_digest=None,
+        missing_items=[],
+    )
+    db_session.add(legacy_policy)
+    db_session.commit()
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        hc_mod,
+        "resolve_host_ssh_credentials",
+        lambda *_a, **_k: (
+            SimpleNamespace(user="android", password=None, key_path="/tmp/fake.key", known_hosts_path=""),
+            False,
+        ),
+    )
+
+    try:
+        snap = capture_rollback_snapshot(host, legacy_policy)
+        assert snap["usbnet_enabled"] is True
+        assert snap["allowed_usb_ports"] == []
+
+        prep = prepare_capability_converge(
+            host.id,
+            capabilities=["usb_net"],
+            action="rollback",
+            rollback_snapshot=snap,
+        )
+        assert prep["ok"] is False
+        assert prep["code"] == "MISSING_POLICY"
+        assert prep["http_status"] == 422
+        assert prep["missing_items"] == ["allowed_usb_ports"]
+
+        disabled_snap = dict(snap, usbnet_enabled=False, allowed_usb_ports=[])
+        prep_disabled = prepare_capability_converge(
+            host.id,
+            capabilities=["usb_net"],
+            action="rollback",
+            rollback_snapshot=disabled_snap,
+        )
+        assert prep_disabled["ok"] is True, prep_disabled
+        try:
+            ev_arg = next(a for a in prep_disabled["cmd"] if a.startswith("@"))[1:]
+            ev = json.loads(Path(ev_arg).read_text(encoding="utf-8"))
+            assert ev["agent_usbnet_enabled"] is False
+            assert ev["agent_usbnet_allowed_usb_ports"] == []
+            assert ev["agent_usbnet_env_value"] == "false"
+        finally:
+            prep_disabled["cleanup"]()
+    finally:
+        reset_network_supply_settings_cache()
+
+
+def test_enabled_a_to_enabled_b_converge_rollback_restores_a_and_previous_digest(
+    db_session, monkeypatch
+):
+    """#4606-4 (DB): enabled(A) → PUT enabled(B) → converge → rollback 恢复 A 并回写 previous_digest。"""
+    from backend.models.host import HostCapabilityPolicy
+    from backend.services import host_capabilities as hc_mod
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    monkeypatch.setenv("STP_USBNET_GRANT_SIGNING_KEY", priv_pem)
+    reset_network_supply_settings_cache()
+
+    host = Host(
+        id="h-4606-a-to-b-db",
+        hostname="h-4606-a-to-b-db",
+        name="h-4606-a-to-b-db",
+        ip="192.0.2.92",
+        ssh_port=22,
+        ssh_user="android",
+        ssh_auth_type="key",
+        ssh_key_path="/tmp/fake.key",
+        status="ONLINE",
+        last_heartbeat=datetime.now(timezone.utc),
+        agent_capabilities=[],
+    )
+    db_session.add(host)
+    db_session.commit()
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        hc_mod,
+        "resolve_host_ssh_credentials",
+        lambda *_a, **_k: (
+            SimpleNamespace(user="android", password=None, key_path="/tmp/fake.key", known_hosts_path=""),
+            False,
+        ),
+    )
+
+    profile_a = {
+        "direct": {
+            "bridge": "br-stpusb-dir",
+            "subnet_cidr": "10.200.0.0/22",
+            "upstream_dns": ["223.5.5.5"],
+            "uplink_iface": None,
+            "local_dns_forward": False,
+            "vpn_gateway_ips": [],
+        }
+    }
+    profile_b = {
+        "direct": {
+            "bridge": "br-stpusb-dir",
+            "subnet_cidr": "10.202.0.0/22",
+            "upstream_dns": ["114.114.114.114"],
+            "uplink_iface": "eth0",
+            "local_dns_forward": False,
+            "vpn_gateway_ips": [],
+        }
+    }
+
+    try:
+        # 1) Configure & converge enabled(A)
+        hc_mod.upsert_host_capability_policy(
+            db_session,
+            host,
+            "usb_net",
+            target_state="enabled",
+            allowed_usb_ports=["1-1.1"],
+            allowed_egresses=["direct"],
+            usbnet_max_devices=4,
+            egress_profiles=profile_a,
+            updated_by="admin",
+        )
+        hc_mod._mark_policies_in_progress(
+            db_session,
+            host,
+            capabilities=["usb_net"],
+            action="converge",
+            initiated_by="admin",
+        )
+        hc_mod._persist_capability_run_outcome(
+            host.id,
+            capabilities=["usb_net"],
+            action="converge",
+            run=SimpleNamespace(status="SUCCESS", exit_code=0, run_id=None),
+            initiated_by="admin",
+        )
+        db_session.expire_all()
+        host = db_session.get(Host, host.id)
+        host.agent_capabilities = ["usb_net"]
+        hc_mod.sync_host_capabilities_from_heartbeat(
+            db_session,
+            host,
+            reported_capabilities=["usb_net"],
+            now=datetime.now(timezone.utc) + timedelta(seconds=1),
+            instance_id="inst-a",
+            reported_max_devices=4,
+        )
+        db_session.commit()
+
+        pol_a = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_a.convergence_stage == "ready"
+        digest_a = pol_a.current_digest
+        assert digest_a and digest_a == pol_a.target_digest
+
+        # 2) PUT enabled(B) captures pre-change snapshot A before overwriting policy.*
+        hc_mod.upsert_host_capability_policy(
+            db_session,
+            host,
+            "usb_net",
+            target_state="enabled",
+            allowed_usb_ports=["1-1.2", "1-1.3"],
+            allowed_egresses=["direct"],
+            usbnet_max_devices=12,
+            egress_profiles=profile_b,
+            updated_by="admin",
+        )
+        db_session.expire_all()
+        pol_put_b = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_put_b.rollback_snapshot["usbnet_enabled"] is True
+        assert pol_put_b.rollback_snapshot["allowed_usb_ports"] == ["1-1.1"]
+        assert pol_put_b.rollback_snapshot["usbnet_max_devices"] == 4
+        assert pol_put_b.rollback_snapshot["previous_digest"] == digest_a
+
+        # 3) converge(B) preserves snapshot A instead of overwriting with B
+        host = db_session.get(Host, host.id)
+        hc_mod._mark_policies_in_progress(
+            db_session,
+            host,
+            capabilities=["usb_net"],
+            action="converge",
+            initiated_by="admin",
+        )
+        db_session.expire_all()
+        pol_conv_b = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_conv_b.rollback_snapshot["allowed_usb_ports"] == ["1-1.1"]
+        assert pol_conv_b.rollback_snapshot["previous_digest"] == digest_a
+
+        hc_mod._persist_capability_run_outcome(
+            host.id,
+            capabilities=["usb_net"],
+            action="converge",
+            run=SimpleNamespace(status="SUCCESS", exit_code=0, run_id=None),
+            initiated_by="admin",
+        )
+        db_session.expire_all()
+        host = db_session.get(Host, host.id)
+        hc_mod.sync_host_capabilities_from_heartbeat(
+            db_session,
+            host,
+            reported_capabilities=["usb_net"],
+            now=datetime.now(timezone.utc) + timedelta(seconds=2),
+            instance_id="inst-b",
+            reported_max_devices=12,
+        )
+        db_session.commit()
+
+        pol_ready_b = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_ready_b.convergence_stage == "ready"
+        assert pol_ready_b.current_digest == pol_ready_b.target_digest
+        assert pol_ready_b.current_digest != digest_a
+
+        # 4) rollback prepares A (not B) and callback writes current_digest = previous_digest (digest_a)
+        prep_rb = prepare_capability_converge(
+            host.id,
+            capabilities=["usb_net"],
+            action="rollback",
+            rollback_snapshot=pol_ready_b.rollback_snapshot,
+        )
+        assert prep_rb["ok"] is True, prep_rb
+        try:
+            ev_arg = next(a for a in prep_rb["cmd"] if a.startswith("@"))[1:]
+            ev = json.loads(Path(ev_arg).read_text(encoding="utf-8"))
+            assert ev["agent_usbnet_enabled"] is True
+            assert ev["agent_usbnet_allowed_usb_ports"] == ["1-1.1"]
+            assert ev["agent_usbnet_max_devices"] == 4
+            assert ev["agent_usbnet_egress_profiles"]["direct"]["upstream_dns"] == ["223.5.5.5"]
+        finally:
+            prep_rb["cleanup"]()
+
+        hc_mod._persist_capability_run_outcome(
+            host.id,
+            capabilities=["usb_net"],
+            action="rollback",
+            run=SimpleNamespace(status="SUCCESS", exit_code=0, run_id=None),
+            initiated_by="admin",
+        )
+        db_session.expire_all()
+        pol_after_rb = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_after_rb.current_digest == digest_a
+        assert pol_after_rb.current_digest != pol_after_rb.rollback_snapshot_digest
+        assert pol_after_rb.target_digest == digest_a
+        assert pol_after_rb.allowed_usb_ports == ["1-1.1"]
+        assert pol_after_rb.usbnet_max_devices == 4
+        assert pol_after_rb.convergence_stage == "pending_verify"
+
+        # 5) Heartbeat confirms rollback back to A -> ready
+        host = db_session.get(Host, host.id)
+        hc_mod.sync_host_capabilities_from_heartbeat(
+            db_session,
+            host,
+            reported_capabilities=["usb_net"],
+            now=datetime.now(timezone.utc) + timedelta(seconds=3),
+            instance_id="inst-rb-a",
+            reported_max_devices=4,
+        )
+        db_session.commit()
+        db_session.expire_all()
+        pol_final = (
+            db_session.query(HostCapabilityPolicy)
+            .filter_by(host_id=host.id, capability_id="usb_net")
+            .one()
+        )
+        assert pol_final.convergence_stage == "ready"
+        assert pol_final.current_digest == digest_a
+        assert pol_final.target_digest == digest_a
+    finally:
+        reset_network_supply_settings_cache()

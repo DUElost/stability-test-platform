@@ -246,6 +246,113 @@ function parseUsbPortTokens(raw: string): string[] {
   return out;
 }
 
+const DEFAULT_DIRECT_EGRESS_PROFILE = {
+  bridge: 'br-stpusb-dir',
+  subnet_cidr: '10.200.0.0/22',
+  upstream_dns: ['223.5.5.5', '223.6.6.6'],
+  uplink_iface: null,
+  local_dns_forward: false,
+  vpn_gateway_ips: [],
+} as const;
+
+const USBNET_IFACE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/;
+
+function parseCommaList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of raw.split(/[\s,，]+/)) {
+    const trimmed = token.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseIpv4ToUint32(raw: string): number | null {
+  const trimmed = raw.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    value = ((value << 8) | octet) >>> 0;
+  }
+  return value;
+}
+
+function isRoutableIpv4Unicast(raw: string): boolean {
+  const value = parseIpv4ToUint32(raw);
+  if (value === null) return false;
+  if (value === 0) return false; // 0.0.0.0 unspecified
+  if ((value >>> 24) === 127) return false; // 127.0.0.0/8 loopback
+  if ((value >>> 16) === ((169 << 8) | 254)) return false; // 169.254.0.0/16 link-local
+  if ((value >>> 28) === 0xe) return false; // 224.0.0.0/4 multicast
+  if ((value >>> 28) === 0xf) return false; // 240.0.0.0/4 reserved incl. 255.255.255.255
+  return true;
+}
+
+function parseRfc1918CidrRange(
+  raw: string,
+): { start: number; end: number; normalized: string } | null {
+  const trimmed = raw.trim();
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx <= 0 || trimmed.indexOf('/', slashIdx + 1) !== -1) return null;
+  const ipPart = trimmed.slice(0, slashIdx).trim();
+  const prefixPart = trimmed.slice(slashIdx + 1).trim();
+  if (!/^\d{1,2}$/.test(prefixPart)) return null;
+  const prefix = Number(prefixPart);
+  if (prefix < 16 || prefix > 29) return null;
+  const ip = parseIpv4ToUint32(ipPart);
+  if (ip === null) return null;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  const hostMask = (~mask) >>> 0;
+  if (((ip & hostMask) >>> 0) !== 0) return null;
+  const start = ip;
+  const end = (ip | hostMask) >>> 0;
+  const in10 = start >= 0x0a000000 && end <= 0x0affffff;
+  const in172 = start >= 0xac100000 && end <= 0xac1fffff;
+  const in192 = start >= 0xc0a80000 && end <= 0xc0a8ffff;
+  if (!in10 && !in172 && !in192) return null;
+  return { start, end, normalized: `${ipPart}/${prefix}` };
+}
+
+function isValidUsbnetUplinkIface(raw: string): boolean {
+  if (!USBNET_IFACE_RE.test(raw)) return false;
+  if (raw === 'lo' || raw === 'docker0' || raw.startsWith('br-')) return false;
+  return true;
+}
+
+function extractConflictConsoleRunId(err: unknown): string | null {
+  const apiErr = toApiError(err);
+  if (apiErr.status !== 409) return null;
+  const fromDetails = apiErr.details?.console_run_id;
+  if (typeof fromDetails === 'string' && fromDetails.trim()) {
+    return fromDetails.trim();
+  }
+  const data = apiErr.responseData;
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const record = data as Record<string, unknown>;
+    const direct = record.console_run_id;
+    if (typeof direct === 'string' && direct.trim()) {
+      return direct.trim();
+    }
+    for (const key of ['detail', 'error'] as const) {
+      const nested = record[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const cid = (nested as Record<string, unknown>).console_run_id;
+        if (typeof cid === 'string' && cid.trim()) {
+          return cid.trim();
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 主机右侧标准详情抽屉（#4117 U3-1 / D2 / #465）。
  *
@@ -296,6 +403,12 @@ export function HostDetailDrawer({
   const [editUsbPorts, setEditUsbPorts] = useState('');
   const [editMaxDevices, setEditMaxDevices] = useState('4');
   const [editEgresses, setEditEgresses] = useState<string[]>(['direct']);
+  const [editBaseEgressProfiles, setEditBaseEgressProfiles] = useState<Record<string, unknown> | null>(null);
+  const [editVpnSubnetCidr, setEditVpnSubnetCidr] = useState('');
+  const [editVpnUpstreamDns, setEditVpnUpstreamDns] = useState('');
+  const [editVpnUplinkIface, setEditVpnUplinkIface] = useState('');
+  const [editVpnGatewayIps, setEditVpnGatewayIps] = useState('');
+  const [editVpnLocalDnsForward, setEditVpnLocalDnsForward] = useState(false);
   const [policySaving, setPolicySaving] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [dryRunLoading, setDryRunLoading] = useState(false);
@@ -335,6 +448,12 @@ export function HostDetailDrawer({
     setCapError(null);
     setCapSelected(['usb_net', 'flash']);
     setEditingCapId(null);
+    setEditBaseEgressProfiles(null);
+    setEditVpnSubnetCidr('');
+    setEditVpnUpstreamDns('');
+    setEditVpnUplinkIface('');
+    setEditVpnGatewayIps('');
+    setEditVpnLocalDnsForward(false);
     setPolicySaving(false);
     setPolicyError(null);
     setDryRunLoading(false);
@@ -547,6 +666,33 @@ export function HostDetailDrawer({
     setEditUsbPorts((cap.allowed_usb_ports ?? []).join(', '));
     setEditMaxDevices(cap.usbnet_max_devices != null ? String(cap.usbnet_max_devices) : '4');
     setEditEgresses(cap.allowed_egresses?.length ? cap.allowed_egresses : ['direct']);
+    const rawProfiles =
+      cap.egress_profiles &&
+      typeof cap.egress_profiles === 'object' &&
+      !Array.isArray(cap.egress_profiles)
+        ? (cap.egress_profiles as Record<string, unknown>)
+        : null;
+    setEditBaseEgressProfiles(rawProfiles);
+    const vpnProfile =
+      rawProfiles &&
+      rawProfiles.vpn &&
+      typeof rawProfiles.vpn === 'object' &&
+      !Array.isArray(rawProfiles.vpn)
+        ? (rawProfiles.vpn as Record<string, unknown>)
+        : null;
+    setEditVpnSubnetCidr(typeof vpnProfile?.subnet_cidr === 'string' ? vpnProfile.subnet_cidr : '');
+    setEditVpnUpstreamDns(
+      Array.isArray(vpnProfile?.upstream_dns)
+        ? vpnProfile.upstream_dns.filter((item): item is string => typeof item === 'string').join(', ')
+        : '',
+    );
+    setEditVpnUplinkIface(typeof vpnProfile?.uplink_iface === 'string' ? vpnProfile.uplink_iface : '');
+    setEditVpnGatewayIps(
+      Array.isArray(vpnProfile?.vpn_gateway_ips)
+        ? vpnProfile.vpn_gateway_ips.filter((item): item is string => typeof item === 'string').join(', ')
+        : '',
+    );
+    setEditVpnLocalDnsForward(Boolean(vpnProfile?.local_dns_forward));
     setPolicyError(null);
     if (cap.capability_id === 'usb_net' && host) {
       void loadOnlineUsbPorts(host.id, capSessionEpochRef.current);
@@ -578,6 +724,10 @@ export function HostDetailDrawer({
           setPolicyError('usbnet_max_devices 必须为 1–32 之间的整数');
           return;
         }
+        if (editEgresses.length === 0) {
+          setPolicyError('启用 usb_net 时至少需要选择一个出口白名单（direct 或 vpn）');
+          return;
+        }
       }
       if (parsedPorts.length > 0 || savedTargetState === 'enabled') {
         payload.allowed_usb_ports = parsedPorts;
@@ -587,6 +737,84 @@ export function HostDetailDrawer({
       }
       if (editEgresses.length > 0) {
         payload.allowed_egresses = editEgresses;
+      }
+      if (editEgresses.includes('vpn')) {
+        const vpnSubnetTrimmed = editVpnSubnetCidr.trim();
+        const vpnDnsList = parseCommaList(editVpnUpstreamDns);
+        const vpnUplinkTrimmed = editVpnUplinkIface.trim();
+        const vpnGatewayList = parseCommaList(editVpnGatewayIps);
+        const hasVpnDraft = Boolean(
+          vpnSubnetTrimmed ||
+            vpnDnsList.length > 0 ||
+            vpnUplinkTrimmed ||
+            vpnGatewayList.length > 0 ||
+            editVpnLocalDnsForward,
+        );
+        if (savedTargetState === 'enabled' || hasVpnDraft) {
+          if (!vpnSubnetTrimmed || vpnDnsList.length === 0) {
+            setPolicyError(
+              '勾选 vpn 出口时必须填写 VPN 出口配置（egress_profiles.vpn）：子网 CIDR（如 10.200.4.0/22）与上游 DNS（如 223.5.5.5）',
+            );
+            return;
+          }
+          const vpnRange = parseRfc1918CidrRange(vpnSubnetTrimmed);
+          if (!vpnRange) {
+            setPolicyError(
+              'VPN 子网 CIDR 必须是无主机位的 RFC 1918 私网段，且前缀长度为 /16–/29（如 10.200.4.0/22）',
+            );
+            return;
+          }
+          if (vpnDnsList.length > 8 || vpnDnsList.some((ip) => !isRoutableIpv4Unicast(ip))) {
+            setPolicyError('VPN 上游 DNS 必须为 1–8 个合法单播 IPv4 地址（逗号分隔）');
+            return;
+          }
+          if (vpnUplinkTrimmed && !isValidUsbnetUplinkIface(vpnUplinkTrimmed)) {
+            setPolicyError('VPN 上行网卡名格式无效（1–15 位字母/数字/._-，且不能为 lo、docker0 或 br-*）');
+            return;
+          }
+          if (vpnGatewayList.length > 8 || vpnGatewayList.some((ip) => !isRoutableIpv4Unicast(ip))) {
+            setPolicyError('VPN 网关 IP 最多 8 个，且必须为合法单播 IPv4 地址（逗号分隔）');
+            return;
+          }
+          const nextProfiles: Record<string, unknown> = {};
+          if (editEgresses.includes('direct')) {
+            const existingDirect =
+              editBaseEgressProfiles &&
+              editBaseEgressProfiles.direct &&
+              typeof editBaseEgressProfiles.direct === 'object' &&
+              !Array.isArray(editBaseEgressProfiles.direct)
+                ? (editBaseEgressProfiles.direct as Record<string, unknown>)
+                : null;
+            const directProfile = existingDirect
+              ? { ...existingDirect }
+              : {
+                  ...DEFAULT_DIRECT_EGRESS_PROFILE,
+                  upstream_dns: [...DEFAULT_DIRECT_EGRESS_PROFILE.upstream_dns],
+                  vpn_gateway_ips: [],
+                };
+            const directCidr =
+              typeof directProfile.subnet_cidr === 'string'
+                ? directProfile.subnet_cidr
+                : DEFAULT_DIRECT_EGRESS_PROFILE.subnet_cidr;
+            const directRange = parseRfc1918CidrRange(directCidr);
+            if (directRange && vpnRange.start <= directRange.end && directRange.start <= vpnRange.end) {
+              setPolicyError(
+                `VPN 子网 CIDR（${vpnRange.normalized}）与 direct 子网（${directRange.normalized}）重叠，请填写互不重叠的 RFC 1918 网段`,
+              );
+              return;
+            }
+            nextProfiles.direct = directProfile;
+          }
+          nextProfiles.vpn = {
+            bridge: 'br-stpusb-vpn',
+            subnet_cidr: vpnRange.normalized,
+            upstream_dns: vpnDnsList,
+            uplink_iface: vpnUplinkTrimmed || null,
+            local_dns_forward: editVpnLocalDnsForward,
+            vpn_gateway_ips: vpnGatewayList,
+          };
+          payload.egress_profiles = nextProfiles;
+        }
       }
     }
 
@@ -694,13 +922,14 @@ export function HostDetailDrawer({
       if (!isCapSessionCurrent(targetHostId, epoch) || convergeSeqRef.current !== convergeSeq) {
         return;
       }
-      const ax = err as { response?: { status?: number; data?: { detail?: { console_run_id?: string } } } };
-      const existingCid = ax?.response?.status === 409 ? ax?.response?.data?.detail?.console_run_id : null;
+      const apiErr = toApiError(err);
+      const existingCid = extractConflictConsoleRunId(apiErr);
       if (existingCid) {
         setActiveCapConsoleId(existingCid);
+        setCapActionMessage(`已有能力收敛任务运行中，已自动附着（RunConsole ${existingCid}）`);
         pollCapabilityRunUntilTerminal(targetHostId, existingCid, epoch);
       } else {
-        setCapError(toApiError(err).message || '触发能力收敛失败');
+        setCapError(apiErr.message || '触发能力收敛失败');
       }
     } finally {
       if (isCapSessionCurrent(targetHostId, epoch) && convergeSeqRef.current === convergeSeq) {
@@ -728,13 +957,24 @@ export function HostDetailDrawer({
       setRollbackCapId(null);
       setRollbackReason('');
       setActiveCapConsoleId(res.console_run_id);
-      setCapActionMessage(`已启动 ${capId} 受控回退（仅回退远端配置，不改写 DB 策略 target_state）`);
+      setCapActionMessage(
+        `已启动 ${capId} 受控回退（回退成功后将按快照同步恢复对应的 DB 策略与 target_state）`,
+      );
       pollCapabilityRunUntilTerminal(targetHostId, res.console_run_id, epoch);
     } catch (err) {
       if (!isCapSessionCurrent(targetHostId, epoch) || rollbackSeqRef.current !== rollbackSeq) {
         return;
       }
-      setCapError(toApiError(err).message || '触发受控回退失败');
+      const apiErr = toApiError(err);
+      const existingCid = extractConflictConsoleRunId(apiErr);
+      if (existingCid) {
+        setRollbackCapId(null);
+        setActiveCapConsoleId(existingCid);
+        setCapActionMessage(`已有能力任务运行中，已自动附着（RunConsole ${existingCid}）`);
+        pollCapabilityRunUntilTerminal(targetHostId, existingCid, epoch);
+      } else {
+        setCapError(apiErr.message || '触发受控回退失败');
+      }
     } finally {
       if (isCapSessionCurrent(targetHostId, epoch) && rollbackSeqRef.current === rollbackSeq) {
         setRollbackLoading(false);
@@ -1617,13 +1857,14 @@ export function HostDetailDrawer({
                                         key={egress}
                                         type="button"
                                         data-testid={`host-cap-egress-${egress}`}
-                                        onClick={() =>
+                                        onClick={() => {
+                                          setPolicyError(null);
                                           setEditEgresses((prev) =>
                                             prev.includes(egress)
                                               ? prev.filter((item) => item !== egress)
                                               : [...prev, egress],
-                                          )
-                                        }
+                                          );
+                                        }}
                                         className={cn(
                                           'rounded border px-2 py-0.5 font-mono text-[11px]',
                                           active
@@ -1636,6 +1877,78 @@ export function HostDetailDrawer({
                                     );
                                   })}
                                 </div>
+                                {editEgresses.includes('vpn') ? (
+                                  <div
+                                    data-testid="host-cap-usbnet-vpn-profile-panel"
+                                    className="space-y-2 rounded border border-border/80 bg-muted/20 p-2 sm:col-span-2"
+                                  >
+                                    <div className="text-[11px] text-muted-foreground">
+                                      VPN 出口配置（<code className="font-mono text-foreground">egress_profiles.vpn</code>
+                                      ，固定网桥 <code className="font-mono text-foreground">br-stpusb-vpn</code>
+                                      ，子网须为互不重叠的 RFC 1918 私网段）
+                                    </div>
+                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                      <label className="space-y-1 text-[11px]">
+                                        <span className="text-muted-foreground">
+                                          VPN 子网 CIDR *（/16–/29）
+                                        </span>
+                                        <Input
+                                          data-testid="host-cap-vpn-subnet-input"
+                                          value={editVpnSubnetCidr}
+                                          onChange={(e) => setEditVpnSubnetCidr(e.target.value)}
+                                          placeholder="10.200.4.0/22"
+                                          className="h-7 bg-card font-mono text-xs"
+                                        />
+                                      </label>
+                                      <label className="space-y-1 text-[11px]">
+                                        <span className="text-muted-foreground">
+                                          VPN 上游 DNS *（逗号分隔）
+                                        </span>
+                                        <Input
+                                          data-testid="host-cap-vpn-dns-input"
+                                          value={editVpnUpstreamDns}
+                                          onChange={(e) => setEditVpnUpstreamDns(e.target.value)}
+                                          placeholder="223.5.5.5, 223.6.6.6"
+                                          className="h-7 bg-card font-mono text-xs"
+                                        />
+                                      </label>
+                                      <label className="space-y-1 text-[11px]">
+                                        <span className="text-muted-foreground">
+                                          VPN 上行网卡（可选）
+                                        </span>
+                                        <Input
+                                          data-testid="host-cap-vpn-uplink-input"
+                                          value={editVpnUplinkIface}
+                                          onChange={(e) => setEditVpnUplinkIface(e.target.value)}
+                                          placeholder="tun0"
+                                          className="h-7 bg-card font-mono text-xs"
+                                        />
+                                      </label>
+                                      <label className="space-y-1 text-[11px]">
+                                        <span className="text-muted-foreground">
+                                          VPN 网关 IP（可选，逗号分隔）
+                                        </span>
+                                        <Input
+                                          data-testid="host-cap-vpn-gateways-input"
+                                          value={editVpnGatewayIps}
+                                          onChange={(e) => setEditVpnGatewayIps(e.target.value)}
+                                          placeholder="198.51.100.1"
+                                          className="h-7 bg-card font-mono text-xs"
+                                        />
+                                      </label>
+                                    </div>
+                                    <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                      <input
+                                        type="checkbox"
+                                        data-testid="host-cap-vpn-local-dns-checkbox"
+                                        checked={editVpnLocalDnsForward}
+                                        onChange={(e) => setEditVpnLocalDnsForward(e.target.checked)}
+                                        className="h-3.5 w-3.5 rounded border-border"
+                                      />
+                                      <span>启用本地 DNS 转发（local_dns_forward）</span>
+                                    </label>
+                                  </div>
+                                ) : null}
                               </div>
                             ) : null}
 
@@ -1678,7 +1991,7 @@ export function HostDetailDrawer({
                             className="mt-2.5 space-y-2 rounded border border-warning/40 bg-warning/10 p-2.5 text-xs"
                           >
                             <div className="font-medium text-warning-text">
-                              受控配置回退说明：仅回退远端配置，不改写 DB 策略 target_state；若需停止下次收敛请同步调整策略。
+                              受控配置回退说明：将按上一次收敛前快照回退远端配置；回退成功后后端会同步恢复对应的 DB 策略与 target_state（若快照为禁用态且当前策略仍为启用，请在回退后按需调整目标状态以防下次收敛重新启用）。
                             </div>
                             <Input
                               data-testid={`host-cap-rollback-reason-${cap.capability_id}`}

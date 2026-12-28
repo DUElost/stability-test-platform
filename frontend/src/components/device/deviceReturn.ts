@@ -26,7 +26,8 @@ export function disarmResultLabel(value: string): string {
 
 /** 事件屏障义务族（仅在 returnState 存在条目时参与聚合，缺失不拉低已归还）。 */
 export const FLASH_INTEGRITY_FAMILY = 'flash_integrity' as const;
-export const EVENT_SCOPED_FAMILIES = [FLASH_INTEGRITY_FAMILY] as const;
+export const AGING_DDR_FAMILY = 'aging-ddr' as const;
+export const EVENT_SCOPED_FAMILIES = [FLASH_INTEGRITY_FAMILY, AGING_DDR_FAMILY] as const;
 
 /** 常驻义务族（ADR-0061 / B13 / B18 U1 共享契约 6 族；缺失按未验证处理）。 */
 export const STANDING_FAMILIES = [
@@ -49,6 +50,7 @@ export const FAMILY_LABELS: Record<string, string> = {
   monkey: 'Monkey',
   usb_net: 'USB 供网',
   flash_integrity: '刷机完整性',
+  'aging-ddr': 'Aging DDR',
 };
 
 export function familyLabel(family: string): string {
