@@ -41,10 +41,15 @@ from backend.models.host import Device
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType, PlanRunStatus
 from backend.models.job import JobInstance
 from backend.models.log_funnel_v2 import V2JobStreamState
+from backend.models.network_session import (
+    ACTIVE_NETWORK_SESSION_STATUSES,
+    DeviceNetworkSession,
+)
 from backend.models.plan_run import PlanRun
 from backend.services.admission_v2 import classify_plan_run_engine
 from backend.services.audit_writer import record_audit_async
 from backend.services.job_terminalization import on_job_terminal
+from backend.services.network_return import settle_job_network_session_async
 from backend.services.telemetry_kv import _derive_device_business_status, encode_kv_segment
 
 logger = logging.getLogger(__name__)
@@ -358,6 +363,22 @@ async def abort_plan_run_v2(
             ).scalars().all()
             devices_by_id = {int(dev.id): dev for dev in device_rows}
 
+        # H2 / I5：在 DeviceLease 之前按 id ASC 预锁未发布作业的活跃网络会话
+        # （锁序 Device → DeviceNetworkSession → DeviceLease）。
+        if unpublished_ids:
+            (
+                await db.execute(
+                    select(DeviceNetworkSession)
+                    .where(
+                        DeviceNetworkSession.job_instance_id.in_(sorted(unpublished_ids)),
+                        DeviceNetworkSession.source == "job",
+                        DeviceNetworkSession.status.in_(ACTIVE_NETWORK_SESSION_STATUSES),
+                    )
+                    .order_by(DeviceNetworkSession.id)
+                    .with_for_update()
+                )
+            ).scalars().all()
+
         leases_by_job: dict[int, DeviceLease] = {}
         if job_ids:
             lease_rows = (
@@ -403,6 +424,16 @@ async def abort_plan_run_v2(
                 lease.status = LeaseStatus.RELEASED.value
                 lease.released_at = now_dt
                 released_device_ids.append(int(job.device_id))
+
+            # H2：释放未发布 WiFi 作业残留的 RESERVED DeviceNetworkSession
+            # （同事务；按已预锁的 Device → DeviceNetworkSession → DeviceLease 锁序）。
+            await settle_job_network_session_async(
+                db,
+                device_id=int(job.device_id),
+                job_id=jid,
+                results={},
+                now=now_dt,
+            )
 
             state = states_by_job.get(jid)
             if state is None:
