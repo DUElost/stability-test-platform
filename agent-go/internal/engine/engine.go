@@ -31,6 +31,14 @@ const (
 	// Stage 4A check_boot_completed readiness gate on online-expected jobs
 	// (ADR-0072 D2.1: default_abnormal_offline_seconds = 1800).
 	DefaultBootCompletedRestartBudget = 1800 * time.Second
+
+	// terminalOutboxMaxAttempts bounds durable terminal completion report
+	// enqueue retries so a full disk cannot keep a job goroutine alive forever
+	// or block Shutdown.
+	terminalOutboxMaxAttempts = 4
+	// terminalOutboxInitialBackoff is the initial delay between terminal outbox
+	// enqueue retries; it doubles after each failed retry.
+	terminalOutboxInitialBackoff = 100 * time.Millisecond
 )
 
 var (
@@ -48,6 +56,11 @@ var (
 
 	// ErrStaleFencing indicates an abort or resume carried a stale epoch or mismatched lease token.
 	ErrStaleFencing = errors.New("engine: stale execution_epoch or mismatched lease_fencing_token")
+
+	// ErrTerminalReportNotPersisted indicates the authoritative terminal
+	// completion report could not be written to the durable outbox after
+	// bounded retries and was surfaced through OnError.
+	ErrTerminalReportNotPersisted = errors.New("engine: terminal completion report not persisted to durable outbox")
 )
 
 // EventSink is the narrow JetStream/KV publish surface needed by Manager
@@ -458,7 +471,7 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 	if !ok {
 		return ErrJobNotActive
 	}
-	if handle.leaseFencingToken > 0 && resp.GetLeaseFencingToken() != handle.leaseFencingToken {
+	if handle.leaseFencingToken == 0 || resp.GetLeaseFencingToken() == 0 || resp.GetLeaseFencingToken() != handle.leaseFencingToken {
 		return fmt.Errorf("%w: resume lease token %d != active %d", ErrStaleFencing, resp.GetLeaseFencingToken(), handle.leaseFencingToken)
 	}
 	if resp.GetGranted() && resp.GetGrantedExecutionEpoch() > handle.currentEpoch() {
@@ -1194,11 +1207,16 @@ func (m *Manager) runJob(
 	// continue after the terminal report is handed to the outbox.
 	stopKeepalive()
 
-	if _, err := m.outbox.EnqueueAndNotify(report); err != nil {
-		m.reportErr(info.JobID, "outbox_enqueue", err)
-	}
+	// Retry the durable terminal enqueue with bounded attempts/backoff and
+	// shutdown-aware waits. Exhaustion is surfaced via OnError so a full disk
+	// never silently drops the terminal state or blocks Shutdown().
+	_ = m.enqueueTerminalReportWithRetry(info.JobID, report)
 
-	// Release active in-memory registration ONLY AFTER durable outbox write completes.
+	// Release active in-memory registration ONLY AFTER the durable outbox write
+	// has been attempted to completion (persisted, or bounded retries exhausted
+	// with an explicit outbox_enqueue_exhausted error signal). Retaining the
+	// registration on failure would keep the device serial wedged forever with
+	// no recovery path after disk-full retries are exhausted.
 	m.mu.Lock()
 	m.recordHighWaterLocked(info.JobID, finalEpoch)
 	delete(m.activeJobs, info.JobID)
@@ -1206,6 +1224,51 @@ func (m *Manager) runJob(
 		delete(m.bySerial, info.DeviceSerial)
 	}
 	m.mu.Unlock()
+}
+
+// enqueueTerminalReportWithRetry persists the authoritative terminal completion
+// report into the durable outbox with bounded, shutdown-aware retries. Every
+// failed attempt is recorded via OnError; exhausting retries (or shutdown
+// cancelling the backoff wait) emits a clear outbox_enqueue_exhausted signal
+// wrapping ErrTerminalReportNotPersisted instead of silently losing the report.
+func (m *Manager) enqueueTerminalReportWithRetry(jobID int64, report *agentv2.JobCompletionReport) error {
+	backoff := terminalOutboxInitialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= terminalOutboxMaxAttempts; attempt++ {
+		if _, err := m.outbox.EnqueueAndNotify(report); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		m.reportErr(
+			jobID,
+			"outbox_enqueue",
+			fmt.Errorf("attempt %d/%d: %w", attempt, terminalOutboxMaxAttempts, lastErr),
+		)
+		shutdownAborted := m.mainRootCtx.Err() != nil
+		if attempt >= terminalOutboxMaxAttempts || shutdownAborted {
+			exhaustedErr := fmt.Errorf(
+				"%w: job=%d completion_id=%s attempts=%d shutdown=%t: %v",
+				ErrTerminalReportNotPersisted, jobID, report.GetCompletionId(), attempt, shutdownAborted, lastErr,
+			)
+			m.reportErr(jobID, "outbox_enqueue_exhausted", exhaustedErr)
+			return exhaustedErr
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+			backoff *= 2
+		case <-m.mainRootCtx.Done():
+			timer.Stop()
+			exhaustedErr := fmt.Errorf(
+				"%w: job=%d completion_id=%s attempts=%d shutdown=true: %v",
+				ErrTerminalReportNotPersisted, jobID, report.GetCompletionId(), attempt, lastErr,
+			)
+			m.reportErr(jobID, "outbox_enqueue_exhausted", exhaustedErr)
+			return exhaustedErr
+		}
+	}
+	return lastErr
 }
 
 func (m *Manager) runMonitor4ALoop(
@@ -1739,6 +1802,9 @@ func validateDispatch(cmd *agentv2.StageDispatchCommand, expectedHostID string) 
 	if cmd.GetExecutionEpoch() == 0 {
 		return fmt.Errorf("%w: execution_epoch must be > 0", ErrInvalidDispatch)
 	}
+	if cmd.GetLeaseFencingToken() == 0 {
+		return fmt.Errorf("%w: lease_fencing_token must be > 0", ErrInvalidDispatch)
+	}
 	if len(cmd.GetSteps()) == 0 {
 		return fmt.Errorf("%w: steps must not be empty", ErrInvalidDispatch)
 	}
@@ -1755,7 +1821,7 @@ func checkFencing(handle *activeJobHandle, serial string, epoch, leaseToken uint
 	if epoch == 0 || epoch < handle.currentEpoch() {
 		return fmt.Errorf("%w: epoch %d < active %d", ErrStaleFencing, epoch, handle.currentEpoch())
 	}
-	if handle.leaseFencingToken > 0 && leaseToken != handle.leaseFencingToken {
+	if handle.leaseFencingToken == 0 || leaseToken == 0 || leaseToken != handle.leaseFencingToken {
 		return fmt.Errorf("%w: lease token %d != active %d", ErrStaleFencing, leaseToken, handle.leaseFencingToken)
 	}
 	return nil

@@ -46,6 +46,8 @@ from backend.services.log_funnel_v2 import (
     UPLOAD_STATE_VERIFIED,
     PoisonPayloadError,
     V2LogFunnelConsumer,
+    _PendingGrantDispatch,
+    _publish_representative_grant_or_rollback,
     build_representative_object_key,
     dispatch_funnel_envelope_bytes,
     host_command_subject,
@@ -92,6 +94,7 @@ class _FakeObjectStore:
         )
         self.objects: dict[str, StoredObjectMeta] = {}
         self.raise_on_stat: Optional[Exception] = None
+        self.raise_on_presign: Optional[Exception] = None
 
     def bucket_for_role(self, role: ObjectRole) -> str:
         assert role == ObjectRole.EVIDENCE
@@ -104,6 +107,8 @@ class _FakeObjectStore:
         object_key: str,
         ttl_seconds: Optional[int] = None,
     ) -> PresignedUrlGrant:
+        if self.raise_on_presign is not None:
+            raise self.raise_on_presign
         safe = validate_object_key(object_key)
         ttl = int(ttl_seconds or 900)
         return PresignedUrlGrant(
@@ -1552,3 +1557,422 @@ async def test_reconcile_expired_grants_isolates_publish_failure_and_backfills_u
         ).scalar_one()
         assert row_a2.upload_state == UPLOAD_STATE_GRANTED
         assert row_a2.is_representative is True
+
+
+# ── 10. #4697 U5：代表授权异常回滚、空 host_id 候选过滤与 grace 回收窗口 ────────
+
+
+def _u5_occurrence_summary(
+    *,
+    root_id: int,
+    job_id: int,
+    host_id: str,
+    serial: str,
+    occurrence_key: str,
+    issue_signature: str,
+    occurred_at_ms: int,
+    token: int = 1,
+) -> agent_v2_pb2.LogOccurrenceSummary:
+    return agent_v2_pb2.LogOccurrenceSummary(
+        plan_run_id=root_id,
+        root_plan_run_id=root_id,
+        job_id=job_id,
+        host_id=host_id,
+        device_serial=serial,
+        platform=agent_v2_pb2.DEVICE_PLATFORM_MTK,
+        build_version="V500",
+        occurrence_key=occurrence_key,
+        issue_signature=issue_signature,
+        risk_level=agent_v2_pb2.RISK_LEVEL_B,
+        event_dir_name="db.01.JE",
+        occurred_at_unix_ms=occurred_at_ms,
+        execution_epoch=1,
+        lease_fencing_token=token,
+        stream_seq=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_u5_presign_put_failure_rolls_back_granted_placeholder(async_db_factory):
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 960000 + int(uuid.uuid4().int % 10000)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    occ_1 = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_2 = uuid.uuid4().hex + uuid.uuid4().hex
+    sig = "mtk|JE|com.u5.presign"
+
+    store.raise_on_presign = ObjectStoreError("simulated presign_put failure")
+    with pytest.raises(ObjectStoreError, match="simulated presign_put failure"):
+        await ingest_log_occurrence(
+            _u5_occurrence_summary(
+                root_id=root_id, job_id=96101, host_id="host-u5-a",
+                serial="SER-U5-A", occurrence_key=occ_1, issue_signature=sig,
+                occurred_at_ms=now_ms,
+            ),
+            session_factory=async_db_factory,
+            bus=bus,
+            store=store,
+        )
+
+    assert bus.published == []
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ_1)
+            )
+        ).scalar_one()
+        assert row.upload_state == UPLOAD_STATE_NONE
+        assert row.upload_state == "NONE"
+        assert row.is_representative is False
+        assert row.upload_grant_id is None
+        assert row.upload_bucket is None
+        assert row.upload_object_key is None
+        assert row.upload_granted_at is None
+
+    # 占位已回滚后下一发生可重新申领（无孤儿 GRANTED 占住唯一索引槽位）。
+    store.raise_on_presign = None
+    res_2 = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96102, host_id="host-u5-b",
+            serial="SER-U5-B", occurrence_key=occ_2, issue_signature=sig,
+            occurred_at_ms=now_ms + 100, token=2,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert res_2.grant_issued is True
+    assert len(bus.published) == 1
+
+
+@pytest.mark.parametrize("bad_host_id", ["", "   "])
+@pytest.mark.asyncio
+async def test_u5_blank_host_id_publish_rolls_back_granted_placeholder(
+    async_db_factory, bad_host_id
+):
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 961000 + int(uuid.uuid4().int % 10000)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    occ = uuid.uuid4().hex + uuid.uuid4().hex
+
+    res = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96201, host_id="host-u5-blank",
+            serial="SER-U5-BLANK", occurrence_key=occ,
+            issue_signature="mtk|JE|com.u5.blankhost", occurred_at_ms=now_ms,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert res.grant_issued is True
+    assert len(bus.published) == 1
+
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ)
+            )
+        ).scalar_one()
+        dispatch = _PendingGrantDispatch(
+            occurrence_row_id=int(row.id),
+            grant_id=str(row.upload_grant_id),
+            occurrence_key=str(row.occurrence_key),
+            issue_signature=str(row.issue_signature),
+            host_id=bad_host_id,
+            device_serial=str(row.device_serial),
+            bucket=str(row.upload_bucket),
+            object_key=str(row.upload_object_key),
+            execution_epoch=int(row.execution_epoch),
+            lease_fencing_token=int(row.lease_fencing_token),
+        )
+
+    with pytest.raises(ValueError):
+        await _publish_representative_grant_or_rollback(
+            dispatch,
+            store=store,
+            bus=bus,
+            session_factory=async_db_factory,
+            grant_ttl_seconds=900,
+        )
+
+    # 部署消息构造/发布前即失败，不得再发出任何 NATS 指令。
+    assert len(bus.published) == 1
+    async with async_db_factory() as session:
+        row = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ)
+            )
+        ).scalar_one()
+        assert row.upload_state == UPLOAD_STATE_NONE
+        assert row.upload_state == "NONE"
+        assert row.is_representative is False
+        assert row.upload_grant_id is None
+        assert row.upload_bucket is None
+        assert row.upload_object_key is None
+        assert row.upload_granted_at is None
+
+
+@pytest.mark.asyncio
+async def test_u5_try_claim_skips_empty_and_whitespace_host_id_candidates(async_db_factory):
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 962000 + int(uuid.uuid4().int % 10000)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    occ_empty = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_ws = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_valid = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_blank_only = uuid.uuid4().hex + uuid.uuid4().hex
+    sig = "mtk|ANR|com.u5.claim"
+
+    # 空 host_id 候选入库后不申领授权。
+    r_empty = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96301, host_id="",
+            serial="SER-U5-EMPTY", occurrence_key=occ_empty,
+            issue_signature=sig, occurred_at_ms=now_ms,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert r_empty.accepted is True
+    assert r_empty.grant_issued is False
+
+    # 全空白 host_id（ingest 归一为空后，模拟库内已存在空白行）。
+    r_ws = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96302, host_id="   ",
+            serial="SER-U5-WS", occurrence_key=occ_ws,
+            issue_signature=sig, occurred_at_ms=now_ms + 1, token=2,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert r_ws.accepted is True
+    assert r_ws.grant_issued is False
+    async with async_db_factory() as session:
+        row_ws = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.occurrence_key == occ_ws)
+            )
+        ).scalar_one()
+        row_ws.host_id = "   "
+        await session.commit()
+    assert bus.published == []
+
+    # 合法 host_id 候选必须跳过前两条不可投递行，直接被选中并成功发布授权。
+    r_valid = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96303, host_id="host-u5-valid",
+            serial="SER-U5-VALID", occurrence_key=occ_valid,
+            issue_signature=sig, occurred_at_ms=now_ms + 2, token=3,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert r_valid.grant_issued is True
+    assert len(bus.published) == 1
+    env = agent_v2_pb2.Envelope()
+    env.ParseFromString(bus.published[0][1])
+    grant = env.representative_upload_grant
+    assert grant.host_id == "host-u5-valid"
+    assert grant.occurrence_key == occ_valid
+
+    async with async_db_factory() as session:
+        rows = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.root_plan_run_id == root_id)
+            )
+        ).scalars().all()
+        by_key = {r.occurrence_key: r for r in rows}
+        assert by_key[occ_empty].upload_state == UPLOAD_STATE_NONE
+        assert by_key[occ_empty].is_representative is False
+        assert by_key[occ_ws].upload_state == UPLOAD_STATE_NONE
+        assert by_key[occ_ws].is_representative is False
+        assert by_key[occ_valid].upload_state == UPLOAD_STATE_GRANTED
+        assert by_key[occ_valid].is_representative is True
+
+    # 独立问题组仅有空白 host_id 候选：兜底补选不得选中并发布不可投递授权。
+    r_blank_only = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96304, host_id="",
+            serial="SER-U5-BLANKONLY", occurrence_key=occ_blank_only,
+            issue_signature="mtk|ANR|com.u5.blankonly",
+            occurred_at_ms=now_ms + 3, token=4,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+    )
+    assert r_blank_only.accepted is True
+    assert r_blank_only.grant_issued is False
+    expired_n, failover_n = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=LogFunnelV2Settings(stp_v2_log_funnel_grant_ttl_seconds=900),
+        now=datetime.now(timezone.utc),
+        root_plan_run_id=root_id,
+    )
+    assert (expired_n, failover_n) == (0, 0)
+    assert len(bus.published) == 1
+
+
+@pytest.mark.asyncio
+async def test_u5_reconcile_expired_grants_honors_grace_window_and_override(async_db_factory):
+    bus = _FakeNatsBus()
+    store = _FakeObjectStore()
+    root_id = 963000 + int(uuid.uuid4().int % 10000)
+    t0 = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+    ttl = 900
+    occ_1 = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_2 = uuid.uuid4().hex + uuid.uuid4().hex
+    sig = "mtk|KE|com.u5.grace"
+
+    r1 = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96401, host_id="host-u5-g1",
+            serial="SER-U5-G1", occurrence_key=occ_1, issue_signature=sig,
+            occurred_at_ms=int(t0.timestamp() * 1000),
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        now=t0,
+    )
+    assert r1.grant_issued is True
+    await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_id, job_id=96402, host_id="host-u5-g2",
+            serial="SER-U5-G2", occurrence_key=occ_2, issue_signature=sig,
+            occurred_at_ms=int((t0 + timedelta(seconds=1)).timestamp() * 1000),
+            token=2,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        now=t0 + timedelta(seconds=1),
+    )
+    assert len(bus.published) == 1
+
+    settings = LogFunnelV2Settings(stp_v2_log_funnel_grant_ttl_seconds=ttl)
+
+    # grace 窗口内与精确 ttl+grace 边界均不得误回收在途 GRANTED。
+    n_in, f_in = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=settings,
+        now=t0 + timedelta(seconds=ttl + 29),
+        root_plan_run_id=root_id,
+    )
+    assert (n_in, f_in) == (0, 0)
+    n_edge, f_edge = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=settings,
+        now=t0 + timedelta(seconds=ttl + 30),
+        root_plan_run_id=root_id,
+    )
+    assert (n_edge, f_edge) == (0, 0)
+    assert len(bus.published) == 1
+
+    async with async_db_factory() as session:
+        rows = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.root_plan_run_id == root_id)
+            )
+        ).scalars().all()
+        by_key = {r.occurrence_key: r for r in rows}
+        assert by_key[occ_1].upload_state == UPLOAD_STATE_GRANTED
+        assert by_key[occ_1].is_representative is True
+        assert by_key[occ_2].upload_state == UPLOAD_STATE_NONE
+
+    # 超过 ttl+grace 后正常回收并补选下一候选。
+    n_out, f_out = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=settings,
+        now=t0 + timedelta(seconds=ttl + 31),
+        root_plan_run_id=root_id,
+    )
+    assert (n_out, f_out) == (1, 1)
+    assert len(bus.published) == 2
+    env_2 = agent_v2_pb2.Envelope()
+    env_2.ParseFromString(bus.published[1][1])
+    grant_2 = env_2.representative_upload_grant
+    assert grant_2.occurrence_key == occ_2
+    assert grant_2.host_id == "host-u5-g2"
+    async with async_db_factory() as session:
+        rows = (
+            await session.execute(
+                select(V2LogOccurrence).where(V2LogOccurrence.root_plan_run_id == root_id)
+            )
+        ).scalars().all()
+        by_key = {r.occurrence_key: r for r in rows}
+        assert by_key[occ_1].upload_state == UPLOAD_STATE_FAILED
+        assert by_key[occ_1].upload_error == "grant_expired"
+        assert by_key[occ_2].upload_state == UPLOAD_STATE_GRANTED
+        assert by_key[occ_2].is_representative is True
+
+    # 函数参数 grace_seconds 覆盖默认常量：默认 30s 下 ttl+60 已到期，
+    # 显式 120s 时必须延后到 ttl+120 之后才回收。
+    root_override = 964000 + int(uuid.uuid4().int % 10000)
+    occ_a = uuid.uuid4().hex + uuid.uuid4().hex
+    occ_b = uuid.uuid4().hex + uuid.uuid4().hex
+    r_a = await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_override, job_id=96411, host_id="host-u5-o1",
+            serial="SER-U5-O1", occurrence_key=occ_a,
+            issue_signature="mtk|KE|com.u5.graceoverride",
+            occurred_at_ms=int(t0.timestamp() * 1000),
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        now=t0,
+    )
+    assert r_a.grant_issued is True
+    await ingest_log_occurrence(
+        _u5_occurrence_summary(
+            root_id=root_override, job_id=96412, host_id="host-u5-o2",
+            serial="SER-U5-O2", occurrence_key=occ_b,
+            issue_signature="mtk|KE|com.u5.graceoverride",
+            occurred_at_ms=int((t0 + timedelta(seconds=1)).timestamp() * 1000),
+            token=2,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        now=t0 + timedelta(seconds=1),
+    )
+    published_before = len(bus.published)
+    n_override_in, f_override_in = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=settings,
+        now=t0 + timedelta(seconds=ttl + 60),
+        root_plan_run_id=root_override,
+        grace_seconds=120,
+    )
+    assert (n_override_in, f_override_in) == (0, 0)
+    assert len(bus.published) == published_before
+    n_override_out, f_override_out = await reconcile_expired_representative_grants(
+        session_factory=async_db_factory,
+        bus=bus,
+        store=store,
+        settings=settings,
+        now=t0 + timedelta(seconds=ttl + 121),
+        root_plan_run_id=root_override,
+        grace_seconds=120,
+    )
+    assert (n_override_out, f_override_out) == (1, 1)
+    assert len(bus.published) == published_before + 1
