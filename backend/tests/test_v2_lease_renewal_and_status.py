@@ -21,6 +21,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.pool import NullPool
 
 from backend.core.database import SessionLocal, normalize_async_database_url
+from backend.core.db_overload_state import reset_disruption_state_for_tests
 from backend.core.nats_bus import KV_JOB_PROGRESS, NatsBus
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import NatsSettings, reset_v2_infra_settings_cache
@@ -56,11 +57,13 @@ DEFAULT_RECYCLER_PIPELINE = {
 
 @pytest.fixture(autouse=True)
 def _reset_v2_settings():
+    reset_disruption_state_for_tests()
     reset_v2_infra_settings_cache()
     reset_v2_lease_renewer_for_tests()
     yield
     reset_v2_infra_settings_cache()
     reset_v2_lease_renewer_for_tests()
+    reset_disruption_state_for_tests()
 
 
 @pytest.fixture
