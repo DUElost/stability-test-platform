@@ -333,9 +333,22 @@ def evaluate_pr_ci(
     return {"status": status, "failed": failed, "pending": pending, "missing": missing}
 
 
+def _trailing_web_flow_merge_oids(commits: list[dict[str, Any]]) -> list[str]:
+    """收集 commits 末尾连续的 GitHub 服务端自动 update-branch 合并提交 OID。"""
+    oids: list[str] = []
+    for commit in reversed(commits):
+        if not gate.is_github_update_branch_commit(commit):
+            break
+        oid = commit.get("oid")
+        if isinstance(oid, str) and oid:
+            oids.append(oid)
+    return oids
+
+
 def evaluate_pr_review_status(pr: dict[str, Any]) -> dict[str, Any]:
     """复用 `scripts/ci/pr_review_gate.py` 权威函数评估 PR 的复核状态与门禁触发。"""
     number = int(pr["number"])
+    pr_state = (pr.get("state") or "OPEN").upper()
     body = pr.get("body") or ""
     labels = gate.extract_label_names((pr.get("labels") or {}).get("nodes") or [])
     file_paths = [
@@ -364,9 +377,9 @@ def evaluate_pr_review_status(pr: dict[str, Any]) -> dict[str, Any]:
     ]
 
     # 统计独立复核评论（沿用 pr_review_gate 同一身份与格式判据）
-    review_events: list[tuple[datetime, int, str, bool]] = []
+    review_events: list[tuple[datetime, int, str, bool, str | None]] = []
     for c in comments:
-        verdict, _ = gate.classify_review_comment(c)
+        verdict, bound_sha = gate.classify_review_comment(c)
         if verdict not in ("pass", "reject"):
             continue
         dt = gate.parse_iso8601(c.get("createdAt"))
@@ -374,7 +387,7 @@ def evaluate_pr_review_status(pr: dict[str, Any]) -> dict[str, Any]:
             continue
         db_id = c.get("databaseId") if isinstance(c.get("databaseId"), int) else 0
         is_ret = verdict == "reject" and _is_return_to_planner_comment(c)
-        review_events.append((dt, db_id, verdict, is_ret))
+        review_events.append((dt, db_id, verdict, is_ret, bound_sha))
     review_events.sort(key=lambda x: (x[0], x[1]))
 
     if gate.REVIEW_VERIFIED_LABEL in labels:
@@ -397,6 +410,40 @@ def evaluate_pr_review_status(pr: dict[str, Any]) -> dict[str, Any]:
     )
     decision = evidence["decision"]
     reason = evidence["reason"]
+
+    # 已 MERGED PR 的事后评论修正（不影响 OPEN PR，也不吞事后 review-rejected 翻红）：
+    # 1. 合入时刻（createdAt <= mergedAt）已通过的 PR，不因合入后补发绑定 merge SHA 的评论而假过期（#4701 实网形态）；
+    # 2. 合入后激活前补做复核若绑定末尾 GitHub 服务端 web-flow 自动合并提交 SHA（无新代码改动），同样视为有效通过。
+    if pr_state == "MERGED" and decision != "allow" and reason in ("stale-review", "stale-review-sha"):
+        merged_dt = gate.parse_iso8601(pr.get("mergedAt"))
+        if merged_dt is not None:
+            pre_merge_comments = [
+                c
+                for c in comments
+                if (cdt := gate.parse_iso8601(c.get("createdAt"))) is not None
+                and cdt <= merged_dt
+            ]
+            if len(pre_merge_comments) != len(comments):
+                pre_ev = gate.evaluate_review_evidence(
+                    number=number,
+                    triggers=triggers or ["batch-observation"],
+                    code_commit=code_commit,
+                    force_push_times=force_push_times,
+                    comments=pre_merge_comments,
+                    fallback_head_sha=pr.get("headRefOid") or "",
+                )
+                if pre_ev["decision"] == "allow":
+                    decision = "allow"
+                    reason = "review-pass-before-merge"
+
+        if decision != "allow" and reason == "stale-review-sha":
+            trailing_merge_oids = _trailing_web_flow_merge_oids(commits)
+            pass_shas = [ev[4] for ev in review_events if ev[2] == "pass" and ev[4]]
+            if trailing_merge_oids and pass_shas:
+                latest_bound = pass_shas[-1].lower()
+                if any(oid.lower().startswith(latest_bound) for oid in trailing_merge_oids):
+                    decision = "allow"
+                    reason = "review-pass-merge-head-sha"
 
     if decision == "allow":
         review_state = "PASSED"

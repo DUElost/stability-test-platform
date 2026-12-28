@@ -806,6 +806,111 @@ func TestCLIExecContextTimeoutGrandchildAndNonZeroExit(t *testing.T) {
 	}
 }
 
+func TestCLIExecMinimalEnvAndADBServerPinning(t *testing.T) {
+	t.Setenv("STP_AGENT_SECRET", "topsecret")
+	t.Setenv("STP_UNRELATED_TOKEN", "unrelated-leak")
+	t.Setenv("ADB_SERVER_SOCKET", "tcp:127.0.0.1:9999")
+	t.Setenv("ANDROID_ADB_SERVER_PORT", "9998")
+	t.Setenv("HOME", "/tmp/u4-home")
+	t.Setenv("TMPDIR", "/tmp")
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "C")
+
+	stubPath := filepath.Join(t.TempDir(), "env-dump.sh")
+	script := `#!/bin/sh
+printf 'SECRET=%s\n' "${STP_AGENT_SECRET-UNSET}"
+printf 'EXTRA=%s\n' "${STP_UNRELATED_TOKEN-UNSET}"
+printf 'SOCK=%s\n' "${ADB_SERVER_SOCKET-UNSET}"
+printf 'PORT=%s\n' "${ANDROID_ADB_SERVER_PORT-UNSET}"
+printf 'HOME=%s\n' "${HOME-UNSET}"
+printf 'PATH=%s\n' "${PATH-UNSET}"
+printf 'TMPDIR=%s\n' "${TMPDIR-UNSET}"
+printf 'LC_ALL=%s\n' "${LC_ALL-UNSET}"
+printf 'LANG=%s\n' "${LANG-UNSET}"
+`
+	if err := os.WriteFile(stubPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	client, err := NewClient("127.0.0.1:5099")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.ADBBinary = stubPath
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := client.CLIExec(ctx, "SER42", "shell", "echo", "hi")
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("CLIExec = (%+v, %v), want exit=0 nil err", res, err)
+	}
+	out := string(res.Stdout)
+	for _, want := range []string{
+		"SECRET=UNSET",
+		"EXTRA=UNSET",
+		"SOCK=tcp:127.0.0.1:5099",
+		"PORT=UNSET",
+		"HOME=/tmp/u4-home",
+		"TMPDIR=/tmp",
+		"LC_ALL=C",
+		"LANG=C",
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Fatalf("child stdout missing %q; got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "topsecret") || strings.Contains(out, "9999") || strings.Contains(out, "9998") {
+		t.Fatalf("child stdout leaked secret or external ADB address:\n%s", out)
+	}
+	if strings.Contains(out, "PATH=UNSET") || strings.Contains(out, "PATH=\n") {
+		t.Fatalf("child PATH missing from minimal env:\n%s", out)
+	}
+}
+
+func TestCLIExecNonExitErrorExitCodeMinusOne(t *testing.T) {
+	client, err := NewClient("127.0.0.1:5099")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.ADBBinary = filepath.Join(t.TempDir(), "adb-binary-does-not-exist")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := client.CLIExec(ctx, "SER1", "devices")
+	if err == nil {
+		t.Fatalf("CLIExec(nonexistent binary) err = nil, want non-nil error")
+	}
+	if res.ExitCode != -1 {
+		t.Fatalf("CLIExec(nonexistent binary) ExitCode = %d, want -1", res.ExitCode)
+	}
+
+	client.ADBBinary = "/bin/true"
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	res2, err2 := client.CLIExec(canceledCtx, "", "devices")
+	if err2 == nil {
+		t.Fatalf("CLIExec(canceled ctx) err = nil, want non-nil error")
+	}
+	if res2.ExitCode != -1 {
+		t.Fatalf("CLIExec(canceled ctx) ExitCode = %d, want -1", res2.ExitCode)
+	}
+}
+
+func TestWithADBServerEnvStripsExternalOverrides(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin:/bin",
+		"ADB_SERVER_SOCKET=tcp:127.0.0.1:9999",
+		"ANDROID_ADB_SERVER_PORT=9998",
+	}
+	env := withADBServerEnv(base, "127.0.0.1:5038")
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "9999") || strings.Contains(joined, "9998") {
+		t.Fatalf("withADBServerEnv did not strip external ADB vars: %v", env)
+	}
+	if !strings.Contains(joined, "ADB_SERVER_SOCKET=tcp:127.0.0.1:5038") {
+		t.Fatalf("withADBServerEnv missing pinned socket: %v", env)
+	}
+}
+
 func TestShellV2BlockingStdinDoesNotDeadlock(t *testing.T) {
 	srv := newFakeADBServer(t)
 	srv.shellHandlers["fast_exit"] = func(conn net.Conn, _ []byte) {

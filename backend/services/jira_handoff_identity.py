@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import json
 import os
 from pathlib import Path
@@ -170,6 +170,23 @@ _EXP_TIME_FORMATS = (
     "%Y_%m%d_%H%M%S",
     "%Y%m%d_%H%M%S",
 )
+# Java Date.toString() 风格（如 "Sat Dec 19 21:19:43 CST 2026"）；月份与时区显式查表，
+# 不依赖宿主 C locale，也不反向依赖 backend.agent.aee（#4708）。
+_JAVA_DATE_EXP_TIME_RE = re.compile(
+    r"^(?:[A-Za-z]{3}\s+)?(?P<mon>[A-Za-z]{3})\s+(?P<day>\d{1,2})\s+"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\s+(?P<tz>\S+))?\s+(?P<year>\d{4})$"
+)
+_EXP_TIME_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_EXP_TIME_TZ_OFFSET_HOURS = {
+    "UTC": 0, "GMT": 0, "Z": 0,
+    "CST": 8, "CT": 8, "HKT": 8, "SGT": 8,
+    "JST": 9, "KST": 9,
+}
+_EXP_TIME_TZ_OFFSET_RE = re.compile(r"^[+-]\d{2}:?\d{2}$")
 _ARTIFACT_TYPE_SCAN = "scan_result_xls"
 _UNKNOWN_BUILD = "UNKNOWN_BUILD"
 
@@ -206,7 +223,9 @@ def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 def parse_exp_time_utc(raw: Any) -> Optional[datetime]:
     """解析扫描报表 ``ExpTime`` 文本为 UTC datetime；无法解析返回 None。
 
-    MTK AEE ``ExpTime`` 无时区后缀，按设备本地上海时区（Asia/Shanghai）解释后再转 UTC。
+    无时区后缀的数字格式（``_EXP_TIME_FORMATS`` / 无时区 ISO）按 Asia/Shanghai 解释；
+    另支持 Java ``Date.toString()`` 风格（可带星期、``CST`` 等已知时区缩写或显式 ``±HHMM``/``±HH:MM``
+    偏移），未识别的非空时区缩写一律返回 ``None``（#4708）。
     """
     if raw is None:
         return None
@@ -227,7 +246,47 @@ def parse_exp_time_utc(raw: Any) -> Optional[datetime]:
             return parsed.replace(tzinfo=_SHANGHAI).astimezone(timezone.utc)
         except ValueError:
             continue
-    return None
+    m = _JAVA_DATE_EXP_TIME_RE.match(text)
+    if m is None:
+        return None
+    month = _EXP_TIME_MONTHS.get(m.group("mon").lower())
+    if month is None:
+        return None
+    tz_token = m.group("tz")
+    try:
+        tz: tzinfo
+        if tz_token is None:
+            tz = _SHANGHAI
+        elif tz_token.upper() in _EXP_TIME_TZ_OFFSET_HOURS:
+            tz = timezone(timedelta(hours=_EXP_TIME_TZ_OFFSET_HOURS[tz_token.upper()]))
+        elif _EXP_TIME_TZ_OFFSET_RE.match(tz_token):
+            parsed_tz = datetime.strptime(tz_token, "%z").tzinfo
+            if parsed_tz is None:
+                return None
+            tz = parsed_tz
+        else:
+            return None
+        dt = datetime(
+            int(m.group("year")), month, int(m.group("day")),
+            int(m.group("hour")), int(m.group("minute")), int(m.group("second")),
+            tzinfo=tz,
+        )
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_exp_time_display(raw: Any) -> str:
+    """把 ``ExpTime`` 归一化为 ``YYYY-MM-DD HH:MM:SS``（Asia/Shanghai）；不可解析保留原文。"""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    parsed = parse_exp_time_utc(text)
+    if parsed is None:
+        return text
+    return parsed.astimezone(_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def classify_event_baseline(
@@ -1058,7 +1117,7 @@ def _read_org_xls_rows(report_path: Path, *, platform: str = "mtk") -> list[dict
                     "Id": _cell(vals, "Id"),
                     "Path": _cell(vals, "Path"),
                     "Version": _cell(vals, "Version"),
-                    "ExpTime": _cell(vals, "ExpTime"),
+                    "ExpTime": normalize_exp_time_display(_cell(vals, "ExpTime")),
                     "ExpClass": _cell(vals, "ExpClass"),
                     "ExpType": _cell(vals, "ExpType"),
                     "CurProcess": _cell(vals, "CurProcess"),
@@ -1708,6 +1767,7 @@ __all__ = [
     "extract_serial_and_entry",
     "is_placeholder_org_row",
     "neutralize_spreadsheet_cell_text",
+    "normalize_exp_time_display",
     "parse_exp_time_utc",
     "safe_xls_cell",
     "suggest_target_folder_name",
