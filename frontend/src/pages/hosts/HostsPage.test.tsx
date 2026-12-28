@@ -958,6 +958,137 @@ describe('HostsPage', () => {
     );
   });
 
+  it('chunks hotUpdatePrecheck at 500 hosts (501 -> 2 calls), merges eligible/skipped, and reports retired + all-source network session counts (#4605)', async () => {
+    const allHostIds = Array.from({ length: 501 }, (_, i) => `h-${i + 1}`);
+    mockHostsListPage.mockResolvedValue({
+      items: [
+        { id: 'h-1', name: 'n1', ip: '10.0.0.1', status: 'ONLINE', extra: {}, agent_installed: true },
+      ],
+      total: 501,
+      skip: 0,
+      limit: 50,
+    });
+    mockHostsFacets.mockResolvedValue(defaultFacets(501));
+    mockHostsSelectionPreview.mockResolvedValue({
+      total_matched: 501,
+      host_ids: allHostIds,
+      online_count: 499,
+      offline_count: 0,
+      degraded_count: 0,
+      retired_count: 2,
+      first_install_count: 0,
+      reinstall_count: 0,
+      hot_update_count: 498,
+      flash_prereqs_count: 0,
+    });
+    mockHostsHotUpdatePrecheck.mockImplementation(async (ids: Array<string | number>) => {
+      const eligible = [];
+      const skipped = [];
+      for (const rawId of ids) {
+        const hid = String(rawId);
+        if (hid === 'h-2' || hid === 'h-501') {
+          skipped.push({ host_id: hid, label: hid, reason: 'retired', active_job_count: 0, manual_session_count: 0 });
+        } else if (hid === 'h-3') {
+          skipped.push({ host_id: hid, label: hid, reason: 'manual_network_session', active_job_count: 0, manual_session_count: 1 });
+        } else {
+          eligible.push({ host_id: hid, label: hid });
+        }
+      }
+      return { eligible, skipped };
+    });
+    mocks.confirm.mockResolvedValue(false);
+
+    const HostsPage = (await import('./HostsPage')).default;
+    render(<HostsPage />, { wrapper: createWrapper() });
+
+    await screen.findByTestId('host-row-h-1');
+    fireEvent.click(screen.getByTestId('select-all-hosts'));
+    fireEvent.click(screen.getByTestId('host-bulk-select-all-filtered'));
+    await waitFor(() => {
+      expect(screen.getByTestId('host-bulk-scope-badge')).toHaveTextContent('跨页已冻结');
+    });
+
+    fireEvent.click(screen.getByTestId('host-bulk-hot-update'));
+    await waitFor(() => {
+      expect(mocks.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    expect(mockHostsHotUpdatePrecheck).toHaveBeenCalledTimes(2);
+    expect(mockHostsHotUpdatePrecheck.mock.calls[0][0]).toHaveLength(500);
+    expect(mockHostsHotUpdatePrecheck.mock.calls[1][0]).toHaveLength(1);
+    expect(mocks.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        confirmText: '热更新 498 台',
+        description: expect.stringMatching(
+          /可热更新 498 台.*未释放供网会话 1 台.*已退役 2 台/,
+        ),
+      }),
+    );
+  });
+
+  it('chunks 1005 hosts into 3 precheck calls (500+500+5) and includes retired + network session summary when zero eligible (#4605)', async () => {
+    const allHostIds = Array.from({ length: 1005 }, (_, i) => `h-${i + 1}`);
+    mockHostsListPage.mockResolvedValue({
+      items: [
+        { id: 'h-1', name: 'n1', ip: '10.0.0.1', status: 'ONLINE', extra: {}, agent_installed: true },
+      ],
+      total: 1005,
+      skip: 0,
+      limit: 50,
+    });
+    mockHostsFacets.mockResolvedValue(defaultFacets(1005));
+    mockHostsSelectionPreview.mockResolvedValue({
+      total_matched: 1005,
+      host_ids: allHostIds,
+      online_count: 1000,
+      offline_count: 0,
+      degraded_count: 0,
+      retired_count: 5,
+      first_install_count: 0,
+      reinstall_count: 0,
+      hot_update_count: 1000,
+      flash_prereqs_count: 0,
+    });
+    mockHostsHotUpdatePrecheck.mockImplementation(async (ids: Array<string | number>) => ({
+      eligible: [],
+      skipped: ids.map((rawId) => {
+        const hid = String(rawId);
+        if (hid === 'h-1' || hid === 'h-501' || hid === 'h-1005') {
+          return { host_id: hid, label: hid, reason: 'retired', active_job_count: 0, manual_session_count: 0 };
+        }
+        if (hid === 'h-2' || hid === 'h-1004') {
+          return { host_id: hid, label: hid, reason: 'manual_network_session', active_job_count: 0, manual_session_count: 1 };
+        }
+        return { host_id: hid, label: hid, reason: 'active_jobs', active_job_count: 1, manual_session_count: 0 };
+      }),
+    }));
+
+    const HostsPage = (await import('./HostsPage')).default;
+    render(<HostsPage />, { wrapper: createWrapper() });
+
+    await screen.findByTestId('host-row-h-1');
+    fireEvent.click(screen.getByTestId('select-all-hosts'));
+    fireEvent.click(screen.getByTestId('host-bulk-select-all-filtered'));
+    await waitFor(() => {
+      expect(screen.getByTestId('host-bulk-scope-badge')).toHaveTextContent('跨页已冻结');
+    });
+
+    fireEvent.click(screen.getByTestId('host-bulk-hot-update'));
+    await waitFor(() => {
+      expect(mocks.toast.info).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /没有可安全热更新的主机：活跃 Job 1000 台，未释放供网会话 2 台，已退役 3 台/,
+        ),
+      );
+    });
+
+    expect(mockHostsHotUpdatePrecheck).toHaveBeenCalledTimes(3);
+    expect(mockHostsHotUpdatePrecheck.mock.calls.map((c) => c[0].length)).toEqual([500, 500, 5]);
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(screen.getByTestId('host-op-row-h-1')).toHaveTextContent('主机已退役');
+    expect(screen.getByTestId('host-op-row-h-2')).toHaveTextContent('未释放供网会话');
+  });
+
   it('toasts bulk hot-update failure and keeps the numeric failed host selected', async () => {
     const { api } = await import('../../utils/api');
     mockHostsListPage.mockResolvedValue({

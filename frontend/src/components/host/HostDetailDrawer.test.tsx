@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostDetailDrawer } from './HostDetailDrawer';
 import type { HostTableData } from '@/components/network/ExpandableHostTable';
-import type { HostCapabilityStatus } from '@/utils/api';
+import { ApiError, type HostCapabilityStatus } from '@/utils/api';
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -176,7 +176,8 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
   it('renders capability matrix with target_state, reported, readiness, missing_items and removes legacy flash-prereqs copy', async () => {
     renderDrawer();
 
-    const section = await screen.findByTestId('host-capabilities-h-drawer-1');
+    await screen.findByTestId('host-cap-card-usb_net');
+    const section = screen.getByTestId('host-capabilities-h-drawer-1');
     expect(section).toHaveTextContent('usb_net');
     expect(section).toHaveTextContent('未补齐');
     expect(section).toHaveTextContent('心跳未上报');
@@ -241,14 +242,14 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
     vi.useRealTimers();
   });
 
-  it('shows explicit DB-unchanged notice for controlled rollback and attaches RunConsole', async () => {
+  it('shows accurate #4542 DB-policy sync notice for controlled rollback and attaches RunConsole', async () => {
     renderDrawer();
     await screen.findByTestId('host-cap-rollback-usb_net');
 
     fireEvent.click(screen.getByTestId('host-cap-rollback-usb_net'));
     const confirmBox = screen.getByTestId('host-cap-rollback-confirm-box-usb_net');
-    expect(confirmBox).toHaveTextContent('仅回退远端配置，不改写 DB 策略 target_state');
-    expect(confirmBox).toHaveTextContent('若需停止下次收敛请同步调整策略');
+    expect(confirmBox).toHaveTextContent('同步恢复对应的 DB 策略与 target_state');
+    expect(confirmBox).not.toHaveTextContent('不改写 DB 策略 target_state');
 
     fireEvent.change(screen.getByTestId('host-cap-rollback-reason-usb_net'), {
       target: { value: 'L4 rollback drill' },
@@ -261,6 +262,8 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
       }),
     );
     expect(await screen.findByTestId('mock-live-console-con-rb-1')).toBeInTheDocument();
+    expect(screen.getByTestId('host-cap-message')).toHaveTextContent('同步恢复对应的 DB 策略与 target_state');
+    expect(screen.getByTestId('host-cap-message')).not.toHaveTextContent('不改写 DB 策略 target_state');
   });
 
   it('drops stale policy save and late load responses when switching from host A to host B', async () => {
@@ -590,11 +593,11 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
     });
     renderDrawer();
 
-    const capSection = await screen.findByTestId('host-capabilities-h-drawer-1');
+    const usbNetCard = await screen.findByTestId('host-cap-card-usb_net');
+    const capSection = screen.getByTestId('host-capabilities-h-drawer-1');
     const usbSection = screen.getByTestId('host-usb-diagnostics-h-drawer-1');
     expect(capSection.compareDocumentPosition(usbSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    const usbNetCard = screen.getByTestId('host-cap-card-usb_net');
     expect(usbNetCard).toHaveTextContent('usb_net');
     expect(usbNetCard).toHaveTextContent('USB 反向供网');
     expect(usbNetCard).not.toHaveTextContent('(usb_net)');
@@ -681,5 +684,174 @@ describe('HostDetailDrawer capability management (B17-U3)', () => {
     // Clicking again toggles it back off
     fireEvent.click(port1Chip);
     expect(screen.getByTestId('host-cap-usbnet-ports-input')).toHaveValue('1-1.2');
+  });
+
+  it('auto-attaches LiveConsole when converge throws ApiError(409) with details.console_run_id (#4606)', async () => {
+    mocks.converge.mockRejectedValueOnce(
+      new ApiError('HTTP_409', 'capability convergence already in progress', {
+        status: 409,
+        details: {
+          message: 'capability convergence already in progress',
+          console_run_id: 'rc-1',
+        },
+      }),
+    );
+
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+
+    fireEvent.click(screen.getByTestId('host-cap-converge'));
+
+    expect(await screen.findByTestId('mock-live-console-rc-1')).toBeInTheDocument();
+    expect(screen.getByTestId('host-cap-message')).toHaveTextContent('已自动附着（RunConsole rc-1）');
+    expect(screen.queryByTestId('host-cap-error')).not.toBeInTheDocument();
+  });
+
+  it('auto-attaches LiveConsole when converge throws ApiError(409) carrying console_run_id in responseData.detail (#4606)', async () => {
+    mocks.converge.mockRejectedValueOnce(
+      new ApiError('HTTP_409', 'capability convergence already in progress', {
+        status: 409,
+        responseData: {
+          detail: {
+            message: 'capability convergence already in progress',
+            console_run_id: 'rc-resp-2',
+          },
+        },
+      }),
+    );
+
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+
+    fireEvent.click(screen.getByTestId('host-cap-converge'));
+
+    expect(await screen.findByTestId('mock-live-console-rc-resp-2')).toBeInTheDocument();
+  });
+
+  it('blocks blind vpn save without egress_profiles.vpn and submits complete egress_profiles when configured (#4606)', async () => {
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+    expect(screen.queryByTestId('host-cap-usbnet-vpn-profile-panel')).not.toBeInTheDocument();
+
+    // Toggle vpn egress on -> VPN profile configuration panel appears
+    fireEvent.click(screen.getByTestId('host-cap-egress-vpn'));
+    expect(screen.getByTestId('host-cap-usbnet-vpn-profile-panel')).toBeInTheDocument();
+
+    // Saving without filling vpn profile must fail upfront without calling updatePolicy (prevents 422)
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    expect(screen.getByTestId('host-cap-policy-error')).toHaveTextContent('egress_profiles.vpn');
+    expect(mocks.updatePolicy).not.toHaveBeenCalled();
+
+    // Overlapping subnet with default direct (10.200.0.0/22) is also blocked upfront
+    fireEvent.change(screen.getByTestId('host-cap-vpn-subnet-input'), {
+      target: { value: '10.200.1.0/24' },
+    });
+    fireEvent.change(screen.getByTestId('host-cap-vpn-dns-input'), {
+      target: { value: '223.5.5.5' },
+    });
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    expect(screen.getByTestId('host-cap-policy-error')).toHaveTextContent('重叠');
+    expect(mocks.updatePolicy).not.toHaveBeenCalled();
+
+    // Valid non-overlapping VPN egress profile submits full direct + vpn egress_profiles
+    fireEvent.change(screen.getByTestId('host-cap-vpn-subnet-input'), {
+      target: { value: '10.200.4.0/22' },
+    });
+    fireEvent.change(screen.getByTestId('host-cap-vpn-dns-input'), {
+      target: { value: '223.5.5.5, 223.6.6.6' },
+    });
+    fireEvent.change(screen.getByTestId('host-cap-vpn-uplink-input'), {
+      target: { value: 'tun0' },
+    });
+    fireEvent.change(screen.getByTestId('host-cap-vpn-gateways-input'), {
+      target: { value: '10.8.0.1' },
+    });
+    fireEvent.click(screen.getByTestId('host-cap-vpn-local-dns-checkbox'));
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+
+    await waitFor(() =>
+      expect(mocks.updatePolicy).toHaveBeenCalledWith('h-drawer-1', 'usb_net', {
+        target_state: 'enabled',
+        allowed_usb_ports: ['1-1.2'],
+        usbnet_max_devices: 4,
+        allowed_egresses: ['direct', 'vpn'],
+        egress_profiles: {
+          direct: {
+            bridge: 'br-stpusb-dir',
+            subnet_cidr: '10.200.0.0/22',
+            upstream_dns: ['223.5.5.5', '223.6.6.6'],
+            uplink_iface: null,
+            local_dns_forward: false,
+            vpn_gateway_ips: [],
+          },
+          vpn: {
+            bridge: 'br-stpusb-vpn',
+            subnet_cidr: '10.200.4.0/22',
+            upstream_dns: ['223.5.5.5', '223.6.6.6'],
+            uplink_iface: 'tun0',
+            local_dns_forward: true,
+            vpn_gateway_ips: ['10.8.0.1'],
+          },
+        },
+      }),
+    );
+  });
+
+  it('pre-populates existing vpn egress_profiles when reopening usb_net policy editor (#4606)', async () => {
+    mocks.getCapabilities.mockResolvedValueOnce({
+      ...baseMatrix,
+      capabilities: [
+        {
+          ...baseMatrix.capabilities[0],
+          allowed_egresses: ['direct', 'vpn'],
+          egress_profiles: {
+            direct: {
+              bridge: 'br-stpusb-dir',
+              subnet_cidr: '10.201.0.0/22',
+              upstream_dns: ['223.5.5.5'],
+              uplink_iface: 'eth0',
+              local_dns_forward: false,
+              vpn_gateway_ips: [],
+            },
+            vpn: {
+              bridge: 'br-stpusb-vpn',
+              subnet_cidr: '10.201.4.0/22',
+              upstream_dns: ['8.8.8.8'],
+              uplink_iface: 'wg0',
+              local_dns_forward: true,
+              vpn_gateway_ips: ['10.9.0.1'],
+            },
+          },
+        },
+        baseMatrix.capabilities[1],
+      ],
+    });
+
+    renderDrawer();
+    await screen.findByTestId('host-cap-card-usb_net');
+    fireEvent.click(screen.getByTestId('host-cap-edit-usb_net'));
+
+    expect(screen.getByTestId('host-cap-vpn-subnet-input')).toHaveValue('10.201.4.0/22');
+    expect(screen.getByTestId('host-cap-vpn-dns-input')).toHaveValue('8.8.8.8');
+    expect(screen.getByTestId('host-cap-vpn-uplink-input')).toHaveValue('wg0');
+    expect(screen.getByTestId('host-cap-vpn-gateways-input')).toHaveValue('10.9.0.1');
+    expect(screen.getByTestId('host-cap-vpn-local-dns-checkbox')).toBeChecked();
+
+    fireEvent.click(screen.getByTestId('host-cap-save-usb_net'));
+    await waitFor(() =>
+      expect(mocks.updatePolicy).toHaveBeenCalledWith(
+        'h-drawer-1',
+        'usb_net',
+        expect.objectContaining({
+          allowed_egresses: ['direct', 'vpn'],
+          egress_profiles: expect.objectContaining({
+            direct: expect.objectContaining({ subnet_cidr: '10.201.0.0/22', uplink_iface: 'eth0' }),
+            vpn: expect.objectContaining({ subnet_cidr: '10.201.4.0/22', uplink_iface: 'wg0' }),
+          }),
+        }),
+      ),
+    );
   });
 });
