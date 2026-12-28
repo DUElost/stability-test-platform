@@ -162,7 +162,7 @@ func ParseConfig(args []string, envLookup func(string) string, errOut io.Writer)
 		StateDir:               getEnv("STP_STATE_DIR", defaultStateDir),
 		ScriptsRoot:            getEnv("STP_SCRIPTS_ROOT", ""),
 		EvidenceSpoolDir:       getEnv("STP_EVIDENCE_SPOOL_DIR", ""),
-		LogFunnelEnabled:       getBool("STP_LOG_FUNNEL_ENABLED", true),
+		LogFunnelEnabled:       getBool("STP_LOG_FUNNEL_ENABLED", false),
 		LogFunnelPollInterval:  time.Duration(maxInt(1, getInt("STP_LOG_FUNNEL_POLL_SECONDS", int(logfunnel.DefaultPollInterval/time.Second)))) * time.Second,
 		PythonBin:              getEnv("STP_PYTHON_BIN", "python3"),
 		DiskPath:               getEnv("STP_DISK_PATH", "/"),

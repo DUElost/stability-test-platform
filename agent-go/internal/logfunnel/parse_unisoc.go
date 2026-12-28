@@ -2,6 +2,7 @@ package logfunnel
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -101,9 +102,12 @@ var (
 // race detection).
 func ParseUnisocEventDirOccurrences(eventDir, dirName string) UnisocDirParseResult {
 	infoPath := filepath.Join(eventDir, UniviewInfoFilename)
-	raw, err := os.ReadFile(infoPath)
+	raw, err := readFileBounded(infoPath, maxBaselineInfoBytes)
 	if err != nil {
-		raw, err = os.ReadFile(filepath.Join(eventDir, UniviewInfoLegacyFilename))
+		if !errors.Is(err, os.ErrNotExist) {
+			return UnisocDirParseResult{State: UnisocParseIncomplete}
+		}
+		raw, err = readFileBounded(filepath.Join(eventDir, UniviewInfoLegacyFilename), maxBaselineInfoBytes)
 		if err != nil {
 			return UnisocDirParseResult{State: UnisocParseIncomplete}
 		}
