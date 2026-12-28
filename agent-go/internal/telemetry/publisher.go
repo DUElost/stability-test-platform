@@ -57,6 +57,8 @@ type Publisher struct {
 	caps   *agentv2.HostCapabilitiesSnapshot
 
 	capsNotify chan struct{}
+
+	errMu sync.Mutex
 }
 
 // NewPublisher constructs a validated telemetry Publisher.
@@ -242,16 +244,7 @@ func (p *Publisher) publishPresence(ctx context.Context, devices []adb.DeviceInf
 			p.reportError("put_host_presence", err)
 		}
 	}
-	for _, d := range deltas {
-		if ctx.Err() != nil {
-			return
-		}
-		if _, err := p.store.PutDevicePresence(ctx, d); err != nil {
-			if ctx.Err() == nil {
-				p.reportError("put_device_presence", err)
-			}
-		}
-	}
+	p.putDeviceDeltas(ctx, deltas)
 	if structuralEdge && ctx.Err() == nil {
 		if raw, err := proto.Marshal(hostSnap); err == nil {
 			if err := p.store.PublishCore(natsclient.PresenceHostEventSubject(p.cfg.HostID), raw); err != nil && ctx.Err() == nil {
@@ -312,8 +305,61 @@ func (p *Publisher) buildDeviceDeltas(ctx context.Context, devices []adb.DeviceI
 	return deltas
 }
 
-func (p *Publisher) reportError(stage string, err error) {
-	if err != nil && p.cfg.OnError != nil {
-		p.cfg.OnError(stage, err)
+// putDeviceDeltas pushes per-device presence KV entries through a bounded worker pool
+// (sized by MaxProbeConcurrency) so large fleets do not starve periodic refreshes.
+func (p *Publisher) putDeviceDeltas(ctx context.Context, deltas []*agentv2.DeviceTelemetryDelta) {
+	if len(deltas) == 0 || ctx.Err() != nil {
+		return
 	}
+	concurrency := p.cfg.MaxProbeConcurrency
+	if concurrency <= 0 {
+		concurrency = DefaultMaxProbeConcurrency
+	}
+	if concurrency > len(deltas) {
+		concurrency = len(deltas)
+	}
+
+	jobs := make(chan *agentv2.DeviceTelemetryDelta)
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case d, ok := <-jobs:
+					if !ok || ctx.Err() != nil {
+						return
+					}
+					if _, err := p.store.PutDevicePresence(ctx, d); err != nil {
+						if ctx.Err() == nil {
+							p.reportError("put_device_presence", err)
+						}
+					}
+				}
+			}
+		}()
+	}
+
+sendLoop:
+	for _, d := range deltas {
+		select {
+		case jobs <- d:
+		case <-ctx.Done():
+			break sendLoop
+		}
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func (p *Publisher) reportError(stage string, err error) {
+	if err == nil || p.cfg.OnError == nil {
+		return
+	}
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	p.cfg.OnError(stage, err)
 }

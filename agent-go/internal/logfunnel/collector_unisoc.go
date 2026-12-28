@@ -31,6 +31,9 @@ const (
 	maxBaselineInfoBytes = 4 * 1024 * 1024
 )
 
+// hardlinkFile is indirection solely for deterministic cross-device fallback testing.
+var hardlinkFile = os.Link
+
 // UNISOCCollector implements the single-reconciler UNISOC uniview Stage 4B log funnel
 // (ADR-0076 D2/D3, ADR-0032 D8, ADR-0062 D2.5):
 //   - monitors ONLY /data/ylog/uniview_exception
@@ -355,6 +358,9 @@ func (c *UNISOCCollector) ingestDir(
 ) (string, bool, error) {
 	stagingParent := ""
 	if c.spool != nil {
+		if err := c.spool.CheckQuota(0); err != nil {
+			return "", false, err
+		}
 		stagingParent = c.spool.Root()
 	}
 	tmpDir, err := os.MkdirTemp(stagingParent, ".unisoc-pull-*")
@@ -447,6 +453,7 @@ func (c *UNISOCCollector) ingestDir(
 	}
 
 	nowMs := c.cfg.Clock().UnixMilli()
+	sourceDir := tmpDir
 	for i, item := range toEmit {
 		var targetDir string
 		if c.spool != nil {
@@ -454,16 +461,21 @@ func (c *UNISOCCollector) ingestDir(
 			if err != nil {
 				return "", false, err
 			}
+			alreadyRegistered := c.spool.HasEntry(item.occKey)
 			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 				return "", false, ClassifyIOError(err, "mkdir_unisoc_spool_parent")
 			}
-			if len(toEmit) == 1 && i == 0 {
+			if i == 0 {
 				if err := replaceDirAtomically(tmpDir, dir); err != nil {
+					if !alreadyRegistered {
+						_ = os.Remove(filepath.Dir(dir))
+					}
 					return "", false, err
 				}
 				cleanupTmp = false
+				sourceDir = dir
 			} else {
-				if err := copyDirContents(tmpDir, dir); err != nil {
+				if err := linkOrCopyDirContents(sourceDir, dir); err != nil {
 					return "", false, err
 				}
 			}
@@ -481,6 +493,10 @@ func (c *UNISOCCollector) ingestDir(
 				LocalDir:        targetDir,
 				CreatedAtUnixMs: nowMs,
 			}); err != nil {
+				if !alreadyRegistered {
+					_ = os.RemoveAll(targetDir)
+					_ = os.Remove(filepath.Dir(targetDir))
+				}
 				return "", false, err
 			}
 		}
@@ -582,17 +598,28 @@ func (l *limitedBytesWriter) Write(p []byte) (int, error) {
 }
 
 func readLocalUniviewInfo(dir string) ([]byte, error) {
-	if raw, err := os.ReadFile(filepath.Join(dir, UniviewInfoFilename)); err == nil {
+	raw, err := readFileBounded(filepath.Join(dir, UniviewInfoFilename), maxBaselineInfoBytes)
+	if err == nil {
 		return raw, nil
 	}
-	return os.ReadFile(filepath.Join(dir, UniviewInfoLegacyFilename))
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return readFileBounded(filepath.Join(dir, UniviewInfoLegacyFilename), maxBaselineInfoBytes)
 }
 
-func copyDirContents(srcDir, dstDir string) error {
-	stageDir := dstDir + ".copy.tmp"
-	_ = os.RemoveAll(stageDir)
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
-		return ClassifyIOError(err, "mkdir_copy_stage")
+// linkOrCopyDirContents replicates srcDir into dstDir atomically, preferring
+// same-filesystem hardlinks for regular files to avoid N× disk amplification on
+// reused UNISOC directories and safely falling back to copy on cross-device or
+// hardlink errors.
+func linkOrCopyDirContents(srcDir, dstDir string) error {
+	parentDir := filepath.Dir(dstDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return ClassifyIOError(err, "mkdir_link_parent")
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".unisoc-link-*")
+	if err != nil {
+		return ClassifyIOError(err, "mktemp_link_stage")
 	}
 	cleanup := true
 	defer func() {
@@ -601,7 +628,7 @@ func copyDirContents(srcDir, dstDir string) error {
 		}
 	}()
 
-	err := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, wErr error) error {
+	err = filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
 			return wErr
 		}
@@ -622,25 +649,10 @@ func copyDirContents(srcDir, dstDir string) error {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		in, err := os.Open(p)
-		if err != nil {
-			return err
+		if linkErr := hardlinkFile(p, dstPath); linkErr == nil {
+			return nil
 		}
-		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			_ = in.Close()
-			return ClassifyIOError(err, "open_copy_dst")
-		}
-		_, copyErr := io.Copy(out, in)
-		closeErr := out.Close()
-		_ = in.Close()
-		if copyErr != nil {
-			return ClassifyIOError(copyErr, "copy_spool_file")
-		}
-		if closeErr != nil {
-			return ClassifyIOError(closeErr, "close_copy_file")
-		}
-		return nil
+		return copySingleFile(p, dstPath)
 	})
 	if err != nil {
 		return err
@@ -649,6 +661,28 @@ func copyDirContents(srcDir, dstDir string) error {
 		return err
 	}
 	cleanup = false
+	return nil
+}
+
+func copySingleFile(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return ClassifyIOError(err, "open_copy_dst")
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	_ = in.Close()
+	if copyErr != nil {
+		return ClassifyIOError(copyErr, "copy_spool_file")
+	}
+	if closeErr != nil {
+		return ClassifyIOError(closeErr, "close_copy_file")
+	}
 	return nil
 }
 

@@ -119,11 +119,7 @@ func ValidateInstallDir(installDir string) error {
 	return nil
 }
 
-func parseKVConfFile(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+func parseKVConf(data []byte) map[string]string {
 	out := make(map[string]string)
 	for _, rawLine := range splitEnvLines(string(data)) {
 		line := strings.TrimSpace(rawLine)
@@ -133,15 +129,45 @@ func parseKVConfFile(path string) (map[string]string, error) {
 		k, v, _ := strings.Cut(line, "=")
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
-	return out, nil
+	return out
+}
+
+// openConfRegularNoFollow opens path with O_NOFOLLOW|O_CLOEXEC and verifies via
+// Fstat on the opened descriptor that it is a regular file (no symlink following,
+// no path re-resolution between stat and read).
+func openConfRegularNoFollow(path string) (int, unix.Stat_t, error) {
+	var st unix.Stat_t
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, st, err
+	}
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, unix.Stat_t{}, err
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return -1, unix.Stat_t{}, privFail("config is not a regular file: %s", path)
+	}
+	return fd, st, nil
 }
 
 func rejectAnchorDrift(confPath, installDir, userName, groupName, service string) error {
-	existing, err := parseKVConfFile(confPath)
+	fd, _, err := openConfRegularNoFollow(confPath)
 	if err != nil {
-		// First bootstrap: conf does not exist yet.
-		return nil
+		// Only ENOENT means first bootstrap; ELOOP, EACCES, non-regular, etc. fail closed.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return privFail("refusing bootstrap: cannot safely read existing config %s: %v", confPath, err)
 	}
+	defer func() { _ = unix.Close(fd) }()
+
+	data, err := readBoundedFD(fd, MaxEnvPayloadBytes)
+	if err != nil {
+		return privFail("refusing bootstrap: cannot read existing config %s: %v", confPath, err)
+	}
+	existing := parseKVConf(data)
 	wanted := []struct {
 		key string
 		val string
@@ -168,23 +194,27 @@ func rejectAnchorDrift(confPath, installDir, userName, groupName, service string
 }
 
 func (rt *Runtime) loadConf(path string) (*Conf, error) {
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
-		return nil, privFail("config not found: %s (%v)", path, err)
+	fd, st, err := openConfRegularNoFollow(path)
+	if err != nil {
+		var pErr *PrivError
+		if errors.As(err, &pErr) {
+			return nil, pErr
+		}
+		return nil, privFail("config not found or cannot be opened safely: %s (%v)", path, err)
 	}
-	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
-		return nil, privFail("config is not a regular file: %s", path)
-	}
+	defer func() { _ = unix.Close(fd) }()
+
 	if st.Uid != rt.ConfTrustedUID {
 		return nil, privFail("config must be owned by root: %s", path)
 	}
 	if (st.Mode & 0o022) != 0 {
 		return nil, privFail("config must not be group/other writable: %s", path)
 	}
-	kv, err := parseKVConfFile(path)
+	data, err := readBoundedFD(fd, MaxEnvPayloadBytes)
 	if err != nil {
 		return nil, privFail("config read failed: %s (%v)", path, err)
 	}
+	kv := parseKVConf(data)
 	for _, key := range []string{"INSTALL_DIR", "AGENT_USER", "AGENT_GROUP", "SERVICE_NAME"} {
 		if kv[key] == "" {
 			return nil, privFail("config missing %s: %s", key, path)
@@ -194,7 +224,7 @@ func (rt *Runtime) loadConf(path string) (*Conf, error) {
 		return nil, err
 	}
 	for _, key := range []string{"AGENT_USER", "AGENT_GROUP", "SERVICE_NAME"} {
-		if !reName.MatchString(kv[key]) {
+		if !isValidName(kv[key]) {
 			return nil, privFail("config %s has invalid characters", key)
 		}
 	}

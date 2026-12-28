@@ -31,7 +31,7 @@ import uuid
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
-from sqlalchemy import case, exists, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -126,6 +126,11 @@ UPLOAD_STATE_NONE = "NONE"
 UPLOAD_STATE_GRANTED = "GRANTED"
 UPLOAD_STATE_VERIFIED = "VERIFIED"
 UPLOAD_STATE_FAILED = "FAILED"
+
+# 到期回收代表授权时在 TTL 之外追加的 grace 缓冲（秒），避免与刚完成的
+# complete-upload 在边界时刻竞态误回收在途 GRANTED；仅函数参数 + 常量默认表达，
+# 零新增 STP_* 环境变量。
+DEFAULT_GRANT_RECLAIM_GRACE_SECONDS = 30
 
 # ── NATS JetStream 过滤主题（仅订阅漏斗相关事件，避开 presence/progress 噪声）──
 
@@ -319,6 +324,30 @@ def build_representative_object_key(
 def host_command_subject(host_id: str, action: str) -> str:
     """与 Go 侧 ``natsclient.HostCommandSubject`` 逐字节一致。"""
     return f"stp.commands.host.{encode_kv_segment(host_id)}.{encode_kv_segment(action)}"
+
+
+def normalize_representative_grant_host_id(host_id: Optional[str]) -> str:
+    """归一化代表授权目标 host_id；空/全空白必须在发布前 fail-closed 拒绝。"""
+    normalized = str(host_id or "").strip()
+    if not normalized:
+        raise ValueError("representative upload grant requires non-empty host_id")
+    return normalized
+
+
+def representative_grant_reclaim_cutoff(
+    now: datetime,
+    *,
+    grant_ttl_seconds: int,
+    grace_seconds: int = DEFAULT_GRANT_RECLAIM_GRACE_SECONDS,
+) -> datetime:
+    """计算 ``GRANTED`` 代表授权的到期回收 cutoff：``now - (ttl + grace)``。"""
+    ttl = int(grant_ttl_seconds)
+    grace = int(grace_seconds)
+    if ttl <= 0:
+        raise ValueError("grant_ttl_seconds must be > 0")
+    if grace < 0:
+        raise ValueError("grace_seconds must be >= 0")
+    return now - timedelta(seconds=ttl + grace)
 
 
 def _resolve_optional_nats(bus: Optional[NatsBus]) -> Optional[NatsBus]:
@@ -528,36 +557,37 @@ async def _publish_representative_grant_or_rollback(
     session_factory: Callable[[], Any],
     grant_ttl_seconds: int,
 ) -> None:
-    """签发离线预签名 PUT URL 并发布至 ``STP_COMMANDS``；发布瞬态失败时回滚占位防孤儿。"""
+    """签发离线预签名 PUT URL 并发布至 ``STP_COMMANDS``；任何异常时回滚占位防孤儿。"""
     now = _utcnow()
-    signed = store.presign_put(
-        role=ObjectRole.EVIDENCE,
-        object_key=dispatch.object_key,
-        ttl_seconds=grant_ttl_seconds,
-    )
-    max_bytes = int(store.settings.stp_v2_object_store_max_upload_bytes)
-    grant_proto = agent_v2_pb2.RepresentativeUploadGrant(
-        grant_id=dispatch.grant_id,
-        occurrence_key=dispatch.occurrence_key,
-        issue_signature=dispatch.issue_signature,
-        host_id=dispatch.host_id,
-        device_serial=dispatch.device_serial,
-        bucket=signed.bucket,
-        object_key=signed.object_key,
-        presigned_put_url=signed.url,
-        expires_at_unix_ms=int(signed.expires_at.timestamp() * 1000),
-        max_bytes=max_bytes,
-        execution_epoch=dispatch.execution_epoch,
-        lease_fencing_token=dispatch.lease_fencing_token,
-    )
-    env = agent_v2_pb2.Envelope(
-        schema_version=2,
-        trace_id=f"upload-grant:{dispatch.grant_id}",
-        emitted_at_unix_ms=int(now.timestamp() * 1000),
-        representative_upload_grant=grant_proto,
-    )
-    subject = host_command_subject(dispatch.host_id, "upload_grant")
     try:
+        host_id = normalize_representative_grant_host_id(dispatch.host_id)
+        signed = store.presign_put(
+            role=ObjectRole.EVIDENCE,
+            object_key=dispatch.object_key,
+            ttl_seconds=grant_ttl_seconds,
+        )
+        max_bytes = int(store.settings.stp_v2_object_store_max_upload_bytes)
+        grant_proto = agent_v2_pb2.RepresentativeUploadGrant(
+            grant_id=dispatch.grant_id,
+            occurrence_key=dispatch.occurrence_key,
+            issue_signature=dispatch.issue_signature,
+            host_id=host_id,
+            device_serial=dispatch.device_serial,
+            bucket=signed.bucket,
+            object_key=signed.object_key,
+            presigned_put_url=signed.url,
+            expires_at_unix_ms=int(signed.expires_at.timestamp() * 1000),
+            max_bytes=max_bytes,
+            execution_epoch=dispatch.execution_epoch,
+            lease_fencing_token=dispatch.lease_fencing_token,
+        )
+        env = agent_v2_pb2.Envelope(
+            schema_version=2,
+            trace_id=f"upload-grant:{dispatch.grant_id}",
+            emitted_at_unix_ms=int(now.timestamp() * 1000),
+            representative_upload_grant=grant_proto,
+        )
+        subject = host_command_subject(host_id, "upload_grant")
         await bus.publish_jetstream(
             subject,
             env.SerializeToString(),
@@ -646,6 +676,8 @@ async def _try_claim_representative_in_tx(
         V2LogOccurrence.build_version == build_version,
         V2LogOccurrence.issue_signature_id == issue_signature_id,
         V2LogOccurrence.upload_state == UPLOAD_STATE_NONE,
+        # 过滤空/全空白 host_id 候选行，防止反复选中不可投递行形成回滚活锁。
+        func.btrim(V2LogOccurrence.host_id, " \t\r\n\f\v") != "",
     ]
     if exclude_row_id is not None:
         filters.append(V2LogOccurrence.id != exclude_row_id)
@@ -692,7 +724,7 @@ async def _try_claim_representative_in_tx(
         grant_id=grant_id,
         occurrence_key=str(candidate.occurrence_key),
         issue_signature=str(candidate.issue_signature),
-        host_id=str(candidate.host_id),
+        host_id=str(candidate.host_id).strip(),
         device_serial=str(candidate.device_serial),
         bucket=bucket,
         object_key=object_key,
@@ -1406,6 +1438,7 @@ async def reconcile_expired_representative_grants(
     now: Optional[datetime] = None,
     limit: int = 50,
     root_plan_run_id: Optional[int] = None,
+    grace_seconds: int = DEFAULT_GRANT_RECLAIM_GRACE_SECONDS,
 ) -> tuple[int, int]:
     """扫描已超期未回执的 ``GRANTED`` 代表与无活跃代表的 ``NONE`` 遗留组并补发顺位授权。
 
@@ -1413,7 +1446,10 @@ async def reconcile_expired_representative_grants(
     1. 逐条独立发布 NATS 并在异常时隔离捕获，单条失败仅回滚该条（``GRANTED → NONE``），
        绝不中断循环把同批其余候选遗留为未发指令的孤儿 ``GRANTED``；
     2. 同步扫查无 ``GRANTED``/``VERIFIED`` 活跃代表但仍存在 ``NONE`` 候选的问题组
-       （例如先前因 NATS 瞬态故障被回滚至 ``NONE`` 的组），确保下轮自动补选永不卡死。
+       （例如先前因 NATS 瞬态故障被回滚至 ``NONE`` 的组），确保下轮自动补选永不卡死；
+    3. 到期回收 cutoff 追加 ``grace_seconds`` 缓冲窗口（默认
+       ``DEFAULT_GRANT_RECLAIM_GRACE_SECONDS``），避免与刚完成的 complete-upload 在
+       ``ttl`` 边界时刻竞态误回收在途授权；超过 ``ttl + grace`` 后正常回收并补选。
 
     返回 ``(expired_count, failover_count)``。
     """
@@ -1421,7 +1457,11 @@ async def reconcile_expired_representative_grants(
     cfg = settings or get_log_funnel_v2_settings()
     active_store = _resolve_optional_store(store)
     active_bus = _resolve_optional_nats(bus)
-    cutoff = ts - timedelta(seconds=int(cfg.stp_v2_log_funnel_grant_ttl_seconds))
+    cutoff = representative_grant_reclaim_cutoff(
+        ts,
+        grant_ttl_seconds=int(cfg.stp_v2_log_funnel_grant_ttl_seconds),
+        grace_seconds=grace_seconds,
+    )
 
     expired_count = 0
     pending_dispatches: list[_PendingGrantDispatch] = []
@@ -1487,6 +1527,9 @@ async def reconcile_expired_representative_grants(
             )
             group_filters = [
                 V2LogOccurrence.upload_state == UPLOAD_STATE_NONE,
+                # 仅有空/全空白 host_id 候选的问题组不可投递，不进入补选扫描，
+                # 避免占用 limit 名额形成饥饿或回滚活锁。
+                func.btrim(V2LogOccurrence.host_id, " \t\r\n\f\v") != "",
                 ~has_active_rep,
             ]
             if root_plan_run_id is not None:

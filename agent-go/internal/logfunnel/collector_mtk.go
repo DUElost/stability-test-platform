@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -328,11 +329,16 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 	}
 
 	var localDir string
+	alreadyRegistered := false
 	if c.spool != nil {
+		if err := c.spool.CheckQuota(0); err != nil {
+			return err
+		}
 		dir, err := c.spool.OccurrenceDir(info.JobID, occKey)
 		if err != nil {
 			return err
 		}
+		alreadyRegistered = c.spool.HasEntry(occKey)
 		localDir = dir
 	} else {
 		tmp, err := os.MkdirTemp("", "stp-mtk-event-*")
@@ -344,6 +350,9 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 	}
 
 	if _, err := PullRemoteDir(ctx, c.dev, info.DeviceSerial, entry.DBPath, localDir, c.cfg.PullLimits); err != nil {
+		if c.spool != nil && !alreadyRegistered {
+			_ = os.Remove(filepath.Dir(localDir))
+		}
 		return err
 	}
 
@@ -376,6 +385,10 @@ func (c *MTKCollector) ingestEntry(ctx context.Context, info engine.JobInfo, ent
 			LocalDir:        localDir,
 			CreatedAtUnixMs: nowMs,
 		}); err != nil {
+			if !alreadyRegistered {
+				_ = os.RemoveAll(localDir)
+				_ = os.Remove(filepath.Dir(localDir))
+			}
 			return err
 		}
 	}

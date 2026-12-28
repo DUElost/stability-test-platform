@@ -51,6 +51,7 @@ from backend.services.jira_handoff_identity import (
     IdentityCollectionResult,
     classify_issue_baseline,
     collect_handoff_identity,
+    normalize_exp_time_display,
     safe_xls_cell,
     suggest_target_folder_name,
 )
@@ -1043,7 +1044,7 @@ def _validate_and_aggregate_groups(
                 "member_dedup_keys": [ev.dedup_key for ev in member_events],
                 "form_fields": {
                     "Version": build,
-                    "ExpTime": final_fields.get("ExpTime") or rep_event.fields.get("ExpTime", ""),
+                    "ExpTime": normalize_exp_time_display(final_fields.get("ExpTime") or rep_event.fields.get("ExpTime", "")),
                     "ExpClass": final_fields.get("ExpClass") or rep_event.fields.get("ExpClass", ""),
                     "ExpType": final_fields.get("ExpType") or rep_event.fields.get("ExpType", ""),
                     "CurProcess": final_fields.get("CurProcess") or rep_event.fields.get("CurProcess", ""),
