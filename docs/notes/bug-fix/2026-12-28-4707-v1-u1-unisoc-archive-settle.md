@@ -6,7 +6,7 @@ Related: #4707, #4600, #4689, #4611, #4529, ADR-0062 (D2.5 / D8.2 / D9.6), ADR-0
 
 ## Decision
 
-按 Owner 2026-12-28 拍板的「选项 A」授权（schedule 留痕 `#4689`）实施 `#4707` `V1-U1`，合并收口 `#4707` 的 V1 采集/证据完备性缺陷与 `#4600` 剩余 P1（#2/#3/#4）：
+按 Owner 2026-12-28 拍板的「选项 A」授权（授权留痕 `#4689`）实施 `#4707` `V1-U1`，合并收口 `#4707` 的 V1 采集/证据完备性缺陷与 `#4600` 剩余 P1（#2/#3/#4）：
 
 - **性质与出口**：本变更是 **过渡止血 + 终态出口 = #4689 Tier 2 随 V2 切量退役**；不新建持久化状态机、不新增 `STP_*` 环境变量、不改 `evidence_publication` / `shadow_merge` / `shadow_delivery` / `jira_handoff_*`。V2 Go Agent 同源根治归 `#4707` 的 `V2-U1`，排在 `#4697` U3 合入 `main` 后独立实施。
 - **共享契约（`backend/agent/contracts/evidence.py`）**：新增纯标准库 `validate_uniview_archive(path)`，按物理类型分发而非按 `.tar.gz` 后缀猜类型。symlink 一律拒绝；regular `*.tar.gz` 必须通过 `tarfile.open(..., "r:gz")` 遍历全部成员、完整读通成员数据并排空压缩流至 EOF（验证 gzip CRC32/ISIZE，异常归为 `corrupt`），且至少含 1 个非零字节非壳成员；目录态（`001-...tar.gz/` 或无后缀 `001-.../`）递归不跟随 symlink，剔除壳文件（`unievent_info`、`unievent_info.json`、`.stp_event_meta.json`、`exp_main.txt`、`exp_detail.txt`、`NOT_DUMPED_FILES_RECORD`）与 0 字节文件/空子目录后须有至少 1 个 payload 文件，目录名以 `.tar.gz` 结尾记 `committed=True`。`unisoc_event_evidence()` 仅对校验通过的主归档（或既有单文件 `tombstone*`/`detail.txt`、或既有 `Reboot` 无 tar 豁免）置 `primary_archive=True`，空壳展开目录与损坏 tar 返回 `False`，使 `shadow_merge` 既有 `evidence_complete` 代表优选与 `shadow_delivery` 的 `READY_WITH_GAPS` 自动生效。
