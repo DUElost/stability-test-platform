@@ -139,6 +139,7 @@ class _ScanJob:
     fact_round_id: int | None = None
     spill_inputs: tuple[dict, ...] = ()
     platform: str | None = None
+    host_device_serials: tuple[str, ...] | None = None
 
 
 class ScanRunner:
@@ -238,6 +239,7 @@ class ScanRunner:
         fact_round_id: int | None = None,
         spill_inputs: Sequence[dict] | None = None,
         platform: str | None = None,
+        host_device_serials: Sequence[str] | None = None,
     ) -> None:
         """Coalesce within one (run, fact round); legacy and shadow never replace each other."""
         norm_platform = str(platform).strip().lower() if platform else None
@@ -258,6 +260,10 @@ class ScanRunner:
             fact_round_id=fact_round_id,
             spill_inputs=tuple(dict(item) for item in (spill_inputs or ())) if fact_round_id is not None else (),
             platform=norm_platform,
+            host_device_serials=(
+                tuple(normalize_str_list(host_device_serials))
+                if host_device_serials is not None else None
+            ),
         )
         key = (plan_run_id, fact_round_id, norm_platform)
         with cls._queue_lock:
@@ -438,6 +444,10 @@ class ScanRunner:
                     if detect_device_platform(os.getenv("ADB_PATH", "adb"), serial) == "UNISOC"
                 )
             if not job.device_serials or unisoc_serials:
+                unisoc_round_args = dict(round_args)
+                host_device_serials = getattr(job, "host_device_serials", None)
+                if host_device_serials is not None:
+                    unisoc_round_args["host_device_serials"] = host_device_serials
                 try:
                     unisoc.run_scan_and_upload(
                         job.plan_run_id,
@@ -445,7 +455,7 @@ class ScanRunner:
                         is_final=job.is_final,
                         device_serials=unisoc_serials,
                         run_date_stamps=job.run_date_stamps,
-                        **round_args,
+                        **unisoc_round_args,
                     )
                 except ScanReportMappingError as error:
                     # 反向同理：展锐拒绝不得影响已经完成的 MTK 上传。

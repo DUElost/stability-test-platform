@@ -106,6 +106,31 @@ def load_plan_run_platform_serials(db: Session, plan_run_id: int, platform: str)
     ) if _is_safe_serial(s)]
 
 
+def load_plan_run_host_platform_serials(
+    db: Session, plan_run_id: int, host_id: str, platform: str,
+) -> list[str]:
+    """本机在该 PlanRun 中实际启动过 JobSession 的预期平台串号。
+
+    空回执的采集健康门禁只校验本机实际启动过的设备：``PlanRunTargetDevice``
+    快照与 ``PENDING → ABORTED`` 从未启动 JobSession 的设备不会生成
+    ``uniview_events/{plan_run_id}/.collection_health.json``，不能计入本机
+    健康必填集（#4600-1 / #4677）。扫描/映射仍使用 PlanRun 全量串号。
+    """
+    jobs = db.execute(
+        select(Device.serial, Device.platform)
+        .join(JobInstance, JobInstance.device_id == Device.id)
+        .where(
+            JobInstance.plan_run_id == plan_run_id,
+            JobInstance.host_id == host_id,
+            JobInstance.started_at.isnot(None),
+        )
+    ).all()
+    return [s for s in _dedupe(
+        serial for serial, device_platform in jobs
+        if dedup_platform_for_device_platform(device_platform) == platform
+    ) if _is_safe_serial(s)]
+
+
 def load_plan_run_scan_host_ids(db: Session, plan_run_id: int) -> list[str]:
     """Hosts that execute this PlanRun: jobs + prepare snapshot.
 
@@ -231,17 +256,19 @@ def classify_recycle_targets(
 def build_scan_now_payload(
     db: Session,
     plan_run_id: int,
-    host_id: str,  # noqa: ARG001 — Agent receiver; serials are PlanRun-wide
+    host_id: str,
     *,
     is_final: bool = False,
     fact_round_id: int | None = None,
     spill_inputs: list[dict] | None = None,
     platform: str | None = None,
 ) -> dict:
-    """Same PlanRun-wide serial/stamp lists for every host.
+    """PlanRun-wide serial/stamp lists for every host; UNISOC shadow adds host-local health scope.
 
-    ``host_id`` identifies the Agent receiving this command; it does not
-    shrink the device list. Each Agent searches only its local HDD.
+    ``host_id`` identifies the Agent receiving this command; ``device_serials``
+    remains PlanRun-wide so staging/mapping cannot miss cross-host logs. For
+    UNISOC shadow rounds, ``host_device_serials`` carries the local started-job
+    subset used only by the empty-receipt collection-health gate (#4600-1).
     """
     serials, stamps = load_plan_run_scan_scope(db, plan_run_id)
     payload = {
@@ -258,6 +285,10 @@ def build_scan_now_payload(
         payload["device_serials"] = load_plan_run_platform_serials(
             db, plan_run_id, target_platform,
         )
+        if target_platform == "unisoc":
+            payload["host_device_serials"] = load_plan_run_host_platform_serials(
+                db, plan_run_id, host_id, target_platform,
+            )
         payload["fact_round_id"] = fact_round_id
         payload["spill_inputs"] = list(spill_inputs or [])
         payload["platform"] = target_platform
