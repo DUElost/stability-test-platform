@@ -1,7 +1,7 @@
 # AI Execution Contract（执行契约）
 
-- **状态**：Living v1.16（§3.6 落地 M2 云端实施与对称 PR 前检，Owner 裁决见 #3516）。本文是 Execution Contract 的**唯一权威源**；方向与理由见 [`ADR-0034`](../../adr/ADR-0034-multi-harness-execution-contract.md)，冲突时以本文为准并回溯修订 ADR；历史见[附录 A.4](execution-contract-annex.md#a4-变更历史v11v115自正文头部迁出)。
-- **日期**：2026-09-30
+- **状态**：Living v1.17（冷归档、拒逗号 scope 与 A.2 降噪；历史见[附录 A.4](execution-contract-annex.md#a4-变更历史v11v116自正文头部迁出)）。本文是 Execution Contract 唯一权威源，理由见 [`ADR-0034`](../../adr/ADR-0034-multi-harness-execution-contract.md)，冲突以本文为准。
+- **日期**：2026-12-28
 - **适用**：协调域内实施者的 Registry 协议与协调域外实施者的 PR 可见性纪律（§3.6）；**Harness 由开发者选择**，不定义路由。
 - **上游评审**：两轮八源审查综合 [`REVIEW_ADR0034_MULTI_HARNESS_2026-09-06_synthesis.md`](../../reviews/REVIEW_ADR0034_MULTI_HARNESS_2026-09-06_synthesis.md)（R1–R30 权威映射）
 - **本文演进**：正文承载语义，[规范附录](execution-contract-annex.md)承载实现与历史，两者同版本；冲突以正文为准，细则不回填 ADR。
@@ -40,7 +40,7 @@
 
 - 工具 `tools/dev/ai_work.py`：子命令与选项**以 `--help` 为准**（本文只约束其语义）+ overlap 检测 + declare 在窗 issue 查重（§3.4）；
 - **Registry root = `$(git rev-parse --path-format=absolute --git-common-dir)/ai-work/`**——`--path-format=absolute`（git ≥ 2.31）是**唯一发现方式**：裸 `--git-common-dir` 在主 checkout 返回 cwd 相对路径（仓库根 `.git`、子目录 `../../.git`）、linked worktree 返回绝对路径，行为不一致且裸拼接会算错。不硬编码 `.git`，不提供 common dir 之外的替代落点（防多 Registry 分裂与 NFS/CIFS 落位）；
-- 目录内固定两文件：`registry.yaml`（数据）+ `registry.lock`（flock 锁，同目录）；位于 `.git` 内天然不被跟踪；
+- 核心两文件：`registry.yaml` + `registry.lock`（同目录，`.git` 内不被跟踪）；工具执行 `archive` 可以按需建同目录 `registry-archive.yaml`（只迁出窗终态，细则见[附录 A.1](execution-contract-annex.md#a1-registry-写入协议细则正文-22-的细则面)）；
 - **Registry 按克隆隔离**——同一机器多个独立克隆不共享 registry，与派生视图同口径（per-clone），不构成全局登记。
 
 ### 2.2 写入协议（v1.12 起细则见附录 A.1）
@@ -160,7 +160,7 @@ effective_scope = normalized(declared) ∪ derived(diff)
 ### 5.3 scope 语法（MVP，P1 Contract 即约束）
 
 - 表达 = **repo-relative path**，仅 file 或 directory 两种粒度，归一化后存储；
-- **明确拒绝**：绝对路径；含 `..` 的路径；仓库内 symlink 逃逸到仓库外；trailing slash 歧义（`dir/` 归一为 `dir`）；
+- **明确拒绝**：绝对路径；`..`；含逗号 `,` 的路径（实施者必须拆分为多个 `--scope`，存量兼容读）；symlink 出仓；trailing slash 歧义（`dir/` 归一 `dir`）；
 - **不支持**：glob、ownership 语义、自动任务拆分、semantic scope、任何形式的 locking；**Role 不是文件 ownership 边界**。
 
 ### 5.4 overlap 谓词（路径组件边界）
@@ -179,7 +179,7 @@ effective_scope = normalized(declared) ∪ derived(diff)
 
 ## 7. drift 与强制随附物豁免（v1.12 起清单见附录 A.2）
 
-仓库纪律要求的**强制随附物**不参与 scope drift 比对（属流程义务而非执行意图）；其余一律按 §5 比对。豁免清单见[附录 A.2](execution-contract-annex.md#a2-drift-强制随附物豁免清单正文-7-的清单面)。
+工具不得将强制随附物纳入 scope drift 比对，也不得在 `docs/notes/` 目录泛声明或不同 Note 文件间触发 overlap-hint（同文件仍触发）；细则见[附录 A.2](execution-contract-annex.md#a2-drift-强制随附物豁免清单正文-7-的清单面)。
 
 ## 8. 并发与审计吞吐（v1.7 反转，随 ADR-0034 v1.9）
 

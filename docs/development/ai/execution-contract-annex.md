@@ -1,6 +1,6 @@
 # Execution Contract 附录（规范组成部分）
 
-- **状态**：规范附录，**与正文同版本演进**（当前 v1.16；正文 §3.6 落地 M2，A.4 承接 v1.15 历史）。正文为 [`execution-contract.md`](execution-contract.md)（语义唯一权威源）；本附录是其**规范组成部分**，承载实现级细则与历史留档。
+- **状态**：规范附录，**与正文同版本演进**（当前 v1.17；A.1 增冷归档两阶段写细则、A.2 增 `docs/notes/` overlap 降噪细则、A.4 承接 v1.16 历史）。正文为 [`execution-contract.md`](execution-contract.md)（语义唯一权威源）；本附录是其**规范组成部分**，承载实现级细则与历史留档。
 - **优先级**：本附录与正文冲突时**以正文为准**；本附录只在不与正文冲突的前提下补充细则。方向裁决与理由见 [`ADR-0034`](../../adr/ADR-0034-multi-harness-execution-contract.md)。
 - **分层依据**（#1238，2026-09-10 用户裁决）：正文承载**语义面**（术语与数据模型、真值表、transition table、scope 谓词、overlap/查重判定、字段封闭性）——所有 harness 每次执行都要读，受紧预算约束（S6）；本附录承载**实现级细则与历史留档**——按需查阅，不挤占语义面预算。两者混住同一文件时，任何语义增补都要先与细则抢字节（#1232/#1234 实测）。
 
@@ -26,6 +26,7 @@ flock(registry.lock)
 - **残留 tmp 清理**：任何命令启动时（持锁后）发现无主 `registry.yaml.tmp`（mtime 早于当前进程启动）即删除；
 - **损坏恢复**：`registry.yaml` 解析失败时**不自动重建**——重命名为 `registry.yaml.corrupt-<timestamp>` 留证并报错，由人工决定重建（Registry 是声明面，丢了可重 declare，静默清空会伪造「无人工作」）；
 - **仅本地 FS 成立，禁止落 NFS/CIFS**（flock 语义与原子 rename 不保证）。
+- **显式历史冷归档（`archive`，v1.17）**：工具执行 `archive [--before <N>d] [--dry-run]` 时必须仅迁移满足「持久态 `not in_risk(lifecycle, integration_cache)`（即 `MERGED` 或无开放 PR 的 `ABANDONED`）且最近活动时间早于阈值」的记录，不得迁移任何仍在窗或缺失时间戳的记录，也不得绕过 T6 直接归档 `stale-cache` 的 `PR_OPEN` 记录。实际写入必须在 `registry.lock` 内按两阶段执行：工具必须先以同目录 `.tmp` + `fsync` + `rename` + 父目录 `fsync` 落盘 `registry-archive.yaml`（同名不同内容记录追加 `@archived-<ts>` 后缀防覆盖），确认成功后才可以原子写回移除后的 `registry.yaml`。`--dry-run` 必须严格只读、不得创建冷归档文件。
 
 ## A.2 drift 强制随附物豁免清单（正文 §7 的清单面）
 
@@ -34,7 +35,7 @@ flock(registry.lock)
 - `docs/notes/` 下的 Agent Note（含本仓库「非平凡变更必须附 Note」要求产生的文件）；
 - `.github/workflows/*.yml` 中由 required checks 演进触发的配套改动（属门禁接线，须在 PR 描述中显式提及，豁免仅限 drift 提示、不豁免评审）。
 
-其余一律按正文 §5 比对。
+**`docs/notes/` 域 overlap 降噪细则（v1.17）**：工具在计算 `status` / `whoami` 的 `overlap-hint` / `overlap-in` 与 `drift` 的顶层目录聚合时，不得因两条记录各自声明目录级 `docs/notes` / `docs/notes/<cat>`、或各自改动不同具体 Agent Note 文件（或与父目录 `docs` 相交）而告警；仅当两条记录同时指向同一个具体 Note 文件（位于 `docs/notes/` 下且文件名含扩展名）时，工具必须照常输出 overlap 提示。其余非随附物路径一律按正文 §5 比对。
 
 ## A.3 P1 启动判据与过渡条款（已满足，历史留档）
 
@@ -49,10 +50,13 @@ flock(registry.lock)
 > 本节的**终态出口**已写明：判据与过渡条款是工具上线前的启动条件，上线后不再构成约束；保留在此仅作历史留档与「为何先建工具」的可追溯性，不参与现行判定。
 
 <a id="a4-变更历史v11v114自正文头部迁出"></a>
+<a id="a4-变更历史v11v115自正文头部迁出"></a>
 
-## A.4 变更历史（v1.1–v1.15，自正文头部迁出）
+## A.4 变更历史（v1.1–v1.16，自正文头部迁出）
 
 正文头部只保留当前版本；更早版本的明细在此留档：
+
+- **v1.16**：§3.6 落地 M2 云端实施与对称 PR 前检（Owner 裁决见 #3516）。
 
 - **v1.15**：§4 收窄——P2「Harness wrapper 定时 heartbeat → `last_seen` 升格为可靠 liveness」承诺退役（Owner 2026-09-29 裁决，#3516）：不存在所有目标 Harness 都具备的统一生命周期 hook / wrapper 接线点，部分接线只得到混合信号，而 liveness 不参与 risk 判定；`last_seen` 只表示最近一次 Registry 写动作 / 手动 heartbeat 时间，STALE 仅提示久未写；`whoami` / `heartbeat` CLI 保留为手动 / 兼容入口。
 - **v1.14**：§3.6 执行模型收窄（ADR-0058 D10，Owner 2026-09-28 裁决）——退役 Mode A/B/C 词汇，生产实施为唯一执行模型；Registry 只登记其协调域内的实施者，协调域外工作面不 declare、其仓库写入以开放 PR 检查与共享元文件串行补可见性；§3.5 改为协调域内 Registry / 协调域外开放 PR 的可见性双通道（事故实录迁附录 A.6）；
