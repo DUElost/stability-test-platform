@@ -58,7 +58,20 @@ describe('deviceReturnAggregate', () => {
     expect(deviceReturnAggregate(missingUsbNet)).toBe('unverified');
   });
 
-  it('includes event-scoped flash_integrity only when present (absence does not block returned)', () => {
+  it('keeps V1 devices with only the existing 6 standing families returned (no aging-ddr key)', () => {
+    const v1Returned = {
+      'power-cycle': { state: 'returned' },
+      sleep: { state: 'returned' },
+      mtbf: { state: 'returned' },
+      gpu: { state: 'returned' },
+      monkey: { state: 'returned' },
+      usb_net: { state: 'returned' },
+    };
+    expect('aging-ddr' in v1Returned).toBe(false);
+    expect(deviceReturnAggregate(v1Returned)).toBe('returned');
+  });
+
+  it('includes event-scoped families (flash_integrity, aging-ddr) only when present', () => {
     expect(deviceReturnAggregate(allStandingReturned)).toBe('returned');
     expect(
       deviceReturnAggregate({
@@ -79,11 +92,29 @@ describe('deviceReturnAggregate', () => {
       }),
     ).toBe('debt');
     expect(deviceReturnAggregate({ flash_integrity: { state: 'returned' } })).toBe('unverified');
+    expect(
+      deviceReturnAggregate({
+        ...allStandingReturned,
+        'aging-ddr': { state: 'returned' },
+      }),
+    ).toBe('returned');
+    expect(
+      deviceReturnAggregate({
+        ...allStandingReturned,
+        'aging-ddr': { state: 'unverified' },
+      }),
+    ).toBe('unverified');
+    expect(
+      deviceReturnAggregate({
+        ...allStandingReturned,
+        'aging-ddr': { state: 'debt' },
+      }),
+    ).toBe('debt');
   });
 });
 
 describe('labels keep unknown machine values verbatim', () => {
-  it('registers all 6 standing families and 1 event-scoped family', () => {
+  it('registers all 6 standing families and 2 event-scoped families', () => {
     expect(STANDING_FAMILIES).toEqual([
       'power-cycle',
       'sleep',
@@ -92,8 +123,8 @@ describe('labels keep unknown machine values verbatim', () => {
       'monkey',
       'usb_net',
     ]);
-    expect(EVENT_SCOPED_FAMILIES).toEqual(['flash_integrity']);
-    expect(REGISTERED_FAMILIES).toHaveLength(7);
+    expect(EVENT_SCOPED_FAMILIES).toEqual(['flash_integrity', 'aging-ddr']);
+    expect(REGISTERED_FAMILIES).toHaveLength(8);
   });
 
   it('maps the six disarm results and falls back to the raw value', () => {
@@ -117,6 +148,7 @@ describe('labels keep unknown machine values verbatim', () => {
     expect(familyLabel('power-cycle')).toBe('开关机');
     expect(familyLabel('usb_net')).toBe('USB 供网');
     expect(familyLabel('flash_integrity')).toBe('刷机完整性');
+    expect(familyLabel('aging-ddr')).toBe('Aging DDR');
     expect(familyLabel('new-family')).toBe('new-family');
   });
 

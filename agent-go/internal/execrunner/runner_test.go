@@ -2,9 +2,11 @@ package execrunner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,6 +54,143 @@ func TestRunnerSuccessParamsFileInjectionAndCleanup(t *testing.T) {
 	if _, statErr := os.Stat(paramsFile); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("params temp file %q was not cleaned up (stat err=%v)", paramsFile, statErr)
 	}
+}
+
+func paramsMapWithJSONLen(t *testing.T, want int) map[string]any {
+	t.Helper()
+	// {"padding":"..."} has 14 bytes of fixed JSON syntax.
+	prefix := `{"padding":""}`
+	padLen := want - len(prefix)
+	if padLen < 0 {
+		t.Fatalf("requested JSON length %d too small", want)
+	}
+	params := map[string]any{"padding": strings.Repeat("a", padLen)}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if len(raw) != want {
+		t.Fatalf("params JSON len = %d, want %d", len(raw), want)
+	}
+	return params
+}
+
+func TestRunnerStepParamsEnvInjectionBoundaryAndCleanup(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "dump_params.sh")
+	body := "#!/bin/sh\n" +
+		"echo \"MODE=$(stat -c '%a' \"$STP_PARAMS_FILE\")\"\n" +
+		"echo \"SIZE=$(wc -c < \"$STP_PARAMS_FILE\" | tr -d ' ')\"\n" +
+		"if [ \"${STP_STEP_PARAMS+x}\" = \"x\" ]; then\n" +
+		"  echo \"ENV_SET=1\"\n" +
+		"  echo \"ENV_LEN=${#STP_STEP_PARAMS}\"\n" +
+		"  echo \"ENV_BEGIN\"\n" +
+		"  printf '%s' \"$STP_STEP_PARAMS\"\n" +
+		"  echo \"\"\n" +
+		"  echo \"ENV_END\"\n" +
+		"else\n" +
+		"  echo \"ENV_SET=0\"\n" +
+		"fi\n" +
+		"echo \"FILE_BEGIN\"\n" +
+		"cat \"$STP_PARAMS_FILE\"\n" +
+		"echo \"\"\n" +
+		"echo \"FILE_END\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	extract := func(stdout string) (mode string, size int, envSet bool, envLen int, envVal, fileVal string) {
+		t.Helper()
+		lines := strings.Split(stdout, "\n")
+		for _, line := range lines {
+			switch {
+			case strings.HasPrefix(line, "MODE="):
+				mode = strings.TrimPrefix(line, "MODE=")
+			case strings.HasPrefix(line, "SIZE="):
+				size, _ = strconv.Atoi(strings.TrimPrefix(line, "SIZE="))
+			case strings.HasPrefix(line, "ENV_SET="):
+				envSet = strings.TrimPrefix(line, "ENV_SET=") == "1"
+			case strings.HasPrefix(line, "ENV_LEN="):
+				envLen, _ = strconv.Atoi(strings.TrimPrefix(line, "ENV_LEN="))
+			}
+		}
+		if begin := strings.Index(stdout, "ENV_BEGIN\n"); begin >= 0 {
+			rest := stdout[begin+len("ENV_BEGIN\n"):]
+			if end := strings.Index(rest, "\nENV_END\n"); end >= 0 {
+				envVal = rest[:end]
+			}
+		}
+		if begin := strings.Index(stdout, "FILE_BEGIN\n"); begin >= 0 {
+			rest := stdout[begin+len("FILE_BEGIN\n"):]
+			if end := strings.Index(rest, "\nFILE_END\n"); end >= 0 {
+				fileVal = rest[:end]
+			}
+		}
+		return mode, size, envSet, envLen, envVal, fileVal
+	}
+
+	// 1. <= 64 KiB: inject both 0600 STP_PARAMS_FILE and STP_STEP_PARAMS.
+	small := map[string]any{"duration_sec": 3600, "specialty": "monkey"}
+	r := &Runner{BaseEnv: []string{"STP_STEP_PARAMS=stale-parent", "PATH=/usr/bin:/bin"}}
+	res, err := r.Run(context.Background(), Spec{Command: script, Params: small})
+	if err != nil {
+		t.Fatalf("Run(small): %v", err)
+	}
+	mode, size, envSet, envLen, envVal, fileVal := extract(string(res.Stdout))
+	if mode != "600" {
+		t.Fatalf("small STP_PARAMS_FILE mode = %q, want 600", mode)
+	}
+	if !envSet || envVal == "stale-parent" {
+		t.Fatalf("small STP_STEP_PARAMS not injected: envSet=%v envVal=%q", envSet, envVal)
+	}
+	if envLen != len(envVal) || size != len(envVal) || fileVal != envVal {
+		t.Fatalf("small params mismatch: envLen=%d size=%d env=%q file=%q", envLen, size, envVal, fileVal)
+	}
+	if !strings.Contains(envVal, `"specialty":"monkey"`) || !strings.Contains(envVal, `"duration_sec":3600`) {
+		t.Fatalf("small STP_STEP_PARAMS JSON missing fields: %q", envVal)
+	}
+
+	// 2. Exactly 64 KiB is still injected.
+	boundary := paramsMapWithJSONLen(t, MaxStepParamsEnvBytes)
+	res, err = r.Run(context.Background(), Spec{Command: script, Params: boundary})
+	if err != nil {
+		t.Fatalf("Run(boundary): %v", err)
+	}
+	mode, size, envSet, envLen, envVal, fileVal = extract(string(res.Stdout))
+	if mode != "600" || size != MaxStepParamsEnvBytes || len(fileVal) != MaxStepParamsEnvBytes {
+		t.Fatalf("boundary file: mode=%q size=%d fileLen=%d", mode, size, len(fileVal))
+	}
+	if !envSet || envLen != MaxStepParamsEnvBytes || len(envVal) != MaxStepParamsEnvBytes {
+		t.Fatalf("boundary env: envSet=%v envLen=%d len=%d, want %d", envSet, envLen, len(envVal), MaxStepParamsEnvBytes)
+	}
+	if envVal != fileVal {
+		t.Fatalf("boundary STP_STEP_PARAMS != STP_PARAMS_FILE content")
+	}
+
+	// 3. > 64 KiB: omit STP_STEP_PARAMS (even when the parent env carried a stale
+	// value with CleanEnv=false) while keeping the complete 0600 params file.
+	oversized := paramsMapWithJSONLen(t, MaxStepParamsEnvBytes+1)
+	res, err = r.Run(context.Background(), Spec{Command: script, Params: oversized})
+	if err != nil {
+		t.Fatalf("Run(oversized): %v", err)
+	}
+	mode, size, envSet, envLen, envVal, fileVal = extract(string(res.Stdout))
+	if mode != "600" || size != MaxStepParamsEnvBytes+1 || len(fileVal) != MaxStepParamsEnvBytes+1 {
+		t.Fatalf("oversized file: mode=%q size=%d fileLen=%d, want 0600 + %d bytes", mode, size, len(fileVal), MaxStepParamsEnvBytes+1)
+	}
+	if envSet {
+		t.Fatalf("oversized STP_STEP_PARAMS must be deleted (parent residue not inherited), envLen=%d envVal prefix=%q", envLen, truncateForTest(envVal))
+	}
+	raw, _ := json.Marshal(oversized)
+	if fileVal != string(raw) {
+		t.Fatalf("oversized STP_PARAMS_FILE content mismatch: got len=%d want len=%d", len(fileVal), len(raw))
+	}
+}
+
+func truncateForTest(s string) string {
+	if len(s) > 80 {
+		return s[:80] + "..."
+	}
+	return s
 }
 
 func TestRunnerTimeoutSIGTERMGracefulAndSIGKILLGrandchildCleanup(t *testing.T) {
