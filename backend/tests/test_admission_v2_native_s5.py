@@ -1699,7 +1699,15 @@ async def test_h2_abort_v2_set_a_releases_reserved_wifi_session_and_resets_devic
 # ── f) H5 + U1a C2：reaper 排除 V2、V2AdmissionPump、main 关停顺序 ────────────
 
 
-def test_precheck_reaper_ignores_v2_precheck_but_keeps_v1_and_null_context(db_session):
+def test_precheck_reaper_ignores_v2_precheck_but_keeps_v1_and_null_context(
+    db_session, monkeypatch
+):
+    from backend.scheduler import precheck_reaper
+
+    # 全量套件里 task_queue 的全局事件循环可能已被其他用例关闭；按现有
+    # precheck_reaper 测试惯例显式桩掉 SAQ 读接口，保证用例与执行顺序无关。
+    monkeypatch.setattr(precheck_reaper, "get_saq_job_state_sync", lambda _key: None)
+    monkeypatch.setattr(precheck_reaper, "is_worker_alive_sync", lambda _wid: False)
     now = datetime.now(timezone.utc)
     plan = Plan(name=f"u1b-reaper-{uuid.uuid4().hex[:6]}", timeout_seconds=3600)
     db_session.add(plan)
