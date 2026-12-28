@@ -41,7 +41,9 @@ def test_normalize_database_urls_for_sqlite():
     assert normalize_async_database_url("sqlite:///:memory:") == "sqlite+aiosqlite:///:memory:"
 
 
-def test_get_async_engine_kwargs_for_postgres_keeps_pool_settings():
+def test_get_async_engine_kwargs_for_postgres_keeps_pool_settings(monkeypatch):
+    monkeypatch.delenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("STP_DB_LOCK_TIMEOUT_MS", raising=False)
     assert get_async_engine_kwargs("postgresql+asyncpg://user:pass@localhost:5432/stp") == {
         "pool_pre_ping": True,
         "pool_size": 20,
@@ -51,9 +53,16 @@ def test_get_async_engine_kwargs_for_postgres_keeps_pool_settings():
         # ADR-0047 v1.1 D2：显式 2s，不再回退 SQLAlchemy 默认 30s。
         "pool_timeout": 2,
         # #2632：asyncpg 的 application_name 走 server_settings（不是顶层参数）；
+        # #4259：超时护栏同走 server_settings，字符串毫秒值，0 表示禁用。
         # 套件内 TESTING=1（conftest），故期望值是 tests 名——名字映射由
         # backend/tests/core/test_db_application_name.py 钉住。
-        "connect_args": {"server_settings": {"application_name": "stability-tests"}},
+        "connect_args": {
+            "server_settings": {
+                "application_name": "stability-tests",
+                "idle_in_transaction_session_timeout": "30000",
+                "lock_timeout": "5000",
+            }
+        },
     }
 
 
@@ -64,7 +73,9 @@ def test_get_async_engine_kwargs_for_sqlite_omits_queue_pool_settings():
 # ── ADR-0074 D2 第一阶段：非对称连接池拆分（async 20+10=30，sync 5+5=10） ──────
 
 
-def test_get_sync_engine_kwargs_for_postgres_sets_pool_capacity():
+def test_get_sync_engine_kwargs_for_postgres_sets_pool_capacity(monkeypatch):
+    monkeypatch.delenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("STP_DB_LOCK_TIMEOUT_MS", raising=False)
     assert get_sync_engine_kwargs("postgresql+psycopg://user:pass@localhost:5432/stp") == {
         "future": True,
         "pool_pre_ping": True,
@@ -72,13 +83,123 @@ def test_get_sync_engine_kwargs_for_postgres_sets_pool_capacity():
         "max_overflow": 5,
         "pool_recycle": 1800,
         "pool_timeout": 2,
-        # #2632：psycopg / psycopg2 直接吃顶层 application_name。
-        "connect_args": {"application_name": "stability-tests"},
+        # #2632：psycopg 直接吃顶层 application_name；
+        # #4259：psycopg v3 不支持 server_settings，超时走 libpq options。
+        "connect_args": {
+            "application_name": "stability-tests",
+            "options": (
+                "-c idle_in_transaction_session_timeout=30000"
+                " -c lock_timeout=5000"
+            ),
+        },
     }
 
 
 def test_get_sync_engine_kwargs_for_sqlite_omits_queue_pool_settings():
     assert get_sync_engine_kwargs("sqlite:///:memory:") == {"future": True}
+
+
+# ── #4259：运行期 PG 会话级超时护栏（默认 / 覆盖 / 0 禁用 / 非法回退 / SQLite 跳过） ──
+
+
+def _timeout_values_from_kwargs(url: str) -> tuple[str, str]:
+    kwargs = get_async_engine_kwargs(url) if "asyncpg" in url else get_sync_engine_kwargs(url)
+    connect_args = kwargs["connect_args"]
+    if "server_settings" in connect_args:
+        settings = connect_args["server_settings"]
+        # 协议面守卫：asyncpg 的 server_settings 值必须是字符串
+        assert all(isinstance(v, str) for v in settings.values())
+        return settings["idle_in_transaction_session_timeout"], settings["lock_timeout"]
+    assert "server_settings" not in connect_args
+    import shlex
+
+    argv = shlex.split(connect_args["options"])
+    # options 格式固定为两个 '-c key=value' 参数，不得混入未校验的额外内容
+    assert len(argv) == 4 and argv[0] == "-c" and argv[2] == "-c", argv
+    idle_kv = argv[1].split("=", 1)
+    lock_kv = argv[3].split("=", 1)
+    assert idle_kv[0] == "idle_in_transaction_session_timeout"
+    assert lock_kv[0] == "lock_timeout"
+    return idle_kv[1], lock_kv[1]
+
+
+def test_session_timeout_defaults_and_env_override(monkeypatch):
+    urls = (
+        "postgresql+asyncpg://user:pass@localhost:5432/stp",
+        "postgresql+psycopg://user:pass@localhost:5432/stp",
+    )
+    monkeypatch.delenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("STP_DB_LOCK_TIMEOUT_MS", raising=False)
+    for url in urls:
+        assert _timeout_values_from_kwargs(url) == ("30000", "5000")
+
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", " 120000 ")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "1500")
+    for url in urls:
+        assert _timeout_values_from_kwargs(url) == ("120000", "1500")
+
+
+def test_session_timeout_zero_disables_each_guard_independently(monkeypatch):
+    urls = (
+        "postgresql+asyncpg://user:pass@localhost:5432/stp",
+        "postgresql+psycopg://user:pass@localhost:5432/stp",
+    )
+    # 0 是合法显式值：向 PG 下发 0（PG 语义即关闭该超时），不得回退默认。
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "0")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "800")
+    for url in urls:
+        assert _timeout_values_from_kwargs(url) == ("0", "800")
+
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "45000")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "0")
+    for url in urls:
+        assert _timeout_values_from_kwargs(url) == ("45000", "0")
+
+
+def test_session_timeout_invalid_negative_or_overflow_falls_back(monkeypatch):
+    urls = (
+        "postgresql+asyncpg://user:pass@localhost:5432/stp",
+        "postgresql+psycopg://user:pass@localhost:5432/stp",
+    )
+    for raw in ("abc", "", "   ", "-1", "-60000", "12.5", "0x10", "99999999999999999999", "2147483648"):
+        monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", raw)
+        monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", raw)
+        for url in urls:
+            assert _timeout_values_from_kwargs(url) == ("30000", "5000"), (
+                f"raw={raw!r} 未回退默认"
+            )
+
+    # 单边非法只回退该边，不影响另一边已配置的合法值（含 0）。
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "bad")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "0")
+    for url in urls:
+        assert _timeout_values_from_kwargs(url) == ("30000", "0")
+
+
+def test_session_timeout_sqlite_omits_pg_connect_args(monkeypatch):
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "1234")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "567")
+    assert get_async_engine_kwargs("sqlite+aiosqlite:///:memory:") == {}
+    assert get_sync_engine_kwargs("sqlite:///:memory:") == {"future": True}
+    assert "connect_args" not in get_async_engine_kwargs("sqlite+aiosqlite:///tmp/a.db")
+    assert "connect_args" not in get_sync_engine_kwargs("sqlite:///tmp/a.db")
+
+
+def test_session_timeout_guardrails_do_not_change_pool_capacity_defaults(monkeypatch):
+    for name in (
+        "STP_DB_POOL_SIZE",
+        "STP_DB_MAX_OVERFLOW",
+        "STP_DB_SYNC_POOL_SIZE",
+        "STP_DB_SYNC_MAX_OVERFLOW",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "1000")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "200")
+    from backend.core.database import pool_capacity
+
+    cap = pool_capacity()
+    assert (cap["async_pool_size"], cap["async_max_overflow"]) == (20, 10)
+    assert (cap["sync_pool_size"], cap["sync_max_overflow"]) == (5, 5)
 
 
 def test_asymmetric_pool_env_drives_async_and_sync_independently(monkeypatch):

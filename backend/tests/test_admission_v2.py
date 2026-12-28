@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import itertools
 import json
@@ -11,7 +12,7 @@ import time
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
@@ -1065,3 +1066,118 @@ async def test_50_concurrent_admissions_with_dead_hosts_p99_under_150ms_live_nat
         assert b"sync_packages" in raw_sync.data
     finally:
         await bus.close()
+
+
+# ── #4259：admission_v2 三处 PlanRun 父行锁收口（FOR NO KEY UPDATE 不阻塞子表 FK FOR KEY SHARE） ──
+
+
+class _CommitGateSessionProxy:
+    """把 commit 卡在行锁已全部获取之后，确定性地留出并发子表写入窗口（无 sleep 猜测）。"""
+
+    def __init__(self, session, locked: asyncio.Event, release: asyncio.Event):
+        self._session = session
+        self._locked = locked
+        self._release = release
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    async def commit(self):
+        self._locked.set()
+        await asyncio.wait_for(self._release.wait(), timeout=15.0)
+        await self._session.commit()
+
+
+def _commit_gated_session_factory(base_factory, locked: asyncio.Event, release: asyncio.Event):
+    @asynccontextmanager
+    async def _factory():
+        async with base_factory() as session:
+            yield _CommitGateSessionProxy(session, locked, release)
+
+    return _factory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["requeue", "fail", "commit_admission"])
+async def test_admission_v2_plan_run_lock_does_not_block_child_fk_key_share(
+    async_db_factory, path
+):
+    """三处 admission_v2 PlanRun 锁在 PG 上为 FOR NO KEY UPDATE，不阻塞子表外键 FOR KEY SHARE。
+
+    反证机制：若任一被测路径退回裸 with_for_update()（PG FOR UPDATE），子行 INSERT 触发的外键
+    检查（对被引用父行取 FOR KEY SHARE）会撞父行 FOR UPDATE 锁，在子事务自身
+    lock_timeout=1500ms 处报 SQLSTATE 55P03，本用例随之失败。
+    子行使用 PlanRun.parent_plan_run_id 自引用外键：只额外持有 plan.id（未被锁定）的 FK 锁，
+    不碰 PlanRunHost / Host / Device 行，隔离出「PlanRun 父行锁 vs 子表外键锁」单一变量。
+    """
+    run_id, attempt_id, _ = await _seed_precheck_run(
+        async_db_factory, host_id=f"host-lk-{path[:5]}-{uuid.uuid4().hex[:4]}"
+    )
+    async with async_db_factory() as session:
+        plan_id = (
+            await session.execute(select(PlanRun.plan_id).where(PlanRun.id == run_id))
+        ).scalar_one()
+
+    locked = asyncio.Event()
+    release = asyncio.Event()
+    factory = _commit_gated_session_factory(async_db_factory, locked, release)
+
+    async def _run_holder():
+        if path == "requeue":
+            return await admission_v2_mod._requeue_plan_run_async(
+                factory,
+                plan_run_id=run_id,
+                attempt_id=attempt_id,
+                queue_reason="lock_probe",
+                blockers=[],
+            )
+        if path == "fail":
+            return await admission_v2_mod._fail_plan_run_async(
+                factory,
+                plan_run_id=run_id,
+                attempt_id=attempt_id,
+                reason="lock_probe",
+                detail={},
+            )
+        outcome, _detail, _payloads = await admission_v2_mod._commit_admission_tx_async(
+            factory, plan_run_id=run_id, attempt_id=attempt_id
+        )
+        return outcome
+
+    holder = asyncio.create_task(_run_holder())
+    holder_result = None
+    try:
+        await asyncio.wait_for(locked.wait(), timeout=15.0)
+        try:
+            async with async_db_factory() as child_session:
+                await child_session.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+                child_session.add(
+                    PlanRun(
+                        plan_id=plan_id,
+                        parent_plan_run_id=run_id,
+                        status=PlanRunStatus.QUEUED.value,
+                        run_type="MANUAL",
+                        plan_snapshot={},
+                        run_context={},
+                    )
+                )
+                await asyncio.wait_for(child_session.flush(), timeout=5.0)
+                await child_session.rollback()
+        finally:
+            release.set()
+        holder_result = await asyncio.wait_for(holder, timeout=15.0)
+    finally:
+        # 即使子表断言先抛错，也必须先放行并回收持锁事务，避免残留锁泄漏到下一用例 TRUNCATE
+        release.set()
+        if not holder.done():
+            try:
+                await asyncio.wait_for(holder, timeout=10.0)
+            except Exception:
+                pass
+        elif not holder.cancelled():
+            holder.exception()  # 已结束时吞掉未读取异常告警；正常路径上面已 await
+
+    if path in ("requeue", "fail"):
+        assert holder_result is True
+    else:
+        assert holder_result == "admitted"
