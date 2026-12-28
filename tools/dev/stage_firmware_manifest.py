@@ -341,8 +341,29 @@ def collect_unisoc_fastboot_relpaths(version_dir: Path) -> List[str]:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("preserve") or not entry.get("partitions"):
+        parts = [
+            str(p).strip() for p in (entry.get("partitions") or []) if str(p).strip()
+        ]
+        if not parts:
             continue
+        if entry.get("preserve"):
+            # #4597：与 BSL `_load_bsl_flash_spec` 同口径，仅白名单放行 deltanv
+            # （`Modem_*_DELTANV` / `*_deltanv*`），且分区不得落入受保护集合、
+            # 条目须含有效镜像路径；其余 preserve=true 保护分区（prodnv /
+            # miscdata 等）仍一律排除。
+            fid = str(entry.get("id") or "").strip()
+            whitelisted = any(
+                (fid in _DELTANV_IDS or part.lower().startswith(_DELTANV_PREFIXES))
+                and not _is_protected_partition(part)
+                for part in parts
+            )
+            if not whitelisted:
+                continue
+            if not (
+                str(entry.get("file") or "").strip()
+                or str(entry.get("raw") or "").strip()
+            ):
+                continue
         rels.add(_image_for_rel(entry))
     return sorted(rels)
 

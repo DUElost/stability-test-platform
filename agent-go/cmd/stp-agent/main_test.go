@@ -627,6 +627,7 @@ func TestDaemonSyncPackagesUpdatesCapabilitiesKVAndReleaseNoticeTriggersGraceful
 		CapabilitiesInterval: 10 * time.Second, // long interval proves sync_packages triggers IMMEDIATE KV refresh!
 		HealthTimeout:        5 * time.Second,
 		ShutdownGrace:        3 * time.Second,
+		DurableConsumer:      "test_u4a_cmd_ackfloor",
 	}
 	go func() {
 		daemonDone <- RunWithOptions(daemonCtx, cfg, nil, RuntimeOptions{
@@ -735,6 +736,14 @@ func TestDaemonSyncPackagesUpdatesCapabilitiesKVAndReleaseNoticeTriggersGraceful
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("daemon did not exit for staged self-update")
+	}
+
+	// The swapped AgentReleaseNotice must have been Ack'd on STP_COMMANDS before
+	// the daemon's shutdown canceled the slow worker (never reclassified Nak).
+	info := waitConsumerAckFloor(t, cpCtx, cpClient, cfg.DurableConsumer, 3)
+	if info.AckFloor.Stream < 3 {
+		t.Fatalf("STP_COMMANDS consumer AckFloor=%d after restart, want >=3 (sync_packages + 2 release notices Ack'd)",
+			info.AckFloor.Stream)
 	}
 
 	gotBin, _ := os.ReadFile(binPath)

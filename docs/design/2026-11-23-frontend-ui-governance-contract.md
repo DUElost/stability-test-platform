@@ -137,6 +137,8 @@
 
 `DevicesPage`（1 号标杆页）与 `HostsPage`（2 号铺开页）已于 Phase 1 解锁；自 v1.1 起，`Dashboard`、`ResultsPage`、`IssueTrackerPage` 与 `SchedulesPage` 已按 [`2026-12-07-domain-and-frontend-ia-redesign.md`](./2026-12-07-domain-and-frontend-ia-redesign.md) 解除 L3 冻结，实施者可以在 Wave 2 与 Wave 3 对应批次单元中改造这 4 页，不得在未声明批次单元内跨范围改写其余 5 个冻结页面的内部业务逻辑。
 
+- **V2-S4 窄只读挂载授权（`FileServerPage`，`ADR-0078 v1.1` / `#4576`）**：在 `V2-S4` 批次内，实施者仅可以在 `FileServerPage` 的「控制平面」页签顶部插槽挂载独立的只读 V2 健康子组件（展示控制平面 NATS / 对象存储 / 消费器与导出队列实时健康），且实施者必须保持该子组件实现独立隔离；实施者不得向 `FileServerPage` 内联堆叠 V2 状态或业务逻辑，也不得修改该页面既有的 V1 存储、NFS 与进程管理逻辑。
+
 ---
 
 ## 6. 机械门禁与 B 轨验收门槛

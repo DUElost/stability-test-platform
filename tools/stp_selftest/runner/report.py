@@ -53,6 +53,9 @@ def summarize(directory, supplement=None):
         try:
             record = json.loads(raw)
             issues.fail.update(record.get("failures", []))
+            if "audit_schema" in entry or "audit_schema" in record:
+                if entry.get("audit_schema") != 1 or record.get("audit_schema") != 1:
+                    issues.missing.add("audit_schema")
             extra = None
             if supplement is not None and digest == entry.get("sha256") == supplement.get("round_sha256"):
                 extra = supplement
@@ -123,13 +126,16 @@ def diagnostic_lines(evidence):
     lines = []
     for job in evidence["jobs"]:
         events = job["events"]
-        if job["status"] == "COMPLETED" and not job["gaps"] and all(
+        if job["status"] == "COMPLETED" and not job["gaps"] and not job["failures"] and all(
                 e["kind"] == "job_terminalized" for e in events):
             continue
         chain = "、".join(e["kind"] for e in events) or "无事件"
         lines.append(f"- {job['serial']} · Job {job['job']} · {job['status']} · {chain}。"
+                     f"终态审计 {job['terminal_count']} 条，释放 {job['released']}，转欠账 {job['debt']}，"
+                     f"当前无活动租约 {job['no_active_lease']}。"
                      f"终态前因 {job['prior'] or '未知'}，终态原因 {job['terminal_reason'] or '未知'}，"
                      f"中止来源 {job['source'] or '未知'}，恢复裁决 {', '.join(job['actions']) or '未观测'}。"
+                     + ("冲突 " + "、".join(job["failures"]) + "。" if job["failures"] else "")
                      + ("缺证 " + "、".join(job["gaps"]) if job["gaps"] else ""))
     for row in evidence["unassigned"]:
         e = row["event"]

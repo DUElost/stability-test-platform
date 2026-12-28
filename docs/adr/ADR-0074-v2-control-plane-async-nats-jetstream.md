@@ -1,12 +1,13 @@
 # ADR-0074：V2 控制面纯异步单连接池与 NATS JetStream 一体化架构
 
-- 状态：**Accepted** v1.0（2026-12-09 Owner 定型 `PG + NATS JetStream` 极简双基础服务架构，2026-12-10 正式立项定稿）
+- 状态：**Accepted** v1.1（2026-12-09 Owner 定型 `PG + NATS JetStream` 极简双基础服务架构，2026-12-10 初版定稿；2026-12-21 v1.1 修订：依 `#4576` Owner 裁定，将 Redis / SAQ / APScheduler / `python-socketio` 与过渡同步连接池的物理退役后移至生产 V1→V2 切换后的独立退役里程碑，确立 `V2-S4` 现网 V1 零影响与 `15.201` 预演边界）
 - 优先级：P0
 - 目标里程碑：M8
 - 日期：2026-12-10
 - 版本记录：
   - v1.0（2026-12-10）：初版定稿，确立控制面 `PostgreSQL + NATS JetStream` 双基础服务、单异步 `asyncpg` 连接池收敛路线、高频遥测 NATS KV 卸载、零同步 RPC 纯异步准入及作业恢复单调 `Execution Epoch` 契约。
-- 决策者：Owner（2026-12-09 裁决拍板）；起草：Antigravity（本地工作面）
+  - v1.1（2026-12-21）：依 Owner 2026-12-21 裁定与批次 `V2-S4` `#4576` v1.2 修订 D1.1 与 §5——将 Redis、SAQ、APScheduler 轮询 reconciler、`python-socketio` 与过渡同步连接池的物理退役由竖切 4 后移至「整套 V2 开发验收完成并完成生产 V1→V2 切换后」的独立退役里程碑（闭合 `docs/governance/transitions.json` `v2-nats-redis-coexistence` 出口锚 `adr:ADR-0074#D1` 一致性），明确 `V2-S4` 保持现网 V1 零影响、仅在 `15.201`（原 `8.31`）预演。
+- 决策者：Owner（2026-12-09 裁决拍板、2026-12-21 `#4576` v1.1 修订裁决）；起草：Antigravity（本地工作面）；v1.1 修订：Claude Code（批次 `V2-S4` U0）
 - 标签：控制面, NATS JetStream, 连接池, 准入队列, V2宪章
 - 归属域：semantic-ownership control-plane-split
 - 关联：
@@ -38,7 +39,7 @@ Owner 于 2026-12-09 裁定 V2 控制面收束为 **`PostgreSQL + NATS JetStream
 
 ### D1 控制面基础设施收敛为 `PostgreSQL + NATS JetStream`
 
-1. V2 控制面必须将基础运行时服务收敛为 **PostgreSQL**（持久化事实与事务）与 **NATS JetStream**（消息总线 + 持久化队列 + KV 瞬时态一体）两项核心服务；过渡期内 Redis 仅作为 V1 SAQ / 兼容注册表保留，竖切 4 完成后必须彻底退役 Redis、SAQ、APScheduler 轮询 reconciler 与 `python-socketio`。
+1. V2 控制面必须将基础运行时服务收敛为 **PostgreSQL**（持久化事实与事务）与 **NATS JetStream**（消息总线 + 持久化队列 + KV 瞬时态一体）两项核心服务；过渡期内 Redis 仅作为 V1 SAQ / 兼容注册表保留，整套 V2 开发验收完成并完成生产 V1→V2 切换后，平台与运维团队必须在独立退役里程碑彻底退役 Redis、SAQ、APScheduler 轮询 reconciler 与 `python-socketio`。
 2. 控制面必须在 `backend/core/nats_bus.py` 维护幂等拓扑初始化，固定划分以下 JetStream Stream 与 KV Bucket：
    - **Streams**：`STP_EVENTS`（Agent/设备状态边与实时日志摘要流）、`STP_JOBS`（准入与终态异步任务工作队列，替代 SAQ）、`STP_COMMANDS`（控制面下发给 Agent 的有界指令与中止流）；
    - **KV Buckets**：`device_presence`（设备/主机瞬时在线态与遥测，TTL 45s）、`host_capabilities`（主机脚本/工具包摘要与硬件能力声明）、`job_progress`（单机作业六阶段实时进度）、`rate_limits`（全局刷机/传输并发许可与限流状态）。
@@ -88,7 +89,8 @@ Owner 于 2026-12-09 裁定 V2 控制面收束为 **`PostgreSQL + NATS JetStream
 ## 5. 落地与验证
 
 - **竖切 1（`V2-S1`）**：落地 `nats_bus.py`、`telemetry_kv.py`、`admission_v2.py`、非对称连接池拆分与 69 文件异步收敛；通过 150 Host × 25 Device 模拟基准验证 PG 写 QPS 降幅 ≥95%、50 并发含断连主机准入 p99 <150ms 且零挂死；
-- **竖切 4（`V2-S4`）**：物理移除 Redis、SAQ、APScheduler 轮询任务与过渡同步连接池。
+- **竖切 4（`V2-S4`）**：保持现网 V1 零影响，全部实时链路与控制面健康验证在 `15.201`（原 `8.31`）预演场地完成，不触碰现网 V1 Redis/SAQ/APScheduler/SocketIO 路径；
+- **独立退役里程碑（生产 V1→V2 切换完成后）**：整套 V2 开发验收完成并完成生产 V1→V2 切换后，物理移除 Redis、SAQ、APScheduler 轮询任务、`python-socketio` 与过渡同步连接池。
 
 ---
 

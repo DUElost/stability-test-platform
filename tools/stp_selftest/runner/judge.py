@@ -176,17 +176,27 @@ def device(cfg, record, sn, row, events, job, matrix, evidence):
     if row.get("end") and complete:
         issues.compare(row["end"]["ready"], True, "not_ready")
         issues.compare(row["end"]["boot_id"], confirmed[-1] if confirmed else initial, "final_boot")
+    issues.fail.update(evidence.get("failures", []))
+    issues.missing.update(evidence.get("missing", []))
     issues.require(row.get("claimed"), "lease_not_observed")
     returned = record.get("returned", {}).get(sn, {})
     issues.require("active_lease_type" in returned and "busy_lease_job_id" in matrix, "release_missing")
-    if returned.get("active_lease_type") or matrix.get("busy_lease_job_id"):
+    if returned.get("active_lease_type") is not None or matrix.get("busy_lease_job_id") is not None:
         issues.fail.add("lease_retained")
     issues.compare(returned.get("status"), "ONLINE", "not_reusable")
     issues.compare(returned.get("adb_connected"), True, "offline_after_release")
     issues.compare(returned.get("id"), row["id"], "return_device")
     issues.compare(returned.get("host_id"), row["host_id"], "return_host")
-    if any(x.get("state") in ("failed", "debt", "pending") for x in returned.get("returns", {}).values()):
-        issues.fail.add("return_debt")
+    states = returned.get("returns")
+    if not isinstance(states, dict):
+        issues.missing.add("return_state_missing")
+    else:
+        for item in states.values():
+            state = item.get("state") if isinstance(item, dict) else None
+            if state in ("failed", "debt", "pending"):
+                issues.fail.add("return_debt")
+            elif state not in ("returned", "unverified"):
+                issues.missing.add("return_state_missing")
     for key, value in (("id", row.get("job_id")), ("plan_id", record["plan_id"]),
                        ("plan_run_id", record.get("run_id")), ("device_id", row["id"]), ("host_id", row["host_id"])):
         issues.compare(job.get(key), value, "job_" + key)

@@ -2098,3 +2098,17 @@ async def stop_log_funnel_consumer() -> None:
     if consumer is not None:
         await consumer.stop()
         logger.info("v2_log_funnel_consumer_stopped")
+
+
+def get_log_funnel_consumer() -> Optional[V2LogFunnelConsumer]:
+    """只读返回模块级 V2LogFunnelConsumer 单例（供监控健康聚合）。"""
+    return _log_funnel_consumer
+
+
+def get_log_funnel_consumer_status() -> dict[str, Any]:
+    consumer = _log_funnel_consumer
+    return {
+        "enabled": bool(is_log_funnel_v2_enabled()),
+        "running": bool(consumer is not None and consumer.is_running),
+        "durable_name": get_log_funnel_v2_settings().stp_v2_log_funnel_consumer_name,
+    }

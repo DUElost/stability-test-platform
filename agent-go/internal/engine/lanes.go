@@ -62,6 +62,7 @@ type activeJobHandle struct {
 	leaseFencingToken uint64
 
 	mainCancel    context.CancelFunc
+	flashCancel   context.CancelFunc
 	disarmCancel  context.CancelFunc
 	collectCancel context.CancelFunc
 
@@ -136,7 +137,9 @@ func (h *activeJobHandle) stopTimers() {
 
 // applyAbort records or escalates an abort signal on this active job and cancels
 // the exact subset of nested stage contexts required by ADR-0073 D5.3:
-//   - Any abort cancels mainCtx (Stages 1..4)
+//   - Any abort cancels mainCtx (Stages 2..4 and Stage 1 K-Lane queueing)
+//   - force=true also cancels flashCtx (interrupts an entered Stage 1 flash
+//     critical section; force=false leaves it running per ADR-0065)
 //   - force=true also cancels collectCtx (skips Stage 5B)
 //   - force=true && skip_disarm=true also cancels disarmCtx (skips Stage 5A)
 func (h *activeJobHandle) applyAbort(sig abortSignal) {
@@ -172,6 +175,7 @@ func (h *activeJobHandle) applyAbort(sig abortSignal) {
 
 	h.mainCancel()
 	if eff.force {
+		h.flashCancel()
 		h.collectCancel()
 		if eff.skipDisarm {
 			h.disarmCancel()

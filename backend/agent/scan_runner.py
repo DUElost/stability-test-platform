@@ -27,7 +27,8 @@ from typing import List, Optional, Sequence
 
 from .aee.paths import get_aee_local_root, get_aee_nfs_root
 from .aee.scan_scope import (
-    ScanReportMappingError, load_scan_events, report_mapping, scan_sources, stage_spill_inputs,
+    ScanReportMappingError, dedup_partition_for_platform, load_scan_events,
+    report_mapping, scan_sources, stage_spill_inputs,
 )
 from .contracts.round_report_layout import round_report_dir
 from .device_platform import detect_device_platform
@@ -138,6 +139,7 @@ class _ScanJob:
     fact_round_id: int | None = None
     spill_inputs: tuple[dict, ...] = ()
     platform: str | None = None
+    host_device_serials: tuple[str, ...] | None = None
 
 
 class ScanRunner:
@@ -237,6 +239,7 @@ class ScanRunner:
         fact_round_id: int | None = None,
         spill_inputs: Sequence[dict] | None = None,
         platform: str | None = None,
+        host_device_serials: Sequence[str] | None = None,
     ) -> None:
         """Coalesce within one (run, fact round); legacy and shadow never replace each other."""
         norm_platform = str(platform).strip().lower() if platform else None
@@ -257,6 +260,10 @@ class ScanRunner:
             fact_round_id=fact_round_id,
             spill_inputs=tuple(dict(item) for item in (spill_inputs or ())) if fact_round_id is not None else (),
             platform=norm_platform,
+            host_device_serials=(
+                tuple(normalize_str_list(host_device_serials))
+                if host_device_serials is not None else None
+            ),
         )
         key = (plan_run_id, fact_round_id, norm_platform)
         with cls._queue_lock:
@@ -437,6 +444,10 @@ class ScanRunner:
                     if detect_device_platform(os.getenv("ADB_PATH", "adb"), serial) == "UNISOC"
                 )
             if not job.device_serials or unisoc_serials:
+                unisoc_round_args = dict(round_args)
+                host_device_serials = getattr(job, "host_device_serials", None)
+                if host_device_serials is not None:
+                    unisoc_round_args["host_device_serials"] = host_device_serials
                 try:
                     unisoc.run_scan_and_upload(
                         job.plan_run_id,
@@ -444,7 +455,7 @@ class ScanRunner:
                         is_final=job.is_final,
                         device_serials=unisoc_serials,
                         run_date_stamps=job.run_date_stamps,
-                        **round_args,
+                        **unisoc_round_args,
                     )
                 except ScanReportMappingError as error:
                     # 反向同理：展锐拒绝不得影响已经完成的 MTK 上传。
@@ -478,7 +489,7 @@ class ScanRunner:
         events = (
             [
                 e for e in raw_events
-                if str(e.get("platform") or "mtk").strip().lower() == "mtk"
+                if dedup_partition_for_platform(e.get("platform")) == "mtk"
             ]
             if raw_events is not None
             else None
@@ -588,17 +599,16 @@ class ScanRunner:
         if self._configured and not force:
             logger.warning("scan_runner_reconfigure_ignored")
             return
-        self._scan_tool_python = scan_tool_python or os.getenv("STP_DEDUP_SCAN_PYTHON", "").strip()
-        self._scan_tool_script = scan_tool_script or os.getenv("STP_DEDUP_SCAN_SCRIPT", "").strip()
-        # ADR-0033 Phase B（#3075）：配置了包引用且拉取核验成功 → 工具路径切到
-        # tools_cache（C6 只切 Agent 侧）；显式传参优先于包面（测试/受控调用），
-        # 任何失败保持 env 路径不变（C3 回退一个版本窗口）。
+        # ADR-0033 Phase B（#3075 收口）：显式传参优先（测试/受控调用）；否则
+        # 经包引用 STP_DEDUP_SCAN_PACKAGE_REF + tools_cache 解析包内入口。
+        # 包未配置或核验失败保持未配置（fail-closed），已撤 env 路径回退。
+        pkg = None
         if not scan_tool_python and not scan_tool_script:
             pkg = resolve_packaged_scan_tool()
-            if pkg:
-                self._scan_tool_python = pkg.python
-                self._scan_tool_script = pkg.script
-                logger.info("scan_runner_package_active tool=%s@%s", pkg.name, pkg.version)
+        self._scan_tool_python = scan_tool_python or (pkg.python if pkg else "")
+        self._scan_tool_script = scan_tool_script or (pkg.script if pkg else "")
+        if pkg:
+            logger.info("scan_runner_package_active tool=%s@%s", pkg.name, pkg.version)
         self._hdd_root = hdd_root or str(get_aee_local_root())
         # P1-2：与控制面 run_merge_sync 同逻辑读 STP_DEDUP_SCAN_TAG
         #（含 factory 大小写不敏感 → factory，否则 shanghai）；显式传 side 时优先。

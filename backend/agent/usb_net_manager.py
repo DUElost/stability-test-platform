@@ -1513,7 +1513,7 @@ def _teardown_usbnet_locked(
     ledger: UsbNetLedger,
     priv_runner: Optional[Callable[..., Any]] = None,
     script_name: str = "teardown_network",
-    script_version: str = "1.0.2",
+    script_version: str = "1.0.3",
 ) -> dict[str, Any]:
     """Internal lock-held dual-side teardown & readback (caller MUST hold device lock).
 
@@ -2124,22 +2124,48 @@ def teardown_usbnet_session(
     ledger: Optional[UsbNetLedger] = None,
     priv_runner: Optional[Callable[..., Any]] = None,
     script_name: str = "teardown_network",
-    script_version: str = "1.0.2",
+    script_version: str = "1.0.3",
 ) -> dict[str, Any]:
-    """Execute serialized dual-side teardown & readback for a ``usb_net`` session."""
+    """Execute serialized dual-side teardown & readback for a ``usb_net`` session.
+
+    With ``session_id=None`` every tracked session for ``serial`` is torn down
+    (#4604): all rows are marked ``RELEASING`` before the device lock (revoking
+    auto-heal), the newest ``ACTIVE`` row drives device-side teardown/unroot, and
+    every remaining tracked ``(session_id, generation)`` binding is detached and
+    recorded in the ledger.
+    """
     store = ledger or UsbNetLedger()
+    multi_session = session_id is None
+    pre_entries = store.get_by_serial(serial) if multi_session else []
+    root_was_explicit = root_elevated_by_session is not None
     # Mark RELEASING BEFORE acquiring device lock & touching hardware (ADR-0066 D5.2)
     tracked_entries = store.mark_releasing(session_id=session_id, serial=serial)
     matched_entry: Optional[dict[str, Any]] = None
+    extra_entries: list[dict[str, Any]] = []
     if tracked_entries:
-        if session_id is not None:
+        if not multi_session:
             matched_entry = next(
                 (e for e in tracked_entries if e.get("session_id") == int(session_id)),
                 tracked_entries[0],
             )
         else:
-            matched_entry = tracked_entries[0]
+            pre_status: dict[int, str] = {}
+            for row in pre_entries:
+                try:
+                    pre_status[int(row.get("session_id"))] = str(row.get("status") or "")
+                except (TypeError, ValueError):
+                    continue
+
+            def _entry_sid(entry: dict[str, Any]) -> int:
+                try:
+                    return int(entry.get("session_id"))
+                except (TypeError, ValueError):
+                    return -1
+
+            active = [e for e in tracked_entries if pre_status.get(_entry_sid(e)) == "ACTIVE"]
+            matched_entry = max(active or tracked_entries, key=_entry_sid)
             session_id = matched_entry.get("session_id")
+            extra_entries = [e for e in tracked_entries if e is not matched_entry]
         if generation is None:
             generation = matched_entry.get("generation")
         if not usb_devpath:
@@ -2150,9 +2176,36 @@ def teardown_usbnet_session(
             prior_root_uid = matched_entry.get("prior_root_uid")
         if root_elevated_by_session is None:
             root_elevated_by_session = bool(matched_entry.get("root_elevated_by_session"))
+        if multi_session and extra_entries:
+            all_entries = [matched_entry, *extra_entries]
+            if prior_wifi_on is None:
+                prior_wifi_on = next(
+                    (e.get("prior_wifi_on") for e in all_entries if e.get("prior_wifi_on") is not None),
+                    None,
+                )
+            if prior_root_uid in (None, "", "0"):
+                elevated_prior = next(
+                    (
+                        e.get("prior_root_uid") for e in all_entries
+                        if e.get("root_elevated_by_session") is True
+                        and e.get("prior_root_uid") not in (None, "", "0")
+                    ),
+                    None,
+                )
+                if elevated_prior is not None:
+                    prior_root_uid = elevated_prior
+                elif prior_root_uid is None:
+                    prior_root_uid = next(
+                        (e.get("prior_root_uid") for e in all_entries if e.get("prior_root_uid") is not None),
+                        None,
+                    )
+            if not root_was_explicit and any(
+                e.get("root_elevated_by_session") is True for e in extra_entries
+            ):
+                root_elevated_by_session = True
 
     with device_usbnet_lock(serial, ledger_path=store.path):
-        return _teardown_usbnet_locked(
+        result = _teardown_usbnet_locked(
             adb_path=adb_path,
             serial=serial,
             session_id=session_id,
@@ -2167,6 +2220,82 @@ def teardown_usbnet_session(
             script_name=script_name,
             script_version=script_version,
         )
+        if not extra_entries:
+            return result
+        device_state = str(result.get("device_usb_state") or "")
+        extra_ok = True
+        for entry in extra_entries:
+            raw_sid = entry.get("session_id")
+            raw_gen = entry.get("generation")
+            if raw_sid is None or raw_gen is None:
+                continue
+            try:
+                esid = int(raw_sid)
+                egen = int(raw_gen)
+            except (TypeError, ValueError):
+                continue
+            det_args = [
+                "usbnet-detach",
+                "--session-id", str(esid),
+                "--generation", str(egen),
+            ]
+            if entry.get("usb_devpath"):
+                det_args.extend(["--expect-devpath", str(entry["usb_devpath"])])
+            det = run_priv_usbnet(det_args, runner=priv_runner)
+            det_ok = bool(det["ok"] or "STP_USBNET_DISABLED" in (det.get("stderr") or ""))
+            if not det_ok:
+                extra_ok = False
+            extra_clear = bool(
+                det_ok
+                and result.get("success") is True
+                and device_state == "adb"
+            )
+            extra_evidence = {
+                "mode": "disarm",
+                "readback": "clear" if extra_clear else "footprint",
+                "kind": "ok" if extra_clear else "footprint",
+                "success": extra_clear,
+                "device_usb_state": device_state,
+                "host_bridge_detached": bool(det_ok and result.get("host_bridge_detached")),
+                "wifi_restore_attempted": bool(result.get("wifi_restore_attempted", False)),
+                "wifi_restore_ok": bool(result.get("wifi_restore_ok", True)),
+                "root_restore_attempted": bool(result.get("root_restore_attempted", False)),
+                "root_restore_ok": bool(result.get("root_restore_ok", True)),
+                "script_name": script_name,
+                "script_version": script_version,
+                "primary_session_id": session_id,
+                "extra_session_detach": True,
+            }
+            store.update_entry(
+                esid,
+                auto_heal_enabled=False,
+                status="RELEASING",
+                local_teardown_confirmed=extra_clear,
+                local_teardown_evidence=extra_evidence if extra_clear else None,
+            )
+        if extra_ok:
+            return result
+        overall = dict(result)
+        overall["success"] = False
+        overall["host_bridge_detached"] = False
+        if overall.get("readback") == "clear":
+            overall["readback"] = "footprint"
+            overall["kind"] = "footprint"
+        evidence = dict(overall.get("evidence") or {})
+        evidence.update({
+            "success": False,
+            "readback": overall.get("readback"),
+            "kind": overall.get("kind"),
+            "host_bridge_detached": False,
+        })
+        overall["evidence"] = evidence
+        if session_id is not None:
+            store.update_entry(
+                int(session_id),
+                local_teardown_confirmed=False,
+                local_teardown_evidence=None,
+            )
+        return overall
 
 
 def confirm_usbnet_session_settled(
