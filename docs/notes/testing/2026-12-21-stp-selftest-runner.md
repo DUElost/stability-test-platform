@@ -34,4 +34,6 @@ Class: testing
 
 ## Revisit
 
+[后续终态审计 #4637](2026-12-23-stp-selftest-terminal-audit.md) 增加逐 Job 唯一终态审计、租约归还和缺证判定。本文原始数据保留当时的候选、配置和结论。
+
 在 [U5](https://github.com/DUElost/stability-test-platform/issues/4548) 现场复验前，分别复核缓存并发、非预期中止、中止时的在途重启与默认命令覆盖。使用当次候选、固定预算和独立原始证据重新判定。Compose 网桥、运行中资源限制、既有预演隔离、物理解除、长期容量、完整 Go Agent 业务与真机仍待独立验证。本地复验不构成现场放行。

@@ -158,19 +158,56 @@ def observations(record, sn):
     return history, gaps
 
 
-def per_job(record, sn, job, events, legacy):
+def legacy_round(record):
+    """Recognize pre-#4577 previews positively. Missing diagnostics alone proves nothing."""
+    preview = record.get("preview")
+    samples = record.get("samples")
+    if not isinstance(preview, dict) or not isinstance(samples, list):
+        return False
+    if any(k in record for k in ("audit_schema", "diagnostics", "timing", "abort_request")):
+        return False
+    if "patrol_interval_s" in preview or any(isinstance(s, dict) and "jobs" in s for s in samples):
+        return False
+    return preview.get("confirmed") is True and (
+        "test_times" in preview
+        or {"setup_times", "patrol_times"} <= preview.keys()
+        or {"init_test_times", "patrol_test_times"} <= preview.keys()
+    )
+
+
+def check_terminal(events, status, legacy, failures, missing):
+    """A terminal audit is a transition, not a stream of replaceable snapshots."""
+    if not events and (status == "ABORTED" or (not legacy and status in ("COMPLETED", "FAILED"))):
+        missing.append("terminal_audit")
+    if len(events) > 1:
+        failures.add("duplicate_terminal_audit")
+    for event in events:
+        if status and event["after"] != status:
+            failures.add("terminal_audit_contradiction")
+        if event.get("released") is False:
+            failures.add("terminal_not_released")
+        if event.get("debt") is True:
+            failures.add("terminal_debt")
+        if not legacy:
+            for field in ("released", "debt"):
+                if field not in event:
+                    missing.append("terminal_" + field + "_missing")
+    # Never select a winner when two terminal transitions contend.
+    return events[0] if len(events) == 1 else {}
+
+
+def per_job(record, sn, job, events, legacy, failures, missing):
     history, gaps = observations(record, sn)
     kinds = defaultdict(list)
     for event in events:
         kinds[event["kind"]].append(event)
-    terminal = (kinds["job_terminalized"] or [{}])[-1]
+    terminal = check_terminal(kinds["job_terminalized"], job.get("status"), legacy, failures, missing)
     reason = (kinds["terminal_reason"] or [{}])[-1].get("reason") or job.get("terminal_reason")
     if reason not in REASONS:
         reason = None
     abort = record.get("abort", {})
     acknowledged = scope(record, sn)["job"] in (abort.get("aborted_jobs", []) + abort.get("abort_requested_jobs", []))
     origin = None
-    missing = []
     if job.get("status") == "ABORTED":
         if reason == "job_not_running" or kinds["patrol_stop"]:
             origin = "job_not_running"
@@ -185,8 +222,6 @@ def per_job(record, sn, job, events, legacy):
             origin = "control_abort"
         else:
             missing.append("abort_source")
-        if not terminal:
-            missing.append("terminal_audit")
         if not kinds["patrol_stop"] and not kinds["teardown"]:
             missing.append("agent_stop")
         if acknowledged and not kinds["control_abort"]:
@@ -209,32 +244,40 @@ def per_job(record, sn, job, events, legacy):
                 missing.append("recovery_action_unknown")
     if kinds["JOB_NOT_RUNNING"] and not kinds["patrol_stall_detected"] and not kinds["job_running_timeout"]:
         missing.append("timeout_audit_unknown")
-    if not legacy and job.get("status") in ("COMPLETED", "FAILED") and not terminal:
-        missing.append("terminal_audit")
     last = job_clocks(job, ("last_execution_heartbeat_at", "last_progress_at", "ended_at"))
     device = record.get("returned", {}).get(sn, {})
     released = device["active_lease_type"] is None if "active_lease_type" in device else None
     return dict(**scope(record, sn), status=job.get("status"), terminal_reason=reason, prior=terminal.get("prior"),
                 terminal_clocks=last, no_active_lease=released,
                 source=origin, runner_acknowledged=acknowledged, released=terminal.get("released"),
-                actions=actions, events=events, history=history, observed_patrol_gaps_s=gaps, gaps=missing)
+                terminal_count=len(kinds["job_terminalized"]), debt=terminal.get("debt"),
+                failures=sorted(failures), actions=actions, events=events, history=history,
+                observed_patrol_gaps_s=gaps, gaps=sorted(set(missing)))
 
 
 def explain(record, issues, project=None, supplement=None):
     """Replay separately from the business checks so malformed diagnostics cannot mask a failure."""
     run = record.get("platform", {})
-    legacy = "diagnostics" not in record
-    source = record.get("diagnostics", {}) if supplement is None else supplement
-    extra = dict(project=project, clocks=CLOCKS, jobs=[], unassigned=[],
+    legacy = legacy_round(record)
+    source = record.get("diagnostics", {})
+    if supplement is not None:
+        if legacy:
+            source = supplement
+        else:
+            issues.fail.add("foreign_diagnostics")
+    extra = dict(project=project, legacy=legacy, clocks=CLOCKS, jobs=[], unassigned=[],
                  patrol_interval_s=record.get("preview", {}).get("patrol_interval_s"),
                  request=select(record.get("abort_request", {}), "elapsed_s utc_ns"),
                  receipt_s=record.get("abort", {}).get("at"), receipt_utc_ns=record.get("abort", {}).get("utc_ns"))
     try:
+        if not isinstance(source, dict):
+            issues.missing.add("invalid_diagnostics")
+            source = {}
         if source:
             if project is None:
                 project = extra["project"] = source["project"]
             key = envelope(record, project)
-            if select(source, " ".join(key)) != key or (supplement is not None and not legacy):
+            if select(source, " ".join(key)) != key:
                 issues.fail.add("foreign_diagnostics")
                 source = {}
         expected = record["expected"]
@@ -249,39 +292,42 @@ def explain(record, issues, project=None, supplement=None):
             key = scope(record, sn)
             bucket = buckets.get(sn)
             events = []
+            failures, missing = set(), []
             if bucket is not None:
-                if select(bucket, " ".join(key)) != key:
-                    issues.fail.add("foreign_diagnostic_job")
+                if not isinstance(bucket, dict):
+                    missing.append("invalid_diagnostics")
+                elif select(bucket, " ".join(key)) != key:
+                    failures.add("foreign_diagnostic_job")
+                elif not isinstance(bucket.get("events"), list):
+                    missing.append("invalid_diagnostics")
                 else:
                     for raw in bucket["events"]:
                         try:
                             signal = Signal.model_validate(raw)
                         except ValueError:
-                            issues.missing.add("invalid_diagnostics")
+                            missing.append("invalid_diagnostics")
                             continue
                         if signal.job != key["job"] or signal.job is None:
-                            issues.fail.add("foreign_diagnostic_job")
+                            failures.add("foreign_diagnostic_job")
                             continue
                         clock = "audit" if signal.kind in AUDIT else "agent"
-                        if supplement is not None:
+                        if supplement is not None and legacy:
                             clock = "archive"
                         elif not signal.at:
-                            issues.missing.add("diagnostic_time")
+                            missing.append("diagnostic_time")
                         events.append(dict(clock=clock, **signal.model_dump(exclude_none=True)))
             elif not legacy:
-                issues.missing.add("job_diagnostics")
-            item = per_job(record, sn, jobs.get(sn, {}), events, legacy)
+                missing.append("job_diagnostics")
             if "audit_unavailable" in source_gaps:
-                item["gaps"].append("audit_unavailable")
+                missing.append("audit_unavailable")
             if "agent_log_unavailable:" + key["host"] in source_gaps:
-                item["gaps"].append("agent_log_unavailable")
-            for event in events:
-                if event["kind"] == "job_terminalized" and item["status"] and event.get("after") != item["status"]:
-                    issues.fail.add("terminal_audit_contradiction")
+                missing.append("agent_log_unavailable")
+            item = per_job(record, sn, jobs.get(sn, {}), events, legacy, failures, missing)
+            issues.fail.update(item["failures"])
             extra["jobs"].append(item)
             # A legacy ordinary abort with a valid receipt did not require a log channel.
-            if not legacy or item["source"] != "runner_abort":
-                issues.missing.update(item["gaps"])
+            item["missing"] = [] if legacy and item["source"] == "runner_abort" else item["gaps"]
+            issues.missing.update(item["missing"])
         for raw in source.get("unassigned", []):
             event = Signal.model_validate(raw["event"])
             if (event.job is not None or event.kind != "extract_failed" or not any(

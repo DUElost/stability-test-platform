@@ -145,7 +145,7 @@ def compare_artifact(sn, artifact, finish, confirmed, outcome, issues):
                    ["reboot_not_effective"] if outcome == "FAIL" else [], "failure_attribution")
 
 
-def device(cfg, record, sn, row, events, job, matrix):
+def device(cfg, record, sn, row, events, job, matrix, evidence):
     issues = Findings()
     target = cfg.case == "ignore-reboot" and sn == cfg.target
     aborting = cfg.case == "abort" and job.get("status") != "COMPLETED"
@@ -165,17 +165,27 @@ def device(cfg, record, sn, row, events, job, matrix):
     if row.get("end") and complete:
         issues.compare(row["end"]["ready"], True, "not_ready")
         issues.compare(row["end"]["boot_id"], confirmed[-1] if confirmed else initial, "final_boot")
+    issues.fail.update(evidence.get("failures", []))
+    issues.missing.update(evidence.get("missing", []))
     issues.require(row.get("claimed"), "lease_not_observed")
     returned = record.get("returned", {}).get(sn, {})
     issues.require("active_lease_type" in returned and "busy_lease_job_id" in matrix, "release_missing")
-    if returned.get("active_lease_type") or matrix.get("busy_lease_job_id"):
+    if returned.get("active_lease_type") is not None or matrix.get("busy_lease_job_id") is not None:
         issues.fail.add("lease_retained")
     issues.compare(returned.get("status"), "ONLINE", "not_reusable")
     issues.compare(returned.get("adb_connected"), True, "offline_after_release")
     issues.compare(returned.get("id"), row["id"], "return_device")
     issues.compare(returned.get("host_id"), row["host_id"], "return_host")
-    if any(x.get("state") in ("failed", "debt", "pending") for x in returned.get("returns", {}).values()):
-        issues.fail.add("return_debt")
+    states = returned.get("returns")
+    if not isinstance(states, dict):
+        issues.missing.add("return_state_missing")
+    else:
+        for item in states.values():
+            state = item.get("state") if isinstance(item, dict) else None
+            if state in ("failed", "debt", "pending"):
+                issues.fail.add("return_debt")
+            elif state not in ("returned", "unverified"):
+                issues.missing.add("return_state_missing")
     for key, value in (("id", row.get("job_id")), ("plan_id", record["plan_id"]),
                        ("plan_run_id", record.get("run_id")), ("device_id", row["id"]), ("host_id", row["host_id"])):
         issues.compare(job.get(key), value, "job_" + key)
@@ -254,6 +264,7 @@ def verdict(cfg, record, *, project=None, supplement=None):
     rows, totals = [], Counter()
     run = record.get("platform", {})
     expected = record["expected"]
+    evidence = explain(record, issues, project, supplement)
     if run.get("status") not in TERMINAL or not record.get("run_id"):
         issues.missing.add("not_terminal")
     else:
@@ -278,6 +289,7 @@ def verdict(cfg, record, *, project=None, supplement=None):
             ):
                 issues.fail.add("abort_progress")
         grouped = unique_events(record, issues)
+        signals = {j["serial"]: j for j in evidence["jobs"]}
         jobs = {j["device_serial"]: j for j in run["jobs"]}
         matrix = {d["device_serial"]: d for d in run["devices"]}
         if len(jobs) != len(run["jobs"]) or len(matrix) != len(run["devices"]) or (jobs.keys() | matrix.keys()) - expected.keys():
@@ -286,7 +298,8 @@ def verdict(cfg, record, *, project=None, supplement=None):
         if len({j["id"] for j in jobs.values()}) != len(jobs):
             issues.fail.add("reused_job")
         for sn, row in sorted(expected.items()):
-            result = device(cfg, record, sn, row, grouped[sn], jobs.get(sn, {}), matrix.get(sn, {}))
+            result = device(cfg, record, sn, row, grouped[sn], jobs.get(sn, {}), matrix.get(sn, {}),
+                            signals.get(sn, {}))
             rows.append(result)
             issues.missing.update(result["missing"])
             issues.fail.update(result["failures"])
@@ -307,7 +320,6 @@ def verdict(cfg, record, *, project=None, supplement=None):
                 issues.fail.add("abort_ineffective")
         if "cycles_done" in summary and "reboot_events" not in issues.missing:
             issues.compare(summary["cycles_done"], sum(totals.values()), "aggregate_cycles")
-    evidence = explain(record, issues, project, supplement)
     return dict(number=record["number"], run=record.get("run_id"), evidence=evidence,
                 by_host=dict(totals), effective=sum(totals.values()),
                 devices=rows, **issues.result())
