@@ -582,9 +582,9 @@ class UnisocUniviewReconciler:
         except Exception:
             logger.debug("unisoc_reconciler_baseline_load_failed", exc_info=True)
 
-    def _save_job_baseline_state(self) -> None:
+    def _save_job_baseline_state(self) -> bool:
         if self._state_store is None or not self._baseline_freeze_enabled:
-            return
+            return False
         try:
             payload = {
                 "frozen": self._baseline_frozen,
@@ -596,8 +596,10 @@ class UnisocUniviewReconciler:
                 self._job_baseline_state_key(),
                 json.dumps(payload, ensure_ascii=False, sort_keys=True),
             )
+            return True
         except Exception:
             logger.debug("unisoc_reconciler_baseline_save_failed", exc_info=True)
+            return False
 
     def _probe_device_metadata_once(self) -> Dict[str, Any]:
         """每个 Job 最多查一次设备属性与 /data 容量，写 rom_ram.json 供离线 S4 与 D9.6 命名。"""
@@ -835,6 +837,7 @@ class UnisocUniviewReconciler:
         self._final_sweep_active = True
         self._settle_local_only_active = True
         emitted_intents_all: List[str] = []
+        processed_emitted_intents: List[str] = []
         try:
             for orig_dir in pending_orig_dirs:
                 event_dir = root / orig_dir
@@ -865,10 +868,17 @@ class UnisocUniviewReconciler:
                 if result in (_EMIT_RESULT_EMITTED, _EMIT_RESULT_NOT_REPORTABLE):
                     with self._state_lock:
                         self._processed[orig_dir] = signature or ""
-            self._save_job_baseline_state()
-            self._save_processed_state()
-            if emitted_intents_all:
-                self._drop_emit_intents(emitted_intents_all)
+                    processed_emitted_intents.extend(emitted_intents)
+            baseline_saved = self._save_job_baseline_state()
+            processed_saved = self._save_processed_state()
+            if baseline_saved:
+                intents_to_drop = emitted_intents_all
+            elif processed_saved:
+                intents_to_drop = processed_emitted_intents
+            else:
+                intents_to_drop = []
+            if intents_to_drop:
+                self._drop_emit_intents(intents_to_drop)
         finally:
             self._pending_settle.clear()
             self._final_sweep_active = prev_final
@@ -985,10 +995,12 @@ class UnisocUniviewReconciler:
             if result == _EMIT_RESULT_PENDING:
                 emitted += count
                 if count > 0:
-                    # B-2：部分发射即刻持久化已发射检查点，并仅清理已发射项意图；
-                    # 不提前写整目录 _processed[orig_dir]，保留待物化项。
-                    self._save_job_baseline_state()
-                    if emitted_intent_names:
+                    # B-2：部分发射即刻持久化已发射检查点，且仅在检查点真实落盘后
+                    # 清理已发射项 intent；保存 no-op/失败时保留 intent 供幂等重放。
+                    if (
+                        self._save_job_baseline_state()
+                        and emitted_intent_names
+                    ):
                         self._drop_emit_intents(emitted_intent_names)
                 continue
             if result == _EMIT_RESULT_FAILED:

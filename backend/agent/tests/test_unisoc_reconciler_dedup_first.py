@@ -1531,3 +1531,210 @@ def test_intent_hash_reuse_rejects_other_job(tmp_path: Path):
     assert [e["seq_no"] for e in emitter.enqueued] == [1]
     assert len(dle.created) == 1
     assert dle.created[0]["event_id"] != "old-dle-id"
+
+
+class _FailingKeyStore(_MemStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_keys: set[str] = set()
+
+    def set_state(self, key: str, value: str) -> None:
+        if key in self.fail_keys:
+            raise RuntimeError("injected set_state failure")
+        super().set_state(key, value)
+
+
+def _setup_partial_emission_dir(device_uv: Path) -> Path:
+    je = device_uv / "JE.103000004"
+    je.mkdir(parents=True)
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}\n'
+    o2 = '{"kick_datetime":"2026-12-19_10:00:02.100","pid":"222","proc":"com.app.two","tag":"data_app_crash"}\n'
+    (je / "unievent_info").write_text(_je_header("SN_U23") + o1 + o2, encoding="utf-8")
+    (je / "001-2026-12-19_10-00-01.tar.gz").write_bytes(_tar_gz({"DUMPSYS_ACTIVITY": b"one"}))
+    work2 = je / "002-2026-12-19_10-00-02"
+    work2.mkdir()
+    (work2 / "DUMPSYS_ACTIVITY").write_text("partial", encoding="utf-8")
+    return je
+
+
+def test_pending_partial_emission_legacy_restart_keeps_intent(tmp_path: Path):
+    """反例 1：baseline_freeze_on_start=False + settle>0，检查点 no-op 不得误删已发射项 intent。"""
+    import hashlib
+
+    from backend.agent.aee.emit_intent import intent_state_key
+
+    device_uv = tmp_path / "dev_uv"
+    device_uv.mkdir()
+    store = _MemStore()
+    shared_seq = {"seq": 0}
+    dle = _RecordingDleClient()
+    clock = [1000.0]
+
+    def _make(emitter: _RecordingEmitter) -> UnisocUniviewReconciler:
+        return UnisocUniviewReconciler(
+            signal_emitter=emitter,
+            state_store=store,
+            serial="SN_U23",
+            job_id=9031,
+            host_id="host-66",
+            local_root=tmp_path / "hdd",
+            run_date_stamp="1219",
+            plan_run_id=531,
+            platform_collector=UnisocPlatformCollector(),
+            device_log_client=dle,
+            shell_fn=shell_fn,
+            pull_fn=pull_fn,
+            baseline_freeze_on_start=False,
+            archive_settle_seconds=20.0,
+            monotonic_fn=lambda: clock[0],
+        )
+
+    je = _setup_partial_emission_dir(device_uv)
+    dir_sigs = {"JE.103000004": "drwxrwxrwx 2 root root 3452 2026-12-19 10:00"}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    emitter1 = _SharedSeqEmitter(shared_seq)
+    rec1 = _make(emitter1)
+
+    assert rec1.tick_once() == 1  # o1 发射，o2 无后缀目录 pending
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}'
+    intent_name = f"JE.103000004#{hashlib.sha256(o1.encode('utf-8')).hexdigest()}"
+    intents = json.loads(store.get_state(intent_state_key(rec1._state_key()), "{}"))
+    assert intent_name in intents, "legacy 模式检查点 no-op 时误删已发射项 intent"
+    orig_event_id = intents[intent_name]["dle_event_id"]
+    assert [e["seq_no"] for e in emitter1.enqueued] == [1]
+    assert len(dle.created) == 1
+    assert "JE.103000004" not in rec1._processed
+
+    clock[0] = 1005.0
+    emitter2 = _SharedSeqEmitter(shared_seq)
+    rec2 = _make(emitter2)
+    assert rec2.tick_once() == 1  # 重启后 o1 幂等重放（o2 仍 pending）
+    all_env = emitter1.enqueued + emitter2.enqueued
+    assert [e["seq_no"] for e in all_env] == [1]  # 无新 seq_no
+    assert [e["seq_no"] for e in emitter2.enqueued] == []
+    assert len({c["event_id"] for c in dle.created}) == 1
+    assert dle.created[-1]["event_id"] == orig_event_id
+    assert dle.created[-1]["link_signal_seq_no"] == 1
+    assert je.is_dir()
+
+
+def test_pending_checkpoint_save_failure_keeps_intent_and_reuses_identity(tmp_path: Path):
+    """反例 2：baseline 检查点写失败时保留已发射项 intent，重启复用原 seq_no/dle_event_id。"""
+    import hashlib
+
+    from backend.agent.aee.emit_intent import intent_state_key
+
+    device_uv = tmp_path / "dev_uv"
+    device_uv.mkdir()
+    store = _FailingKeyStore()
+    shared_seq = {"seq": 0}
+    dle = _RecordingDleClient()
+    clock = [1000.0]
+    dir_sigs: Dict[str, str] = {}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+
+    def _make(emitter: _RecordingEmitter) -> UnisocUniviewReconciler:
+        return UnisocUniviewReconciler(
+            signal_emitter=emitter,
+            state_store=store,
+            serial="SN_U23",
+            job_id=9032,
+            host_id="host-66",
+            local_root=tmp_path / "hdd",
+            run_date_stamp="1219",
+            plan_run_id=532,
+            platform_collector=UnisocPlatformCollector(),
+            device_log_client=dle,
+            shell_fn=shell_fn,
+            pull_fn=pull_fn,
+            baseline_freeze_on_start=True,
+            archive_settle_seconds=20.0,
+            monotonic_fn=lambda: clock[0],
+        )
+
+    emitter1 = _SharedSeqEmitter(shared_seq)
+    rec1 = _make(emitter1)
+    assert rec1.tick_once() == 0  # 空基线冻结
+
+    _setup_partial_emission_dir(device_uv)
+    dir_sigs["JE.103000004"] = "drwxrwxrwx 2 root root 3452 2026-12-19 10:00"
+    baseline_key = rec1._job_baseline_state_key()
+    store.fail_keys.add(baseline_key)
+    assert rec1.tick_once() == 1  # o1 发射，o2 pending；baseline 检查点写失败
+
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}'
+    intent_name = f"JE.103000004#{hashlib.sha256(o1.encode('utf-8')).hexdigest()}"
+    intents = json.loads(store.get_state(intent_state_key(rec1._state_key()), "{}"))
+    assert intent_name in intents, "检查点写失败时误删已发射项 intent"
+    orig_event_id = intents[intent_name]["dle_event_id"]
+    assert [e["seq_no"] for e in emitter1.enqueued] == [1]
+    assert len(dle.created) == 1
+    store.fail_keys.discard(baseline_key)
+
+    clock[0] = 1010.0
+    emitter2 = _SharedSeqEmitter(shared_seq)
+    rec2 = _make(emitter2)
+    rec2._load_processed_state()
+    rec2._load_job_baseline_state()
+    assert rec2.tick_once() == 1
+    all_env = emitter1.enqueued + emitter2.enqueued
+    assert [e["seq_no"] for e in all_env] == [1]
+    assert [e["seq_no"] for e in emitter2.enqueued] == []
+    assert len({c["event_id"] for c in dle.created}) == 1
+    assert dle.created[-1]["event_id"] == orig_event_id
+    assert dle.created[-1]["link_signal_seq_no"] == 1
+    occ_dirs = [p for p in (tmp_path / "hdd").rglob("JE.103000004-*") if p.is_dir()]
+    assert len(occ_dirs) == 1
+
+
+def test_drain_local_only_persistence_failure_keeps_intent(tmp_path: Path):
+    """B-3 同族：本地收口时 baseline/processed 皆落盘失败，严禁删除已发射项 intent。"""
+    import hashlib
+
+    from backend.agent.aee.emit_intent import intent_state_key
+
+    device_uv = tmp_path / "dev_uv"
+    device_uv.mkdir()
+    dir_sigs: Dict[str, str] = {}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    store = _FailingKeyStore()
+    emitter = _RecordingEmitter()
+    dle = _RecordingDleClient()
+    clock = [1000.0]
+    rec = UnisocUniviewReconciler(
+        signal_emitter=emitter,
+        state_store=store,
+        serial="SN_U24",
+        job_id=9033,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1219",
+        plan_run_id=533,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=dle,
+        shell_fn=shell_fn,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=True,
+        archive_settle_seconds=20.0,
+        monotonic_fn=lambda: clock[0],
+    )
+    assert rec.tick_once() == 0  # 空基线冻结
+
+    je = device_uv / "JE.103000004"
+    je.mkdir()
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}'
+    (je / "unievent_info").write_text(_je_header("SN_U24") + o1 + "\n", encoding="utf-8")
+    dir_sigs["JE.103000004"] = "drwxrwxrwx 2 root root 3452 2026-12-19 10:00"
+    assert rec.tick_once() == 0  # 写中暂缓
+    assert rec._pending_settle
+
+    store.fail_keys.update({
+        rec._job_baseline_state_key(),
+        rec._state_key(),
+    })
+    rec._drain_pending_settle_local_only()
+    assert len(dle.created) == 1
+    assert rec._pending_settle == {}
+    intent_name = f"JE.103000004#{hashlib.sha256(o1.encode('utf-8')).hexdigest()}"
+    intents = json.loads(store.get_state(intent_state_key(rec._state_key()), "{}"))
+    assert intent_name in intents, "收口持久化失败时误删 intent"
