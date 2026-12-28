@@ -2947,7 +2947,7 @@ class V2AdmissionPump:
                 logger.exception("v2_admission_pump_claim_failed")
             stats["claimed"] = len(claimed)
 
-            for run_id, attempt_id in claimed:
+            for run_id, attempt_id in sorted(claimed):
                 try:
                     result = await admit_plan_run_v2(
                         run_id,
