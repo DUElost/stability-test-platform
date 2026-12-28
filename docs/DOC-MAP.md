@@ -54,7 +54,7 @@ operations/README.md → production-minimum-deployment-checklist.md
 | **验收** | [`acceptance/`](./acceptance/) | 可测通过标准与测试映射 |
 | **开发** | [`development/`](./development/) | 本地环境、env 表、测试与 CI 门禁、AI 执行约定 |
 | **运维** | [`operations/README.md`](./operations/README.md) | 部署、Agent 热更新、排障手册与事故复盘 |
-| **执行契约** | [`development/ai/execution-contract.md`](./development/ai/execution-contract.md)（+[附录](./development/ai/execution-contract-annex.md)） | AI Execution Contract 唯一权威源（**Living v1.16**；Registry / scope / overlap / M2 云端前检） |
+| **执行契约** | [`development/ai/execution-contract.md`](./development/ai/execution-contract.md)（+[附录](./development/ai/execution-contract-annex.md)） | AI Execution Contract 唯一权威源（**Living v1.17**；Registry / scope / overlap / M2 云端前检） |
 | **写作约定** | [`development/writing-conventions.md`](./development/writing-conventions.md) | 契约类文档与 SOP 写作约定（ADR-0059：术语、强度词、SOP 步骤） |
 | **已裁定边界** | [`governance/out-of-scope.md`](./governance/out-of-scope.md) | Owner 已裁定不实施或维持现状的事项、出处与复议条件（防跨会话重复提议） |
 | **语义归属索引** | [`design/2026-semantic-ownership.md`](./design/2026-semantic-ownership.md) | 跨域概念/关系归属表（Living；S15 锚点门禁） |

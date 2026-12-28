@@ -266,6 +266,32 @@ def _pool_env_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+#: PG 会话超时 GUC 为 int（单位 ms），超过 int4 上限会被 PG 以 out of range 拒连，
+#: 因此把「超上限」也归入非法值回退默认，绝不因误配导致建连失败。
+_PG_SESSION_TIMEOUT_MAX_MS = 2_147_483_647
+
+
+def _timeout_env(name: str, default: int) -> int:
+    """PG 会话超时 env（毫秒）：0 合法（下发 PG 0 = 关闭该超时），非法/负值/超上限回退默认。"""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if 0 <= value <= _PG_SESSION_TIMEOUT_MAX_MS else default
+
+
+def _pg_session_timeouts_ms() -> tuple[int, int]:
+    """运行期双引擎会话超时（毫秒）：(idle_in_transaction_session_timeout, lock_timeout)。
+
+    只挂运行期引擎 kwargs（#4259）；Alembic 迁移在 backend/alembic/env.py 用独立
+    NullPool 直连，不经这里，长 DDL 不受护栏影响。
+    """
+    idle_ms = _timeout_env("STP_DB_IDLE_IN_TX_TIMEOUT_MS", default=30000)
+    lock_ms = _timeout_env("STP_DB_LOCK_TIMEOUT_MS", default=5000)
+    return idle_ms, lock_ms
+
+
 #: 处于过渡期的双引擎数（async 主池 + sync 过渡池，ADR-0074 D2 第一阶段）。
 #: 第二阶段清零存量同步 DB 调用面并退役运行期 sync 引擎后，本常量降至 1。
 DB_POOL_ENGINES = 2
@@ -343,11 +369,19 @@ def db_application_name() -> str:
 def get_async_engine_kwargs(database_url: str) -> Dict[str, object]:
     if is_sqlite_url(database_url):
         return {}
+    idle_ms, lock_ms = _pg_session_timeouts_ms()
     return {
         "pool_pre_ping": True,
         **_async_pool_capacity_kwargs(),
-        # asyncpg 的 application_name 走 server_settings（不是顶层参数）
-        "connect_args": {"server_settings": {"application_name": db_application_name()}},
+        # asyncpg 的 GUC（application_name 与超时护栏）走 server_settings，值须为字符串；
+        # 不接受顶层 idle_in_transaction_session_timeout / lock_timeout（#2632 同类协议差异）。
+        "connect_args": {
+            "server_settings": {
+                "application_name": db_application_name(),
+                "idle_in_transaction_session_timeout": str(idle_ms),
+                "lock_timeout": str(lock_ms),
+            }
+        },
     }
 
 
@@ -355,10 +389,19 @@ def get_sync_engine_kwargs(database_url: str) -> Dict[str, object]:
     """过渡同步引擎 kwargs（ADR-0074 D2 第一阶段：独立小池默认 5 + 5 = 10）。"""
     kwargs: Dict[str, object] = {"future": True}
     if not is_sqlite_url(database_url):
+        idle_ms, lock_ms = _pg_session_timeouts_ms()
         kwargs["pool_pre_ping"] = True
         kwargs.update(_sync_pool_capacity_kwargs())
-        # psycopg / psycopg2 都直接吃 libpq 的 application_name（#2632）
-        kwargs["connect_args"] = {"application_name": db_application_name()}
+        # psycopg v3 不吃 asyncpg 的 server_settings：超时 GUC 走 libpq options（-c ...），
+        # 在建连时作为会话默认值生效（归还连接的 rollback 不会重置它）；
+        # application_name 继续走 libpq 顶层参数（#2632）。值为纯毫秒整数，不含空格，无需引号转义。
+        kwargs["connect_args"] = {
+            "application_name": db_application_name(),
+            "options": (
+                f"-c idle_in_transaction_session_timeout={idle_ms}"
+                f" -c lock_timeout={lock_ms}"
+            ),
+        }
     return kwargs
 
 

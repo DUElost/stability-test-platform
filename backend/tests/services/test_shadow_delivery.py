@@ -934,3 +934,111 @@ def test_due_list_excludes_deleted_plan_run(db_session, sample_host):
     db_session.delete(db_session.get(PlanRun, 45))
     db_session.commit()
     assert facts.list_shadow_delivery_due_run_ids(db_session, platform="mtk") == []
+
+# ── #4694：shadow_delivery PlanRun FOR NO KEY UPDATE 回归 ──
+
+
+def test_4694_register_delivery_version_no_key_update_static():
+    import ast
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[2] / 'services' / 'shadow_delivery.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == 'register_delivery_version'
+    )
+    calls = []
+    for node in ast.walk(fn):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == 'with_for_update'
+        ):
+            continue
+        cur = node.func.value
+        while isinstance(cur, ast.Call):
+            if (
+                isinstance(cur.func, ast.Name)
+                and cur.func.id == 'select'
+                and cur.args
+                and isinstance(cur.args[0], ast.Name)
+                and cur.args[0].id == 'PlanRun'
+            ):
+                calls.append(node)
+            cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+    assert len(calls) == 1, f'expected 1 PlanRun lock, got {len(calls)}'
+    kw = {k.arg: getattr(k.value, 'value', None) for k in calls[0].keywords}
+    assert kw.get('key_share') is True, '交付登记 PlanRun 行锁必须为 key_share=True（FOR NO KEY UPDATE）'
+
+
+def test_4694_register_delivery_version_no_key_update_pg_behavior(
+    db_session, sample_host, tmp_path, monkeypatch,
+):
+    import threading
+    module = _delivery()
+    _plan_run(db_session)
+    _round(db_session, 42, 1, 'FINAL', [_unit(sample_host.id, 'EMPTY')])
+    db_session.commit()
+
+    factory = sessionmaker(bind=db_session.get_bind())
+    reached_export = threading.Event()
+    release_export = threading.Event()
+    real_write = module._write_export
+    errors = []
+
+    def paused_write(path, data):
+        reached_export.set()
+        release_export.wait(timeout=25)
+        return real_write(path, data)
+
+    monkeypatch.setattr(module, '_write_export', paused_write)
+    monkeypatch.setattr(module, 'resolve_shared_storage_root', lambda: str(tmp_path))
+
+    def worker():
+        try:
+            with factory() as db:
+                row = module.register_delivery_version(
+                    db, plan_run_id=42, platform='mtk', root=str(tmp_path),
+                )
+                db.commit()
+                assert row is not None
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert reached_export.wait(timeout=15), '交付登记未进入 _write_export 持锁窗口'
+        # 持 PlanRun 锁期间：子表外键（FOR KEY SHARE）写入必须立即完成
+        with factory() as probe:
+            probe.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+            probe.add(DeviceLogEvent(
+                id=uuid4(), serial='SN-DELIV', platform='MTK', event_type='JE',
+                state='LOCAL', local_path=f'/event/{uuid4()}', host_id=sample_host.id,
+                plan_run_id=42, detected_at=datetime.now(timezone.utc),
+            ))
+            probe.add(PlanRunArtifact(
+                plan_run_id=42, storage_uri=f'/tmp/4694-dl-{uuid4().hex}.xls',
+                artifact_type='scan_result_xls',
+            ))
+            probe.commit()
+
+        # 同时仍保持 FOR NO KEY UPDATE 行锁，串行其他交付登记/非键更新写者
+        with factory() as probe:
+            from sqlalchemy.exc import OperationalError
+            try:
+                probe.execute(text('SELECT id FROM plan_run WHERE id = 42 FOR NO KEY UPDATE NOWAIT'))
+                raise AssertionError('PlanRun FOR NO KEY UPDATE 应被交付登记持有而未互斥')
+            except OperationalError as exc:
+                probe.rollback()
+                code = getattr(getattr(exc, 'orig', None), 'sqlstate', None)
+                assert code == '55P03' or 'lock' in str(exc).lower(), str(exc)
+        assert thread.is_alive()
+    finally:
+        release_export.set()
+        thread.join(timeout=25)
+
+    assert not thread.is_alive()
+    assert errors == []
+    with factory() as check:
+        assert [row.version_no for row in _versions(check)] == [1]

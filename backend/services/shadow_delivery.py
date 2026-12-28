@@ -525,14 +525,15 @@ def register_delivery_version(
 
     写入顺序固定为「导出文件先落盘，再插入登记行」：库失败只会留下可被
     下次覆盖的孤儿文件，不会出现有登记、无文件或哈希不一致。调用方负责
-    提交事务；本函数已持有 PlanRun 行锁，登记与其他写入串行。
+    提交事务；本函数持有 PlanRun FOR NO KEY UPDATE 行锁（key_share=True），
+    登记与其他写入串行且不阻塞子表外键 FOR KEY SHARE（#4694）。
     """
     if platform.lower() not in SUPPORTED_PLATFORMS:
         return None
     if not get_scheduler_settings().stp_scan_round_shadow_enabled:
         return None
     if db.execute(
-        select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+        select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update(key_share=True)
     ).scalar_one_or_none() is None:
         return None
     snapshot = build_delivery_snapshot(db, plan_run_id=plan_run_id, platform=platform)
