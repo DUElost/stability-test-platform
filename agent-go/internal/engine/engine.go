@@ -22,6 +22,7 @@ const (
 	DefaultFlashKLaneLimit         = 2
 	DefaultMonitorInterval         = 15 * time.Second
 	DefaultCustomLoopInterval      = 30 * time.Second
+	DefaultLeaseKeepaliveInterval  = 60 * time.Second
 	DefaultForceDisarmTimeout      = 30 * time.Second
 	DefaultMaxForceDisarmTimeout   = 30 * time.Second
 	DefaultMonitorFailureThreshold = 3
@@ -75,10 +76,15 @@ type SettledLookup interface {
 
 // ManagerConfig configures the V2 Six-Stage Execution Engine.
 type ManagerConfig struct {
-	HostID                  string
-	FlashKLaneLimit         int
-	DefaultMonitorInterval  time.Duration
-	DefaultCustomInterval   time.Duration
+	HostID                 string
+	FlashKLaneLimit        int
+	DefaultMonitorInterval time.Duration
+	DefaultCustomInterval  time.Duration
+	// LeaseKeepaliveInterval controls how often the engine refreshes the
+	// job_progress KV snapshot while a job is alive. The control-plane
+	// V2LeaseRenewer uses that freshness as its lease-renewal gate. <= 0 uses
+	// DefaultLeaseKeepaliveInterval.
+	LeaseKeepaliveInterval  time.Duration
 	DefaultForceDisarmLimit time.Duration
 	MaxForceDisarmLimit     time.Duration
 	MonitorFailureThreshold int
@@ -116,6 +122,9 @@ type Manager struct {
 	highWaterEpochs map[int64]uint64
 	wg              sync.WaitGroup
 
+	progressMu     sync.RWMutex
+	latestProgress map[int64]*agentv2.StageProgressEvent
+
 	// newTicker is injectable for deterministic Stage 4A timing tests.
 	newTicker func(time.Duration) (<-chan time.Time, func())
 }
@@ -149,6 +158,9 @@ func NewManager(
 	}
 	if cfg.DefaultCustomInterval <= 0 {
 		cfg.DefaultCustomInterval = DefaultCustomLoopInterval
+	}
+	if cfg.LeaseKeepaliveInterval <= 0 {
+		cfg.LeaseKeepaliveInterval = DefaultLeaseKeepaliveInterval
 	}
 	if cfg.DefaultForceDisarmLimit <= 0 {
 		cfg.DefaultForceDisarmLimit = DefaultForceDisarmTimeout
@@ -192,6 +204,7 @@ func NewManager(
 		activeJobs:       make(map[int64]*activeJobHandle),
 		bySerial:         make(map[string]int64),
 		highWaterEpochs:  make(map[int64]uint64),
+		latestProgress:   make(map[int64]*agentv2.StageProgressEvent),
 		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
 			t := time.NewTicker(d)
 			return t.C, t.Stop
@@ -536,6 +549,32 @@ func (m *Manager) runJob(
 
 	parts := partitionSteps(cmd.GetSteps())
 
+	// Lease keepalive is deliberately bound to its own context (never mainCtx):
+	// a force=false graceful abort cancels mainCtx while flashCtx/disarmCtx/
+	// collectCtx are still executing, and the control-plane lease must keep
+	// being renewed until the terminal report is durably enqueued. It only
+	// writes the job_progress KV snapshot (never STP_EVENTS).
+	keepaliveCtx, keepaliveCancel := context.WithCancel(context.Background())
+	var (
+		keepaliveWG   sync.WaitGroup
+		keepaliveOnce sync.Once
+	)
+	stopKeepalive := func() {
+		keepaliveOnce.Do(func() {
+			keepaliveCancel()
+			keepaliveWG.Wait()
+		})
+	}
+	defer func() {
+		m.clearLatestProgress(info.JobID)
+	}()
+	defer stopKeepalive()
+	keepaliveWG.Add(1)
+	go func() {
+		defer keepaliveWG.Done()
+		m.runLeaseKeepalive(keepaliveCtx, info, handle)
+	}()
+
 	footprints := make(map[string]bool)
 	disarmResults := make(map[string]*agentv2.FamilyDisarmResult)
 
@@ -597,6 +636,21 @@ func (m *Manager) runJob(
 
 	// ── STAGE 1: FLASH (ADR-0073 D2 — skips software init_return_check, uses K-Lane) ──
 	if len(parts.flash) > 0 {
+		// Write the first valid stage snapshot BEFORE entering the K-Lane queue:
+		// a job can wait behind another flash job for longer than the lease TTL,
+		// and the V2LeaseRenewer requires fresh fenced KV progress to renew it.
+		// Never publish WORKFLOW_STAGE_UNSPECIFIED.
+		initialStepID := "stage-1-flash"
+		if sid := strings.TrimSpace(parts.flash[0].GetStepId()); sid != "" {
+			initialStepID = sid
+		}
+		m.writeProgressSnapshotKVOnly(
+			keepaliveCtx, info, handle,
+			agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH,
+			initialStepID,
+			agentv2.StageExecutionOutcome_STAGE_OUTCOME_RUNNING,
+			nil, "waiting for flash K-Lane", "",
+		)
 		// K-Lane queueing uses mainCtx: any abort (force=false or force=true) or
 		// shutdown cancels a waiting Acquire immediately (ADR-0065 queue isolation).
 		if err := m.flashLanes.Acquire(mainCtx); err != nil {
@@ -1136,6 +1190,10 @@ func (m *Manager) runJob(
 		CompletedAtUnixMs:  m.cfg.Clock().UnixMilli(),
 	}
 
+	// Stop keepalive before the durable terminal enqueue: no KV writes may
+	// continue after the terminal report is handed to the outbox.
+	stopKeepalive()
+
 	if _, err := m.outbox.EnqueueAndNotify(report); err != nil {
 		m.reportErr(info.JobID, "outbox_enqueue", err)
 	}
@@ -1431,6 +1489,116 @@ func (m *Manager) eventPublishContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(m.mainRootCtx, eventPublishTimeout)
 }
 
+func (m *Manager) setLatestProgress(jobID int64, ev *agentv2.StageProgressEvent) {
+	if ev == nil {
+		return
+	}
+	cp := proto.Clone(ev).(*agentv2.StageProgressEvent)
+	m.progressMu.Lock()
+	if m.latestProgress != nil {
+		m.latestProgress[jobID] = cp
+	}
+	m.progressMu.Unlock()
+}
+
+func (m *Manager) latestProgressSnapshot(jobID int64) *agentv2.StageProgressEvent {
+	m.progressMu.RLock()
+	ev := m.latestProgress[jobID]
+	m.progressMu.RUnlock()
+	if ev == nil {
+		return nil
+	}
+	return proto.Clone(ev).(*agentv2.StageProgressEvent)
+}
+
+func (m *Manager) clearLatestProgress(jobID int64) {
+	m.progressMu.Lock()
+	delete(m.latestProgress, jobID)
+	m.progressMu.Unlock()
+}
+
+// runLeaseKeepalive periodically refreshes the job_progress KV snapshot until
+// keepaliveCtx is cancelled. It never publishes to STP_EVENTS.
+func (m *Manager) runLeaseKeepalive(ctx context.Context, info JobInfo, handle *activeJobHandle) {
+	interval := m.cfg.LeaseKeepaliveInterval
+	if interval <= 0 {
+		interval = DefaultLeaseKeepaliveInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.publishLeaseKeepalive(ctx, info, handle)
+		}
+	}
+}
+
+// publishLeaseKeepalive re-writes the latest real StageProgressEvent to the
+// job_progress KV bucket with a fresh EmittedAtUnixMs. Only PutJobProgress is
+// called — PublishEventEnvelope / STP_EVENTS is intentionally untouched.
+func (m *Manager) publishLeaseKeepalive(ctx context.Context, info JobInfo, handle *activeJobHandle) {
+	snapshot := m.latestProgressSnapshot(info.JobID)
+	if snapshot == nil {
+		return
+	}
+	if snapshot.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_UNSPECIFIED {
+		return
+	}
+	ev := proto.Clone(snapshot).(*agentv2.StageProgressEvent)
+	ev.JobId = info.JobID
+	ev.DeviceSerial = info.DeviceSerial
+	ev.ExecutionEpoch = handle.currentEpoch()
+	ev.LeaseFencingToken = info.LeaseFencingToken
+	ev.EmittedAtUnixMs = m.cfg.Clock().UnixMilli()
+	pubCtx, cancel := context.WithTimeout(ctx, eventPublishTimeout)
+	defer cancel()
+	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
+		m.reportErr(info.JobID, "put_job_progress", err)
+	}
+}
+
+// writeProgressSnapshotKVOnly records the latest progress snapshot and writes
+// only the job_progress KV entry (no STP_EVENTS envelope). Used for the first
+// legal stage snapshot before a job may block in the Stage 1 K-Lane queue.
+func (m *Manager) writeProgressSnapshotKVOnly(
+	ctx context.Context,
+	info JobInfo,
+	handle *activeJobHandle,
+	stage agentv2.WorkflowStage,
+	stepID string,
+	outcome agentv2.StageExecutionOutcome,
+	disarm []*agentv2.FamilyDisarmResult,
+	msg string,
+	metricsJSON string,
+) {
+	if stage == agentv2.WorkflowStage_WORKFLOW_STAGE_UNSPECIFIED {
+		return
+	}
+	nowMs := m.cfg.Clock().UnixMilli()
+	ev := &agentv2.StageProgressEvent{
+		JobId:             info.JobID,
+		DeviceSerial:      info.DeviceSerial,
+		ExecutionEpoch:    handle.currentEpoch(),
+		LeaseFencingToken: info.LeaseFencingToken,
+		Stage:             stage,
+		StepId:            stepID,
+		Outcome:           outcome,
+		DisarmResults:     disarm,
+		Message:           truncateText(msg, 512),
+		MetricsJson:       metricsJSON,
+		EmittedAtUnixMs:   nowMs,
+	}
+	m.setLatestProgress(info.JobID, ev)
+	pubCtx, cancel := context.WithTimeout(ctx, eventPublishTimeout)
+	defer cancel()
+	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
+		m.reportErr(info.JobID, "put_job_progress", err)
+	}
+}
+
 func (m *Manager) emitProgress(
 	info JobInfo,
 	handle *activeJobHandle,
@@ -1455,6 +1623,7 @@ func (m *Manager) emitProgress(
 		MetricsJson:       metricsJSON,
 		EmittedAtUnixMs:   nowMs,
 	}
+	m.setLatestProgress(info.JobID, ev)
 	pubCtx, cancel := m.eventPublishContext()
 	defer cancel()
 
