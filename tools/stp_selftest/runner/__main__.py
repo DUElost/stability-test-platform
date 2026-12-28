@@ -29,11 +29,13 @@ def main():
         if action in ("proof", "run"):
             if action == "proof":
                 sub.add_argument("--then", type=Path, action="append", default=[], help="前一场景通过后复用同一计划")
+                sub.add_argument("--reclaim", type=Path, help="P07 归还后独立验证同池再认领，传入单轮正常场景")
             sub.add_argument("config", type=Path)
             sub.add_argument("lab", type=Path)
             sub.add_argument("--u3", type=Path, default=HERE.parents[2], help="已核验的 U3 仓库根目录")
         if action == "replay":
             sub.add_argument("--diagnostics", type=Path, help="仅对旧版轮次补充同摘要的脱敏取证 JSON")
+            sub.add_argument("--reclaim", type=Path, help="核对 P07 后的同池再认领证据目录")
         sub.add_argument("output", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -49,7 +51,7 @@ def main():
             raise ValueError("use_evidence_or_external_directory")
         output.mkdir(mode=0o700)
         if args.action == "proof":
-            return sandbox(args.u3, root, [args.config, *args.then], output)
+            return sandbox(args.u3, root, [args.config, *args.then], output, reclaim=args.reclaim)
         with (root / "run.json").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return campaign(Compose(root, config.stage, args.u3), config, output)
@@ -66,7 +68,7 @@ def main():
                     extra = {}
             except (OSError, ValueError, RecursionError):
                 extra = {}
-        return render(output, extra)
+        return render(output, extra, reclaim=args.reclaim)
     index = json.loads((output / "index.json").read_text())
     if args.action == "stop":
         (output / "STOP").touch()

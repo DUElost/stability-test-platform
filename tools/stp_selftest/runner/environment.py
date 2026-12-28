@@ -32,7 +32,11 @@ for sn in sys.argv[1:]:
         state = json.loads(path.read_bytes())
         result[sn] = {k:state[k] for k in ('serial','job_id','driver','initial_boot_id','test_times',
                         'cycles_done','phase','reboot_failures','last_boot_id','wait_seconds',
-                        'reboot_confirm_timeout_seconds') if k in state}
+                        'reboot_confirm_timeout_seconds','current_cycle','reboot_sent_at',
+                        'reboot_retries_used') if k in state}
+        if isinstance(state.get('entries'), list):
+            result[sn]['confirmed_boots'] = [e.get('boot_id') for e in state['entries']
+                                              if e.get('status') == 'PASS']
 print(json.dumps(result))
 """
 # db and cache images do not ship Python. Read only the current container's counters.
