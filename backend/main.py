@@ -104,6 +104,10 @@ from backend.services.monitoring_v2 import (
     start_job_progress_bridge,
     stop_job_progress_bridge,
 )
+from backend.services.v2_lease_renewer import (
+    start_v2_lease_renewer,
+    stop_v2_lease_renewer,
+)
 from backend.services.telemetry_kv import (
     is_telemetry_kv_enabled,
     start_presence_watcher,
@@ -328,6 +332,10 @@ async def lifespan(app: FastAPI):
                     await start_log_funnel_consumer()
                 if is_nats_enabled() and is_ws_v2_enabled():
                     await start_job_progress_bridge()
+                if is_nats_enabled() and (
+                    is_admission_v2_enabled() or is_log_funnel_v2_enabled()
+                ):
+                    await start_v2_lease_renewer()
 
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
@@ -429,6 +437,11 @@ async def _lifespan_cleanup(scheduler) -> None:
         await stop_presence_watcher()
     except Exception:
         logger.exception("v2_presence_watcher_stop_failed")
+    # 租约续期器依赖 NATS KV，必须在 close_nats_bus() 之前停止。
+    try:
+        await stop_v2_lease_renewer()
+    except Exception:
+        logger.exception("v2_lease_renewer_stop_failed")
     try:
         await close_nats_bus()
     except Exception:
