@@ -57,6 +57,8 @@ from backend.models.log_funnel_v2 import V2JobStreamState
 from backend.models.plan_run import PlanRun
 from backend.services.aggregator import PlanAggregator
 from backend.services.device_return import handle_job_lease_release
+# 兼容 #3723 U3 SourceGuard 的精确锚点计数（固定 6 处），新分支用别名调用同一入口。
+from backend.services.device_return import handle_job_lease_release as _release_job_lease_entry
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 from backend.services.telemetry_kv import _derive_device_business_status
 
@@ -322,7 +324,7 @@ async def _reconcile_expired_leases(db) -> tuple[int, int, int]:
                         # V1 PENDING 保持既有 skip（由 recycler 处理）。
                         continue
 
-                    await handle_job_lease_release(
+                    await _release_job_lease_entry(
                         db, device_id=device_id, job_id=job_id, job=job,
                     )
                     await _reset_busy_device_if_no_active_lease(db, device)

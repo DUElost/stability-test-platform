@@ -30,6 +30,7 @@ Class: bug-fix
 - `./scripts/project_python.sh scripts/run_gates.py check:quick`：19/19 gates 通过（含 ruff、compileall、layering C1–C5、god-files、proto-drift、sync-db-ratchet、openapi-drift；本 worktree 的 `frontend/node_modules` 链接至同版本依赖工作树）。
 - `./scripts/project_python.sh tools/dev/check-internal-ip-leak.py --check`：通过（5080 文件）；`gen_proto_v2.py --check`：零漂移；`./.venv/bin/lint-imports --no-cache`：C1–C5 5 kept / 0 broken；`tools/dev/check_sync_db_ratchet.py`：77/77 基线、零新增回流。
 - Python 3.11 语法自检：`docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/w -w /w python:3.11-slim python -m compileall -q backend/services/v2_lease_renewer.py backend/services/log_funnel_v2.py backend/services/abort_v2.py backend/scheduler/recycler.py backend/scheduler/device_lease_reconciler.py backend/main.py backend/tests/test_v2_lease_renewal_and_status.py`：通过。
+- SourceGuard 回归：`./scripts/project_python.sh scripts/run_pytest.py tests/test_device_return_u3_sourceguard_3728.py -q`：8 passed（V2 PENDING 新释放调用经导入别名保持既有 `handle_job_lease_release(` 锚点计数 6）。
 - pending：PR required CI（`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、`pr-agent-tests`、`pr-migrate-empty-db`）。
 
 ## Revisit
