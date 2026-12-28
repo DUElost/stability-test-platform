@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/objstore"
@@ -714,27 +715,60 @@ func writeVerifyMarker(pkgDir, sha256Hex string) error {
 }
 
 func atomicSwapDir(parentDir, tmpDir, destDir, version string) error {
-	if _, err := os.Lstat(destDir); err == nil {
-		backupDir, err := os.MkdirTemp(parentDir, "."+version+".bak-*")
-		if err != nil {
+	return atomicSwapDirWith(parentDir, tmpDir, destDir, version, exchangeDirsAtomic)
+}
+
+// atomicSwapDirWith promotes tmpDir into destDir. When destDir already exists,
+// exchangeFn (renameat2(RENAME_EXCHANGE) on Linux) swaps them atomically with no
+// ENOENT window for concurrent readers; tmpDir then holds the OLD destDir and is
+// removed explicitly here because EnsurePackage sets cleanupExtract=false on
+// success. Only ENOSYS/EINVAL fall back to the backup-rename path; non-Linux
+// exchangeDirsAtomic returns ENOSYS and uses the same fallback. First install
+// (destDir absent) renames directly.
+func atomicSwapDirWith(
+	parentDir, tmpDir, destDir, version string,
+	exchangeFn func(a, b string) error,
+) error {
+	if _, err := os.Lstat(destDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		_ = os.Remove(backupDir)
-		if err := os.Rename(destDir, backupDir); err != nil {
-			return err
-		}
+		// First install: destDir does not exist yet.
 		if err := os.Rename(tmpDir, destDir); err != nil {
-			// Best-effort restore previous version on swap failure.
-			_ = os.Rename(backupDir, destDir)
 			return err
 		}
-		_ = os.RemoveAll(backupDir)
 		_ = syncDir(parentDir)
 		return nil
 	}
-	if err := os.Rename(tmpDir, destDir); err != nil {
+
+	exErr := exchangeFn(tmpDir, destDir)
+	if exErr == nil {
+		// Old destDir contents now reside at tmpDir; clean them explicitly.
+		if err := os.RemoveAll(tmpDir); err != nil {
+			return err
+		}
+		_ = syncDir(parentDir)
+		return nil
+	}
+	if !errors.Is(exErr, syscall.ENOSYS) && !errors.Is(exErr, syscall.EINVAL) {
+		return exErr
+	}
+
+	// Fallback backup swap for kernels/filesystems without RENAME_EXCHANGE.
+	backupDir, err := os.MkdirTemp(parentDir, "."+version+".bak-*")
+	if err != nil {
 		return err
 	}
+	_ = os.Remove(backupDir)
+	if err := os.Rename(destDir, backupDir); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpDir, destDir); err != nil {
+		// Best-effort restore previous version on swap failure.
+		_ = os.Rename(backupDir, destDir)
+		return err
+	}
+	_ = os.RemoveAll(backupDir)
 	_ = syncDir(parentDir)
 	return nil
 }

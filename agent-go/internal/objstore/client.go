@@ -44,6 +44,13 @@ const (
 	maxErrorBodyBytes          = 4096
 )
 
+// DefaultMaxDownloadBytes bounds GetStream / DownloadFile and the default
+// DecompressZstd limit. It aligns with control-plane
+// stp_v2_object_store_max_upload_bytes (4 GiB = 4294967296 bytes,
+// backend/core/settings/v2_infra.py) so legitimate large firmware payloads
+// are not rejected by the new client-side cap.
+const DefaultMaxDownloadBytes int64 = 4 * 1024 * 1024 * 1024
+
 var (
 	// ErrInvalidObjectKey indicates a malformed or path-traversal S3 object key.
 	ErrInvalidObjectKey = errors.New("objstore: invalid object key")
@@ -53,6 +60,9 @@ var (
 
 	// ErrChecksumMismatch indicates a streamed download failed SHA-256 verification.
 	ErrChecksumMismatch = errors.New("objstore: sha256 checksum mismatch")
+
+	// ErrObjectTooLarge indicates a download or decompression exceeded its byte limit.
+	ErrObjectTooLarge = errors.New("objstore: payload exceeds maximum allowed size")
 
 	// Mirrors backend/core/object_store.py::_SAFE_KEY_SEGMENT_RE byte-for-byte.
 	safeSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._:@+=-]+$`)
@@ -105,6 +115,10 @@ type Config struct {
 	ControlPlaneTimeout time.Duration
 	ControlPlaneClient  *http.Client
 	StorageClient       *http.Client
+	// MaxDownloadBytes caps GetStream / DownloadFile payloads in bytes.
+	// Values <= 0 use DefaultMaxDownloadBytes (4 GiB). Set a smaller positive
+	// value to enforce a tighter cap for constrained callers.
+	MaxDownloadBytes int64
 }
 
 // Client coordinates presigned API calls with the control plane and direct
@@ -116,6 +130,8 @@ type Client struct {
 	tempDir     string
 	cpClient    *http.Client
 	dataClient  *http.Client
+
+	maxDownloadBytes int64
 }
 
 // NewClient constructs a Client with isolated HTTP clients for control-plane
@@ -134,6 +150,12 @@ func NewClient(cfg Config) (*Client, error) {
 		cpTimeout = DefaultControlPlaneTimeout
 	}
 
+	// Refuse control-plane redirects outright: X-Agent-Secret is a custom header
+	// that Go's default redirect policy does NOT strip cross-host, so following
+	// redirects could leak credentials to an arbitrary host.
+	noRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	cpClient := cfg.ControlPlaneClient
 	if cpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -141,9 +163,16 @@ func NewClient(cfg Config) (*Client, error) {
 			tr.TLSClientConfig = cfg.ControlPlaneTLS.Clone()
 		}
 		cpClient = &http.Client{
-			Timeout:   cpTimeout,
-			Transport: tr,
+			Timeout:       cpTimeout,
+			Transport:     tr,
+			CheckRedirect: noRedirect,
 		}
+	} else if cpClient.CheckRedirect == nil {
+		// Protect injected clients that left redirect handling at Go's default
+		// without mutating the caller's *http.Client struct in place.
+		cpCopy := *cpClient
+		cpCopy.CheckRedirect = noRedirect
+		cpClient = &cpCopy
 	}
 
 	dataClient := cfg.StorageClient
@@ -162,13 +191,19 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 	}
 
+	maxDownloadBytes := cfg.MaxDownloadBytes
+	if maxDownloadBytes <= 0 {
+		maxDownloadBytes = DefaultMaxDownloadBytes
+	}
+
 	return &Client{
-		baseURL:     base,
-		agentSecret: cfg.AgentSecret,
-		hostID:      strings.TrimSpace(cfg.HostID),
-		tempDir:     strings.TrimSpace(cfg.TempDir),
-		cpClient:    cpClient,
-		dataClient:  dataClient,
+		baseURL:          base,
+		agentSecret:      cfg.AgentSecret,
+		hostID:           strings.TrimSpace(cfg.HostID),
+		tempDir:          strings.TrimSpace(cfg.TempDir),
+		cpClient:         cpClient,
+		dataClient:       dataClient,
+		maxDownloadBytes: maxDownloadBytes,
 	}, nil
 }
 
@@ -557,9 +592,20 @@ func (c *Client) GetStream(
 		}
 	}
 
+	maxBytes := c.maxDownloadBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDownloadBytes
+	}
+	if resp.ContentLength > maxBytes {
+		return TransferResult{}, fmt.Errorf(
+			"%w: content-length %d exceeds max download bytes %d",
+			ErrObjectTooLarge, resp.ContentLength, maxBytes,
+		)
+	}
+
 	hasher := sha256.New()
 	buf := make([]byte, streamBufSize)
-	written, err := io.CopyBuffer(io.MultiWriter(dst, hasher), resp.Body, buf)
+	written, err := copyBounded(ctx, io.MultiWriter(dst, hasher), resp.Body, maxBytes, buf)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return TransferResult{Bytes: written}, ctxErr
@@ -623,15 +669,54 @@ func CompressFileZstd(ctx context.Context, srcPath, dstPath string) (TransferRes
 	}, nil
 }
 
-// DecompressZstd streams pure-Go zstd decompression from src to dst.
+// DecompressZstd streams pure-Go zstd decompression from src to dst with the
+// default byte cap (DefaultMaxDownloadBytes, 4 GiB), aborting on overflow.
 func DecompressZstd(ctx context.Context, src io.Reader, dst io.Writer) (int64, error) {
+	return DecompressZstdLimited(ctx, src, dst, DefaultMaxDownloadBytes)
+}
+
+// DecompressZstdLimited streams pure-Go zstd decompression from src to dst up to
+// maxBytes decompressed bytes, returning ErrObjectTooLarge (and never writing more
+// than maxBytes to dst) when the decoded stream exceeds maxBytes. maxBytes <= 0
+// falls back to DefaultMaxDownloadBytes.
+func DecompressZstdLimited(ctx context.Context, src io.Reader, dst io.Writer, maxBytes int64) (int64, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDownloadBytes
+	}
 	dec, err := zstd.NewReader(&ctxReader{ctx: ctx, r: src})
 	if err != nil {
 		return 0, fmt.Errorf("objstore: init zstd decoder: %w", err)
 	}
 	defer dec.Close()
 	buf := make([]byte, streamBufSize)
-	return io.CopyBuffer(dst, dec, buf)
+	return copyBounded(ctx, dst, dec, maxBytes, buf)
+}
+
+// copyBounded copies at most maxBytes bytes from src to dst, then probes one
+// extra byte to distinguish exact-size EOF from overflow without ever writing
+// byte maxBytes+1 to dst.
+func copyBounded(ctx context.Context, dst io.Writer, src io.Reader, maxBytes int64, buf []byte) (int64, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDownloadBytes
+	}
+	cr := &ctxReader{ctx: ctx, r: src}
+	lr := &io.LimitedReader{R: cr, N: maxBytes}
+	n, err := io.CopyBuffer(dst, lr, buf)
+	if err != nil {
+		return n, err
+	}
+	if n < maxBytes {
+		return n, nil
+	}
+	var one [1]byte
+	_, probeErr := io.ReadFull(cr, one[:])
+	if probeErr == nil {
+		return n, fmt.Errorf("%w: exceeds limit %d bytes", ErrObjectTooLarge, maxBytes)
+	}
+	if errors.Is(probeErr, io.EOF) {
+		return n, nil
+	}
+	return n, probeErr
 }
 
 // UploadFileZstd runs the full V2 zero-mount representative upload flow:
