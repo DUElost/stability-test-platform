@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -460,6 +460,11 @@ def reconcile_stale_precheck_v2(db: Session | None = None) -> dict[str, int]:
             db.query(PlanRun.id)
             .filter(
                 PlanRun.status == PlanRunStatus.PRECHECK.value,
+                # U1a C2 / #4685：V2 PRECHECK 由 V2AdmissionPump 独占回收；保留
+                # run_context IS NULL 与 V1 Run（不误伤存量）。
+                func.coalesce(
+                    PlanRun.run_context["execution_engine"].astext, ""
+                ) != "v2",
                 PlanRun.precheck_started_at.isnot(None),
                 PlanRun.precheck_started_at < stale_deadline,
             )
