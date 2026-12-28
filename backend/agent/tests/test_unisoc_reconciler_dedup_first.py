@@ -7,6 +7,8 @@ import io
 import json
 import shutil
 import tarfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -569,7 +571,7 @@ def test_corrupt_tar_falls_back_to_expanded_dir_and_never_marks_seen(tmp_path: P
 
 
 def test_settle_dir_form_replay_interleaving_with_injected_clock(tmp_path: Path):
-    """#4707 §4.1-4（目录态）：写中暂缓、稳定两拍提交后才物化，且仅发射一次。"""
+    """#4707 v1.1 §4.1-4：无后缀目录窗内两拍静止仍不提前物化；改名 .tar.gz/ 稳定后物化一次。"""
     device_uv = tmp_path / "dev_uv"
     device_uv.mkdir()
     dir_sigs: Dict[str, str] = {}
@@ -611,11 +613,16 @@ def test_settle_dir_form_replay_interleaving_with_injected_clock(tmp_path: Path)
     assert dle.created == []
     assert rec._pending_settle
 
-    clock[0] = 1004.0
+    clock[0] = 1002.0
     (work / "DUMPSYS_ACTIVITY").write_text("partial dump", encoding="utf-8")
     dir_sigs["Jank.102200004"] = "drwxrwxrwx 2 root root 4096 2026-12-23 23:01"
-    assert rec.tick_once() == 0  # T+4：无后缀 partial_dump，未稳定且未提交
+    assert rec.tick_once() == 0  # T+2：无后缀 partial_dump 首拍观测
     assert dle.created == []
+
+    clock[0] = 1005.0
+    assert rec.tick_once() == 0  # T+5：无后缀目录两拍指纹相同仍严禁提前物化（B-1）
+    assert dle.created == []
+    assert rec._pending_settle
 
     clock[0] = 1008.0
     (work / "SYS_WINSCOPE").mkdir()
@@ -625,7 +632,7 @@ def test_settle_dir_form_replay_interleaving_with_injected_clock(tmp_path: Path)
     work.rename(completed)
     assert rec.tick_once() == 0  # T+8：改名后首拍观测
 
-    clock[0] = 1009.0
+    clock[0] = 1011.0
     assert rec.tick_once() == 1  # 下一拍稳定 + 校验通过 → 仅物化发射一次
     assert len(dle.created) == 1
     occ_dir = Path(dle.created[0]["local_path"])
@@ -636,6 +643,7 @@ def test_settle_dir_form_replay_interleaving_with_injected_clock(tmp_path: Path)
     assert (
         occ_dir / "001-2026-12-23_23-01-05.tar.gz" / "SYS_WINSCOPE" / "dump-wm_log.winscope"
     ).is_file()
+    assert (occ_dir / "001-2026-12-23_23-01-05.tar.gz" / "pid_26133_2026-12-23-23-01-05-402_half").is_file()
     assert dle.created[0]["occurrence_key"]
     assert len(dle.created[0]["occurrence_key"]) == 64
     assert rec._pending_settle == {}
@@ -1118,3 +1126,408 @@ def test_matching_excludes_seen_tar_on_full_pull_fallback(tmp_path: Path):
     assert meta["tar_name"] is None
     assert meta["has_primary_tar"] is False
     assert not (second_dir / tar_name).exists()
+
+
+def test_settle_timeout_accepts_suffixless_valid_dir(tmp_path: Path):
+    """#4707 v1.1 §4.1-4：T+21 窗口到期仍仅无后缀有效目录（PowerCycle 残留）正常落盘。"""
+    device_uv = tmp_path / "dev_uv"
+    device_uv.mkdir()
+    dir_sigs: Dict[str, str] = {}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    clock = [1000.0]
+    dle = _RecordingDleClient()
+    rec = UnisocUniviewReconciler(
+        signal_emitter=_RecordingEmitter(),
+        state_store=_MemStore(),
+        serial="SN_U17",
+        job_id=9023,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1223",
+        plan_run_id=523,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=dle,
+        shell_fn=shell_fn,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=True,
+        monotonic_fn=lambda: clock[0],
+    )
+    assert rec.tick_once() == 0
+
+    em = device_uv / "Jank.102200004"
+    em.mkdir()
+    hdr = (
+        '{"sn":"SN_U17","software_version":"V1"}\n'
+        '{"event_id":"102200004","event_type":"FAULT","event_level":"DEBUG","event_name":"Jank"}\n'
+    )
+    occ = '{"kick_datetime":"2026-12-23_23:01:05.984","pid":"26133","proc":"com.demo","tag":"data_app_jank"}\n'
+    (em / "unievent_info").write_text(hdr + occ, encoding="utf-8")
+    work = em / "001-2026-12-23_23-01-05"
+    work.mkdir()
+    (work / "DUMPSYS_ACTIVITY").write_text("powercycle residue", encoding="utf-8")
+    dir_sigs["Jank.102200004"] = "drwxrwxrwx 2 root root 3452 2026-12-23 23:01"
+
+    assert rec.tick_once() == 0  # 无后缀有效目录，窗口内仍暂缓
+    clock[0] = 1005.0
+    assert rec.tick_once() == 0
+    assert dle.created == []
+
+    clock[0] = 1021.0
+    assert rec.tick_once() == 1  # 超窗：接收有效无后缀展开目录
+    assert len(dle.created) == 1
+    occ_dir = Path(dle.created[0]["local_path"])
+    meta = json.loads((occ_dir / UNISOC_EVENT_META_FILENAME).read_text(encoding="utf-8"))
+    assert meta["has_primary_tar"] is True
+    assert meta["tar_name"] == "001-2026-12-23_23-01-05"
+    assert (occ_dir / "001-2026-12-23_23-01-05" / "DUMPSYS_ACTIVITY").is_file()
+    assert unisoc_event_evidence(occ_dir)["primary_archive"] is True
+    assert rec._pending_settle == {}
+
+
+class _FlakyDleOnce(_RecordingDleClient):
+    def __init__(self, fail_on_call: int) -> None:
+        super().__init__()
+        self.calls = 0
+        self.fail_on_call = fail_on_call
+
+    def create_local_event(self, **kwargs: Any) -> str:
+        self.calls += 1
+        if self.calls == self.fail_on_call:
+            raise RuntimeError("transient DLE create failure")
+        return super().create_local_event(**kwargs)
+
+
+def test_intent_hash_reuse_across_signature_change_and_dle_transient_failure(tmp_path: Path):
+    """B-2①：enqueue 成功后 create_local_event 瞬断 + 下拍签名变化，复用同一 seq_no/DLE id。"""
+    device_uv = tmp_path / "dev_uv"
+    je = device_uv / "JE.103000004"
+    je.mkdir(parents=True)
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}\n'
+    o2 = '{"kick_datetime":"2026-12-19_10:00:02.100","pid":"222","proc":"com.app.two","tag":"data_app_crash"}\n'
+    (je / "unievent_info").write_text(_je_header("SN_U18") + o1 + o2, encoding="utf-8")
+    (je / "001-2026-12-19_10-00-01.tar.gz").write_bytes(_tar_gz({"DUMPSYS_WINDOW": b"one"}))
+    (je / "002-2026-12-19_10-00-02.tar.gz").write_bytes(_tar_gz({"DUMPSYS_WINDOW": b"two"}))
+    dir_sigs = {"JE.103000004": "drwxrwxrwx 2 root root 3452 2026-12-19 10:00"}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    emitter = _RecordingEmitter()
+    dle = _FlakyDleOnce(fail_on_call=2)
+    rec = UnisocUniviewReconciler(
+        signal_emitter=emitter,
+        state_store=_MemStore(),
+        serial="SN_U18",
+        job_id=9024,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1219",
+        plan_run_id=524,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=dle,
+        shell_fn=shell_fn,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=False,
+        archive_settle_seconds=0.0,
+    )
+
+    assert rec.tick_once() == 0  # o1 成功；o2 enqueue 成功但 DLE 瞬断
+    sig_t1 = rec._pending_signatures.get("JE.103000004")
+    assert [e["extra"]["package_name"] for e in emitter.enqueued] == [
+        "com.app.one", "com.app.two",
+    ]
+    assert len(dle.created) == 1
+
+    (je / "003-2026-12-19_10-00-03.txt").write_text("signature change", encoding="utf-8")
+    assert rec.tick_once() == 1
+    sig_t2 = rec._pending_signatures.get("JE.103000004")
+    assert sig_t2 and sig_t2 != sig_t1
+
+    pkgs = [e["extra"]["package_name"] for e in emitter.enqueued]
+    assert sorted(pkgs) == ["com.app.one", "com.app.two"]  # 未重复 enqueue
+    seq_by_pkg: Dict[str, set] = {}
+    for env in emitter.enqueued:
+        seq_by_pkg.setdefault(env["extra"]["package_name"], set()).add(env["seq_no"])
+    assert all(len(seqs) == 1 for seqs in seq_by_pkg.values())
+    ids = [c["event_id"] for c in dle.created]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert sorted(c["link_signal_seq_no"] for c in dle.created) == [1, 2]
+
+
+class _SharedSeqEmitter(_RecordingEmitter):
+    def __init__(self, shared: Dict[str, int]) -> None:
+        super().__init__()
+        self._shared = shared
+
+    def prepare(self, **kwargs: Any):
+        self._seq = int(self._shared.get("seq", 0))
+        seq, env = super().prepare(**kwargs)
+        self._shared["seq"] = int(seq)
+        return seq, env
+
+
+def test_mixed_pending_restart_with_signature_change_no_duplicate_emission(tmp_path: Path):
+    """B-2②：混合 pending 期间重启 + 远端签名变化，已发射项不重复且总计 2 seq/2 DLE id。"""
+    device_uv = tmp_path / "dev_uv"
+    device_uv.mkdir()
+    dir_sigs: Dict[str, str] = {}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    clock = [1000.0]
+    store = _MemStore()
+    shared_seq = {"seq": 0}
+    dle = _RecordingDleClient()
+
+    def _make(emitter: _RecordingEmitter) -> UnisocUniviewReconciler:
+        return UnisocUniviewReconciler(
+            signal_emitter=emitter,
+            state_store=store,
+            serial="SN_U19",
+            job_id=9025,
+            host_id="host-66",
+            local_root=tmp_path / "hdd",
+            run_date_stamp="1219",
+            plan_run_id=525,
+            platform_collector=UnisocPlatformCollector(),
+            device_log_client=dle,
+            shell_fn=shell_fn,
+            pull_fn=pull_fn,
+            baseline_freeze_on_start=True,
+            monotonic_fn=lambda: clock[0],
+        )
+
+    emitter1 = _SharedSeqEmitter(shared_seq)
+    rec1 = _make(emitter1)
+    assert rec1.tick_once() == 0  # 空基线冻结
+
+    je = device_uv / "JE.103000004"
+    je.mkdir()
+    o1 = '{"kick_datetime":"2026-12-19_10:01:00.100","pid":"1","proc":"com.app.one","tag":"data_app_crash"}\n'
+    o2 = '{"kick_datetime":"2026-12-19_10:01:05.100","pid":"2","proc":"com.app.two","tag":"data_app_crash"}\n'
+    (je / "unievent_info").write_text(_je_header("SN_U19") + o1 + o2, encoding="utf-8")
+    (je / "001-2026-12-19_10-01-00.tar.gz").write_bytes(_tar_gz({"DUMPSYS_ACTIVITY": b"one"}))
+    work2 = je / "002-2026-12-19_10-01-05"
+    work2.mkdir()
+    (work2 / "exp_main.txt").write_text("meta", encoding="utf-8")
+    dir_sigs["JE.103000004"] = "drwxrwxrwx 2 root root 3452 2026-12-19 10:01"
+
+    assert rec1.tick_once() == 1  # o1 发射；o2 写中 pending
+    assert "JE.103000004" not in rec1._processed
+    assert rec1._pending_settle
+    assert len(dle.created) == 1
+    assert len(emitter1.enqueued) == 1
+
+    # 进程退出期间 o2 写完导致远端目录签名变化
+    shutil.rmtree(work2)
+    (je / "002-2026-12-19_10-01-05.tar.gz").write_bytes(
+        _tar_gz({"DUMPSYS_ACTIVITY": b"two"}),
+    )
+    clock[0] = 1010.0
+    emitter2 = _SharedSeqEmitter(shared_seq)
+    rec2 = _make(emitter2)
+    assert rec2.tick_once() == 0  # 重启首拍：加载基线检查点
+    clock[0] = 1035.0
+    assert rec2.tick_once() == 1  # 只补发 o2
+
+    all_env = emitter1.enqueued + emitter2.enqueued
+    assert [e["extra"]["package_name"] for e in all_env] == [
+        "com.app.one", "com.app.two",
+    ]
+    assert sorted(e["seq_no"] for e in all_env) == [1, 2]
+    assert len(dle.created) == 2
+    assert len({c["event_id"] for c in dle.created}) == 2
+    occ_dirs = sorted(
+        p for p in (tmp_path / "hdd").rglob("JE.103000004-*") if p.is_dir()
+    )
+    assert len(occ_dirs) == 2
+
+
+def test_final_sweep_timeout_then_stop_drains_local_pending_without_adb(tmp_path: Path):
+    """B-3 / §4.1-9：final_sweep 超时 + stop 中断慢 shell 后，零 ADB 本地收口保 Count。"""
+    device_uv = tmp_path / "dev_uv"
+    je = device_uv / "JE.103000004"
+    je.mkdir(parents=True)
+    occ = '{"kick_datetime":"2026-12-19_10:05:00.100","pid":"5555","proc":"com.android.music","tag":"data_app_crash"}\n'
+    (je / "unievent_info").write_text(_je_header("SN_U20") + occ, encoding="utf-8")
+    dir_sigs = {"JE.103000004": "drwxrwxrwx 2 root root 3452 2026-12-19 10:05"}
+    base_shell, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    shell_calls: List[str] = []
+    local_sweep_calls: List[str] = []
+    phase = {"local_sweep": False}
+    state = {"slow": False, "entered": threading.Event()}
+    holder: Dict[str, Any] = {}
+
+    def slow_shell(cmd: str, timeout: int) -> Optional[str]:
+        shell_calls.append(cmd)
+        if phase["local_sweep"]:
+            local_sweep_calls.append(cmd)
+        rec = holder.get("rec")
+        if state["slow"] and cmd.startswith("stat -c '%s %Y'"):
+            state["entered"].set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if rec is not None and rec._stop_evt.is_set():
+                    return None
+                time.sleep(0.01)
+            return None
+        if rec is not None and rec._stop_evt.is_set():
+            return None
+        return base_shell(cmd, timeout)
+
+    emitter = _RecordingEmitter()
+    dle = _RecordingDleClient()
+    rec = UnisocUniviewReconciler(
+        signal_emitter=emitter,
+        state_store=_MemStore(),
+        serial="SN_U20",
+        job_id=9026,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1219",
+        plan_run_id=526,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=dle,
+        shell_fn=slow_shell,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=False,
+        archive_settle_seconds=20.0,
+        baseline_interval_seconds=180.0,
+    )
+    holder["rec"] = rec
+    orig_drain = rec._drain_pending_settle_local_only
+
+    def wrapped_drain() -> None:
+        phase["local_sweep"] = True
+        try:
+            orig_drain()
+        finally:
+            phase["local_sweep"] = False
+
+    rec._drain_pending_settle_local_only = wrapped_drain  # type: ignore[method-assign]
+
+    assert rec.tick_once() == 0
+    assert rec._pending_settle
+    assert dle.created == []
+
+    state["slow"] = True
+    rec._stop_evt.clear()
+    rec._thread = threading.Thread(
+        target=rec._run, name="unisoc-exit-settle-test", daemon=True,
+    )
+    rec._started = True
+    rec._thread.start()
+    try:
+        assert state["entered"].wait(timeout=3.0), "thread did not enter slow shell probe"
+
+        t0 = time.monotonic()
+        ok_sweep = rec.request_final_sweep(timeout=0.2)
+        dt_sweep = time.monotonic() - t0
+        assert ok_sweep is False
+        assert dt_sweep < 1.0
+
+        t1 = time.monotonic()
+        rec.stop(timeout=1.0)
+        dt_stop = time.monotonic() - t1
+        assert dt_stop < 1.0
+        rec._thread.join(timeout=2.0)
+        assert not rec._thread.is_alive()
+    finally:
+        state["slow"] = False
+        rec._stop_evt.set()
+        rec._thread.join(timeout=1.0)
+
+    assert len(dle.created) == 1
+    assert rec._pending_settle == {}
+    assert rec._final_sweep_done.is_set()
+    assert len(emitter.enqueued) == 1
+    assert local_sweep_calls == []
+    assert shell_calls  # 慢探测确实发生，收口阶段零新增
+
+
+def test_not_reportable_early_return_clears_pending_settle(tmp_path: Path):
+    """B-6：目录变为 NOT_REPORTABLE 提前返回时同步清理残留 pending 条目。"""
+    device_uv = tmp_path / "dev_uv"
+    je = device_uv / "JE.103000004"
+    je.mkdir(parents=True)
+    occ = '{"kick_datetime":"2026-12-19_10:05:00.100","pid":"5555","proc":"com.android.music","tag":"data_app_crash"}\n'
+    (je / "unievent_info").write_text(_je_header("SN_U21") + occ, encoding="utf-8")
+    work = je / "001-2026-12-19_10-05-00"
+    work.mkdir()
+    (work / "exp_main.txt").write_text("meta", encoding="utf-8")
+    dir_sigs = {"JE.103000004": "drwxrwxrwx 2 root root 3452 2026-12-19 10:05"}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    rec = UnisocUniviewReconciler(
+        signal_emitter=_RecordingEmitter(),
+        state_store=_MemStore(),
+        serial="SN_U21",
+        job_id=9027,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1219",
+        plan_run_id=527,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=_RecordingDleClient(),
+        shell_fn=shell_fn,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=False,
+        archive_settle_seconds=20.0,
+        monotonic_fn=lambda: 1000.0,
+    )
+
+    assert rec.tick_once() == 0
+    assert rec._pending_settle
+
+    # 远端 unievent_info 被清空 => parse_metadata 抛 CollectorError → NOT_REPORTABLE
+    (je / "unievent_info").write_text("", encoding="utf-8")
+    assert rec.tick_once() == 0
+    assert rec._pending_settle == {}
+
+
+def test_intent_hash_reuse_rejects_other_job(tmp_path: Path):
+    """B-2：哈希意图按 (intent_name, job_id) 复用，不得串用其他 Job 的残留意图。"""
+    import hashlib
+
+    from backend.agent.aee.emit_intent import intent_state_key
+
+    device_uv = tmp_path / "dev_uv"
+    je = device_uv / "JE.103000004"
+    je.mkdir(parents=True)
+    o1 = '{"kick_datetime":"2026-12-19_10:00:01.100","pid":"111","proc":"com.app.one","tag":"data_app_crash"}'
+    (je / "unievent_info").write_text(_je_header("SN_U22") + o1 + "\n", encoding="utf-8")
+    (je / "001-2026-12-19_10-00-01.tar.gz").write_bytes(_tar_gz({"DUMPSYS_WINDOW": b"one"}))
+    dir_sigs = {"JE.103000004": "drwxrwxrwx 2 root root 3452 2026-12-19 10:00"}
+    shell_fn, pull_fn = _build_device_shell_and_pull(device_uv, dir_sigs=dir_sigs)
+    store = _MemStore()
+    emitter = _RecordingEmitter()
+    dle = _RecordingDleClient()
+    rec = UnisocUniviewReconciler(
+        signal_emitter=emitter,
+        state_store=store,
+        serial="SN_U22",
+        job_id=9030,
+        host_id="host-66",
+        local_root=tmp_path / "hdd",
+        run_date_stamp="1219",
+        plan_run_id=530,
+        platform_collector=UnisocPlatformCollector(),
+        device_log_client=dle,
+        shell_fn=shell_fn,
+        pull_fn=pull_fn,
+        baseline_freeze_on_start=False,
+        archive_settle_seconds=0.0,
+    )
+    intent_name = f"JE.103000004#{hashlib.sha256(o1.encode('utf-8')).hexdigest()}"
+    old_record = {
+        "signature": "old-sig",
+        "seq_no": 99,
+        "envelope": {"seq_no": 99, "job_id": 111, "extra": {"package_name": "com.old"}},
+        "detected_at": "2026-12-19T10:00:00+00:00",
+        "dle_event_id": "old-dle-id",
+        "local_path": str(tmp_path / "old_occ_dir"),
+        "dle_params": {"job_id": 111},
+    }
+    store.set_state(
+        intent_state_key(rec._state_key()),
+        json.dumps({intent_name: old_record}),
+    )
+
+    assert rec.tick_once() == 1
+    assert [e["seq_no"] for e in emitter.enqueued] == [1]
+    assert len(dle.created) == 1
+    assert dle.created[0]["event_id"] != "old-dle-id"

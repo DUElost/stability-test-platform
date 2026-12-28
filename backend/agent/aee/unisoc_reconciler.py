@@ -372,6 +372,7 @@ class UnisocUniviewReconciler:
         # #4707：纯内存有界 Settle（key=orig_dir#sha256(raw_line) -> 首次发现/上次观测）
         self._pending_settle: Dict[str, Dict[str, Any]] = {}
         self._final_sweep_active = False
+        self._settle_local_only_active = False
         self._baseline_frozen = False
         # {dir_name: {"dir_sig": str, "tar_names": list[str], "occ_count": int, "occ_lines": list[str]}}
         self._baseline_snapshot: Dict[str, Dict[str, Any]] = {}
@@ -794,6 +795,86 @@ class UnisocUniviewReconciler:
             logger.debug("unisoc_collection_health_write_failed serial=%s", self._serial, exc_info=True)
 
     def _run(self) -> None:
+        try:
+            self._run_loop()
+        finally:
+            self._finalize_exit_pending_settle()
+
+    def _finalize_exit_pending_settle(self) -> None:
+        """v1.1 B-3：final_sweep 超时后 stop() 已置停机位时，退出前做零 ADB 本地收口。"""
+        if not self._final_sweep_evt.is_set() or self._final_sweep_done.is_set():
+            return
+        try:
+            if self._pending_settle:
+                self._drain_pending_settle_local_only()
+        except Exception:
+            logger.exception(
+                "unisoc_reconciler_exit_settle_failed serial=%s job=%d",
+                self._serial, self._job_id,
+            )
+        finally:
+            self._final_sweep_done.set()
+
+    def _drain_pending_settle_local_only(self) -> None:
+        """仅基于本地已落盘 event_dir 强制物化残留 pending 项；严禁任何 ADB 调用。"""
+        pending_orig_dirs: List[str] = []
+        for entry in list(self._pending_settle.values()):
+            if not isinstance(entry, dict):
+                continue
+            orig_dir = str(entry.get("orig_dir") or "")
+            if orig_dir and orig_dir not in pending_orig_dirs:
+                pending_orig_dirs.append(orig_dir)
+        if not pending_orig_dirs:
+            self._pending_settle.clear()
+            return
+        root = _unisoc_watcher_root(
+            self._local_root, self._run_date_stamp, self._serial,
+        )
+        prev_final = self._final_sweep_active
+        prev_local_only = self._settle_local_only_active
+        self._final_sweep_active = True
+        self._settle_local_only_active = True
+        emitted_intents_all: List[str] = []
+        try:
+            for orig_dir in pending_orig_dirs:
+                event_dir = root / orig_dir
+                if (
+                    not event_dir.is_dir()
+                    or not (event_dir / UNIVIEW_INFO_FILENAME).is_file()
+                ):
+                    logger.warning(
+                        "unisoc_reconciler_exit_settle_dir_missing serial=%s job=%d dir=%s",
+                        self._serial, self._job_id, orig_dir,
+                    )
+                    continue
+                signature = self._pending_signatures.get(orig_dir)
+                emitted_intents: List[str] = []
+                try:
+                    result, _count = self._emit_event_dir(
+                        event_dir, signature,
+                        payload_skipped_kib=self._payload_skipped.get(orig_dir),
+                        emitted_intents=emitted_intents,
+                    )
+                except Exception:
+                    logger.exception(
+                        "unisoc_reconciler_exit_settle_emit_failed serial=%s job=%d dir=%s",
+                        self._serial, self._job_id, orig_dir,
+                    )
+                    result = _EMIT_RESULT_FAILED
+                emitted_intents_all.extend(emitted_intents)
+                if result in (_EMIT_RESULT_EMITTED, _EMIT_RESULT_NOT_REPORTABLE):
+                    with self._state_lock:
+                        self._processed[orig_dir] = signature or ""
+            self._save_job_baseline_state()
+            self._save_processed_state()
+            if emitted_intents_all:
+                self._drop_emit_intents(emitted_intents_all)
+        finally:
+            self._pending_settle.clear()
+            self._final_sweep_active = prev_final
+            self._settle_local_only_active = prev_local_only
+
+    def _run_loop(self) -> None:
         while not self._stop_evt.is_set():
             is_final_sweep = self._final_sweep_evt.is_set()
             if is_final_sweep:
@@ -819,6 +900,14 @@ class UnisocUniviewReconciler:
             finally:
                 self._final_sweep_active = False
                 if is_final_sweep:
+                    if self._pending_settle:
+                        try:
+                            self._drain_pending_settle_local_only()
+                        except Exception:
+                            logger.exception(
+                                "unisoc_reconciler_final_sweep_drain_failed serial=%s job=%d",
+                                self._serial, self._job_id,
+                            )
                     self._final_sweep_done.set()
             self._last_tick_monotonic = self._monotonic_fn()
             reason = self._wait_until_next_tick()
@@ -887,12 +976,20 @@ class UnisocUniviewReconciler:
                 continue
             if not (event_dir / UNIVIEW_INFO_FILENAME).is_file():
                 continue
+            emitted_intent_names: List[str] = []
             result, count = self._emit_event_dir(
                 event_dir, signature,
                 payload_skipped_kib=self._payload_skipped.get(key),
+                emitted_intents=emitted_intent_names,
             )
             if result == _EMIT_RESULT_PENDING:
                 emitted += count
+                if count > 0:
+                    # B-2：部分发射即刻持久化已发射检查点，并仅清理已发射项意图；
+                    # 不提前写整目录 _processed[orig_dir]，保留待物化项。
+                    self._save_job_baseline_state()
+                    if emitted_intent_names:
+                        self._drop_emit_intents(emitted_intent_names)
                 continue
             if result == _EMIT_RESULT_FAILED:
                 continue
@@ -924,6 +1021,13 @@ class UnisocUniviewReconciler:
                 self._last_health_error = "pull_unconfirmed"
         self._write_collection_health(last_tick_ok=listing_ok and not self._unconfirmed_local)
         return emitted
+
+    def _clear_pending_settle_for_dir(self, orig_dir: str) -> None:
+        for key, entry in list(self._pending_settle.items()):
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("orig_dir") or "") == orig_dir:
+                self._pending_settle.pop(key, None)
 
     def _prune_pending_settle(self, local_names: Set[str]) -> None:
         for key, entry in list(self._pending_settle.items()):
@@ -1435,9 +1539,12 @@ class UnisocUniviewReconciler:
             if entry.name in {"detail.txt", "summary.txt", "anr_trace.txt"} or entry.name.startswith("tombstone"):
                 _link_or_copy_entry(entry, occ_dir / entry.name)
 
-        ylog_captured, ylog_skipped_reason, ylog_segment_size = (
-            self._capture_bounded_ylog(occ_dir)
-        )
+        if self._settle_local_only_active:
+            ylog_captured, ylog_skipped_reason, ylog_segment_size = False, None, None
+        else:
+            ylog_captured, ylog_skipped_reason, ylog_segment_size = (
+                self._capture_bounded_ylog(occ_dir)
+            )
         is_reboot_dir = orig_dir.lower().startswith("reboot")
         has_primary_tar = bool(
             matched_archive is not None
@@ -1445,7 +1552,7 @@ class UnisocUniviewReconciler:
             and (occ_dir / matched_archive.name).exists()
         )
         sidecar_captured = {"dropbox": False, "crash_logcat": False}
-        if not has_primary_tar:
+        if not has_primary_tar and not self._settle_local_only_active:
             sidecar_captured = capture_throttled_sidecars(
                 occ_dir=occ_dir,
                 orig_dir=orig_dir,
@@ -1563,7 +1670,13 @@ class UnisocUniviewReconciler:
         is_reboot_dir: bool,
         payload_skipped: bool,
     ) -> bool:
-        """判定单条发生是否可立即物化（提交态优先 / 目录稳定 / 有界超时保计数）。"""
+        """判定单条发生是否可立即物化（提交态优先 / 目录稳定 / 有界超时保计数）。
+
+        v1.1 B-1：等待窗内只有 ``kind == "tar_gz"``（零等待）或
+        ``kind == "expanded_dir"`` 且 ``committed=True``（``*.tar.gz/`` 两拍稳定）
+        可提前物化；无后缀工作目录 ``committed=False`` 无论两拍是否静止都不得
+        提前物化，必须等设备提交为 ``*.tar.gz`` 或等待窗到期/退出收口。
+        """
         if payload_skipped:
             return True
         if (
@@ -1571,12 +1684,17 @@ class UnisocUniviewReconciler:
             and isinstance(validation, dict)
             and validation.get("ok") is True
         ):
-            if validation.get("kind") == "tar_gz":
+            kind = validation.get("kind")
+            if kind == "tar_gz":
                 return True
-            observation = _dir_observation_fingerprint(matched_archive)
-            if settle.get("observation") == observation:
-                return True
-            settle["observation"] = observation
+            if kind == "expanded_dir" and validation.get("committed") is True:
+                observation = _dir_observation_fingerprint(matched_archive)
+                if settle.get("observation") == observation:
+                    return True
+                settle["observation"] = observation
+            else:
+                # 无后缀工作目录：窗口内严禁提前物化（即使连续两拍指纹相同）
+                settle["observation"] = None
         else:
             settle["observation"] = None
         if is_reboot_dir and matched_archive is None:
@@ -1591,8 +1709,10 @@ class UnisocUniviewReconciler:
     def _emit_event_dir(
         self, event_dir: Path, signature: Optional[str], *,
         payload_skipped_kib: Optional[int] = None,
+        emitted_intents: Optional[List[str]] = None,
     ) -> Tuple[str, int]:
         """发射一个 uniview 目录内全部新增发生；返回 ``(_EMIT_RESULT_*, emitted_count)``。"""
+        orig_dir = event_dir.name
         if self._platform_collector is None:
             return _EMIT_RESULT_FAILED, 0
         # 优先调平台 collector 校验（兼容测试注入自定义/故障 collector 桩）
@@ -1600,6 +1720,7 @@ class UnisocUniviewReconciler:
             collector_meta = self._platform_collector.parse_metadata(event_dir)
         except CollectorError:
             logger.debug("unisoc_reconciler_not_reportable dir=%s", event_dir)
+            self._clear_pending_settle_for_dir(orig_dir)
             return _EMIT_RESULT_NOT_REPORTABLE, 0
         except Exception:
             logger.debug("unisoc_reconciler_metadata_failed dir=%s", event_dir, exc_info=True)
@@ -1611,9 +1732,9 @@ class UnisocUniviewReconciler:
         except OSError:
             return _EMIT_RESULT_FAILED, 0
 
-        orig_dir = event_dir.name
         header_lines, new_occs = self._select_new_occurrences(orig_dir, text)
         if not new_occs:
+            self._clear_pending_settle_for_dir(orig_dir)
             return _EMIT_RESULT_NOT_REPORTABLE, 0
 
         baseline_tars = set((self._baseline_snapshot.get(orig_dir) or {}).get("tar_names") or [])
@@ -1708,8 +1829,12 @@ class UnisocUniviewReconciler:
                         archive_validation=validation,
                     )
                 try:
-                    self._deliver_emit_intent(occ_dir, existing_intent)
+                    self._deliver_emit_intent(
+                        occ_dir, existing_intent, intent_name=intent_name,
+                    )
                     emitted_count += 1
+                    if emitted_intents is not None:
+                        emitted_intents.append(intent_name)
                     self._emitted_occ_lines.setdefault(orig_dir, []).append(raw_line)
                     if matched_archive is not None:
                         self._seen_tars.setdefault(orig_dir, set()).add(matched_archive.name)
@@ -1774,8 +1899,10 @@ class UnisocUniviewReconciler:
                     extra=extra,
                     dle_params=dle_params,
                 )
-                self._deliver_emit_intent(occ_dir, record)
+                self._deliver_emit_intent(occ_dir, record, intent_name=intent_name)
                 emitted_count += 1
+                if emitted_intents is not None:
+                    emitted_intents.append(intent_name)
                 self._emitted_occ_lines.setdefault(orig_dir, []).append(raw_line)
                 if matched_archive is not None:
                     self._seen_tars.setdefault(orig_dir, set()).add(matched_archive.name)
@@ -1805,17 +1932,29 @@ class UnisocUniviewReconciler:
         )
         return res
 
+    def _intent_reusable(
+        self, existing: Any, *, intent_name: str, signature: Optional[str],
+    ) -> bool:
+        """哈希型意图按 (intent_name, job_id) 复用，不因易变目录 signature 失效。"""
+        if not (isinstance(existing, dict) and existing.get("seq_no") is not None):
+            return False
+        if "#" in intent_name:
+            params = existing.get("dle_params")
+            if not isinstance(params, dict):
+                return False
+            job_id = params.get("job_id")
+            try:
+                return int(job_id) == self._job_id
+            except (TypeError, ValueError):
+                return False
+        return existing.get("signature") == (signature or "")
+
     def _lookup_emit_intent(self, intent_name: str, signature: Optional[str]) -> Optional[dict]:
         if self._state_store is None:
             return None
-        sig_key = signature or ""
         intents = load_intents(self._state_store, self._state_key())
         existing = intents.get(intent_name)
-        if (
-            isinstance(existing, dict)
-            and existing.get("seq_no") is not None
-            and existing.get("signature") == sig_key
-        ):
+        if self._intent_reusable(existing, intent_name=intent_name, signature=signature):
             logger.debug(
                 "unisoc_reconciler_emit_intent_replay serial=%s job=%d dir=%s seq=%s",
                 self._serial, self._job_id, intent_name, existing.get("seq_no"),
@@ -1838,11 +1977,7 @@ class UnisocUniviewReconciler:
         if self._state_store is not None:
             intents = load_intents(self._state_store, self._state_key())
             existing = intents.get(intent_name)
-            if (
-                isinstance(existing, dict)
-                and existing.get("seq_no") is not None
-                and existing.get("signature") == sig_key
-            ):
+            if self._intent_reusable(existing, intent_name=intent_name, signature=signature):
                 return existing
         record = self._new_emit_intent(path_on_device, occ_dir, sig_key, extra, dle_params)
         if intents is None:
@@ -1850,6 +1985,19 @@ class UnisocUniviewReconciler:
         intents[intent_name] = record
         save_intents(self._state_store, self._state_key(), intents)
         return record
+
+    def _save_emit_intent_record(self, intent_name: str, record: dict) -> None:
+        if self._state_store is None or not intent_name:
+            return
+        try:
+            intents = load_intents(self._state_store, self._state_key())
+            intents[intent_name] = dict(record)
+            save_intents(self._state_store, self._state_key(), intents)
+        except Exception:
+            logger.debug(
+                "unisoc_reconciler_emit_intent_update_failed serial=%s job=%d",
+                self._serial, self._job_id, exc_info=True,
+            )
 
     def _new_emit_intent(
         self,
@@ -1878,10 +2026,16 @@ class UnisocUniviewReconciler:
             "dle_params": dict(dle_params),
         }
 
-    def _deliver_emit_intent(self, occ_dir: Path, record: dict) -> None:
+    def _deliver_emit_intent(
+        self, occ_dir: Path, record: dict, *, intent_name: Optional[str] = None,
+    ) -> None:
         seq_no = int(record["seq_no"])
-        self._emitter.enqueue(seq_no, dict(record["envelope"]))
-        self.stats.signals_emitted += 1
+        if record.get("signal_enqueued") is not True:
+            self._emitter.enqueue(seq_no, dict(record["envelope"]))
+            self.stats.signals_emitted += 1
+            record["signal_enqueued"] = True
+            if intent_name is not None:
+                self._save_emit_intent_record(intent_name, record)
         if self._device_log_client is None:
             return
         params = dict(record.get("dle_params") or {})
