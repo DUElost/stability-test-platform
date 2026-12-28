@@ -14,6 +14,8 @@
 | `DATABASE_URL` | PostgreSQL（async 驱动用 `postgresql+asyncpg://`；同步去掉 `+asyncpg`） |
 | `STP_DB_POOL_SIZE` / `STP_DB_MAX_OVERFLOW` / `STP_DB_SYNC_POOL_SIZE` / `STP_DB_SYNC_MAX_OVERFLOW` / `STP_DB_POOL_RECYCLE` / `STP_DB_POOL_TIMEOUT` | 连接池非对称容量（ADR-0074 D2 第一阶段）：异步主池默认 `20+10=30`、过渡同步池默认 `5+5=10`、`pool_recycle=1800`、`pool_timeout=2`。单实例合计 `30+10=40`（较旧对称池 80 减半）且受启动门禁 `check_db_pool_budget.py` 硬校验；`pool_timeout` 触顶即快失败（503 + `Retry-After`） |
 | `STP_DB_POOL_INSTANCES` / `STP_DB_CONNECTION_RESERVE` | 连接预算门禁口径（默认 `1` / `8`）：控制面实例数乘子、以及「非应用连接 + 运维恢复」预留；由 `tools/dev/check_db_pool_budget.py` 消费（启动期硬门禁，ADR-0047 D1/D6） |
+| `STP_DB_IDLE_IN_TX_TIMEOUT_MS` | 运行期引擎 PG `idle_in_transaction_session_timeout`（毫秒，默认 `30000`，#4259）：`asyncpg` 经 `server_settings`、`psycopg` 经 libpq `options` 在建连时下发为会话默认值；Alembic 独立 `NullPool` 迁移不受影响。运维设 `0` 时向 PG 下发 `0` 关闭该超时（应急回退）；设非法值、负值或大于 `2147483647` 的值时回退默认 `30000`。存量 `host_health_probe` 在 SSH 采集期间持未提交事务约 50–58s，运维在该探针短事务化修复上线前必须评估临时设 `0` 或调大（如 `120000`）以避免探针事务被掐断；长批事务的执行方可以在事务内显式 `SET LOCAL idle_in_transaction_session_timeout` 调整 |
+| `STP_DB_LOCK_TIMEOUT_MS` | 运行期引擎 PG `lock_timeout`（毫秒，默认 `5000`，#4259）：下发路径与 `STP_DB_IDLE_IN_TX_TIMEOUT_MS` 相同；运维设 `0` 时向 PG 下发 `0` 关闭该锁等待超时（应急回退）；设非法值、负值或大于 `2147483647` 的值时回退默认 `5000`。该键只限制单次等锁时长，不限制 SQL 执行总时长；长等锁事务的执行方可以在事务内显式 `SET LOCAL lock_timeout` |
 | `REDIS_URL` | SAQ broker；开启 `STP_SOCKETIO_REDIS_ADAPTER` 时兼作 SocketIO pub/sub（**不**存业务数据） |
 | `STP_SOCKETIO_REDIS_ADAPTER` | `1`=挂载 `AsyncRedisManager`（多实例 room fan-out）；默认 `0`（ADR-0027 P3-2）。**启用前读 ADR-0027 清单第 6 条**：RunConsole 依赖功能的跨实例边界按 `STP_CONSOLE_REGISTRY` 状态区分（未启用时仍为单实例语义，#1114；启用后 `run_key` 互斥与 owner 登记跨实例生效，`read_log` 仍为 owner 本地限制，ADR-0027 v1.4） |
 | `STP_SOCKETIO_REDIS_CHANNEL` | Redis pub/sub channel 前缀（默认 `stp-socketio`） |
@@ -286,7 +288,7 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 
 <!-- env-inventory:begin（generated：python tools/dev/env_inventory.py --write） -->
 
-共 **371** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**323** 个已在 `.env*.example` 登记，**48** 个声明为内部（理由见下节）。
+共 **373** 个读取名（`backend/**`，不含 `backend/agent/scripts/**`；含 ADR-0042 Settings 字段）：**325** 个已在 `.env*.example` 登记，**48** 个声明为内部（理由见下节）。
 示例文件是**运维模板**（承载需要运维/机型调整的子集）；本表是**代码侧完整清单**。
 门禁：每个读取名必须「登记进示例」或「内部声明」二选一，二者之外即红。
 
@@ -470,6 +472,8 @@ B8 G0-a 的脚本子进程兼容：已发布的 MTBF、Sleep、PowerCycle、GPU 
 | `STP_COUNTER_RECONCILE_LOOKBACK_HOURS` | `48` | ✅ | 运行时 | `backend/core/settings/scheduler.py:130` |
 | `STP_CSRF_ENABLED` | `1` | ✅ | 运行时 | `backend/api/middleware/csrf.py:37` |
 | `STP_DASHBOARD_SUMMARY_PUSH_INTERVAL_SECONDS` | `-` | ✅ | 运行时 | `backend/services/dashboard_summary_publisher.py:65` |
+| `STP_DB_IDLE_IN_TX_TIMEOUT_MS` | `30000` | ✅ | 运行时 | `backend/core/database.py:290` |
+| `STP_DB_LOCK_TIMEOUT_MS` | `5000` | ✅ | 运行时 | `backend/core/database.py:291` |
 | `STP_DEDUP_FIRST_ENABLED` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:82` |
 | `STP_DEDUP_FIRST_MIN_PLAN_RUN_ID` | `0` | ✅ | 运行时 | `backend/core/settings/scheduler.py:92` |
 | `STP_DEDUP_FIRST_MTK_ALL_RUNS` | `False` | ✅ | 运行时 | `backend/core/settings/scheduler.py:91` |
