@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,11 +31,12 @@ type RunnerConfig struct {
 
 // Runner executes Stage B controlled exports on the local storage host (15.4 / 8.31).
 type Runner struct {
-	cfg    RunnerConfig
-	cp     *ControlPlaneClient
-	s3HTTP *http.Client
-	clock  func() time.Time
-	limits ExtractLimits
+	cfg          RunnerConfig
+	cp           *ControlPlaneClient
+	s3HTTP       *http.Client
+	clock        func() time.Time
+	limits       ExtractLimits
+	promoteDirFn func(srcDir, dstDir string) error
 }
 
 // NewRunner constructs a validated Stage B export runner.
@@ -201,13 +203,12 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 	}
 
 	targetDir := filepath.Join(r.cfg.ExportRoot, targetFolder)
-	createdTargetDir := false
-	publishedAnyFinalXls := false
+	workRoot := targetDir
+	stagingDir := ""
+	cleanupStaging := false
 	defer func() {
-		if createdTargetDir && !publishedAnyFinalXls {
-			if fi, serr := os.Lstat(targetDir); serr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
-				_ = os.RemoveAll(targetDir)
-			}
+		if cleanupStaging && stagingDir != "" {
+			_ = safeRemoveAllNoFollow(stagingDir)
 		}
 	}()
 	if fi, lerr := os.Lstat(targetDir); lerr == nil {
@@ -230,12 +231,27 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		if mergeStrategy == "merge_existing" {
 			return nil, fmt.Errorf("%w: merge_existing requires existing target folder %s", ErrTargetConflict, targetFolder)
 		}
-		if err := os.Mkdir(targetDir, 0o755); err != nil {
-			return nil, fmt.Errorf("exporter: create target folder %s: %w", targetDir, err)
+		// Stage create_new outputs inside a hidden same-filesystem dir under ExportRoot so
+		// mid-flight failures never leave partial artifacts at targetDir and promotion uses
+		// atomic non-overwriting rename (RENAME_NOREPLACE on Linux).
+		stagingDir, err = os.MkdirTemp(r.cfg.ExportRoot, ".stp-export-staging-"+claim.ExportID+"-*")
+		if err != nil {
+			return nil, fmt.Errorf("exporter: create staging dir: %w", err)
 		}
-		createdTargetDir = true
+		workRoot = stagingDir
+		cleanupStaging = true
 	} else {
 		return nil, fmt.Errorf("exporter: lstat target folder %s: %w", targetDir, lerr)
+	}
+	resolvedWorkRoot := resolvedExportRoot
+	if workRoot != targetDir {
+		resolvedWorkRoot, err = filepath.EvalSymlinks(workRoot)
+		if err != nil {
+			return nil, fmt.Errorf("exporter: resolve staging dir: %w", err)
+		}
+		if !isSubpath(resolvedExportRoot, resolvedWorkRoot) {
+			return nil, fmt.Errorf("%w: staging dir %s escapes export root", ErrSymlinkRejected, workRoot)
+		}
 	}
 
 	// Temporary scratch root for downloads and extraction (always cleaned up).
@@ -314,7 +330,7 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 			slice:        sl,
 			platform:     platform,
 			sliceDirName: sliceDirName,
-			sliceDirPath: filepath.Join(targetDir, sliceDirName),
+			sliceDirPath: filepath.Join(workRoot, sliceDirName),
 			reps:         make([]*repPlan, 0, len(sl.Representatives)),
 		}
 		for rIdx, rep := range sl.Representatives {
@@ -466,7 +482,7 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 			decExtracted := false
 			if platform == "unisoc" {
 				// UNISOC Yloginfo layout has no .dbg/.DEC — NEVER invoke aee_extract.
-				if err := verifyLocalUNISOCDir(destEntryDir, resolvedExportRoot); err != nil {
+				if err := verifyLocalUNISOCDir(destEntryDir, resolvedWorkRoot); err != nil {
 					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 				}
 				vendorPath = fmt.Sprintf("%s/%s/%s/%s/%s/", vendorPrefix, targetFolder, sliceDirName, rp.serial, vendorEntry)
@@ -474,7 +490,11 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 				if err != nil {
 					return nil, err
 				}
-				if err := verifyLocalUNISOCDir(mappedLocal, resolvedExportRoot); err != nil {
+				checkLocal, err := mapFinalToWorkPath(mappedLocal, targetDir, workRoot)
+				if err != nil {
+					return nil, err
+				}
+				if err := verifyLocalUNISOCDir(checkLocal, resolvedWorkRoot); err != nil {
 					return nil, err
 				}
 				st.verifiedLocals = append(st.verifiedLocals, mappedLocal)
@@ -494,7 +514,11 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 				if err != nil {
 					return nil, err
 				}
-				if err := verifyLocalRegularFile(mappedLocal, resolvedExportRoot); err != nil {
+				checkLocal, err := mapFinalToWorkPath(mappedLocal, targetDir, workRoot)
+				if err != nil {
+					return nil, err
+				}
+				if err := verifyLocalRegularFile(checkLocal, resolvedWorkRoot); err != nil {
 					return nil, fmt.Errorf("slice=%s occ=%s: %w", sl.SliceKey, rp.rep.OccurrenceKey, err)
 				}
 				st.verifiedLocals = append(st.verifiedLocals, mappedLocal)
@@ -597,7 +621,6 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 		if err != nil {
 			return nil, fmt.Errorf("exporter: write final xls %s: %w", finalPath, err)
 		}
-		publishedAnyFinalXls = true
 		if writtenSHA != vxls.shaHex {
 			return nil, fmt.Errorf("%w: written final xls digest mismatch", ErrDigestMismatch)
 		}
@@ -647,8 +670,68 @@ func (r *Runner) executeClaimed(ctx context.Context, claim *ClaimResponse) (*Exp
 			return nil, fmt.Errorf("exporter: write slice receipt: %w", err)
 		}
 	}
-	if _, err := AtomicWriteFile(filepath.Join(targetDir, fmt.Sprintf("export_receipt_%s.json", claim.ExportID)), receiptBytes, 0o644); err != nil {
+	topReceiptName := fmt.Sprintf("export_receipt_%s.json", claim.ExportID)
+	if _, err := AtomicWriteFile(filepath.Join(workRoot, topReceiptName), receiptBytes, 0o644); err != nil {
 		return nil, fmt.Errorf("exporter: write target receipt: %w", err)
+	}
+
+	if workRoot != targetDir {
+		if err := os.Chmod(stagingDir, 0o755); err != nil {
+			return nil, fmt.Errorf("exporter: chmod staging dir: %w", err)
+		}
+		_ = fsyncDir(stagingDir)
+		promoteFn := r.promoteDirFn
+		if promoteFn == nil {
+			promoteFn = promoteDirNoReplace
+		}
+		if err := promoteFn(stagingDir, targetDir); err != nil {
+			return nil, err
+		}
+		cleanupStaging = false
+		_ = fsyncDir(r.cfg.ExportRoot)
+
+		// Post-promotion integrity check on final targetDir and every mapped local path.
+		if err := AssertNoSymlinkInAncestors(targetDir); err != nil {
+			return nil, err
+		}
+		fiTarget, err := os.Lstat(targetDir)
+		if err != nil {
+			return nil, fmt.Errorf("exporter: lstat promoted target %s: %w", targetDir, err)
+		}
+		if fiTarget.Mode()&os.ModeSymlink != 0 || !fiTarget.IsDir() {
+			return nil, fmt.Errorf("%w: promoted target %s must be a plain directory", ErrSymlinkRejected, targetDir)
+		}
+		resolvedTarget, err := filepath.EvalSymlinks(targetDir)
+		if err != nil {
+			return nil, fmt.Errorf("exporter: resolve promoted target %s: %w", targetDir, err)
+		}
+		if !isSubpath(resolvedExportRoot, resolvedTarget) {
+			return nil, fmt.Errorf("%w: promoted target %s escapes export root", ErrSymlinkRejected, targetDir)
+		}
+		if err := verifyLocalRegularFile(filepath.Join(targetDir, topReceiptName), resolvedTarget); err != nil {
+			return nil, err
+		}
+		for i, st := range states {
+			rs := receiptSlices[i]
+			finalSliceDir := filepath.Join(targetDir, st.sliceDirName)
+			if err := verifyLocalRegularFile(filepath.Join(finalSliceDir, rs.FinalXlsFilename), resolvedTarget); err != nil {
+				return nil, err
+			}
+			if err := verifyLocalRegularFile(filepath.Join(finalSliceDir, "export_receipt.json"), resolvedTarget); err != nil {
+				return nil, err
+			}
+			for _, loc := range st.verifiedLocals {
+				if rs.Platform == "unisoc" {
+					if err := verifyLocalUNISOCDir(loc, resolvedTarget); err != nil {
+						return nil, err
+					}
+				} else {
+					if err := verifyLocalRegularFile(loc, resolvedTarget); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 	}
 	return receipt, nil
 }
@@ -865,6 +948,46 @@ func mapVendorPathToLocal(vendorPath, exportRoot, vendorPrefix string) (string, 
 		}
 	}
 	return filepath.Join(exportRoot, filepath.FromSlash(rel)), nil
+}
+
+func mapFinalToWorkPath(mappedLocal, targetDir, workRoot string) (string, error) {
+	rel, err := filepath.Rel(targetDir, mappedLocal)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: mapped path %q escapes target dir %q", ErrPathUnreachable, mappedLocal, targetDir)
+	}
+	if workRoot == targetDir {
+		return mappedLocal, nil
+	}
+	return filepath.Join(workRoot, rel), nil
+}
+
+func promoteDirNoReplaceWith(srcDir, dstDir string, renameNoReplace func(src, dst string) error) error {
+	err := renameNoReplace(srcDir, dstDir)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTEMPTY) {
+		return fmt.Errorf("%w: target %s already exists", ErrTargetConflict, dstDir)
+	}
+	if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
+		return promoteDirNoReplaceFallback(srcDir, dstDir)
+	}
+	return fmt.Errorf("exporter: renameat2 %s -> %s: %w", srcDir, dstDir, err)
+}
+
+func promoteDirNoReplaceFallback(srcDir, dstDir string) error {
+	if _, err := os.Lstat(dstDir); err == nil {
+		return fmt.Errorf("%w: target %s already exists", ErrTargetConflict, dstDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("exporter: lstat target %s: %w", dstDir, err)
+	}
+	if err := os.Rename(srcDir, dstDir); err != nil {
+		if errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTEMPTY) {
+			return fmt.Errorf("%w: target %s already exists", ErrTargetConflict, dstDir)
+		}
+		return fmt.Errorf("exporter: promote staging dir %s -> %s: %w", srcDir, dstDir, err)
+	}
+	return nil
 }
 
 func verifyLocalRegularFile(p, resolvedExportRoot string) error {
