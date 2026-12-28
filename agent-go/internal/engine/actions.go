@@ -1053,6 +1053,40 @@ func positiveInt32FromJSON(raw any) (int32, bool) {
 	return int32(value), true
 }
 
+func parsePSHeaderPIDIndex(fields []string) (int, bool) {
+	if len(fields) == 0 {
+		return -1, false
+	}
+	switch fields[0] {
+	case "PID", "USER", "UID":
+	default:
+		return -1, false
+	}
+	for i, field := range fields {
+		if field == "PID" {
+			return i, true
+		}
+	}
+	// Known ps header token without a PID column: still a header row to skip.
+	return -1, true
+}
+
+func parsePSPID(token string) (int32, bool) {
+	pid, err := strconv.ParseInt(token, 10, 32)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return int32(pid), true
+}
+
+func looksLikeIntegerColumn(token string) bool {
+	if token == "" {
+		return false
+	}
+	_, err := strconv.ParseInt(token, 10, 64)
+	return err == nil
+}
+
 func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, pattern string) ([]int32, []string, error) {
 	sh, err := adbClient.ShellV2(ctx, serial, "ps -A -o PID,ARGS 2>/dev/null || ps -A 2>/dev/null || ps", adb.ShellOptions{})
 	if err != nil {
@@ -1063,28 +1097,58 @@ func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, 
 	}
 	var pids []int32
 	var matchedLines []string
+	headerPIDIndex := -1
+	haveHeaderPIDIndex := false
 	for _, rawLine := range strings.Split(strings.ReplaceAll(string(sh.Stdout), "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || !strings.Contains(line, pattern) {
-			continue
-		}
-		// Skip header line and our own ps shell invocation if present.
-		if strings.HasPrefix(line, "PID ") || strings.HasPrefix(line, "USER ") || strings.Contains(line, "ps -A -o PID,ARGS") {
+		if line == "" {
 			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
-		// Handle both `PID ARGS...` and `USER PID ...` layouts with explicit 32-bit range check.
-		pid, err := strconv.ParseInt(fields[0], 10, 32)
-		if err != nil || pid <= 0 {
-			pid, err = strconv.ParseInt(fields[1], 10, 32)
-			if err != nil || pid <= 0 {
+		// Skip and learn ps header layout (e.g. `PID ARGS` or `USER PID ...`)
+		// before matching so a header can never be reported as a process.
+		if idx, isHeader := parsePSHeaderPIDIndex(fields); isHeader {
+			if idx >= 0 {
+				headerPIDIndex = idx
+				haveHeaderPIDIndex = true
+			}
+			continue
+		}
+		// Skip our own ps shell invocation if present.
+		if strings.Contains(line, "ps -A -o PID,ARGS") {
+			continue
+		}
+		if !strings.Contains(line, pattern) {
+			continue
+		}
+		var (
+			pid int32
+			ok  bool
+		)
+		switch {
+		case haveHeaderPIDIndex:
+			if headerPIDIndex >= len(fields) {
 				continue
 			}
+			pid, ok = parsePSPID(fields[headerPIDIndex])
+		case !looksLikeIntegerColumn(fields[0]) && len(fields) > 1:
+			// Non-numeric USER/UID in column 0, PID in column 1.
+			pid, ok = parsePSPID(fields[1])
+		case len(fields) > 1 && looksLikeIntegerColumn(fields[1]):
+			// Both columns numeric: column 0 is a numeric UID (`ps -A`
+			// fallback) and must never be killed as a PID; column 1 is the PID.
+			pid, ok = parsePSPID(fields[1])
+		default:
+			// Explicit two-column `PID ARGS...` output.
+			pid, ok = parsePSPID(fields[0])
 		}
-		pids = append(pids, int32(pid))
+		if !ok {
+			continue
+		}
+		pids = append(pids, pid)
 		matchedLines = append(matchedLines, line)
 	}
 	return pids, matchedLines, nil
