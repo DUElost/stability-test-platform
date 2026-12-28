@@ -70,6 +70,7 @@ from backend.core.settings.v2_infra import (
     get_log_funnel_v2_settings,
 )
 from backend.models.device_lease import DeviceLease
+from backend.models.host import Device
 from backend.models.device_return_debt import DeviceReturnDebt
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType
 from backend.models.job import JobInstance
@@ -85,9 +86,39 @@ from backend.services.issue_fact_store import (
 )
 from backend.services.job_terminalization import on_job_terminal
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
-from backend.services.telemetry_kv import encode_kv_segment
+from backend.services.telemetry_kv import _derive_device_business_status, encode_kv_segment
 
 logger = logging.getLogger(__name__)
+
+
+async def _reset_device_status_if_no_active_lease(
+    session: AsyncSession,
+    device: Device | None,
+) -> None:
+    """非欠账释租后，在没有残留 ACTIVE 租约时按心跳三态复位 BUSY 设备。
+
+    仅改 ``BUSY``：``MAINTENANCE`` 欠账或其它既有状态不得被覆盖。
+    """
+    if device is None or device.status != "BUSY":
+        return
+    residual_active = (
+        await session.execute(
+            select(DeviceLease.id)
+            .where(
+                DeviceLease.device_id == device.id,
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            )
+            .limit(1)
+        )
+    ).first()
+    if residual_active is not None:
+        return
+    device.status = _derive_device_business_status(
+        adb_state=device.adb_state or "",
+        adb_connected=bool(device.adb_connected),
+        has_active_lease=False,
+    )
+
 
 # ── 代表证据上传状态机常量 ────────────────────────────────────────────────────
 
@@ -1793,6 +1824,15 @@ async def ingest_job_completion(
                         opened_debt_families = tuple(sorted({str(f) for f in debt_rows}))
                     elif lease_outcome.released:
                         lease_disposition = "released"
+                        device = (
+                            await session.execute(
+                                select(Device)
+                                .where(Device.id == job.device_id)
+                                .with_for_update()
+                                .execution_options(populate_existing=True)
+                            )
+                        ).scalars().first()
+                        await _reset_device_status_if_no_active_lease(session, device)
                     else:
                         lease_disposition = "already_settled"
 
