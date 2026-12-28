@@ -63,6 +63,7 @@ def check_reclaim(first, second, issues):
         issues.fail.add("reclaim_scenarios")
     for field in ("manifest", "versions", "plan_id"):
         issues.compare(new.get(field), old[field], "reclaim_" + field)
+    issues.compare(new["config"].get("candidate"), old["config"].get("candidate"), "reclaim_candidate")
     issues.compare(new["config"].get("plan_id"), old["plan_id"], "reclaim_plan_reuse")
     if old["config"].get("timing") != new["config"].get("timing"):
         issues.fail.add("reclaim_timing")
