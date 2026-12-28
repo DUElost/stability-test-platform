@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from ..contracts.evidence import UNISOC_EVENT_META_FILENAME
+from ..contracts.evidence import UNISOC_EVENT_META_FILENAME, validate_uniview_archive
 from ..contracts.occurrence_key import compute_occurrence_key
 from ..contracts.uniview_info import (
     UNIVIEW_INFO_FILENAME,
@@ -61,10 +62,16 @@ _STP_RC_MARKER = "__STP_RC__:"
 _EMIT_RESULT_EMITTED = "emitted"
 _EMIT_RESULT_NOT_REPORTABLE = "not_reportable"
 _EMIT_RESULT_FAILED = "failed"
+_EMIT_RESULT_PENDING = "pending"
 
 MAX_DIR_ATTEMPTS = MAX_REPLAY_ATTEMPTS
 MAX_PULL_DIR_KIB = 256 * 1024
 PAYLOAD_STATE_OVERSIZED_SKIPPED = "oversized_skipped"
+
+#: #4707：真实 Job（基线冻结模式）默认有界 Settle 窗；存在 pending 项时按短间隔复检
+DEFAULT_ARCHIVE_SETTLE_SECONDS = 20.0
+SETTLE_POLL_INTERVAL_SECONDS = 3.0
+_DIR_SIG_MARKER = "__STP_DIRSIG__"
 
 #: 每次事件补拉 ylog ap 分段的单文件上限（40 MiB，与 Scan-Result-GT ylog_enrich.max_file_bytes 对齐）
 MAX_YLOG_SEGMENT_BYTES = 40 * 1024 * 1024
@@ -166,14 +173,65 @@ def _ts_token_for_occurrence(
     return dt.strftime("%Y-%m-%d-%H%M%S")
 
 
+def _kick_timestamp_variants(kick: str) -> List[str]:
+    base = kick.split(".")[0]
+    variants = [
+        base,
+        base.replace(":", "-"),
+        base.replace("-", "_"),
+        base.replace(":", "-").replace("-", "_"),
+    ]
+    m = _KICK_TS_RE.search(kick)
+    if m:
+        variants.append(f"{m.group(1)}_{m.group(2)}-{m.group(3)}-{m.group(4)}")
+        variants.append(f"{m.group(1)}-{m.group(2)}{m.group(3)}{m.group(4)}")
+    return [v for v in variants if v]
+
+
+def _dir_observation_fingerprint(directory: Path) -> str:
+    """目录态归档连续两拍稳定性指纹：目录名 + 条目集合 + 总字节数。"""
+    entries: List[Tuple[str, int]] = []
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            items = list(current.iterdir())
+        except OSError:
+            continue
+        for item in items:
+            try:
+                if item.is_symlink():
+                    continue
+                if item.is_dir():
+                    stack.append(item)
+                elif item.is_file():
+                    rel = item.relative_to(directory).as_posix()
+                    entries.append((rel, item.stat().st_size))
+            except OSError:
+                continue
+    entries.sort()
+    total_bytes = sum(size for _, size in entries)
+    digest = hashlib.sha256()
+    digest.update(directory.name.encode("utf-8"))
+    digest.update(f"\0{total_bytes}\0".encode("utf-8"))
+    for rel, size in entries:
+        digest.update(f"{rel}\0{size}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 def _match_archive_in_dir(
     source_dir: Path,
     folded: Dict[str, Any],
     *,
     excluded_names: Set[str],
     used_names: Set[str],
-) -> Optional[Path]:
-    """在本地源目录中为单条发生匹配对应的 tar.gz 或展开数字目录。"""
+) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    """为单条发生匹配时间戳吻合且通过校验的归档；损坏候选绝不占用名额。
+
+    #4600-4：存在 ``kick_datetime`` 时只接受时间戳吻合的候选，删除历史上
+    无匹配回退 ``candidates[-1]`` 的误配行为；损坏 regular ``.tar.gz`` 自动
+    回退到同时间戳完整展开目录（或提交态目录）。
+    """
     candidates: List[Path] = []
     try:
         for entry in sorted(source_dir.iterdir()):
@@ -184,29 +242,42 @@ def _match_archive_in_dir(
             if _is_archive_entry_name(entry.name):
                 candidates.append(entry)
     except OSError:
-        return None
+        return None, None
     if not candidates:
-        return None
+        return None, None
 
     kick = str(folded.get("kick_datetime") or "").strip()
     if kick:
-        base = kick.split(".")[0]
-        variants = [
-            base,
-            base.replace(":", "-"),
-            base.replace("-", "_"),
-            base.replace(":", "-").replace("-", "_"),
+        variants = _kick_timestamp_variants(kick)
+        candidates = [
+            cand for cand in candidates
+            if any(v in cand.name for v in variants)
         ]
-        m = _KICK_TS_RE.search(kick)
-        if m:
-            variants.append(f"{m.group(1)}_{m.group(2)}-{m.group(3)}-{m.group(4)}")
-            variants.append(f"{m.group(1)}-{m.group(2)}{m.group(3)}{m.group(4)}")
-        for cand in candidates:
-            if any(v and v in cand.name for v in variants):
-                return cand
-    if len(candidates) == 1:
-        return candidates[0]
-    return candidates[-1]
+        if not candidates:
+            return None, None
+    elif len(candidates) != 1:
+        # 无时间戳依据且多候选时拒绝猜测，避免错配他次归档。
+        return None, None
+
+    validated: List[Tuple[Path, Dict[str, Any]]] = []
+    for cand in candidates:
+        validation = validate_uniview_archive(cand)
+        if validation.get("ok") is True:
+            validated.append((cand, validation))
+    if not validated:
+        return None, None
+
+    def _rank(item: Tuple[Path, Dict[str, Any]]) -> Tuple[int, str]:
+        cand, validation = item
+        kind = validation.get("kind")
+        if kind == "tar_gz":
+            return (0, cand.name)
+        if kind == "expanded_dir" and validation.get("committed"):
+            return (1, cand.name)
+        return (2, cand.name)
+
+    validated.sort(key=_rank)
+    return validated[0]
 
 
 def _link_or_copy_entry(src: Path, dst: Path) -> None:
@@ -257,6 +328,8 @@ class UnisocUniviewReconciler:
         pull_fn: Optional[Callable[[str, str, int], bool]] = None,
         on_self_shutdown: Optional[Callable[[], None]] = None,
         baseline_freeze_on_start: bool = False,
+        monotonic_fn: Optional[Callable[[], float]] = None,
+        archive_settle_seconds: Optional[float] = None,
         **_: Any,
     ) -> None:
         self._emitter = signal_emitter
@@ -289,6 +362,16 @@ class UnisocUniviewReconciler:
         # ADR-0062 D2.5：按 Job 冻结设备存量基线（不依赖设备时钟，免疫 1970 坏时钟）。
         # 默认 False 保持历史直接单测 tick_once 行为；JobSession 为真实 UNISOC Job 传 True。
         self._baseline_freeze_enabled = bool(baseline_freeze_on_start)
+        self._monotonic_fn: Callable[[], float] = monotonic_fn or time.monotonic
+        if archive_settle_seconds is None:
+            self._archive_settle_seconds = (
+                DEFAULT_ARCHIVE_SETTLE_SECONDS if self._baseline_freeze_enabled else 0.0
+            )
+        else:
+            self._archive_settle_seconds = max(0.0, float(archive_settle_seconds))
+        # #4707：纯内存有界 Settle（key=orig_dir#sha256(raw_line) -> 首次发现/上次观测）
+        self._pending_settle: Dict[str, Dict[str, Any]] = {}
+        self._final_sweep_active = False
         self._baseline_frozen = False
         # {dir_name: {"dir_sig": str, "tar_names": list[str], "occ_count": int, "occ_lines": list[str]}}
         self._baseline_snapshot: Dict[str, Dict[str, Any]] = {}
@@ -334,7 +417,7 @@ class UnisocUniviewReconciler:
         )
         self._final_sweep_evt = threading.Event()
         self._final_sweep_done = threading.Event()
-        self._last_tick_monotonic = time.monotonic()
+        self._last_tick_monotonic = self._monotonic_fn()
 
     def wake(self) -> None:
         self._wake_evt.set()
@@ -354,7 +437,7 @@ class UnisocUniviewReconciler:
         while not self._stop_evt.is_set():
             if self._final_sweep_evt.is_set():
                 return "final_sweep"
-            now = time.monotonic()
+            now = self._monotonic_fn()
             if self._wake_evt.is_set():
                 woke = True
                 self._wake_evt.clear()
@@ -363,6 +446,9 @@ class UnisocUniviewReconciler:
             target = baseline_deadline
             if woke:
                 target = min(baseline_deadline, max(floor, now))
+            if self._pending_settle:
+                # #4707：pending 项存在时把 180s 基线休眠截断为短探测间隔
+                target = min(target, self._last_tick_monotonic + SETTLE_POLL_INTERVAL_SECONDS)
             delay = target - now
             if delay <= 0:
                 return "wake" if woke else "baseline"
@@ -582,6 +668,27 @@ class UnisocUniviewReconciler:
             return None
         return entries if rc == 0 else []
 
+    def _remote_dir_change_signature(self, remote_dir: str, fallback_sig: str) -> str:
+        """#4600-2：覆盖 unievent_info 字节/秒级 mtime 与子项列表；旧桩回退父目录签名。"""
+        out = self._shell_fn(
+            f"stat -c '%s %Y' {remote_dir}/{UNIVIEW_INFO_FILENAME} 2>/dev/null; "
+            f"echo {_DIR_SIG_MARKER}; ls -l {remote_dir} 2>/dev/null",
+            20,
+        )
+        if not out or _DIR_SIG_MARKER not in out:
+            return fallback_sig
+        head, _, tail = out.partition(_DIR_SIG_MARKER)
+        tokens = head.split()
+        if len(tokens) != 2 or not all(tok.isdigit() for tok in tokens):
+            return fallback_sig
+        listing = "\n".join(line.strip() for line in tail.splitlines() if line.strip())
+        if not listing:
+            return fallback_sig
+        digest = hashlib.sha256(
+            f"{tokens[0]} {tokens[1]}\n{listing}".encode("utf-8"),
+        ).hexdigest()[:16]
+        return f"{fallback_sig}|{digest}"
+
     def _ensure_baseline_frozen(self) -> bool:
         """ADR-0062 D2.5：首拍冻结设备存量目录与发生计数，免疫 1970 坏时钟。
 
@@ -610,20 +717,21 @@ class UnisocUniviewReconciler:
         snapshot: Dict[str, Dict[str, Any]] = {}
         for name, sig in sorted(root_entries.items()):
             remote_dir = f"{UNIVIEW_ROOT}/{name}"
+            dir_sig = self._remote_dir_change_signature(remote_dir, sig)
             entries = self._list_remote_dir_entries(remote_dir)
             tar_names = sorted(e for e in (entries or []) if _is_archive_entry_name(e))
             info_text = self._shell_fn(f"cat {remote_dir}/{UNIVIEW_INFO_FILENAME} 2>/dev/null", 15) or ""
             _, all_occs = parse_unievent_occurrences(info_text, include_normal_reboot=True)
             occ_lines = [raw for raw, _ in all_occs]
             snapshot[name] = {
-                "dir_sig": sig,
+                "dir_sig": dir_sig,
                 "tar_names": tar_names,
                 "occ_count": len(occ_lines),
                 "occ_lines": occ_lines,
             }
             self._seen_tars[name] = set(tar_names)
             with self._state_lock:
-                self._processed[name] = sig
+                self._processed[name] = dir_sig
 
         self._baseline_snapshot = snapshot
         self._baseline_frozen = True
@@ -690,6 +798,7 @@ class UnisocUniviewReconciler:
             is_final_sweep = self._final_sweep_evt.is_set()
             if is_final_sweep:
                 self._final_sweep_evt.clear()
+            self._final_sweep_active = is_final_sweep
             try:
                 self.tick_once()
                 self._consecutive_tick_errors = 0
@@ -708,9 +817,10 @@ class UnisocUniviewReconciler:
                         self._final_sweep_done.set()
                     break
             finally:
+                self._final_sweep_active = False
                 if is_final_sweep:
                     self._final_sweep_done.set()
-            self._last_tick_monotonic = time.monotonic()
+            self._last_tick_monotonic = self._monotonic_fn()
             reason = self._wait_until_next_tick()
             if reason == "final_sweep":
                 logger.debug(
@@ -781,6 +891,9 @@ class UnisocUniviewReconciler:
                 event_dir, signature,
                 payload_skipped_kib=self._payload_skipped.get(key),
             )
+            if result == _EMIT_RESULT_PENDING:
+                emitted += count
+                continue
             if result == _EMIT_RESULT_FAILED:
                 continue
             with self._state_lock:
@@ -792,6 +905,7 @@ class UnisocUniviewReconciler:
         if emitted:
             self.stats.ticks_with_new += 1
             self.stats.new_entries_total += emitted
+        self._prune_pending_settle(local_names)
         self._update_unresolved_gauge()
         pruned = self._prune_processed(local_names)
         if recorded or pruned:
@@ -811,15 +925,28 @@ class UnisocUniviewReconciler:
         self._write_collection_health(last_tick_ok=listing_ok and not self._unconfirmed_local)
         return emitted
 
+    def _prune_pending_settle(self, local_names: Set[str]) -> None:
+        for key, entry in list(self._pending_settle.items()):
+            orig_dir = str(entry.get("orig_dir") or "") if isinstance(entry, dict) else ""
+            if orig_dir not in local_names or orig_dir in self._abandoned_dirs:
+                self._pending_settle.pop(key, None)
+
     def _update_unresolved_gauge(self) -> None:
         listed = self._last_listed
         if listed is None:
             return
+        pending_settle_dirs = {
+            str(entry.get("orig_dir") or "")
+            for entry in self._pending_settle.values()
+            if isinstance(entry, dict)
+        }
         with self._state_lock:
             pending = {
                 n for n in listed
                 if not n.startswith(".")
-                and n not in self._processed and n not in self._abandoned_dirs
+                and n not in self._processed
+                and n not in self._abandoned_dirs
+                and n not in pending_settle_dirs
             }
         self.stats.unresolved_dirs = len(pending)
         for name in sorted(pending):
@@ -950,7 +1077,7 @@ class UnisocUniviewReconciler:
                 listing_complete = False
                 continue
             listed.update(root_entries)
-            for name, signature in root_entries.items():
+            for name, parent_signature in root_entries.items():
                 local_dir = root / name
                 local_ready = (local_dir / UNIVIEW_INFO_FILENAME).is_file()
                 with self._state_lock:
@@ -958,12 +1085,15 @@ class UnisocUniviewReconciler:
                     abandoned = name in self._abandoned_dirs
                 if abandoned:
                     continue
+                remote_dir = f"{remote_root}/{name}"
+                signature = self._remote_dir_change_signature(
+                    remote_dir, parent_signature,
+                )
                 self._pending_signatures[name] = signature
                 # 基线冻结且签名未变化 → 跳过历史目录，不拉取不发射
                 if prev is not _SIGNATURE_UNKNOWN and prev == signature:
                     if local_ready or (self._baseline_frozen and name in self._baseline_snapshot):
                         continue
-                remote_dir = f"{remote_root}/{name}"
                 info = self._shell_fn(
                     f"ls {remote_dir}/{UNIVIEW_INFO_FILENAME} 2>/dev/null", 10,
                 )
@@ -1087,17 +1217,27 @@ class UnisocUniviewReconciler:
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
 
-    def _capture_bounded_ylog(self, occ_dir: Path) -> bool:
+    def _capture_bounded_ylog(
+        self, occ_dir: Path,
+    ) -> Tuple[bool, Optional[str], Optional[int]]:
         """尽力抓取最近 1–2 个有界 ylog ap 分段（单文件 <= 40 MiB），供离线 ylog_enrich 使用。"""
         out = self._shell_fn(
             f"ls -1t /data/ylog/ap/*.ylog 2>/dev/null | head -n {MAX_YLOG_SEGMENTS_PER_PULL}",
             15,
         )
         if not out:
-            return False
+            return False, None, None
         ylog_root = self._event_root() / "ylog"
         occ_ylog_ap = occ_dir / "ylog_ap"
         captured = False
+        skipped_reason: Optional[str] = None
+        skipped_size: Optional[int] = None
+
+        def _note_oversize(size: int) -> None:
+            nonlocal skipped_reason, skipped_size
+            skipped_reason = "oversize"
+            skipped_size = size if skipped_size is None else max(skipped_size, size)
+
         for raw in out.splitlines():
             remote_path = raw.strip()
             if not remote_path or not remote_path.endswith(".ylog") or not remote_path.startswith("/"):
@@ -1108,10 +1248,12 @@ class UnisocUniviewReconciler:
                 size_out = self._shell_fn(f"stat -c %s {remote_path} 2>/dev/null", 10)
                 if size_out:
                     try:
-                        if int(size_out.strip().splitlines()[0]) > MAX_YLOG_SEGMENT_BYTES:
-                            continue
+                        seg_size = int(size_out.strip().splitlines()[0])
                     except (ValueError, IndexError):
-                        pass
+                        seg_size = None
+                    if seg_size is not None and seg_size > MAX_YLOG_SEGMENT_BYTES:
+                        _note_oversize(seg_size)
+                        continue
                 ylog_root.mkdir(parents=True, exist_ok=True)
                 stage = ylog_root / f".pull_{seg_name}"
                 try:
@@ -1120,7 +1262,9 @@ class UnisocUniviewReconciler:
                     src = stage / seg_name if stage.is_dir() else stage
                     if not src.is_file():
                         continue
-                    if src.stat().st_size > MAX_YLOG_SEGMENT_BYTES:
+                    src_size = src.stat().st_size
+                    if src_size > MAX_YLOG_SEGMENT_BYTES:
+                        _note_oversize(src_size)
                         continue
                     os.replace(src, cached_seg)
                 except OSError:
@@ -1142,7 +1286,7 @@ class UnisocUniviewReconciler:
                     captured = True
                 except OSError:
                     continue
-        return captured
+        return captured, skipped_reason, skipped_size
 
     def _note_dir_failure(self, name: str) -> bool:
         self._pull_failures += 1
@@ -1261,6 +1405,7 @@ class UnisocUniviewReconciler:
         matched_archive: Optional[Path],
         occurrence_key: Optional[str],
         payload_skipped_kib: Optional[int],
+        archive_validation: Optional[Dict[str, Any]] = None,
     ) -> Path:
         """物化单次发生的不可变目录与 `.stp_event_meta.json`（ADR-0062 D2.5 / D9.6）。"""
         event_root = self._event_root()
@@ -1274,7 +1419,11 @@ class UnisocUniviewReconciler:
             "\n".join(info_lines) + "\n", encoding="utf-8",
         )
 
-        if matched_archive is not None and matched_archive.exists():
+        validation = archive_validation
+        if validation is None and matched_archive is not None:
+            validation = validate_uniview_archive(matched_archive)
+        archive_ok = isinstance(validation, dict) and validation.get("ok") is True
+        if matched_archive is not None and archive_ok and matched_archive.exists():
             _link_or_copy_entry(matched_archive, occ_dir / matched_archive.name)
 
         # 复制单发生附带的小型诊断文本（不拷贝无关历史 tar）
@@ -1286,9 +1435,15 @@ class UnisocUniviewReconciler:
             if entry.name in {"detail.txt", "summary.txt", "anr_trace.txt"} or entry.name.startswith("tombstone"):
                 _link_or_copy_entry(entry, occ_dir / entry.name)
 
-        ylog_captured = self._capture_bounded_ylog(occ_dir)
+        ylog_captured, ylog_skipped_reason, ylog_segment_size = (
+            self._capture_bounded_ylog(occ_dir)
+        )
         is_reboot_dir = orig_dir.lower().startswith("reboot")
-        has_primary_tar = matched_archive is not None and (occ_dir / matched_archive.name).exists()
+        has_primary_tar = bool(
+            matched_archive is not None
+            and archive_ok
+            and (occ_dir / matched_archive.name).exists()
+        )
         sidecar_captured = {"dropbox": False, "crash_logcat": False}
         if not has_primary_tar:
             sidecar_captured = capture_throttled_sidecars(
@@ -1309,7 +1464,11 @@ class UnisocUniviewReconciler:
             "orig_dir": orig_dir,
             "occurrence_dir": occ_dir.name,
             "occurrence_key": occurrence_key,
-            "tar_name": matched_archive.name if matched_archive else None,
+            "tar_name": (
+                matched_archive.name
+                if matched_archive is not None and archive_ok
+                else None
+            ),
             "kick_datetime": folded.get("kick_datetime"),
             "event_time": folded.get("event_time"),
             "reboot_reason": folded.get("reboot_reason"),
@@ -1330,6 +1489,9 @@ class UnisocUniviewReconciler:
             },
             "captured_at": datetime.now(timezone.utc).isoformat(),
         }
+        if ylog_skipped_reason is not None:
+            meta_doc["ylog_skipped_reason"] = ylog_skipped_reason
+            meta_doc["ylog_segment_size"] = ylog_segment_size
         (occ_dir / UNISOC_EVENT_META_FILENAME).write_text(
             json.dumps(meta_doc, ensure_ascii=False, indent=2), encoding="utf-8",
         )
@@ -1391,6 +1553,41 @@ class UnisocUniviewReconciler:
         summary = extract_uniview_event_summary(folded) or None
         return (subtype or None), pkg_clean, device_ts, device_ts_raw, summary
 
+    def _settle_ready_to_materialize(
+        self,
+        *,
+        matched_archive: Optional[Path],
+        validation: Optional[Dict[str, Any]],
+        settle: Dict[str, Any],
+        now: float,
+        is_reboot_dir: bool,
+        payload_skipped: bool,
+    ) -> bool:
+        """判定单条发生是否可立即物化（提交态优先 / 目录稳定 / 有界超时保计数）。"""
+        if payload_skipped:
+            return True
+        if (
+            matched_archive is not None
+            and isinstance(validation, dict)
+            and validation.get("ok") is True
+        ):
+            if validation.get("kind") == "tar_gz":
+                return True
+            observation = _dir_observation_fingerprint(matched_archive)
+            if settle.get("observation") == observation:
+                return True
+            settle["observation"] = observation
+        else:
+            settle["observation"] = None
+        if is_reboot_dir and matched_archive is None:
+            return True
+        if self._final_sweep_active:
+            return True
+        if self._archive_settle_seconds <= 0.0:
+            return True
+        first_seen = float(settle.get("first_seen", now))
+        return now >= first_seen + self._archive_settle_seconds
+
     def _emit_event_dir(
         self, event_dir: Path, signature: Optional[str], *,
         payload_skipped_kib: Optional[int] = None,
@@ -1420,16 +1617,51 @@ class UnisocUniviewReconciler:
             return _EMIT_RESULT_NOT_REPORTABLE, 0
 
         baseline_tars = set((self._baseline_snapshot.get(orig_dir) or {}).get("tar_names") or [])
+        excluded_tars = baseline_tars | set(self._seen_tars.get(orig_dir) or ())
         used_tars: Set[str] = set()
         emitted_count = 0
+        pending_count = 0
+        is_reboot_dir = orig_dir.lower().startswith("reboot")
+        payload_skipped = payload_skipped_kib is not None
+        now = self._monotonic_fn()
 
-        for idx, (raw_line, folded) in enumerate(new_occs):
-            intent_name = orig_dir if idx == 0 else f"{orig_dir}#{idx}"
-            matched_archive = _match_archive_in_dir(
-                event_dir, folded, excluded_names=baseline_tars, used_names=used_tars,
+        for raw_line, folded in new_occs:
+            digest = hashlib.sha256(raw_line.encode("utf-8")).hexdigest()
+            intent_name = f"{orig_dir}#{digest}"
+            matched_archive, validation = _match_archive_in_dir(
+                event_dir, folded,
+                excluded_names=excluded_tars,
+                used_names=used_tars,
             )
             if matched_archive is not None:
                 used_tars.add(matched_archive.name)
+
+            # 已物化的崩溃重放意图无需再等待 Settle（Delay-Before-Materialize 只约束首次物化）
+            existing_intent = self._lookup_emit_intent(intent_name, signature)
+            replay_ready = bool(
+                existing_intent is not None
+                and existing_intent.get("local_path")
+                and Path(str(existing_intent["local_path"])).is_dir()
+            )
+            settle = self._pending_settle.get(intent_name)
+            if settle is None:
+                settle = {
+                    "orig_dir": orig_dir,
+                    "first_seen": now,
+                    "observation": None,
+                }
+                self._pending_settle[intent_name] = settle
+            if not replay_ready and not self._settle_ready_to_materialize(
+                matched_archive=matched_archive,
+                validation=validation,
+                settle=settle,
+                now=now,
+                is_reboot_dir=is_reboot_dir,
+                payload_skipped=payload_skipped,
+            ):
+                pending_count += 1
+                continue
+            self._pending_settle.pop(intent_name, None)
 
             # 单条时尊重自定义 collector_meta 返回值；多条时逐条解析 folded
             if len(new_occs) == 1:
@@ -1461,7 +1693,6 @@ class UnisocUniviewReconciler:
             )
 
             # 先查是否崩溃重放：已存在有效意图时直接复用原不可变目录与幂等键
-            existing_intent = self._lookup_emit_intent(intent_name, signature)
             if existing_intent is not None and existing_intent.get("local_path"):
                 occ_dir = Path(str(existing_intent["local_path"]))
                 if not occ_dir.is_dir():
@@ -1474,6 +1705,7 @@ class UnisocUniviewReconciler:
                         matched_archive=matched_archive,
                         occurrence_key=occurrence_key,
                         payload_skipped_kib=payload_skipped_kib,
+                        archive_validation=validation,
                     )
                 try:
                     self._deliver_emit_intent(occ_dir, existing_intent)
@@ -1496,6 +1728,7 @@ class UnisocUniviewReconciler:
                 matched_archive=matched_archive,
                 occurrence_key=occurrence_key,
                 payload_skipped_kib=payload_skipped_kib,
+                archive_validation=validation,
             )
 
             extra: Dict[str, Any] = {
@@ -1558,6 +1791,8 @@ class UnisocUniviewReconciler:
                 logger.exception("unisoc_reconciler_emit_failed serial=%s job=%d", self._serial, self._job_id)
                 return _EMIT_RESULT_FAILED, emitted_count
 
+        if pending_count:
+            return _EMIT_RESULT_PENDING, emitted_count
         return _EMIT_RESULT_EMITTED, emitted_count
 
     def _emit_event(

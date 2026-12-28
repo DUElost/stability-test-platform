@@ -845,7 +845,7 @@ def test_intent_removed_when_name_pruned(tmp_path):
     # 模拟「已 emit、processed 未落盘」→ 意图记录留存
     with patch.object(r, "_save_processed_state", return_value=False):
         assert r.tick_once() == 1
-    assert "JE.103000004" in load_intents(store, key)
+    assert any(name.startswith("JE.103000004#") for name in load_intents(store, key))
 
     # 设备列表权威空集 + 本地目录消失 → 连续 N 拍后裁剪
     shutil.rmtree(tmp_path / "aee_local" / "uniview_watcher" / "0908" / "UNI-1" / "JE.103000004")
@@ -854,7 +854,10 @@ def test_intent_removed_when_name_pruned(tmp_path):
     r.tick_once()
 
     assert "JE.103000004" not in r._processed
-    assert "JE.103000004" not in load_intents(store, key), "裁剪未回收意图记录"
+    remaining = load_intents(store, key)
+    assert not any(
+        name == "JE.103000004" or name.startswith("JE.103000004#") for name in remaining
+    ), "裁剪未回收意图记录"
 
 
 # ── #2272：签名不可得不得落空签名；确定性失败须有上限 ──────────────────────
