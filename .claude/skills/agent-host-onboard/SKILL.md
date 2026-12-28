@@ -1,6 +1,7 @@
 ---
 name: agent-host-onboard
-description: 新 Linux Agent 主机接入 SOP。触发时机：扩容新 host、替换故障机、批量上线新机、storage 页新机「中心存储未挂载」或「设备日志盘未上报」。
+description: 新 Linux Agent 主机接入、fleet 对齐与退役拆除 SOP（人工显式调用）。
+disable-model-invocation: true
 ---
 
 # 新 Agent Host 接入 SOP（v0 骨架）

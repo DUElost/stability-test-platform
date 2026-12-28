@@ -1,6 +1,7 @@
 ---
 name: workspace-hygiene
-description: 本地工作区与远程仓库的卫生治理 SOP——已合并 worktree/分支回收、孤儿 worktree 识别、远端残留分支清理、Execution registry 收口（含无 scope 记录的证据分级核验）、/tmp 会话产物与僵尸容器盘点。触发时机：用户问「工作区/仓库有哪些需要处理」「卫生治理/清理/回收 worktree」「registry 里的僵尸记录怎么收口」「磁盘占用异常」「worktree 或分支堆积」，或在一轮批量交付（多 PR 合入、多会话并行）后做收尾盘点时。清理前先只读盘点、按「无价值/有价值」归类待用户裁决，不擅自删不可逆内容。
+description: 本地工作区、已合并 worktree/远端分支、Execution registry 与 /tmp 产物的只读盘点与卫生治理 SOP（人工显式调用）。
+disable-model-invocation: true
 ---
 
 # 工作区与远程仓库卫生治理

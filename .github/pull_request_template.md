@@ -3,6 +3,12 @@
 - 变更内容：
 - 动机 / 关联 Issue：
 
+## 合并风险
+
+- 门型：`双向门（可低成本回滚）` / `单向门（含 DB 迁移、不可变发布单元或协议破坏）`
+- 爆炸半径：
+- 回滚路径 / 限制：
+
 ## 测试
 
 - [ ] Agent tests（`python scripts/run_pytest.py backend/agent/tests/ -q`）

@@ -12,7 +12,9 @@ import json
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from .contracts.usb_power_isolation import read_markers as read_isolation_markers
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ def vbus_claim_slots(path: str = USB_POWER_SLOTS_PATH) -> int:
 # 关机态 0e8d:2046 在 lsusb 里没有 serial，只有映射文件能把 USB 口对到设备行。
 # Agent 每次心跳按映射读一次 sysfs（agent 用户可读，不需要 root，不调用 wrapper），
 # 上报 ``{serial: [slot, vid_pid|None]}``。纯观测：不参与 capacity、健康闸门或认领。
+# 隔离标记读取（``read_usb_power_isolation``）属独立契约，不改变槽位在位的观测语义。
 # 映射文件的权威校验在 wrapper（``stp_agent_priv.parse_usb_power_slots``）。这里按同一套
 # D1 数据约束整份判定（复核 #3919 第 1 轮）：wrapper 拒绝的映射，这里同样不上报，否则会
 # 把两个 serial 对到同一物理口、在页面上误判关机态；wrapper 接受的映射，这里也必须逐条
@@ -130,3 +133,11 @@ def read_usb_power_presence(
         serial: [f"{location}:{port}", _read_vid_pid(os.path.join(sysfs_root, f"{location}.{port}"))]
         for serial, location, port in entries
     }
+
+
+def read_usb_power_isolation(
+    marker_dir: Optional[str] = None,
+    install_dir: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """读取 VBUS 刷机断电隔离标记；无标记时返回空 dict（心跳可原样上报）。"""
+    return read_isolation_markers(marker_dir=marker_dir, install_dir=install_dir)

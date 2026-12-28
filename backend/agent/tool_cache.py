@@ -7,27 +7,31 @@
 
 纪律：
 
-- **失败即回退，绝不阻断扫描**（C3：env 回退保留一个版本窗口）——任何一步不满足
-  都返回 ``None`` 并打一条 ``tool_cache_*`` 日志，scan_runner 沿用原 env 路径。
-- **逃生阀默认关**：``STP_DEDUP_SCAN_PACKAGE_REF`` 未设 = 本模块整体 no-op，
-  现行为零变化。
+- **失败即 fail-closed**（#3075 收口，已撤 C3 env 回退窗口）——任何一步不满足
+  都返回 ``None`` 并打一条 ``tool_cache_*`` 日志，ScanRunner 保持未配置、
+  EvidenceUploader 按缺失可观测降级，不再回退 env 路径。
+- **引用键即唯一通道**：``STP_DEDUP_SCAN_PACKAGE_REF`` 未设 = 本模块整体 no-op，
+  ScanRunner 保持未配置。
 - 核验不过（sha 不符 / manifest 无条目 / 已退役 / 包体越界成员）一律拒绝落缓存；
   校验通过的目录写 ``.stp-verified`` 标记，命中即免重拷（幂等，只信 sha 不信 mtime）。
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
-import shutil
+import re
+import stat
 import sys
 import tarfile
 import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Mapping, Optional, Sequence
+from typing import BinaryIO, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +79,10 @@ def _entry_for(packages_root: Path, name: str, version: str) -> Optional[dict]:
     return None
 
 
-def _sha256_of(path: Path) -> str:
+def _sha256_of(archive: BinaryIO) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: archive.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
 
 
@@ -164,55 +167,84 @@ def _relative_member_error(value: object) -> Optional[str]:
     return None
 
 
-def ensure_package(
-    name: str, version: str, package_sha256: str, packages_root: Path, cache_root: Path
-) -> Optional[Path]:
-    """把 ``packages_root`` 中的包拉取并核验到 ``cache_root/{name}/{version}/``。
-
-    返回解出的目录；任何不满足（含 sha 不符）返回 None 且不留下半成品目录。
-    """
-    dest = cache_root / name / version
+def _verified_digest(dest: Path) -> Optional[str]:
+    """Missing/malformed markers are repairable. An I/O error is not proof of a stale tree."""
     marker = dest / _VERIFY_MARKER
-    if marker.exists():
-        try:
-            if marker.read_text(encoding="utf-8").strip() == package_sha256:
-                return dest
-            logger.warning("tool_cache_marker_stale %s@%s，重新拉取", name, version)
-        except OSError:
-            pass
-    tarball = packages_root / name / f"{version}.tar.gz"
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return None
+        raw = marker.read_bytes().strip()
+    except FileNotFoundError:
+        return None
+    return raw.decode("ascii") if re.fullmatch(rb"[0-9a-f]{64}", raw) else None
+
+
+def _publish_package(dest: Path, tarball: Path, package_sha256: str) -> Optional[Path]:
+    """Called only by the lock holder, after rechecking the target."""
+    name, version = dest.parent.name, dest.name
     if not tarball.is_file():
         logger.warning("tool_cache_tarball_missing %s", tarball)
         return None
-    actual = _sha256_of(tarball)
-    if actual != package_sha256:
-        logger.error(
-            "tool_cache_sha_mismatch %s@%s expected=%s actual=%s——拒绝使用，回退 env 路径",
-            name, version, package_sha256[:12], actual[:12],
-        )
-        return None
-    cache_root.mkdir(parents=True, exist_ok=True)
-    (cache_root / name).mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=f".{version}.tmp-", dir=cache_root / name))
-    try:
-        with tarfile.open(tarball, "r:gz") as tar:
-            bad = _archive_rejection(tar.getmembers())
-            if bad:
-                logger.error("tool_cache_unsafe_member %s@%s: %s——整包拒绝", name, version, bad)
+    with tempfile.TemporaryDirectory(prefix=f".{version}.tmp-", dir=dest.parent, ignore_cleanup_errors=True) as tmp:
+        stage = Path(tmp) / "ready"
+        with tarball.open("rb") as archive:
+            actual = _sha256_of(archive)
+            if actual != package_sha256:
+                logger.error("tool_cache_sha_mismatch %s@%s expected=%s actual=%s",
+                             name, version, package_sha256[:12], actual[:12])
                 return None
-            # 摘要只证内容身份、不证解包边界（#3169）：整包预检之外，能用 filter 就再加一道
-            tar.extractall(path=tmp, **_extract_kwargs())
-        (tmp / _VERIFY_MARKER).write_text(package_sha256 + "\n", encoding="utf-8")
+            # Hash and unpack the same open file even if the source path changes.
+            archive.seek(0)
+            with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+                bad = _archive_rejection(tar.getmembers())
+                if bad:
+                    logger.error("tool_cache_unsafe_member %s@%s: %s——整包拒绝", name, version, bad)
+                    return None
+                stage.mkdir(mode=0o700)
+                tar.extractall(path=stage, **_extract_kwargs())
+        # Only the publisher may create this file, never an archive member.
+        with (stage / _VERIFY_MARKER).open("x", encoding="ascii") as marker:
+            marker.write(package_sha256 + "\n")
         if dest.exists():
-            shutil.rmtree(dest)
-        os.replace(tmp, dest)
-        logger.info("tool_cache_verified %s@%s → %s", name, version, dest)
-        return dest
-    except (OSError, tarfile.TarError) as exc:
+            os.replace(dest, Path(tmp) / "stale")
+        os.replace(stage, dest)
+    logger.info("tool_cache_verified %s@%s → %s", name, version, dest)
+    return dest
+
+
+def ensure_package(
+    name: str, version: str, package_sha256: str, packages_root: Path, cache_root: Path
+) -> Optional[Path]:
+    """Return a verified local package or None. Published versions are immutable (ADR-0051)."""
+    if not package_sha256 or any(
+        not part or part.startswith(".") or "/" in part or "\x00" in part for part in (name, version)
+    ):
+        return None
+    dest = cache_root / name / version
+    try:
+        if dest.parent.is_symlink() or dest.is_symlink():
+            return None
+        if _verified_digest(dest) == package_sha256:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Linux flock is per open file description. Open separately on every miss
+        # so threads and processes contend alike. Never unlink the lock inode.
+        fd = os.open(dest.parent / f".{version}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            current = _verified_digest(dest)
+            if current is not None:
+                if current == package_sha256:
+                    return dest
+                # A reader may still be opening the previously returned script.
+                logger.error("tool_cache_digest_conflict %s@%s", name, version)
+                return None
+            return _publish_package(dest, packages_root / name / f"{version}.tar.gz", package_sha256)
+        finally:
+            os.close(fd)
+    except (OSError, tarfile.TarError, EOFError, zlib.error) as exc:
         logger.error("tool_cache_extract_failed %s@%s: %s", name, version, exc)
         return None
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _packages_root(env: Mapping[str, str]) -> Optional[Path]:
@@ -238,9 +270,9 @@ def _cache_root(env: Mapping[str, str]) -> Optional[Path]:
 
 
 def resolve_packaged_tool(ref_env_key: str, env: Optional[Mapping[str, str]] = None) -> Optional[PackageTool]:
-    """按 ``ref_env_key``（值为 ``"Name/version"``）解析包工具：拉取核验成功 → 包内路径，否则 None（回退 env）。
+    """按 ``ref_env_key``（值为 ``"Name/version"``）解析包工具：拉取核验成功 → 包内路径，否则 None。
 
-    每个族一个独立引用键（#3075 C6 同款逃生阀：键为空 = 整体 no-op）；
+    每个族一个独立引用键（#3075 C6 同款唯一通道：键为空 = 整体 no-op）；
     ADR-0051 Phase 4a 起 scan_runner 与 UnisocScanRunner 共用本泛化入口。
     """
     environ = env if env is not None else os.environ
@@ -255,21 +287,21 @@ def resolve_packaged_tool_ref(
 ) -> Optional[PackageTool]:
     """按 ``(name, version)`` 解析包工具：站点副本登记条目 → 整包 sha 核验拉取 → 入口字段包内校验。
 
-    失败一律 None——回退还是失败由调用方决定：env 引用键路径（展锐 / dedup）回退 env，
-    脚本包声明的工具依赖（ADR-0051 v1.7 D7，``script_packages.inject_required_tools``）fail-closed。
+    失败一律 None——调用方负责 fail-closed：env 引用键路径（展锐 / dedup）保持未配置，
+    脚本包声明的工具依赖（ADR-0051 v1.7 D7，``script_packages.inject_required_tools``）同样拒绝执行。
     """
     environ = env if env is not None else os.environ
     packages_root = _packages_root(environ)
     cache_root = _cache_root(environ)
     if not packages_root or not cache_root:
-        logger.warning("tool_cache_roots_undefined ref=%s——STP_PACKAGES_ROOT/AGENT_INSTALL_DIR 缺失，回退 env", version)
+        logger.warning("tool_cache_roots_undefined ref=%s——STP_PACKAGES_ROOT/AGENT_INSTALL_DIR 缺失，保持未配置", version)
         return None
     entry = _entry_for(packages_root, name, version)
     if not entry:
         return None
     sha = str(entry.get("package_sha256", ""))
     if not (len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower())):
-        logger.warning("tool_cache_bad_sha %s@%s=%r，回退 env", name, version, sha[:16])
+        logger.warning("tool_cache_bad_sha %s@%s=%r，拒绝使用", name, version, sha[:16])
         return None
     pkg_dir = ensure_package(name, version, sha, packages_root, cache_root)
     if not pkg_dir:
@@ -282,7 +314,7 @@ def resolve_packaged_tool_ref(
             continue  # ADR-0051 D4：``python: null`` = 包内无解释器，用 Agent 自身解释器
         err = _relative_member_error(value)
         if err:
-            logger.error("tool_cache_entry_path_invalid %s@%s %s=%r：%s——拒绝使用，回退 env",
+            logger.error("tool_cache_entry_path_invalid %s@%s %s=%r：%s——拒绝使用",
                          name, version, field, value, err)
             return None
     # 解释器只做字面 containment：venv 的 python 按约定是指向系统解释器的软链，解析后必在包外。

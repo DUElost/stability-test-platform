@@ -49,7 +49,9 @@ func (c DaemonConfig) withDefaults() DaemonConfig {
 		c.FetchMaxWait = 500 * time.Millisecond
 	}
 	if c.NakDelay <= 0 {
-		c.NakDelay = 5 * time.Second
+		// 10s per retry keeps the STP_JOBS redelivery window aligned with control-plane
+		// restart/outage recovery (120 deliveries ≈ 20 min) instead of the old 10×5s ≈ 50s.
+		c.NakDelay = 10 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -87,7 +89,10 @@ func ConsumeExportJobs(
 			AckPolicy:     jetstream.AckExplicitPolicy,
 			FilterSubject: cfg.Subject,
 			AckWait:       cfg.AckWait,
-			MaxDeliver:    10,
+			// Expanded from 10 (~50s): a control-plane restart longer than 50s used to
+			// exhaust deliveries and strand a PENDING/RUNNING row behind the partial unique
+			// index (#4608 P1 #2 / #4624 U5). 120 × default 10s NakDelay ≈ 20 min window.
+			MaxDeliver:    120,
 			MaxAckPending: 1,
 		})
 	}

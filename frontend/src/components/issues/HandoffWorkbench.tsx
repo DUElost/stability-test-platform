@@ -21,6 +21,9 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '@/utils/api';
+import { v2Keys } from '@/utils/api/queryKeys';
+import { v2Api } from '@/utils/api/v2Client';
+import { V2DeliveryWorkbench } from '@/components/delivery/V2DeliveryWorkbench';
 import type {
   HandoffArtifactKind,
   HandoffBundleOut,
@@ -692,6 +695,37 @@ export default function HandoffWorkbench({
     enabled: showHistory,
   });
 
+  // #4576 §3 U4：仅在选定具体根任务（或 URL 传入 initialRootPlanRunId / 展开根树）后
+  // 查询 V2 交付投影，按 execution_engine 在入口壳轻薄分流渲染独立 V2DeliveryWorkbench；
+  // 未选定根树、纯 v1 或接口错误时保持既有 V1 工作台（零 V1 行为变化）。
+  const selectedRootRunId = useMemo(() => {
+    if (expandedTree?.root_plan_run_id) return expandedTree.root_plan_run_id;
+    if (selectedRootValue !== 'all') {
+      const parsed = Number(selectedRootValue);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+    if (initialRootPlanRunId != null && initialRootPlanRunId > 0) {
+      return initialRootPlanRunId;
+    }
+    return null;
+  }, [expandedTree, selectedRootValue, initialRootPlanRunId]);
+
+  const deliveryProjectionQ = useQuery({
+    queryKey: v2Keys.deliveryProjection(selectedRootRunId ?? 0),
+    queryFn: () => v2Api.delivery.projection(selectedRootRunId as number),
+    enabled:
+      selectedRootRunId != null
+      && typeof v2Api.delivery?.projection === 'function',
+    retry: false,
+  });
+  const deliveryEngine = String(deliveryProjectionQ.data?.execution_engine ?? '')
+    .trim()
+    .toLowerCase();
+  const useV2DeliveryWorkbench =
+    selectedRootRunId != null
+    && deliveryProjectionQ.isSuccess
+    && (deliveryEngine === 'v2' || deliveryEngine === 'mixed');
+
   const buildPreflightScope = (): HandoffPreflightIn => {
     const cutoff = snapshotCutoff.trim() ? snapshotCutoff.trim() : null;
     const periodicExtra = allowPeriodicSnapshot ? { allow_periodic_snapshot: true } : {};
@@ -791,6 +825,14 @@ export default function HandoffWorkbench({
     setExportModalOpen(false);
     setActionError(null);
   };
+
+  if (useV2DeliveryWorkbench && selectedRootRunId != null) {
+    return (
+      <div className="space-y-4" data-testid="handoff-workbench">
+        <V2DeliveryWorkbench key={selectedRootRunId} runId={selectedRootRunId} />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4" data-testid="handoff-workbench">

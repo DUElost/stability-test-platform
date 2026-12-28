@@ -823,11 +823,34 @@ func intParam(params map[string]any, key string, fallback int) int {
 }
 
 func truncateText(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(s) <= maxLen {
 		return s
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return truncateUTF8Prefix(s, maxLen)
 	}
-	return s[:maxLen-3] + "..."
+	return truncateUTF8Prefix(s, maxLen-3) + "..."
+}
+
+// truncateUTF8Prefix returns the longest prefix of s no longer than maxBytes
+// that ends on a UTF-8 rune boundary, guaranteeing utf8.ValidString(result)
+// (mirrors exporter truncateUTF8Runes rune-boundary semantics).
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }

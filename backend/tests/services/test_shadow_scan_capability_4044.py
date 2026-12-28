@@ -294,8 +294,9 @@ async def test_verified_beat_payload_carries_fact_round_and_existing_fields(
     assert payload["device_serials"] == [sample_device.serial]
     assert set(payload) == {
         "plan_run_id", "is_final", "device_serials", "run_date_stamps",
-        "fact_round_id", "spill_inputs",
+        "fact_round_id", "spill_inputs", "platform",
     }
+    assert payload["platform"] == "mtk"
     assert send.await_args.kwargs["to"] == "sid-new"
     assert send.await_args.kwargs["namespace"] == "/agent"
     _row, unit = _unit(factory, run_id, sample_host.id)

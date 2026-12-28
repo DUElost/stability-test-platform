@@ -1,6 +1,6 @@
 # 执行协议契约（Execution Protocol）
 
-> **最后更新**：2026-11-30（ADR-0065 / B12：`FinishingGuard` 与刷机临界区协议）
+> **最后更新**：2026-12-22（#4578，Python Agent 巡检心跳恢复）
 > **关联**：主链路概览见 [`01-execution-pipeline.md`](./01-execution-pipeline.md)；实现见近期 migration `c8d9e0f1a2b3`、preflight `backend/scripts/migration/preflight_execution_protocol.py`；abort 时钟主体见 [`ADR-0043`](../adr/ADR-0043-abort-grace-subject-alignment.md)；收尾护盾与临界区见 [`ADR-0065`](../adr/ADR-0065-graceful-abort-critical-section-and-finishing-projection.md)。
 
 本文记录 **PlanRun / Job / Agent** 的硬契约：状态机边界、abort、claim 门禁、snapshot 派发与 schema 约束。产品叙述级流程仍以 `01` 为准。
@@ -29,6 +29,14 @@
   控制面必须经 §9.5 的统一入口决定释放或转换为欠账租约（ADR-0061 D3 第 5 条）。
 - **`terminal_payload_digest`**：同 payload 幂等；冲突 → 409 `TERMINAL_PAYLOAD_CONFLICT`。
 - **`trace_event_id`**：step_trace 幂等键（含 retry/cycle）；取代旧 `(job_id, step_id, event_type)` 唯一约束。
+
+### 巡检心跳收到 409 后的执行权
+
+当巡检心跳返回 `409 JOB_NOT_RUNNING` 时，Python Agent 必须暂停该 Job 的巡检。每个进程对同一 Job 最多从这条路径发起一次 `/agent/recovery/sync`，只提交当前 Job。启动、定期和重连同步仍负责批量恢复及终态补传。
+
+- **保留原线程**。控制面必须明确返回该 Job 的 `NOOP` 和原因 `same_instance_worker_already_owned`。Agent 必须核对设备 ID、序列号和租约令牌。同步前、补交心跳前和补交回执返回后，Agent 必须核对原线程仍持有 Job、设备及同一令牌，且没有中止请求或本地终态。批量同步成功、其他 Job 的裁决、终态发件箱的 `NOOP` 和 `recovery_resume_unknown` 均不足以续跑。
+- **补交计数**。控制面在更新计数前或事务回滚后返回 `JOB_NOT_RUNNING`。只有上述裁决允许时，Agent 才可以原样补交一次被拒的心跳。控制面仍按 `RUNNING` 与有效租约校验。收到同一 Job、同一巡检轮次的成功回执后，原线程沿用已有的超时起点、失败计数和手动指令状态。Agent 不得重放设备动作、创建第二个执行线程或对结果不明的补交再次发送增量。
+- **停止和归还**。当前持有者收到普通中止时，必须按 §3 和 §9 收尾。强制中止仍阻断新的收尾动作。失租、换主、终态、恢复被拒、裁决或补交结果不明时，旧线程必须停止，不得执行新的设备操作、删除继任者的检查点或提交终态。旧线程退出时只可以清理仍归自身的占位。缺失的终态事实保留给既有恢复流程核对。
 
 ### 设备并发约束（DB）
 

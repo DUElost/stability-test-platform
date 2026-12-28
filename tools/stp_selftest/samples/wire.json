@@ -1,0 +1,14 @@
+[
+  {
+    "request_ascii": "000chost:version",
+    "response_hex": "4f4b41593030303430303239"
+  },
+  {
+    "request_ascii": "0019host:transport:STP-H01-010016shell,v2,raw:echo test",
+    "response_hex": "4f4b41594f4b41590105000000746573740a030100000000"
+  },
+  {
+    "request_ascii": "0019host:transport:STP-H01-010031shell,v2,TERM=dumb:echo out; echo err >&2; exit 7",
+    "response_hex": "4f4b41594f4b415901040000006f75740a02040000006572720a030100000007"
+  }
+]

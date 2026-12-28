@@ -118,7 +118,11 @@ def resolve_or_register_host_id(api_url: str, host_info: Dict[str, Any]) -> str:
 def bootstrap_process_identity(api_url: str) -> AgentProcessIdentity:
     """Collect host info, identity digests, and a resolved ``host_id``."""
     # 获取本机信息（需要在验证 HOST_ID 之前）
-    host_info = get_host_info()
+    try:
+        host_info = get_host_info()
+    except ValueError as exc:
+        logger.error("invalid_host_report_ip: %s", exc)
+        raise SystemExit(2) from exc
 
     # ADR-0019 Phase 3a: generate agent identity
     agent_instance_id = generate_agent_instance_id()

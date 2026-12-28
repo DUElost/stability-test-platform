@@ -16,7 +16,11 @@ import xlrd
 
 from backend.services.dedup.scan_result_gt_merge import resolve_unisoc_merge_tool
 
-_DETAIL_DEVICE_ID_RE = re.compile(r"Device_id\s*:\s*([^\s,;\r\n]+)")
+#: Detail 列 ``Device_id: <serial>`` 提取的单一共享契约常量（#4602-2）：
+#: 不要求行首锚定（允许 ``Prefix; Device_id: SN``），并排除空白、`,`、`;`
+#: 与换行，避免吞入末尾标点。
+DETAIL_DEVICE_ID_RE = re.compile(r"Device_id\s*:\s*([^\s,;\r\n]+)")
+_DETAIL_DEVICE_ID_RE = DETAIL_DEVICE_ID_RE
 
 
 def _version_summary(meta: object) -> dict:
@@ -134,11 +138,16 @@ def build_request(existing: list[dict], groups: list[dict]) -> dict:
     issues = []
     for issue in sorted(existing, key=lambda x: x['id']):
         raw = json.loads(issue['signature_raw'])
-        issues.append({'issue_id': str(issue['id']), **{k: raw[k] for k in ('exp_class', 'package', 'caused_by')}})
+        issues.append({
+            'issue_id': str(issue['id']),
+            **{k: raw[k] for k in ('exp_class', 'package', 'caused_by')},
+            'exp_type': str(raw.get('exp_type') or ''),
+        })
     return {'schema': 'stp.issue_match_request', 'schema_version': '1.0',
             'existing': issues, 'rows': [
                 {'ref': g['ref'], 'path': g['path'],
-                 **{k: g['signature'][k] for k in ('exp_class', 'package', 'caused_by')}}
+                 **{k: g['signature'][k] for k in ('exp_class', 'package', 'caused_by')},
+                 'exp_type': str(g['signature'].get('exp_type') or '')}
                 for g in sorted(groups, key=lambda x: (x['host_id'], x['filename'], x['org_row']))]}
 
 

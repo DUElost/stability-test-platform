@@ -389,3 +389,287 @@ def test_shared_lib_copies_are_byte_identical():
     base = (SCRIPTS_ROOT / "powercycle_adb_setup" / "_lib.py").read_bytes()
     for fam in ("powercycle_adb_patrol", "powercycle_adb_finish"):
         assert (SCRIPTS_ROOT / fam / "_lib.py").read_bytes() == base
+
+
+@pytest.fixture()
+def abort_cycle(isolated_env, monkeypatch):
+    """Drive the real patrol and its state file. No host/device writes outside tmp_path."""
+    import tempfile
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_env / "tmp"))
+    patrol, lib = _load_script_module("powercycle_adb_patrol")
+    finish, _ = _load_script_module("powercycle_adb_finish")
+    clock = _FakeClock()
+    ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(4)]
+    device = SimpleNamespace(boot=ids[0], ready=True, online=True, rc=0, sent=0, reads=0)
+
+    def reboot():
+        device.sent += 1
+        return device.rc, "", ""
+
+    def read(timeout):
+        device.reads += 1
+        return device.boot
+
+    monkeypatch.setattr(patrol, "system_ready", lambda: (True, "ready"))
+    monkeypatch.setattr(patrol, "read_boot_id", lambda timeout=15: device.boot)
+    monkeypatch.setattr(patrol, "trigger_adb_reboot", reboot)
+    monkeypatch.setattr(
+        finish,
+        "time",
+        SimpleNamespace(monotonic=clock.time, strftime=time.strftime, localtime=time.localtime),
+    )
+    monkeypatch.setattr(finish, "device_online", lambda timeout: device.online)
+    monkeypatch.setattr(finish, "boot_completed", lambda timeout: device.ready)
+    monkeypatch.setattr(finish, "read_boot_id", read)
+    monkeypatch.setattr(finish, "unlock_to_home", lambda: pytest.fail("abort must be read-only"))
+    monkeypatch.setenv("STP_POWER_CYCLE_ABORT_FD", "45")
+    monkeypatch.setattr(finish, "_authorized", lambda fd, **kwargs: fd == "45")
+
+    def tick(**params):
+        return patrol._run(
+            dict(unlock_to_home=False, inline_wait_max_seconds=0, wait_seconds=5, **params),
+            now_fn=clock.time,
+            sleep_fn=clock.sleep,
+        )
+
+    def close(wait=6, sleep=clock.sleep):
+        return finish._run({"wait_device_online_seconds": wait}, now_fn=clock.time, sleep_fn=sleep)
+
+    tick(test_times=2)
+    clock.advance(1)
+    device.boot = ids[1]
+    return SimpleNamespace(
+        patrol=patrol,
+        finish=finish,
+        lib=lib,
+        clock=clock,
+        ids=ids,
+        device=device,
+        tick=tick,
+        close=close,
+    )
+
+
+def test_abort_ready_and_replay_are_idempotent(abort_cycle):
+    c = abort_cycle
+    first = c.close()
+    state = c.lib.load_state()
+    assert state["abort_readback"] == "confirmed"
+    assert state["last_boot_id"] == c.ids[1]
+    assert state["entries"][0]["confirmed_by"] == "abort_readback"
+    assert first["metrics"]["cycles_done"] == 1
+    assert first["metrics"]["final_status"] == "INCOMPLETE"
+    assert json.loads(Path(first["detail_uri"]).read_bytes())["entries"] == state["entries"]
+    c.clock.advance(42)
+    c.device.boot = c.ids[2]
+    assert c.close() == first
+    assert c.device.reads == 2 and c.device.sent == 1
+    assert c.lib.load_state() == state
+
+
+def test_abort_second_ready_after_ack_keeps_first_and_never_promotes_to_pass(abort_cycle):
+    c = abort_cycle
+    c.tick()
+    prior = c.lib.load_state()["entries"]
+    c.clock.advance(6)
+    c.tick()
+    c.device.ready = False
+
+    def settle(seconds):
+        c.clock.sleep(seconds)
+        c.device.ready = True
+        c.device.boot = c.ids[2]
+
+    result = c.close(sleep=settle)
+    assert c.device.sent == 2 and c.clock.slept == [3]
+    assert result["metrics"]["cycles_done"] == 2
+    assert result["metrics"]["final_status"] == "INCOMPLETE"
+    state = c.lib.load_state()
+    assert state["entries"][:1] == prior
+    assert [e["boot_id"] for e in state["entries"]] == c.ids[1:3]
+    assert state["entries"] == json.loads(Path(result["detail_uri"]).read_bytes())["entries"]
+
+
+def test_abort_wait_interval_ignores_uncommanded_new_boot(abort_cycle):
+    c = abort_cycle
+    c.tick()
+    before = c.lib.load_state()
+    assert before["phase"] == "WAIT_INTERVAL"
+    c.device.boot = c.ids[2]
+    result = c.close()["metrics"]
+    assert result["cycles_done"] == 1 and result["abort_readback"] == "already_confirmed"
+    assert c.device.sent == 1 and c.lib.load_state() == before
+
+
+@pytest.mark.parametrize(
+    "fault, reason",
+    [
+        ("same", "same_boot_id"),
+        ("reconnect", "same_boot_id"),
+        ("offline", "not_ready"),
+        ("booting", "not_ready"),
+        ("empty", "unreadable_boot_id"),
+        ("changed_during_probe", "unreadable_boot_id"),
+        ("disabled", "not_ready"),
+    ],
+)
+def test_abort_readback_is_bounded_without_stable_new_boot(abort_cycle, fault, reason, monkeypatch):
+    c = abort_cycle
+    before = c.lib.load_state()
+    if fault in ("same", "reconnect"):
+        c.device.boot = c.ids[0]
+    if fault in ("offline", "reconnect"):
+        c.device.online = False
+    if fault == "booting":
+        c.device.ready = False
+    if fault == "empty":
+        c.device.boot = ""
+    if fault == "changed_during_probe":
+        pair = iter(c.ids[1:3] * 2)
+        monkeypatch.setattr(c.finish, "read_boot_id", lambda timeout: next(pair))
+
+    def wait(seconds):
+        c.clock.sleep(seconds)
+        if fault == "reconnect":
+            c.device.online = True
+
+    result = c.close(wait=0 if fault == "disabled" else 6, sleep=wait)["metrics"]
+    assert result["abort_readback"] == reason
+    assert result["cycles_done"] == 0 and result["final_status"] == "INCOMPLETE"
+    assert c.lib.load_state() == before and c.device.sent == 1
+    assert c.clock.slept == ([] if fault == "disabled" else [3, 3])
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("job_id", "another"),
+        ("serial", "other"),
+        ("cycle", 2),
+        ("retry", 1),
+        ("old_boot_id", ""),
+        ("old_boot_id", "other"),
+        ("status", "prepared"),
+        ("status", "unknown"),
+        ("sent_at", 1),
+        ("legacy", None),
+        ("bad_counter", None),
+        ("bad_rc", None),
+    ],
+)
+def test_abort_incomplete_or_misattributed_dispatch_skips_device(abort_cycle, field, value):
+    c = abort_cycle
+    state = c.lib.load_state()
+    if field == "legacy":
+        state.pop("dispatch")
+    elif field == "bad_counter":
+        state["current_cycle"] += 1
+    elif field == "bad_rc":
+        state["last_reboot_rc"] = 1
+    else:
+        state["dispatch"][field] = value
+    c.lib.save_state(state)
+    metrics = c.close()["metrics"]
+    assert metrics["cycles_done"] == 0 and metrics["abort_readback"].startswith("unverified_")
+    assert c.lib.load_state() == state and c.device.reads == 0 and c.device.sent == 1
+
+
+@pytest.mark.parametrize("key", ["serial", "job_id", "driver"])
+def test_abort_never_adopts_another_state(abort_cycle, key, monkeypatch):
+    c = abort_cycle
+    before = c.lib.load_state()
+    before[key] = "other"
+    c.lib.save_state(before)
+    monkeypatch.setattr(c.finish, "device_online", lambda **kw: pytest.fail("foreign device"))
+    with pytest.raises(RuntimeError):
+        c.close()
+    assert c.lib.load_state() == before
+
+
+def test_abort_rejects_reuse_of_earlier_boot_id(abort_cycle):
+    c = abort_cycle
+    c.tick()
+    c.clock.advance(6)
+    c.tick()
+    c.device.boot = c.ids[0]
+    result = c.close()["metrics"]
+    assert result["abort_readback"] == "reused_boot_id" and result["cycles_done"] == 1
+
+
+@pytest.mark.parametrize("failure", ["raise", "nonzero", "retry"])
+def test_uncertain_dispatch_does_not_inherit_prior_receipt(abort_cycle, failure, monkeypatch):
+    c = abort_cycle
+    c.device.boot = c.ids[0]
+    c.clock.advance(40)
+    if failure == "raise":
+
+        def interrupt():
+            raise InterruptedError
+
+        monkeypatch.setattr(c.patrol, "trigger_adb_reboot", interrupt)
+        with pytest.raises(InterruptedError):
+            c.tick()
+        assert c.lib.load_state()["dispatch"]["status"] == "prepared"
+    else:
+        c.device.rc = 1 if failure == "nonzero" else 0
+        c.tick()
+        assert c.lib.load_state()["dispatch"]["retry"] == 1
+    c.device.boot = c.ids[1]
+    count = int(failure == "retry")
+    assert c.close()["metrics"]["cycles_done"] == count
+    assert c.close()["metrics"]["cycles_done"] == count
+    assert c.device.sent == (1 if failure == "raise" else 2)
+
+
+@pytest.mark.parametrize("point", ["state", "detail"])
+def test_interrupted_replace_keeps_prior_entry_and_recovers_exactly_once(
+    abort_cycle, point, monkeypatch
+):
+    c = abort_cycle
+    c.tick()
+    prefix = c.lib.load_state()["entries"]
+    c.clock.advance(6)
+    c.tick()
+    c.device.boot = c.ids[2]
+    replace = c.finish.os.replace
+
+    def fail(src, dst):
+        if (dst == c.lib.state_file_path()) == (point == "state"):
+            raise OSError("interrupted")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c.finish.os, "replace", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            c.close()
+    saved = c.lib.load_state()
+    assert saved["entries"][:1] == prefix
+    assert saved["cycles_done"] == (1 if point == "state" else 2)
+    c.clock.advance(5)
+    recovered = c.close()
+    assert recovered["metrics"]["cycles_done"] == 2 and c.device.sent == 2
+    detail = Path(recovered["detail_uri"])
+    assert list(detail.parent.iterdir()) == [detail]
+    assert json.loads(detail.read_bytes())["entries"] == c.lib.load_state()["entries"]
+    assert c.close() == recovered
+
+
+@pytest.mark.parametrize("fail_at", range(1, 7))
+def test_loss_during_probe_or_before_commit_prevents_count(abort_cycle, fail_at, monkeypatch):
+    c = abort_cycle
+    calls = []
+
+    def check(fd, *, renew=False):
+        calls.append(renew)
+        return len(calls) < fail_at
+
+    before = c.lib.load_state()
+    monkeypatch.setattr(c.finish, "_authorized", check)
+    metrics = c.close()["metrics"]
+    assert len(calls) == fail_at and calls[0] and (fail_at != 6 or calls[-1])
+    assert c.device.reads == int(fail_at > 3) + int(fail_at > 5)
+    assert metrics["abort_readback"] == "unverified_authority"
+    assert c.lib.load_state() == before and c.device.sent == 1

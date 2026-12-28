@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { DashboardStatCard } from '@/components/dashboard/DashboardStatCard';
+import { V2SystemHealthCard } from '@/components/system/V2SystemHealthCard';
 import { PageContainer, PageHeader } from '@/components/layout';
 import { ProjectKeyBadge } from '@/components/project/ProjectFilterSelect';
 import { Badge } from '@/components/ui/badge';
@@ -183,6 +184,9 @@ export default function Dashboard() {
           </div>
         }
       />
+
+      {/* #4576 §3 U3：仅 v2_enabled=true 时展示服务端脱敏后的 V2 控制平面紧凑健康条 */}
+      <V2SystemHealthCard mode="compact-strip" />
 
       {/* 异常置顶条：仅存在异常信号或加载故障时显示，常态零噪音 */}
       {showAnomalySection && (
