@@ -36,8 +36,7 @@ from backend.agent import stp_agent_priv
 from backend.core.settings.network_supply import reset_network_supply_settings_cache
 from backend.models.host import Host, HostCapabilityPolicy
 from backend.services import host_capabilities as hc
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from tools.dev.source_anchor import SourceGuard
 
 
 @pytest.fixture()
@@ -649,11 +648,15 @@ def test_rollback_outcome_writes_previous_digest_not_snapshot_digest(
 
 def test_converge_playbook_removes_unregistered_agent_priv_wrapper_copy_var():
     """#4606-5 附 P3: converge_host_capabilities.yml 不得引用从未注册的 agent_priv_wrapper_copy。"""
-    pb_path = REPO_ROOT / "tools/ansible/playbooks/converge_host_capabilities.yml"
-    raw = pb_path.read_text(encoding="utf-8")
-    assert "agent_priv_wrapper_copy" not in raw
+    guard = SourceGuard.of_repo_path(
+        "tools/ansible/playbooks/converge_host_capabilities.yml"
+    ).anchored("Restart agent service only when capability configuration changed")
+    guard.assert_absent(
+        "agent_priv_wrapper_copy",
+        why="#4606-5 附 P3: agent_priv_wrapper_copy 从未在 playbook 或 priv_wrapper.yml 中注册",
+    )
 
-    plays = yaml.safe_load(raw)
+    plays = yaml.safe_load(guard.text)
     tasks = plays[0]["tasks"]
     registered = {t["register"] for t in tasks if isinstance(t, dict) and t.get("register")}
 
