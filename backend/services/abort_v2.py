@@ -2,7 +2,7 @@
 
 核心纪律：
 1. 零同步 DB 依赖（仅 AsyncSession），不 import FastAPI/Starlette（C1/C2）；
-2. 单异步事务严格按 ``PlanRun → JobInstance → V2JobStreamState → DeviceLease`` 锁序；
+2. 单异步事务严格按 ``PlanRun → JobInstance → V2JobStreamState → Device → DeviceLease`` 锁序；
 3. 持有 DB 行锁期间绝不执行 NATS 网络 I/O（提交后再发布 AbortCommand）；
 4. V2 ``PENDING`` 双子态分流：
    - 仍在 ``run_context["v2_dispatch_outbox"]`` 的未发布子集：原子 pop outbox、置
@@ -37,6 +37,7 @@ from backend.core.nats_bus import (
 )
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.models.device_lease import DeviceLease
+from backend.models.host import Device
 from backend.models.enums import JobStatus, LeaseStatus, LeaseType, PlanRunStatus
 from backend.models.job import JobInstance
 from backend.models.log_funnel_v2 import V2JobStreamState
@@ -44,7 +45,7 @@ from backend.models.plan_run import PlanRun
 from backend.services.admission_v2 import classify_plan_run_engine
 from backend.services.audit_writer import record_audit_async
 from backend.services.job_terminalization import on_job_terminal
-from backend.services.telemetry_kv import encode_kv_segment
+from backend.services.telemetry_kv import _derive_device_business_status, encode_kv_segment
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,32 @@ def _stream_state_snapshot(state: Optional[V2JobStreamState]) -> tuple[int, int,
         int(state.execution_epoch or 0),
         int(state.lease_fencing_token or 0),
         state.terminal_status,
+    )
+
+
+async def _reset_device_status_if_no_active_lease(
+    db: AsyncSession,
+    device: Optional[Device],
+) -> None:
+    """Set A 释租后：无残留 ACTIVE 租约时按心跳三态复位 BUSY 设备。"""
+    if device is None or device.status != "BUSY":
+        return
+    residual_active = (
+        await db.execute(
+            select(DeviceLease.id)
+            .where(
+                DeviceLease.device_id == device.id,
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            )
+            .limit(1)
+        )
+    ).first()
+    if residual_active is not None:
+        return
+    device.status = _derive_device_business_status(
+        adb_state=device.adb_state or "",
+        adb_connected=bool(device.adb_connected),
+        has_active_lease=False,
     )
 
 
@@ -314,6 +341,23 @@ async def abort_plan_run_v2(
             for row in locked_states:
                 states_by_job[int(row.job_id)] = row
 
+        # I5 共偏序：在 DeviceLease 之前按 Device.id ASC 预锁本批目标设备。
+        device_ids = sorted(
+            {int(job.device_id) for job in jobs if job.device_id is not None}
+        )
+        devices_by_id: dict[int, Device] = {}
+        if device_ids:
+            device_rows = (
+                await db.execute(
+                    select(Device)
+                    .where(Device.id.in_(device_ids))
+                    .order_by(Device.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars().all()
+            devices_by_id = {int(dev.id): dev for dev in device_rows}
+
         leases_by_job: dict[int, DeviceLease] = {}
         if job_ids:
             lease_rows = (
@@ -340,6 +384,7 @@ async def abort_plan_run_v2(
             run_ctx["dispatch_state"] = dispatch_state
 
         jobs_to_terminalize: list[JobInstance] = []
+        released_device_ids: list[int] = []
         for job in unpublished_jobs:
             jid = int(job.id)
             job.status = JobStatus.ABORTED.value
@@ -357,6 +402,7 @@ async def abort_plan_run_v2(
             ):
                 lease.status = LeaseStatus.RELEASED.value
                 lease.released_at = now_dt
+                released_device_ids.append(int(job.device_id))
 
             state = states_by_job.get(jid)
             if state is None:
@@ -491,6 +537,11 @@ async def abort_plan_run_v2(
         flag_modified(pr, "run_context")
 
         await db.flush()
+        for dev_id in sorted(set(released_device_ids)):
+            device = devices_by_id.get(dev_id)
+            if device is None:
+                device = await db.get(Device, dev_id)
+            await _reset_device_status_if_no_active_lease(db, device)
         await record_audit_async(
             db,
             action="v2_abort_plan_run",
