@@ -206,9 +206,265 @@ def _family_onboarded(family: str) -> bool:
     return family in ONBOARDED
 
 
+_V2_FLASH_STAGE_ENUM = 1
+_V2_POST_5A_STAGE_ENUM = 7
+_V2_FLASH_STAGE_NAMES = frozenset({"WORKFLOW_STAGE_FLASH", "FLASH"})
+_V2_POST_5A_STAGE_NAMES = frozenset({"WORKFLOW_STAGE_POST_5A_DISARM", "POST_5A_DISARM"})
+
+
+def _is_v2_pipeline_def(pipeline_def: Any) -> bool:
+    if not isinstance(pipeline_def, Mapping):
+        return False
+    version = pipeline_def.get("workflow_version")
+    return not isinstance(version, bool) and version == 2
+
+
+def _v2_enabled_steps(pipeline_def: Any) -> list[Mapping[str, Any]]:
+    if not _is_v2_pipeline_def(pipeline_def):
+        return []
+    raw_steps = pipeline_def.get("v2_steps")
+    if not isinstance(raw_steps, list):
+        return []
+    return [
+        step
+        for step in raw_steps
+        if isinstance(step, Mapping) and step.get("enabled") is not False
+    ]
+
+
+def _v2_stage_matches(step: Mapping[str, Any], enum_value: int, names: frozenset[str]) -> bool:
+    raw = step.get("stage")
+    if raw is None:
+        raw = step.get("v2_stage")
+    if raw is None:
+        raw = step.get("workflow_stage")
+    if isinstance(raw, bool):
+        return False
+    if isinstance(raw, int):
+        return raw == enum_value
+    if isinstance(raw, str):
+        return raw.strip().upper() in names
+    return False
+
+
+def _v2_normalize_kind(raw: Any) -> str:
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, int):
+        if raw == 1:
+            return "builtin"
+        if raw == 2:
+            return "script"
+        return ""
+    if isinstance(raw, str):
+        token = raw.strip().upper()
+        if token in ("ACTION_KIND_BUILTIN", "BUILTIN"):
+            return "builtin"
+        if token in ("ACTION_KIND_SCRIPT", "SCRIPT"):
+            return "script"
+    return ""
+
+
+def _v2_parse_action_string(raw: Any) -> tuple[str, str, str]:
+    if not isinstance(raw, str):
+        return "", "", ""
+    text = raw.strip()
+    if not text:
+        return "", "", ""
+    kind = ""
+    prefix, sep, rest = text.partition(":")
+    if sep:
+        prefix_norm = prefix.strip().lower()
+        if prefix_norm in ("builtin", "script"):
+            kind = prefix_norm
+            text = rest.strip()
+    name = text
+    version = ""
+    if "@" in text:
+        base, _, at_version = text.partition("@")
+        name = base.strip()
+        version = at_version.strip()
+    return kind, name.strip(), version
+
+
+def _v2_step_action_parts(step: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Normalize one canonical v2_steps element to ``(kind, bare_name, version)``."""
+    action_kind, action_name, action_at_version = _v2_parse_action_string(step.get("action"))
+    pair_kind = _v2_normalize_kind(step.get("action_kind"))
+    pair_name = ""
+    pair_version = ""
+    raw_name = step.get("action_name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        parsed_kind, parsed_name, parsed_ver = _v2_parse_action_string(raw_name)
+        pair_name = parsed_name
+        if parsed_kind and not pair_kind:
+            pair_kind = parsed_kind
+        pair_version = parsed_ver
+    kind = pair_kind or action_kind
+    name = pair_name or action_name
+    if name and not kind:
+        kind = "script"
+    version = ""
+    raw_version = step.get("action_version")
+    if isinstance(raw_version, str) and raw_version.strip():
+        version = raw_version.strip()
+    elif action_at_version:
+        version = action_at_version
+    elif pair_version:
+        version = pair_version
+    else:
+        version = step_version_of(step)
+    return kind, name.strip(), version
+
+
+def _v2_step_params(step: Mapping[str, Any]) -> Mapping[str, Any]:
+    params = step.get("params")
+    if isinstance(params, Mapping):
+        return params
+    raw_json = step.get("params_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(parsed, Mapping):
+            return parsed
+    return {}
+
+
+def _v2_post_5a_steps(pipeline_def: Any) -> list[Mapping[str, Any]]:
+    out: list[Mapping[str, Any]] = []
+    for step in _v2_enabled_steps(pipeline_def):
+        if not _v2_stage_matches(step, _V2_POST_5A_STAGE_ENUM, _V2_POST_5A_STAGE_NAMES):
+            continue
+        kind, name, version = _v2_step_action_parts(step)
+        normalized = dict(step)
+        if name:
+            normalized["action"] = f"{kind}:{name}" if kind else name
+        if version:
+            normalized["version"] = version
+        out.append(normalized)
+    return out
+
+
+def _v2_family_has_split_disarm_script(family: str) -> bool:
+    spec = FAMILY_STEPS.get(family)
+    if not spec:
+        return False
+    disarm = tuple(spec.get("disarm") or ())
+    onboarded_steps = tuple(spec.get("disarm_onboarded") or ())
+    return bool(onboarded_steps) and onboarded_steps != disarm
+
+
+def _v2_action_is_recognized_disarm(
+    family: str,
+    kind: str,
+    name: str,
+    params: Mapping[str, Any],
+) -> bool:
+    if not family or not name:
+        return False
+    kind_norm = (kind or "").strip().lower()
+    if kind_norm == "builtin":
+        if name.strip().lower() != "stop_process":
+            return False
+        raw_explicit = params.get("obligation_family") if isinstance(params, Mapping) else None
+        explicit = raw_explicit.strip() if isinstance(raw_explicit, str) else ""
+        return not explicit or explicit == family
+    if kind_norm not in ("", "script"):
+        return False
+    if family == FLASH_INTEGRITY_FAMILY:
+        return False
+    spec = FAMILY_STEPS.get(family)
+    if not spec:
+        return False
+    script = name.strip().lower()
+    disarm_names = {str(n).lower() for n in (spec.get("disarm") or ())}
+    onboarded_names = {str(n).lower() for n in (spec.get("disarm_onboarded") or ())}
+    if script not in disarm_names and script not in onboarded_names:
+        return False
+    if _v2_family_has_split_disarm_script(family):
+        # Split families (power-cycle / gpu / aging-ddr) only recognize the split
+        # *_disarm step; legacy unsplit *_finish and collect-only scripts return
+        # False so a misconfigured V2 plan does not create false debt.
+        return script in onboarded_names and script not in disarm_names
+    # Non-split families share one registered teardown script (monkey_teardown,
+    # teardown_network, sleep_finish, mtbf_finish) — that script is the disarm.
+    return True
+
+
+def _v2_step_is_recognized_disarm(family: str, step: Mapping[str, Any]) -> bool:
+    kind, name, _version = _v2_step_action_parts(step)
+    return _v2_action_is_recognized_disarm(family, kind, name, _v2_step_params(step))
+
+
+def _v2_step_identity_matches(
+    step: Mapping[str, Any], reported_name: str, step_id: str
+) -> bool:
+    sid = str(step.get("step_id") or "").strip()
+    if step_id and sid == step_id:
+        return True
+    if reported_name:
+        reported_kind, reported, _ = _v2_parse_action_string(reported_name)
+        step_kind, step_name, _ = _v2_step_action_parts(step)
+        if step_name and reported and step_name.lower() == reported.lower():
+            return not reported_kind or not step_kind or step_kind == reported_kind
+    return False
+
+
+def _v2_job_step_onboarded_for_family(
+    pipeline_def: Any,
+    family: str,
+    entry: Mapping[str, Any] | None,
+) -> bool:
+    steps = _v2_enabled_steps(pipeline_def)
+    if not steps:
+        return False
+    if family == FLASH_INTEGRITY_FAMILY:
+        return any(
+            _v2_stage_matches(step, _V2_FLASH_STAGE_ENUM, _V2_FLASH_STAGE_NAMES)
+            for step in steps
+        )
+    steps_5a = [
+        step
+        for step in steps
+        if _v2_stage_matches(step, _V2_POST_5A_STAGE_ENUM, _V2_POST_5A_STAGE_NAMES)
+    ]
+    if not steps_5a:
+        return False
+    entry_map: Mapping[str, Any] = entry if isinstance(entry, Mapping) else {}
+    raw_reported = entry_map.get("disarm_action_name")
+    reported_name = raw_reported.strip() if isinstance(raw_reported, str) else ""
+    step_id = str(entry_map.get("step_id") or "").strip()
+
+    if reported_name or step_id:
+        matched = [
+            step
+            for step in steps_5a
+            if _v2_step_identity_matches(step, reported_name, step_id)
+        ]
+        if matched:
+            return any(_v2_step_is_recognized_disarm(family, step) for step in matched)
+        if reported_name:
+            kind, name, _parsed_version = _v2_parse_action_string(reported_name)
+            params: Mapping[str, Any] = {}
+            for step in steps:
+                step_kind, step_name, _ = _v2_step_action_parts(step)
+                if step_name and name and step_name.lower() == name.lower():
+                    if not kind:
+                        kind = step_kind
+                    params = _v2_step_params(step)
+                    break
+            return _v2_action_is_recognized_disarm(family, kind, name, params)
+        return False
+    return any(_v2_step_is_recognized_disarm(family, step) for step in steps_5a)
+
+
 def _teardown_steps_from_pipeline(pipeline_def: Any) -> list[Mapping[str, Any]]:
     if not isinstance(pipeline_def, Mapping):
         return []
+    if _is_v2_pipeline_def(pipeline_def):
+        return _v2_post_5a_steps(pipeline_def)
     lifecycle = pipeline_def.get("lifecycle")
     stages = lifecycle if isinstance(lifecycle, Mapping) else pipeline_def
     steps = stages.get("teardown") if isinstance(stages, Mapping) else None
@@ -229,9 +485,14 @@ def _job_step_onboarded_for_family(
     ADR-0061 D2.9 & D8.4 (#3837 / #4406 U2): legacy unsplit ``*_finish@1.0.x``
     steps do not count as split disarm even when ``family in ONBOARDED``.
     """
-    if not _family_onboarded(family) or job is None:
+    if job is None:
         return False
-    steps = _teardown_steps_from_pipeline(getattr(job, "pipeline_def", None))
+    pipeline_def = getattr(job, "pipeline_def", None)
+    if _is_v2_pipeline_def(pipeline_def):
+        return _v2_job_step_onboarded_for_family(pipeline_def, family, entry)
+    if not _family_onboarded(family):
+        return False
+    steps = _teardown_steps_from_pipeline(pipeline_def)
     step_id = str((entry or {}).get("step_id") or "").strip() if isinstance(entry, Mapping) else ""
     if step_id:
         matched = next(
@@ -289,7 +550,11 @@ def _normalize_disarm_results(raw: Any) -> dict[str, dict[str, Any]]:
         return {}
     out: dict[str, dict[str, Any]] = {}
     for family, entry in raw.items():
-        if family not in FAMILY_STEPS:
+        # Accept every registered obligation family (not only FAMILY_STEPS):
+        # flash_integrity is registered in OBLIGATION_FAMILIES but excluded from
+        # FAMILY_STEPS by contract R6, and V2 reports its Stage 1 failure through
+        # the same disarm_results payload.
+        if family not in OBLIGATION_FAMILIES:
             continue
         if isinstance(entry, Mapping):
             result = entry.get("result")
@@ -304,6 +569,13 @@ def _pipeline_step_id_to_script(pipeline_def: Any) -> dict[str, str]:
     """Map step_id → script leaf name from a job pipeline_def."""
     mapping: dict[str, str] = {}
     if not isinstance(pipeline_def, Mapping):
+        return mapping
+    if _is_v2_pipeline_def(pipeline_def):
+        for step in _v2_enabled_steps(pipeline_def):
+            sid = str(step.get("step_id") or "")
+            kind, name, _version = _v2_step_action_parts(step)
+            if sid and name and kind in ("", "script"):
+                mapping[sid] = name
         return mapping
     lifecycle = pipeline_def.get("lifecycle")
     stages: Mapping[str, Any]
@@ -1814,6 +2086,12 @@ def init_device_return_sync(
     current = dict(device.return_state or {})
     changed = False
     for family in FAMILY_STEPS:
+        family_spec = OBLIGATION_FAMILIES.get(family) or {}
+        if family_spec.get("aggregate_mode") == AGGREGATE_MODE_EVENT_SCOPED:
+            # Event-scoped families (aging-ddr / flash_integrity) only enter
+            # return_state through event evidence; stock init must never write
+            # unverified entries that would degrade existing V1 standing-6 devices.
+            continue
         if family in current and isinstance(current[family], Mapping):
             summary["families"][family] = dict(current[family])
             continue
