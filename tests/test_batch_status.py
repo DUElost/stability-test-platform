@@ -416,6 +416,158 @@ class TestBatchAlertsAndRendering:
         assert rep["unit_prs"][0]["alerts"] == ["MERGED_WITH_REJECTION"]
         assert "否决态直合" in batch_status.render_batch_report(rep)
 
+    def test_merged_pr_post_merge_comment_and_web_flow_sha_regression_matrix(self) -> None:
+        now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+        web_flow_commits = [
+            {
+                "oid": "eb25563a72000000000000000000000000000000",
+                "committedDate": "2026-12-28T02:31:38Z",
+                "pushedDate": "2026-12-28T02:31:38Z",
+                "messageHeadline": "impl rb-u2",
+                "parents": {"totalCount": 1},
+                "committer": {"email": "dev@example.invalid"},
+                "signature": None,
+            },
+            {
+                "oid": "be85b7d1dcff0731ba6df4e53ab7ced849b426ce",
+                "committedDate": "2026-12-28T07:44:40Z",
+                "pushedDate": None,
+                "messageHeadline": "Merge branch 'main' into fix/v2-rb-u2",
+                "parents": {"totalCount": 2},
+                "committer": {"email": "noreply@github.com"},
+                "signature": {
+                    "isValid": True,
+                    "wasSignedByGitHub": True,
+                    "signer": {"login": "web-flow"},
+                },
+            },
+        ]
+
+        # 1. #4701 实网形态：合入前已通过(eb25563a72)，合入后补发评论绑 web-flow SHA(be85b7d1dc) → PASSED 零告警
+        pr_4701 = _make_pr(
+            4701,
+            title="fix(v2-runtime): compat (V2-RB-U2)",
+            state="MERGED",
+            is_draft=False,
+            body="Part of #4682\n合入前复核：必须",
+            files=["backend/services/device_return.py"],
+            commits=web_flow_commits,
+            merged_at="2026-12-28T07:52:55Z",
+            comments=[
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=eb25563a72 -->",
+                    created_at="2026-12-28T07:28:02Z",
+                    db_id=1,
+                ),
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=be85b7d1dcff0731ba6df4e53ab7ced849b426ce -->",
+                    created_at="2026-12-28T08:34:41Z",
+                    db_id=2,
+                ),
+            ],
+        )
+        info_4701 = batch_status.evaluate_pr_review_status(pr_4701)
+        assert info_4701["review_state"] == "PASSED"
+        assert info_4701["reason"] == "review-pass-before-merge"
+
+        # 2. 合入后激活前补做复核，绑定末尾 web-flow 合并提交 SHA（无新代码提交）→ PASSED
+        pr_post_only = _make_pr(
+            4708,
+            title="fix(#5000 U2): post-merge review bound to web-flow head",
+            state="MERGED",
+            is_draft=False,
+            body="Refs #5000\n合入前复核：必须",
+            commits=web_flow_commits,
+            merged_at="2026-12-28T07:52:55Z",
+            comments=[
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=be85b7d1dc -->",
+                    created_at="2026-12-28T08:34:41Z",
+                    db_id=1,
+                ),
+            ],
+        )
+        info_post = batch_status.evaluate_pr_review_status(pr_post_only)
+        assert info_post["review_state"] == "PASSED"
+        assert info_post["reason"] == "review-pass-merge-head-sha"
+
+        # 3. 合入前确有未审新代码提交 → 仍判 STALE，不得漏报
+        pr_true_stale = _make_pr(
+            4709,
+            title="fix(#5000 U3): unreviewed new code commit before merge",
+            state="MERGED",
+            is_draft=False,
+            body="Refs #5000\n合入前复核：必须",
+            commits=[
+                {
+                    "oid": "1111111aaaaaaaa",
+                    "committedDate": "2026-12-28T01:00:00Z",
+                    "pushedDate": "2026-12-28T01:00:00Z",
+                    "messageHeadline": "initial",
+                    "parents": {"totalCount": 1},
+                    "committer": {"email": "dev@example.invalid"},
+                    "signature": None,
+                },
+                {
+                    "oid": "2222222bbbbbbbb",
+                    "committedDate": "2026-12-28T03:00:00Z",
+                    "pushedDate": "2026-12-28T03:00:00Z",
+                    "messageHeadline": "unreviewed extra code change",
+                    "parents": {"totalCount": 1},
+                    "committer": {"email": "dev@example.invalid"},
+                    "signature": None,
+                },
+            ],
+            merged_at="2026-12-28T04:00:00Z",
+            comments=[
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=1111111 -->",
+                    created_at="2026-12-28T02:00:00Z",
+                    db_id=1,
+                ),
+            ],
+        )
+        assert batch_status.evaluate_pr_review_status(pr_true_stale)["review_state"] == "STALE"
+
+        # 4. 合入前通过但合入后发现问题翻红「结论：需修改」→ 必须保留 MERGED_WITH_REJECTION，绝不吞掉
+        pr_post_reject = _make_pr(
+            4710,
+            title="fix(#5000 U4): post-merge rejection must remain visible",
+            state="MERGED",
+            is_draft=False,
+            body="Refs #5000\n合入前复核：必须",
+            commits=web_flow_commits,
+            merged_at="2026-12-28T07:52:55Z",
+            comments=[
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=eb25563a72 -->",
+                    created_at="2026-12-28T07:28:02Z",
+                    db_id=1,
+                ),
+                _comment(
+                    "结论：需修改\n合入后复核发现回归",
+                    created_at="2026-12-28T08:40:00Z",
+                    db_id=2,
+                ),
+            ],
+        )
+        issue = {
+            "number": 5000,
+            "title": "批次 B75：事后翻红保护",
+            "state": "OPEN",
+            "url": "https://example.invalid/issues/5000",
+            "createdAt": "2026-12-28T00:00:00Z",
+            "updatedAt": "2026-12-28T09:00:00Z",
+            "body": "",
+            "comments": {"nodes": []},
+            "timelineItems": {"nodes": [{"source": pr_post_reject}]},
+        }
+        rep = batch_status.analyze_batch_payload(
+            issue, repo_full_name="DUElost/stability-test-platform", now=now, stale_days=7
+        )
+        assert rep["unit_prs"][0]["review_state"] == "CHANGES_REQUESTED"
+        assert rep["unit_prs"][0]["alerts"] == ["MERGED_WITH_REJECTION"]
+
     def test_self_test_cli_succeeds_offline(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "dev" / "batch_status.py"), "--self-test"],
