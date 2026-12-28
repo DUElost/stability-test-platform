@@ -83,6 +83,10 @@ def job_record(j):
     data["traces"] = [trace(t) for t in j["step_traces"]
                       if (t["step_id"] in STEPS or t["step_id"].startswith("return_check."))
                       and t["event_type"] != "STARTED"]
+    starts = [select(t, "job_id step_id original_ts") for t in j["step_traces"]
+              if t["step_id"] in STEPS and t["event_type"] == "STARTED"]
+    if starts:
+        data["step_starts"] = starts
     if j["status"] in ("ABORTED", "FAILED"):
         terminal = reason_code(j.get("status_reason"))
         if terminal and terminal != "other":
@@ -108,6 +112,13 @@ def matrix_record(item, job, run_id, plan_id):
     return row
 
 
+def plan_clocks(interval, timeout, steps):
+    return dict(patrol_interval_s=interval, plan_timeout_s=timeout,
+                **{stage: select(step["params"], "test_times wait_seconds reboot_confirm_timeout_seconds "
+                                                 "inline_wait_max_seconds boot_timeout_seconds")
+                   for stage, step in zip(("setup", "patrol"), steps[4:6], strict=True)})
+
+
 class Client:
     def __init__(self, exchange):
         self.exchange = exchange
@@ -130,9 +141,16 @@ class Client:
         return inventory(self.call("/devices?projection=list&include_stale=true&include_retired=true"), devices)
 
     def preview(self, plan_id, expected, ids):
-        verify_plan(expected, self.call(f"/plans/{plan_id}"))
+        saved = self.call(f"/plans/{plan_id}")
+        verify_plan(expected, saved)
         raw = self.call(f"/plans/{plan_id}/run/preview", {"device_ids": ids})
         fingerprint = verify_preview(expected, raw, plan_id, ids)
+        life = raw["lifecycle"]
+        self.timing = dict(
+            plan=plan_clocks(saved["patrol_interval_seconds"], saved["timeout_seconds"],
+                             sorted(saved["steps"], key=lambda s: s["sort_order"])),
+            preview=plan_clocks(life["patrol"]["interval_seconds"], life["timeout_seconds"],
+                                [*life["init"], *life["patrol"]["steps"], *life["teardown"]]))
         return {"device_ids": ids, "confirmation_fingerprint": fingerprint}
 
     def dispatch(self, plan_id, payload):

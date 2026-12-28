@@ -31,7 +31,8 @@ for sn in sys.argv[1:]:
     if path.is_file() and not path.is_symlink():
         state = json.loads(path.read_bytes())
         result[sn] = {k:state[k] for k in ('serial','job_id','driver','initial_boot_id','test_times',
-                        'cycles_done','phase','reboot_failures','last_boot_id') if k in state}
+                        'cycles_done','phase','reboot_failures','last_boot_id','wait_seconds',
+                        'reboot_confirm_timeout_seconds') if k in state}
 print(json.dumps(result))
 """
 # db and cache images do not ship Python. Read only the current container's counters.

@@ -23,6 +23,7 @@ def sandbox(repo, root, scenarios, output):
     lab = u3(repo)
     configs = [Scenario.model_validate_json(p.read_bytes()) for p in scenarios]
     cfg = configs[0]
+    check(cfg.timing and all(c.timing == cfg.timing for c in configs), "proof_requires_same_timing")
     check(all(c.stage == cfg.stage and c.candidate == cfg.candidate and c.plan_id is None
               for c in configs), "proof_requires_same_candidate_and_stage")
     run, manifest, _ = lab.load(root, cfg.stage)

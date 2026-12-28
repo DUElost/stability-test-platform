@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from .client import TERMINAL
 from .evidence import explain
 from .scenario import STEPS
+from .timing import validate_timing
 
 
 class Findings:
@@ -320,6 +321,7 @@ def verdict(cfg, record, *, project=None, supplement=None):
                 issues.fail.add("abort_ineffective")
         if "cycles_done" in summary and "reboot_events" not in issues.missing:
             issues.compare(summary["cycles_done"], sum(totals.values()), "aggregate_cycles")
+    validate_timing(cfg, record, issues)
     return dict(number=record["number"], run=record.get("run_id"), evidence=evidence,
                 by_host=dict(totals), effective=sum(totals.values()),
                 devices=rows, **issues.result())

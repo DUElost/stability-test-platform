@@ -8,7 +8,7 @@ import pytest
 from test_stp_selftest_evidence import SN, archive
 from test_stp_selftest_runner import TARGET, Clock, add_terminal_audits, sample
 
-from tools.stp_selftest.runner import campaign, judge, report
+from tools.stp_selftest.runner import campaign, judge, report, scenario
 
 
 def current(negative=False):
@@ -138,7 +138,10 @@ def test_no_downgrade_to_legacy_after_diagnostics_loss(tmp_path, change):
 @pytest.mark.parametrize("condition,exit_code", [("debt", 1), ("missing", 2), ("foreign", 1)])
 def test_campaign_stops_before_the_next_slot(monkeypatch, tmp_path, condition, exit_code):
     cfg, manifest, data = current()
-    cfg = cfg.model_copy(update={"rounds": 2})
+    cfg = scenario.Scenario.model_validate(dict(
+        cfg.model_dump(), rounds=2, max_stall_s=45,
+        timing=dict(profile="diagnostic", patrol_interval_s=1, wait_s=1, confirm_timeout_s=5),
+    ))
     calls = []
     clock = Clock()
     env = SimpleNamespace(manifest=manifest, versions={"candidate": cfg.candidate},
