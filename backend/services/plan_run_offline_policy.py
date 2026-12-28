@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Optional, Tuple
 
@@ -39,6 +40,88 @@ _OFFLINE_EXPECTED_SCRIPTS = frozenset({
 _OFFLINE_EXPECTED_SCRIPT_PREFIXES = ("flash_", "vbus_flash")
 _ADB_OFFLINE_LINK_STATUSES = frozenset({"offline", "adb_error"})
 
+_V2_FLASH_STAGES = frozenset({"flash", "workflow_stage_flash"})
+_V2_STAGE_4A_STAGES = frozenset({
+    "execute",
+    "workflow_stage_execute",
+    "loop_4a_monitor",
+    "workflow_stage_loop_4a_monitor",
+    "loop_4a",
+    "4a",
+})
+_V2_STAGE_4B_STAGES = frozenset({
+    "patrol",
+    "workflow_stage_patrol",
+    "loop_4b_log_funnel",
+    "workflow_stage_loop_4b_log_funnel",
+    "loop_4b",
+    "4b",
+})
+
+
+def _is_v2_snapshot(plan_snapshot: Any) -> bool:
+    if not isinstance(plan_snapshot, dict):
+        return False
+    version = plan_snapshot.get("workflow_version")
+    return not isinstance(version, bool) and version == 2
+
+
+def _v2_stage_kind(step: Any) -> str:
+    if not isinstance(step, dict):
+        return "other"
+    raw = step.get("stage")
+    if raw is None:
+        raw = step.get("v2_stage")
+    if raw is None:
+        raw = step.get("workflow_stage")
+    if isinstance(raw, bool):
+        return "other"
+    if isinstance(raw, int):
+        if raw == 1:
+            return "flash"
+        if raw == 4:
+            return "stage_4a"
+        if raw == 5:
+            return "stage_4b"
+        return "other"
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in _V2_FLASH_STAGES:
+            return "flash"
+        if norm in _V2_STAGE_4A_STAGES:
+            return "stage_4a"
+        if norm in _V2_STAGE_4B_STAGES:
+            return "stage_4b"
+    return "other"
+
+
+def _extract_step_params(step: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(step, dict):
+        return None
+    params = step.get("params")
+    if isinstance(params, dict):
+        return params
+    raw_json = step.get("params_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _parse_max_offline_seconds(params: Optional[dict[str, Any]]) -> Optional[int]:
+    if not isinstance(params, dict) or "max_offline_seconds" not in params:
+        return None
+    raw_val = params["max_offline_seconds"]
+    if isinstance(raw_val, bool) or raw_val is None:
+        return None
+    try:
+        return max(0, int(str(raw_val).strip()))
+    except (TypeError, ValueError):
+        return None
+
 
 def _extract_step_script_name(step: Any) -> str:
     if not isinstance(step, dict):
@@ -49,11 +132,36 @@ def _extract_step_script_name(step: Any) -> str:
     action = step.get("action")
     if isinstance(action, str) and action.startswith("script:"):
         return action.split(":", 1)[1].strip().lower()
+    action_name = step.get("action_name")
+    if isinstance(action_name, str) and action_name.strip():
+        raw_name = action_name.strip()
+        if raw_name.startswith("script:"):
+            return raw_name.split(":", 1)[1].strip().lower()
+        if raw_name.startswith("builtin:"):
+            return ""
+        kind = step.get("action_kind")
+        if (
+            (not isinstance(kind, bool) and kind == 1)
+            or (
+                isinstance(kind, str)
+                and kind.strip().upper() in ("BUILTIN", "ACTION_KIND_BUILTIN")
+            )
+        ):
+            return ""
+        return raw_name.lower()
     return ""
 
 
 def _iter_snapshot_steps(plan_snapshot: Any) -> list[dict[str, Any]]:
     if not isinstance(plan_snapshot, dict):
+        return []
+    if _is_v2_snapshot(plan_snapshot):
+        raw_v2 = plan_snapshot.get("v2_steps")
+        if isinstance(raw_v2, list):
+            return [
+                s for s in raw_v2
+                if isinstance(s, dict) and s.get("enabled") is not False
+            ]
         return []
     steps: list[dict[str, Any]] = []
     raw_steps = plan_snapshot.get("steps")
@@ -102,6 +210,10 @@ def resolve_run_offline_policy(
     ADR-0072 D2.2：优先读取快照内冻结的 ``plan_snapshot["plan"]["specialty_key"]``
     （含显式冻结为 ``None`` 的情形，不得回退活表入参）；仅当历史快照缺失该键时
     才回退至调用方传入的活表 ``specialty_key``。
+    ADR-0073 D2.1：对 ``workflow_version == 2`` 的 ``v2_steps``，若单 Plan 同时包含
+    Stage 1 刷机与 Stage 4A/4B 常在线专项，不得因 Stage 1 的 ``flash_*`` 前缀误判
+    为 ``offline_expected=True``；纯 Stage 1 刷机（无 Stage 4A/4B）仍判
+    ``offline_expected=True``；并支持从 Stage 4B / Stage 4A 读取 ``max_offline_seconds``。
     """
     has_frozen_spec, frozen_spec = extract_frozen_specialty_key(plan_snapshot)
     if has_frozen_spec:
@@ -114,20 +226,51 @@ def resolve_run_offline_policy(
 
     steps = _iter_snapshot_steps(plan_snapshot)
     explicit_threshold: Optional[int] = None
-    for st in steps:
-        sname = _extract_step_script_name(st)
-        if not sname:
-            continue
-        if sname in _OFFLINE_EXPECTED_SCRIPTS or sname.startswith(_OFFLINE_EXPECTED_SCRIPT_PREFIXES):
-            return True, 0
-        stage = str(st.get("stage") or "").strip().lower()
-        params = st.get("params")
-        if isinstance(params, dict) and "max_offline_seconds" in params:
-            if stage in ("", "patrol"):
-                try:
-                    explicit_threshold = max(0, int(str(params["max_offline_seconds"]).strip()))
-                except (TypeError, ValueError):
-                    pass
+
+    if _is_v2_snapshot(plan_snapshot):
+        has_stage_4ab = any(
+            _v2_stage_kind(st) in ("stage_4a", "stage_4b")
+            for st in steps
+        )
+        stage_4a_threshold: Optional[int] = None
+        stage_4b_threshold: Optional[int] = None
+        for st in steps:
+            stage_kind = _v2_stage_kind(st)
+            sname = _extract_step_script_name(st)
+            if sname:
+                if sname in _OFFLINE_EXPECTED_SCRIPTS:
+                    if not has_stage_4ab or stage_kind != "flash":
+                        return True, 0
+                elif sname.startswith(_OFFLINE_EXPECTED_SCRIPT_PREFIXES):
+                    if not has_stage_4ab or stage_kind in ("stage_4a", "stage_4b"):
+                        return True, 0
+            if stage_kind in ("stage_4a", "stage_4b"):
+                parsed = _parse_max_offline_seconds(_extract_step_params(st))
+                if parsed is not None:
+                    if stage_kind == "stage_4b":
+                        stage_4b_threshold = parsed
+                    else:
+                        stage_4a_threshold = parsed
+        explicit_threshold = (
+            stage_4b_threshold
+            if stage_4b_threshold is not None
+            else stage_4a_threshold
+        )
+    else:
+        for st in steps:
+            sname = _extract_step_script_name(st)
+            if not sname:
+                continue
+            if sname in _OFFLINE_EXPECTED_SCRIPTS or sname.startswith(_OFFLINE_EXPECTED_SCRIPT_PREFIXES):
+                return True, 0
+            stage = str(st.get("stage") or "").strip().lower()
+            params = st.get("params")
+            if isinstance(params, dict) and "max_offline_seconds" in params:
+                if stage in ("", "patrol"):
+                    try:
+                        explicit_threshold = max(0, int(str(params["max_offline_seconds"]).strip()))
+                    except (TypeError, ValueError):
+                        pass
 
     spec_obj = get_specialty_spec(spec)
     default_threshold = (

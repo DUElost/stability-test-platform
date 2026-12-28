@@ -1,16 +1,15 @@
 ---
 name: control-plane-deploy
-description: 生产控制面部署与 Agent 热更新操作 SOP。触发时机：部署控制面到 127.0.0.1:8000、批量热更新 Agent fleet、scan 后脚本版本核验、部署后版本一致性确认。
+description: 生产控制面部署（127.0.0.1:8000）、前端换包、脚本 scan 与 Agent fleet 热更新 SOP（人工显式调用）。
+disable-model-invocation: true
 ---
 
 # 控制面部署与 Agent 热更新 SOP
 
-> **状态：除标 `⚠️待校对` 的一条（§1.5 的前端回滚命令）外，全文已真机校准**（最近一次端到端：2026-10-14，第二次按 §0.5 实跑；2026-09-22 的两处历史遗留
-> 待校对项——§6 的 SP Flash Tool 依赖行与 §3 的带外资源身份——已于当日实机验证并收口，逐条见
-> §7 校准记录）。**校准有保质期**：任何一条若与现场不符，请按「实跑→改文→同 PR 追加 §7 行」
-> 的顺序更新——校准来自实跑，不来自推演。
+> **状态：除标 `⚠️待校对` 的一条（§1.5 的前端回滚命令）外，全文已真机校准**（最近一次端到端：2026-12-21，首次通过 `tools/ops/wizard_control_plane_cutover.sh --with-frontend` 实跑阶段 B；历次校准台账见 [calibration-log.md](calibration-log.md)）。**校准有保质期**：如果现场行为与本文不符，执行者必须按「实跑 → 改文 → 同 PR 在 [calibration-log.md](calibration-log.md) 追加记录行」更新。
 > 权威细节：`docs/operations/agent-version-and-hot-update.md`、
 > `docs/operations/2026-08-27-agent-rollback-readiness-audit.md`。
+> 按需参考：遇到特定故障（SP Flash Tool 缺库、CLI sweep、带外资源偏离）或查历史灰度细节时读取 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)；追溯或追加校准记录时读取 [calibration-log.md](calibration-log.md)。
 
 ## 0. 前置确认（只读）
 
@@ -121,6 +120,8 @@ curl -s http://127.0.0.1:8000/health      # health 路由（非 /api/v1/health�
 ### 阶段 B：切换（先后端、后前端）
 
 > 警告：本阶段改变生产状态。后端重启失败时，执行者不得继续换前端，必须先执行回滚命令并报告 Owner。
+>
+> 规范化脚本入口（建议）：执行者可以使用 `tools/ops/wizard_control_plane_cutover.sh --rev <rev> [--with-frontend] [--has-migrations]` 执行第 1–2 步与第 8 步（Owner 交互运行默认逐段确认；已获本次部署授权的 Agent 可以加 `--yes` 非交互调用，演练加 `--dry-run`）。如果本次同时包含 `backend/agent/scripts/` 或 `tool_manifest.json` 变更与前端变更，执行者必须先不带 `--with-frontend` 完成后端切换并按第 3–7 步执行 scan 与 `--publish`，再按第 8 步切换前端，不得在 scan 完成前提前带 `--with-frontend`。
 
 按顺序执行以下步骤：
 
@@ -277,11 +278,7 @@ curl -s http://127.0.0.1:8000/health      # health 路由（非 /api/v1/health�
 5. **迁移窗口观察**（改 host.id 类迁移）：Agent 的 `agent:{host_id}` socketio room
    键随 id 变更，Agent 需按新 id 重建心跳/连接——预期一次重连，观测心跳波动；
    完事后对照 `GET /api/v1/hosts` 全部 ONLINE 且 `host.id == host.ip` 派生号一致。
-
-**本迁移样例**：`k8l9m0n1o2p3_align_host_id_with_ip_after_subnet_migration.py`
-（把 20 台遗留旧网段 `host.id`（形如 `10-0-8-*`）对齐到新网段点转横杠规则
-`10-0-15-{ip末段}`，等价变换验证过 6 FK 表 + 2 快照列，详见 Agent Note
-`docs/notes/bug-fix/2026-08-28-align-host-id-with-ip.md`）。
+   历史 `host.id` 迁移样例见 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)「专题参考 A」。
 
 ## 1.5 前端静态资源部署（✅ 2026-08-27 真机校准；`npm ci` 行 2026-10-13 实跑校准；回滚命令 ⚠️待校对）
 
@@ -350,7 +347,7 @@ curl -s -H "$AUTH" -X POST http://127.0.0.1:8000/api/v1/scripts/scan \
 - **scan 幂等**：seed 预建版本显示 created=0/skipped 是正常，勿误判未注册；conflicts 出现时先 `sha256sum` 比对磁盘 vs DB，再决定是否 `?force_rebaseline=true`（需无在途 PlanRun）。
 - **版本号无 v 前缀**：DB `script.version` 存 `2.3.4` 形式（scan 剥 v）。
 - **ADR-0051 Phase 3 起 scan 的输入 = `tool_manifest.json` + 站点 `packages/`**（不再扫描检出目录）：响应新增 `package_missing`（未发布）/ `unregistered_active`（活跃行不在 manifest，只报告）；退役 = manifest `retired:true` + scan；`agent-code` 载荷不再含 `scripts/`（主机上的旧目录随热更新清掉，脚本从 `tools_cache` 执行）。
-- **ADR-0051 Phase 2a 起 scan 还回填 `package_sha256`**（✅2026-09-23 实跑）：响应多两键 `package_backfilled` / `package_conflicts`，来源是仓根 `tool_manifest.json`。首次回填期望 `package_backfilled=210`、`package_conflicts=[]`；之后只读证明 `DATABASE_URL=… venv/bin/python -m backend.scripts.check_script_package_equivalence` 应 `EQUIVALENCE OK … backfilled=<行数>`。改族树后先 `venv/bin/python tools/dev/check_script_packages.py --register`（否则 tool-manifest 门禁红），合入后 `--publish --packages-root /mnt/stp-aee/packages`（把 tar.gz 与 manifest 副本发到站点包源，Agent 从这里拉）。
+- **脚本发包命令**：改族树后先 `venv/bin/python tools/dev/check_script_packages.py --register`（否则 `tool-manifest` 门禁红），合入后运行 `--publish --packages-root /mnt/stp-aee/packages` 把 tar.gz 与 manifest 副本发到站点包源，再执行上方 scan。历史 Phase 2a `package_sha256` 回填与等价核验命令见 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)「专题参考 C」。
 
 ## 3. Agent fleet 热更新
 
@@ -385,21 +382,10 @@ PYTHONPATH=. venv/bin/python -m backend.scripts.batch_hot_update --direct
   ⇒ **脚本不在这份载荷里**：新版本经「`--register` → `--publish` → scan → verify_scripts
   拉包预热」链生效（`script-version-lifecycle` §A）；判断脚本版本到位不要用
   `script-presence` 的 `missing=0`（无 Plan 引用的新版本不在账本全集内）。
-- **带外文件**：`resources/**` 是 protect-only（`stp_agent_priv.PROTECT_ONLY_PATHS = ["resources/***"]`，
-  #1950/#2019，契约测试逐项锁定）——只防删除、不做 exclude，必须写 `***`（尾斜杠只匹配目录节点自身）；
-  `resources/` **之外**的带外文件仍会被 `--delete` 抹掉，故带外资源仍在**最终**热更新之后放置。
-  ✅2026-09-22 实测：连跑两轮 code 推送（48 台）后，主机 `resources/`（aimonkey 82M + flashtool 149M）
-  仍在位且 mtime 未变 ⇒ 「code 推送不抹带外资源」成立。
-- **但「resources 已收敛」不能只看徽标**：主机上报的 `agent_resources_digest` 是部署流程**写进去的
-  意图值**（`write-digest` 只校验 `sha256:<hex>` 格式、从不重算），不是主机实测——`plan_convergence`
-  的 `resources_drift` 因此在比对「控制面写的值 vs 控制面期望」，主机真实内容不参与。
-  ✅同日逐台复核（用**主机上同一份** `artifact_digest.py` 现算 48 台，先核对两侧模块 sha256 一致）：
-  code 侧 48/48 与期望一致；resources 侧 **41/48 一致、7 台偏离**（差异只是 CRLF→LF，语义同一，
-  但平台判其 converged 且永远不会收敛它）。要判 resources 真实到位，必须自算比对——
-  探针与结论见 `docs/notes/process/2026-09-22-sop-warn-items-verification.md`，机制缺口是 issue #3128。
+- **带外文件与 `resources_digest`**：`resources/**` 受 `PROTECT_ONLY_PATHS = ["resources/***"]` 保护不被 `--delete` 清除，但 `resources/` 之外的带外文件仍会被清除；此外 `agent_resources_digest` 是控制面写入的意图值而非主机实测，执行者不得只凭徽标判断带外资源字节一致（48 台实测探针与 #3128 机理见 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)「专题参考 B」）。
 - **不要**在 hot-update 未返回成功时抢 `reload_config`（曾致 event_uploader 读到旧 flag）。
 - **忙碌主机以平台判定为准**（2026-10-10 复核，#3669）：批量脚本 `batch_hot_update.py` 与热更新接口都按 `job_instance.host_id` 且状态为 `PENDING` / `RUNNING` / `UNKNOWN` 判定忙碌，与主机详情接口的 `active_jobs` 同源。执行者不需要另写 SQL 预查忙碌主机。热更新接口回 `HOST_HAS_ACTIVE_JOBS` 时，执行者不得为了推进而加 `abort_running_jobs`。批量脚本默认跳过忙碌主机（`"skipped": "active_jobs"`）；run 结束后重跑同一命令即可补齐，已收敛的主机回 `converged`（2026-09-23 实测 `SUMMARY ok=11 converged=11 fail=0 skipped=37`）。
-- **ADR-0051 Phase 2b 脚本包执行开关**（✅2026-09-23 灰度实跑）：在 `.env.backend` 加 `STP_AGENT_SCRIPT_PACKAGES=on|strict`，**重启后端**（API 路径的 env 来自后端进程环境）再 hot-update，响应 `env_keys_synced` 应含 `STP_SCRIPT_PACKAGES`。**digest 相等时 env-only 变更是 `nothing-to-converge`**（不下发），改开关值必须 `batch_hot_update --direct --force`。验证：`POST /script-presence/refresh?host_id=…`（走 verify_scripts 的整包核验并预热 `tools_cache`）后主机上 `find /opt/stability-test-agent/tools_cache -name .stp-verified | wc -l` = 全集版本数（实测 52），`journalctl -u stability-test-agent | grep -c script_packages_fallback_tree` = 0。全 fleet 无回退后再切 `strict`；**Phase 3 删目录前 fleet 必须全在 strict**（ADR-0051 v1.1）。
+- **env-only 变更与 `STP_AGENT_SCRIPT_PACKAGES`**：digest 相等时 env-only 变更会返回 `nothing-to-converge`，改同步到 Agent 的 env 键时执行者必须使用 `batch_hot_update --direct --force`（历史 Phase 2b 脚本包执行开关灰度验证步骤见 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)「专题参考 C」）。
 - **渲染 env 面 / 退役键变更 ⇒ 本批 hot-update 必须 `--force`**（#3356 候选 3）：diff 触及 `backend/services/agent_env_sync.py`（渲染键与 `RETIRED_ENV_KEYS` 全在其中）即适用；`check-deploy-readiness.py --diff-base <部署基线>` 会给 WARN 提示。退役键经 wrapper `sync-env --retired-keys-b64` 删除主机 `.env` 残留行（同一次 sync-env 调用，不需要单独跑），删除清单看响应 `env_keys_retired`。**首次携带该参数前，目标机必须先经 `update_agent.yml` 装上新 wrapper**——旧 wrapper 缺 `sync-env/retired-keys` 能力时，远端脚本在任何写动作之前 fail-closed 并提示装 wrapper（#2319 同款能力判据）。
 
 ## 4. 版本门控顺序（强制）
@@ -415,42 +401,15 @@ PYTHONPATH=. venv/bin/python -m backend.scripts.batch_hot_update --direct
 
 ## 6. 已知坑速查
 
-| 坑 | 处置 |
-|----|------|
-| SP Flash Tool host 缺库 ✅2026-09-22 真机验证 | 五个包名与工具真实依赖**一致**（`ldd` 在控制面与真机各核一次：缺库主机上 `flash_tool` 有 11 个未解析依赖，正好含这五个；工具自带的 Qt4 在 `lib/` 里，不是系统前置）。**正经处置走平台 provisioning**：`POST /api/v1/hosts/{id}/flash-prereqs/ensure`（= `tools/ansible/playbooks/ensure_flash_prereqs.yml`，内含 `libglib2.0-0t64` 兜底 + dialout/udev 归位；ADR-0037 D5「provisioning 归位、运行期脚本不装包」）。逃生阀（平台不可用时）：`sudo -n apt-get install -y --no-install-recommends libice6 libsm6 libxrender1 libfontconfig1 libglib2.0-0`——Debian 13 上 `libglib2.0-0` 是过渡名，apt 装别名 rc=0，但**复查要用 `dpkg -s libglib2.0-0t64`**。实测 fleet 分布：48 台中 38 台齐、**10 台五库全缺（全在 `agent_legacy` 组）**，缺库主机上刷机前置检查会明确失败（不静默）；处置命令与探针见 `docs/notes/process/2026-09-22-sop-warn-items-verification.md` |
-| MLD 拼写 | `getprop ro.product.model` 返回 `MLD-LX3`（连字符），`adb devices` 是下划线——以 getprop 为准 |
-| 部署后代码 | 部署验证完成后按仓库流程走 PR 合入，不直推 main |
-| 本地 ref 陈旧 | worktree 基于 origin/main 前必 fetch；构建前用 `merge-base --is-ancestor <PR mergeCommit> origin/main` 校验 |
-| **CLI 跑 `run_sweep` 全量 = 被拒（fail-closed）**（✅2026-09-26 修复；原形态为静默打脏，#3315/#3333） | `run_sweep` 在**任何写动作之前**检查本进程 SocketIO server / Agent 命名空间（`agent_rpc_ready()`）：CLI/独立进程直接 `SweepNotReadyError`，**一行都不写**。原形态：verify RPC（`call_agent_rpc`）走 backend 进程内 socketio 长连接，CLI 里 48 台全 `AgentNotConnectedError`，但 CLI 返回形似成功（`hosts_verified=48/rows=2496`）——`host.script_packages_mode` 全被 None 打脏、账本按 `agent_offline`（state=unknown）落库并推进 `checked_at`，且 `stability_script_presence_sweep_timestamp` 是 `/metrics` 拉取期从库里 `min(checked_at)` 现算的 ⇒ 垃圾轮会把 `StabilityScriptPresenceSweepStale` 喂成新鲜（真 sweep 已死两天时 CLI 一跑即静音告警）。**立即全量重采**走 `POST /api/v1/script-presence/refresh-all`（admin + 60s 节流，backend 进程内跑）；**单机重核**仍走 `POST /refresh?host_id=`（实测 48 台 fail=0，列恢复 `{package:48}`；包模式 gauge 拉取期从列现算，刷完下一次抓取即可见）。全量 sweep 的常设触发点仍只有每日 cron（`script_presence_sweep_cron`，默认 09:30）。claude-skill 校准记录见 §7 |
-| **热更新清带外资源**（2026-08-31 记录，**该形态已被修**） | 08-31 当时 `--delete` 会清掉 `resources/` 下非豁免目录（只有 `resources/mtbf/` 豁免）。**当前不再成立**：`stp_agent_priv.PROTECT_ONLY_PATHS = ["resources/***"]`（#1950/#2019，契约测试逐项锁定）把整棵 `resources/` 设为 protect-only——只防删除、不做 exclude，且必须写 `***`（尾斜杠只匹配目录节点本身）。`resources/` **之外**的带外文件仍会被 `--delete` 抹掉，故带外资源仍在最终热更新后放置 |
-| **载荷根未跟踪文件**（#3112→bundle 形态） | checkout 时代由部署源守卫在部署时硬拦；Phase 1 后判据前移到**构建时**：bundle 复制工作树，未跟踪文件会随构建进发布根并改 desired digest——构建前照跑守卫（§1 步 2），发布根内禁止手改（改动只发生在构建） |
+如果部署或排障中遇到以下特定场景，执行者必须读取 [troubleshooting-and-notes.md](troubleshooting-and-notes.md)（本节不常驻全文）：
+
+- SP Flash Tool 主机缺库（平台 provisioning 与 Debian 13 `t64` 复查逃生阀）；
+- CLI 触发 `run_sweep` 被拒（`SweepNotReadyError`）与 `POST /api/v1/script-presence/refresh-all` 立即全量重采；
+- `resources/` 保护边界、载荷根未跟踪文件、本地 ref 陈旧、MLD 型号拼写。
 
 ## 7. 校准记录
 
-| 日期 | 校准了什么 | 来源 |
-| 2026-09-23 | **Phase 1 实切**：§1 重写为 bundle 发布根流程（build_bundle → `stp-releases/<rev>` + `current` 链接；unit 指 current；发布根 `.env.backend` 为仓根 symlink；回滚 = 重指 current / 恢复 `*.bak-20260923-phase1`）；§3「desired digest 现算工作树」与 §6 守卫两条按新形态改写。实切数据：烟测（import / alembic 对齐 / `_AGENT_SOURCE_DIR` 落发布根）全过；切换后 scan `skipped=210 conflicts=0`、单机热更新 `converged(digest-matched, sha256:55bb3dfee75f…)`、presence 0 missing/0 mismatch | 本次实切 + `docs/notes/process/2026-09-23-sop-phase1-bundle-cutover.md` |
-|------|-----------|------|
-| 2026-08-27 | v0 骨架创建（全部 ⚠️待校对） | memory + runbook 预起草 |
-| 2026-08-28 | 新增 §1 控制面后端更新与 DB 迁移路径（本机即生产控制面） | docs/production-minimum-deployment-checklist.md §3.5 + k8l9m0n1o2p3 迁移 |
-| 2026-08-28 | 校准 §1：本机生产代码路径是仓库根 `/home/debian13/stability-test-platform`，非 `/opt/...`（后者不存在）；部署现已实操验证（k8l9m0n1o2p3 真机应用 + restart + 34 ONLINE） | 本机 pgrep/journalctl + 正式部署 |
-| 2026-08-27 | 新增 §1.5 前端段：nginx root=仓库内 `frontend/dist-prod`、worktree 构建 + 双 rename 原子切换、浏览器/curl 双验证 | 登记簿 UI 批次（#476/#477）部署实操 |
-| 2026-08-28 | 坑表补「本地 ref 陈旧」条目：目标 PR mergeCommit ∈ origin/main 用 `merge-base --is-ancestor` 校验（曾打出旧包） | 同上事故复盘 |
-| 2026-08-30 | 四步全链路真机部署（r0s9t8u7v6w5 迁移 + 前端换包 + backend restart + 48 台热更新）后校准：§0 凭据与 token 取值路径（扁平 `.access_token`、双 `-F`）；§1.5 **`/tmp` 是 tmpfs、跨盘 `mv` 非原子**→ 改 `cp -a` 到同盘再双 rename，并记录无需 `VITE_API_BASE_URL`；§2 scan 无 CLI 模块、只有 HTTP 路由 + 「diff 为空则免跑」判据；§3 改为 canary→批量两段式，补 `--direct` 语义、串行 20s/台与 stdout 块缓冲（看 DB 不看日志）。§0/§2/§3 相应 ⚠️待校对 解除 | 本次部署实操 |
-| 2026-08-31 | 坑表补「热更新清带外资源」：rsync --delete 清 resources/ 非 exclude 目录（sleep/powercycle/gpu 带外 APK 实测被抹），带外资源须在最终热更新后放置 | #462 三专项部署实操 |
-| 2026-08-30 | 新增部署源守卫步骤（§1 step 2/4 前各一行 `tools/dev/check-deploy-source.sh`）：共享工作树曾跑在未合入分支上被推上生产，重启前强制校验 HEAD==main 且工作区干净；已装 systemd unit 另加 `ExecStartPre=-` 兜底（失败仅记日志不中断） | 2026-08-30 事故复盘 + PR |
-| 2026-09-15 | **修正 §0 凭据段**（上表 08-30 的「双 `-F`」在实测中不可用）：token 端点请求体是 form-urlencoded（`--data-urlencode`）；取 token 必须带 `Origin: http://127.0.0.1` 过 CSRF（否则 403 `CSRF check failed`）；用户名来源 `$STP_ADMIN_USER`= `stp-admin`（按 `admin` 会 401）；补响应形状差异（`/api/v1/hosts` 裸数组 vs hot-update `{data:}`） | #2180 D 步上线实操（issue #2203） |
-| 2026-09-22 | **四段全链路端到端实跑（后端 pull+restart / 前端换包 / scan / 48 台热更新到 `45c159cf`）后逐条校准**：① §0 **修正** 09-15 行记的「hot-update 是 `{data:}`」——该路由无 `response_model`，实测回顶层裸对象 `{"ok":true,…}`；② §1 守卫描述补「载荷根未跟踪文件」硬拦；③ §2 补「scan 只写注册表、主机生效必须跑 §3」；④ §3 补「判据是 digest 不是 revision」「desired digest = 现算工作树（含未跟踪文件）」「write-digest 写控制面 desired ⇒ 自愈」「实测 ~3s/台（旧稿 20s/台过时）」「code 载荷口径」；⑤ §6 **推翻** 08-31 的「热更新清带外资源」——`resources/***` 已是 protect-only（#1950/#2019），并新增「载荷根未跟踪文件」行（#3112） | 本次部署实操 + #3111/#3112 |
-| 2026-09-23 | **ADR-0051 Phase 2a/2b 上线实跑校准**：§2 补 scan 的 `package_backfilled`/`package_conflicts` 与 `--register`/`--publish` 两步；§3 补「忙碌判定经 `device.host_id` join、批量跳过后重跑补齐」「脚本包开关 `STP_AGENT_SCRIPT_PACKAGES` 需重启后端再推、env-only 变更须 `--force`、用 presence refresh + `tools_cache` 计数 + 日志 fallback 计数三件套验证」。现场：迁移 `ad51c1d3f2a1`、发布 210 包、scan 回填 210、11/48 台切到 `on`（其余 37 台被 plan_run 518 活跃 job 跳过） | 本次上线实操 |
-| 2026-09-22 | **两处历史 `⚠️待校对` 项实机验证并解除**（详见 `docs/notes/process/2026-09-22-sop-warn-items-verification.md`）：① §6「SP Flash Tool 缺库」——五个包名与工具真实依赖一致（控制面+真机 `ldd`、缺库主机 11 个未解析依赖），fleet 分布 38 齐 / 10 缺（全在 `agent_legacy`），处置改指平台 provisioning（ADR-0037 D5）+ 保留带 `t64` 说明的逃生阀；② §3 带外资源——protect-only 实测成立（两轮 code 推送后 resources 仍在位、mtime 未变），**但**盘点 48 台发现 resources 身份 41/48 一致、7 台字节级偏离（仅 CRLF→LF）而平台判 converged：身份是自报意图、从不自测，机制缺口立 issue #3128 | 真机 ansible 只读探针（48 台全量，含主机侧自算 digest 对拍）+ issue #3128 |
-| 2026-09-25 | §6 新增「CLI 跑 run_sweep 全量 = 静默打脏」行：#3315 部署观察中 CLI 全量 sweep 把 `script_packages_mode` 48/48 package 打脏为全 None 且返回形似成功；恢复通道=逐台 `POST /refresh?host_id=`（实测 48 台 fail=0 回到 `{package:48}`）；全量合法触发点只有每日 cron；alert 侧不受影响（吃进程内 gauge，随进程重启清零是正确行为）。入口/防护缺口立 #3333 | #3319 部署实跑 + issue #3333 |
-| 2026-09-25 | **D6 env 自持实切**：§1 引语与物料行按终态改写——站点真身 `stp-releases/env.backend`（600，自仓根 `cp -a` 一次），11 个 rev 根 `.env.backend` 全改树内相对 symlink `→ ../env.backend`；unit/`main.py`/alembic/checker 均 `__file__` 派生，**零代码改动**穿透生效。§0 凭据段补「cwd=发布根」限定（仓根文件降级为 dev，source 错=拿 dev 配置打生产）。切换实测：三道 ExecStartPre 过、auth OK、48/48 心跳新鲜、`fleet_packages={package:48}`；回滚=把 symlink 改回仓根目标+重启 | 本次实切 + `docs/notes/process/2026-09-25-d6-env-self-containment.md` |
-| 2026-09-26 | **更正 09-25「CLI 跑 run_sweep」行的告警结论**：原写「alert 不受影响（吃进程内 gauge）」是**错的**——`stability_script_presence_sweep_timestamp` 在 `/metrics` 拉取期从库现算（`routes/metrics.py:_refresh_script_presence_gauges`），CLI 垃圾轮推进 `checked_at` 即把 `StabilityScriptPresenceSweepStale` 喂成新鲜；§6 行已改。同批：包模式 gauge 改为拉取期从 `host.script_packages_mode` 列现算（原在 sweep 内按切片 set，重启后缺席到下次 cron），部署后无需等 cron 即可核验 | 代码核对（错误断言未先读 gauge 写点）+ `docs/notes/bug-fix/2026-09-26-3315-packages-gauge-scrape-time.md` |
-| 2026-09-26 | **#3333 落地**：§6 行改为「CLI 全量 = 被拒」——`run_sweep` 加 `agent_rpc_ready()` fail-closed（不写任何行）+ 新增 `POST /script-presence/refresh-all`（admin + 60s 进程内节流）作为立即全量重采入口；单机 `POST /refresh` 语义不变 | #3333 实施 PR |
-| 2026-10-10 | **修正 §3 忙碌判定**（上表 09-23 的「经 `device.host_id` join」）：同日 `--direct` 已按 `job_instance.host_id` 跳过 37 台，原结论不成立；以平台判定为准。依据 #3669 | #3669 静态复核（`git show 28e24185`） |
-| 2026-10-12 | **新增 §0.5 端到端编排**（阶段 A 只读检查与构建 → 停顿点 → 阶段 B 先后端后前端 → 阶段 C 热更新 → 报告项）；§1 步 2 补「`--out` 必须是新目录」「`DO-NOT-SWITCH.txt` 约定」「bundle 内前端是构建时线上副本」「守卫 schema 检查回落 dev env」；§1.5 补「共享检出不得跑 `build:prod`」警告，依赖安装改 `npm ci`。阶段 A 第 1、5、7、9、10、11 步已只读实跑（`BASE=fbb5ec61`、目标 `bb4f2340`：批次查询得 `#3653 OPEN`，标记查询得 `43dfc764` 一条，无新增迁移、无 scan/`--force` 判据文件；守卫与就绪检查导出站点 env 后均 exit 0）。其余条目 ⚠️待校对，下次真实部署按 §0.5 跑通后解除 | 代码核对（`build_bundle.py`、`check-deploy-readiness.py`、`check_alembic_at_head.py`、`routes/hosts.py`）+ 本次只读实跑 + Agent Note `docs/notes/process/2026-10-12-control-plane-deploy-orchestration.md` |
-| 2026-10-12 | **更正同日新增条目的两处表述**：① §0.5 阶段 A 第 11 步前的警告原写「否则得到的是 dev 库的通过结论」。核对时仓根与站点 env 的 `DATABASE_URL` 相同，不导出时查的仍是生产库；问题在于检查目标不受站点配置约束，改为「结论不能代表生产库」（#3693）。② §1 步 2 补充原写「nginx 不读它」，只对本机成立：站点安装 S2 会把 bundle 前端落到部署根并由站点 nginx 服务，改为限定本机并引 #3694 | 两份 env 只比较 `DATABASE_URL` 是否相等（未打印取值）+ `tools/site_config/stages.py` 的 `stage_s2_release_env` 与 `deploy/control-plane/nginx/stability-platform.conf` |
-| 2026-10-13 | **§0.5 首次端到端实跑**（agy 会话 `e88117d0`，`80c446fc`→`42e09d25`；Owner 两次确认：阶段 A 后「继续」、scan 缺包后「同意发包」）：后端切到 `42e09d25-20261013`，发布并注册 `flash_firmware@1.3.20`，前端 `CuUVyo6q`→`D7Kfzdo6`，批量 `SUMMARY ok=16 converged=12 fail=0 skipped=32`，分布 48/48 `matched`。据此校准：① 重启后紧接的单次 `curl` 退出码 7，阶段 B 第 1 步改为 30 秒轮询；② scan 的 `package_missing` 含 #3661 的存量 7 条，`--publish` 只落各族最新版本、补不齐它们，判据改为「只含 #3661 存量」，并补「同意发包后重跑 scan」一步；③ 列表接口不填充 `active_jobs`（agy 据此选中的 canary 实有 13 个活跃 job，因摘要未变成了空操作），阶段 C 新增按单台详情选机一步；④ 部署报告给出的前端回滚命令是单个 `mv`，会把备份套进 `dist-prod`，§1.5 补双 rename 回滚命令与警告；⑤ agy 每条命令是新 shell，补「重设变量」规则；报告项补「`package_missing` 原样列出」。§0.5 与 §1 步 2 补充解除待校对；新写的选机查询与回滚命令仍标 ⚠️待校对 | agy 会话转录与 `tasks/task-110.log`（只读）+ 部署后只读核对（`current`、`/health`、前端入口、包 sha）+ 轮询命令对线上 `/health` 实测 + 回滚命令的临时目录模拟 + `routes/hosts.py`（单台详情才填 `active_job_count`） |
-| 2026-10-14 | **§0.5 第二次端到端实跑**（`42e09d25-20261013`→`fb08e34f`，#3700 生效；Owner 授权「闸门全过不停顿」）：阶段 A 第 6 步因 B5（#3653）OPEN 停下，Owner 确认 B5 已过 D9 后继续；前端源码与线上 B5 前端（`cb5c5233` 构建）相同，按 Owner 决定跳过换包；后端 00:17:34 重启后健康，无迁移、无 scan；canary `172-21-x-x` 返回 `digest-matched`；批量 `SUMMARY ok=14 converged=14 fail=0 skipped=34`，分布 48/48 `matched`。据此校准：① 阶段 C 第 1 步按单台详情的 `active_job_count` 选机实跑有效（`.100`、`.101` 各 13 个活跃 job，`.102` 为 0），解除待校对；② `digest-matched` 的 canary 不重启 Agent，调用后立即查询时 `last_heartbeat`（00:18:04）早于调用时刻（00:18:19），下一周期（00:19:04）才满足，第 4 步补「等一个心跳周期再判定」。§1.5 前端回滚命令仍未在生产执行，保留待校对 | 本次部署实跑 + #3700 生效证据评论 + #3653 后端身份协调评论 |
+历次端到端真机校准台账（2026-08-27 至 2026-10-14）归档在同目录 [calibration-log.md](calibration-log.md)。执行者在发现现场与本文不符并修改本文后，必须在同 PR 于该文件追加一条校准记录行。
 
 ## 踩坑守卫（负向约束）
 

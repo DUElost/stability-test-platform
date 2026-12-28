@@ -742,10 +742,11 @@ func TestMonitor4ABootCompletedGateAndResumeEpochAdvancement(t *testing.T) {
 	}}
 
 	mgr, _ := NewManager(ManagerConfig{
-		HostID:                  "h-boot",
-		DefaultMonitorInterval:  40 * time.Millisecond,
-		MonitorFailureThreshold: 3,
-		RequireBootCompleted4A:  true,
+		HostID:                     "h-boot",
+		DefaultMonitorInterval:     40 * time.Millisecond,
+		MonitorFailureThreshold:    3,
+		RequireBootCompleted4A:     true,
+		BootCompletedRestartBudget: 50 * time.Millisecond,
 	}, exec, sink, ob, nil, nil)
 
 	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
@@ -791,7 +792,7 @@ func TestMonitor4ABootCompletedGateAndResumeEpochAdvancement(t *testing.T) {
 	rep := ob.waitReport(t, 3*time.Second)
 	mgr.Wait()
 	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED {
-		t.Fatalf("expected FAILED after 3 consecutive boot_completed failures, got %v", rep.GetTerminalStatus())
+		t.Fatalf("expected FAILED after exceeding the 50ms boot restart budget, got %v", rep.GetTerminalStatus())
 	}
 	if rep.GetExecutionEpoch() != 2 {
 		t.Fatalf("expected completion report to carry resumed epoch 2, got %d", rep.GetExecutionEpoch())
@@ -1649,10 +1650,11 @@ func TestOfflineExpectedSpecialtiesSkipImplicit4ABootCompletedGate(t *testing.T)
 	sink := &memSink{}
 	ob := newMemOutbox()
 	mgr, err := NewManager(ManagerConfig{
-		HostID:                  "h-offline-policy",
-		DefaultMonitorInterval:  15 * time.Millisecond,
-		MonitorFailureThreshold: 2,
-		RequireBootCompleted4A:  true,
+		HostID:                     "h-offline-policy",
+		DefaultMonitorInterval:     15 * time.Millisecond,
+		MonitorFailureThreshold:    2,
+		RequireBootCompleted4A:     true,
+		BootCompletedRestartBudget: time.Millisecond,
 	}, exec, sink, ob, nil, nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)

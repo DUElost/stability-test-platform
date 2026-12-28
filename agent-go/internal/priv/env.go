@@ -52,6 +52,7 @@ const (
 	DefaultProcNetRoute      = "/proc/net/route"
 	DefaultProcRoot          = "/proc"
 	DefaultIPForwardPath     = "/proc/sys/net/ipv4/ip_forward"
+	DefaultIPv6SysctlBase    = "/proc/sys/net/ipv6/conf"
 	USBNetLedgerFilename     = "usbnet-bindings.json"
 	USBNetLockFilename       = "usbnet-bindings.lock"
 
@@ -296,6 +297,7 @@ type Runtime struct {
 	ProcNetRoute      string
 	ProcRoot          string
 	IPForwardPath     string
+	IPv6SysctlBase    string
 
 	ConfTrustedUID     uint32
 	WrapperTrustedUID  uint32
@@ -354,6 +356,7 @@ func DefaultRuntime() *Runtime {
 		ProcNetRoute:      DefaultProcNetRoute,
 		ProcRoot:          DefaultProcRoot,
 		IPForwardPath:     DefaultIPForwardPath,
+		IPv6SysctlBase:    DefaultIPv6SysctlBase,
 
 		ConfTrustedUID:     0,
 		WrapperTrustedUID:  0,

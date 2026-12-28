@@ -728,7 +728,7 @@ def build_control_handler(
                 # ADR-0065: force=true 立即杀临界区进程组；普通 abort 保 grant。
                 job_runner_state = deps.job_runner_state
                 if job_runner_state is not None:
-                    requested = job_runner_state.request_abort(job_id, force=force)
+                    requested = job_runner_state.request_abort(job_id, force=force, from_control=True)
                 else:
                     requested = False
                 deps.coordinator.cancel_waiting_job(job_id)
@@ -759,6 +759,12 @@ def build_control_handler(
             ) or (
                 "spill_inputs" in payload
                 and ("fact_round_id" not in payload or not isinstance(payload["spill_inputs"], list))
+            ) or (
+                "host_device_serials" in payload
+                and (
+                    "fact_round_id" not in payload
+                    or not isinstance(payload["host_device_serials"], list)
+                )
             ):
                 logger.warning("control_scan_now_invalid_round_payload")
                 return {"ok": False, "error": "invalid scan round payload"}
@@ -770,7 +776,7 @@ def build_control_handler(
 
             round_args = {
                 key: payload[key]
-                for key in ("fact_round_id", "spill_inputs", "platform")
+                for key in ("fact_round_id", "spill_inputs", "platform", "host_device_serials")
                 if key in payload
             }
             ScanRunner.enqueue_scan_now(

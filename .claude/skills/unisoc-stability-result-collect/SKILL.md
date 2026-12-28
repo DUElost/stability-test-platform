@@ -1,6 +1,7 @@
 ---
 name: unisoc-stability-result-collect
-description: 展锐（UNISOC）稳定性专项 PlanRun 的结果收取 SOP（只读摸底 → Agent Scan-Result-GT 版本核对 → abort/终态 → 过滤 ADB 扫描上送 org → 控制面 merge → 冻结 DLE → 15.4 Yloginfo 交付）。触发时机：用户要求对展锐 Monkey / 开关机 / 休眠唤醒等专项「结果收取」「扫完上 15.4」「Ngong/15gong 交付」、同机混部 outside_run 拒收后补扫、Assert CausedBy 乱码需用 2026.12.01+ 重扫，或明确点名 host 短后缀（如 .82/.91）上的 P525 展锐 PlanRun。不得用于 MTK AEE / start_log_scan 路径（改走 monkey-aee-dedup-handoff）。
+description: 展锐（UNISOC）稳定性专项 PlanRun 结果收取、Scan-Result-GT 扫描合并与 15.4 Yloginfo 交付 SOP（人工显式调用；MTK AEE 改走 monkey-aee-dedup-handoff）。
+disable-model-invocation: true
 ---
 
 # 展锐稳定性结果收取 SOP

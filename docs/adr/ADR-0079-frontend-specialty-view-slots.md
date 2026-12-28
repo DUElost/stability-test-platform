@@ -1,12 +1,13 @@
 # ADR-0079：前端专项结果展示架构——统一平台底座与契约化专项视图插槽
 
-- 状态：**Accepted** v1.0（2026-12-12 Owner 确认「底座统一、插槽定制、契约驱动、原语复用」原则并批准先行固化为平台规范）
+- 状态：**Accepted** v1.1（2026-12-12 Owner 确认「底座统一、插槽定制、契约驱动、原语复用」原则并批准先行固化为平台规范；2026-12-21 v1.1 修订：同步 `ADR-0078 v1.1` 高频实时掌控面定位，复用既有 `PlanRunDetailPage` 入口与独立子组件挂载时沿用本 ADR 插槽注册表与四类原语）
 - 优先级：P1
 - 目标里程碑：M8
 - 日期：2026-12-12
 - 版本记录：
   - v1.0（2026-12-12）：初版定稿，确立前端专项结果展示的「统一底座 + 契约化专项视图插槽（Shell + Specialty Slots）」架构、四类数据形态原语复用模型、前后端契约分工与渐进落地路径。
-- 决策者：Owner（2026-12-12 裁决拍板）；起草：Claude Code
+  - v1.1（2026-12-21）：依批次 `V2-S4` `#4576` v1.2 同步关联区与 §5 阶段 3——对齐 `ADR-0078 v1.1` 摒弃重型前端编排 UI、聚焦高频实时掌控面的定位，明确 `V2-S4` 复用既有 `PlanRunDetailPage` 入口并以独立子组件挂载时沿用本 ADR 插槽注册表与四类原语组件。
+- 决策者：Owner（2026-12-12 裁决拍板、2026-12-21 `#4576` v1.1 同步裁决）；起草：Claude Code
 - 标签：前端架构, 专项视图, 可观测性, 契约驱动
 - 归属域：semantic-ownership frontend-specialty-views
 - 关联：
@@ -15,7 +16,7 @@
   [ADR-0068](./ADR-0068-specialty-segment-evidence.md)（开关机与 Aging DDR 段级设备执行量与证据归属）；
   [ADR-0070](./ADR-0070-plan-run-subplan-tree-and-log-rollup.md)（父子 PlanRun 树与根级聚合边界）；
   [ADR-0072](./ADR-0072-specialty-registry-and-plan-contract.md)（8 专项规范分类注册表 `specialty_registry.py` 与 `plan_snapshot` 冻结 `specialty_key`）；
-  [ADR-0078](./ADR-0078-v2-frontend-openapi-ws-and-workbench.md)（V2 前端 OpenAPI 自动类型生成、原生 WS/SSE 与六阶段工作台）；
+  [ADR-0078](./ADR-0078-v2-frontend-openapi-ws-and-workbench.md)（V2 前端 OpenAPI 自动类型生成、原生 WS/SSE 增量推流与高频实时掌控面）；
   [`docs/design/2026-11-23-frontend-ui-governance-contract.md`](../design/2026-11-23-frontend-ui-governance-contract.md)（前端 UI 治理契约）；
   `#4467`、`#4468`、`#4469`、`#4263`、`#4296`。
 
@@ -119,7 +120,7 @@
 
 1. **阶段 1（底座注册表 + `aging-ddr` 标杆）**：落地前端 `SpecialtyViewRegistry` 与 3 个标准插槽；承接 `#4467`（Aging DDR CSV/JSON 产物登记与结构化摘要展示），并协同 ADR-0068（`#4263`）段级证据落地；同步推进底座级能力 `#4468`（USB 供电档位与运行期最低电量）与 `#4469`（UNIVIEW 事件摘要与终态前补拉）。
 2. **阶段 2（轮次型原语复用验证）**：将 `power-cycle` 与 `sleep` 接入同一套轮次/进度型原语组件；为 `flash` 接入状态迁移/阶段漏斗型原语。
-3. **阶段 3（与 V2 六阶段工作台合流）**：在 ADR-0078 竖切 4 六阶段工作台重构中直接沿用本 ADR 的插槽注册表与四类原语组件，避免 V1 到 V2 的重复建设。
+3. **阶段 3（与 V2 高频实时掌控面合流）**：在 `ADR-0078 v1.1` 竖切 4（`V2-S4`）高频实时掌控面复用既有 `PlanRunDetailPage` 入口并以独立子组件挂载时，直接沿用本 ADR 的插槽注册表与四类原语组件，避免 V1 到 V2 的重复建设。
 
 ---
 

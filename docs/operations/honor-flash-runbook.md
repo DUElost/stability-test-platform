@@ -487,13 +487,20 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/plans/<PLAN_ID>/run -H "$AUTH" \
 
 适用条件：对已关机、无 ADB 的 `MLD_NX2` / `MLD_NX3` 等 MTK 设备（USB 枚举 `0e8d:2046`），
 经可控 USB Hub 走 `flash_firmware@1.4.3+` 的 `vbus_cycle` 触发刷机，以及现场换接 Hub
-上行口或调整端口线缆后恢复作业。
+上行口或调整端口线缆后恢复作业。展锐 BSL VBUS 使用 `1782:4d00` 入口，按
+[`unisoc-bsl-vbus-flash-runbook.md`](./unisoc-bsl-vbus-flash-runbook.md) 执行。
 
 ### 10.1 前置核查与槽位同步
 
 > 警告：操作者不得在 Hub 上行口仍接入 USB 3.0 根集线器（`Bus 002` 下存在 `0bda:0411`
 > 伴生 Hub）时启动批量 `vbus_cycle` 刷机。USB 3.0 口上 `uhubctl` 无法切断物理 5V VBUS，
 > 设备不会冷重启进入 Preloader，导致 120s 扫口超时失败。
+>
+> 展锐实测环境差异（2026-12-23）：10 台 P532AA 目标 host 的 `Bus 002` 下仍有
+> `0bda:0411` 伴随 Hub（Realtek 双总线伴随 Hub、外接供电、上游仍接 USB 3.0）；
+> `uhubctl -l 1-5.x -p <port> -a off/on` 同时切换 `2-5.x` 与 `1-5.x` 伴随口供电，
+> P532AA 切电后仍枚举 `1782:4d00` 并完成 170 台刷机。操作者不得将该结果无条件外推到
+> 其它 Hub 型号或换口后的拓扑，展锐流程必须按 `unisoc-bsl-vbus-flash-runbook.md` 做单口验证。
 
 > 警告：物理换插 Agent host 的 USB 主口或拔插设备线缆后，Hub 根路径（如 `1-9` 与 `1-10`）
 > 与端口映射会漂移。操作者必须先重新核对实时 sysfs 串号并下发
@@ -557,6 +564,11 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/plans/<PLAN_ID>/run -H "$AUTH" \
 
 以下各条均为对操作者的要求：
 
+- 放量前第一步，操作者必须确认控制面当前发布与目标 host 的 Agent 代码已对齐：查询
+  `GET /api/v1/hosts/<host_id>`，核对 `agent_code_sync_status == "matched"` 且
+  `agent_code_revision == expected_code_revision`；如果存在 `drift`，操作者必须先按
+  [`agent-version-and-hot-update.md`](./agent-version-and-hot-update.md) 完成 hot-update 或控制面发布后再继续，
+  不得在代码漂移时触发刷机 PlanRun。
 - 同一 Agent host 上每次下发的 `vbus_cycle` PlanRun 必须控制在每批不超过 2 台设备，
   且必须在上一批 PlanRun 到达终态后再触发下一批；同一主机刷机锁串行执行、单台约需 5–6 分钟，
   同 host 堆叠多批会触发 15 分钟 `pending_timeout`。

@@ -11,7 +11,7 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -63,7 +63,9 @@ from backend.services.plan_dispatcher_sync import (
 )
 from backend.services.plan_parameter_projection import project_draft, project_saved_plan
 from backend.services.plan_contract import (
+    V2_TRIGGER_ANCHOR_CREATED_BY,
     evaluate_plan_contract_warnings,
+    is_v2_trigger_anchor_plan,
     synthesize_standard_presteps_draft,
 )
 from backend.services.device_return import devices_with_open_debt_sync
@@ -750,6 +752,25 @@ def _plan_steps_include_legacy_aee_scripts(steps: list[PlanStep]) -> bool:
     return any(step.script_name in LEGACY_AEE_SCRIPT_NAMES for step in steps)
 
 
+_SYSTEM_V2_ANCHOR_PLAN_IMMUTABLE_CODE = "SYSTEM_V2_ANCHOR_PLAN_IMMUTABLE"
+
+
+def _raise_if_v2_trigger_anchor_plan(
+    plan: Plan | None,
+    *,
+    status_code: int = 403,
+    message: str = "system V2 trigger anchor plan is immutable and cannot be modified or executed via V1 API",
+) -> None:
+    if is_v2_trigger_anchor_plan(plan):
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": _SYSTEM_V2_ANCHOR_PLAN_IMMUTABLE_CODE,
+                "message": message,
+            },
+        )
+
+
 def _raise_if_hidden_legacy_aee_plan(plan: Plan | None, steps: list[PlanStep]) -> None:
     if plan is None:
         raise HTTPException(status_code=404, detail="plan not found")
@@ -1056,11 +1077,21 @@ def _validate_plan_dag(
             )
 
     if next_plan_id is not None:
-        _raise_if_hidden_next_plan(db, db.get(Plan, next_plan_id), next_plan_id)
-    if on_fail_plan_id is not None:
-        _raise_if_hidden_on_fail_plan(
-            db, db.get(Plan, on_fail_plan_id), on_fail_plan_id,
+        next_plan = db.get(Plan, next_plan_id)
+        _raise_if_v2_trigger_anchor_plan(
+            next_plan,
+            status_code=409,
+            message=f"next_plan_id {next_plan_id} cannot reference a system V2 trigger anchor plan",
         )
+        _raise_if_hidden_next_plan(db, next_plan, next_plan_id)
+    if on_fail_plan_id is not None:
+        on_fail_plan = db.get(Plan, on_fail_plan_id)
+        _raise_if_v2_trigger_anchor_plan(
+            on_fail_plan,
+            status_code=409,
+            message=f"on_fail_plan_id {on_fail_plan_id} cannot reference a system V2 trigger anchor plan",
+        )
+        _raise_if_hidden_on_fail_plan(db, on_fail_plan, on_fail_plan_id)
 
     if next_plan_id is None and on_fail_plan_id is None:
         return
@@ -1278,7 +1309,9 @@ def append_chain_tail(
     """
     # 锁内走到真正链尾(#281 二轮 P1):每个节点 FOR UPDATE + refresh,
     # 不信加锁前的值——并发追加后原"链尾"已非尾时继续走到新尾并加锁。
+    _raise_if_v2_trigger_anchor_plan(db.get(Plan, plan_id))
     tail = _lock_chain_tail(db, plan_id)
+    _raise_if_v2_trigger_anchor_plan(tail)
     tail_steps = db.query(PlanStep).filter(PlanStep.plan_id == tail.id)\
         .order_by(PlanStep.stage, PlanStep.sort_order).all()
     _raise_if_hidden_legacy_aee_plan(tail, tail_steps)
@@ -1418,6 +1451,13 @@ def list_plans(
             raise HTTPException(status_code=404, detail="specialty not found")
         plans = plans.filter(Plan.specialty_id == spec.id)
 
+    # H3 锚点隔离（#4683）：排除 V2 系统锚点 Plan，同时保留 created_by IS NULL 的存量 Plan。
+    plans = plans.filter(
+        or_(
+            Plan.created_by.is_(None),
+            Plan.created_by != V2_TRIGGER_ANCHOR_CREATED_BY,
+        )
+    )
     hidden_ids = select(PlanStep.plan_id).where(
         PlanStep.script_name.in_(sorted(LEGACY_AEE_SCRIPT_NAMES))
     )
@@ -1453,6 +1493,8 @@ def get_plan(
     _current_user: User = Depends(get_current_active_user),
 ):
     plan = db.get(Plan, plan_id)
+    if is_v2_trigger_anchor_plan(plan):
+        raise HTTPException(status_code=404, detail="plan not found")
     steps = db.query(PlanStep).filter(PlanStep.plan_id == plan_id)\
         .order_by(PlanStep.stage, PlanStep.sort_order).all()
     _raise_if_hidden_legacy_aee_plan(plan, steps)
@@ -1476,9 +1518,11 @@ def get_plan_parameter_projection(
     _current_user: User = Depends(get_current_active_user),
 ):
     plan = db.get(Plan, plan_id)
+    if plan is None or is_v2_trigger_anchor_plan(plan):
+        _projection_plan_not_found()
     steps = db.query(PlanStep).filter(PlanStep.plan_id == plan_id)\
         .order_by(PlanStep.stage, PlanStep.sort_order).all()
-    if plan is None or _plan_steps_include_legacy_aee_scripts(steps):
+    if _plan_steps_include_legacy_aee_scripts(steps):
         _projection_plan_not_found()
     metadata = _fetch_script_metadata(db, steps)
     project_log_profile = resolve_project_log_profile_static(
@@ -1549,6 +1593,7 @@ def update_plan(
         db.execute(text("SELECT id FROM plan WHERE id = :pid FOR UPDATE"), {"pid": plan_id})
 
     plan = db.get(Plan, plan_id)
+    _raise_if_v2_trigger_anchor_plan(plan)
     steps = db.query(PlanStep).filter(PlanStep.plan_id == plan_id)\
         .order_by(PlanStep.stage, PlanStep.sort_order).all()
     _raise_if_hidden_legacy_aee_plan(plan, steps)
@@ -1756,6 +1801,7 @@ def delete_plan(
     expected_updated_at: Optional[datetime] = Query(default=None),
 ):
     plan = db.get(Plan, plan_id)
+    _raise_if_v2_trigger_anchor_plan(plan)
     steps = db.query(PlanStep).filter(PlanStep.plan_id == plan_id)\
         .order_by(PlanStep.stage, PlanStep.sort_order).all()
     _raise_if_hidden_legacy_aee_plan(plan, steps)
@@ -1876,6 +1922,7 @@ def preview_plan_run(
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_active_user),
 ):
+    _raise_if_v2_trigger_anchor_plan(db.get(Plan, plan_id))
     pool_id, alias_name = resolve_requested_network_pool_id(
         payload.network_pool_id, payload.wifi_pool_id,
     )
@@ -1909,6 +1956,7 @@ def run_plan(
     ``prepare_plan_run`` creates a ``QUEUED`` PlanRun; the admission pump
     verifies, syncs, and materialises jobs asynchronously.
     """
+    _raise_if_v2_trigger_anchor_plan(db.get(Plan, plan_id))
     # ADR-0067 v1.1 D4.4：升级窗口内携带旧 stp-l1-v1 / stp-l1-v2 指纹一律返回
     # 409 PLAN_CONFIRMATION_CHANGED（先于易变资源池/准入校验，确保前端清空旧预览
     # 并触发重新预览获取 v3 指纹，零 DB 写入）。

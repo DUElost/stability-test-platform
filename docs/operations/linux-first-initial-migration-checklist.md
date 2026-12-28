@@ -104,8 +104,7 @@
 26. 明确外部依赖落点：
    - `STP_AEE_NFS_ROOT`（中心存储挂载主键）
    - `STP_AEE_CIFS_ROOT` / `STP_WATCHER_NFS_BASE_DIR`（已删除，#289——配置 `STP_AEE_NFS_ROOT`）
-   - `STP_DEDUP_SCAN_SCRIPT`
-   - `STP_DEDUP_SCAN_PYTHON`
+   - ~~`STP_DEDUP_SCAN_SCRIPT`~~ / ~~`STP_DEDUP_SCAN_PYTHON`~~（已移除，#3075 收口——改由 `STP_DEDUP_SCAN_PACKAGE_REF` 包引用）
 27. 确认 Linux 控制平面可访问相关共享存储和 scan 工具。
 
 ## G. 预发布环境落地

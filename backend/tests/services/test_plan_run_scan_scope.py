@@ -15,6 +15,7 @@ from backend.services.plan_run_scan_scope import (
     build_scan_now_payload,
     iter_plan_run_scan_hosts,
     load_plan_run_device_serials,
+    load_plan_run_host_platform_serials,
     load_plan_run_scan_scope,
     run_date_stamp_from_started_at,
     xls_row_matches_serials,
@@ -23,7 +24,8 @@ from backend.services.plan_run_scan_scope import (
 
 def test_only_shadow_payload_adds_fact_keys():
     with patch("backend.services.plan_run_scan_scope.load_plan_run_scan_scope", return_value=(["sn"], ["1104"])), \
-         patch("backend.services.plan_run_scan_scope.load_plan_run_platform_serials", return_value=["sn"]):
+         patch("backend.services.plan_run_scan_scope.load_plan_run_platform_serials", return_value=["sn"]), \
+         patch("backend.services.plan_run_scan_scope.load_plan_run_host_platform_serials", return_value=["host-sn"]):
         current = build_scan_now_payload(None, 8, "host", is_final=True)
         assert json.dumps(current) == json.dumps({
             "plan_run_id": 8, "is_final": True,
@@ -32,13 +34,78 @@ def test_only_shadow_payload_adds_fact_keys():
         spill = [{"dle_id": "event", "remote_path": "/center/devices/8/event", "occurrence_key": "a" * 64}]
         shadow = build_scan_now_payload(None, 8, "host", is_final=True, fact_round_id=12, spill_inputs=spill)
         assert shadow == {**current, "fact_round_id": 12, "spill_inputs": spill, "platform": "mtk"}
+        assert "host_device_serials" not in shadow
         unisoc_shadow = build_scan_now_payload(
             None, 8, "host", is_final=True, fact_round_id=14, spill_inputs=[], platform="unisoc",
         )
         assert unisoc_shadow["platform"] == "unisoc"
+        assert unisoc_shadow["host_device_serials"] == ["host-sn"]
         assert build_scan_now_payload(None, 8, "host", fact_round_id=13)["spill_inputs"] == []
         with pytest.raises(ValueError):
             build_scan_now_payload(None, 8, "host", spill_inputs=[])
+
+
+def test_unisoc_shadow_payload_carries_host_local_started_serials(
+    db_session, sample_plan_run, sample_plan, sample_device, sample_host,
+):
+    """#4600-1：device_serials 保持全 Run；host_device_serials 仅含本机已启动 Job 的展锐串号。"""
+    host_b = Host(
+        id="h-shadow-b",
+        hostname="h-shadow-b",
+        name="h-shadow-b",
+        ip="192.0.2.211",
+        ip_address="192.0.2.211",
+        status=HostStatus.ONLINE.value,
+        last_heartbeat=datetime.now(timezone.utc),
+    )
+    device_local = Device(
+        serial="UNI-LOCAL-STARTED", host_id=sample_host.id, status="ONLINE", platform="UNISOC",
+    )
+    device_local_unstarted = Device(
+        serial="UNI-LOCAL-NEVER", host_id=sample_host.id, status="ONLINE", platform="UNISOC",
+    )
+    device_remote = Device(
+        serial="UNI-REMOTE-STARTED", host_id=host_b.id, status="ONLINE", platform="UNISOC",
+    )
+    db_session.add_all([host_b, device_local, device_local_unstarted, device_remote])
+    db_session.flush()
+    now = datetime.now(timezone.utc)
+    db_session.add_all([
+        JobInstance(
+            plan_run_id=sample_plan_run.id, plan_id=sample_plan.id,
+            device_id=device_local.id, host_id=sample_host.id,
+            status=JobStatus.ABORTED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            started_at=now,
+        ),
+        JobInstance(
+            plan_run_id=sample_plan_run.id, plan_id=sample_plan.id,
+            device_id=device_local_unstarted.id, host_id=sample_host.id,
+            status=JobStatus.ABORTED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            started_at=None,
+        ),
+        JobInstance(
+            plan_run_id=sample_plan_run.id, plan_id=sample_plan.id,
+            device_id=device_remote.id, host_id=host_b.id,
+            status=JobStatus.COMPLETED.value,
+            pipeline_def={"lifecycle": {"init": [], "teardown": []}},
+            started_at=now,
+        ),
+    ])
+    db_session.commit()
+
+    payload = build_scan_now_payload(
+        db_session, sample_plan_run.id, sample_host.id,
+        is_final=True, fact_round_id=21, platform="unisoc",
+    )
+    assert set(payload["device_serials"]) == {
+        "UNI-LOCAL-STARTED", "UNI-LOCAL-NEVER", "UNI-REMOTE-STARTED",
+    }
+    assert payload["host_device_serials"] == ["UNI-LOCAL-STARTED"]
+    assert load_plan_run_host_platform_serials(
+        db_session, sample_plan_run.id, sample_host.id, "unisoc",
+    ) == ["UNI-LOCAL-STARTED"]
 
 
 def test_shadow_serials_are_mtk_partition_only_while_current_keeps_mixed_run(

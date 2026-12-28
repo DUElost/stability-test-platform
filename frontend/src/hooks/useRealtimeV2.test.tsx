@@ -12,7 +12,7 @@ import {
   v2DashboardWsUrl,
   v2EventsStreamUrl,
 } from './useRealtimeV2';
-import { deviceKeys, planRunKeys } from '@/utils/api/queryKeys';
+import { deviceKeys, planRunKeys, v2Keys } from '@/utils/api/queryKeys';
 import { SOCKET_MESSAGE_TYPES } from '@/utils/socketEvents';
 
 const mockRefreshAccessToken = vi.fn();
@@ -393,5 +393,389 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     } finally {
       vi.stubGlobal('EventSource', OriginalES);
     }
+  });
+
+  it('handles all 10 v2.* JSON events with precise invalidation / partial patch', () => {
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+    const patch = (type: string, room: string, payload: Record<string, unknown>) =>
+      applyRealtimeDeltaPatch(qc, {
+        type,
+        room,
+        payload,
+        timestamp: '2026-12-21T10:00:00Z',
+      });
+
+    const initialSixStage = [
+      'FLASH',
+      'PRE_TEST',
+      'TEST_LAUNCH',
+      'LOOP',
+      'POST_TEST',
+      'FINALIZATION',
+    ].map((stage) => ({
+      stage,
+      status: 'PENDING',
+      proto_stage: '',
+      track: '',
+      step_id: '',
+      outcome: '',
+      message: '',
+      emitted_at_unix_ms: 0,
+      execution_epoch: 1,
+      lease_fencing_token: 1,
+      observed: false,
+    }));
+    qc.setQueryData(v2Keys.planRunLiveState(42), {
+      plan_run_id: 42,
+      execution_engine: 'v2',
+      stages: {
+        FLASH: 'PENDING',
+        PRE_TEST: 'PENDING',
+        TEST_LAUNCH: 'PENDING',
+        LOOP: 'PENDING',
+        POST_TEST: 'PENDING',
+        FINALIZATION: 'PENDING',
+      },
+      jobs: [
+        {
+          job_id: 101,
+          status: 'PENDING',
+          execution_epoch: 1,
+          lease_fencing_token: 1,
+          launch_receipt: { present: false, verified: false },
+          collector_health: { status: 'UNSPECIFIED', alert_active: false, blind: false },
+          six_stage_progress: initialSixStage,
+          stream_state: {},
+        },
+      ],
+    });
+
+    // 1) launch_receipt patches job status + receipt
+    expect(
+      patch('v2.job.launch_receipt', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        specialty_key: 'stability',
+        active_pid: 123,
+        verified: true,
+        execution_epoch: 1,
+      }),
+    ).toBe(true);
+    let live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].status).toBe('RUNNING');
+    expect(live?.jobs[0].launch_receipt).toMatchObject({
+      present: true,
+      verified: true,
+      active_pid: 123,
+      specialty_key: 'stability',
+    });
+
+    // 2) stage_progress: real U1 JobProgressBridge payload (stage=WORKFLOW_STAGE_*,
+    //    stage_key=FLASH, outcome UNSPECIFIED/SUCCEEDED) updates the fixed 6-slot cache in place.
+    expect(
+      patch('v2.job.stage_progress', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_FLASH',
+        stage_key: 'FLASH',
+        track: '',
+        step_id: 'flash_1',
+        outcome: 'UNSPECIFIED',
+        message: '',
+        emitted_at_unix_ms: 1111,
+        execution_epoch: 1,
+        lease_fencing_token: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[0]).toMatchObject({
+      stage: 'FLASH',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_1',
+      outcome: 'UNSPECIFIED',
+      observed: true,
+    });
+    expect(
+      live?.jobs[0].six_stage_progress.filter((row: any) => row.stage === 'FLASH'),
+    ).toHaveLength(1);
+    expect(live?.jobs[0].current_stage).toMatchObject({
+      stage: 'FLASH',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_1',
+    });
+    expect(live?.stages.FLASH).toBe('RUNNING');
+    expect(live?.stages.WORKFLOW_STAGE_FLASH).toBeUndefined();
+
+    expect(
+      patch('v2.job.stage_progress', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_FLASH',
+        stage_key: 'FLASH',
+        track: '',
+        step_id: 'flash_2',
+        outcome: 'SUCCEEDED',
+        message: 'flash done',
+        emitted_at_unix_ms: 2222,
+        execution_epoch: 1,
+        lease_fencing_token: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[0]).toMatchObject({
+      stage: 'FLASH',
+      status: 'SUCCEEDED',
+      proto_stage: 'WORKFLOW_STAGE_FLASH',
+      step_id: 'flash_2',
+      outcome: 'SUCCEEDED',
+      observed: true,
+    });
+    expect(live?.stages.FLASH).toBe('SUCCEEDED');
+    expect(live?.stages.WORKFLOW_STAGE_FLASH).toBeUndefined();
+
+    // fallback without stage_key strips WORKFLOW_STAGE_ prefix; empty outcome -> RUNNING
+    expect(
+      patch('v2.job.stage_progress', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        device_serial: 'SN-1',
+        stage: 'WORKFLOW_STAGE_PRE_TEST',
+        track: '',
+        step_id: 'pre_1',
+        outcome: '',
+        message: '',
+        emitted_at_unix_ms: 3333,
+        execution_epoch: 1,
+        lease_fencing_token: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].six_stage_progress).toHaveLength(6);
+    expect(live?.jobs[0].six_stage_progress[1]).toMatchObject({
+      stage: 'PRE_TEST',
+      status: 'RUNNING',
+      proto_stage: 'WORKFLOW_STAGE_PRE_TEST',
+      step_id: 'pre_1',
+    });
+    expect(live?.stages.PRE_TEST).toBe('RUNNING');
+    expect(live?.stages.WORKFLOW_STAGE_PRE_TEST).toBeUndefined();
+
+    // 3) collector.health_alert patches health + invalidates log-monitor
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.collector.health_alert', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        host_id: 'host-1',
+        device_serial: 'SN-1',
+        status: 'ERROR',
+        detail: 'adb denied',
+        execution_epoch: 1,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].collector_health).toMatchObject({
+      status: 'ERROR',
+      alert_active: true,
+      blind: true,
+      detail: 'adb denied',
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunLogMonitor(42),
+    });
+
+    // 4) log.occurrence invalidates log-monitor
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.log.occurrence', 'plan_run:42', {
+        plan_run_id: 42,
+        job_id: 101,
+        occurrence_key: 'occ-1',
+        issue_signature: 'mtk|NE|x',
+        risk_level: 'A',
+      }),
+    ).toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunLogMonitor(42),
+    });
+
+    // 5) log.representative_verified invalidates log-monitor
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.log.representative_verified', 'plan_run:42', {
+        plan_run_id: 42,
+        grant_id: 'grant-1',
+        object_key: 'runs/42/rep.gz',
+        sha256: 'a'.repeat(64),
+        size_bytes: 128,
+      }),
+    ).toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunLogMonitor(42),
+    });
+
+    // 6) job.completed patches terminal status/stream watermark + invalidates log-monitor
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.job.completed', 'plan_run:42', {
+        job_id: 101,
+        plan_run_id: 42,
+        terminal_status: 'COMPLETED',
+        lease_disposition: 'released',
+        log_stream_final_seq: 5,
+        log_occurrence_count: 3,
+        log_stream_complete: true,
+      }),
+    ).toBe(true);
+    live = qc.getQueryData<Record<string, any>>(v2Keys.planRunLiveState(42));
+    expect(live?.jobs[0].status).toBe('COMPLETED');
+    expect(live?.jobs[0].stream_state).toMatchObject({
+      terminal_status: 'COMPLETED',
+      lease_disposition: 'released',
+      log_stream_final_seq: 5,
+      log_occurrence_count: 3,
+      log_stream_complete: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunLogMonitor(42),
+    });
+
+    // 7) delivery.package_frozen invalidates projection / package / list keys
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.delivery.package_frozen', 'plan_run:42', {
+        package_id: 'pkg-1',
+        root_plan_run_id: 42,
+        plan_run_ids: [42, 43],
+        status: 'PENDING_EXPORT',
+      }),
+    ).toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjection(42),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjection(43),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.freezePackage('pkg-1'),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.freezePackagesAll(),
+    });
+
+    // 8) delivery.export_status patches cached export and invalidates all related keys
+    qc.setQueryData(v2Keys.deliveryExport('exp-1'), {
+      export_id: 'exp-1',
+      package_id: 'pkg-1',
+      status: 'PENDING',
+    });
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.delivery.export_status', 'plan_run:42', {
+        export_id: 'exp-1',
+        package_id: 'pkg-1',
+        root_plan_run_id: 42,
+        status: 'RUNNING',
+        attempt: 1,
+      }),
+    ).toBe(true);
+    expect(qc.getQueryData<Record<string, unknown>>(v2Keys.deliveryExport('exp-1'))).toMatchObject({
+      status: 'RUNNING',
+      attempt: 1,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryExport('exp-1'),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryExports('pkg-1'),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.freezePackage('pkg-1'),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjection(42),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.deliveryProjectionAll(),
+    });
+
+    // 9/10) host.telemetry_edge & device.offline_edge patch fleet telemetry + invalidate fleet keys
+    qc.setQueryData(v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }), {
+      v2_enabled: true,
+      kv_available: true,
+      hosts: [
+        { host_id: 'host-1', present: false, agent_instance_id: 'inst-1', observed_at_unix_ms: 0 },
+      ],
+      devices: [{ serial: 'SN-1', host_id: 'host-1', adb_state: 'device' }],
+    });
+    invalidateSpy.mockClear();
+    expect(
+      patch('v2.host.telemetry_edge', 'fleet:devices', {
+        host_id: 'host-1',
+        status: 'ONLINE',
+        agent_instance_id: 'inst-2',
+        edges: ['online'],
+        device_count: 1,
+        online_device_count: 1,
+        observed_at_unix_ms: 12345,
+      }),
+    ).toBe(true);
+    const fleet = qc.getQueryData<Record<string, any>>(
+      v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }),
+    );
+    expect(fleet?.hosts[0]).toMatchObject({
+      present: true,
+      status: 'ONLINE',
+      agent_instance_id: 'inst-2',
+      observed_at_unix_ms: 12345,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.fleetLiveTelemetryAll(),
+    });
+
+    // OFFLINE edge must not optimistically patch present: true
+    expect(
+      patch('v2.host.telemetry_edge', 'fleet:devices', {
+        host_id: 'host-1',
+        status: 'OFFLINE',
+        agent_instance_id: 'inst-2',
+        edges: ['offline'],
+        device_count: 1,
+        online_device_count: 0,
+        observed_at_unix_ms: 12399,
+      }),
+    ).toBe(true);
+    const fleetOffline = qc.getQueryData<Record<string, any>>(
+      v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }),
+    );
+    expect(fleetOffline?.hosts[0]).toMatchObject({
+      present: false,
+      status: 'OFFLINE',
+      observed_at_unix_ms: 12399,
+    });
+
+    expect(
+      patch('v2.device.offline_edge', 'fleet:devices', {
+        serial: 'SN-1',
+        host_id: 'host-1',
+        reason: 'kv_ttl_expired',
+        expired_revision: 9,
+      }),
+    ).toBe(true);
+    const fleetAfter = qc.getQueryData<Record<string, any>>(
+      v2Keys.fleetLiveTelemetry({ host_ids: ['host-1'] }),
+    );
+    expect(fleetAfter?.devices[0].adb_state).toBe('offline');
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.fleetLiveTelemetryAll(),
+    });
   });
 });

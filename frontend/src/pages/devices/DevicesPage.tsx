@@ -12,6 +12,7 @@ import {
   type DeviceStatus,
   type DeviceTableData,
 } from '@/components/device/ExpandableDeviceTable';
+import { V2FleetTelemetryOverlay } from '@/components/fleet/V2FleetTelemetryOverlay';
 import DeviceBulkActionBar from '@/components/device/DeviceBulkActionBar';
 import { AddDeviceModal } from './components/AddDeviceModal';
 import { BatchEditDeviceTagsDialog, type DeviceTagOperation } from './components/BatchEditDeviceTagsDialog';
@@ -310,6 +311,11 @@ export default function DevicesPage() {
   const formattedDevices: DeviceTableData[] = useMemo(
     () => (pageQ.data?.items ?? []).map(toDeviceTableData),
     [pageQ.data?.items],
+  );
+  // #4576 §3 U3：仅当前可见页设备串号进有界 KV 查询（V1 行与 v2_enabled=false 零影响）。
+  const v2VisibleSerials = useMemo(
+    () => formattedDevices.map((device) => device.serial).filter((serial): serial is string => Boolean(serial)),
+    [formattedDevices],
   );
 
   // 契约 §6.1 规则 1：?drawer= 深链目标不在当前页时，经 GET /devices/{id} 独立加载
@@ -1031,6 +1037,8 @@ export default function DevicesPage() {
           </div>
         </div>
       )}
+
+      <V2FleetTelemetryOverlay variant="devices" serials={v2VisibleSerials} className="mb-2" />
 
       {/* Device Table（视口锁高 + 服务端分页 + 独立三级 Facets + 固定分页底栏） */}
       <div className="flex flex-1 min-h-0 flex-col">

@@ -1,7 +1,7 @@
 """V2 根任务树三维结束投影与双平台 JIRA 交付引擎 API 路由（ADR-0077 D1/D2）。
 
 挂载前缀：/api/v2/delivery
-- 全部端点要求登录（get_current_active_user）；
+- 全部端点要求登录（get_current_active_user_async）；
 - 查询端点只读聚合 PostgreSQL 实时事实表，零写副作用；
 - A 段冻结预览包恒标 PENDING_EXPORT，不写 15.4 共享根、不调外部 merge CLI；
 - B 段导出执行器与前端工作台分别归属 V2-S3-U4 / V2-S4。
@@ -18,8 +18,9 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.response import ApiResponse, ok
-from backend.api.routes.auth import User, get_current_active_user
+from backend.api.routes.auth import User, get_current_active_user_async
 from backend.api.schemas.delivery_v2 import (
+    DeliveryV2ExportCancelIn,
     DeliveryV2ExportClaimIn,
     DeliveryV2ExportClaimOut,
     DeliveryV2ExportCompleteIn,
@@ -34,6 +35,7 @@ from backend.api.schemas.delivery_v2 import (
 )
 from backend.core.database import get_async_db
 from backend.services.delivery_export_v2 import (
+    cancel_delivery_export,
     claim_delivery_export,
     complete_delivery_export,
     get_delivery_export,
@@ -70,7 +72,7 @@ def _raise_http(exc: DeliveryV2Error) -> None:
 async def get_delivery_projection(
     plan_run_id: int,
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """只读根任务树三维结束投影（执行态 x 日志收敛态 x 交付态）。"""
     try:
@@ -88,7 +90,7 @@ async def post_freeze_package(
     body: DeliveryV2FreezePackageIn,
     request: Request,
     db: AsyncSession = Depends(get_async_db),
-    user: User = Depends(get_current_active_user),
+    user: User = Depends(get_current_active_user_async),
 ):
     """创建 A 段只读冻结预览包（强门禁 + 双平台按 Build 切片，恒标 PENDING_EXPORT）。"""
     try:
@@ -114,7 +116,7 @@ async def get_freeze_packages(
     root_plan_run_id: Optional[int] = Query(default=None, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """列出近期冻结交付包摘要（可按根任务树过滤）。"""
     try:
@@ -133,7 +135,7 @@ async def get_freeze_packages(
 async def get_freeze_package(
     package_id: str,
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """读取冻结交付包 manifest 详情（校验 manifest_sha256 完整性）。"""
     try:
@@ -149,7 +151,7 @@ async def download_freeze_package_file(
     artifact_kind: str,
     slice_key: Optional[str] = Query(default=None),
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """按白名单下载 A 段冻结产物（兼容 local 文件与零挂载 object_store 字节流）。"""
     try:
@@ -180,7 +182,7 @@ async def post_delivery_export(
     body: DeliveryV2ExportRequestIn,
     request: Request,
     db: AsyncSession = Depends(get_async_db),
-    user: User = Depends(get_current_active_user),
+    user: User = Depends(get_current_active_user_async),
 ):
     """人工触发 B 段受控导出（强校验 manifest_sha256 并派发至 15.4/8.31 stp-exporter）。"""
     try:
@@ -208,7 +210,7 @@ async def get_package_delivery_exports(
     package_id: str,
     limit: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """列出指定冻结包的 B 段受控导出历史。"""
     try:
@@ -225,11 +227,39 @@ async def get_package_delivery_exports(
 async def get_delivery_export_status(
     export_id: str,
     db: AsyncSession = Depends(get_async_db),
-    _user: User = Depends(get_current_active_user),
+    _user: User = Depends(get_current_active_user_async),
 ):
     """查询单个 B 段受控导出任务状态与回执。"""
     try:
         result = await get_delivery_export(db, export_id)
+    except DeliveryV2Error as exc:
+        _raise_http(exc)
+    return ok(DeliveryV2ExportOut.model_validate(result))
+
+
+@router.post(
+    "/exports/{export_id}/cancel",
+    response_model=ApiResponse[DeliveryV2ExportOut],
+)
+async def post_cancel_delivery_export(
+    export_id: str,
+    request: Request,
+    body: Optional[DeliveryV2ExportCancelIn] = None,
+    db: AsyncSession = Depends(get_async_db),
+    user: User = Depends(get_current_active_user_async),
+):
+    """取消僵死导出任务释放局部唯一索引锁（保持冻结包 PENDING_EXPORT 可立即重发）。"""
+    try:
+        result = await cancel_delivery_export(
+            db,
+            export_id,
+            force=bool(body.force) if body is not None else False,
+            reason=body.reason if body is not None else None,
+            is_admin=(getattr(user, "role", None) == "admin"),
+            user_id=getattr(user, "id", None),
+            username=getattr(user, "username", None),
+            request=request,
+        )
     except DeliveryV2Error as exc:
         _raise_http(exc)
     return ok(DeliveryV2ExportOut.model_validate(result))
