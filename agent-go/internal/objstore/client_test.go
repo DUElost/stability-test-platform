@@ -355,3 +355,257 @@ func TestLiveRehearsalPresignedZstdTransfer(t *testing.T) {
 		t.Fatalf("live restored payload mismatch: got %d bytes, want %d bytes", restored.Len(), len(raw))
 	}
 }
+
+func TestU1CPClientRedirectNeverLeaksSecret(t *testing.T) {
+	var mu sync.Mutex
+	targetHits := 0
+	leakedSecret := ""
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		if s := r.Header.Get("X-Agent-Secret"); s != "" {
+			leakedSecret = s
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer targetSrv.Close()
+
+	for _, statusCode := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			mu.Lock()
+			targetHits = 0
+			leakedSecret = ""
+			mu.Unlock()
+
+			cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, targetSrv.URL+"/steal", statusCode)
+			}))
+			defer cpSrv.Close()
+
+			t.Run("default cpClient", func(t *testing.T) {
+				c, err := NewClient(Config{
+					ControlPlaneBaseURL: cpSrv.URL,
+					AgentSecret:         "cp-secret-should-never-leak",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = c.PresignDownload(context.Background(), RoleFirmware, "firmware/fw/1.0.bin", 60)
+				if err == nil {
+					t.Fatal("expected error on control-plane redirect, got nil")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if leakedSecret != "" || targetHits != 0 {
+					t.Fatalf("SECURITY VIOLATION: redirect target got hits=%d secret=%q", targetHits, leakedSecret)
+				}
+			})
+
+			t.Run("injected ControlPlaneClient without CheckRedirect", func(t *testing.T) {
+				injected := &http.Client{Timeout: 5 * time.Second}
+				c, err := NewClient(Config{
+					ControlPlaneBaseURL: cpSrv.URL,
+					AgentSecret:         "cp-secret-should-never-leak",
+					ControlPlaneClient:  injected,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = c.PresignDownload(context.Background(), RoleFirmware, "firmware/fw/1.0.bin", 60)
+				if err == nil {
+					t.Fatal("expected error on redirect with injected client, got nil")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if leakedSecret != "" || targetHits != 0 {
+					t.Fatalf("SECURITY VIOLATION (injected client): redirect target got hits=%d secret=%q", targetHits, leakedSecret)
+				}
+				if injected.CheckRedirect != nil {
+					t.Fatal("NewClient must not mutate caller's http.Client in place")
+				}
+			})
+		})
+	}
+}
+
+func TestU1GetStreamByteLimitAndDefaultBaseline(t *testing.T) {
+	if DefaultMaxDownloadBytes < int64(4*1024*1024*1024) {
+		t.Fatalf("DefaultMaxDownloadBytes = %d, want >= 4 GiB (control-plane stp_v2_object_store_max_upload_bytes)", DefaultMaxDownloadBytes)
+	}
+	defClient, err := NewClient(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defClient.maxDownloadBytes != DefaultMaxDownloadBytes || defClient.maxDownloadBytes < int64(4*1024*1024*1024) {
+		t.Fatalf("default client maxDownloadBytes = %d, want %d (>= 4 GiB)", defClient.maxDownloadBytes, DefaultMaxDownloadBytes)
+	}
+
+	exactBody := bytes.Repeat([]byte("E"), 1024)
+	overBody := bytes.Repeat([]byte("O"), 1025)
+	sumExact := sha256.Sum256(exactBody)
+	sumExactHex := hex.EncodeToString(sumExact[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exact":
+			_, _ = w.Write(exactBody)
+		case "/over":
+			_, _ = w.Write(overBody)
+		case "/chunked-over":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(bytes.Repeat([]byte("C"), 4096))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{MaxDownloadBytes: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	var okBuf bytes.Buffer
+	res, err := c.GetStream(ctx, srv.URL+"/exact", &okBuf, sumExactHex)
+	if err != nil || res.Bytes != 1024 || okBuf.Len() != 1024 {
+		t.Fatalf("exact-limit download must succeed: res=%+v len=%d err=%v", res, okBuf.Len(), err)
+	}
+
+	var overBuf bytes.Buffer
+	_, err = c.GetStream(ctx, srv.URL+"/over", &overBuf, "")
+	if !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("over-limit GetStream err = %v, want ErrObjectTooLarge", err)
+	}
+	if overBuf.Len() > 1024 {
+		t.Fatalf("GetStream wrote %d bytes to dst, exceeding max 1024", overBuf.Len())
+	}
+
+	var chunkBuf bytes.Buffer
+	_, err = c.GetStream(ctx, srv.URL+"/chunked-over", &chunkBuf, "")
+	if !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("chunked over-limit GetStream err = %v, want ErrObjectTooLarge", err)
+	}
+	if chunkBuf.Len() > 1024 {
+		t.Fatalf("chunked GetStream wrote %d bytes to dst, exceeding max 1024", chunkBuf.Len())
+	}
+}
+
+func TestU1DownloadFileLimitCleansTempAndPreservesDest(t *testing.T) {
+	bigPayload := bytes.Repeat([]byte("F"), 8192)
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bigPayload)
+	}))
+	defer s3Srv.Close()
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": PresignDownloadResponse{
+				DownloadURL: s3Srv.URL + "/big",
+				Method:      "GET",
+				Bucket:      "b",
+				ObjectKey:   "firmware/big/1.0.bin",
+				ExpiresAt:   time.Now().Add(time.Minute).UTC(),
+				TTLSeconds:  60,
+			},
+			"error": nil,
+		})
+	}))
+	defer cpSrv.Close()
+
+	c, err := NewClient(Config{
+		ControlPlaneBaseURL: cpSrv.URL,
+		AgentSecret:         "secret",
+		MaxDownloadBytes:    1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Case 1: dest does not exist -> nothing left on disk, no temp files.
+	dir1 := filepath.Join(t.TempDir(), "out1")
+	dest1 := filepath.Join(dir1, "fw.bin")
+	if _, err := c.DownloadFile(ctx, RoleFirmware, "firmware/big/1.0.bin", dest1, ""); !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("DownloadFile over-limit err = %v, want ErrObjectTooLarge", err)
+	}
+	if _, err := os.Stat(dest1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("over-limit DownloadFile left dest file (err=%v)", err)
+	}
+	if entries, err := os.ReadDir(dir1); err != nil || len(entries) != 0 {
+		t.Fatalf("over-limit DownloadFile left temp files: entries=%v err=%v", entries, err)
+	}
+
+	// Case 2: pre-existing dest is preserved and no .stp-dl-* temp files leak.
+	dir2 := filepath.Join(t.TempDir(), "out2")
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest2 := filepath.Join(dir2, "fw.bin")
+	if err := os.WriteFile(dest2, []byte("PREVIOUS-GOOD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DownloadFile(ctx, RoleFirmware, "firmware/big/1.0.bin", dest2, ""); !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("DownloadFile over-limit (existing dest) err = %v, want ErrObjectTooLarge", err)
+	}
+	got, err := os.ReadFile(dest2)
+	if err != nil || string(got) != "PREVIOUS-GOOD" {
+		t.Fatalf("pre-existing dest was clobbered: %q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir2)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "fw.bin" {
+		t.Fatalf("temporary download files not cleaned up: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestU1DecompressZstdBoundedAndSignatureCompatible(t *testing.T) {
+	ctx := context.Background()
+	raw := bytes.Repeat([]byte("zstd-bounded-payload-line-0123456789"), 2048) // ~74 KiB uncompressed
+	srcPath := filepath.Join(t.TempDir(), "sample.log")
+	zstPath := srcPath + ".zst"
+	if err := os.WriteFile(srcPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CompressFileZstd(ctx, srcPath, zstPath); err != nil {
+		t.Fatal(err)
+	}
+	zstBytes, err := os.ReadFile(zstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Original public signature remains intact and bounded under default (>= 4 GiB) limit.
+	var plain bytes.Buffer
+	n, err := DecompressZstd(ctx, bytes.NewReader(zstBytes), &plain)
+	if err != nil || int(n) != len(raw) || !bytes.Equal(plain.Bytes(), raw) {
+		t.Fatalf("DecompressZstd compatibility failed: n=%d err=%v", n, err)
+	}
+
+	// Bounded variant: exact limit succeeds, over-limit aborts without exceeding cap.
+	var exact bytes.Buffer
+	nExact, err := DecompressZstdLimited(ctx, bytes.NewReader(zstBytes), &exact, int64(len(raw)))
+	if err != nil || nExact != int64(len(raw)) || !bytes.Equal(exact.Bytes(), raw) {
+		t.Fatalf("DecompressZstdLimited exact limit failed: n=%d err=%v", nExact, err)
+	}
+
+	maxOut := 4096
+	var limited bytes.Buffer
+	nLim, err := DecompressZstdLimited(ctx, bytes.NewReader(zstBytes), &limited, int64(maxOut))
+	if !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("DecompressZstdLimited over-limit err = %v, want ErrObjectTooLarge", err)
+	}
+	if limited.Len() > maxOut || nLim > int64(maxOut) {
+		t.Fatalf("DecompressZstdLimited wrote too much: dst=%d n=%d max=%d", limited.Len(), nLim, maxOut)
+	}
+
+	// maxBytes <= 0 falls back to default bound (must still be finite and >= 4 GiB).
+	var defOut bytes.Buffer
+	if _, err := DecompressZstdLimited(ctx, bytes.NewReader(zstBytes), &defOut, 0); err != nil {
+		t.Fatalf("DecompressZstdLimited default limit on small payload failed: %v", err)
+	}
+}
