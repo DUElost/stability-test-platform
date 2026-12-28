@@ -2,8 +2,15 @@
   "candidate": "d7afff5cd28e45aaf99962c90fd083e1cef09f1e",
   "stage": "1x1",
   "case": "normal",
-  "interval_s": 60,
-  "settle_s": 125,
+  "interval_s": 360,
+  "settle_s": 420,
   "rounds": 1,
-  "poll_s": 1.1
+  "poll_s": 2,
+  "max_stall_s": 155,
+  "timing": {
+    "profile": "normal",
+    "patrol_interval_s": 60,
+    "wait_s": 2,
+    "confirm_timeout_s": 5
+  }
 }

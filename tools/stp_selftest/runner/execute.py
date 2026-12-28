@@ -82,7 +82,7 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
         return round(clock() - began, 4)
 
     def mark():
-        return dict(elapsed_s=elapsed(), utc_ns=time.time_ns())
+        return dict(elapsed_s=elapsed(), utc_ns=time.time_ns(), monotonic_ns=time.monotonic_ns())
 
     def control(action):
         host = devices[target]["name"]
@@ -136,6 +136,8 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
             current = client.devices(devices)
             check([current[s]["id"] for s in serials] == ids, "device_replaced")
             preview = client.preview(plan_id, payload, ids)
+        if scenario.timing:
+            record["timing"] = dict(**client.timing, requested=scenario.model_dump())
         if scenario.case == "ignore-reboot":
             inverse = "allow-reboot"
             check(control("ignore-reboot")["ignore_reboot"], "fault_not_applied")
@@ -145,7 +147,7 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
         record["dispatch_s"] = elapsed()
         run_id = record["run_id"] = client.dispatch(plan_id, preview)
         publish(record)
-        deadline = clock() + scenario.settle_s
+        deadline = began + record["dispatch_s"] + scenario.settle_s
         while True:
             if clock() >= deadline:
                 raise TimeoutError
@@ -161,18 +163,26 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
             for sn in serials:
                 check(live[sn]["id"] == record["expected"][sn]["id"], "device_replaced")
             if run["status"] in TERMINAL:
+                record.setdefault("terminal_s", elapsed())
                 if all(returned(live[s]) for s in serials) and all(observed[s]["ready"] for s in serials):
+                    record["returned_s"] = elapsed()
                     break
             elif scenario.case == "abort" and "abort" not in record and any(
                 e["event"] == "ready" and e["ready"] and e["boot_id"] != e["old_boot_id"]
                 and counts.get(e["serial"]) and e["boot_id"] == states[e["serial"]]["last_boot_id"]
                 for e in record["events"]
             ):
+                # Save the last observation, before any request can affect the Agent.
+                record["abort_snapshot"] = {
+                    sn: select(record["agents"][sn], "job_id serial phase cycles_done last_boot_id confirmed_boots")
+                    for sn in counts
+                }
                 record["abort_request"] = mark()
                 ack = client.abort(run_id)
                 receipt = mark()
                 check(ack["plan_run_id"] == run_id, "foreign_abort")
-                record["abort"] = dict(at=receipt["elapsed_s"], utc_ns=receipt["utc_ns"], progress=counts,
+                record["abort"] = dict(at=receipt["elapsed_s"], utc_ns=receipt["utc_ns"],
+                                       monotonic_ns=receipt["monotonic_ns"], progress=counts,
                                        **select(ack, "aborted_jobs abort_requested_jobs already_terminal"))
             publish(record)
             if clock() >= deadline:

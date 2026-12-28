@@ -4,9 +4,15 @@
   "case": "ignore-reboot",
   "rounds": 1,
   "poll_s": 2,
-  "interval_s": 150,
-  "settle_s": 230,
-  "max_stall_s": 170,
+  "interval_s": 300,
+  "settle_s": 360,
+  "max_stall_s": 150,
   "target": "P1H03D07",
-  "window_s": 165
+  "window_s": 260,
+  "timing": {
+    "profile": "normal",
+    "patrol_interval_s": 60,
+    "wait_s": 2,
+    "confirm_timeout_s": 5
+  }
 }

@@ -2,10 +2,17 @@
   "candidate": "d7afff5cd28e45aaf99962c90fd083e1cef09f1e",
   "stage": "1x10",
   "case": "ignore-reboot",
-  "interval_s": 90,
-  "settle_s": 180,
+  "interval_s": 360,
+  "settle_s": 420,
   "rounds": 1,
-  "poll_s": 1.5,
+  "poll_s": 2,
   "target": "P1H01D07",
-  "window_s": 135
+  "window_s": 260,
+  "max_stall_s": 155,
+  "timing": {
+    "profile": "normal",
+    "patrol_interval_s": 60,
+    "wait_s": 2,
+    "confirm_timeout_s": 5
+  }
 }

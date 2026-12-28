@@ -19,7 +19,11 @@ MESSAGES = {
         ("JOB_NOT_RUNNING", r"patrol_heartbeat_job_not_running job=(?P<job>\d+) cycle=(?P<cycle>\d+)"),
         ("lease_invalid", r"patrol_heartbeat_lease_invalid job=(?P<job>\d+) cycle=(?P<cycle>\d+) status=409"),
     ),
-    "patrol_recovery": (("sync_triggered", r"patrol_recovery_sync_triggered job=(?P<job>\d+)"),),
+    "patrol_recovery": (
+        ("sync_triggered", r"patrol_recovery_sync_triggered job=(?P<job>\d+)"),
+        ("NOOP", r"patrol_recovery_decision job=(?P<job>\d+) action=NOOP$"),
+        ("ABORT_LOCAL", r"patrol_recovery_decision job=(?P<job>\d+) action=ABORT_LOCAL$"),
+    ),
     "recovery_executor": (
         ("RESUME", r"recovery_resume job=(?P<job>\d+)\b"),
         ("CLEANUP", r"recovery_cleanup job=(?P<job>\d+)\b"),
@@ -48,6 +52,8 @@ def agent_event(line):
         if not match:
             continue
         data = match.groupdict()
+        if header[2] == "patrol_recovery" and kind in ("NOOP", "ABORT_LOCAL"):
+            data["patrol_decision"] = True
         if "tool" in data and data["tool"] not in STEPS + RETURN_STEPS:
             return None
         for key in data.keys() & {"job", "cycle", "errno"}:
