@@ -61,6 +61,8 @@ def campaign(env, config, output, clock=time.monotonic, sleep=time.sleep, *, gro
     previous = {}
 
     def request_stop(*_):
+        # Distinguish an operator signal from the internal stop on a count discrepancy.
+        index["stop_requested"] = True
         stop.set()
 
     def interrupted():

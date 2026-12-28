@@ -429,6 +429,8 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		}
 		defExec := engine.NewDefaultStepExecutor(adbClient, runner, cfg.ScriptsRoot)
 		defExec.ADBAddr = cfg.ADBAddr
+		defExec.ADBBin = cfg.ADBBin
+		defExec.JobLogsRoot = filepath.Join(cfg.StateDir, "job_logs")
 		defExec.PythonBin = cfg.PythonBin
 		executor = defExec
 	}

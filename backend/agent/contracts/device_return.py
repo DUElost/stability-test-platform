@@ -115,6 +115,11 @@ FAMILY_STEPS: dict[str, dict[str, tuple[str, ...]]] = {
         "disarm": ("teardown_network",),
         "disarm_onboarded": ("teardown_network",),
     },
+    "aging-ddr": {
+        "footprint": ("aging_ddr_setup",),
+        "disarm": ("aging_ddr_finish",),
+        "disarm_onboarded": ("aging_ddr_disarm",),
+    },
 }
 
 # ── B18 U1：共享义务族注册表与清偿能力分类契约（#4406 / #4408） ────────────────
@@ -223,6 +228,14 @@ OBLIGATION_FAMILIES: dict[str, dict[str, Any]] = {
         "remediation_mode": REMEDIATION_ATOMIC_REFLASH,
         "override_allowed": True,
         "override_precheck": OVERRIDE_PRECHECK_CONFIRM_NO_RESIDUAL_FLASH_PROCESS,
+        "aggregate_mode": AGGREGATE_MODE_EVENT_SCOPED,
+    },
+    "aging-ddr": {
+        "kind": OBLIGATION_KIND_FOOTPRINT_DISARM,
+        "auto_discharge_mode": AUTO_DISCHARGE_NONE,
+        "remediation_mode": REMEDIATION_NONE,
+        "override_allowed": True,
+        "override_precheck": None,
         "aggregate_mode": AGGREGATE_MODE_EVENT_SCOPED,
     },
 }

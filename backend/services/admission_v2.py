@@ -574,7 +574,9 @@ async def _requeue_plan_run_async(
     async with session_factory() as session:
         pr = (
             await session.execute(
-                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
             )
         ).scalar_one_or_none()
         if (
@@ -611,7 +613,9 @@ async def _fail_plan_run_async(
     async with session_factory() as session:
         pr = (
             await session.execute(
-                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
             )
         ).scalar_one_or_none()
         if (
@@ -844,10 +848,12 @@ async def _commit_admission_tx_async(
     """
     now = datetime.now(timezone.utc)
     async with session_factory() as session:
-        # 1) PlanRun FOR UPDATE + ownership CAS
+        # 1) PlanRun FOR NO KEY UPDATE + ownership CAS
         pr = (
             await session.execute(
-                select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()
+                select(PlanRun)
+                .where(PlanRun.id == plan_run_id)
+                .with_for_update(key_share=True)
             )
         ).scalar_one_or_none()
         if (
