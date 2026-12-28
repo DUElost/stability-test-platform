@@ -610,13 +610,39 @@ export function useHostOperations(opts?: {
       );
       const waitRateLimit = opts?.rateLimitWaitFn ?? sleep;
       let rateLimitGate: Promise<void> | null = null;
+      let rateLimitUntilMs = 0;
+      let rateLimitCursorMs = 0;
 
       const scheduleRateLimitWait = (waitMs: number): Promise<void> => {
+        const clampedMs = Math.max(0, waitMs);
+        const now = rateLimitGate ? Math.max(Date.now(), rateLimitCursorMs) : Date.now();
+        const desiredUntil = now + clampedMs;
+        if (desiredUntil > rateLimitUntilMs) {
+          rateLimitUntilMs = desiredUntil;
+        }
         if (!rateLimitGate) {
-          const p = waitRateLimit(waitMs).finally(() => {
-            if (rateLimitGate === p) rateLimitGate = null;
-          });
-          rateLimitGate = p;
+          if (rateLimitUntilMs <= now) {
+            return Promise.resolve();
+          }
+          rateLimitCursorMs = now;
+          let gatePromise: Promise<void> | null = null;
+          gatePromise = (async () => {
+            try {
+              while (true) {
+                const remaining = rateLimitUntilMs - rateLimitCursorMs;
+                if (remaining <= 0) break;
+                await waitRateLimit(remaining);
+                rateLimitCursorMs = Math.max(Date.now(), rateLimitCursorMs + remaining);
+              }
+            } finally {
+              if (rateLimitGate === gatePromise) {
+                rateLimitGate = null;
+                rateLimitUntilMs = 0;
+                rateLimitCursorMs = 0;
+              }
+            }
+          })();
+          rateLimitGate = gatePromise;
         }
         return rateLimitGate;
       };
@@ -625,7 +651,7 @@ export function useHostOperations(opts?: {
         target: HostOpTarget,
       ): Promise<HotUpdateResult> => {
         for (let attempt = 0; ; attempt += 1) {
-          if (rateLimitGate) {
+          while (rateLimitGate) {
             await rateLimitGate;
           }
           try {
