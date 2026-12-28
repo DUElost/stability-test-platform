@@ -176,17 +176,26 @@ class UnisocScanRunner:
 
     def _collection_health_verified(
         self, hdd_root: Path, plan_run_id: int, device_serials: Sequence[str],
+        *, host_device_serials: Sequence[str] | None = None,
     ) -> tuple[bool, str]:
-        """ADR-0062 场景 15：零事件空回执前必须证明本机每台预期展锐设备采集健康。"""
+        """ADR-0062 场景 15：零事件空回执前必须证明本机每台预期展锐设备采集健康。
+
+        ``host_device_serials``（#4600-1）是控制面按本机实际启动过 JobSession 的
+        设备计算的本机预期集；未提供时回退到 ``device_serials``（旧控制面兼容，
+        多主机下仍保持原 fail-closed 行为）。
+        """
         health = read_unisoc_collection_health(hdd_root, plan_run_id)
-        if not device_serials:
-            if not health:
+        expected_serials = (
+            device_serials if host_device_serials is None else host_device_serials
+        )
+        if not expected_serials:
+            if host_device_serials is None and not health:
                 return False, "collection_health_missing"
             for serial, entry in sorted(health.items()):
                 if not entry.get("healthy"):
                     return False, f"unhealthy:{serial}:{entry.get('last_error') or 'unknown'}"
             return True, "ok"
-        for serial in device_serials:
+        for serial in expected_serials:
             entry = health.get(serial)
             if not isinstance(entry, dict):
                 return False, f"collection_health_missing:{serial}"
@@ -214,6 +223,7 @@ class UnisocScanRunner:
         device_serials: Sequence[str],
         fact_round_id: int,
         spill_inputs: Sequence[dict] = (),
+        host_device_serials: Sequence[str] | None = None,
     ) -> None:
         """ADR-0062 阶段 C 离线 S4：零 ADB，只扫本地不可变发生目录 + I2 溢出副本。"""
         uploader = self._upload_manager_instance()
@@ -298,10 +308,11 @@ class UnisocScanRunner:
                     return
                 health_ok, health_reason = self._collection_health_verified(
                     hdd_root, plan_run_id, device_serials,
+                    host_device_serials=host_device_serials,
                 )
                 if not health_ok:
                     logger.warning(
-                        "unisoc_shadow_empty_receipt_refused plan_run=%d round=%d reason=collection_%s",
+                        "unisoc_shadow_empty_receipt_refused plan_run=%d round=%d reason=%s",
                         plan_run_id, fact_round_id, health_reason,
                     )
                     return
@@ -344,6 +355,7 @@ class UnisocScanRunner:
         run_date_stamps: Sequence[str] = (),
         fact_round_id: int | None = None,
         spill_inputs: Sequence[dict] = (),
+        host_device_serials: Sequence[str] | None = None,
     ) -> None:
         del is_final
         if fact_round_id is not None:
@@ -355,6 +367,7 @@ class UnisocScanRunner:
                 device_serials=device_serials,
                 fact_round_id=fact_round_id,
                 spill_inputs=spill_inputs,
+                host_device_serials=host_device_serials,
             )
             return
 

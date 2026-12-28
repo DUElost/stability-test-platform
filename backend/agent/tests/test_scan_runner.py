@@ -668,6 +668,32 @@ class TestDualPlatformScanIsolation:
             unisoc_runner.run_scan_and_upload.assert_not_called()
             mock_detect.assert_not_called()
 
+    def test_unisoc_shadow_job_forwards_host_device_serials(self):
+        unisoc_runner = MagicMock()
+        unisoc_runner.is_offline_s4_configured.return_value = True
+        unisoc_runner.is_configured.return_value = True
+        job = _ScanJob(
+            plan_run_id=2351,
+            host_id="host-1",
+            is_final=False,
+            device_serials=("SN_LOCAL", "SN_REMOTE"),
+            fact_round_id=78,
+            spill_inputs=(),
+            platform="unisoc",
+            host_device_serials=("SN_LOCAL",),
+        )
+        with patch("backend.agent.unisoc_scan_runner.UnisocScanRunner.instance", return_value=unisoc_runner):
+            ScanRunner._execute_job(job)
+
+        unisoc_runner.run_scan_and_upload.assert_called_once_with(
+            2351, "host-1", is_final=False,
+            device_serials=("SN_LOCAL", "SN_REMOTE"),
+            run_date_stamps=(),
+            fact_round_id=78,
+            spill_inputs=(),
+            host_device_serials=("SN_LOCAL",),
+        )
+
     def test_enqueue_scan_now_coalesce_key_includes_platform(self):
         with ScanRunner._queue_lock:
             ScanRunner._pending.clear()
