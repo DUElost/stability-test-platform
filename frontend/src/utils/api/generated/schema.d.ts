@@ -5823,6 +5823,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/triggers/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Trigger Catalog
+         * @description 列出可用项目、专项、脚本活跃版本、活跃 wifi 网络池与 MTBF 套件摘要（脱敏）。
+         */
+        get: operations["get_trigger_catalog_api_v2_triggers_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/triggers/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Trigger Devices
+         * @description 列出候选设备实时可用性、租约/欠账与排队占用状态（脱敏）。
+         */
+        get: operations["get_trigger_devices_api_v2_triggers_devices_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/triggers/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Trigger Preview
+         * @description 零副作用干跑预检：编译唯一规范 ``v2_steps``、硬门禁与不可变确认指纹。
+         */
+        post: operations["post_trigger_preview_api_v2_triggers_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -7265,6 +7325,21 @@ export interface components {
         /** ApiResponse[TransferPermitRenewOut] */
         ApiResponse_TransferPermitRenewOut_: {
             data?: components["schemas"]["TransferPermitRenewOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[TriggerCatalogOut] */
+        ApiResponse_TriggerCatalogOut_: {
+            data?: components["schemas"]["TriggerCatalogOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[TriggerDevicesOut] */
+        ApiResponse_TriggerDevicesOut_: {
+            data?: components["schemas"]["TriggerDevicesOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[TriggerV2PreviewOut] */
+        ApiResponse_TriggerV2PreviewOut_: {
+            data?: components["schemas"]["TriggerV2PreviewOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[UsbnetGrantRenewOut] */
@@ -16295,6 +16370,667 @@ export interface components {
             renewed: unknown;
             /** Ttl Seconds */
             ttl_seconds: unknown;
+        };
+        /** TriggerBlockerOut */
+        TriggerBlockerOut: {
+            /** Code */
+            code: string;
+            /** Device Id */
+            device_id?: number | null;
+            /** Host Id */
+            host_id?: string | null;
+            /** Message */
+            message: string;
+            /** Serial */
+            serial?: string | null;
+        };
+        /** TriggerCatalogNetworkPoolOut */
+        TriggerCatalogNetworkPoolOut: {
+            /**
+             * Active Devices
+             * @default 0
+             */
+            active_devices: number;
+            /**
+             * Available Capacity
+             * @default 0
+             */
+            available_capacity: number;
+            /** Band */
+            band?: string | null;
+            /**
+             * Egress
+             * @default direct
+             */
+            egress: string;
+            /** Id */
+            id: number;
+            /**
+             * Max Concurrent Devices
+             * @default 0
+             */
+            max_concurrent_devices: number;
+            /** Max Devices Per Host */
+            max_devices_per_host?: number | null;
+            /** Name */
+            name: string;
+            /**
+             * Resource Type
+             * @default wifi
+             */
+            resource_type: string;
+            /** Ssid */
+            ssid?: string | null;
+        };
+        /**
+         * TriggerCatalogOut
+         * @description ``GET /api/v2/triggers/catalog`` 响应（``STP_V2_*=0`` 时 200 降级）。
+         */
+        TriggerCatalogOut: {
+            /** Builtin Actions */
+            builtin_actions?: string[];
+            /**
+             * Degraded
+             * @default false
+             */
+            degraded: boolean;
+            /** Degraded Code */
+            degraded_code?: string | null;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Mtbf Suites */
+            mtbf_suites?: components["schemas"]["TriggerCatalogSuiteOut"][];
+            /** Network Pools */
+            network_pools?: components["schemas"]["TriggerCatalogNetworkPoolOut"][];
+            /** Projects */
+            projects?: components["schemas"]["TriggerCatalogProjectOut"][];
+            /** Scripts */
+            scripts?: components["schemas"]["TriggerCatalogScriptOut"][];
+            /** Specialties */
+            specialties?: components["schemas"]["TriggerCatalogSpecialtyOut"][];
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+        };
+        /** TriggerCatalogProjectOut */
+        TriggerCatalogProjectOut: {
+            /** Customer */
+            customer?: string | null;
+            /** Display Name */
+            display_name: string;
+            /** Id */
+            id: number;
+            /** Jira Project Key */
+            jira_project_key?: string | null;
+            /**
+             * Log Profile Version
+             * @default 0
+             */
+            log_profile_version: number;
+            /** Project Key */
+            project_key: string;
+            /**
+             * Source
+             * @default USER
+             */
+            source: string;
+            /**
+             * Status
+             * @default ACTIVE
+             */
+            status: string;
+        };
+        /** TriggerCatalogScriptOut */
+        TriggerCatalogScriptOut: {
+            /** Active Versions */
+            active_versions?: components["schemas"]["TriggerCatalogScriptVersionOut"][];
+            /** Category */
+            category?: string | null;
+            /** Display Name */
+            display_name?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** TriggerCatalogScriptVersionOut */
+        TriggerCatalogScriptVersionOut: {
+            /** Capabilities */
+            capabilities?: string[];
+            /**
+             * Content Sha256
+             * @default
+             */
+            content_sha256: string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** Package Sha256 */
+            package_sha256?: string | null;
+            /**
+             * Script Type
+             * @default python
+             */
+            script_type: string;
+            /** Version */
+            version: string;
+        };
+        /** TriggerCatalogSpecialtyOut */
+        TriggerCatalogSpecialtyOut: {
+            /** Default Template */
+            default_template?: string | null;
+            /** Display Name */
+            display_name: string;
+            /** Id */
+            id?: number | null;
+            /** Key */
+            key: string;
+            /**
+             * Offline Expected
+             * @default false
+             */
+            offline_expected: boolean;
+            /**
+             * Requires Standard Presteps
+             * @default false
+             */
+            requires_standard_presteps: boolean;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order: number;
+            /** Standard Presteps */
+            standard_presteps?: components["schemas"]["TriggerCatalogStandardPrestepOut"][];
+        };
+        /** TriggerCatalogStandardPrestepOut */
+        TriggerCatalogStandardPrestepOut: {
+            /** Default Params */
+            default_params?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Default Retry
+             * @default 1
+             */
+            default_retry: number;
+            /**
+             * Default Timeout Seconds
+             * @default 120
+             */
+            default_timeout_seconds: number;
+            /** Recommended Min Version */
+            recommended_min_version: string;
+            /** Script Name */
+            script_name: string;
+            /** Stage */
+            stage: string;
+        };
+        /** TriggerCatalogSuiteOut */
+        TriggerCatalogSuiteOut: {
+            /**
+             * Case Count
+             * @default 0
+             */
+            case_count: number;
+            /** Display Name */
+            display_name?: string | null;
+            /** Id */
+            id: number;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Project Id */
+            project_id?: number | null;
+        };
+        /** TriggerConfirmationItemOut */
+        TriggerConfirmationItemOut: {
+            /** Code */
+            code: string;
+            /** Detail */
+            detail: string;
+            /**
+             * Severity
+             * @default info
+             */
+            severity: string;
+            /** Title */
+            title: string;
+        };
+        /** TriggerDeviceLeaseOut */
+        TriggerDeviceLeaseOut: {
+            /** Job Id */
+            job_id?: number | null;
+            /**
+             * Lease Generation
+             * @default 0
+             */
+            lease_generation: number;
+            /** Lease Id */
+            lease_id: number;
+            /** Lease Type */
+            lease_type: string;
+            /** Status */
+            status: string;
+        };
+        /** TriggerDeviceOut */
+        TriggerDeviceOut: {
+            active_lease?: components["schemas"]["TriggerDeviceLeaseOut"] | null;
+            /** Adb Connected */
+            adb_connected?: boolean | null;
+            /** Adb State */
+            adb_state?: string | null;
+            /**
+             * Availability
+             * @default blocked
+             */
+            availability: string;
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
+            /** Build Display Id */
+            build_display_id?: string | null;
+            /** Device Id */
+            device_id: number;
+            /**
+             * Device Online
+             * @default false
+             */
+            device_online: boolean;
+            /**
+             * Device Return Debt Open
+             * @default false
+             */
+            device_return_debt_open: boolean;
+            /** Host Id */
+            host_id?: string | null;
+            /**
+             * Host Online
+             * @default false
+             */
+            host_online: boolean;
+            /**
+             * Host V2 Capable
+             * @default false
+             */
+            host_v2_capable: boolean;
+            /** Last Seen */
+            last_seen?: string | null;
+            /**
+             * Lease Generation
+             * @default 0
+             */
+            lease_generation: number;
+            /**
+             * Maintenance Lease
+             * @default false
+             */
+            maintenance_lease: boolean;
+            /** Model */
+            model?: string | null;
+            /** Open Debt Families */
+            open_debt_families?: string[];
+            /** Platform */
+            platform?: string | null;
+            /** Queued Plan Runs */
+            queued_plan_runs?: number[];
+            /** Serial */
+            serial: string;
+            /**
+             * Status
+             * @default
+             */
+            status: string;
+            /** Vbus Slot Count */
+            vbus_slot_count?: number | null;
+        };
+        /**
+         * TriggerDevicesOut
+         * @description ``GET /api/v2/triggers/devices`` 响应（``STP_V2_*=0`` 时 200 降级）。
+         */
+        TriggerDevicesOut: {
+            /**
+             * Degraded
+             * @default false
+             */
+            degraded: boolean;
+            /** Degraded Code */
+            degraded_code?: string | null;
+            /** Devices */
+            devices?: components["schemas"]["TriggerDeviceOut"][];
+            /** Generated At */
+            generated_at?: string | null;
+            /**
+             * Kv Available
+             * @default false
+             */
+            kv_available: boolean;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+        };
+        /** TriggerExcludedDeviceOut */
+        TriggerExcludedDeviceOut: {
+            /** Detail */
+            detail?: string | null;
+            /** Device Id */
+            device_id?: number | null;
+            /** Reason */
+            reason: string;
+            /** Serial */
+            serial?: string | null;
+        };
+        /** TriggerHostReadinessOut */
+        TriggerHostReadinessOut: {
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
+            /**
+             * Device Count
+             * @default 0
+             */
+            device_count: number;
+            /** Host Id */
+            host_id: string;
+            /**
+             * Host Online
+             * @default false
+             */
+            host_online: boolean;
+            /**
+             * Host V2 Capable
+             * @default false
+             */
+            host_v2_capable: boolean;
+        };
+        /** TriggerResolvedDeviceOut */
+        TriggerResolvedDeviceOut: {
+            active_lease?: components["schemas"]["TriggerDeviceLeaseOut"] | null;
+            /**
+             * Availability
+             * @default blocked
+             */
+            availability: string;
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
+            /** Device Id */
+            device_id: number;
+            /**
+             * Device Online
+             * @default false
+             */
+            device_online: boolean;
+            /**
+             * Device Return Debt Open
+             * @default false
+             */
+            device_return_debt_open: boolean;
+            /** Host Id */
+            host_id?: string | null;
+            /**
+             * Host Online
+             * @default false
+             */
+            host_online: boolean;
+            /**
+             * Host V2 Capable
+             * @default false
+             */
+            host_v2_capable: boolean;
+            /**
+             * Lease Generation
+             * @default 0
+             */
+            lease_generation: number;
+            /**
+             * Maintenance Lease
+             * @default false
+             */
+            maintenance_lease: boolean;
+            /** Open Debt Families */
+            open_debt_families?: string[];
+            /** Queued Plan Runs */
+            queued_plan_runs?: number[];
+            /** Serial */
+            serial: string;
+        };
+        /**
+         * TriggerV2PreviewIn
+         * @description ``POST /api/v2/triggers/preview`` 请求体（零副作用干跑预检）。
+         */
+        TriggerV2PreviewIn: {
+            /** Device Ids */
+            device_ids?: number[];
+            /** Firmware Manifest Sha256 */
+            firmware_manifest_sha256?: string | null;
+            /** Firmware Object Key */
+            firmware_object_key?: string | null;
+            /**
+             * Mode
+             * @default declarative
+             * @enum {string}
+             */
+            mode: "declarative" | "plan_id";
+            /** Network Pool Id */
+            network_pool_id?: number | null;
+            /** Plan Id */
+            plan_id?: number | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Serials */
+            serials?: string[];
+            /**
+             * Skip Disarm
+             * @description 禁止字段：V2 触发恒保留 Stage 5A 解除义务，任何非空取值返回 422
+             */
+            skip_disarm?: boolean | null;
+            /** Specialty Key */
+            specialty_key?: string | null;
+            /** Steps */
+            steps?: components["schemas"]["TriggerV2StepIn"][];
+            /** Suite Id */
+            suite_id?: number | null;
+            /** Timeout Seconds */
+            timeout_seconds?: number | null;
+            /** Vbus Slot */
+            vbus_slot?: string | null;
+        };
+        /**
+         * TriggerV2PreviewOut
+         * @description ``POST /api/v2/triggers/preview`` 响应（零 DB 写入、零 NATS 发布）。
+         */
+        TriggerV2PreviewOut: {
+            /** Confirmation Fingerprint */
+            confirmation_fingerprint?: string | null;
+            /** Confirmation Items */
+            confirmation_items?: components["schemas"]["TriggerConfirmationItemOut"][];
+            /**
+             * Delivery Url Template
+             * @default /execution/plan-runs/{plan_run_id}?section=delivery
+             */
+            delivery_url_template: string;
+            /** Excluded Devices */
+            excluded_devices?: components["schemas"]["TriggerExcludedDeviceOut"][];
+            /** Fatal Blockers */
+            fatal_blockers?: components["schemas"]["TriggerBlockerOut"][];
+            /** Firmware Manifest Sha256 */
+            firmware_manifest_sha256?: string | null;
+            /** Firmware Object Key */
+            firmware_object_key?: string | null;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Host Readiness */
+            host_readiness?: components["schemas"]["TriggerHostReadinessOut"][];
+            /**
+             * Mode
+             * @default declarative
+             */
+            mode: string;
+            /**
+             * Monitor Url Template
+             * @default /execution/plan-runs/{plan_run_id}?section=monitoring
+             */
+            monitor_url_template: string;
+            /** Network Pool Id */
+            network_pool_id?: number | null;
+            /** Network Pool Name */
+            network_pool_name?: string | null;
+            /** Plan Id */
+            plan_id?: number | null;
+            /** Plan Snapshot */
+            plan_snapshot?: {
+                [key: string]: unknown;
+            };
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Key */
+            project_key?: string | null;
+            /** Project Log Profile Version */
+            project_log_profile_version?: number | null;
+            /** Queueable Blockers */
+            queueable_blockers?: components["schemas"]["TriggerBlockerOut"][];
+            /** Resolved Devices */
+            resolved_devices?: components["schemas"]["TriggerResolvedDeviceOut"][];
+            /** Run Context */
+            run_context?: {
+                [key: string]: unknown;
+            };
+            /** Specialty Display Name */
+            specialty_display_name?: string | null;
+            /** Specialty Key */
+            specialty_key?: string | null;
+            /** Suite Id */
+            suite_id?: number | null;
+            /** Suite Name */
+            suite_name?: string | null;
+            /**
+             * Timeout Seconds
+             * @default 0
+             */
+            timeout_seconds: number;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+            /** V2 Steps */
+            v2_steps?: components["schemas"]["TriggerV2StepOut"][];
+            /** Vbus Slot */
+            vbus_slot?: string | null;
+            /** Warnings */
+            warnings?: components["schemas"]["TriggerBlockerOut"][];
+            /**
+             * Workflow Version
+             * @default 2
+             */
+            workflow_version: number;
+        };
+        /**
+         * TriggerV2StepIn
+         * @description 原生六阶段声明中的单个步骤（宽松输入形态，服务层统一规范化）。
+         */
+        TriggerV2StepIn: {
+            /**
+             * Action
+             * @description <kind>:<name>（输入可带 @version，编译输出恒为裸 action）
+             */
+            action?: string | null;
+            /**
+             * Action Kind
+             * @description ACTION_KIND_BUILTIN / ACTION_KIND_SCRIPT（可省略，按 action 前缀推断）
+             */
+            action_kind?: string | null;
+            /** Action Name */
+            action_name?: string | null;
+            /** Action Version */
+            action_version?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Interval Seconds */
+            interval_seconds?: number | null;
+            /** Non Fatal */
+            non_fatal?: boolean | null;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            } | null;
+            /** Requires Agent Capabilities */
+            requires_agent_capabilities?: string[] | null;
+            /** Sort Order */
+            sort_order?: number | null;
+            /**
+             * Stage
+             * @description 阶段名（规范 Proto 枚举名或短别称，如 WORKFLOW_STAGE_PRE_TEST）
+             */
+            stage?: string | null;
+            /** Step Id */
+            step_id?: string | null;
+            /** Timeout Seconds */
+            timeout_seconds?: number | null;
+        };
+        /**
+         * TriggerV2StepOut
+         * @description 唯一规范 ``v2_steps`` 元素（与 ``admission_v2.compile_v2_steps`` 完全同构）。
+         */
+        TriggerV2StepOut: {
+            /** Action */
+            action: string;
+            /** Action Kind */
+            action_kind: string;
+            /** Action Name */
+            action_name: string;
+            /**
+             * Action Version
+             * @default
+             */
+            action_version: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Interval Seconds */
+            interval_seconds?: number | null;
+            /** Non Fatal */
+            non_fatal?: boolean | null;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            };
+            /** Requires Agent Capabilities */
+            requires_agent_capabilities?: string[] | null;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order: number;
+            /** Stage */
+            stage: string;
+            /** Step Id */
+            step_id: string;
+            /** Timeout Seconds */
+            timeout_seconds?: number | null;
         };
         /** UpgradeGateReleaseRequest */
         UpgradeGateReleaseRequest: {
@@ -27230,6 +27966,93 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_HostPresenceOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_trigger_catalog_api_v2_triggers_catalog_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_TriggerCatalogOut_"];
+                };
+            };
+        };
+    };
+    get_trigger_devices_api_v2_triggers_devices_get: {
+        parameters: {
+            query?: {
+                device_ids?: string[] | null;
+                limit?: number;
+                platform?: string | null;
+                serials?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_TriggerDevicesOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_trigger_preview_api_v2_triggers_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerV2PreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_TriggerV2PreviewOut_"];
                 };
             };
             /** @description Validation Error */
