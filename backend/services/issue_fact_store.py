@@ -988,7 +988,9 @@ def reset_failed_final_shadow_merge(db: Session, *, round_id: int) -> ScanRound:
 def lock_shadow_merge(db: Session, *, plan_run_id: int):
     # Cross-run occurrence identity is global. Serialize G4 writers before run/round locks.
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext('b8-shadow-merge:mtk'))"))
-    return db.execute(select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update()).scalar_one_or_none()
+    # key_share=True → FOR NO KEY UPDATE：与子表外键 FOR KEY SHARE 兼容（#1473 / #4694），
+    # 同时保留与 FOR NO KEY UPDATE / FOR UPDATE 的互斥串行。
+    return db.execute(select(PlanRun).where(PlanRun.id == plan_run_id).with_for_update(key_share=True)).scalar_one_or_none()
 
 
 def _pending_shadow_merge(now: datetime):
