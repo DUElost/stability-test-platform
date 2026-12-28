@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ai_work.py — Execution Registry CLI（ADR-0034 P1）。
 
-权威规范：docs/development/ai/execution-contract.md（Living v1.10，唯一权威源）。
+权威规范：docs/development/ai/execution-contract.md（Living v1.17，唯一权威源）。
 本文件是其 §2（Registry 协议）/§3（状态模型）/§5（scope 与 overlap）的 MVP 实现：
 选择权原则（ADR §2.1）——本工具是执行侧自声明的 visibility-only 登记簿，不是调度器。
 
@@ -9,10 +9,11 @@
     ai_work.py declare --requirement R --harness H --worktree W --scope P [--scope ...]
                        [--issue N ...] [--force] [--role ROLE]
                        [--test-impact none|direct|indirect]
-    ai_work.py status [--id ID]                 # 严格只读（不刷任何 last_seen）
+    ai_work.py status [--id ID] [--risk]        # 严格只读（不刷任何 last_seen）
     ai_work.py update --id ID [--scope P ...] [--pr N]   # 刷 last_seen + GitHub reconcile
     ai_work.py finish --id ID [--pr N | --abandon]
     ai_work.py resume --id ID                   # T9：FINISHED→CODING 返工回退（#946）
+    ai_work.py archive [--before 30d] [--dry-run]  # 显式迁移已出窗终态冷记录（v1.17）
     ai_work.py --self-test                      # 纯函数红绿自证（离线；含临时 git 仓库 fixture）
 
 设计约束（契约即约束）：
@@ -52,6 +53,8 @@ LIST_FIELDS = ("scope", "issues")  # codec 列表形态字段（受限 YAML 子�
 LIFECYCLE = ("CODING", "FINISHED", "ABANDONED")
 TEST_IMPACT = ("none", "direct", "indirect")
 TRUNK_REFS = ("main", "master")  # §3.3 v1.10：主干自身不参与 trunk containment（trivially 祖先）
+AGENT_NOTE_PREFIX = "docs/notes"  # §7 / 附录 A.2：Agent Note 强制随附物域
+AGE_SPEC_RE = re.compile(r"^(\d+)d$")  # v1.17：archive --before <N>d
 ADR_FILE_RE = re.compile(r"^docs/adr/ADR-\d{3,4}(?:[-.]|$)")  # §3.5 v1.10：决策类判据
 MERGE_PR_RE = re.compile(r"^Merge pull request #(\d+) from ")  # §3.3 v1.10：GitHub merge 主题
 
@@ -170,6 +173,11 @@ def normalize_scope(path: str, repo_root: str | None = None) -> str:
     p = path.strip()
     if not p:
         raise ValueError("scope 不能为空")
+    if "," in p:
+        raise ValueError(
+            f"scope 不得含逗号 ','（疑似把多个路径拼在单个 --scope 内）: {path!r}。"
+            f"请拆分为多个 --scope 参数（例如 --scope a --scope b）"
+        )
     if p.startswith("/") or p.startswith("\\") or os.path.isabs(p):
         raise ValueError(f"scope 必须是 repo-relative 路径（拒绝绝对路径）: {path!r}")
     p = p.rstrip("/")
@@ -191,6 +199,44 @@ def scope_overlap(a: str, b: str) -> bool:
     """组件边界前缀谓词：backend 与 backend_new 不重叠（§5.4）。"""
     pa, pb = a.split("/"), b.split("/")
     return pa == pb[: len(pa)] or pb == pa[: len(pb)]
+
+
+def is_agent_note_path(path: str) -> bool:
+    """A.2 强制随附物：docs/notes 目录或其下任意 Agent Note 路径（组件边界安全）。"""
+    return path == AGENT_NOTE_PREFIX or path.startswith(AGENT_NOTE_PREFIX + "/")
+
+
+def is_agent_note_file(path: str) -> bool:
+    """判断是否为 docs/notes 下的具体文件（而非 docs/notes 或 docs/notes/<cat> 目录）。"""
+    if not path.startswith(AGENT_NOTE_PREFIX + "/"):
+        return False
+    base = path.rsplit("/", 1)[-1]
+    return "." in base and not base.startswith(".")
+
+
+def overlap_hits(scope_a: set[str], scope_b: set[str]) -> list[str]:
+    """组件边界 overlap 命中集，按 A.2 对 docs/notes 泛声明降噪（v1.17）。
+
+    - 非 docs/notes 路径按 §5.4 组件边界前缀判定（行为不变）；
+    - docs/notes 域路径仅当双方同时指向同一个具体 Note 文件（x == y 且为具体文件）
+      时计入 overlap；目录级泛声明（docs/notes、docs/notes/bug-fix）彼此之间或与不同
+      具体 Note 文件之间不告警。
+    """
+    hits: set[str] = set()
+    for x in scope_a:
+        x_note = is_agent_note_path(x)
+        for y in scope_b:
+            if not scope_overlap(x, y):
+                continue
+            y_note = is_agent_note_path(y)
+            if x_note and y_note:
+                if x == y and is_agent_note_file(x):
+                    hits.add(x)
+                continue
+            if x_note or y_note:
+                continue
+            hits.add(x)
+    return sorted(hits)
 
 
 def normalize_worktree(path: str, *, cwd: str | None = None) -> str:
@@ -221,17 +267,19 @@ def normalize_worktree(path: str, *, cwd: str | None = None) -> str:
 
 
 def declaration_drift(declared: set[str], derived: set[str]) -> tuple[list[str], list[str]]:
-    """§5.4 组件边界语义的 declaration-drift 对（#928）。
+    """§5.4 组件边界语义的 declaration-drift 对（#928），并按 §7/A.2 豁免 docs/notes 随附物。
 
     声明粒度与 diff 粒度解耦：目录声明覆盖其组件边界内的全部子路径
     （scope_overlap 判定），只有真正未被任何声明覆盖的 diff、与没有任何
-    diff 落地的声明才构成 drift。文件级声明对文件级 diff 行为不变
-    （精确匹配是组件边界的特例）。"""
+    diff 落地的声明才构成 drift。docs/notes 域路径属仓库强制随附物（附录 A.2），
+    不参与 scope drift 比对。文件级声明对文件级 diff 行为不变。"""
+    dec = {s for s in declared if not is_agent_note_path(s)}
+    der = {d for d in derived if not is_agent_note_path(d)}
     unlanded = sorted(
-        s for s in declared if not any(scope_overlap(d, s) for d in derived)
+        s for s in dec if not any(scope_overlap(d, s) for d in der)
     )
     undeclared = sorted(
-        d for d in derived if not any(scope_overlap(d, s) for s in declared)
+        d for d in der if not any(scope_overlap(d, s) for s in dec)
     )
     return unlanded, undeclared
 
@@ -343,6 +391,35 @@ def validate(records: dict) -> None:
                 raise ValueError(f"记录 {key!r} issues 必须为正整数字符串列表: {issues!r}")
 
 
+def registry_archive_path(registry_path: str) -> str:
+    """同目录冷归档文件（仅 archive 子命令按需创建，不参与日常读写/查重/risk）。"""
+    return os.path.join(os.path.dirname(registry_path), "registry-archive.yaml")
+
+
+def _write_yaml_atomic(target_path: str, records: dict) -> None:
+    """持锁前提下的单文件原子落盘：validate → tmp → fsync → rename → 父目录 fsync。"""
+    validate(records)
+    tmp = target_path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(yaml_dump(records))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target_path)
+        dir_fd = os.open(os.path.dirname(target_path), os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+
+
 def atomic_write(path: str, lock_path: str, records: dict) -> None:
     """九步全序：flock → read → validate → modify(由调用方完成) → tmp → fsync →
     rename → 父目录 fsync → unlock。"""
@@ -351,17 +428,7 @@ def atomic_write(path: str, lock_path: str, records: dict) -> None:
     with open(lock_path, "w") as lock_fh:
         fcntl.flock(lock_fh, fcntl.LOCK_EX)
         try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(yaml_dump(records))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            dir_fd = os.open(os.path.dirname(path), os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _write_yaml_atomic(path, records)
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
@@ -372,36 +439,30 @@ def load_locked(path: str, lock_path: str):
     lock_fh = open(lock_path, "w")
     fcntl.flock(lock_fh, fcntl.LOCK_EX)
     # 契约 §2.2：持锁后清理无主残留 tmp（前次崩溃遗留；mtime 早于本次持锁即清）
-    tmp = path + ".tmp"
-    if os.path.exists(tmp):
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    for stale_tmp in (path + ".tmp", registry_archive_path(path) + ".tmp"):
+        if os.path.exists(stale_tmp):
+            try:
+                os.remove(stale_tmp)
+            except OSError:
+                pass
 
     class _Ctx:
         def __init__(self):
             self.records = read_registry(path)
 
         def commit(self) -> None:
-            validate(self.records)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(yaml_dump(self.records))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            dir_fd = os.open(os.path.dirname(path), os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _write_yaml_atomic(path, self.records)
 
         def close(self) -> None:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
             lock_fh.close()
 
-    return _Ctx()
+    try:
+        return _Ctx()
+    except Exception:
+        fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        lock_fh.close()
+        raise
 
 
 # ── derived(diff) 三分档（§5.2）──
@@ -921,9 +982,9 @@ def cmd_status(args) -> int:
             for b in keys[i + 1:]:
                 ea = set(risk_recs[a].get("scope", [])) | dp(a)
                 eb = set(risk_recs[b].get("scope", [])) | dp(b)
-                hits = {x for x in ea for y in eb if scope_overlap(x, y)}
+                hits = overlap_hits(ea, eb)
                 if hits:
-                    print(f"[overlap-hint] {a} ↔ {b}: {sorted(hits)}（hint，从不禁止修改）")
+                    print(f"[overlap-hint] {a} ↔ {b}: {hits}（hint，从不禁止修改）")
     return 0
 
 
@@ -945,6 +1006,19 @@ def is_test_path(path: str) -> bool:
 def top_dirs(paths) -> set:
     """overlap 顶层目录聚合（P3 用顶层粒度作 hint，比组件级更低噪）。"""
     return {p.split("/", 1)[0] for p in paths if p}
+
+
+def top_dirs_for_overlap(scope_a: set[str], scope_b: set[str]) -> set[str]:
+    """P3 顶层目录 overlap 集合：排除 docs/notes 泛随附物，保留同一具体 Note 文件冲突。"""
+    shared = (
+        top_dirs(p for p in scope_a if not is_agent_note_path(p))
+        & top_dirs(p for p in scope_b if not is_agent_note_path(p))
+    )
+    note_files_a = {p for p in scope_a if is_agent_note_file(p)}
+    note_files_b = {p for p in scope_b if is_agent_note_file(p)}
+    if note_files_a & note_files_b:
+        shared.add("docs")
+    return shared
 
 
 def collect_drift_advisories(records: dict, repo_root: str, now: float) -> list[str]:
@@ -993,7 +1067,7 @@ def collect_drift_advisories(records: dict, repo_root: str, now: float) -> list[
     keys = sorted(effective)
     for i, a in enumerate(keys):
         for b in keys[i + 1:]:
-            shared = top_dirs(effective[a]) & top_dirs(effective[b])
+            shared = top_dirs_for_overlap(effective[a], effective[b])
             if shared:
                 advisories.append(f"overlap-hint: {a} ↔ {b} 顶层目录 {sorted(shared)}（hint，从不禁止修改）")
     return advisories
@@ -1054,10 +1128,10 @@ def cmd_whoami(args) -> int:
         if rec_id in mine or rec_id not in risk:
             continue
         their = set(v.get("scope", [])) | set(derived_paths(v, repo_root, shared))
-        hits = {x for x in my_scope for y in their if scope_overlap(x, y)}
+        hits = overlap_hits(my_scope, their)
         if hits:
             print(f"[overlap-in] {rec_id}（{v.get('harness', '?')}，{v.get('lifecycle', '?')}）"
-                  f" 的集成窗口覆盖本 worktree scope: {sorted(hits)}（hint，从不禁止修改）")
+                  f" 的集成窗口覆盖本 worktree scope: {hits}（hint，从不禁止修改）")
     return 0
 
 
@@ -1286,6 +1360,142 @@ def cmd_resume(args) -> int:
     return 0
 
 
+# ── 显式历史归档（v1.17：已出窗终态记录迁入同目录冷文件）──
+
+def parse_age_spec(spec: str) -> float:
+    """解析 `--before <N>d` 年龄阈值并返回秒数；非法格式抛 ValueError。"""
+    raw = (spec or "").strip()
+    m = AGE_SPEC_RE.fullmatch(raw)
+    if not m:
+        raise ValueError(
+            f"--before 必须为 `<N>d`（非负整数天，如 30d、7d、0d），收到: {spec!r}"
+        )
+    return int(m.group(1)) * 86400.0
+
+
+def record_activity_ts(rec: dict) -> float | None:
+    """取记录最近一次活动时间戳（updated_at / last_seen / created_at 最大值）。"""
+    stamps: list[float] = []
+    for field in ("updated_at", "last_seen", "created_at"):
+        val = rec.get(field)
+        if val is None or val == "":
+            continue
+        try:
+            stamps.append(float(val))
+        except (TypeError, ValueError):
+            continue
+    return max(stamps) if stamps else None
+
+
+def select_archive_candidates(
+    records: dict, *, now: float, min_age_seconds: float
+) -> list[str]:
+    """纯函数：筛选可安全归档的已出窗终态冷记录 id（升序）。
+
+    硬约束（契约 §3.2 / §3.3）：
+    - 仅基于持久 `lifecycle` + `integration_cache` 判定 `not in_risk(...)`
+      （即仅 MERGED，或无开放 PR 的 ABANDONED）；绝不归档任何仍在窗记录
+      （含 PR_OPEN / READY / NO_PR 未放弃 / CLOSED 未放弃），也不绕过 T6
+      直接归档 stale-cache 的 PR_OPEN 记录；
+    - 缺失时间戳的记录 fail-safe 保留，不静默迁移。
+    """
+    selected: list[str] = []
+    for rid, rec in records.items():
+        lifecycle = rec.get("lifecycle", "CODING")
+        integration = rec.get("integration_cache") or "NO_PR"
+        if in_risk(lifecycle, integration):
+            continue
+        ts = record_activity_ts(rec)
+        if ts is None:
+            continue
+        if now - ts >= min_age_seconds:
+            selected.append(rid)
+    return sorted(selected)
+
+
+def _merge_into_archive(archived: dict, candidates: dict, now: float) -> None:
+    """将待归档记录合入冷归档映射：相同内容幂等去重，不同内容同名记录追加后缀防覆盖。"""
+    for rid, rec in sorted(candidates.items()):
+        key = rid
+        if key in archived and archived[key] != rec:
+            stamp = int(record_activity_ts(rec) or now)
+            key = f"{rid}@archived-{stamp}"
+            suffix = 1
+            while key in archived and archived[key] != rec:
+                key = f"{rid}@archived-{stamp}-{suffix}"
+                suffix += 1
+        archived[key] = rec
+
+
+def archive_records(
+    path: str, lock_path: str, *, now: float, min_age_seconds: float, dry_run: bool = False
+) -> tuple[list[str], int, int, str]:
+    """将主 registry 中满足条件的已出窗终态冷记录迁移至同目录 registry-archive.yaml。
+
+    崩溃安全两阶段写（全程持 registry.lock）：
+    1. 先写冷归档（validate → tmp → fsync → rename → 父目录 fsync）；
+    2. 再从主 registry 移除并原子写盘。
+    两步间若中断，最坏仅冷热并存，重跑幂等收敛，零记录丢失。
+    """
+    archive_path = registry_archive_path(path)
+    if dry_run:
+        records = read_registry(path)
+        candidates = select_archive_candidates(
+            records, now=now, min_age_seconds=min_age_seconds
+        )
+        existing_archived = read_registry(archive_path) if os.path.exists(archive_path) else {}
+        return candidates, len(records) - len(candidates), len(existing_archived) + len(candidates), archive_path
+
+    ctx = load_locked(path, lock_path)
+    try:
+        candidates = select_archive_candidates(
+            ctx.records, now=now, min_age_seconds=min_age_seconds
+        )
+        archived = read_registry(archive_path) if os.path.exists(archive_path) else {}
+        if not candidates:
+            return [], len(ctx.records), len(archived), archive_path
+        moving = {rid: ctx.records[rid] for rid in candidates}
+        _merge_into_archive(archived, moving, now)
+        _write_yaml_atomic(archive_path, archived)
+        for rid in candidates:
+            del ctx.records[rid]
+        ctx.commit()
+        return candidates, len(ctx.records), len(archived), archive_path
+    finally:
+        ctx.close()
+
+
+def cmd_archive(args) -> int:
+    try:
+        min_age = parse_age_spec(args.before)
+    except ValueError as exc:
+        print(f"[REFUSED] {exc}", file=sys.stderr)
+        return 2
+    path, lock = registry_paths()
+    candidates, remaining, archive_total, archive_path = archive_records(
+        path, lock, now=_now(), min_age_seconds=min_age, dry_run=bool(args.dry_run)
+    )
+    if args.dry_run:
+        sample = candidates[:10]
+        extra = f"（示例前 {len(sample)} 条: {sample}）" if sample else ""
+        print(
+            f"[DRY-RUN] archive --before {args.before}: 拟迁移 {len(candidates)} 条已出窗终态记录至 "
+            f"{archive_path}（主 registry 将剩余 {remaining} 条，冷归档预计共 {archive_total} 条）{extra}"
+        )
+        return 0
+    if not candidates:
+        print(
+            f"[OK] archive --before {args.before}: 无符合条件的已出窗终态记录"
+            f"（主 registry 保持 {remaining} 条；未核销的已合入 PR 请先运行 update --all）"
+        )
+        return 0
+    print(
+        f"[OK] archive --before {args.before}: 已迁移 {len(candidates)} 条已出窗终态记录至 "
+        f"{archive_path}（主 registry 剩余 {remaining} 条，冷归档共 {archive_total} 条）"
+    )
+    return 0
+
+
 # ── 自测：纯函数红绿双向（离线）──
 
 def run_self_test() -> int:
@@ -1303,6 +1513,8 @@ def run_self_test() -> int:
     expect("scope 合法", lambda: normalize_scope("backend/agent/aee.py"), False)
     expect("scope 绝对路径拒绝", lambda: normalize_scope("/etc/passwd"), True)
     expect("scope .. 拒绝", lambda: normalize_scope("backend/../outside"), True)
+    expect("scope 逗号拼接拒绝", lambda: normalize_scope("backend/a.py,backend/b.py"), True)
+    expect("scope 尾逗号拒绝", lambda: normalize_scope("backend/a.py,"), True)
     expect("scope trailing slash 归一", lambda: (
         (lambda n: n == "backend/agent")(normalize_scope("backend/agent/"))), False)
     assert normalize_scope("backend/agent/") == "backend/agent"
@@ -1311,6 +1523,28 @@ def run_self_test() -> int:
     assert scope_overlap("backend", "backend_new/x.py") is False  # 组件边界（§5.4）
     assert scope_overlap("a.py", "a.py") is True
     assert scope_overlap("a.py", "a.py.bak") is False
+
+    # v1.17 A.2 docs/notes 强制随附物降噪红绿：目录泛声明与不同 Note 不误报，同具体 Note 仍报
+    assert is_agent_note_path("docs/notes") and is_agent_note_path("docs/notes/bug-fix/a.md")
+    assert not is_agent_note_path("docs/notes-extra/a.md")  # 组件边界安全
+    assert not is_agent_note_file("docs/notes") and not is_agent_note_file("docs/notes/bug-fix")
+    assert is_agent_note_file("docs/notes/bug-fix/2026-12-28-a.md")
+    assert overlap_hits({"docs/notes", "backend/a.py"}, {"docs/notes/bug-fix", "frontend/b.ts"}) == []
+    assert overlap_hits({"docs/notes/bug-fix/a.md"}, {"docs/notes/bug-fix/b.md"}) == []
+    assert overlap_hits({"docs"}, {"docs/notes/bug-fix/a.md"}) == []
+    assert overlap_hits(
+        {"docs/notes/process/same.md", "backend/a.py"},
+        {"docs/notes/process/same.md", "frontend/b.ts"},
+    ) == ["docs/notes/process/same.md"]
+    assert overlap_hits({"backend", "docs/notes"}, {"backend/api.py", "docs/notes"}) == ["backend"]
+    assert top_dirs_for_overlap(
+        {"backend/a.py", "docs/notes/bug-fix/a.md"},
+        {"frontend/b.ts", "docs/notes/bug-fix/b.md"},
+    ) == set()
+    assert top_dirs_for_overlap(
+        {"backend/a.py", "docs/notes/process/same.md"},
+        {"frontend/b.ts", "docs/notes/process/same.md"},
+    ) == {"docs"}
 
     # worktree 路径校验（§5.2 归属前提）：**只接受绝对路径**。
     # 相对路径会被 os.path.abspath 按 cwd 解析成 `<cwd>/<相对>`——在 worktree X 内
@@ -1546,6 +1780,10 @@ def run_self_test() -> int:
     assert declaration_drift({"docs"}, {"backend/x.py"}) == (["docs"], ["backend/x.py"])  # 真 drift
     # 空声明：helper 诚实返回全部 derived 为未声明——调用方以 declared and derived 守卫
     assert declaration_drift(set(), {"backend/x.py"}) == ([], ["backend/x.py"])
+    # v1.17 A.2 强制随附物豁免：docs/notes 下新建 Agent Note 不触发 diff 未声明，目录泛声明不触发未落地
+    assert declaration_drift({"backend/x.py"}, {"backend/x.py", "docs/notes/bug-fix/a.md"}) == ([], [])
+    assert declaration_drift({"backend/x.py", "docs/notes"}, {"backend/x.py"}) == ([], [])
+    assert declaration_drift({"docs/notes"}, {"backend/secret.py"}) == ([], ["backend/secret.py"])
 
     # #978 issue 提取启发式红绿
     assert extract_issue_numbers("fix-978-declare-issue-dedup") == {978}
@@ -1700,6 +1938,51 @@ def run_self_test() -> int:
         except ValueError:
             pass
 
+        # v1.17 archive 冷归档红绿：只迁已出窗终态老记录、绝不迁在窗记录、dry-run 零写入、两阶段可重入
+        assert parse_age_spec("30d") == 30 * 86400.0
+        assert parse_age_spec("0d") == 0.0
+        expect("archive 非法年龄格式拒绝", lambda: parse_age_spec("30"), True)
+        expect("archive 负数年龄拒绝", lambda: parse_age_spec("-1d"), True)
+        _now_ts = 10_000_000.0
+        _old = _now_ts - 40 * 86400.0
+        _fresh = _now_ts - 5 * 86400.0
+        _arch_recs = {
+            "old-merged": {"requirement": "old-merged", "harness": "h", "worktree": "/w",
+                           "scope": ["a.py,b.py"], "lifecycle": "FINISHED",
+                           "integration_cache": "MERGED", "updated_at": _old},
+            "old-abandoned": {"requirement": "old-abandoned", "harness": "h", "worktree": "/w",
+                              "scope": ["a.py"], "lifecycle": "ABANDONED",
+                              "integration_cache": "NO_PR", "updated_at": _old},
+            "fresh-merged": {"requirement": "fresh-merged", "harness": "h", "worktree": "/w",
+                             "scope": ["a.py"], "lifecycle": "FINISHED",
+                             "integration_cache": "MERGED", "updated_at": _fresh},
+            "old-open-pr": {"requirement": "old-open-pr", "harness": "h", "worktree": "/w",
+                            "scope": ["a.py"], "lifecycle": "FINISHED",
+                            "integration_cache": "PR_OPEN", "updated_at": _old},
+            "old-coding": {"requirement": "old-coding", "harness": "h", "worktree": "/w",
+                           "scope": ["a.py"], "lifecycle": "CODING",
+                           "integration_cache": "NO_PR", "updated_at": _old},
+            "old-closed-unmerged": {"requirement": "old-closed-unmerged", "harness": "h",
+                                    "worktree": "/w", "scope": ["a.py"], "lifecycle": "FINISHED",
+                                    "integration_cache": "CLOSED", "updated_at": _old},
+        }
+        p_arch = os.path.join(td, "arch-reg.yaml")
+        lk_arch = os.path.join(td, "arch-reg.lock")
+        atomic_write(p_arch, lk_arch, _arch_recs)
+        dry_ids, dry_rem, _, arch_file = archive_records(
+            p_arch, lk_arch, now=_now_ts, min_age_seconds=30 * 86400.0, dry_run=True
+        )
+        assert dry_ids == ["old-abandoned", "old-merged"] and dry_rem == 4
+        assert not os.path.exists(arch_file)  # dry-run 不创建冷归档
+        moved, rem, arch_tot, arch_file = archive_records(
+            p_arch, lk_arch, now=_now_ts, min_age_seconds=30 * 86400.0, dry_run=False
+        )
+        assert moved == ["old-abandoned", "old-merged"] and rem == 4 and arch_tot == 2
+        assert sorted(read_registry(p_arch)) == [
+            "fresh-merged", "old-closed-unmerged", "old-coding", "old-open-pr"
+        ]
+        assert sorted(read_registry(arch_file)) == ["old-abandoned", "old-merged"]
+
     if failures:
         for f in failures:
             print(f"[SELFTEST-FAIL] {f}", file=sys.stderr)
@@ -1769,6 +2052,22 @@ def main() -> int:
                        help="T9：FINISHED→CODING 返工回退（#946；MERGED/ABANDONED 拒绝）")
     p.add_argument("--id", required=True)
     p.set_defaults(fn=cmd_resume)
+
+    p = sub.add_parser(
+        "archive",
+        help="将已出窗终态历史记录迁移至同目录冷归档 registry-archive.yaml（v1.17）",
+    )
+    p.add_argument(
+        "--before",
+        default="30d",
+        help="仅归档早于此时长的已出窗终态记录（格式 <N>d，默认 30d）",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只读预览拟归档条数与样本，不改写任何文件",
+    )
+    p.set_defaults(fn=cmd_archive)
 
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()

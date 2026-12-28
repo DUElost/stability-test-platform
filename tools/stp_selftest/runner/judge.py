@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 
+from .abort import audit_abort
 from .client import TERMINAL
 from .evidence import explain
 from .scenario import STEPS
@@ -31,20 +32,22 @@ class Findings:
 def boots(events, initial, issues):
     """An accepted command is not a cycle. Match the old/new pair through ready."""
     old = initial
-    confirmed, attempts, ignored = [], 0, 0
+    confirmed, attempts, ignored = [], [], 0
     accepted = pending = None
     seen = {initial}
     for e in events:
         kind, ident = e["event"], e.get("boot_id")
         if kind == "reboot_accepted":
-            attempts += 1
             issues.compare(ident, old, "reboot_origin")
-            accepted = e
+            accepted = dict(cycle=len(confirmed) + 1, accepted=e)
+            attempts.append(accepted)
         elif kind == "reboot_ignored":
             issues.require(accepted, "missing_attempt")
             issues.compare(ident, old, "ignored_boot")
             issues.compare(e["result"], "injected", "ignored_reason")
             ignored += 1
+            if accepted:
+                accepted["ignored"] = e
             accepted = None
         elif kind == "rebooted":
             issues.require(accepted and pending is None, "missing_attempt_or_ready")
@@ -53,15 +56,18 @@ def boots(events, initial, issues):
                 issues.fail.add("reused_boot")
                 continue
             seen.add(ident)
-            pending = ident
+            pending = accepted if accepted else dict(cycle=len(confirmed) + 1)
+            pending["changed"] = e
             accepted = None
         elif kind == "ready":
             if not pending:
                 issues.missing.add("unpaired_ready")
                 continue
             issues.compare(e.get("old_boot_id"), old, "ready_origin")
-            issues.compare(ident, pending, "ready_boot")
-            if ident == pending and e.get("ready") is True and e.get("state") == "device":
+            boot = pending["changed"]["boot_id"]
+            issues.compare(ident, boot, "ready_boot")
+            if ident == boot and e.get("ready") is True and e.get("state") == "device":
+                pending["ready"] = e
                 confirmed.append(ident)
                 old, pending = ident, None
     issues.require(not accepted and not pending, "incomplete_reboot")
@@ -79,6 +85,9 @@ def unique_events(record, issues):
         row = record["expected"].get(e["serial"])
         if not row or (e["host"], e["instance"]) != (row["host"], row["instance"]):
             issues.fail.add("foreign_event")
+            continue
+        if "job_id" in e and e["job_id"] != row.get("job_id"):
+            issues.fail.add("foreign_event_job")
             continue
         if key[1] <= last.get(key[0], 0):
             issues.fail.add("event_order")
@@ -153,7 +162,8 @@ def device(cfg, record, sn, row, events, job, matrix, evidence):
     goal = None if aborting else 0 if target else 3
     initial = row.get("initial", {}).get("boot_id")
     issues.require(initial and row.get("end"), "simulator_snapshots")
-    confirmed, attempts, ignored = boots(events, initial, issues)
+    confirmed, commands, ignored = boots(events, initial, issues)
+    attempts = len(commands)
     count = len(confirmed)
     check_fault(cfg, record, sn, events, row, ignored, issues)
     complete = bool(events and attempts and not {"missing_attempt", "missing_attempt_or_ready",
@@ -200,6 +210,8 @@ def device(cfg, record, sn, row, events, job, matrix, evidence):
     traces = {}
     for t in job.get("traces", []):
         issues.compare(t["job_id"], job["id"], "trace_owner")
+        if cfg.case == "abort" and t["step_id"] == STEPS[6] and STEPS[6] in traces:
+            issues.fail.add("duplicate_finish")
         traces[t["step_id"]] = t
     for key in (*STEPS[:5], STEPS[6]):
         state = traces.get(key, {}).get("status")
@@ -238,6 +250,9 @@ def device(cfg, record, sn, row, events, job, matrix, evidence):
     issues.compare(metrics.get("reboot_failures"), int(target), "failure_count")
     file = record["files"].get(sn)
     compare_artifact(sn, file, finish, confirmed if complete else None, outcome, issues)
+    detail = {}
+    if cfg.case == "abort":
+        detail["abort"] = audit_abort(record, sn, evidence, commands, confirmed, metrics, issues)
     progress = [s["elapsed_s"] for s in record["samples"] if s["cycles"].get(sn, 0)]
     times = [record["dispatch_s"]]
     observed = 0
@@ -251,11 +266,12 @@ def device(cfg, record, sn, row, events, job, matrix, evidence):
     stall = max((b - a for a, b in zip(times, times[1:], strict=False)), default=None)
     if cfg.max_stall_s and stall is not None and stall > cfg.max_stall_s:
         issues.fail.add("stall_budget")
+    retries = attempts - len({c["cycle"] for c in commands})
     return dict(serial=sn, host=row["host"], job=row.get("job_id"), expected=goal, effective=count,
-                attempts=attempts, retries=max(0, attempts - (count or 1)), platform=metrics.get("cycles_done"),
+                attempts=attempts, retries=retries, platform=metrics.get("cycles_done"),
                 reason=job.get("failure"), job_status=job.get("status"), result=metrics.get("final_status"), releases=returned.get("returns"),
                 artifact=(file or {}).get("sha256"), first_progress_s=progress[0] - times[0] if progress else None,
-                longest_stall_s=stall, **issues.result())
+                longest_stall_s=stall, **detail, **issues.result())
 
 
 def verdict(cfg, record, *, project=None, supplement=None):

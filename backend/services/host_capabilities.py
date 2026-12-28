@@ -867,6 +867,18 @@ def upsert_host_capability_policy(
         )
         db.add(policy)
     else:
+        if (
+            target_digest != policy.current_digest
+            and _is_policy_converged_for_prechange_snapshot(host, policy)
+            and not _has_rollback_snapshot_for_current_digest(policy)
+        ):
+            prechange_snapshot = capture_rollback_snapshot(
+                host, policy, action_label="policy_update"
+            )
+            policy.rollback_snapshot = prechange_snapshot
+            policy.rollback_snapshot_digest = _compute_rollback_snapshot_digest(
+                prechange_snapshot
+            )
         policy.target_state = target_state
         policy.allowed_usb_ports = norm_ports
         policy.allowed_egresses = norm_egresses
@@ -1326,7 +1338,7 @@ def capture_rollback_snapshot(
             "allowed_usb_ports": list(policy.allowed_usb_ports or []),
             "allowed_egresses": list(policy.allowed_egresses or ["direct"]),
             "usbnet_max_devices": policy.usbnet_max_devices or 8,
-            "egress_profiles": dict(policy.egress_profiles)
+            "egress_profiles": copy.deepcopy(policy.egress_profiles)
             if isinstance(policy.egress_profiles, dict) and policy.egress_profiles
             else {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)},
             "previous_digest": policy.current_digest,
@@ -1347,6 +1359,47 @@ def capture_rollback_snapshot(
             | set(CAPABILITY_REGISTRY[FLASH].required_priv_capabilities)
         ),
     }
+
+
+def _compute_rollback_snapshot_digest(snapshot: dict[str, Any]) -> str:
+    snap_raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(snap_raw).hexdigest()}"
+
+
+def _has_rollback_snapshot_for_current_digest(policy: HostCapabilityPolicy) -> bool:
+    """Return True when ``policy.rollback_snapshot`` already captures ``policy.current_digest``."""
+    if not policy.current_digest:
+        return False
+    snap = policy.rollback_snapshot
+    if not isinstance(snap, dict) or not snap:
+        return False
+    snap_cap = snap.get("capability_id")
+    if snap_cap is not None and snap_cap != policy.capability_id:
+        return False
+    return snap.get("previous_digest") == policy.current_digest
+
+
+def _is_policy_converged_for_prechange_snapshot(
+    host: Host,
+    policy: HostCapabilityPolicy,
+) -> bool:
+    """Return True when ``policy`` fields reflect an actively converged host state."""
+    if not policy.current_digest:
+        return False
+    if policy.target_digest is not None and policy.target_digest != policy.current_digest:
+        return False
+    reported = set(host.agent_capabilities or [])
+    if policy.target_state == "enabled":
+        return (
+            policy.convergence_stage == "ready"
+            and policy.capability_id in reported
+        )
+    if policy.target_state == "disabled":
+        return (
+            policy.convergence_stage == "disabled_by_policy"
+            and policy.capability_id not in reported
+        )
+    return False
 
 
 def get_active_capability_console_id(host_id: str) -> Optional[str]:
@@ -1479,13 +1532,79 @@ def prepare_capability_converge(
         usbnet_profiles: dict[str, Any] = {"direct": dict(_DEFAULT_DIRECT_EGRESS_PROFILE)}
 
         if want_usbnet:
-            if action == "rollback" and rollback_snapshot is not None:
+            if action == "rollback":
+                if rollback_snapshot is None:
+                    raise CapabilityServiceError(
+                        409,
+                        "NO_ROLLBACK_SNAPSHOT",
+                        f"No rollback snapshot available for {host_id}/{USB_NET}",
+                    )
                 usbnet_enabled = bool(rollback_snapshot.get("usbnet_enabled", False))
-                usbnet_ports = list(rollback_snapshot.get("allowed_usb_ports") or [])
+                raw_ports = rollback_snapshot.get("allowed_usb_ports")
+                if usbnet_enabled:
+                    if raw_ports is not None and not isinstance(raw_ports, (list, tuple)):
+                        raise CapabilityServiceError(
+                            422,
+                            "INVALID_USB_PORT",
+                            "rollback snapshot allowed_usb_ports must be a list of USB port paths",
+                            missing_items=["allowed_usb_ports"],
+                        )
+                    usbnet_ports = _normalize_usb_ports(raw_ports)
+                    if not usbnet_ports:
+                        raise CapabilityServiceError(
+                            422,
+                            "MISSING_POLICY",
+                            (
+                                "Cannot roll back usb_net to enabled state: rollback snapshot has no "
+                                "allowed_usb_ports (e.g. legacy B17-U1 backfilled host); "
+                                "configure explicit allowed_usb_ports and converge instead"
+                            ),
+                            missing_items=["allowed_usb_ports"],
+                        )
+                else:
+                    usbnet_ports = (
+                        list(raw_ports) if isinstance(raw_ports, (list, tuple)) else []
+                    )
                 usbnet_egresses = _normalize_egresses(
                     rollback_snapshot.get("allowed_egresses") or ["direct"]
                 )
-                usbnet_max_dev = int(rollback_snapshot.get("usbnet_max_devices") or 8)
+                raw_max_dev = rollback_snapshot.get("usbnet_max_devices")
+                if usbnet_enabled:
+                    if raw_max_dev is None:
+                        usbnet_max_dev = 8
+                    elif isinstance(raw_max_dev, bool):
+                        raise CapabilityServiceError(
+                            422,
+                            "INVALID_USBNET_MAX_DEVICES",
+                            "rollback snapshot usbnet_max_devices must be between 1 and 32",
+                            missing_items=["usbnet_max_devices"],
+                        )
+                    else:
+                        try:
+                            usbnet_max_dev = int(raw_max_dev)
+                        except (TypeError, ValueError) as exc:
+                            raise CapabilityServiceError(
+                                422,
+                                "INVALID_USBNET_MAX_DEVICES",
+                                "rollback snapshot usbnet_max_devices must be between 1 and 32",
+                                missing_items=["usbnet_max_devices"],
+                            ) from exc
+                        if not (1 <= usbnet_max_dev <= 32):
+                            raise CapabilityServiceError(
+                                422,
+                                "INVALID_USBNET_MAX_DEVICES",
+                                "rollback snapshot usbnet_max_devices must be between 1 and 32",
+                                missing_items=["usbnet_max_devices"],
+                            )
+                else:
+                    if isinstance(raw_max_dev, bool):
+                        parsed_max = 8
+                    else:
+                        try:
+                            parsed_max = int(raw_max_dev or 8)
+                        except (TypeError, ValueError):
+                            parsed_max = 8
+                    usbnet_max_dev = parsed_max if 1 <= parsed_max <= 32 else 8
                 snap_profiles = rollback_snapshot.get("egress_profiles")
                 if usbnet_enabled or (isinstance(snap_profiles, dict) and snap_profiles):
                     usbnet_profiles = _resolve_effective_egress_profiles(
@@ -1639,8 +1758,12 @@ def _persist_capability_run_outcome(
                     continue
                 if action == "rollback":
                     if ok:
-                        snap = policy.rollback_snapshot or {}
-                        policy.current_digest = policy.rollback_snapshot_digest
+                        snap = (
+                            policy.rollback_snapshot
+                            if isinstance(policy.rollback_snapshot, dict)
+                            else {}
+                        )
+                        policy.current_digest = snap.get("previous_digest")
                         policy.current_version = snap.get("previous_version")
                         policy.last_converged_at = now
                         policy.last_error = None
@@ -1813,10 +1936,10 @@ def _mark_policies_in_progress(
             policy.target_version = spec.target_version
 
         if action == "converge":
-            snapshot = capture_rollback_snapshot(host, policy, action_label="converge")
-            snap_raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            policy.rollback_snapshot = snapshot
-            policy.rollback_snapshot_digest = f"sha256:{hashlib.sha256(snap_raw).hexdigest()}"
+            if not _has_rollback_snapshot_for_current_digest(policy):
+                snapshot = capture_rollback_snapshot(host, policy, action_label="converge")
+                policy.rollback_snapshot = snapshot
+                policy.rollback_snapshot_digest = _compute_rollback_snapshot_digest(snapshot)
 
         policy.convergence_stage = "in_progress"
         policy.last_error = None

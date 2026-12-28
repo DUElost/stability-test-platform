@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -79,6 +80,8 @@ type BuiltinHandler func(ctx context.Context, sctx StepContext) (StepResult, err
 type DefaultStepExecutor struct {
 	ADB            ADBShellClient
 	ADBAddr        string
+	ADBBin         string
+	JobLogsRoot    string
 	Runner         *execrunner.Runner
 	ScriptsRoot    string
 	PythonBin      string
@@ -559,10 +562,19 @@ func (e *DefaultStepExecutor) executeScript(ctx context.Context, sctx StepContex
 	if e.ADBAddr != "" {
 		env["STP_ADB_ADDR"] = e.ADBAddr
 	}
+	if logDir := e.ensureJobLogDir(sctx.JobID, sctx.ExecutionEpoch); logDir != "" {
+		env["STP_LOG_DIR"] = logDir
+	}
 
 	// Enforce credential isolation: strip daemon NATS/control-plane/object-store
 	// secrets from BaseEnv so external script:* and 4C custom scripts cannot read them.
 	childEnv := buildSanitizedChildEnvMap(e.Runner.BaseEnv, env)
+	if pythonPath := e.scriptPythonPath(workDir, childEnv["PYTHONPATH"]); pythonPath != "" {
+		childEnv["PYTHONPATH"] = pythonPath
+	}
+	if e.ADBBin != "" && strings.TrimSpace(childEnv["STP_ADB_PATH"]) == "" {
+		childEnv["STP_ADB_PATH"] = e.ADBBin
+	}
 
 	params := sctx.Params
 	if params == nil {
@@ -587,7 +599,7 @@ func (e *DefaultStepExecutor) executeScript(ctx context.Context, sctx StepContex
 		TimedOut:       runRes.TimedOut,
 		KilledByCancel: runRes.KilledByCancel,
 	}
-	applyStructuredResultFooter(&sr, outStr)
+	applyStructuredResultFooter(&sr, outStr, sctx.Stage)
 	return sr, runErr
 }
 
@@ -665,6 +677,159 @@ func (e *DefaultStepExecutor) resolveScriptInvocation(name, version string) (str
 	return "", nil, "", fmt.Errorf("engine: script %q (version=%q) not found under %q", name, version, rootAbs)
 }
 
+const (
+	jobLogDirRetention          = 24 * time.Hour
+	jobLogDirCleanupScanLimit   = 128
+	jobLogDirCleanupRemoveLimit = 8
+	fallbackJobLogsRootName     = "stp-agent-job-logs"
+)
+
+// ensureJobLogDir returns the per-(job, epoch) shared STP_LOG_DIR. The same
+// directory is reused across steps so Stage 2 setup_network and Stage 5A
+// teardown_network share network_snapshot.json; stale (>24h) historical job
+// directories are pruned with a bounded scan/removal budget.
+func (e *DefaultStepExecutor) ensureJobLogDir(jobID int64, epoch uint64) string {
+	root := strings.TrimSpace(e.JobLogsRoot)
+	if root == "" {
+		root = filepath.Join(os.TempDir(), fallbackJobLogsRootName)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fallback := filepath.Join(os.TempDir(), fallbackJobLogsRootName)
+		if fallback == root {
+			return ""
+		}
+		root = fallback
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			return ""
+		}
+	}
+	dirName := fmt.Sprintf("job-%d-epoch-%d", jobID, epoch)
+	dir := filepath.Join(root, dirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	_ = os.Chmod(dir, 0o700)
+	now := time.Now()
+	// Refresh directory mtime on reuse so an active multi-day job directory is
+	// never mistaken for a stale (>24h) historical directory.
+	_ = os.Chtimes(dir, now, now)
+	e.pruneStaleJobLogDirs(root, dirName, now)
+	return dir
+}
+
+func (e *DefaultStepExecutor) pruneStaleJobLogDirs(root, currentName string, now time.Time) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	scanned := 0
+	removed := 0
+	for _, entry := range entries {
+		if scanned >= jobLogDirCleanupScanLimit || removed >= jobLogDirCleanupRemoveLimit {
+			break
+		}
+		scanned++
+		name := entry.Name()
+		if name == currentName || !strings.HasPrefix(name, "job-") || !entry.IsDir() {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || now.Sub(info.ModTime()) <= jobLogDirRetention {
+			continue
+		}
+		if os.RemoveAll(filepath.Join(root, name)) == nil {
+			removed++
+		}
+	}
+}
+
+// scriptPythonPath builds the subprocess PYTHONPATH: always prepend the script
+// workDir, then a probed agent directory (containing usb_net_manager.py) and
+// its parent (mirroring pipeline_engine.py dual-path PYTHONPATH), preserving
+// any BaseEnv PYTHONPATH suffix.
+func (e *DefaultStepExecutor) scriptPythonPath(workDir, existing string) string {
+	entries := make([]string, 0, 4)
+	seen := make(map[string]bool, 4)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		if p == "." || p == string(filepath.Separator) || seen[p] {
+			return
+		}
+		seen[p] = true
+		entries = append(entries, p)
+	}
+	add(workDir)
+	if agentDir := e.probeAgentDir(workDir); agentDir != "" {
+		add(agentDir)
+		add(filepath.Dir(agentDir))
+	}
+	joined := strings.Join(entries, string(os.PathListSeparator))
+	if strings.TrimSpace(existing) == "" {
+		return joined
+	}
+	if joined == "" {
+		return existing
+	}
+	return joined + string(os.PathListSeparator) + existing
+}
+
+func (e *DefaultStepExecutor) probeAgentDir(workDir string) string {
+	candidates := make([]string, 0, 8)
+	addCandidate := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		dir = filepath.Clean(dir)
+		if dir == "." || dir == string(filepath.Separator) {
+			return
+		}
+		candidates = append(candidates, dir)
+	}
+	if root := strings.TrimSpace(e.ScriptsRoot); root != "" {
+		if abs, err := filepath.Abs(root); err == nil {
+			addCandidate(filepath.Dir(abs))
+		}
+	}
+	if strings.TrimSpace(workDir) != "" {
+		dir := workDir
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		addCandidate(dir)
+		for i := 0; i < 4; i++ {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			addCandidate(parent)
+			dir = parent
+		}
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		info, err := os.Stat(filepath.Join(cand, "usb_net_manager.py"))
+		if err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
 type structuredFooterPayload struct {
 	ActivePID            int32           `json:"active_pid"`
 	Verified             bool            `json:"verified"`
@@ -676,9 +841,10 @@ type structuredFooterPayload struct {
 	ProbeEvidence        string          `json:"probe_evidence"`
 	Message              string          `json:"message"`
 	Metrics              json.RawMessage `json:"metrics"`
+	Success              *bool           `json:"success"`
 }
 
-func applyStructuredResultFooter(sr *StepResult, stdout string) {
+func applyStructuredResultFooter(sr *StepResult, stdout string, stage agentv2.WorkflowStage) {
 	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -706,8 +872,185 @@ func applyStructuredResultFooter(sr *StepResult, stdout string) {
 		if len(payload.Metrics) > 0 && string(payload.Metrics) != "null" {
 			sr.MetricsJSON = string(payload.Metrics)
 		}
+		enforceStructuredFailure(sr, payload.Success)
 		return
 	}
+	// Legacy / V1-compatible scripts emit a bare single-line JSON object on the
+	// LAST non-empty stdout line (e.g. {"success": true/false, ...}). Only that
+	// line is inspected: earlier progress/JSON lines are never scanned.
+	lastLine := lastNonEmptyLine(stdout)
+	if lastLine == "" || !strings.HasPrefix(lastLine, "{") || !strings.HasSuffix(lastLine, "}") {
+		return
+	}
+	dec := json.NewDecoder(strings.NewReader(lastLine))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return
+	}
+	applyBareJSONResult(sr, obj, stage)
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func enforceStructuredFailure(sr *StepResult, success *bool) {
+	if success == nil || *success {
+		return
+	}
+	if sr.ExitCode == 0 {
+		sr.ExitCode = 1
+	}
+	sr.LaunchVerified = false
+	sr.ReadbackConfirmed = false
+	if sr.DisarmStatus == agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+		sr.DisarmStatus = agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
+	}
+}
+
+func applyBareJSONResult(sr *StepResult, obj map[string]any, stage agentv2.WorkflowStage) {
+	success, successPresent := jsonBoolValue(obj, "success")
+	skipped, skippedPresent := jsonBoolValue(obj, "skipped")
+	if successPresent && !success {
+		if sr.ExitCode == 0 {
+			sr.ExitCode = 1
+		}
+		sr.LaunchVerified = false
+		sr.ReadbackConfirmed = false
+		if sr.DisarmStatus == agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+			sr.DisarmStatus = agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
+		}
+	}
+	if value, ok := jsonStringValue(obj, "probe_evidence"); ok && strings.TrimSpace(value) != "" {
+		sr.ProbeEvidence = strings.TrimSpace(value)
+	}
+	if value, ok := jsonStringValue(obj, "message"); ok && strings.TrimSpace(value) != "" {
+		sr.Message = strings.TrimSpace(value)
+	}
+	if raw, ok := obj["metrics"]; ok && raw != nil {
+		if encoded, err := json.Marshal(raw); err == nil && len(encoded) > 0 && string(encoded) != "null" {
+			sr.MetricsJSON = string(encoded)
+		}
+	}
+
+	switch stage {
+	case agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH:
+		skippedTrue := skippedPresent && skipped
+		if successPresent && success && !skippedTrue {
+			sr.LaunchVerified = true
+			if pid, ok := firstPositiveInt32(obj, "active_pid", "pid"); ok {
+				sr.ActivePID = pid
+			}
+			if segment, ok := jsonStringValue(obj, "segment_id"); ok && strings.TrimSpace(segment) != "" {
+				sr.SegmentID = strings.TrimSpace(segment)
+			}
+		}
+	case agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM:
+		readback, _ := jsonStringValue(obj, "readback")
+		readbackNorm := strings.ToLower(strings.TrimSpace(readback))
+		disarmRaw := ""
+		if value, ok := jsonStringValue(obj, "disarm_result"); ok && strings.TrimSpace(value) != "" {
+			disarmRaw = strings.TrimSpace(value)
+		} else if value, ok := jsonStringValue(obj, "disarm_status"); ok && strings.TrimSpace(value) != "" {
+			disarmRaw = strings.TrimSpace(value)
+		}
+		if readbackNorm == "readback_failed" {
+			sr.ReadbackFailed = true
+		}
+		if summary, ok := jsonStringValue(obj, "readback_summary"); ok && strings.TrimSpace(summary) != "" {
+			if strings.TrimSpace(sr.ProbeEvidence) == "" {
+				sr.ProbeEvidence = strings.TrimSpace(summary)
+			}
+		}
+		successFalse := successPresent && !success
+		if disarmRaw != "" {
+			status := ParseDisarmResultStatus(disarmRaw)
+			if status != agentv2.DisarmResultStatus_DISARM_RESULT_UNSPECIFIED {
+				if successFalse && status == agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED {
+					status = agentv2.DisarmResultStatus_DISARM_RESULT_FAILED
+				}
+				if status == agentv2.DisarmResultStatus_DISARM_RESULT_READBACK_FAILED {
+					sr.ReadbackFailed = true
+				}
+				sr.DisarmStatus = status
+				if status == agentv2.DisarmResultStatus_DISARM_RESULT_CONFIRMED && !successFalse && !sr.ReadbackFailed {
+					sr.ReadbackConfirmed = true
+				}
+			}
+		}
+	}
+}
+
+func jsonBoolValue(obj map[string]any, key string) (bool, bool) {
+	raw, ok := obj[key]
+	if !ok {
+		return false, false
+	}
+	value, ok := raw.(bool)
+	return value, ok
+}
+
+func jsonStringValue(obj map[string]any, key string) (string, bool) {
+	raw, ok := obj[key]
+	if !ok {
+		return "", false
+	}
+	value, ok := raw.(string)
+	return value, ok
+}
+
+func firstPositiveInt32(obj map[string]any, keys ...string) (int32, bool) {
+	for _, key := range keys {
+		raw, ok := obj[key]
+		if !ok || raw == nil {
+			continue
+		}
+		if pid, ok := positiveInt32FromJSON(raw); ok {
+			return pid, true
+		}
+	}
+	return 0, false
+}
+
+func positiveInt32FromJSON(raw any) (int32, bool) {
+	const maxPositiveInt32 = int64(1<<31 - 1)
+	var value int64
+	switch v := raw.(type) {
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		value = parsed
+	case float64:
+		if math.Trunc(v) != v || v < 0 || v > float64(maxPositiveInt32) {
+			return 0, false
+		}
+		value = int64(v)
+	case int:
+		value = int64(v)
+	case int64:
+		value = v
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		value = parsed
+	default:
+		return 0, false
+	}
+	if value <= 0 || value > maxPositiveInt32 {
+		return 0, false
+	}
+	return int32(value), true
 }
 
 func findDeviceProcesses(ctx context.Context, adbClient ADBShellClient, serial, pattern string) ([]int32, []string, error) {

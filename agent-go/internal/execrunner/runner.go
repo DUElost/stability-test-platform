@@ -27,6 +27,11 @@ const (
 
 	// DefaultWaitDelay bounds pipe drain wait after SIGKILL.
 	DefaultWaitDelay = 500 * time.Millisecond
+
+	// MaxStepParamsEnvBytes mirrors the V1 pipeline_engine STP_STEP_PARAMS
+	// injection bound. Params JSON larger than this is only exposed via the
+	// 0600 STP_PARAMS_FILE to avoid E2BIG and parent-env leftovers.
+	MaxStepParamsEnvBytes = 65536
 )
 
 var (
@@ -93,13 +98,22 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (Result, error) {
 	}
 
 	var paramsPath string
+	var stepParams string
+	injectStepParams := false
 	if spec.Params != nil {
-		var err error
-		paramsPath, err = writeParamsFile(spec.Params)
+		raw, err := json.Marshal(spec.Params)
+		if err != nil {
+			return Result{ExitCode: -1}, fmt.Errorf("execrunner: marshal params JSON: %w", err)
+		}
+		paramsPath, err = writeParamsFileRaw(raw)
 		if err != nil {
 			return Result{ExitCode: -1}, err
 		}
 		defer os.Remove(paramsPath)
+		if len(raw) <= MaxStepParamsEnvBytes {
+			stepParams = string(raw)
+			injectStepParams = true
+		}
 	}
 
 	runCtx := ctx
@@ -122,7 +136,7 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (Result, error) {
 		workDir = r.DefaultWorkDir
 	}
 	cmd.Dir = workDir
-	cmd.Env = r.buildEnv(spec.Env, paramsPath, spec.CleanEnv)
+	cmd.Env = r.buildEnv(spec.Env, paramsPath, stepParams, injectStepParams, spec.CleanEnv)
 
 	maxOut := spec.MaxOutputBytes
 	if maxOut <= 0 {
@@ -292,11 +306,7 @@ func validateSpec(spec Spec) error {
 	return nil
 }
 
-func writeParamsFile(params map[string]any) (string, error) {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return "", fmt.Errorf("execrunner: marshal params JSON: %w", err)
-	}
+func writeParamsFileRaw(raw []byte) (string, error) {
 	f, err := os.CreateTemp("", "stp-params-*.json")
 	if err != nil {
 		return "", fmt.Errorf("execrunner: create params temp file: %w", err)
@@ -319,8 +329,8 @@ func writeParamsFile(params map[string]any) (string, error) {
 	return path, nil
 }
 
-func (r *Runner) buildEnv(overrides map[string]string, paramsPath string, cleanEnv bool) []string {
-	merged := make(map[string]string, len(r.BaseEnv)+len(overrides)+1)
+func (r *Runner) buildEnv(overrides map[string]string, paramsPath, stepParams string, injectStepParams, cleanEnv bool) []string {
+	merged := make(map[string]string, len(r.BaseEnv)+len(overrides)+2)
 	if !cleanEnv {
 		for _, kv := range r.BaseEnv {
 			if k, v, ok := strings.Cut(kv, "="); ok {
@@ -333,6 +343,14 @@ func (r *Runner) buildEnv(overrides map[string]string, paramsPath string, cleanE
 	}
 	if paramsPath != "" {
 		merged["STP_PARAMS_FILE"] = paramsPath
+		if injectStepParams {
+			merged["STP_STEP_PARAMS"] = stepParams
+		} else {
+			// Oversized params are exposed only via STP_PARAMS_FILE: explicitly
+			// delete any parent/override STP_STEP_PARAMS so CleanEnv=false cannot
+			// leak a stale value or exceed ARG_MAX.
+			delete(merged, "STP_STEP_PARAMS")
+		}
 	}
 	keys := make([]string, 0, len(merged))
 	for k := range merged {
