@@ -331,7 +331,6 @@
         or (agent_usbnet_teardown_task.changed | default(false))
         or (agent_usbnet_conf_task.changed | default(false))
         or (agent_usbnet_env_task.changed | default(false))
-        or (agent_priv_wrapper_copy.changed | default(false))
 
     - name: Verify zero managed usb_net facility residue after disable or rollback (ADR-0071 §3.6)
       become: true
