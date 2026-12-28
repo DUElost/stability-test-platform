@@ -22,6 +22,7 @@ from backend.api.schemas import (
     TaskScheduleUpdate,
     TaskScheduleOut,
 )
+from backend.services.plan_contract import is_v2_trigger_anchor_plan
 from backend.services.plan_dispatcher_sync import PlanDispatchError, dispatch_plan_sync
 
 router = APIRouter(prefix="/api/v1/schedules", tags=["schedules"])
@@ -84,6 +85,14 @@ def _validate_plan_schedule(
     plan = db.get(Plan, plan_id)
     if not plan:
         raise HTTPException(status_code=400, detail=f"Plan 不存在: {plan_id}")
+    if is_v2_trigger_anchor_plan(plan):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SYSTEM_V2_ANCHOR_PLAN_IMMUTABLE",
+                "message": "系统 V2 触发锚点 Plan 不允许绑定定时任务",
+            },
+        )
     _raise_if_hidden_legacy_aee_plan_id(db, plan_id, status_code=400)
     if not device_ids:
         raise HTTPException(status_code=400, detail="Plan 定时任务至少需要一个 device_id")
