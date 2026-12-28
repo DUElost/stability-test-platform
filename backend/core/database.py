@@ -125,6 +125,45 @@ def _is_deadlock(orig: object) -> bool:
     return "deadlock detected" in str(orig).lower()
 
 
+# #4259：运行期 PG 会话级超时护栏触发的分类（backend/core/database.py 的
+# idle_in_transaction_session_timeout / lock_timeout 默认值）。SQLSTATE 55P03
+# 同时覆盖 lock_timeout 到期与 FOR UPDATE NOWAIT 的「could not obtain lock」——
+# 后者不是超时，绝不能误计；25P03 是 idle_in_transaction_session_timeout。
+_SESSION_TIMEOUT_LOCK_SQLSTATE = "55P03"
+_SESSION_TIMEOUT_IDLE_SQLSTATE = "25P03"
+_LOCK_TIMEOUT_MESSAGE_HINT = "canceling statement due to lock timeout"
+_IDLE_IN_TX_MESSAGE_HINT = "idle-in-transaction timeout"
+
+
+def _classify_db_session_timeout(orig: object) -> Optional[str]:
+    """把 PG 会话超时异常分成 ``lock_timeout`` / ``idle_in_tx`` / ``None``。
+
+    判定按异常链逐节点进行（SQLAlchemy 会把 DBAPI 异常包成最外层无 sqlstate 的
+    DBAPIError，只看最外层会漏计，与 `_is_deadlock` / `_is_slot_exhausted` 同纪律）：
+    - ``sqlstate == "55P03"`` 且消息含 ``lock timeout`` → ``lock_timeout``；同样的
+      55P03 若是 NOWAIT 的 ``could not obtain lock`` 必须返回 None；
+    - ``sqlstate == "25P03"`` → ``idle_in_tx``；
+    - 无 sqlstate 时只按明确的 PG 错误文案兜底（``canceling statement due to lock
+      timeout`` / ``idle-in-transaction timeout``）。
+    """
+    for node in _iter_exception_chain(orig):
+        text = str(node).lower()
+        state = getattr(node, "sqlstate", None)
+        if state is not None:
+            if state == _SESSION_TIMEOUT_LOCK_SQLSTATE:
+                if "lock timeout" in text:
+                    return "lock_timeout"
+                continue
+            if state == _SESSION_TIMEOUT_IDLE_SQLSTATE:
+                return "idle_in_tx"
+            continue
+        if _LOCK_TIMEOUT_MESSAGE_HINT in text:
+            return "lock_timeout"
+        if _IDLE_IN_TX_MESSAGE_HINT in text:
+            return "idle_in_tx"
+    return None
+
+
 # SQLSTATE 53300 = too_many_connections。两个驱动都用同一串（实测：
 # `asyncpg.exceptions.TooManyConnectionsError.sqlstate == psycopg.errors.TooManyConnections.sqlstate
 # == "53300"`），所以按 sqlstate 判、按消息兜底（与 `_is_deadlock` 同一纪律）。
@@ -185,7 +224,7 @@ _db_error_handlers: Dict[str, object] = {}
 
 
 def _attach_db_error_metrics(engine, engine_label: str):
-    """#1958：数据库死锁 → Prometheus 计数 + 一条成因明确的 warning。
+    """#1958/#4259：数据库死锁与会话超时护栏 → Prometheus 计数 + 成因明确的 warning。
 
     ``handle_error`` 在 DBAPI 异常交给调用方**之前**触发，所以即使上层把异常
     吞进通用 ``except Exception``（回收器的逐候选失败分支就是如此），计数依然
@@ -196,16 +235,29 @@ def _attach_db_error_metrics(engine, engine_label: str):
     """
     def _on_handle_error(exception_context) -> None:
         try:
-            if not _is_deadlock(
-                getattr(exception_context, "original_exception", None)
-            ):
+            orig = getattr(exception_context, "original_exception", None)
+            deadlock = _is_deadlock(orig)
+            timeout_kind = None if deadlock else _classify_db_session_timeout(orig)
+            if not deadlock and timeout_kind is None:
                 return
-            from backend.core.metrics import record_db_deadlock
+            from backend.core.metrics import (
+                record_db_deadlock,
+                record_db_session_timeout,
+            )
 
-            record_db_deadlock(engine_label)
+            if deadlock:
+                record_db_deadlock(engine_label)
+                logger.warning(
+                    "db_deadlock_detected engine=%s statement=%s",
+                    engine_label,
+                    str(getattr(exception_context, "statement", "") or "")[:200],
+                )
+                return
+            record_db_session_timeout(engine_label, timeout_kind)
             logger.warning(
-                "db_deadlock_detected engine=%s statement=%s",
+                "db_session_timeout_detected engine=%s kind=%s statement=%s",
                 engine_label,
+                timeout_kind,
                 str(getattr(exception_context, "statement", "") or "")[:200],
             )
         except Exception:  # noqa: BLE001 — 观测不得拖垮主流程或改变异常传播
