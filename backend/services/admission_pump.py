@@ -128,6 +128,11 @@ def _operation_cap_from_host_extra(extra: dict) -> int | None:
 # ── Pump tick: claim QUEUED → PRECHECK ────────────────────────────────────────
 
 
+def _is_v1_admission_run():
+    """排除 V2 引擎 Run，同时保留 ``run_context IS NULL`` 或缺键的存量 V1 Run（#4683）。"""
+    return func.coalesce(PlanRun.run_context["execution_engine"].astext, "") != "v2"
+
+
 def claim_queued_plan_runs(db: Session, *, batch: int | None = None) -> list[tuple[int, str]]:
     """Atomically claim up to *batch* QUEUED runs for admission.
 
@@ -159,6 +164,7 @@ def claim_queued_plan_runs(db: Session, *, batch: int | None = None) -> list[tup
         select(PlanRun)
         .where(
             PlanRun.status == PlanRunStatus.QUEUED.value,
+            _is_v1_admission_run(),
             or_(
                 PlanRun.next_admission_at.is_(None),
                 PlanRun.next_admission_at <= now,
@@ -237,7 +243,10 @@ def _pump_admission_tick_body(summary, enqueue_sync, is_saq_ready) -> dict[str, 
             queued = db.execute(
                 select(func.count())
                 .select_from(PlanRun)
-                .where(PlanRun.status == PlanRunStatus.QUEUED.value)
+                .where(
+                    PlanRun.status == PlanRunStatus.QUEUED.value,
+                    _is_v1_admission_run(),
+                )
             ).scalar_one()
             set_admission_queue_depth(int(queued or 0))
         except Exception:

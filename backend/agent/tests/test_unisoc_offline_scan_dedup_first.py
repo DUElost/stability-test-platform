@@ -283,6 +283,96 @@ def test_offline_s4_empty_receipt_requires_all_three_conditions(tmp_path: Path, 
     }]
 
 
+def test_offline_s4_empty_receipt_uses_host_local_health_scope(tmp_path: Path, monkeypatch):
+    """#4600-1：多主机 payload 含外机串号时，只按本机已启动设备健康集校验 HEALTH。"""
+    hdd = tmp_path / "hdd"
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    local_serial = "SN_LOCAL_STARTED"
+    remote_serial = "SN_REMOTE_HOST"
+    script = _write_fake_scan_result_script(tmp_path / "tool")
+    UploadManager.instance().configure(nfs_root=str(nfs), force=True)
+    runner = UnisocScanRunner.instance()
+    runner.configure(result_python=sys.executable, result_script=str(script), hdd_root=str(hdd), force=True)
+    monkeypatch.setattr("backend.agent.unisoc_scan_runner.load_scan_events", lambda _h, _r: [])
+    _write_health(hdd, 603, local_serial, healthy=True)
+
+    runner.run_scan_and_upload(
+        603, "host-66", is_final=False,
+        device_serials=(local_serial, remote_serial),
+        host_device_serials=(local_serial,),
+        fact_round_id=83,
+    )
+    shard = nfs / "_meta" / "603" / "_rounds" / "83" / "host-66.json"
+    assert shard.is_file()
+    manifest = json.loads(shard.read_text(encoding="utf-8"))
+    assert manifest["artifacts"] == [{
+        "platform": "unisoc",
+        "registerable": False,
+        "fact_round_id": 83,
+        "empty_receipt": True,
+    }]
+    # 旧控制面兼容：未提供 host_device_serials 时仍按全量 payload 校验，不能用外机串号放行
+    assert runner._collection_health_verified(
+        hdd, 603, (local_serial, remote_serial),
+    ) == (False, f"collection_health_missing:{remote_serial}")
+
+
+def test_offline_s4_empty_receipt_rejects_missing_or_unhealthy_local_scope(tmp_path: Path, monkeypatch):
+    """#4600-1：本机预期串号缺健康记录或不健康时仍 fail-closed 拒绝 EMPTY。"""
+    hdd = tmp_path / "hdd"
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    local_serial = "SN_LOCAL_STARTED"
+    remote_serial = "SN_REMOTE_HOST"
+    script = _write_fake_scan_result_script(tmp_path / "tool")
+    UploadManager.instance().configure(nfs_root=str(nfs), force=True)
+    runner = UnisocScanRunner.instance()
+    runner.configure(result_python=sys.executable, result_script=str(script), hdd_root=str(hdd), force=True)
+    monkeypatch.setattr("backend.agent.unisoc_scan_runner.load_scan_events", lambda _h, _r: [])
+
+    # 1) 本机健康文件缺失 → 拒绝
+    runner.run_scan_and_upload(
+        604, "host-66", is_final=False,
+        device_serials=(local_serial, remote_serial),
+        host_device_serials=(local_serial,),
+        fact_round_id=84,
+    )
+    assert not (nfs / "_meta" / "604" / "_rounds" / "84" / "host-66.json").exists()
+
+    # 2) 本机健康记录不健康 → 拒绝
+    _write_health(hdd, 605, local_serial, healthy=False, last_error="remote_list_failed")
+    runner.run_scan_and_upload(
+        605, "host-66", is_final=False,
+        device_serials=(local_serial, remote_serial),
+        host_device_serials=(local_serial,),
+        fact_round_id=85,
+    )
+    assert not (nfs / "_meta" / "605" / "_rounds" / "85" / "host-66.json").exists()
+
+
+def test_offline_s4_empty_receipt_allows_explicit_empty_host_scope(tmp_path: Path, monkeypatch):
+    """#4600-1 / #4677：本机无实际启动 JobSession 的设备时，空预期集不要求伪造健康记录。"""
+    hdd = tmp_path / "hdd"
+    nfs = tmp_path / "nfs"
+    nfs.mkdir()
+    script = _write_fake_scan_result_script(tmp_path / "tool")
+    UploadManager.instance().configure(nfs_root=str(nfs), force=True)
+    runner = UnisocScanRunner.instance()
+    runner.configure(result_python=sys.executable, result_script=str(script), hdd_root=str(hdd), force=True)
+    monkeypatch.setattr("backend.agent.unisoc_scan_runner.load_scan_events", lambda _h, _r: [])
+
+    runner.run_scan_and_upload(
+        606, "host-66", is_final=False,
+        device_serials=("SN_REMOTE_HOST",),
+        host_device_serials=(),
+        fact_round_id=86,
+    )
+    shard = nfs / "_meta" / "606" / "_rounds" / "86" / "host-66.json"
+    assert shard.is_file()
+    assert json.loads(shard.read_text(encoding="utf-8"))["artifacts"][0]["empty_receipt"] is True
+
+
 def test_evidence_uploader_unisoc_skips_aee_extract_and_verifies_hash(tmp_path: Path, monkeypatch):
     """展锐代表证据上送跳过 aee_extract，直拷不可变目录并带正确哈希回执 VERIFIED。"""
     hdd = tmp_path / "hdd"

@@ -759,6 +759,12 @@ def build_control_handler(
             ) or (
                 "spill_inputs" in payload
                 and ("fact_round_id" not in payload or not isinstance(payload["spill_inputs"], list))
+            ) or (
+                "host_device_serials" in payload
+                and (
+                    "fact_round_id" not in payload
+                    or not isinstance(payload["host_device_serials"], list)
+                )
             ):
                 logger.warning("control_scan_now_invalid_round_payload")
                 return {"ok": False, "error": "invalid scan round payload"}
@@ -770,7 +776,7 @@ def build_control_handler(
 
             round_args = {
                 key: payload[key]
-                for key in ("fact_round_id", "spill_inputs", "platform")
+                for key in ("fact_round_id", "spill_inputs", "platform", "host_device_serials")
                 if key in payload
             }
             ScanRunner.enqueue_scan_now(

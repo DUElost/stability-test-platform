@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from backend.core.audit import expand_resource_type_filter
@@ -26,6 +26,10 @@ from backend.models.notification import AlertRule
 from backend.models.plan import Plan, PlanStep
 from backend.models.plan_run import PlanRun
 from backend.models.project import Specialty, TestProject
+from backend.services.plan_contract import (
+    V2_TRIGGER_ANCHOR_CREATED_BY,
+    is_v2_trigger_anchor_plan,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -217,8 +221,9 @@ def _q_plan_run_detail(db: Session, args: dict) -> str:
         .group_by(JobInstance.status)
         .all()
     )
-    ctx = run.run_context or {}
-    ctx_keys = list(ctx.keys())[:20]
+    ctx = run.run_context if isinstance(run.run_context, dict) else {}
+    # H1 纵深防御（#4683）：不透出 V2 内部派发缓冲键。
+    ctx_keys = [k for k in ctx.keys() if k != "v2_dispatch_outbox"][:20]
     return (
         f"PlanRun #{run.id}\nstatus={run.status}\nproject_id={run.project_id}\n"
         f"job 状态分布={jobs or '无 job'}\nrun_context 键={ctx_keys}"
@@ -227,7 +232,12 @@ def _q_plan_run_detail(db: Session, args: dict) -> str:
 
 def _q_list_plans(db: Session, args: dict) -> str:
     limit = _clamp_int(args.get("limit"), "limit", 10, 1, 20)
-    q = db.query(Plan)
+    q = db.query(Plan).filter(
+        or_(
+            Plan.created_by.is_(None),
+            Plan.created_by != V2_TRIGGER_ANCHOR_CREATED_BY,
+        )
+    )
     project_key = _opt_str(args.get("project_key"), "project_key", 64)
     if project_key:
         proj = db.query(TestProject).filter(TestProject.project_key == project_key).first()
@@ -265,7 +275,7 @@ def _q_list_plans(db: Session, args: dict) -> str:
 def _q_get_plan_detail(db: Session, args: dict) -> str:
     plan_id = _clamp_int(args.get("plan_id"), "plan_id", 0, 1, 10**9)
     plan = db.get(Plan, plan_id)
-    if plan is None:
+    if plan is None or is_v2_trigger_anchor_plan(plan):
         return f"Plan #{plan_id} 不存在。"
     steps = (
         db.query(PlanStep)
@@ -289,6 +299,12 @@ def _q_preview_plan_dispatch(db: Session, args: dict) -> str:
 
     plan_id = _clamp_int(args.get("plan_id"), "plan_id", 0, 1, 10**9)
     device_ids = _parse_device_ids(args.get("device_ids"))
+    plan = db.get(Plan, plan_id)
+    if is_v2_trigger_anchor_plan(plan):
+        return (
+            f"预检失败：Plan #{plan_id} 为系统 V2 触发锚点"
+            "（SYSTEM_V2_ANCHOR_PLAN_IMMUTABLE），不可通过 V1 派发。"
+        )
     try:
         preview = preview_plan_dispatch_sync(plan_id, device_ids, db)
     except PlanDispatchError as exc:
