@@ -672,3 +672,408 @@ def test_merge_wait_and_final_survive_sessions_and_only_manual_reset_requeues(
     with factory() as db:
         row = shadow_merge.merge_round(db, round_id, matcher=match)
         assert row.merge_status == 'OK' and row.merge_summary['attempts'] == 1
+
+
+# ── #4694：run_shadow_merge 短事务与 PlanRun FOR NO KEY UPDATE 回归 ──
+
+
+def _plan_run_for_update_calls(fn_node):
+    import ast
+    found = []
+    for node in ast.walk(fn_node):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == 'with_for_update'
+        ):
+            continue
+        cur = node.func.value
+        while isinstance(cur, ast.Call):
+            if (
+                isinstance(cur.func, ast.Name)
+                and cur.func.id == 'select'
+                and cur.args
+                and isinstance(cur.args[0], ast.Name)
+                and cur.args[0].id == 'PlanRun'
+            ):
+                found.append(node)
+            cur = cur.func.value if isinstance(cur.func, ast.Attribute) else None
+    return found
+
+
+def _assert_key_share_true(calls):
+    assert len(calls) == 1, f'expected 1 PlanRun lock, got {len(calls)}'
+    kw = {k.arg: getattr(k.value, 'value', None) for k in calls[0].keywords}
+    assert kw.get('key_share') is True, 'PlanRun 行锁必须为 key_share=True（FOR NO KEY UPDATE）'
+
+
+def test_4694_lock_shadow_merge_no_key_update_static():
+    import ast
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[2] / 'services' / 'issue_fact_store.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'lock_shadow_merge')
+    _assert_key_share_true(_plan_run_for_update_calls(fn))
+
+
+def _plan_run_lock_nowait_blocked(db, run_id, mode):
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    try:
+        db.execute(text(f'SELECT id FROM plan_run WHERE id = :id FOR {mode} NOWAIT'), {'id': run_id}).scalar_one()
+        db.rollback()
+        return False
+    except OperationalError as exc:
+        db.rollback()
+        orig = getattr(exc, 'orig', None)
+        code = getattr(orig, 'sqlstate', None)
+        return code == '55P03' or '55p03' in str(exc).lower() or 'could not obtain lock' in str(exc).lower()
+
+
+def _insert_child_rows(db, *, run_id, plan_id, host_id, device_id):
+    from backend.models.job import JobInstance
+    from backend.models.plan_run_artifact import PlanRunArtifact
+    db.add(JobInstance(
+        plan_run_id=run_id, plan_id=plan_id, device_id=device_id,
+        host_id=host_id, status='RUNNING', pipeline_def={'lifecycle': {}},
+    ))
+    db.add(DeviceLogEvent(
+        id=uuid4(), serial=f'SN-{uuid4().hex[:8]}', platform='MTK', event_type='JE',
+        state='LOCAL', local_path=f'/event/{uuid4()}', host_id=host_id,
+        plan_run_id=run_id, detected_at=datetime.now(timezone.utc),
+    ))
+    db.add(PlanRunArtifact(
+        plan_run_id=run_id, storage_uri=f'/tmp/4694-{uuid4().hex}.xls',
+        artifact_type='scan_result_xls',
+    ))
+    db.flush()
+
+
+class _OpenSessionTracker:
+    """统计 with SessionLocal() 内存活会话数与测试池 checkout 数。"""
+
+    def __init__(self, real_factory, engine):
+        import threading
+        self._real_factory = real_factory
+        self.engine = engine
+        self.lock = threading.Lock()
+        self.open_count = 0
+
+    def __call__(self):
+        session = self._real_factory()
+        tracker = self
+
+        class _Tracked:
+            def __enter__(self):
+                session.__enter__()
+                with tracker.lock:
+                    tracker.open_count += 1
+                return session
+
+            def __exit__(self, exc_type, exc, tb):
+                try:
+                    return session.__exit__(exc_type, exc, tb)
+                finally:
+                    with tracker.lock:
+                        tracker.open_count -= 1
+
+        return _Tracked()
+
+    def snapshot(self):
+        with self.lock:
+            return self.open_count, self.engine.pool.checkedout()
+
+
+def _seed_4694_merge_round(db_session, tmp_path, sample_host):
+    from backend.models.host import Device
+    from backend.models.plan_run import PlanRun
+    row, dle = setup_round(db_session, tmp_path, sample_host, key='a' * 64)
+    dev = Device(serial=f'dev-4694-{uuid4().hex[:8]}', host_id=sample_host.id, status='BUSY')
+    db_session.add(dev)
+    db_session.commit()
+    return row.id, dle.id, dev.id, db_session.get(PlanRun, 42).plan_id
+
+
+def test_4694_lock_shadow_merge_no_key_update_pg_behavior(db_session, sample_host, tmp_path):
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+    _, _, dev_id, plan_id = _seed_4694_merge_round(db_session, tmp_path, sample_host)
+    factory = sessionmaker(bind=db_session.get_bind())
+
+    db_a = factory()
+    try:
+        assert facts.lock_shadow_merge(db_a, plan_run_id=42) is not None
+
+        # FOR NO KEY UPDATE 不阻塞子表外键 FOR KEY SHARE 写入（裸 FOR UPDATE 会在此 lock_timeout）。
+        with factory() as db_b:
+            db_b.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+            _insert_child_rows(db_b, run_id=42, plan_id=plan_id, host_id=sample_host.id, device_id=dev_id)
+            db_b.commit()
+
+        with factory() as db_c:
+            assert _plan_run_lock_nowait_blocked(db_c, 42, 'NO KEY UPDATE')
+        with factory() as db_c:
+            assert _plan_run_lock_nowait_blocked(db_c, 42, 'UPDATE')
+        with factory() as db_c:
+            got_adv = db_c.execute(
+                text("SELECT pg_try_advisory_xact_lock(hashtext('b8-shadow-merge:mtk'))")
+            ).scalar_one()
+            assert got_adv is False
+            db_c.rollback()
+    finally:
+        db_a.rollback()
+        db_a.close()
+
+
+def test_4694_run_shadow_merge_matcher_runs_without_tx_connection_or_locks(
+    db_session, sample_host, tmp_path, monkeypatch,
+):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+    from backend.services import shadow_merge
+
+    round_id, _, dev_id, plan_id = _seed_4694_merge_round(db_session, tmp_path, sample_host)
+    engine = db_session.get_bind()
+    real_factory = sessionmaker(bind=engine)
+    tracker = _OpenSessionTracker(real_factory, engine)
+
+    monkeypatch.setattr(shadow_merge, 'SessionLocal', tracker)
+    monkeypatch.setattr(shadow_merge, 'get_scheduler_settings', lambda: SimpleNamespace(
+        stp_scan_round_shadow_enabled=True, stp_scan_round_merge_max_attempts=3,
+        stp_scan_round_report_wait_seconds=10,
+    ))
+
+    started = threading.Event()
+    release = threading.Event()
+    during_match = {}
+    errors = []
+
+    def slow_matcher(req, *, platform='mtk'):
+        during_match['tracker'] = tracker.snapshot()
+        started.set()
+        release.wait(timeout=25)
+        return match(req)
+
+    db_session.commit()
+    baseline_open, baseline_checkedout = tracker.snapshot()
+
+    monkeypatch.setattr(shadow_merge, 'match_issues', slow_matcher)
+
+    def worker():
+        try:
+            shadow_merge.run_shadow_merge(42, round_id)
+        except Exception as exc:  # pragma: no cover - 失败时回传主线程断言
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 15
+        while not started.is_set() and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not errors, errors
+        assert started.is_set(), 'matcher 未在预期时间内启动'
+        # ① 客户端侧：run_shadow_merge 未持有任何打开的 Session 或额外池连接
+        open_now, checkedout_now = during_match['tracker']
+        assert open_now == baseline_open == 0
+        assert checkedout_now <= baseline_checkedout
+
+        # ② PG 锁侧：无 advisory lock、PlanRun 无 FOR UPDATE/NO KEY UPDATE、ScanRound 无 FOR UPDATE
+        with real_factory() as probe:
+            got_adv = probe.execute(
+                text("SELECT pg_try_advisory_xact_lock(hashtext('b8-shadow-merge:mtk'))")
+            ).scalar_one()
+            assert got_adv is True
+            probe.rollback()
+        with real_factory() as probe:
+            assert probe.execute(
+                text('SELECT id FROM plan_run WHERE id = 42 FOR UPDATE NOWAIT')
+            ).scalar_one() == 42
+            assert probe.execute(
+                text('SELECT id FROM scan_round WHERE id = :rid FOR UPDATE NOWAIT'),
+                {'rid': round_id},
+            ).scalar_one() == round_id
+            probe.rollback()
+
+        # ③ 并发子表外键写入与 FOR KEY SHARE 在 matcher 卡住期间立即完成
+        with real_factory() as probe:
+            probe.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+            _insert_child_rows(probe, run_id=42, plan_id=plan_id, host_id=sample_host.id, device_id=dev_id)
+            locked = probe.execute(
+                text('SELECT id FROM plan_run WHERE id = 42 FOR KEY SHARE')
+            ).scalar_one()
+            assert locked == 42
+            probe.commit()
+        # matcher 仍处于阻塞中
+        assert thread.is_alive()
+    finally:
+        release.set()
+        thread.join(timeout=25)
+    assert not thread.is_alive()
+    assert errors == []
+
+    with real_factory() as check:
+        row = facts.get_scan_round(check, round_id=round_id)
+        assert row.merge_status == 'OK' and row.merge_attempts == 1
+        assert len(check.scalars(select(IssueOccurrence)).all()) == 1
+        assert len(check.scalars(select(RepresentativeSelection)).all()) == 1
+
+
+def test_4694_run_shadow_merge_concurrent_and_repeat_idempotent(
+    db_session, sample_host, tmp_path, monkeypatch,
+):
+    import threading
+    from types import SimpleNamespace
+    from sqlalchemy.orm import sessionmaker
+    from backend.services import shadow_merge
+
+    round_id, _, _, _ = _seed_4694_merge_round(db_session, tmp_path, sample_host)
+    factory = sessionmaker(bind=db_session.get_bind())
+    monkeypatch.setattr(shadow_merge, 'SessionLocal', factory)
+    monkeypatch.setattr(shadow_merge, 'get_scheduler_settings', lambda: SimpleNamespace(
+        stp_scan_round_shadow_enabled=True, stp_scan_round_merge_max_attempts=3,
+        stp_scan_round_report_wait_seconds=10,
+    ))
+
+    barrier = threading.Barrier(2)
+    calls = []
+    calls_lock = threading.Lock()
+    errors = []
+
+    def overlapping_matcher(req):
+        with calls_lock:
+            calls.append(len(req['existing']))
+        # 两个并发 worker 必须都能在事务外同时进入 matcher（旧代码串行持锁会让此处超时）。
+        barrier.wait(timeout=15)
+        return match(req)
+
+    def worker():
+        try:
+            shadow_merge.run_shadow_merge(42, round_id, matcher=overlapping_matcher)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=40)
+    assert not any(t.is_alive() for t in threads)
+    assert errors == []
+
+    # 终态后再次重复触发：不得重跑 matcher 或改写计数/发生
+    shadow_merge.run_shadow_merge(42, round_id, matcher=overlapping_matcher)
+    assert len(calls) == 2
+
+    with factory() as check:
+        row = facts.get_scan_round(check, round_id=round_id)
+        assert row.merge_status == 'OK' and row.merge_attempts == 1
+        assert row.merge_summary['attempts'] == 1
+        assert len(check.scalars(select(IssueOccurrence)).all()) == 1
+        assert len(check.scalars(select(RepresentativeSelection)).all()) == 1
+        assert len(check.scalars(select(IssueOccurrenceEvent)).all()) == 1
+
+
+def test_4694_run_shadow_merge_rematches_on_concurrent_platform_signature(
+    db_session, sample_host, tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import sessionmaker
+    from backend.models.issue_fact import IssueSignature
+    from backend.services import shadow_merge
+
+    round_id, _, _, _ = _seed_4694_merge_round(db_session, tmp_path, sample_host)
+    factory = sessionmaker(bind=db_session.get_bind())
+    monkeypatch.setattr(shadow_merge, 'SessionLocal', factory)
+    monkeypatch.setattr(shadow_merge, 'get_scheduler_settings', lambda: SimpleNamespace(
+        stp_scan_round_shadow_enabled=True, stp_scan_round_merge_max_attempts=3,
+        stp_scan_round_report_wait_seconds=10,
+    ))
+
+    calls = []
+    concurrent_sig_ids = []
+    errors = []
+
+    def inserting_matcher(req):
+        try:
+            calls.append([i['issue_id'] for i in req['existing']])
+            if len(calls) == 1:
+                # 模拟另一个 Run 的合并在本进程事务外匹配期间提交了新签名
+                other = factory()
+                try:
+                    now = datetime.now(timezone.utc)
+                    sig = facts.record_issue_signature(
+                        other, platform='mtk', event_type='JE',
+                        normalized_key=uuid4().hex,
+                        signature_raw=json.dumps({'exp_class': 'JE', 'package': 'com.other', 'caused_by': 'x'}),
+                        seen_at=now,
+                    )
+                    other.commit()
+                    concurrent_sig_ids.append(sig.id)
+                finally:
+                    other.close()
+            return match(req)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    shadow_merge.run_shadow_merge(42, round_id, matcher=inserting_matcher)
+
+    assert errors == []
+    assert len(calls) == 2, f'并发新增签名后应受控重匹配一次，实际 matcher 次数={len(calls)}'
+    assert concurrent_sig_ids and str(concurrent_sig_ids[0]) in calls[1]
+
+    with factory() as check:
+        row = facts.get_scan_round(check, round_id=round_id)
+        assert row.merge_status == 'OK' and row.merge_attempts == 1
+        occ = check.scalars(select(IssueOccurrence)).all()
+        assert len(occ) == 1
+        # 复用并发新增的签名，绝不产生陈旧 new_group 重复签名
+        assert occ[0].signature_id == concurrent_sig_ids[0]
+        assert check.query(IssueSignature).filter(IssueSignature.platform == 'mtk').count() == 1
+
+
+def test_4694_run_shadow_merge_signature_churn_is_bounded(
+    db_session, sample_host, tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import sessionmaker
+    from backend.models.issue_fact import IssueSignature  # noqa: F401
+    from backend.services import shadow_merge
+
+    round_id, _, _, _ = _seed_4694_merge_round(db_session, tmp_path, sample_host)
+    factory = sessionmaker(bind=db_session.get_bind())
+    monkeypatch.setattr(shadow_merge, 'SessionLocal', factory)
+    monkeypatch.setattr(shadow_merge, 'get_scheduler_settings', lambda: SimpleNamespace(
+        stp_scan_round_shadow_enabled=True, stp_scan_round_merge_max_attempts=3,
+        stp_scan_round_report_wait_seconds=10,
+    ))
+
+    calls = []
+
+    def churn_matcher(req):
+        calls.append(1)
+        other = factory()
+        try:
+            facts.record_issue_signature(
+                other, platform='mtk', event_type='JE',
+                normalized_key=uuid4().hex,
+                signature_raw=json.dumps({'exp_class': 'JE', 'package': 'com.churn', 'caused_by': uuid4().hex}),
+                seen_at=datetime.now(timezone.utc),
+            )
+            other.commit()
+        finally:
+            other.close()
+        return match(req)
+
+    shadow_merge.run_shadow_merge(42, round_id, matcher=churn_matcher)
+
+    assert 1 <= len(calls) <= 3, f'签名持续抖动必须有界重试，实际次数={len(calls)}'
+    with factory() as check:
+        row = facts.get_scan_round(check, round_id=round_id)
+        # 未把陈旧匹配结果落库、未烧 merge_attempts 预算，留待后续 sweep 干净重试
+        assert row.merge_status is None and row.merge_attempts == 0
+        assert check.scalars(select(IssueOccurrence)).all() == []

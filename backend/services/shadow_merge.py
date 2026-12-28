@@ -10,7 +10,7 @@ import logging
 from typing import Any, Optional
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from backend.agent.contracts.aee_metadata import is_placeholder_dle_event_type
 from backend.agent.contracts.evidence import evidence_complete
@@ -18,6 +18,7 @@ from backend.agent.contracts.scan_device_id import normalize_device_id
 from backend.core.metrics import shadow_merge_device_id_serial_mismatch_total, shadow_merge_failed_final_total
 from backend.core.database import SessionLocal
 from backend.core.settings.scheduler import get_scheduler_settings
+from backend.models.issue_fact import IssueSignature, ScanRound
 from backend.models.job import JobInstance
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
@@ -183,13 +184,13 @@ def _select(db, row, candidates):
             evidence_status=(facts.EVIDENCE_COMPLETE if complete else facts.EVIDENCE_INCOMPLETE) if chosen else None)
 
 
-def _ingest(db, row, matcher):
+def _prepare_ingest(expected_set):
+    """阶段 (b) 前半：事务外读取共享盘报表并汇总分组（纯文件/内存，不访问 DB）。"""
     summary = _summary()
     degraded, filtered, unmapped = Counter(), Counter(), Counter()
     groups, report_by_ref = [], {}
-    new_occurrences, reused_occurrences = set(), set()
     versions = set()
-    refs = [r for u in row.expected_set for r in u.get('reports', []) if not r.get('empty_receipt')]
+    refs = [r for u in expected_set for r in u.get('reports', []) if not r.get('empty_receipt')]
     seen = set()
     for ref in refs:
         if ref['storage_uri'] in seen:
@@ -237,19 +238,27 @@ def _ingest(db, row, matcher):
     summary.update(degraded_by_reason=dict(degraded),
                    filtered_by_reason=dict(filtered), unmapped_by_reason=dict(unmapped),
                    unmapped_rows=sum(unmapped.values()), extractor_versions_mixed=len(versions) > 1)
-    if not refs and not any(r.get('empty_receipt') for u in row.expected_set for r in u.get('reports', [])):
-        return 'NO_INPUT', summary
-    existing = facts.list_issue_signatures(db, platform=row.platform)
-    request = build_request(existing, groups)
-    if groups:
-        match_resp = (
-            matcher(request, platform=row.platform)
-            if matcher is match_issues
-            else matcher(request)
-        )
-        matches = validate_match(match_resp, request)
-    else:
-        matches = {}
+    if not refs and not any(r.get('empty_receipt') for u in expected_set for r in u.get('reports', [])):
+        return True, summary, groups, report_by_ref
+    return False, summary, groups, report_by_ref
+
+
+def _match_groups(request, platform, matcher):
+    """阶段 (b) 后半：在事务外运行匹配子进程并校验输出（不访问 DB）。"""
+    if not request['rows']:
+        return {}
+    match_resp = (
+        matcher(request, platform=platform)
+        if matcher is match_issues
+        else matcher(request)
+    )
+    return validate_match(match_resp, request)
+
+
+def _persist_ingest(db, row, summary, groups, report_by_ref, request, matches):
+    """阶段 (c)：在调用方短写事务内落库事实与代表选择（不跑 matcher、不读报表）。"""
+    unmapped = Counter()
+    new_occurrences, reused_occurrences = set(), set()
     # Resolve each tool bucket over all its representatives before choosing an anchor.
     # A later keyed member has priority over an earlier fail-open member (v1.19).
     buckets, bucket_by_ref = {}, {}
@@ -368,6 +377,17 @@ def _ingest(db, row, matcher):
     return 'OK', summary
 
 
+def _ingest(db, row, matcher):
+    """保留给 merge_round 直调的单会话形态；生产入口 run_shadow_merge 走三段短事务。"""
+    no_input, summary, groups, report_by_ref = _prepare_ingest(row.expected_set)
+    if no_input:
+        return 'NO_INPUT', summary
+    existing = facts.list_issue_signatures(db, platform=row.platform)
+    request = build_request(existing, groups)
+    matches = _match_groups(request, row.platform, matcher)
+    return _persist_ingest(db, row, summary, groups, report_by_ref, request, matches)
+
+
 def _utcnow():
     return datetime.now(timezone.utc)
 
@@ -413,29 +433,190 @@ def merge_round(db, round_id: int, *, matcher=match_issues):
         summary={**summary, 'attempts': attempts}, attempts=attempts, next_retry_at=next_retry_at, now=finished_at)
 
 
-def run_shadow_merge(plan_run_id: int, fact_round_id: int):
-    if not get_scheduler_settings().stp_scan_round_shadow_enabled:
+_TERMINAL_MERGE_STATUSES = frozenset({'OK', 'NO_INPUT', 'FAILED_FINAL'})
+# 事务外期间并发新增同平台签名/尝试计数漂移时的有界快照重试轮数（不烧 merge_attempts）。
+_MAX_SNAPSHOT_RETRIES = 3
+
+
+def _signature_watermark(db, platform: str) -> tuple[int, int]:
+    count, max_id = db.execute(
+        select(func.count(IssueSignature.id), func.coalesce(func.max(IssueSignature.id), 0))
+        .where(func.lower(IssueSignature.platform) == platform.lower())
+    ).one()
+    return int(count), int(max_id)
+
+
+def _delivery_platform_for(row) -> Optional[str]:
+    if (
+        row is not None
+        and row.kind in {facts.SCAN_ROUND_KIND_FINAL, facts.SCAN_ROUND_KIND_SUPPLEMENT}
+        and row.merge_status in _TERMINAL_MERGE_STATUSES
+    ):
+        return row.platform
+    return None
+
+
+def _finalize_terminal_locked(db, row, *, limit, now) -> Optional[str]:
+    """短写事务内补齐终态幂等副作用（不重复写发生/代表）；返回纯字符串 delivery_platform。"""
+    if row.merge_status not in _TERMINAL_MERGE_STATUSES and row.merge_attempts >= limit:
+        _failed_final(db, row, row.merge_summary or {}, attempts=row.merge_attempts, limit=limit, now=now)
+    if row.merge_status == 'OK':
+        evidence_publication.ensure_partition_publications(
+            db, plan_run_id=row.plan_run_id, platform=row.platform,
+        )
+    return _delivery_platform_for(row)
+
+
+def _locked_round_matches_run(db, plan_run_id: int, fact_round_id: int):
+    """短写事务内取锁并复读轮次行；不可合并时返回 None（锁随会话结束释放）。"""
+    if facts.lock_shadow_merge(db, plan_run_id=plan_run_id) is None:
+        return None
+    row = facts.get_scan_round(db, round_id=fact_round_id)
+    if (
+        row is None
+        or row.plan_run_id != plan_run_id
+        or row.platform not in _SUPPORTED_PLATFORMS
+        or row.status != facts.SCAN_ROUND_STATUS_CLOSED
+    ):
+        return None
+    return row
+
+
+def run_shadow_merge(plan_run_id: int, fact_round_id: int, *, matcher=None):
+    """生产 SAQ 入口：短只读快照 → 事务外读报表/跑 match_issues → 短写事务落库（#4694）。"""
+    settings = get_scheduler_settings()
+    if not settings.stp_scan_round_shadow_enabled:
         return
-    with SessionLocal() as db:
-        if facts.lock_shadow_merge(db, plan_run_id=plan_run_id) is None:
-            return
-        row = facts.get_scan_round(db, round_id=fact_round_id)
-        if row is not None and row.plan_run_id == plan_run_id:
-            merged = merge_round(db, fact_round_id)
-            delivery_platform = None
+    limit = settings.stp_scan_round_merge_max_attempts
+    active_matcher = match_issues if matcher is None else matcher
+
+    for _ in range(_MAX_SNAPSHOT_RETRIES):
+        # (a) 短只读事务：不加行锁读取轮次与既有签名快照，提交后立即释放连接。
+        with SessionLocal() as db:
+            row = db.execute(select(ScanRound).where(ScanRound.id == fact_round_id)).scalar_one_or_none()
             if (
-                merged is not None
-                and merged.kind in {facts.SCAN_ROUND_KIND_FINAL, facts.SCAN_ROUND_KIND_SUPPLEMENT}
-                and merged.merge_status in {'OK', 'NO_INPUT', 'FAILED_FINAL'}
+                row is None
+                or row.plan_run_id != plan_run_id
+                or row.platform not in _SUPPORTED_PLATFORMS
+                or row.status != facts.SCAN_ROUND_STATUS_CLOSED
             ):
-                delivery_platform = merged.platform
-            if merged is not None and merged.merge_status == 'OK':
-                # 选择与发布记录同事务提交：崩溃不会留下「已选但无发布记录」。
-                evidence_publication.ensure_partition_publications(
-                    db, plan_run_id=plan_run_id, platform=merged.platform,
-                )
+                db.rollback()
+                return
+            now = _utcnow()
+            merge_status = row.merge_status
+            merge_attempts = int(row.merge_attempts or 0)
+            terminal = merge_status in _TERMINAL_MERGE_STATUSES
+            exhausted = merge_attempts >= limit
+            if (
+                not terminal
+                and not exhausted
+                and row.merge_next_retry_at is not None
+                and now < row.merge_next_retry_at
+            ):
+                db.rollback()
+                return
+            platform = row.platform
+            expected_set = row.expected_set or []
+            if not terminal and not exhausted:
+                existing = facts.list_issue_signatures(db, platform=platform)
+                watermark = _signature_watermark(db, platform)
+            else:
+                existing, watermark = [], None
             db.commit()
+        # 会话已退出：终态/已超重试上限分支只做幂等收尾。
+        if terminal or exhausted:
+            delivery_platform = None
+            with SessionLocal() as db:
+                locked = _locked_round_matches_run(db, plan_run_id, fact_round_id)
+                if locked is None:
+                    db.rollback()
+                    return
+                if locked.merge_status in _TERMINAL_MERGE_STATUSES or locked.merge_attempts >= limit:
+                    delivery_platform = _finalize_terminal_locked(db, locked, limit=limit, now=_utcnow())
+                db.commit()
             if delivery_platform is not None:
-                shadow_delivery.try_register_delivery_version(
-                    plan_run_id, platform=delivery_platform,
-                )
+                shadow_delivery.try_register_delivery_version(plan_run_id, platform=delivery_platform)
+            return
+
+        # (b) 事务外：读取共享盘报表、构造 request、执行 matcher 并校验输出（无任何 DB 事务/连接/锁）。
+        failed_error = None
+        try:
+            no_input, summary, groups, report_by_ref = _prepare_ingest(expected_set)
+            request = {} if no_input else build_request(existing, groups)
+            matches = {} if no_input else _match_groups(request, platform, active_matcher)
+        except Exception as exc:
+            logger.exception('shadow_merge_failed round=%d attempt=%d', fact_round_id, merge_attempts + 1)
+            no_input, summary, groups, report_by_ref, request, matches = False, {}, [], {}, {}, {}
+            failed_error = (type(exc).__name__, str(exc)[:500])
+
+        # (c) 短写事务：取锁、复核幂等/尝试计数/签名水位，写库并提交。
+        retry_snapshot = False
+        delivery_platform = None
+        with SessionLocal() as db:
+            locked = _locked_round_matches_run(db, plan_run_id, fact_round_id)
+            if locked is None:
+                db.rollback()
+                return
+            now = _utcnow()
+            if locked.merge_status in _TERMINAL_MERGE_STATUSES:
+                # 并发触发已完成合并：只补齐幂等发布/交付，绝不重写事实或递增 attempts。
+                delivery_platform = _finalize_terminal_locked(db, locked, limit=limit, now=now)
+                db.commit()
+            elif locked.merge_next_retry_at is not None and now < locked.merge_next_retry_at:
+                # 并发尝试刚失败并进入退避：尊重退避窗口，不覆盖。
+                db.rollback()
+                return
+            elif int(locked.merge_attempts or 0) != merge_attempts:
+                db.rollback()
+                retry_snapshot = True
+            elif failed_error is None and not no_input and _signature_watermark(db, locked.platform) != watermark:
+                # 事务外期间其他合并新增了同平台 IssueSignature：释放锁，重读快照并受控重匹配。
+                db.rollback()
+                retry_snapshot = True
+            else:
+                attempts = int(locked.merge_attempts or 0) + 1
+                if failed_error is not None:
+                    status = 'FAILED'
+                    summary = {**_summary(), 'error_type': failed_error[0], 'error': failed_error[1]}
+                elif no_input:
+                    status = 'NO_INPUT'
+                else:
+                    try:
+                        with db.begin_nested():
+                            status, summary = _persist_ingest(
+                                db, locked, summary, groups, report_by_ref, request, matches,
+                            )
+                    except Exception as exc:
+                        logger.exception('shadow_merge_failed round=%d attempt=%d', fact_round_id, attempts)
+                        status = 'FAILED'
+                        summary = {**_summary(), 'error_type': type(exc).__name__, 'error': str(exc)[:500]}
+                finished_at = _utcnow()
+                if status == 'FAILED' and attempts >= limit:
+                    merged = _failed_final(db, locked, summary, attempts=attempts, limit=limit, now=finished_at)
+                else:
+                    next_retry_at = (
+                        finished_at + timedelta(seconds=settings.stp_scan_round_report_wait_seconds)
+                        if status == 'FAILED' else None
+                    )
+                    merged = facts.record_scan_round_merge(
+                        db, round_id=fact_round_id, status=status,
+                        summary={**summary, 'attempts': attempts}, attempts=attempts,
+                        next_retry_at=next_retry_at, now=finished_at,
+                    )
+                if merged.merge_status == 'OK':
+                    evidence_publication.ensure_partition_publications(
+                        db, plan_run_id=plan_run_id, platform=merged.platform,
+                    )
+                delivery_platform = _delivery_platform_for(merged)
+                db.commit()
+
+        if retry_snapshot:
+            continue
+        if delivery_platform is not None:
+            shadow_delivery.try_register_delivery_version(plan_run_id, platform=delivery_platform)
+        return
+
+    logger.warning(
+        'shadow_merge_snapshot_retry_exhausted plan_run_id=%d fact_round_id=%d retries=%d',
+        plan_run_id, fact_round_id, _MAX_SNAPSHOT_RETRIES,
+    )
