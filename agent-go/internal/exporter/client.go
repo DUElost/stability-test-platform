@@ -44,10 +44,23 @@ type ControlPlaneClient struct {
 	HTTPClient *http.Client
 }
 
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	// Refuse HTTP redirects so custom auth headers (X-STP-Exporter-Token) never leak
+	// cross-host and loopback S3 transfers cannot be bounced to unexpected endpoints.
+	return http.ErrUseLastResponse
+}
+
 // NewControlPlaneClient creates a client for Stage B exporter callbacks.
 func NewControlPlaneClient(baseURL, token string, httpClient *http.Client) *ControlPlaneClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{
+			Timeout:       60 * time.Second,
+			CheckRedirect: refuseRedirect,
+		}
+	} else if httpClient.CheckRedirect == nil {
+		cloned := *httpClient
+		cloned.CheckRedirect = refuseRedirect
+		httpClient = &cloned
 	}
 	return &ControlPlaneClient{
 		BaseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
