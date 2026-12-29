@@ -479,3 +479,36 @@ def test_150_effective_and_145_confirmed_is_a_failure_even_with_missing_action(t
     assert {j["serial"] for j in rd["evidence"]["jobs"] if j["gaps"]} == targets
     assert {"job_status", "platform_count", "file_count"} <= set(result["failures"])
     assert "abort_source" in result["missing"]
+
+
+def test_recovery_abort_local_projects_reason_without_leaking_free_text():
+    deferred = logged(
+        "recovery_executor", "recovery_abort_local_deferred_cleanup job=101 reason=abort_requested"
+    )
+    immediate = logged("recovery_executor", "recovery_abort_local job=101 reason=abort_requested")
+    other = logged("recovery_executor", "recovery_abort_local job=101 reason=no_active_lease")
+    secret = logged(
+        "recovery_executor", "recovery_abort_local_deferred_cleanup job=101 reason=" + SECRET
+    )
+    suffix = logged("recovery_executor", "recovery_abort_local job=101 reason=abort_requested_x")
+    bare = logged("recovery_executor", "recovery_abort_local job=101")
+    patrol = logged("patrol_recovery", "patrol_recovery_decision job=101 action=ABORT_LOCAL")
+
+    assert deferred["kind"] == immediate["kind"] == "ABORT_LOCAL"
+    assert deferred["reason"] == immediate["reason"] == "abort_requested"
+    assert "patrol_decision" not in deferred
+    assert other["reason"] == secret["reason"] == suffix["reason"] == "other"
+    assert "reason" not in bare
+    assert patrol["patrol_decision"] is True and "reason" not in patrol
+    assert SECRET not in json.dumps(secret)
+
+    for invalid in (
+        dict(kind="ABORT_LOCAL", job=101, at=AT, patrol_decision=True, reason="abort_requested"),
+        dict(kind="ABORT_LOCAL", job=101, at=AT, reason="lease_lost"),
+        dict(kind="teardown", job=101, at=AT, reason="abort_requested"),
+        dict(kind="terminal_reason", job=101, at=AT, reason="abort_requested"),
+        dict(kind="terminal_reason", job=101, at=AT, reason="other"),
+        dict(kind="RESUME", job=101, at=AT, reason="abort_requested"),
+    ):
+        with pytest.raises(ValueError):
+            evidence.Signal.model_validate(invalid)

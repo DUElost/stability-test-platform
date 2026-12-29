@@ -39,7 +39,9 @@ class Signal(BaseModel):
     released: bool | None = None
     debt: bool | None = None
     prior: Literal["recovery_resume_unknown", "patrol_stall", "other"] | None = None
-    reason: Literal["abort", "lease_lost", "timeout", "patrol_failure", "job_not_running"] | None = None
+    reason: Literal[
+        "abort", "abort_requested", "lease_lost", "timeout", "patrol_failure", "job_not_running", "other"
+    ] | None = None
     interval_s: int | None = None
     age_s: int | None = None
     multiplier: int | None = None
@@ -75,9 +77,32 @@ class Signal(BaseModel):
             raise ValueError("missing_job")
         if self.kind == "job_terminalized" and not (self.before and self.after):
             raise ValueError("missing_transition")
-        if self.kind == "terminal_reason" and not self.reason:
-            raise ValueError("missing_reason")
+        if self.kind == "terminal_reason":
+            if self.reason not in ("abort", "lease_lost", "timeout", "patrol_failure", "job_not_running"):
+                raise ValueError("missing_reason")
+        elif self.kind == "teardown":
+            if self.reason not in (None, "abort", "lease_lost", "timeout", "patrol_failure"):
+                raise ValueError("invalid_reason")
+        elif self.kind == "ABORT_LOCAL":
+            if (self.patrol_decision and self.reason is not None) or self.reason not in (
+                None, "abort_requested", "other"
+            ):
+                raise ValueError("invalid_reason")
+        elif self.reason is not None:
+            raise ValueError("invalid_reason")
         return self
+
+
+def is_ordinary_abort_recovery(event, *, acknowledged, controls):
+    """True only when recovery_sync echoes this round's ordinary abort_requested intent."""
+    return (
+        event.get("kind") == "ABORT_LOCAL"
+        and not event.get("patrol_decision")
+        and event.get("reason") == "abort_requested"
+        and bool(acknowledged)
+        and bool(controls)
+        and all(e.get("requested") and not e.get("force") for e in controls)
+    )
 
 
 def scope(record, sn):
@@ -215,7 +240,10 @@ def per_job(record, sn, job, events, legacy, failures, missing):
         elif reason in ("lease_lost", "device_lease_not_held") or any(
                 e.get("reason") == "lease_lost" for e in kinds["teardown"]):
             origin = "lease_lost"
-        elif kinds["ABORT_LOCAL"]:
+        elif any(
+            not is_ordinary_abort_recovery(e, acknowledged=acknowledged, controls=kinds["control_abort"])
+            for e in kinds["ABORT_LOCAL"]
+        ):
             origin = "ABORT_LOCAL"
         elif acknowledged:
             origin = "runner_abort"
