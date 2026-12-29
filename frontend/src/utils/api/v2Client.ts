@@ -55,12 +55,26 @@ export type V2PlanRunLogMonitorOut = V2SchemaComponents['PlanRunLogMonitorOut'];
 export type V2AbortRequest = V2SchemaComponents['V2AbortRequest'];
 export type V2AbortPlanRunOut = V2SchemaComponents['V2AbortPlanRunOut'];
 
+// V2-S5 U2/U3 triggers（catalog / devices / preview / dispatch）
+export type V2TriggerCatalogOut = V2SchemaComponents['TriggerCatalogOut'];
+export type V2TriggerDevicesOut = V2SchemaComponents['TriggerDevicesOut'];
+export type V2TriggerDevicesQuery = NonNullable<
+  paths['/api/v2/triggers/devices']['get']['parameters']['query']
+>;
+export type V2TriggerPreviewIn = V2SchemaComponents['TriggerV2PreviewIn'];
+export type V2TriggerPreviewOut = V2SchemaComponents['TriggerV2PreviewOut'];
+export type V2TriggerDispatchIn = V2SchemaComponents['TriggerDispatchIn'];
+export type V2TriggerDispatchOut = V2SchemaComponents['TriggerDispatchOut'];
+
 function v2Request<T>(config: AxiosRequestConfig): Promise<T> {
+  const { paramsSerializer, ...rest } = config;
   return unwrapApiResponse<T>(
     apiClient.request({
-      ...config,
+      ...rest,
       // 覆盖 apiClient 默认 baseURL='/api/v1'，使 /api/v2/* 经同源根路径路由
       baseURL: '',
+      // 默认取消数组下标编码（?ids=1&ids=2 而非 ?ids[]=1），调用方可显式覆盖
+      paramsSerializer: paramsSerializer ?? { indexes: null },
     }),
   );
 }
@@ -289,6 +303,48 @@ export const v2Api = {
         ...config,
         method: 'POST',
         url: `/api/v2/plan-runs/${planRunId}/abort`,
+        data: body,
+      }),
+  },
+
+  triggers: {
+    catalog: (config?: AxiosRequestConfig): Promise<V2TriggerCatalogOut> =>
+      v2Request<V2TriggerCatalogOut>({
+        ...config,
+        method: 'GET',
+        url: '/api/v2/triggers/catalog',
+      }),
+
+    devices: (
+      query?: V2TriggerDevicesQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2TriggerDevicesOut> =>
+      v2Request<V2TriggerDevicesOut>({
+        ...config,
+        method: 'GET',
+        url: '/api/v2/triggers/devices',
+        params: query,
+      }),
+
+    preview: (
+      body: V2TriggerPreviewIn,
+      config?: AxiosRequestConfig,
+    ): Promise<V2TriggerPreviewOut> =>
+      v2Request<V2TriggerPreviewOut>({
+        ...config,
+        method: 'POST',
+        url: '/api/v2/triggers/preview',
+        data: body,
+      }),
+
+    dispatch: (
+      body: V2TriggerDispatchIn,
+      config?: AxiosRequestConfig,
+    ): Promise<V2TriggerDispatchOut> =>
+      v2Request<V2TriggerDispatchOut>({
+        ...config,
+        method: 'POST',
+        url: '/api/v2/triggers/dispatch',
         data: body,
       }),
   },

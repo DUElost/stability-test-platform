@@ -6,7 +6,7 @@
 3. 非 admin 访问 ``require_admin_async`` → 403；
 4. 与同步鉴权依赖在 HTTP 边界的状态码、detail 与 ``WWW-Authenticate`` 头等价；
 5. 将同步 ``get_db`` override 为立即抛错哨兵，实测请求 ``delivery_v2`` /
-   ``monitoring_v2`` / ``abort_v2`` / ``trigger_v2`` 全程零触发同步 ``get_db``。
+   ``monitoring_v2`` / ``abort_v2`` / ``trigger_v2``（含 ``POST /dispatch``）全程零触发同步 ``get_db``。
 
 纯逻辑单测（假 AsyncSession，不连接真实数据库），落根 ``tests/``。
 """
@@ -408,6 +408,24 @@ async def test_v2_routes_never_borrow_sync_get_db_sentinel(monkeypatch):
         preview_resp = await client.post(
             "/api/v2/triggers/preview", json={}, headers=headers
         )
+        dispatch_resp = await client.post(
+            "/api/v2/triggers/dispatch",
+            json={
+                "mode": "declarative",
+                "specialty_key": "monkey",
+                "device_ids": [1],
+                "steps": [
+                    {
+                        "step_id": "noop-1",
+                        "stage": "WORKFLOW_STAGE_TEST_LAUNCH",
+                        "action": "builtin:noop",
+                        "params": {},
+                    }
+                ],
+                "confirmation_fingerprint": "stp-v2-trigger-v1:" + "a" * 64,
+            },
+            headers=headers,
+        )
 
     assert delivery_resp.status_code == 200, delivery_resp.text
     assert monitoring_resp.status_code == 200, monitoring_resp.text
@@ -419,7 +437,9 @@ async def test_v2_routes_never_borrow_sync_get_db_sentinel(monkeypatch):
     assert devices_resp.json()["data"]["v2_enabled"] is False
     assert preview_resp.status_code == 503, preview_resp.text
     assert preview_resp.json()["detail"]["code"] == "V2_TRIGGER_DISABLED"
+    assert dispatch_resp.status_code == 503, dispatch_resp.text
+    assert dispatch_resp.json()["detail"]["code"] == "V2_TRIGGER_DISABLED"
     # 鉴权真的走了异步链路（每请求至少一次 select(User) 查询）
-    assert len(session.calls) >= 6
+    assert len(session.calls) >= 7
     assert sentinel_calls == []
     reset_v2_infra_settings_cache()

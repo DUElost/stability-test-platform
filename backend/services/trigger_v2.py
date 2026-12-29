@@ -1,4 +1,4 @@
-"""V2-S5 U2 无前端触发 API 纯异步服务（catalog / devices / preview，#4683 v1.2 / #4686）。
+"""V2-S5 无前端触发 API 纯异步服务（catalog / devices / preview / dispatch，#4683 v1.3 / #4686 / #4687）。
 
 设计边界：
 - 全部 DB 访问仅经 ``AsyncSession``（ADR-0074 D2，零同步 DB / 零同步鉴权）；
@@ -16,16 +16,15 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.agent.contracts.capabilities import AGENT_CAPABILITIES, FLASH, USB_NET
 from backend.agent.contracts.device_return import OBLIGATION_FAMILIES
 from backend.agent.contracts.specialty_registry import (
     SPECIALTY_REGISTRY,
@@ -48,6 +47,8 @@ from backend.api.schemas.trigger_v2 import (
     TriggerDeviceLeaseOut,
     TriggerDeviceOut,
     TriggerDevicesOut,
+    TriggerDispatchIn,
+    TriggerDispatchOut,
     TriggerExcludedDeviceOut,
     TriggerHostReadinessOut,
     TriggerResolvedDeviceOut,
@@ -67,17 +68,22 @@ from backend.models.network_session import (
     DeviceNetworkSession,
 )
 from backend.models.plan import Plan, PlanStep
-from backend.models.plan_run import PlanRun, PlanRunTargetDevice
+from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.project import Specialty, TestProject
 from backend.models.resource_pool import ResourceAllocation, ResourcePool
 from backend.models.script import Script
 from backend.models.suite import TestCase, TestSuite
+from backend.models.user import User
 from backend.services.admission_v2 import (
     V2CompileError,
     compile_v2_steps,
     is_admission_v2_enabled,
 )
-from backend.services.plan_contract import is_v2_trigger_anchor_plan
+from backend.services.audit_writer import record_audit_async
+from backend.services.plan_contract import (
+    V2_TRIGGER_ANCHOR_CREATED_BY,
+    is_v2_trigger_anchor_plan,
+)
 from backend.services.telemetry_kv import read_host_capabilities
 
 FINGERPRINT_PREFIX = "stp-v2-trigger-v1:"
@@ -146,7 +152,20 @@ _SENSITIVE_URL_RE = re.compile(
     r"(?i)\b(?:https?|nats|tls|ws|wss|tcp|amqp|redis)://"
 )
 _CIDR_RE = re.compile(r"(?<![\w.])[0-9a-fA-F:.]{2,}/[0-9]{1,3}(?![\w.])")
-_V2_HOST_CAPABILITY_TOKENS = frozenset({*AGENT_CAPABILITIES, USB_NET, FLASH})
+_V2_HOST_CAPABILITY_TOKENS = frozenset(
+    {
+        "v2_six_stage",
+        "pkgcache_adr0051",
+        "log_funnel_4b",
+        "builtin_adb_wire",
+        "durable_outbox",
+        "execrunner",
+        "pull_self_update",
+        "readonly_topology",
+    }
+)
+_FINGERPRINT_RE = re.compile(r"^stp-v2-trigger-v1:[0-9a-f]{64}$")
+_IDEMPOTENCY_WINDOW_HOURS = 24
 _DEFAULT_SYNC_DEVICE_TIME_VERSION = "1.0.1"
 _DEFAULT_SYNC_DEVICE_TIME_TIMEZONE = "Asia/Shanghai"
 _MONITOR_URL_TEMPLATE = "/execution/plan-runs/{plan_run_id}?section=monitoring"
@@ -640,6 +659,8 @@ def _device_state(
 async def _load_device_relations(
     db: AsyncSession,
     devices: list[Device],
+    *,
+    kv_preload: Optional[tuple[dict[str, Any], bool]] = None,
 ) -> tuple[
     dict[str, Host],
     dict[str, Any],
@@ -656,7 +677,15 @@ async def _load_device_relations(
             await db.execute(select(Host).where(Host.id.in_(host_ids)))
         ).scalars().all()
         hosts = {str(h.id): h for h in host_rows}
-    kv_caps_by_host, kv_available = await _load_kv_host_capabilities(host_ids)
+    if kv_preload is not None:
+        preloaded_caps, kv_available = kv_preload
+        kv_caps_by_host = {
+            hid: preloaded_caps[hid]
+            for hid in host_ids
+            if hid in preloaded_caps
+        }
+    else:
+        kv_caps_by_host, kv_available = await _load_kv_host_capabilities(host_ids)
 
     lease_by_device: dict[int, DeviceLease] = {}
     debt_by_device: dict[int, list[str]] = {}
@@ -894,6 +923,13 @@ def _check_forbidden_params(value: Any, *, step_id: str) -> None:
                     422,
                     "SKIP_DISARM_FORBIDDEN",
                     "skip_disarm is not accepted for V2 triggers; Stage 5A disarm is mandatory",
+                    {"step_id": step_id},
+                )
+            if low == "params_json":
+                raise TriggerV2Error(
+                    422,
+                    "PARAMS_JSON_FORBIDDEN",
+                    f"step {step_id} params must not carry nested params_json",
                     {"step_id": step_id},
                 )
             if any(marker in low for marker in _CREDENTIAL_KEY_MARKERS):
@@ -1644,6 +1680,7 @@ async def _resolve_preview_devices(
     device_ids: list[int],
     serials: list[str],
     is_vbus: bool,
+    kv_preload: Optional[tuple[dict[str, Any], bool]] = None,
 ) -> dict[str, Any]:
     request_ids: list[int] = []
     seen_ids: set[int] = set()
@@ -1723,7 +1760,7 @@ async def _resolve_preview_devices(
         lease_by_device,
         debt_by_device,
         queued_by_device,
-    ) = await _load_device_relations(db, devices)
+    ) = await _load_device_relations(db, devices, kv_preload=kv_preload)
 
     resolved_out: list[TriggerResolvedDeviceOut] = []
     host_meta: dict[str, dict[str, Any]] = {}
@@ -2138,6 +2175,8 @@ def _build_fingerprint_document(
 async def build_trigger_preview_async(
     db: AsyncSession,
     payload: TriggerV2PreviewIn,
+    *,
+    kv_preload: Optional[tuple[dict[str, Any], bool]] = None,
 ) -> TriggerV2PreviewOut:
     """``POST /api/v2/triggers/preview``：零副作用编译、硬门禁与不可变确认指纹。"""
     generated_at = _iso(_utcnow())
@@ -2445,6 +2484,7 @@ async def build_trigger_preview_async(
         device_ids=[int(x) for x in payload.device_ids],
         serials=[str(x) for x in payload.serials],
         is_vbus=is_vbus,
+        kv_preload=kv_preload,
     )
     resolved_devices: list[TriggerResolvedDeviceOut] = device_result["resolved_devices"]
     excluded_devices: list[TriggerExcludedDeviceOut] = device_result["excluded_devices"]
@@ -2573,3 +2613,676 @@ async def build_trigger_preview_async(
         monitor_url_template=_MONITOR_URL_TEMPLATE,
         delivery_url_template=_DELIVERY_URL_TEMPLATE,
     )
+
+
+# ── dispatch：原子入队派发（#4687 / #4683 v1.3 H1/H3/H4）────────────────────
+
+
+def _confirmation_drift_error() -> TriggerV2Error:
+    """409 确认漂移（严禁在 detail/响应中回吐新指纹）。"""
+    return TriggerV2Error(
+        409,
+        "V2_TRIGGER_CONFIRMATION_DRIFT",
+        (
+            "confirmation_fingerprint no longer matches current preview state; "
+            "re-run preview and confirm again"
+        ),
+        {"requires_preview": True},
+    )
+
+
+def _idempotency_lock_keys(user_id: int, idempotency_key: str) -> tuple[int, int]:
+    """将 ``(user.id, idempotency_key)`` 哈希为两个有符号 int4 供 PG advisory lock 使用。"""
+    digest = hashlib.sha256(
+        f"stp-v2-trigger-idempotency:{int(user_id)}:{idempotency_key}".encode("utf-8")
+    ).digest()
+    return (
+        int.from_bytes(digest[:4], "big", signed=True),
+        int.from_bytes(digest[4:8], "big", signed=True),
+    )
+
+
+async def _acquire_idempotency_advisory_lock(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    idempotency_key: str,
+) -> None:
+    key1, key2 = _idempotency_lock_keys(user_id, idempotency_key)
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:key1, :key2)"),
+        {"key1": key1, "key2": key2},
+    )
+
+
+def _stored_v2_trigger_fingerprint(plan_run: PlanRun) -> Optional[str]:
+    run_ctx = plan_run.run_context if isinstance(plan_run.run_context, dict) else {}
+    trigger = (
+        run_ctx.get("v2_trigger")
+        if isinstance(run_ctx.get("v2_trigger"), dict)
+        else {}
+    )
+    raw = trigger.get("confirmation_fingerprint")  # type: ignore[union-attr]
+    return str(raw) if raw else None
+
+
+async def _find_recent_idempotent_run_async(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    username: str,
+    idempotency_key: str,
+    now: datetime,
+) -> Optional[PlanRun]:
+    """按用户作用域 + 24h 有界窗查找既有幂等派发记录。
+
+    ``PlanRun`` 无 ``created_at`` 列，以 ``enqueued_at``（缺省回落 ``started_at``）作为
+    派发创建时刻；谓词同时绑定 ``triggered_by`` 与 ``v2_trigger.triggered_by_user_id``，
+    杜绝跨用户碰撞或越权回放。
+    """
+    cutoff = now - timedelta(hours=_IDEMPOTENCY_WINDOW_HOURS)
+    stmt = (
+        select(PlanRun)
+        .where(
+            PlanRun.triggered_by == username,
+            PlanRun.run_context["v2_trigger"]["triggered_by_user_id"].astext
+            == str(int(user_id)),
+            PlanRun.run_context["v2_trigger"]["idempotency_key"].astext
+            == idempotency_key,
+            func.coalesce(PlanRun.enqueued_at, PlanRun.started_at) >= cutoff,
+        )
+        .order_by(PlanRun.id.desc())
+        .limit(1)
+    )
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+def _dispatch_out_from_run(plan_run: PlanRun) -> TriggerDispatchOut:
+    run_ctx = plan_run.run_context if isinstance(plan_run.run_context, dict) else {}
+    v2_trigger = (
+        run_ctx.get("v2_trigger")
+        if isinstance(run_ctx.get("v2_trigger"), dict)
+        else {}
+    )
+    snapshot = (
+        plan_run.plan_snapshot if isinstance(plan_run.plan_snapshot, dict) else {}
+    )
+    plan_meta = snapshot.get("plan") if isinstance(snapshot.get("plan"), dict) else {}
+    specialty_raw = plan_meta.get("specialty_key") or snapshot.get("specialty_key")
+    plan_run_id = int(plan_run.id)
+    root_id = int(plan_run.root_plan_run_id or plan_run.id)
+    fingerprint = v2_trigger.get("confirmation_fingerprint")
+    idem_key = v2_trigger.get("idempotency_key")
+    return TriggerDispatchOut(
+        v2_enabled=True,
+        workflow_version=2,
+        specialty_key=str(specialty_raw) if specialty_raw else None,
+        plan_id=int(plan_run.plan_id) if plan_run.plan_id is not None else None,
+        plan_run_id=plan_run_id,
+        root_plan_run_id=root_id,
+        status=str(plan_run.status),
+        idempotent_replay=True,
+        confirmation_fingerprint=str(fingerprint) if fingerprint else None,
+        idempotency_key=str(idem_key) if idem_key else None,
+        enqueued_at=_iso(plan_run.enqueued_at),
+        monitor_url=_MONITOR_URL_TEMPLATE.format(plan_run_id=plan_run_id),
+        delivery_url=_DELIVERY_URL_TEMPLATE.format(plan_run_id=plan_run_id),
+    )
+
+
+async def _preload_kv_for_target_payload(
+    db: AsyncSession,
+    payload: TriggerV2PreviewIn,
+) -> tuple[dict[str, Any], bool]:
+    """行锁前预读目标主机能力 KV，避免在持锁事务内执行 NATS 网络 I/O。"""
+    ids = sorted(
+        {
+            int(x)
+            for x in payload.device_ids
+            if isinstance(x, int) and not isinstance(x, bool) and int(x) > 0
+        }
+    )
+    serials = sorted({str(x).strip() for x in payload.serials if str(x).strip()})
+    clauses = []
+    if ids:
+        clauses.append(Device.id.in_(ids))
+    if serials:
+        clauses.append(Device.serial.in_(serials))
+    if not clauses:
+        return {}, False
+    rows = (
+        await db.execute(
+            select(Device.host_id).where(or_(*clauses), Device.host_id.is_not(None))
+        )
+    ).scalars().all()
+    host_ids = sorted({str(h) for h in rows if h})
+    return await _load_kv_host_capabilities(host_ids)
+
+
+async def _find_v2_anchor_plan_async(
+    db: AsyncSession,
+    *,
+    specialty_id: int,
+    for_update: bool = False,
+) -> Optional[Plan]:
+    stmt = (
+        select(Plan)
+        .where(
+            Plan.created_by == V2_TRIGGER_ANCHOR_CREATED_BY,
+            Plan.specialty_id == int(specialty_id),
+        )
+        .order_by(Plan.id.asc())
+        .limit(1)
+    )
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def _resolve_dispatch_plan_row_async(
+    db: AsyncSession,
+    *,
+    preview_payload: TriggerV2PreviewIn,
+    preflight: TriggerV2PreviewOut,
+) -> Plan:
+    """按锁序 ``Specialty(仅首次建锚点) → Plan`` 解析/锁定目标 Plan。"""
+    if preview_payload.mode == "plan_id":
+        plan_id = int(preflight.plan_id or preview_payload.plan_id or 0)
+        if plan_id <= 0:
+            raise TriggerV2Error(
+                422, "PLAN_ID_REQUIRED", "plan_id is required when mode='plan_id'"
+            )
+        plan_row = (
+            await db.execute(
+                select(Plan)
+                .where(Plan.id == plan_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if plan_row is None:
+            raise TriggerV2Error(
+                404, "PLAN_NOT_FOUND", f"plan {plan_id} was not found"
+            )
+        if is_v2_trigger_anchor_plan(plan_row):
+            raise TriggerV2Error(
+                422,
+                "SYSTEM_V2_ANCHOR_PLAN_FORBIDDEN",
+                "system v2 trigger anchor plan cannot be used as a trigger source",
+            )
+        return plan_row
+
+    specialty_key = str(preflight.specialty_key or "").strip().lower()
+    specialty_row = (
+        await db.execute(
+            select(Specialty)
+            .where(Specialty.key == specialty_key)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if specialty_row is None:
+        raise TriggerV2Error(
+            422,
+            "SPECIALTY_NOT_FOUND",
+            f"specialty {specialty_key!r} is not configured",
+        )
+    specialty_id = int(specialty_row.id)
+    anchor_id = (
+        await db.execute(
+            select(Plan.id)
+            .where(
+                Plan.created_by == V2_TRIGGER_ANCHOR_CREATED_BY,
+                Plan.specialty_id == specialty_id,
+            )
+            .order_by(Plan.id.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if anchor_id is not None:
+        anchor_row = (
+            await db.execute(
+                select(Plan)
+                .where(Plan.id == int(anchor_id))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if anchor_row is not None:
+            return anchor_row
+
+    # H3：首次建锚点前锁 Specialty FOR UPDATE，二次复查后创建 0 步骤系统锚点 Plan。
+    locked_specialty = (
+        await db.execute(
+            select(Specialty)
+            .where(Specialty.id == specialty_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if locked_specialty is None:
+        raise TriggerV2Error(
+            422,
+            "SPECIALTY_NOT_FOUND",
+            f"specialty {specialty_key!r} is not configured",
+        )
+    anchor_row = await _find_v2_anchor_plan_async(
+        db, specialty_id=specialty_id, for_update=True
+    )
+    if anchor_row is not None:
+        return anchor_row
+    anchor_row = Plan(
+        name=f"V2 Trigger Anchor ({specialty_key})",
+        description=(
+            "system anchor plan for V2 trigger PlanRuns (zero steps; "
+            "not user editable and not executable via V1 API)"
+        ),
+        specialty_id=specialty_id,
+        created_by=V2_TRIGGER_ANCHOR_CREATED_BY,
+    )
+    db.add(anchor_row)
+    await db.flush()
+    return anchor_row
+
+
+async def _lock_dispatch_project_row_async(
+    db: AsyncSession,
+    project_id: Optional[int],
+) -> Optional[TestProject]:
+    if project_id is None:
+        return None
+    project_row = (
+        await db.execute(
+            select(TestProject)
+            .where(TestProject.id == int(project_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if project_row is None or str(project_row.status or "") != "ACTIVE":
+        raise TriggerV2Error(
+            422,
+            "PROJECT_UNAVAILABLE",
+            f"project {project_id} is not an active project",
+        )
+    return project_row
+
+
+async def _lock_dispatch_hosts_and_devices_async(
+    db: AsyncSession,
+    preflight: TriggerV2PreviewOut,
+) -> tuple[list[str], list[int], dict[int, Device]]:
+    """按锁序 ``Host (ORDER BY id) → Device (ORDER BY id)`` 锁定目标主机与设备。"""
+    host_ids = sorted(
+        {str(dev.host_id) for dev in preflight.resolved_devices if dev.host_id}
+    )
+    target_ids = sorted({int(dev.device_id) for dev in preflight.resolved_devices})
+    if host_ids:
+        host_rows = (
+            await db.execute(
+                select(Host)
+                .where(Host.id.in_(host_ids))
+                .order_by(Host.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        locked_host_ids = {str(row.id) for row in host_rows}
+        if locked_host_ids != set(host_ids):
+            raise _confirmation_drift_error()
+    devices: list[Device] = []
+    if target_ids:
+        devices = list(
+            (
+                await db.execute(
+                    select(Device)
+                    .where(Device.id.in_(target_ids))
+                    .order_by(Device.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars().all()
+        )
+    devices_by_id = {int(row.id): row for row in devices}
+    if len(devices_by_id) != len(target_ids):
+        raise _confirmation_drift_error()
+    allowed_host_ids = set(host_ids)
+    if any(str(dev.host_id or "") not in allowed_host_ids for dev in devices):
+        raise _confirmation_drift_error()
+    return host_ids, target_ids, devices_by_id
+
+
+async def _assert_devices_dispatchable_under_lock(
+    db: AsyncSession,
+    *,
+    target_ids: list[int],
+    devices_by_id: dict[int, Device],
+) -> None:
+    """Device FOR UPDATE 持锁状态下复查零活跃占用（防并发双单 TOCTOU）。"""
+    if not target_ids:
+        raise _confirmation_drift_error()
+    queued_hit = (
+        await db.execute(
+            select(PlanRunTargetDevice.plan_run_id)
+            .join(PlanRun, PlanRun.id == PlanRunTargetDevice.plan_run_id)
+            .where(
+                PlanRunTargetDevice.device_id.in_(target_ids),
+                PlanRun.status.in_(
+                    (
+                        PlanRunStatus.QUEUED.value,
+                        PlanRunStatus.PRECHECK.value,
+                    )
+                ),
+            )
+            .limit(1)
+        )
+    ).first()
+    if queued_hit is not None:
+        raise _confirmation_drift_error()
+    lease_hit = (
+        await db.execute(
+            select(DeviceLease.id)
+            .where(
+                DeviceLease.device_id.in_(target_ids),
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            )
+            .limit(1)
+        )
+    ).first()
+    if lease_hit is not None:
+        raise _confirmation_drift_error()
+    job_hit = (
+        await db.execute(
+            select(JobInstance.id)
+            .where(
+                JobInstance.device_id.in_(target_ids),
+                JobInstance.status.in_(_ACTIVE_JOB_STATUSES),
+            )
+            .limit(1)
+        )
+    ).first()
+    if job_hit is not None:
+        raise _confirmation_drift_error()
+    debt_hit = (
+        await db.execute(
+            select(DeviceReturnDebt.id)
+            .where(
+                DeviceReturnDebt.device_id.in_(target_ids),
+                DeviceReturnDebt.state == "open",
+            )
+            .limit(1)
+        )
+    ).first()
+    if debt_hit is not None:
+        raise _confirmation_drift_error()
+    if any(
+        str((devices_by_id.get(tid)).status or "") == "MAINTENANCE"
+        for tid in target_ids
+        if devices_by_id.get(tid) is not None
+    ):
+        raise _confirmation_drift_error()
+
+
+async def dispatch_trigger_v2_async(
+    db: AsyncSession,
+    payload: TriggerDispatchIn,
+    *,
+    user: User,
+    request: Optional[Any] = None,
+) -> TriggerDispatchOut:
+    """``POST /api/v2/triggers/dispatch``：原子入队派发、确认指纹复算与按用户幂等。
+
+    锁序（全仓共偏序）：
+    ``Specialty(仅首次建系统锚点 Plan 时 FOR UPDATE) → Plan → TestProject →
+    Host (ORDER BY id) → Device (ORDER BY id)``。
+    确认指纹漂移或幂等冲突的 409 detail 绝不回吐新指纹或他人 ``plan_run_id``。
+    """
+    if not is_trigger_v2_enabled():
+        raise TriggerV2Error(
+            503,
+            "V2_TRIGGER_DISABLED",
+            "V2 trigger API is disabled (set STP_V2_ADMISSION_ENABLED=1 and STP_V2_NATS_ENABLED=1)",
+        )
+    if payload.skip_disarm is not None:
+        raise TriggerV2Error(
+            422,
+            "SKIP_DISARM_FORBIDDEN",
+            "skip_disarm is not accepted for V2 triggers; Stage 5A disarm is mandatory",
+        )
+    requested_fp = str(payload.confirmation_fingerprint or "").strip()
+    if not _FINGERPRINT_RE.fullmatch(requested_fp):
+        raise TriggerV2Error(
+            422,
+            "INVALID_CONFIRMATION_FINGERPRINT",
+            "confirmation_fingerprint must match stp-v2-trigger-v1:<64-hex>",
+        )
+    idem_key = (
+        payload.idempotency_key.strip()
+        if isinstance(payload.idempotency_key, str)
+        and payload.idempotency_key.strip()
+        else None
+    )
+    preview_payload = TriggerV2PreviewIn.model_validate(
+        payload.model_dump(
+            exclude={"confirmation_fingerprint", "idempotency_key"}
+        )
+    )
+    user_id = int(user.id)
+    username = str(user.username)
+    now = _utcnow()
+
+    try:
+        if idem_key:
+            await _acquire_idempotency_advisory_lock(
+                db, user_id=user_id, idempotency_key=idem_key
+            )
+            existing = await _find_recent_idempotent_run_async(
+                db,
+                user_id=user_id,
+                username=username,
+                idempotency_key=idem_key,
+                now=now,
+            )
+            if existing is not None:
+                if _stored_v2_trigger_fingerprint(existing) == requested_fp:
+                    out = _dispatch_out_from_run(existing)
+                    await db.commit()
+                    return out
+                await db.rollback()
+                raise TriggerV2Error(
+                    409,
+                    "V2_TRIGGER_IDEMPOTENCY_CONFLICT",
+                    (
+                        "idempotency_key was already used with a different "
+                        "confirmation_fingerprint; use a new key after re-preview"
+                    ),
+                )
+
+        kv_preload = await _preload_kv_for_target_payload(db, preview_payload)
+        preflight = await build_trigger_preview_async(
+            db, preview_payload, kv_preload=kv_preload
+        )
+        if (
+            preflight.fatal_blockers
+            or not preflight.confirmation_fingerprint
+            or preflight.confirmation_fingerprint != requested_fp
+        ):
+            await db.rollback()
+            raise _confirmation_drift_error()
+
+        plan_row = await _resolve_dispatch_plan_row_async(
+            db, preview_payload=preview_payload, preflight=preflight
+        )
+        plan_id_value = int(plan_row.id)
+        project_id = preflight.project_id
+        await _lock_dispatch_project_row_async(db, project_id)
+        host_ids, target_ids, devices_by_id = (
+            await _lock_dispatch_hosts_and_devices_async(db, preflight)
+        )
+        await _assert_devices_dispatchable_under_lock(
+            db, target_ids=target_ids, devices_by_id=devices_by_id
+        )
+
+        # 锁内重算：清空 identity map 后重新读取全部指纹输入（ResourcePool/Script/
+        # TestSuite/Project/Device 等），确保与 preview 100% 同源且不读 preflight 缓存。
+        db.expire_all()
+        locked_preview = await build_trigger_preview_async(
+            db, preview_payload, kv_preload=kv_preload
+        )
+        if (
+            locked_preview.fatal_blockers
+            or not locked_preview.confirmation_fingerprint
+            or locked_preview.confirmation_fingerprint != requested_fp
+        ):
+            raise _confirmation_drift_error()
+        locked_target_ids = sorted(
+            {int(dev.device_id) for dev in locked_preview.resolved_devices}
+        )
+        if locked_target_ids != target_ids:
+            raise _confirmation_drift_error()
+        locked_devices = list(
+            (
+                await db.execute(
+                    select(Device)
+                    .where(Device.id.in_(target_ids))
+                    .order_by(Device.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars().all()
+        )
+        devices_by_id = {int(dev.id): dev for dev in locked_devices}
+        target_set = set(target_ids)
+        if set(devices_by_id) != target_set:
+            raise _confirmation_drift_error()
+        if sorted({str(dev.host_id or "") for dev in locked_devices}) != host_ids:
+            raise _confirmation_drift_error()
+        await _assert_devices_dispatchable_under_lock(
+            db, target_ids=target_ids, devices_by_id=devices_by_id
+        )
+        builds = {
+            str(dev.build_display_id)
+            for dev in locked_devices
+            if dev.build_display_id
+        }
+        build_version = next(iter(builds)) if len(builds) == 1 else None
+
+        plan_snapshot = deepcopy(locked_preview.plan_snapshot)
+        run_context = deepcopy(locked_preview.run_context)
+        now_iso = _iso(now)
+        run_context["execution_engine"] = "v2"
+        run_context["dispatch_state"] = {
+            "enqueue_key": None,
+            "requeue_attempts": 0,
+            "status": "queued",
+            "enqueued_at": now_iso,
+            "started_at": None,
+            "completed_at": None,
+            "last_error": None,
+        }
+        run_context["v2_trigger"] = {
+            "confirmation_fingerprint": requested_fp,
+            "idempotency_key": idem_key,
+            "triggered_by_user_id": user_id,
+        }
+        run_context["dispatch_device_ids"] = list(target_ids)
+
+        plan_run = PlanRun(
+            plan_id=plan_id_value,
+            project_id=(
+                int(project_id) if project_id is not None else None
+            ),
+            build_version=build_version,
+            status=PlanRunStatus.QUEUED.value,
+            plan_snapshot=plan_snapshot,
+            run_type="MANUAL",
+            run_context=run_context,
+            triggered_by=username,
+            parent_plan_run_id=None,
+            root_plan_run_id=None,
+            chain_index=0,
+            started_at=now,
+            enqueued_at=now,
+            precheck_started_at=None,
+            admission_attempt_id=None,
+            queue_reason=(
+                "DEVICE_BUSY" if locked_preview.queueable_blockers else None
+            ),
+        )
+        db.add(plan_run)
+        await db.flush()
+        plan_run_id = int(plan_run.id)
+        plan_run.root_plan_run_id = plan_run_id
+
+        host_counts: dict[str, int] = {hid: 0 for hid in host_ids}
+        for dev in locked_devices:
+            hid = str(dev.host_id)
+            host_counts[hid] = host_counts.get(hid, 0) + 1
+        host_rows: dict[str, PlanRunHost] = {}
+        for hid in sorted(host_counts):
+            row = PlanRunHost(
+                plan_run_id=plan_run_id,
+                host_id=hid,
+                device_count=int(host_counts[hid]),
+            )
+            db.add(row)
+            host_rows[hid] = row
+        await db.flush()
+        for index, did in enumerate(target_ids):
+            dev = devices_by_id[did]
+            db.add(
+                PlanRunTargetDevice(
+                    plan_run_id=plan_run_id,
+                    plan_run_host_id=int(host_rows[str(dev.host_id)].id),
+                    device_id=did,
+                    host_id_snapshot=str(dev.host_id),
+                    sort_order=index,
+                )
+            )
+
+        await record_audit_async(
+            db,
+            action="v2_trigger_plan_run_dispatched",
+            resource_type="plan_run",
+            resource_id=plan_run_id,
+            details={
+                "plan_run_id": plan_run_id,
+                "root_plan_run_id": plan_run_id,
+                "plan_id": plan_id_value,
+                "mode": preview_payload.mode,
+                "specialty_key": locked_preview.specialty_key,
+                "project_id": project_id,
+                "network_pool_id": locked_preview.network_pool_id,
+                "target_device_ids": list(target_ids),
+                "step_count": len(locked_preview.v2_steps),
+                "workflow_version": 2,
+                "confirmation_fingerprint": requested_fp,
+                "idempotency_key_present": bool(idem_key),
+                "execution_engine": "v2",
+            },
+            user_id=user_id,
+            username=username,
+            request=request,
+        )
+        out = TriggerDispatchOut(
+            v2_enabled=True,
+            workflow_version=2,
+            specialty_key=locked_preview.specialty_key,
+            plan_id=plan_id_value,
+            plan_run_id=plan_run_id,
+            root_plan_run_id=plan_run_id,
+            status=PlanRunStatus.QUEUED.value,
+            idempotent_replay=False,
+            confirmation_fingerprint=requested_fp,
+            idempotency_key=idem_key,
+            enqueued_at=now_iso,
+            monitor_url=_MONITOR_URL_TEMPLATE.format(plan_run_id=plan_run_id),
+            delivery_url=_DELIVERY_URL_TEMPLATE.format(plan_run_id=plan_run_id),
+        )
+        await db.commit()
+        return out
+    except TriggerV2Error:
+        await db.rollback()
+        raise
+    except Exception:
+        await db.rollback()
+        raise
