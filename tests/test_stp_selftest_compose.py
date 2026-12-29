@@ -349,3 +349,158 @@ def test_expansion_never_removes_h01(tmp_path, manifest, monkeypatch):
     assert engine.operate(args, run, manifest, cfg, docker, lambda *args: calls.append(args))["permit"]
     assert [cmd[3] for cmd in calls] == ["create", "up"]
     assert all("--no-recreate" in cmd and "--no-build" in cmd for cmd in calls)
+
+
+def _check_fixture(spec):
+    expected = layout.inventory(spec, PROJECT, "1x1")
+    row = expected["hosts"][0]
+    devices = row["devices"]
+    members = dict(container=dict(server="srv-id", h01="h01-id"))
+    owner = dict(since=90, instance="inst-1", status=dict(instance="inst-1", host="H01", devices=devices))
+    converged = dict(
+        hosts=[dict(id=row["host_id"], ip=row["ip"], address=row["ip"], status="ONLINE",
+                    heartbeat="1970-01-01 00:01:40+00:00", process="p1")],
+        devices=[dict(serial=devices[0]["serial"], model="STP_MTK", product="stp_mt6789",
+                      host=row["host_id"], state="device")],
+    )
+    return expected, members, owner, converged
+
+
+def test_start_waits_for_initial_host_and_device_heartbeats(spec):
+    expected, members, owner, converged = _check_fixture(spec)
+    row = expected["hosts"][0]
+    stale_pre_start = dict(
+        hosts=[dict(id=row["host_id"], ip=row["ip"], address=row["ip"], status="ONLINE",
+                    heartbeat="1970-01-01 00:01:20+00:00", process="old")],
+        devices=[],
+    )
+    host_only = dict(hosts=converged["hosts"], devices=[])
+    sequence = iter([dict(hosts=[], devices=[]), stale_pre_start, host_only, converged])
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        if "inventory" in cmd:
+            return json.dumps(next(sequence))
+        raise AssertionError(cmd)
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    result = engine.check(
+        docker, expected, members, engine.START_WAIT_TIMEOUT,
+        poll_s=2, now=lambda: 101, monotonic=lambda: clock[0], sleep=sleep,
+    )
+    assert result["permit"] is True
+    assert sleeps == [2, 2, 2]
+
+
+def test_start_wait_timeout_fails_closed(spec):
+    expected, members, owner, _ = _check_fixture(spec)
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(dict(hosts=[], devices=[]))
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    with pytest.raises(ValueError, match="host inventory mismatch"):
+        engine.check(
+            docker, expected, members, 5, poll_s=2,
+            now=lambda: 101, monotonic=lambda: clock[0], sleep=sleep,
+        )
+    assert sleeps == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["probe", "foreign_host", "wrong_ip", "retired_host", "foreign_device", "wrong_device_host",
+     "virtual_device", "stale_after_start"],
+)
+def test_start_wait_never_retries_non_transient_errors(spec, fault):
+    expected, members, owner, converged = _check_fixture(spec)
+    observed = copy.deepcopy(converged)
+    owner = copy.deepcopy(owner)
+    now_value = 101
+    if fault == "foreign_host":
+        observed["hosts"].append(dict(observed["hosts"][0], id="foreign-host"))
+    elif fault == "wrong_ip":
+        observed["hosts"][0]["address"] = "192.0.2.99"
+    elif fault == "retired_host":
+        observed["hosts"][0]["status"] = "RETIRED"
+    elif fault == "foreign_device":
+        observed["devices"].append(dict(observed["devices"][0], serial="FOREIGN01"))
+    elif fault == "wrong_device_host":
+        observed["devices"][0]["host"] = "other-host"
+    elif fault == "virtual_device":
+        owner["status"]["devices"] = []
+    elif fault == "stale_after_start":
+        now_value = 250
+    sleeps = []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            if fault == "probe":
+                raise subprocess.CalledProcessError(1, cmd)
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(observed)
+
+    exc_type = subprocess.CalledProcessError if fault == "probe" else ValueError
+    with pytest.raises(exc_type):
+        engine.check(
+            docker, expected, members, engine.START_WAIT_TIMEOUT,
+            poll_s=2, now=lambda: now_value, monotonic=lambda: 0.0, sleep=sleeps.append,
+        )
+    assert sleeps == []
+
+
+def test_standalone_check_never_retries_and_operate_scopes_wait(tmp_path, spec, monkeypatch):
+    expected, members, owner, _ = _check_fixture(spec)
+    sleeps = []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(dict(hosts=[], devices=[]))
+
+    with pytest.raises(ValueError, match="host inventory mismatch"):
+        engine.check(
+            docker, expected, members, 0, poll_s=2,
+            now=lambda: 101, monotonic=lambda: 0.0, sleep=sleeps.append,
+        )
+    assert sleeps == []
+
+    cfg = layout.compose(tmp_path, expected, IMAGE, USER)
+    (tmp_path / "evidence").mkdir()
+    layout.write(tmp_path / "evidence/images.json", {s["image"]: "pinned" for s in cfg["services"].values()})
+    monkeypatch.setattr(engine, "ip", lambda *_: [{"addr_info": [{"local": "192.0.2.201"}]}])
+    monkeypatch.setattr(engine, "owned", lambda *_: {"network": {}, "container": {"h01": "h01-id"}})
+    monkeypatch.setattr(engine, "verify_storage", lambda *_: {"free": 2 << 30})
+    monkeypatch.setattr(engine, "preflight", lambda *_: None)
+    monkeypatch.setattr(engine, "validate_resources", lambda *a, **k: None)
+    seen_waits = []
+    monkeypatch.setattr(
+        engine, "check", lambda _d, _m, _mem, wait_s=0: (seen_waits.append(wait_s) or {"permit": True})
+    )
+    run = dict(project=PROJECT)
+    start_args = SimpleNamespace(
+        root=tmp_path, action="start", rehearsal_ip="192.0.2.201", control_ip="192.0.2.200"
+    )
+    check_args = SimpleNamespace(root=tmp_path, action="check")
+    engine.operate(start_args, run, expected, cfg, lambda *_: json.dumps("pinned"), lambda *_: "")
+    engine.operate(check_args, run, expected, cfg, lambda *_: json.dumps("pinned"), lambda *_: "")
+    assert seen_waits == [engine.START_WAIT_TIMEOUT, 0]

@@ -12,6 +12,8 @@ from .layout import LABEL, require, verify_site, write
 
 COMPOSE = "com.docker.compose.project"
 GIB = 1 << 30
+START_WAIT_TIMEOUT = 65
+START_WAIT_POLL = 2
 
 
 def verify_storage(root):
@@ -169,17 +171,74 @@ def reconcile(manifest, observed, owners, now):
             == targets, "device assignment mismatch")
 
 
-def check(docker, manifest, members):
+def awaiting_first_heartbeat(manifest, observed, owners):
+    """True only while newly started Agents have not finished initial host/device registration."""
+    hosts = {r["host_id"]: r for r in manifest["hosts"]}
+    seen_hosts = {h["id"]: h for h in observed["hosts"]}
+    if not seen_hosts.keys() <= hosts.keys():
+        return False
+    targets = {}
+    for row in manifest["hosts"]:
+        owner = owners[row["name"]]
+        if not (
+            owner["status"]["host"] == row["name"]
+            and owner["instance"] == owner["status"]["instance"]
+            and {d["serial"] for d in owner["status"]["devices"]}
+            == {d["serial"] for d in row["devices"]}
+        ):
+            return False
+        for dev in row["devices"]:
+            product = {"MTK": "stp_mt6789", "UNISOC": "stp_ums9230"}[dev["platform"]]
+            targets[dev["serial"]] = (row["host_id"], "STP_" + dev["platform"], product)
+    for host_id, host in seen_hosts.items():
+        row = hosts[host_id]
+        if not (host["ip"] == host["address"] == row["ip"]):
+            return False
+        owner = owners[row["name"]]
+        beat = datetime.fromisoformat(host["heartbeat"]).timestamp() if host["heartbeat"] else 0
+        if host["process"] and beat >= owner["since"] and host["status"] != "ONLINE":
+            return False
+    if len(seen_hosts) < len(hosts):
+        return True
+    for host_id, host in seen_hosts.items():
+        row = hosts[host_id]
+        owner = owners[row["name"]]
+        beat = datetime.fromisoformat(host["heartbeat"]).timestamp() if host["heartbeat"] else 0
+        if not host["process"] or beat < owner["since"]:
+            return True
+    observed_devices = observed["devices"]
+    if not {d["serial"] for d in observed_devices} <= targets.keys():
+        return False
+    ready = {}
+    for dev in observed_devices:
+        if dev["state"] == "device":
+            actual = (dev["host"], dev["model"], dev["product"])
+            if targets.get(dev["serial"]) != actual:
+                return False
+            ready[dev["serial"]] = actual
+    return len(ready) < len(targets)
+
+
+def check(docker, manifest, members, wait_s=0, *, poll_s=START_WAIT_POLL,
+          now=time.time, monotonic=time.monotonic, sleep=time.sleep):
     names = members["container"]
     peers = [row["ip"] for row in manifest["hosts"]]
     docker("exec", names["server"], "python", "-m", "lab.server", "probe", *peers)
-    owners = {}
-    for row in manifest["hosts"]:
-        output = docker("exec", names[row["service"]], "python", "-m", "lab.host", "check",
-                        *[addr for addr in peers if addr != row["ip"]])
-        owners[row["name"]] = json.loads(output)
-    observed = json.loads(docker("exec", names["server"], "python", "-m", "lab.server", "inventory"))
-    reconcile(manifest, observed, owners, time.time())
+    deadline = monotonic() + wait_s
+    while True:
+        owners = {}
+        for row in manifest["hosts"]:
+            output = docker("exec", names[row["service"]], "python", "-m", "lab.host", "check",
+                            *[addr for addr in peers if addr != row["ip"]])
+            owners[row["name"]] = json.loads(output)
+        observed = json.loads(docker("exec", names["server"], "python", "-m", "lab.server", "inventory"))
+        try:
+            reconcile(manifest, observed, owners, now())
+            break
+        except ValueError:
+            if wait_s <= 0 or not awaiting_first_heartbeat(manifest, observed, owners) or monotonic() >= deadline:
+                raise
+            sleep(min(poll_s, max(0, deadline - monotonic())))
     return dict(permit=True, project=manifest["project"], stage=manifest["stage"], owners=owners, **observed)
 
 
@@ -261,7 +320,7 @@ def operate(args, run, manifest, cfg, docker, dc):
         dc(root, project, stage, "up", "-d", "--no-build", "--no-recreate", "--pull", "never",
            "--wait", "--wait-timeout", "240")
     validate_resources(docker, cfg, members, images, running=True)
-    result = check(docker, manifest, members)
+    result = check(docker, manifest, members, START_WAIT_TIMEOUT if args.action == "start" else 0)
     result["storage"] = budget
     write(root / "evidence" / f"admission-{time.time_ns()}.json", result)
     return result
