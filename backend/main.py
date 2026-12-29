@@ -89,12 +89,17 @@ from backend.api.routes.ws_v2 import router as ws_v2_router
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.api.routes.monitoring_v2 import router as monitoring_v2_router
 from backend.api.routes.abort_v2 import router as abort_v2_router
+from backend.api.routes.trigger_v2 import router as trigger_v2_router
 from backend.realtime.event_hub import (
     is_ws_v2_enabled,
     start_event_hub,
     stop_event_hub,
 )
-from backend.services.admission_v2 import is_admission_v2_enabled
+from backend.services.admission_v2 import (
+    is_admission_v2_enabled,
+    start_v2_admission_pump,
+    stop_v2_admission_pump,
+)
 from backend.services.log_funnel_v2 import (
     is_log_funnel_v2_enabled,
     start_log_funnel_consumer,
@@ -336,6 +341,8 @@ async def lifespan(app: FastAPI):
                     is_admission_v2_enabled() or is_log_funnel_v2_enabled()
                 ):
                     await start_v2_lease_renewer()
+                if is_nats_enabled() and is_admission_v2_enabled():
+                    await start_v2_admission_pump()
 
             # APScheduler last（#883）：纯调度面，其前置依赖（Redis/SAQ）已就绪
             scheduler = create_scheduler()
@@ -437,7 +444,11 @@ async def _lifespan_cleanup(scheduler) -> None:
         await stop_presence_watcher()
     except Exception:
         logger.exception("v2_presence_watcher_stop_failed")
-    # 租约续期器依赖 NATS KV，必须在 close_nats_bus() 之前停止。
+    # V2 准入泵与租约续期器依赖 NATS，必须在 close_nats_bus() 之前停止。
+    try:
+        await stop_v2_admission_pump()
+    except Exception:
+        logger.exception("v2_admission_pump_stop_failed")
     try:
         await stop_v2_lease_renewer()
     except Exception:
@@ -637,6 +648,7 @@ _fastapi_app.include_router(ws_v2_router)
 _fastapi_app.include_router(delivery_v2_router)
 _fastapi_app.include_router(monitoring_v2_router)
 _fastapi_app.include_router(abort_v2_router)
+_fastapi_app.include_router(trigger_v2_router)
 
 
 @_fastapi_app.get("/")

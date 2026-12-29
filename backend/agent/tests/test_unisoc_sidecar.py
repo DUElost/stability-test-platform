@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import shutil
+import tarfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -27,6 +29,16 @@ from backend.agent.aee.unisoc_sidecar import (
 from backend.agent.contracts.evidence import UNISOC_EVENT_META_FILENAME
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _tar_gz_bytes(files: Dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return gzip.compress(buf.getvalue())
 
 
 def test_classify_throttled_kind_limits_to_je_and_anr():
@@ -371,7 +383,9 @@ def test_reconciler_captures_sidecars_only_for_tarless_je_and_s4_hardlinks_them(
         + "\n",
         encoding="utf-8",
     )
-    (je_with_tar / "0-20261219-100600.tar.gz").write_bytes(b"tar-payload-bytes")
+    (je_with_tar / "001-2026-12-19_10-06-00.tar.gz").write_bytes(
+        _tar_gz_bytes({"DUMPSYS_ACTIVITY": b"tar-payload-bytes"}),
+    )
 
     sidecar_cmds: List[str] = []
 

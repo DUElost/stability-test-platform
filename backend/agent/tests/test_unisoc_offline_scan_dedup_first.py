@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import sys
+import tarfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -31,6 +34,16 @@ from backend.agent.unisoc_scan_runner import (
 )
 from backend.agent.upload_manager import UploadManager
 from backend.agent.usb_net_manager import collect_host_capability_heartbeat_fields
+
+
+def _tar_gz_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return gzip.compress(buf.getvalue())
 
 
 @pytest.fixture(autouse=True)
@@ -162,14 +175,18 @@ def test_offline_s4_scan_stages_local_and_spill_without_adb_and_uploads_sidecar(
     local_occ = hdd / "uniview_events" / "601" / folder / serial / "Assert.110000001-2026-12-18-100001"
     local_occ.mkdir(parents=True)
     (local_occ / "unievent_info").write_text('{"kick_datetime":"2026-12-18_10:00:01.000"}\n', encoding="utf-8")
-    (local_occ / "001-2026-12-18_10-00-01.tar.gz").write_bytes(b"tar-local")
+    (local_occ / "001-2026-12-18_10-00-01.tar.gz").write_bytes(
+        _tar_gz_bytes({"DUMPSYS_WINDOW": b"tar-local"}),
+    )
     (local_occ.parent / "rom_ram.json").write_text(json.dumps({"rom": 128, "ram": 8}), encoding="utf-8")
 
     # 溢出事件 2（已从本地 prune，仅存中心 devices/601/dle-spill/）
     spill_remote = nfs / "devices" / "601" / "dle-spill" / "Assert.110000001-2026-12-18-100005"
     spill_remote.mkdir(parents=True)
     (spill_remote / "unievent_info").write_text('{"kick_datetime":"2026-12-18_10:00:05.000"}\n', encoding="utf-8")
-    (spill_remote / "002-2026-12-18_10-00-05.tar.gz").write_bytes(b"tar-spill")
+    (spill_remote / "002-2026-12-18_10-00-05.tar.gz").write_bytes(
+        _tar_gz_bytes({"DUMPSYS_WINDOW": b"tar-spill"}),
+    )
     spill_local_orig = hdd / "uniview_events" / "601" / folder / serial / "Assert.110000001-2026-12-18-100005"
 
     events = [
