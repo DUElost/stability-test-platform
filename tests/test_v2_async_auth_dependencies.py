@@ -6,7 +6,7 @@
 3. 非 admin 访问 ``require_admin_async`` → 403；
 4. 与同步鉴权依赖在 HTTP 边界的状态码、detail 与 ``WWW-Authenticate`` 头等价；
 5. 将同步 ``get_db`` override 为立即抛错哨兵，实测请求 ``delivery_v2`` /
-   ``monitoring_v2`` / ``abort_v2`` 全程零触发同步 ``get_db``。
+   ``monitoring_v2`` / ``abort_v2`` / ``trigger_v2`` 全程零触发同步 ``get_db``。
 
 纯逻辑单测（假 AsyncSession，不连接真实数据库），落根 ``tests/``。
 """
@@ -36,6 +36,7 @@ from backend.api.routes.auth import (
 )
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.api.routes.monitoring_v2 import router as monitoring_v2_router
+from backend.api.routes.trigger_v2 import router as trigger_v2_router
 from backend.core.database import get_async_db, get_db
 from backend.core.security import ACCESS_COOKIE_NAME, create_access_token
 from backend.core.settings.v2_infra import reset_v2_infra_settings_cache
@@ -346,7 +347,7 @@ def _dependency_calls(dependant) -> set:
 
 
 async def test_v2_routes_never_borrow_sync_get_db_sentinel(monkeypatch):
-    """将同步 get_db 换成立即抛错哨兵，请求三组 V2 路由全程零触发。"""
+    """将同步 get_db 换成立即抛错哨兵，请求四组 V2 路由全程零触发。"""
     for key in (
         "STP_V2_NATS_ENABLED",
         "STP_V2_OBJECT_STORE_ENABLED",
@@ -374,17 +375,23 @@ async def test_v2_routes_never_borrow_sync_get_db_sentinel(monkeypatch):
     app.include_router(delivery_v2_router)
     app.include_router(monitoring_v2_router)
     app.include_router(abort_v2_router)
+    app.include_router(trigger_v2_router)
     app.dependency_overrides[get_async_db] = _override_async_db
     app.dependency_overrides[get_db] = _sync_get_db_sentinel
 
-    # 结构面：三组路由的全部端点依赖图中不得出现同步 DB / 同步鉴权依赖
+    # 结构面：四组路由的全部端点依赖图中不得出现同步 DB / 同步鉴权依赖
     forbidden = {
         get_db,
         get_current_user,
         get_current_active_user,
         require_admin,
     }
-    for router in (delivery_v2_router, monitoring_v2_router, abort_v2_router):
+    for router in (
+        delivery_v2_router,
+        monitoring_v2_router,
+        abort_v2_router,
+        trigger_v2_router,
+    ):
         for route in router.routes:
             calls = _dependency_calls(route.dependant)
             assert not (calls & forbidden), f"{route.path} 仍依赖同步入口：{calls & forbidden}"
@@ -396,12 +403,23 @@ async def test_v2_routes_never_borrow_sync_get_db_sentinel(monkeypatch):
         abort_resp = await client.post(
             "/api/v2/plan-runs/1/abort", json={}, headers=headers
         )
+        catalog_resp = await client.get("/api/v2/triggers/catalog", headers=headers)
+        devices_resp = await client.get("/api/v2/triggers/devices", headers=headers)
+        preview_resp = await client.post(
+            "/api/v2/triggers/preview", json={}, headers=headers
+        )
 
     assert delivery_resp.status_code == 200, delivery_resp.text
     assert monitoring_resp.status_code == 200, monitoring_resp.text
     assert abort_resp.status_code == 404, abort_resp.text
     assert abort_resp.json()["detail"]["code"] == "PLAN_RUN_NOT_FOUND"
+    assert catalog_resp.status_code == 200, catalog_resp.text
+    assert catalog_resp.json()["data"]["v2_enabled"] is False
+    assert devices_resp.status_code == 200, devices_resp.text
+    assert devices_resp.json()["data"]["v2_enabled"] is False
+    assert preview_resp.status_code == 503, preview_resp.text
+    assert preview_resp.json()["detail"]["code"] == "V2_TRIGGER_DISABLED"
     # 鉴权真的走了异步链路（每请求至少一次 select(User) 查询）
-    assert len(session.calls) >= 3
+    assert len(session.calls) >= 6
     assert sentinel_calls == []
     reset_v2_infra_settings_cache()

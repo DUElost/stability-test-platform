@@ -89,6 +89,7 @@ from backend.api.routes.ws_v2 import router as ws_v2_router
 from backend.api.routes.delivery_v2 import router as delivery_v2_router
 from backend.api.routes.monitoring_v2 import router as monitoring_v2_router
 from backend.api.routes.abort_v2 import router as abort_v2_router
+from backend.api.routes.trigger_v2 import router as trigger_v2_router
 from backend.realtime.event_hub import (
     is_ws_v2_enabled,
     start_event_hub,
@@ -647,6 +648,7 @@ _fastapi_app.include_router(ws_v2_router)
 _fastapi_app.include_router(delivery_v2_router)
 _fastapi_app.include_router(monitoring_v2_router)
 _fastapi_app.include_router(abort_v2_router)
+_fastapi_app.include_router(trigger_v2_router)
 
 
 @_fastapi_app.get("/")

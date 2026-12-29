@@ -3998,6 +3998,84 @@
         "title": "ApiResponse[TransferPermitRenewOut]",
         "type": "object"
       },
+      "ApiResponse_TriggerCatalogOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerCatalogOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[TriggerCatalogOut]",
+        "type": "object"
+      },
+      "ApiResponse_TriggerDevicesOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerDevicesOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[TriggerDevicesOut]",
+        "type": "object"
+      },
+      "ApiResponse_TriggerV2PreviewOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerV2PreviewOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[TriggerV2PreviewOut]",
+        "type": "object"
+      },
       "ApiResponse_UsbnetGrantRenewOut_": {
         "properties": {
           "data": {
@@ -26223,6 +26301,1694 @@
         "title": "TransferPermitRenewOut",
         "type": "object"
       },
+      "TriggerBlockerOut": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "serial": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serial"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "TriggerBlockerOut",
+        "type": "object"
+      },
+      "TriggerCatalogNetworkPoolOut": {
+        "properties": {
+          "active_devices": {
+            "default": 0,
+            "title": "Active Devices",
+            "type": "integer"
+          },
+          "available_capacity": {
+            "default": 0,
+            "title": "Available Capacity",
+            "type": "integer"
+          },
+          "band": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Band"
+          },
+          "egress": {
+            "default": "direct",
+            "title": "Egress",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "max_concurrent_devices": {
+            "default": 0,
+            "title": "Max Concurrent Devices",
+            "type": "integer"
+          },
+          "max_devices_per_host": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Devices Per Host"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "resource_type": {
+            "default": "wifi",
+            "title": "Resource Type",
+            "type": "string"
+          },
+          "ssid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ssid"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "TriggerCatalogNetworkPoolOut",
+        "type": "object"
+      },
+      "TriggerCatalogOut": {
+        "description": "``GET /api/v2/triggers/catalog`` 响应（``STP_V2_*=0`` 时 200 降级）。",
+        "properties": {
+          "builtin_actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Builtin Actions",
+            "type": "array"
+          },
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "degraded_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Code"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "mtbf_suites": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogSuiteOut"
+            },
+            "title": "Mtbf Suites",
+            "type": "array"
+          },
+          "network_pools": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogNetworkPoolOut"
+            },
+            "title": "Network Pools",
+            "type": "array"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogProjectOut"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "scripts": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogScriptOut"
+            },
+            "title": "Scripts",
+            "type": "array"
+          },
+          "specialties": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogSpecialtyOut"
+            },
+            "title": "Specialties",
+            "type": "array"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "TriggerCatalogOut",
+        "type": "object"
+      },
+      "TriggerCatalogProjectOut": {
+        "properties": {
+          "customer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "jira_project_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jira Project Key"
+          },
+          "log_profile_version": {
+            "default": 0,
+            "title": "Log Profile Version",
+            "type": "integer"
+          },
+          "project_key": {
+            "title": "Project Key",
+            "type": "string"
+          },
+          "source": {
+            "default": "USER",
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "default": "ACTIVE",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_key",
+          "display_name"
+        ],
+        "title": "TriggerCatalogProjectOut",
+        "type": "object"
+      },
+      "TriggerCatalogScriptOut": {
+        "properties": {
+          "active_versions": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogScriptVersionOut"
+            },
+            "title": "Active Versions",
+            "type": "array"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "TriggerCatalogScriptOut",
+        "type": "object"
+      },
+      "TriggerCatalogScriptVersionOut": {
+        "properties": {
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          },
+          "content_sha256": {
+            "default": "",
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "package_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Package Sha256"
+          },
+          "script_type": {
+            "default": "python",
+            "title": "Script Type",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "title": "TriggerCatalogScriptVersionOut",
+        "type": "object"
+      },
+      "TriggerCatalogSpecialtyOut": {
+        "properties": {
+          "default_template": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Template"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "offline_expected": {
+            "default": false,
+            "title": "Offline Expected",
+            "type": "boolean"
+          },
+          "requires_standard_presteps": {
+            "default": false,
+            "title": "Requires Standard Presteps",
+            "type": "boolean"
+          },
+          "sort_order": {
+            "default": 0,
+            "title": "Sort Order",
+            "type": "integer"
+          },
+          "standard_presteps": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerCatalogStandardPrestepOut"
+            },
+            "title": "Standard Presteps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "display_name"
+        ],
+        "title": "TriggerCatalogSpecialtyOut",
+        "type": "object"
+      },
+      "TriggerCatalogStandardPrestepOut": {
+        "properties": {
+          "default_params": {
+            "additionalProperties": true,
+            "title": "Default Params",
+            "type": "object"
+          },
+          "default_retry": {
+            "default": 1,
+            "title": "Default Retry",
+            "type": "integer"
+          },
+          "default_timeout_seconds": {
+            "default": 120,
+            "title": "Default Timeout Seconds",
+            "type": "integer"
+          },
+          "recommended_min_version": {
+            "title": "Recommended Min Version",
+            "type": "string"
+          },
+          "script_name": {
+            "title": "Script Name",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage",
+          "script_name",
+          "recommended_min_version"
+        ],
+        "title": "TriggerCatalogStandardPrestepOut",
+        "type": "object"
+      },
+      "TriggerCatalogSuiteOut": {
+        "properties": {
+          "case_count": {
+            "default": 0,
+            "title": "Case Count",
+            "type": "integer"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "TriggerCatalogSuiteOut",
+        "type": "object"
+      },
+      "TriggerConfirmationItemOut": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "severity": {
+            "default": "info",
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "title",
+          "detail"
+        ],
+        "title": "TriggerConfirmationItemOut",
+        "type": "object"
+      },
+      "TriggerDeviceLeaseOut": {
+        "properties": {
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "lease_generation": {
+            "default": 0,
+            "title": "Lease Generation",
+            "type": "integer"
+          },
+          "lease_id": {
+            "title": "Lease Id",
+            "type": "integer"
+          },
+          "lease_type": {
+            "title": "Lease Type",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease_id",
+          "lease_type",
+          "status"
+        ],
+        "title": "TriggerDeviceLeaseOut",
+        "type": "object"
+      },
+      "TriggerDeviceOut": {
+        "properties": {
+          "active_lease": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerDeviceLeaseOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "adb_connected": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adb Connected"
+          },
+          "adb_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adb State"
+          },
+          "availability": {
+            "default": "blocked",
+            "title": "Availability",
+            "type": "string"
+          },
+          "available": {
+            "default": false,
+            "title": "Available",
+            "type": "boolean"
+          },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "build_display_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Display Id"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "device_online": {
+            "default": false,
+            "title": "Device Online",
+            "type": "boolean"
+          },
+          "device_return_debt_open": {
+            "default": false,
+            "title": "Device Return Debt Open",
+            "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "host_online": {
+            "default": false,
+            "title": "Host Online",
+            "type": "boolean"
+          },
+          "host_v2_capable": {
+            "default": false,
+            "title": "Host V2 Capable",
+            "type": "boolean"
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen"
+          },
+          "lease_generation": {
+            "default": 0,
+            "title": "Lease Generation",
+            "type": "integer"
+          },
+          "maintenance_lease": {
+            "default": false,
+            "title": "Maintenance Lease",
+            "type": "boolean"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "open_debt_families": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Open Debt Families",
+            "type": "array"
+          },
+          "platform": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Platform"
+          },
+          "queued_plan_runs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Queued Plan Runs",
+            "type": "array"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          },
+          "status": {
+            "default": "",
+            "title": "Status",
+            "type": "string"
+          },
+          "vbus_slot_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vbus Slot Count"
+          }
+        },
+        "required": [
+          "device_id",
+          "serial"
+        ],
+        "title": "TriggerDeviceOut",
+        "type": "object"
+      },
+      "TriggerDevicesOut": {
+        "description": "``GET /api/v2/triggers/devices`` 响应（``STP_V2_*=0`` 时 200 降级）。",
+        "properties": {
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "degraded_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Code"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerDeviceOut"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "kv_available": {
+            "default": false,
+            "title": "Kv Available",
+            "type": "boolean"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "TriggerDevicesOut",
+        "type": "object"
+      },
+      "TriggerExcludedDeviceOut": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "serial": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serial"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "TriggerExcludedDeviceOut",
+        "type": "object"
+      },
+      "TriggerHostReadinessOut": {
+        "properties": {
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "device_count": {
+            "default": 0,
+            "title": "Device Count",
+            "type": "integer"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "host_online": {
+            "default": false,
+            "title": "Host Online",
+            "type": "boolean"
+          },
+          "host_v2_capable": {
+            "default": false,
+            "title": "Host V2 Capable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "host_id"
+        ],
+        "title": "TriggerHostReadinessOut",
+        "type": "object"
+      },
+      "TriggerResolvedDeviceOut": {
+        "properties": {
+          "active_lease": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerDeviceLeaseOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "availability": {
+            "default": "blocked",
+            "title": "Availability",
+            "type": "string"
+          },
+          "available": {
+            "default": false,
+            "title": "Available",
+            "type": "boolean"
+          },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "device_online": {
+            "default": false,
+            "title": "Device Online",
+            "type": "boolean"
+          },
+          "device_return_debt_open": {
+            "default": false,
+            "title": "Device Return Debt Open",
+            "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "host_online": {
+            "default": false,
+            "title": "Host Online",
+            "type": "boolean"
+          },
+          "host_v2_capable": {
+            "default": false,
+            "title": "Host V2 Capable",
+            "type": "boolean"
+          },
+          "lease_generation": {
+            "default": 0,
+            "title": "Lease Generation",
+            "type": "integer"
+          },
+          "maintenance_lease": {
+            "default": false,
+            "title": "Maintenance Lease",
+            "type": "boolean"
+          },
+          "open_debt_families": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Open Debt Families",
+            "type": "array"
+          },
+          "queued_plan_runs": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Queued Plan Runs",
+            "type": "array"
+          },
+          "serial": {
+            "title": "Serial",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "serial"
+        ],
+        "title": "TriggerResolvedDeviceOut",
+        "type": "object"
+      },
+      "TriggerV2PreviewIn": {
+        "additionalProperties": false,
+        "description": "``POST /api/v2/triggers/preview`` 请求体（零副作用干跑预检）。",
+        "properties": {
+          "device_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Device Ids",
+            "type": "array"
+          },
+          "firmware_manifest_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Manifest Sha256"
+          },
+          "firmware_object_key": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Object Key"
+          },
+          "mode": {
+            "default": "declarative",
+            "enum": [
+              "declarative",
+              "plan_id"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "network_pool_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Pool Id"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "serials": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Serials",
+            "type": "array"
+          },
+          "skip_disarm": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "禁止字段：V2 触发恒保留 Stage 5A 解除义务，任何非空取值返回 422",
+            "title": "Skip Disarm"
+          },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerV2StepIn"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "suite_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite Id"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 2592000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          },
+          "vbus_slot": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vbus Slot"
+          }
+        },
+        "title": "TriggerV2PreviewIn",
+        "type": "object"
+      },
+      "TriggerV2PreviewOut": {
+        "description": "``POST /api/v2/triggers/preview`` 响应（零 DB 写入、零 NATS 发布）。",
+        "properties": {
+          "confirmation_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Fingerprint"
+          },
+          "confirmation_items": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerConfirmationItemOut"
+            },
+            "title": "Confirmation Items",
+            "type": "array"
+          },
+          "delivery_url_template": {
+            "default": "/execution/plan-runs/{plan_run_id}?section=delivery",
+            "title": "Delivery Url Template",
+            "type": "string"
+          },
+          "excluded_devices": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerExcludedDeviceOut"
+            },
+            "title": "Excluded Devices",
+            "type": "array"
+          },
+          "fatal_blockers": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerBlockerOut"
+            },
+            "title": "Fatal Blockers",
+            "type": "array"
+          },
+          "firmware_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Manifest Sha256"
+          },
+          "firmware_object_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Object Key"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "host_readiness": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerHostReadinessOut"
+            },
+            "title": "Host Readiness",
+            "type": "array"
+          },
+          "mode": {
+            "default": "declarative",
+            "title": "Mode",
+            "type": "string"
+          },
+          "monitor_url_template": {
+            "default": "/execution/plan-runs/{plan_run_id}?section=monitoring",
+            "title": "Monitor Url Template",
+            "type": "string"
+          },
+          "network_pool_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Pool Id"
+          },
+          "network_pool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Pool Name"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "plan_snapshot": {
+            "additionalProperties": true,
+            "title": "Plan Snapshot",
+            "type": "object"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Key"
+          },
+          "project_log_profile_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Log Profile Version"
+          },
+          "queueable_blockers": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerBlockerOut"
+            },
+            "title": "Queueable Blockers",
+            "type": "array"
+          },
+          "resolved_devices": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerResolvedDeviceOut"
+            },
+            "title": "Resolved Devices",
+            "type": "array"
+          },
+          "run_context": {
+            "additionalProperties": true,
+            "title": "Run Context",
+            "type": "object"
+          },
+          "specialty_display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Display Name"
+          },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
+          "suite_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite Id"
+          },
+          "suite_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite Name"
+          },
+          "timeout_seconds": {
+            "default": 0,
+            "title": "Timeout Seconds",
+            "type": "integer"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          },
+          "v2_steps": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerV2StepOut"
+            },
+            "title": "V2 Steps",
+            "type": "array"
+          },
+          "vbus_slot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vbus Slot"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerBlockerOut"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "workflow_version": {
+            "default": 2,
+            "title": "Workflow Version",
+            "type": "integer"
+          }
+        },
+        "title": "TriggerV2PreviewOut",
+        "type": "object"
+      },
+      "TriggerV2StepIn": {
+        "additionalProperties": false,
+        "description": "原生六阶段声明中的单个步骤（宽松输入形态，服务层统一规范化）。",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "maxLength": 192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "<kind>:<name>（输入可带 @version，编译输出恒为裸 action）",
+            "title": "Action"
+          },
+          "action_kind": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ACTION_KIND_BUILTIN / ACTION_KIND_SCRIPT（可省略，按 action 前缀推断）",
+            "title": "Action Kind"
+          },
+          "action_name": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Name"
+          },
+          "action_version": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Version"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "interval_seconds": {
+            "anyOf": [
+              {
+                "maximum": 7776000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interval Seconds"
+          },
+          "non_fatal": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Non Fatal"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params"
+          },
+          "requires_agent_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires Agent Capabilities"
+          },
+          "sort_order": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sort Order"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "阶段名（规范 Proto 枚举名或短别称，如 WORKFLOW_STAGE_PRE_TEST）",
+            "title": "Stage"
+          },
+          "step_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Id"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 7776000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          }
+        },
+        "title": "TriggerV2StepIn",
+        "type": "object"
+      },
+      "TriggerV2StepOut": {
+        "description": "唯一规范 ``v2_steps`` 元素（与 ``admission_v2.compile_v2_steps`` 完全同构）。",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "action_kind": {
+            "title": "Action Kind",
+            "type": "string"
+          },
+          "action_name": {
+            "title": "Action Name",
+            "type": "string"
+          },
+          "action_version": {
+            "default": "",
+            "title": "Action Version",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "interval_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interval Seconds"
+          },
+          "non_fatal": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Non Fatal"
+          },
+          "params": {
+            "additionalProperties": true,
+            "title": "Params",
+            "type": "object"
+          },
+          "requires_agent_capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires Agent Capabilities"
+          },
+          "sort_order": {
+            "default": 0,
+            "title": "Sort Order",
+            "type": "integer"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "step_id": {
+            "title": "Step Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          }
+        },
+        "required": [
+          "step_id",
+          "stage",
+          "action_kind",
+          "action_name",
+          "action"
+        ],
+        "title": "TriggerV2StepOut",
+        "type": "object"
+      },
       "UpgradeGateReleaseRequest": {
         "properties": {
           "holder": {
@@ -46859,6 +48625,185 @@
         "summary": "V2 Host Presence",
         "tags": [
           "telemetry-admission-v2"
+        ]
+      }
+    },
+    "/api/v2/triggers/catalog": {
+      "get": {
+        "description": "列出可用项目、专项、脚本活跃版本、活跃 wifi 网络池与 MTBF 套件摘要（脱敏）。",
+        "operationId": "get_trigger_catalog_api_v2_triggers_catalog_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_TriggerCatalogOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Trigger Catalog",
+        "tags": [
+          "triggers-v2"
+        ]
+      }
+    },
+    "/api/v2/triggers/devices": {
+      "get": {
+        "description": "列出候选设备实时可用性、租约/欠账与排队占用状态（脱敏）。",
+        "operationId": "get_trigger_devices_api_v2_triggers_devices_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Device Ids"
+            }
+          },
+          {
+            "in": "query",
+            "name": "serials",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Serials"
+            }
+          },
+          {
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Platform"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_TriggerDevicesOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Trigger Devices",
+        "tags": [
+          "triggers-v2"
+        ]
+      }
+    },
+    "/api/v2/triggers/preview": {
+      "post": {
+        "description": "零副作用干跑预检：编译唯一规范 ``v2_steps``、硬门禁与不可变确认指纹。",
+        "operationId": "post_trigger_preview_api_v2_triggers_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerV2PreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_TriggerV2PreviewOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Trigger Preview",
+        "tags": [
+          "triggers-v2"
         ]
       }
     },
