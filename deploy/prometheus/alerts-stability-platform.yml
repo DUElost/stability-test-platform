@@ -369,6 +369,28 @@ groups:
             注意被回滚的一方可能把异常吞进通用 except（日志会记成别的 error
             名），不要只按业务返回码判断。
 
+      # #4259：运行期 PG 会话级超时护栏（backend/core/database.py 默认
+      # idle_in_transaction_session_timeout=30000ms、lock_timeout=5000ms）触发。
+      # 稳态为 0：增量说明某条路径等锁超过 lock_timeout（55P03）或事务空闲超过
+      # idle_in_transaction_session_timeout（25P03）。护栏的目的正是把这类问题从
+      # 「抽干连接池 → 全站批量 503」收窄为「单请求快失败 + 本告警」。
+      - alert: StabilityDbSessionTimeoutDetected
+        expr: increase(stability_db_session_timeout_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Backend hit a PostgreSQL session timeout guardrail (55P03 lock_timeout / 25P03 idle_in_tx)
+          description: >-
+            Backend 触发了运行期 PG 会话级超时护栏。kind=lock_timeout 表示 SQLSTATE 55P03：
+            某条语句等锁超过 lock_timeout（默认 5s），先看同批行上的持锁方与锁序（对照
+            StabilityDbDeadlockDetected / StabilityDbLockWaitSustained 的描述）；kind=idle_in_tx
+            表示 SQLSTATE 25P03：事务空闲超过 idle_in_transaction_session_timeout（默认 30s），
+            说明某条路径在事务内跨网络/磁盘 I/O 或漏提交，按日志 db_session_timeout_detected
+            的 engine/kind/statement 定位调用点。若确认合法长批任务被误伤，在局部事务内
+            SET LOCAL 放宽，或临时设 STP_DB_IDLE_IN_TX_TIMEOUT_MS / STP_DB_LOCK_TIMEOUT_MS=0
+            关闭对应护栏（应急回退，改 env 后需重启控制面）。
+
       # #2104：锁序修复（#1959/#1980/#1985/#2022）把**环路等待**消掉了，代价会转移到
       # **普通等待**——它对 stability_db_deadlock_total 完全不可见。若不单独盯，
       # 「死锁计数为 0」就会被读成「无代价」，正是本仓反复出现的「绿而空」形态。
