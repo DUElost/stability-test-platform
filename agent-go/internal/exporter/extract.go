@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -26,11 +28,13 @@ import (
 )
 
 const (
-	DefaultMaxArchiveBytes    int64 = 4 * 1024 * 1024 * 1024 // 4 GiB compressed archive cap
-	DefaultMaxExtractedBytes  int64 = 8 * 1024 * 1024 * 1024 // 8 GiB extracted total cap
-	DefaultMaxSingleFileBytes int64 = 2 * 1024 * 1024 * 1024 // 2 GiB single file cap
-	DefaultMaxExtractedFiles  int   = 50000
-	DefaultDecExtractTimeout        = 300 * time.Second
+	DefaultMaxArchiveBytes          int64 = 4 * 1024 * 1024 * 1024 // 4 GiB compressed archive cap
+	DefaultMaxExtractedBytes        int64 = 8 * 1024 * 1024 * 1024 // 8 GiB extracted total cap
+	DefaultMaxSingleFileBytes       int64 = 2 * 1024 * 1024 * 1024 // 2 GiB single file cap
+	DefaultMaxExtractedFiles        int   = 50000
+	DefaultMaxExtractedDirs         int   = 10000
+	DefaultMaxAEEExtractOutputBytes int   = 1024 * 1024 // 1 MiB combined stdout/stderr cap
+	DefaultDecExtractTimeout              = 300 * time.Second
 )
 
 // ExtractLimits bounds safe tar+zstd extraction against zip bombs and hostile archives.
@@ -39,6 +43,7 @@ type ExtractLimits struct {
 	MaxExtractedBytes  int64
 	MaxSingleFileBytes int64
 	MaxFiles           int
+	MaxDirs            int
 }
 
 func (l ExtractLimits) withDefaults() ExtractLimits {
@@ -53,6 +58,9 @@ func (l ExtractLimits) withDefaults() ExtractLimits {
 	}
 	if l.MaxFiles <= 0 {
 		l.MaxFiles = DefaultMaxExtractedFiles
+	}
+	if l.MaxDirs <= 0 {
+		l.MaxDirs = DefaultMaxExtractedDirs
 	}
 	return l
 }
@@ -83,8 +91,9 @@ func NewLoopbackHTTPClient(s3DialAddr string, timeout time.Duration) *http.Clien
 		},
 	}
 	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: refuseRedirect,
 	}
 }
 
@@ -259,6 +268,8 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 	tr := tar.NewReader(zr)
 	var totalBytes int64
 	fileCount := 0
+	dirCount := 0
+	seenDirs := make(map[string]struct{})
 	buf := make([]byte, 64*1024)
 
 	for {
@@ -301,8 +312,8 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := dstRoot.MkdirAll(rel, 0o755); err != nil {
-				return fileCount, fmt.Errorf("exporter: mkdir %s: %w", rel, err)
+			if err := ensureDirTracked(dstRoot, rel, seenDirs, &dirCount, limits.MaxDirs); err != nil {
+				return fileCount, err
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			fileCount++
@@ -316,8 +327,8 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 				return fileCount, fmt.Errorf("%w: total extracted size exceeds %d", ErrArchiveLimitExceeded, limits.MaxExtractedBytes)
 			}
 			if parent := filepath.Dir(rel); parent != "." && parent != "" {
-				if err := dstRoot.MkdirAll(parent, 0o755); err != nil {
-					return fileCount, fmt.Errorf("exporter: mkdir parent for %s: %w", rel, err)
+				if err := ensureDirTracked(dstRoot, parent, seenDirs, &dirCount, limits.MaxDirs); err != nil {
+					return fileCount, err
 				}
 			}
 			if fi, lerr := dstRoot.Lstat(rel); lerr == nil {
@@ -353,6 +364,52 @@ func ExtractTarZstdSafe(ctx context.Context, archivePath, dstDir string, limits 
 		return 0, fmt.Errorf("exporter: extracted archive contains zero regular files")
 	}
 	return fileCount, nil
+}
+
+// ensureDirTracked creates relDir component-by-component inside dstRoot while counting
+// every newly created unique directory against maxDirs before issuing Mkdir.
+func ensureDirTracked(dstRoot *os.Root, relDir string, seenDirs map[string]struct{}, dirCount *int, maxDirs int) error {
+	clean := filepath.Clean(filepath.FromSlash(relDir))
+	if clean == "." || clean == "" {
+		return nil
+	}
+	cur := ""
+	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		if _, ok := seenDirs[cur]; ok {
+			continue
+		}
+		fi, err := dstRoot.Lstat(cur)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: existing symlink at %s", ErrSymlinkRejected, cur)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("exporter: mkdir %s: non-directory exists", cur)
+			}
+			seenDirs[cur] = struct{}{}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("exporter: lstat dir %s: %w", cur, err)
+		}
+		if *dirCount >= maxDirs {
+			return fmt.Errorf("%w: directory count exceeds %d", ErrArchiveLimitExceeded, maxDirs)
+		}
+		if err := dstRoot.Mkdir(cur, 0o755); err != nil {
+			return fmt.Errorf("exporter: mkdir %s: %w", cur, err)
+		}
+		*dirCount++
+		seenDirs[cur] = struct{}{}
+	}
+	return nil
 }
 
 type fileDigest struct {
@@ -699,7 +756,11 @@ func EnsureMTKDecExtracted(
 	}
 	defer func() { _ = safeRemoveAllNoFollow(workDir) }()
 
+	var extractErrs []error
 	for idx, dbg := range dbgFiles {
+		if err := ctx.Err(); err != nil {
+			return "", "", false, err
+		}
 		// Isolate each .dbg extraction in its own subdirectory so multiple .dbg files never collide.
 		dbgWorkDir := filepath.Join(workDir, fmt.Sprintf("dbg_%d", idx))
 		if err := os.MkdirAll(dbgWorkDir, 0o700); err != nil {
@@ -712,23 +773,90 @@ func EnsureMTKDecExtracted(
 			producedDec, err = runAEEExtractTool(ctx, aeeExtractTool, dbg, dbgWorkDir)
 		}
 		if err != nil {
-			return "", "", false, fmt.Errorf("exporter: aee_extract failed for %s: %w", filepath.Base(dbg), err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", "", false, ctxErr
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return "", "", false, err
+			}
+			if errors.Is(err, ErrSymlinkRejected) {
+				return "", "", false, err
+			}
+			slog.Warn(
+				"aee_extract_dbg_failed_continuing",
+				"dbg", filepath.Base(dbg),
+				"err", err,
+			)
+			extractErrs = append(extractErrs, fmt.Errorf("%s: %w", filepath.Base(dbg), err))
+			continue
 		}
 		decBase := filepath.Base(producedDec)
 		if !strings.HasSuffix(decBase, ".DEC") || strings.Contains(decBase, "..") {
-			return "", "", false, fmt.Errorf("exporter: invalid extracted .DEC dir %q", producedDec)
+			extractErrs = append(extractErrs, fmt.Errorf("%s: invalid extracted .DEC dir %q", filepath.Base(dbg), producedDec))
+			continue
 		}
 		dstDec := filepath.Join(entryDir, decBase)
 		if _, err := PublishRepresentativeDirSafe(producedDec, dstDec); err != nil {
-			return "", "", false, err
+			if errors.Is(err, ErrSymlinkRejected) || errors.Is(err, ErrOverwriteRejected) {
+				return "", "", false, err
+			}
+			extractErrs = append(extractErrs, fmt.Errorf("%s: %w", filepath.Base(dbg), err))
+			continue
 		}
 	}
 
 	dec, exp, ferr := FindUniqueDecExpMain(entryDir)
 	if ferr != nil {
+		if len(extractErrs) > 0 {
+			return "", "", false, fmt.Errorf("%w (attempts: %w)", ferr, errors.Join(extractErrs...))
+		}
 		return "", "", false, ferr
 	}
 	return dec, exp, true, nil
+}
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	remaining int
+	truncated bool
+}
+
+func newCappedBuffer(limit int) *cappedBuffer {
+	if limit < 0 {
+		limit = 0
+	}
+	return &cappedBuffer{remaining: limit}
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.remaining <= 0 {
+		c.truncated = true
+		return len(p), nil
+	}
+	if len(p) <= c.remaining {
+		c.remaining -= len(p)
+		_, _ = c.buf.Write(p)
+		return len(p), nil
+	}
+	_, _ = c.buf.Write(p[:c.remaining])
+	c.remaining = 0
+	c.truncated = true
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
 }
 
 func acquireFlockContext(ctx context.Context, fd int) error {
@@ -771,17 +899,22 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 	cmd := exec.CommandContext(tCtx, toolPath, localDbg)
 	cmd.Dir = workDir
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
-	outBytes, runErr := cmd.CombinedOutput()
+	outBuf := newCappedBuffer(DefaultMaxAEEExtractOutputBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	runErr := cmd.Run()
+	outStr := outBuf.String()
+	snippet := truncateUTF8Runes(strings.TrimSpace(outStr), 400)
 	if runErr != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if tCtx.Err() != nil {
-			return "", fmt.Errorf("aee_extract timed out after %s: %s", DefaultDecExtractTimeout, strings.TrimSpace(string(outBytes)))
+			return "", fmt.Errorf("aee_extract timed out after %s: %s", DefaultDecExtractTimeout, snippet)
 		}
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) {
-			return "", fmt.Errorf("%w: %s", runErr, strings.TrimSpace(string(outBytes)))
+			return "", fmt.Errorf("%w: %s", runErr, snippet)
 		}
 	}
 
@@ -790,7 +923,6 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 	// decrypted *.DEC tree, while rc=0 alone must never bypass output integrity checks.
 	decDir, verifyErr := resolveValidAEEExtractDecDir(workDir, filepath.Base(dbgPath))
 	if verifyErr != nil {
-		snippet := truncateUTF8Runes(strings.TrimSpace(string(outBytes)), 400)
 		if runErr != nil {
 			return "", fmt.Errorf("%w (%w): %s", runErr, verifyErr, snippet)
 		}
@@ -801,7 +933,8 @@ func runAEEExtractTool(ctx context.Context, toolPath, dbgPath, workDir string) (
 			"aee_extract_nonzero_rc",
 			"dbg", filepath.Base(dbgPath),
 			"err", runErr,
-			"output_snippet", truncateUTF8Runes(strings.TrimSpace(string(outBytes)), 400),
+			"output_truncated", outBuf.Truncated(),
+			"output_snippet", snippet,
 		)
 	}
 	return decDir, nil

@@ -4,14 +4,34 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 )
 
-const spoolIndexFilename = "spool_index.json"
+const (
+	spoolIndexFilename = "spool_index.json"
+
+	// DefaultSpoolMaxBytes is the default finite physical-byte quota enforced by
+	// OpenSpool when callers do not override it via SetMaxBytes (#4608-4 / #4697 U3).
+	// Sized at 20 GiB to protect host root disks without prematurely locking 7D runs
+	// into permanentLoss under ADR-0076 D2.4 before ADR-0076 v1.2 lands.
+	DefaultSpoolMaxBytes int64 = 20 * 1024 * 1024 * 1024
+
+	// defaultAutoPruneInterval throttles opportunistic PruneExpired sweeps when the
+	// spool is still below quota; over-quota checks always prune immediately.
+	defaultAutoPruneInterval = 30 * time.Second
+
+	maxMTKZZInternalBytes int64 = 1 * 1024 * 1024
+	maxMTKExpMainBytes    int64 = 4 * 1024 * 1024
+	maxSpoolIndexBytes    int64 = 64 * 1024 * 1024
+)
 
 var (
 	// ErrSpoolNotFound indicates no local spooled original exists for the occurrence_key.
@@ -19,7 +39,56 @@ var (
 
 	// ErrUnsafeSpoolPath indicates a path escape outside the configured SpoolRoot.
 	ErrUnsafeSpoolPath = errors.New("logfunnel: path escapes spool root")
+
+	// ErrFileTooLarge indicates a metadata/index file exceeded its bounded read limit.
+	ErrFileTooLarge = errors.New("logfunnel: file exceeds size limit")
+
+	// ErrSpoolStorageFull indicates the spool physical-byte quota is full even after
+	// pruning expired remotely-verified entries (unverified entries remain protected).
+	ErrSpoolStorageFull = errors.New("logfunnel: spool storage_full quota exceeded")
 )
+
+type fileInodeKey struct {
+	dev uint64
+	ino uint64
+}
+
+type inodeRef struct {
+	size int64
+	refs int
+}
+
+// readFileBounded reads a regular file up to maxBytes without loading unbounded
+// payloads into memory. Preserves os.ErrNotExist for callers that handle absence.
+func readFileBounded(filePath string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("logfunnel: invalid bounded read limit %d for %q", maxBytes, filePath)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("logfunnel: %q is not a regular file", filePath)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %s (%d > %d bytes)", ErrFileTooLarge, filePath, fi.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrFileTooLarge, filePath, maxBytes)
+	}
+	return data, nil
+}
 
 // SpoolEntry tracks one locally buffered original device event directory on Agent HDD,
 // enforcing ADR-0076 D2.4 / ADR-0062 I4 local original protection.
@@ -48,17 +117,25 @@ type spoolIndexFile struct {
 }
 
 // SpoolManager maintains a crash-safe disk index of locally buffered original
-// anomaly directories and enforces ADR-0076 D2.4 original-retention protection.
+// anomaly directories and enforces ADR-0076 D2.4 original-retention protection
+// alongside a mandatory finite physical-byte quota deduplicated by (dev, ino).
 type SpoolManager struct {
 	rootAbs   string
 	retention time.Duration
 	clock     func() time.Time
 
-	mu      sync.RWMutex
-	entries map[string]*SpoolEntry
+	mu                 sync.RWMutex
+	maxBytes           int64
+	entries            map[string]*SpoolEntry
+	inodeRefs          map[fileInodeKey]inodeRef
+	entryInodes        map[string]map[fileInodeKey]int64
+	entryFallbackBytes map[string]int64
+	usedBytes          int64
+	lastPruneAt        time.Time
 }
 
-// OpenSpool initializes root (mode 0700) and reloads any persisted spool_index.json.
+// OpenSpool initializes root (mode 0700), enables DefaultSpoolMaxBytes, and
+// reloads any persisted spool_index.json with (dev, ino) deduped accounting.
 func OpenSpool(root string, retention time.Duration) (*SpoolManager, error) {
 	cleaned := strings.TrimSpace(root)
 	if cleaned == "" {
@@ -76,15 +153,81 @@ func OpenSpool(root string, retention time.Duration) (*SpoolManager, error) {
 	}
 
 	m := &SpoolManager{
-		rootAbs:   absRoot,
-		retention: retention,
-		clock:     time.Now,
-		entries:   make(map[string]*SpoolEntry),
+		rootAbs:            absRoot,
+		retention:          retention,
+		maxBytes:           DefaultSpoolMaxBytes,
+		clock:              time.Now,
+		entries:            make(map[string]*SpoolEntry),
+		inodeRefs:          make(map[fileInodeKey]inodeRef),
+		entryInodes:        make(map[string]map[fileInodeKey]int64),
+		entryFallbackBytes: make(map[string]int64),
 	}
 	if err := m.loadIndexLocked(); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// SetMaxBytes overrides the finite physical-byte quota (primarily for tests).
+// Non-positive values clamp back to DefaultSpoolMaxBytes so quota enforcement
+// can never be silently disabled.
+func (m *SpoolManager) SetMaxBytes(maxBytes int64) {
+	m.mu.Lock()
+	if maxBytes <= 0 {
+		m.maxBytes = DefaultSpoolMaxBytes
+	} else {
+		m.maxBytes = maxBytes
+	}
+	m.mu.Unlock()
+}
+
+// MaxBytes returns the active physical-byte quota.
+func (m *SpoolManager) MaxBytes() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxBytes
+}
+
+// UsedBytes returns the deduplicated physical bytes currently tracked across
+// registered spool entries.
+func (m *SpoolManager) UsedBytes() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.usedBytes
+}
+
+// HasEntry reports whether occurrenceKey is already registered in spool_index.json.
+func (m *SpoolManager) HasEntry(occurrenceKey string) bool {
+	key := strings.TrimSpace(occurrenceKey)
+	if key == "" {
+		return false
+	}
+	m.mu.RLock()
+	_, ok := m.entries[key]
+	m.mu.RUnlock()
+	return ok
+}
+
+// CheckQuota verifies capacity before pulling device files into spoolRoot.
+// When at/over quota (or periodically when due), it prunes ONLY entries that
+// are BOTH VerifiedRemote and past RetentionUntilUnixMs (ADR-0076 D2.4).
+func (m *SpoolManager) CheckQuota(estimatedBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.clock()
+	needSpace := m.overQuotaLocked(estimatedBytes)
+	if needSpace {
+		if _, _, err := m.pruneExpiredLocked(now, ""); err != nil {
+			return err
+		}
+	} else if m.shouldAutoPruneLocked(now) {
+		_, _, _ = m.pruneExpiredLocked(now, "")
+	}
+	if m.overQuotaLocked(estimatedBytes) {
+		return newStorageFullError("spool_preflight", m.usedBytes, estimatedBytes, m.maxBytes)
+	}
+	return nil
 }
 
 // Root returns the absolute root directory of the spool.
@@ -105,7 +248,8 @@ func (m *SpoolManager) OccurrenceDir(jobID int64, occurrenceKey string) (string,
 	return dir, nil
 }
 
-// Register atomically records a pulled original directory in spool_index.json.
+// Register atomically records a pulled original directory in spool_index.json
+// after enforcing the (dev, ino)-deduplicated physical-byte quota.
 func (m *SpoolManager) Register(entry SpoolEntry) error {
 	entry.OccurrenceKey = strings.TrimSpace(entry.OccurrenceKey)
 	if entry.OccurrenceKey == "" {
@@ -122,14 +266,19 @@ func (m *SpoolManager) Register(entry SpoolEntry) error {
 	if err != nil || !info.IsDir() {
 		return fmt.Errorf("logfunnel: local spool dir missing or not a directory: %q", absDir)
 	}
+	inodes, fallbackBytes, err := scanDirRegularFiles(absDir, false)
+	if err != nil {
+		return ClassifyIOError(err, "scan_spool_dir:"+entry.OccurrenceKey)
+	}
 	entry.LocalDir = absDir
 
-	nowMs := m.clock().UnixMilli()
+	now := m.clock()
+	nowMs := now.UnixMilli()
 	if entry.CreatedAtUnixMs <= 0 {
 		entry.CreatedAtUnixMs = nowMs
 	}
 	if entry.RetentionUntilUnixMs <= 0 {
-		entry.RetentionUntilUnixMs = m.clock().Add(m.retention).UnixMilli()
+		entry.RetentionUntilUnixMs = now.Add(m.retention).UnixMilli()
 	}
 
 	m.mu.Lock()
@@ -141,9 +290,33 @@ func (m *SpoolManager) Register(entry SpoolEntry) error {
 		entry.RemoteSHA256 = existing.RemoteSHA256
 		entry.VerifiedAtUnixMs = existing.VerifiedAtUnixMs
 	}
+
+	projectedUsed := m.projectedUsedBytesLocked(entry.OccurrenceKey, inodes, fallbackBytes)
+	if projectedUsed > m.maxBytes {
+		if _, _, pErr := m.pruneExpiredLocked(now, entry.OccurrenceKey); pErr != nil {
+			return pErr
+		}
+		projectedUsed = m.projectedUsedBytesLocked(entry.OccurrenceKey, inodes, fallbackBytes)
+		if projectedUsed > m.maxBytes {
+			return newStorageFullError("spool_register:"+entry.OccurrenceKey, m.usedBytes, projectedUsed-m.usedBytes, m.maxBytes)
+		}
+	} else if m.shouldAutoPruneLocked(now) {
+		_, _, _ = m.pruneExpiredLocked(now, entry.OccurrenceKey)
+	}
+
 	cp := entry
+	nextEntries := make(map[string]*SpoolEntry, len(m.entries)+1)
+	for k, v := range m.entries {
+		nextEntries[k] = v
+	}
+	nextEntries[entry.OccurrenceKey] = &cp
+	if err := m.persistEntriesLocked(nextEntries); err != nil {
+		return err
+	}
 	m.entries[entry.OccurrenceKey] = &cp
-	return m.persistIndexLocked()
+	m.removeEntryAccountingLocked(entry.OccurrenceKey)
+	m.addEntryAccountingLocked(entry.OccurrenceKey, inodes, fallbackBytes)
+	return nil
 }
 
 // Lookup returns a copy of the registered SpoolEntry if its local directory exists on disk.
@@ -191,13 +364,23 @@ func (m *SpoolManager) MarkVerifiedRemote(occurrenceKey, objectKey, sha256Hex st
 
 // PruneExpired deletes ONLY entries that are BOTH remotely verified AND past their
 // RetentionUntilUnixMs boundary. Unverified originals are NEVER deleted (ADR-0076 D2.4).
+// Shared (dev, ino) physical bytes are only released once the final referring entry is pruned.
 func (m *SpoolManager) PruneExpired(now time.Time) (pruned int, skippedProtected int, err error) {
-	nowMs := now.UnixMilli()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(now, "")
+}
+
+func (m *SpoolManager) pruneExpiredLocked(now time.Time, skipKey string) (pruned int, skippedProtected int, err error) {
+	nowMs := now.UnixMilli()
+	m.lastPruneAt = now
 
 	var toDelete []string
 	for key, ent := range m.entries {
+		if key == skipKey {
+			skippedProtected++
+			continue
+		}
 		if !ent.VerifiedRemote {
 			skippedProtected++
 			continue
@@ -210,6 +393,13 @@ func (m *SpoolManager) PruneExpired(now time.Time) (pruned int, skippedProtected
 			continue
 		}
 		if rmErr := os.RemoveAll(ent.LocalDir); rmErr != nil {
+			if len(toDelete) > 0 {
+				for _, doneKey := range toDelete {
+					delete(m.entries, doneKey)
+					m.removeEntryAccountingLocked(doneKey)
+				}
+				_ = m.persistIndexLocked()
+			}
 			return pruned, skippedProtected, fmt.Errorf("logfunnel: prune %s: %w", key, rmErr)
 		}
 		toDelete = append(toDelete, key)
@@ -217,6 +407,7 @@ func (m *SpoolManager) PruneExpired(now time.Time) (pruned int, skippedProtected
 	}
 	for _, key := range toDelete {
 		delete(m.entries, key)
+		m.removeEntryAccountingLocked(key)
 	}
 	if len(toDelete) > 0 {
 		if persistErr := m.persistIndexLocked(); persistErr != nil {
@@ -224,6 +415,161 @@ func (m *SpoolManager) PruneExpired(now time.Time) (pruned int, skippedProtected
 		}
 	}
 	return pruned, skippedProtected, nil
+}
+
+func (m *SpoolManager) overQuotaLocked(estimatedBytes int64) bool {
+	if m.usedBytes >= m.maxBytes {
+		return true
+	}
+	return estimatedBytes > 0 && estimatedBytes > m.maxBytes-m.usedBytes
+}
+
+func (m *SpoolManager) shouldAutoPruneLocked(now time.Time) bool {
+	if m.lastPruneAt.IsZero() {
+		return true
+	}
+	if now.Before(m.lastPruneAt) {
+		return true
+	}
+	return now.Sub(m.lastPruneAt) >= defaultAutoPruneInterval
+}
+
+func (m *SpoolManager) projectedUsedBytesLocked(key string, newInodes map[fileInodeKey]int64, newFallback int64) int64 {
+	used := m.usedBytes
+	oldInodes := m.entryInodes[key]
+	for ik := range oldInodes {
+		if ref, ok := m.inodeRefs[ik]; ok && ref.refs == 1 {
+			used -= ref.size
+		}
+	}
+	used -= m.entryFallbackBytes[key]
+
+	for ik, sz := range newInodes {
+		ref, exists := m.inodeRefs[ik]
+		_, wasInOld := oldInodes[ik]
+		retainedByOther := exists && (ref.refs > 1 || (ref.refs == 1 && !wasInOld))
+		if !retainedByOther {
+			used += sz
+		}
+	}
+	used += newFallback
+	if used < 0 {
+		return 0
+	}
+	return used
+}
+
+func (m *SpoolManager) addEntryAccountingLocked(key string, inodes map[fileInodeKey]int64, fallbackBytes int64) {
+	if len(inodes) > 0 {
+		stored := make(map[fileInodeKey]int64, len(inodes))
+		for ik, sz := range inodes {
+			stored[ik] = sz
+			ref, exists := m.inodeRefs[ik]
+			if !exists {
+				m.inodeRefs[ik] = inodeRef{size: sz, refs: 1}
+				m.usedBytes += sz
+			} else {
+				ref.refs++
+				m.inodeRefs[ik] = ref
+			}
+		}
+		m.entryInodes[key] = stored
+	}
+	if fallbackBytes > 0 {
+		m.entryFallbackBytes[key] = fallbackBytes
+		m.usedBytes += fallbackBytes
+	}
+}
+
+func (m *SpoolManager) removeEntryAccountingLocked(key string) {
+	if oldInodes, ok := m.entryInodes[key]; ok {
+		for ik := range oldInodes {
+			ref, exists := m.inodeRefs[ik]
+			if !exists {
+				continue
+			}
+			ref.refs--
+			if ref.refs <= 0 {
+				delete(m.inodeRefs, ik)
+				m.usedBytes -= ref.size
+			} else {
+				m.inodeRefs[ik] = ref
+			}
+		}
+		delete(m.entryInodes, key)
+	}
+	if fb, ok := m.entryFallbackBytes[key]; ok {
+		m.usedBytes -= fb
+		delete(m.entryFallbackBytes, key)
+	}
+	if m.usedBytes < 0 {
+		m.usedBytes = 0
+	}
+}
+
+func (m *SpoolManager) rebuildAccountingLocked() error {
+	m.inodeRefs = make(map[fileInodeKey]inodeRef)
+	m.entryInodes = make(map[string]map[fileInodeKey]int64)
+	m.entryFallbackBytes = make(map[string]int64)
+	m.usedBytes = 0
+	for key, ent := range m.entries {
+		inodes, fallbackBytes, err := scanDirRegularFiles(ent.LocalDir, true)
+		if err != nil {
+			return ClassifyIOError(err, "rebuild_spool_accounting:"+key)
+		}
+		m.addEntryAccountingLocked(key, inodes, fallbackBytes)
+	}
+	return nil
+}
+
+func scanDirRegularFiles(dir string, ignoreNotExist bool) (map[fileInodeKey]int64, int64, error) {
+	inodes := make(map[fileInodeKey]int64)
+	var fallbackBytes int64
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			if ignoreNotExist && errors.Is(wErr, os.ErrNotExist) {
+				return nil
+			}
+			return wErr
+		}
+		if p == dir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			if ignoreNotExist && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		if ik, ok := regularFileInodeKey(fi); ok {
+			inodes[ik] = fi.Size()
+		} else {
+			fallbackBytes += fi.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		if ignoreNotExist && errors.Is(err, os.ErrNotExist) {
+			return inodes, fallbackBytes, nil
+		}
+		return nil, 0, err
+	}
+	return inodes, fallbackBytes, nil
+}
+
+func newStorageFullError(detail string, used, add, maxBytes int64) *HealthError {
+	return &HealthError{
+		Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_STORAGE_FULL,
+		Detail: detail,
+		Err:    fmt.Errorf("%w: used=%d add=%d max=%d", ErrSpoolStorageFull, used, add, maxBytes),
+	}
 }
 
 // Len returns the number of currently tracked spooled occurrences.
@@ -247,7 +593,7 @@ func (m *SpoolManager) validateInsideRoot(target string) error {
 
 func (m *SpoolManager) loadIndexLocked() error {
 	indexPath := filepath.Join(m.rootAbs, spoolIndexFilename)
-	raw, err := os.ReadFile(indexPath)
+	raw, err := readFileBounded(indexPath, maxSpoolIndexBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -267,13 +613,17 @@ func (m *SpoolManager) loadIndexLocked() error {
 		}
 		m.entries[k] = ent
 	}
-	return nil
+	return m.rebuildAccountingLocked()
 }
 
 func (m *SpoolManager) persistIndexLocked() error {
+	return m.persistEntriesLocked(m.entries)
+}
+
+func (m *SpoolManager) persistEntriesLocked(entries map[string]*SpoolEntry) error {
 	doc := spoolIndexFile{
 		Version: 1,
-		Entries: m.entries,
+		Entries: entries,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

@@ -91,7 +91,11 @@ func cmdEnsureUdevRule(rt *Runtime, _ *parsedArgs, _ *Conf) (int, error) {
 		return 0, writeErr
 	}
 
-	res := rt.RunCmd(CmdSpec{Argv: []string{rt.UdevadmBin, "control", "--reload"}})
+	res := rt.RunCmd(CmdSpec{
+		Argv:    []string{rt.UdevadmBin, "control", "--reload"},
+		Env:     append([]string(nil), PrivilegedCmdEnv...),
+		Timeout: UdevadmTimeoutSeconds * time.Second,
+	})
 	if res.ExecErr != nil {
 		return 0, privFail("udevadm control --reload failed: %v", res.ExecErr)
 	}
@@ -99,7 +103,11 @@ func cmdEnsureUdevRule(rt *Runtime, _ *parsedArgs, _ *Conf) (int, error) {
 		return 0, privFail("udevadm control --reload failed rc=%d: %s", res.ExitCode, truncatePrefix(res.Stderr, 300))
 	}
 	// Best-effort trigger, matching Python parity.
-	_ = rt.RunCmd(CmdSpec{Argv: []string{rt.UdevadmBin, "trigger"}})
+	_ = rt.RunCmd(CmdSpec{
+		Argv:    []string{rt.UdevadmBin, "trigger"},
+		Env:     append([]string(nil), PrivilegedCmdEnv...),
+		Timeout: UdevadmTimeoutSeconds * time.Second,
+	})
 
 	fmt.Fprintf(rt.Stdout, "STP_ENSURE_UDEV_RULE_OK path=%s changed=%d\n", rt.UdevRulePath, changed)
 	return 0, nil

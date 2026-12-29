@@ -9,12 +9,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/DUElost/stability-test-platform/agent-go/internal/natsclient"
@@ -348,4 +351,378 @@ func TestPkgCacheWithRealObjstoreClientEnforcingRoleToolPrefix(t *testing.T) {
 	if len(pkgs) != 1 || pkgs[0].GetSha256() != pkgSHA {
 		t.Fatalf("ScanInstalled mismatch after real objstore sync: %+v", pkgs)
 	}
+}
+
+func TestU1AtomicSwapDirConcurrentReadersNoENOENT(t *testing.T) {
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "1.0.0")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "run.py"), []byte("gen-0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, VerifyMarkerFile), []byte(strings.Repeat("a", 64)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var enoentCount atomic.Int64
+	var otherErrCount atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				b, err := os.ReadFile(filepath.Join(dest, "run.py"))
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						enoentCount.Add(1)
+					} else {
+						otherErrCount.Add(1)
+					}
+					continue
+				}
+				if len(b) == 0 {
+					otherErrCount.Add(1)
+				}
+				if _, err := os.ReadFile(filepath.Join(dest, VerifyMarkerFile)); err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						enoentCount.Add(1)
+					} else {
+						otherErrCount.Add(1)
+					}
+				}
+			}
+		}()
+	}
+
+	var swapErrs []error
+	for gen := 1; gen <= 80; gen++ {
+		tmpDir := filepath.Join(parent, fmt.Sprintf(".1.0.0.tmp-gen%d", gen))
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			swapErrs = append(swapErrs, err)
+			break
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "run.py"), []byte(fmt.Sprintf("gen-%d", gen)), 0o644); err != nil {
+			swapErrs = append(swapErrs, err)
+			break
+		}
+		sha := strings.Repeat(fmt.Sprintf("%x", gen%16), 64)
+		if err := os.WriteFile(filepath.Join(tmpDir, VerifyMarkerFile), []byte(sha+"\n"), 0o644); err != nil {
+			swapErrs = append(swapErrs, err)
+			break
+		}
+		if err := atomicSwapDir(parent, tmpDir, dest, "1.0.0"); err != nil {
+			swapErrs = append(swapErrs, err)
+			break
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	if len(swapErrs) > 0 {
+		t.Fatalf("atomicSwapDir errors: %v", swapErrs)
+	}
+	if n := enoentCount.Load(); n != 0 {
+		t.Fatalf("concurrent readers observed ENOENT %d times during package swap (window not atomic)", n)
+	}
+	if n := otherErrCount.Load(); n != 0 {
+		t.Fatalf("concurrent readers observed %d non-ENOENT errors during package swap", n)
+	}
+	// Parent dir must not retain .bak-* or .tmp-* entries.
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			t.Fatalf("hidden staging/backup dir residue left: %s", e.Name())
+		}
+	}
+}
+
+func TestU1EnsurePackageUpgradeKeepsVerifiedMarker(t *testing.T) {
+	tar1, sha1 := buildTarGzBytes(t, []tarSpec{
+		{name: "run.py", typeflag: tar.TypeReg, body: "print('v1')", mode: 0o755},
+	})
+	tar2, sha2 := buildTarGzBytes(t, []tarSpec{
+		{name: "run.py", typeflag: tar.TypeReg, body: "print('v2')", mode: 0o755},
+	})
+	key := "tools/packages/flash_firmware/9.9.9.tar.gz"
+	dl := &fakeDownloader{objects: map[string][]byte{key: tar1}}
+	root := t.TempDir()
+	cache, err := NewCache(root, dl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pkgDir, installed, err := cache.EnsurePackage(ctx, "flash_firmware", "9.9.9", sha1)
+	if err != nil || !installed {
+		t.Fatalf("initial EnsurePackage: installed=%v err=%v", installed, err)
+	}
+	if got, ok := readVerifyMarker(pkgDir); !ok || got != sha1 {
+		t.Fatalf("initial marker mismatch: %s ok=%v", got, ok)
+	}
+
+	// Force same-version content refresh (different sha) to exercise swap on existing destDir.
+	dl.objects[key] = tar2
+	pkgDir2, installed2, err := cache.EnsurePackage(ctx, "flash_firmware", "9.9.9", sha2)
+	if err != nil || !installed2 || pkgDir2 != pkgDir {
+		t.Fatalf("upgrade EnsurePackage: pkgDir=%s installed=%v err=%v", pkgDir2, installed2, err)
+	}
+	if got, ok := readVerifyMarker(pkgDir); !ok || got != sha2 {
+		t.Fatalf("upgraded marker mismatch: %s ok=%v", got, ok)
+	}
+	body, err := os.ReadFile(filepath.Join(pkgDir, "run.py"))
+	if err != nil || string(body) != "print('v2')" {
+		t.Fatalf("upgraded run.py mismatch: %q err=%v", body, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "flash_firmware"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "9.9.9" {
+		t.Fatalf("unexpected entries in package parent after upgrade: %v", entries)
+	}
+	pkgs := ScanInstalled(root)
+	if len(pkgs) != 1 || pkgs[0].GetSha256() != sha2 {
+		t.Fatalf("ScanInstalled did not see upgraded marker: %+v", pkgs)
+	}
+}
+
+func TestU1AtomicSwapDirMainPathExchangeAndCleanup(t *testing.T) {
+	// Verify the host filesystem supports RENAME_EXCHANGE directly.
+	probeA := filepath.Join(t.TempDir(), "a")
+	probeB := filepath.Join(t.TempDir(), "b")
+	if err := os.MkdirAll(probeA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(probeB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := exchangeDirsAtomic(probeA, probeB); err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
+			t.Skipf("filesystem does not support RENAME_EXCHANGE (%v); fallback covered by fallback tests", err)
+		}
+		t.Fatalf("probe exchangeDirsAtomic failed unexpectedly: %v", err)
+	}
+
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "3.0.0")
+	tmpDir := filepath.Join(parent, ".3.0.0.tmp-new")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "old-only-canary.txt"), []byte("OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, VerifyMarkerFile), []byte(strings.Repeat("1", 64)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newSHA := strings.Repeat("2", 64)
+	if err := os.WriteFile(filepath.Join(tmpDir, "run.py"), []byte("new-version"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeVerifyMarker(tmpDir, newSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	usedExchange := false
+	exchangeSpy := func(a, b string) error {
+		usedExchange = true
+		return exchangeDirsAtomic(a, b)
+	}
+	if err := atomicSwapDirWith(parent, tmpDir, dest, "3.0.0", exchangeSpy); err != nil {
+		t.Fatalf("atomicSwapDirWith exchange failed: %v", err)
+	}
+	if !usedExchange {
+		t.Fatal("expected exchangeFn (RENAME_EXCHANGE) to be used on main path")
+	}
+	if _, err := os.Lstat(tmpDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tmpDir was not removed after RENAME_EXCHANGE (old dest content leaked at %s; err=%v)", tmpDir, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "old-only-canary.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("old dest content still present in dest after exchange")
+	}
+	if got, ok := readVerifyMarker(dest); !ok || got != newSHA {
+		t.Fatalf("marker after exchange = %s ok=%v, want %s", got, ok, newSHA)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "3.0.0" {
+		t.Fatalf("parent dir has unexpected residue: entries=%v err=%v", entries, err)
+	}
+
+	// Also verify public internal entry point atomicSwapDir uses exchange cleanly.
+	tmpDir2 := filepath.Join(parent, ".3.0.0.tmp-new2")
+	if err := os.MkdirAll(tmpDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir2, "run.py"), []byte("v3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicSwapDir(parent, tmpDir2, dest, "3.0.0"); err != nil {
+		t.Fatalf("atomicSwapDir failed: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "run.py")); string(b) != "v3" {
+		t.Fatalf("atomicSwapDir dest content = %q, want v3", b)
+	}
+}
+
+func TestU1AtomicSwapDirFallbackAndFirstInstallPaths(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ENOSYS, syscall.EINVAL} {
+		t.Run(fmt.Sprintf("errno-%d", int(errno)), func(t *testing.T) {
+			parent := t.TempDir()
+			dest := filepath.Join(parent, "1.2.3")
+			tmpDir := filepath.Join(parent, ".1.2.3.tmp-x")
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "run.py"), []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			newSHA := strings.Repeat("c", 64)
+			if err := os.WriteFile(filepath.Join(tmpDir, "run.py"), []byte("new"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeVerifyMarker(tmpDir, newSHA); err != nil {
+				t.Fatal(err)
+			}
+
+			called := false
+			err := atomicSwapDirWith(parent, tmpDir, dest, "1.2.3", func(a, b string) error {
+				called = true
+				return errno
+			})
+			if err != nil {
+				t.Fatalf("fallback for %v failed: %v", errno, err)
+			}
+			if !called {
+				t.Fatal("exchangeFn was not tried before fallback")
+			}
+			if got, ok := readVerifyMarker(dest); !ok || got != newSHA {
+				t.Fatalf("fallback marker mismatch: %s ok=%v", got, ok)
+			}
+			if b, _ := os.ReadFile(filepath.Join(dest, "run.py")); string(b) != "new" {
+				t.Fatalf("fallback run.py = %q, want new", b)
+			}
+			if _, err := os.Lstat(tmpDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("tmpDir not consumed in fallback (err=%v)", err)
+			}
+			entries, _ := os.ReadDir(parent)
+			if len(entries) != 1 || entries[0].Name() != "1.2.3" {
+				t.Fatalf("fallback left backup residue: %v", entries)
+			}
+		})
+	}
+
+	t.Run("non-ENOSYS/EINVAL exchange error must not fall back", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "1.0.1")
+		tmpDir := filepath.Join(parent, ".1.0.1.tmp-x")
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dest, "run.py"), []byte("keep-old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := atomicSwapDirWith(parent, tmpDir, dest, "1.0.1", func(a, b string) error { return syscall.EACCES })
+		if !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("expected EACCES propagated, got %v", err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dest, "run.py")); string(b) != "keep-old" {
+			t.Fatalf("dest modified after non-fallback exchange error: %q", b)
+		}
+	})
+
+	t.Run("first install when dest absent renames directly without exchange", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "0.1.0")
+		tmpDir := filepath.Join(parent, ".0.1.0.tmp-x")
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sha := strings.Repeat("d", 64)
+		if err := writeVerifyMarker(tmpDir, sha); err != nil {
+			t.Fatal(err)
+		}
+		err := atomicSwapDirWith(parent, tmpDir, dest, "0.1.0", func(a, b string) error {
+			t.Errorf("exchangeFn must not be called when destDir does not exist")
+			return errors.New("unexpected exchange")
+		})
+		if err != nil {
+			t.Fatalf("first install failed: %v", err)
+		}
+		if got, ok := readVerifyMarker(dest); !ok || got != sha {
+			t.Fatalf("first install marker mismatch: %s ok=%v", got, ok)
+		}
+		// Also via public entry point on a fresh dir.
+		dest2 := filepath.Join(parent, "0.2.0")
+		tmp2 := filepath.Join(parent, ".0.2.0.tmp-y")
+		if err := os.MkdirAll(tmp2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicSwapDir(parent, tmp2, dest2, "0.2.0"); err != nil {
+			t.Fatalf("atomicSwapDir first install failed: %v", err)
+		}
+	})
+
+	t.Run("fallback restores previous dest on rename failure", func(t *testing.T) {
+		parent := t.TempDir()
+		shmTmp, err := os.MkdirTemp("/dev/shm", "pkgcache-xdev-*")
+		if err != nil {
+			t.Skipf("/dev/shm unavailable for cross-device test: %v", err)
+		}
+		defer os.RemoveAll(shmTmp)
+		var stParent, stShm syscall.Stat_t
+		if err := syscall.Stat(parent, &stParent); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Stat(shmTmp, &stShm); err != nil {
+			t.Fatal(err)
+		}
+		if stParent.Dev == stShm.Dev {
+			t.Skip("/dev/shm is on same filesystem as parent; cannot trigger EXDEV")
+		}
+		tmpDir := filepath.Join(shmTmp, "newpkg")
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "run.py"), []byte("cross-dev-new"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(parent, "5.0.0")
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dest, "run.py"), []byte("original-dest"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err = atomicSwapDirWith(parent, tmpDir, dest, "5.0.0", func(a, b string) error { return syscall.ENOSYS })
+		if err == nil {
+			t.Fatal("expected cross-device rename failure, got nil")
+		}
+		if b, _ := os.ReadFile(filepath.Join(dest, "run.py")); string(b) != "original-dest" {
+			t.Fatalf("previous dest was not restored after failed promote: %q", b)
+		}
+		entries, _ := os.ReadDir(parent)
+		if len(entries) != 1 || entries[0].Name() != "5.0.0" {
+			t.Fatalf("backup dir residue left after restore: %v", entries)
+		}
+	})
 }

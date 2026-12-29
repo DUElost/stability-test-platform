@@ -32,6 +32,7 @@ const (
 	DefaultSudoersDir    = "/etc/sudoers.d"
 	DefaultRsyncBin      = "/usr/bin/rsync"
 	DefaultSystemctlBin  = "/usr/bin/systemctl"
+	DefaultVisudoBin     = "/usr/sbin/visudo"
 	DefaultUdevadmBin    = "/usr/bin/udevadm"
 	DefaultJournalctlBin = "/usr/bin/journalctl"
 	DefaultUhuhctlBin    = "/usr/sbin/uhubctl"
@@ -81,6 +82,11 @@ const (
 	USBNetRevokedGCAgeSeconds     = 3600
 	USBNetTeardownCooldownSeconds = 30
 	USBNetCmdTimeoutSeconds       = 30
+
+	VisudoTimeoutSeconds    = 30
+	ApplyCodeTimeoutSeconds = 300
+	RestartTimeoutSeconds   = 60
+	UdevadmTimeoutSeconds   = 30
 
 	UdevRuleLine       = `KERNEL=="ttyACM*", ATTRS{idVendor}=="0e8d", GROUP="dialout", MODE="0660"` + "\n"
 	UdevRuleLineLegacy = `KERNEL=="ttyACM*", ATTRS{idVendor}=="0e8d", MODE="0666"` + "\n"
@@ -163,9 +169,12 @@ var (
 	KernelLogEnv = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
 	USBPowerEnv  = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
 	USBNetCmdEnv = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	// PrivilegedCmdEnv is the minimal environment for root helper binaries
+	// (visudo, rsync, systemctl, udevadm): no inherited caller environment.
+	PrivilegedCmdEnv = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 
 	// Anchored strict validation patterns matching Python's \Z anchors.
-	reName          = regexp.MustCompile(`^[A-Za-z0-9_.-]+\z`)
+	reName          = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*\z`)
 	reVersion       = regexp.MustCompile(`^[0-9a-fA-F]{7,40}\z`)
 	reSHA256        = regexp.MustCompile(`^[0-9a-f]{64}\z`)
 	reUSBPort       = regexp.MustCompile(`^[0-9]+-[0-9]+(?:\.[0-9]+)*\z`)
@@ -184,6 +193,17 @@ var (
 	reStrictInt     = regexp.MustCompile(`^-?[0-9]+\z`)
 	reDigitsOnly    = regexp.MustCompile(`^[0-9]+\z`)
 )
+
+// isValidName enforces reName plus rejection of "..", leading "-" or ".",
+// and the sudoers reserved word "ALL". Legitimate user/group/service/env
+// override names (e.g. android, stp-agent.service, STP_FOO_BAR) still pass.
+func isValidName(s string) bool {
+	return reName.MatchString(s) &&
+		!strings.Contains(s, "..") &&
+		!strings.HasPrefix(s, "-") &&
+		!strings.HasPrefix(s, ".") &&
+		s != "ALL"
+}
 
 // PrivError represents an ADR-0037 security or validation rejection (exit 2 +
 // STP_AGENT_PRIV_ERROR on stderr).
@@ -337,7 +357,7 @@ func DefaultRuntime() *Runtime {
 		RsyncBin:          DefaultRsyncBin,
 		SystemctlBin:      DefaultSystemctlBin,
 		UdevadmBin:        DefaultUdevadmBin,
-		VisudoBin:         "",
+		VisudoBin:         DefaultVisudoBin,
 		JournalctlBin:     DefaultJournalctlBin,
 		UhuhctlBin:        DefaultUhuhctlBin,
 		IPBin:             DefaultIPBin,

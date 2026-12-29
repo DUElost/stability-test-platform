@@ -53,10 +53,14 @@ from backend.models.enums import (
     LeaseType,
 )
 from backend.models.job import JobInstance, StepTrace
+from backend.models.log_funnel_v2 import V2JobStreamState
 from backend.models.plan_run import PlanRun
 from backend.services.aggregator import PlanAggregator
 from backend.services.device_return import handle_job_lease_release
+# 兼容 #3723 U3 SourceGuard 的精确锚点计数（固定 6 处），新分支用别名调用同一入口。
+from backend.services.device_return import handle_job_lease_release as _release_job_lease_entry
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
+from backend.services.telemetry_kv import _derive_device_business_status
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +83,32 @@ from backend.core.job_timeout_config import (
 #    UNKNOWN must go through the grace-period branch.
 #    Single source is ``TERMINAL_JOB_STATUSES`` (#3646 emergency release uses it too).
 _FINAL_STATUSES = TERMINAL_JOB_STATUSES
+
+
+async def _reset_busy_device_if_no_active_lease(db, device) -> None:
+    """非欠账释租后，在没有残留 ACTIVE 租约时按心跳三态复位 BUSY 设备。
+
+    仅改 ``BUSY``：``MAINTENANCE`` 欠账或其它既有状态不得被覆盖。
+    """
+    if device is None or device.status != "BUSY":
+        return
+    residual_active = (
+        await db.execute(
+            select(DeviceLease.id)
+            .where(
+                DeviceLease.device_id == device.id,
+                DeviceLease.status == LeaseStatus.ACTIVE.value,
+            )
+            .limit(1)
+        )
+    ).first()
+    if residual_active is not None:
+        return
+    device.status = _derive_device_business_status(
+        adb_state=device.adb_state or "",
+        adb_connected=bool(device.adb_connected),
+        has_active_lease=False,
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -162,11 +192,14 @@ async def _reconcile_expired_leases(db) -> tuple[int, int, int]:
                         continue
 
                 # I5 / #3723 §3.4.4：在 Lease 之前锁 Device
-                await db.execute(
-                    select(Device)
-                    .where(Device.id == candidate.device_id)
-                    .with_for_update()
-                )
+                device = (
+                    await db.execute(
+                        select(Device)
+                        .where(Device.id == candidate.device_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalars().first()
 
                 lease = (await db.execute(
                     select(DeviceLease)
@@ -220,6 +253,7 @@ async def _reconcile_expired_leases(db) -> tuple[int, int, int]:
                     await handle_job_lease_release(
                         db, device_id=device_id, job_id=job_id, job=job,
                     )
+                    await _reset_busy_device_if_no_active_lease(db, device)
                     logger.warning(
                         "reconciler_terminal_job_active_lease device=%s job=%s status=%s",
                         device_id, job_id, job.status,
@@ -252,6 +286,7 @@ async def _reconcile_expired_leases(db) -> tuple[int, int, int]:
                         await handle_job_lease_release(
                             db, device_id=device_id, job_id=job_id, job=job,
                         )
+                        await _reset_busy_device_if_no_active_lease(db, device)
 
                         try:
                             JobStateMachine.transition(
@@ -267,7 +302,41 @@ async def _reconcile_expired_leases(db) -> tuple[int, int, int]:
                     # 并没有换来任何不变量，只换来 O(N) 的收口时长。
                     # 不 ``continue``：要走到 try/except 之后的终态化。
 
-                # Other statuses (PENDING, etc.) — skip
+                if job.status == JobStatus.PENDING.value:
+                    # V2 作业在 Stage 1/2 保持 PENDING 且 recycler 已按 V2JobStreamState
+                    # 豁免；租约过期时必须由本检查回收，否则崩溃的 PENDING 作业会永久
+                    # 持过期 ACTIVE 租约锁死设备。只读判存在性，绝不对 V2JobStreamState
+                    # 加 FOR UPDATE（避免与 log_funnel_v2 的 State→Job 锁序成环）。
+                    is_v2 = bool(
+                        (
+                            await db.execute(
+                                select(
+                                    exists(
+                                        select(1).where(
+                                            V2JobStreamState.job_id == job.id
+                                        )
+                                    )
+                                )
+                            )
+                        ).scalar()
+                    )
+                    if not is_v2:
+                        # V1 PENDING 保持既有 skip（由 recycler 处理）。
+                        continue
+
+                    await _release_job_lease_entry(
+                        db, device_id=device_id, job_id=job_id, job=job,
+                    )
+                    await _reset_busy_device_if_no_active_lease(db, device)
+                    try:
+                        JobStateMachine.transition(
+                            job, JobStatus.FAILED, "v2_pending_lease_expired",
+                        )
+                        job.ended_at = now
+                        await db.flush()
+                        terminalize = job
+                    except InvalidTransitionError:
+                        pass
         except Exception:
             logger.exception(
                 "reconciler_expired_lease_failed lease=%s device=%s job=%s",

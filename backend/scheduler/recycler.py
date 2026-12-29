@@ -42,6 +42,7 @@ from backend.core.metrics import (
 from backend.models.enums import HostStatus, JobStatus, TERMINAL_JOB_STATUSES
 from backend.models.host import Host
 from backend.models.job import JobInstance, StepTrace
+from backend.models.log_funnel_v2 import V2JobStreamState
 from backend.models.plan_run import PlanRun
 from backend.services.device_return import handle_job_lease_release_sync
 from backend.services.network_supply import release_unclaimed_network_sessions_sync
@@ -300,10 +301,18 @@ def _completed_init_steps_by_job(db, job_ids: list[int]) -> dict[int, tuple[int,
     }
 
 
+def _not_v2_job_clause():
+    """排除拥有 V2JobStreamState 行的 V2 作业（V1 作业无该行，行为零变化）。"""
+    return ~exists(select(1).where(V2JobStreamState.job_id == JobInstance.id))
+
+
 def _collect_patrol_stall_candidates_py(db, now: datetime) -> list[tuple[JobInstance, int, float]]:
     candidates = (
         db.query(JobInstance)
-        .filter(JobInstance.status == JobStatus.RUNNING.value)
+        .filter(
+            JobInstance.status == JobStatus.RUNNING.value,
+            _not_v2_job_clause(),
+        )
         .all()
     )
     init_completion = _completed_init_steps_by_job(db, [job.id for job in candidates])
@@ -427,6 +436,7 @@ def _build_patrol_stall_candidates_stmt(now: datetime):
                 JobInstance.execution_state.is_(None),        # not reported yet
                 JobInstance.execution_state == "PATROL_SLEEP",
             ),
+            _not_v2_job_clause(),
         )
         .order_by(overdue_expr.desc(), JobInstance.id.asc())
         .limit(_sched().patrol_stall_batch_limit)
@@ -769,6 +779,7 @@ def _mark_patrol_stall(
             ),
             heartbeat_guard,
             retry_guard,
+            _not_v2_job_clause(),
         )
         .values(
             status=JobStatus.UNKNOWN.value,
@@ -1323,6 +1334,7 @@ def recycle_once() -> None:
                         JobInstance.host_id.is_(None),
                         ~host_has_running_job,
                     ),
+                    _not_v2_job_clause(),
                 )
             )
             if pending_skip_ids:
@@ -1491,6 +1503,7 @@ def recycle_once() -> None:
                     JobInstance.status == JobStatus.RUNNING.value,
                     stale_clock_filter,
                     JobInstance.id > last_running_id,
+                    _not_v2_job_clause(),
                 )
                 .order_by(JobInstance.id)
                 .limit(_sched().recycler_batch_size)
@@ -1516,7 +1529,10 @@ def recycle_once() -> None:
                 # §3.3.2 A：行锁复读后以最新已提交 context 复核，避免陈旧候选写入 UNKNOWN
                 locked = (
                     db.query(JobInstance)
-                    .filter(JobInstance.id == job.id)
+                    .filter(
+                        JobInstance.id == job.id,
+                        _not_v2_job_clause(),
+                    )
                     .with_for_update()
                     .execution_options(populate_existing=True)
                     .one_or_none()

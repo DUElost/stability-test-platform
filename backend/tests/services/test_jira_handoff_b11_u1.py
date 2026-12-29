@@ -65,6 +65,8 @@ from backend.services.jira_handoff_identity import (
     classify_issue_baseline,
     is_placeholder_org_row,
     neutralize_spreadsheet_cell_text,
+    normalize_exp_time_display,
+    parse_exp_time_utc,
     safe_xls_cell,
 )
 
@@ -1360,3 +1362,199 @@ def test_b11_u1_13_controlled_root_ancestor_symlink_and_archive_root_guards(tmp_
         resolve_handoff_download_file(hid, "preview_xls", storage_root=str(storage))
     assert exc_nonreg.value.status_code == 400
     assert exc_nonreg.value.code == "handoff_not_regular_file"
+
+
+# ── #4708：ExpTime Java Date 解析、current/baseline 归属与交付展示归一化 ────────
+
+
+@pytest.mark.parametrize(
+    "raw,expected_utc",
+    [
+        # Java Date + CST（国内设备上海时区 +08:00）
+        ("Sat Dec 19 21:19:43 CST 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        ("Thu Dec 24 17:07:22 CST 2026", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        # 单位数日期
+        ("Thu Dec 3 09:05:01 CST 2026", datetime(2026, 12, 3, 1, 5, 1, tzinfo=timezone.utc)),
+        # GMT / UTC / JST
+        ("Sat Dec 19 21:19:43 GMT 2026", datetime(2026, 12, 19, 21, 19, 43, tzinfo=timezone.utc)),
+        ("Sat Dec 19 21:19:43 UTC 2026", datetime(2026, 12, 19, 21, 19, 43, tzinfo=timezone.utc)),
+        ("Sat Dec 19 22:19:43 JST 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        # 显式数字偏移（+0800 / +08:00）
+        ("Sat Dec 19 21:19:43 +0800 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        ("Sat Dec 19 21:19:43 +08:00 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        # 无星期无时区 / 有星期无时区 Java Date → 默认按上海时区
+        ("Dec 19 21:19:43 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        ("Dec 19 21:19:43 CST 2026", datetime(2026, 12, 19, 13, 19, 43, tzinfo=timezone.utc)),
+        # 既有数字格式（无时区按上海）与 ISO 格式保持不变
+        ("2026-12-24 17:07:22", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        ("2026/12/24 17:07:22", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        ("2026_1224_170722", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        ("20261224_170722", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        ("2026-12-24T17:07:22+08:00", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+        ("2026-12-24T09:07:22Z", datetime(2026, 12, 24, 9, 7, 22, tzinfo=timezone.utc)),
+    ],
+)
+def test_4708_parse_exp_time_utc_supported_formats(raw, expected_utc):
+    assert parse_exp_time_utc(raw) == expected_utc
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Sat Feb 30 12:00:00 CST 2026",  # 不存在的日期
+        "Sat Dec 19 21:19:43 UNKNOWNTZ 2026",  # 未识别时区
+        "Sat Dec 19 21:19:43 PST 2026",  # 契约明确不支持的缩写不静默当上海/UTC
+        "Sat Dec 19 21:19:43 FOO 2026",
+        "Sat Dec 19 21:19:43 +9999 2026",
+        "not-a-date",
+        "",
+        None,
+    ],
+)
+def test_4708_parse_exp_time_utc_invalid_returns_none(raw):
+    assert parse_exp_time_utc(raw) is None
+
+
+def test_4708_normalize_exp_time_display_contract():
+    assert normalize_exp_time_display(None) == ""
+    assert normalize_exp_time_display("   ") == ""
+    assert normalize_exp_time_display("Sat Dec 19 21:19:43 CST 2026") == "2026-12-19 21:19:43"
+    assert normalize_exp_time_display("Thu Dec 24 09:07:22 UTC 2026") == "2026-12-24 17:07:22"
+    # 2010 占位值往返不变，不改变 classify_event_baseline 的 < 2020 坏钟判定
+    assert normalize_exp_time_display("2010-01-01 00:00:00") == "2010-01-01 00:00:00"
+    # 不可解析原文保留，不静默清空
+    assert normalize_exp_time_display("unparseable-raw") == "unparseable-raw"
+
+
+def test_4708_classify_event_baseline_java_date_no_false_fallback():
+    t0 = datetime(2026, 12, 22, 11, 18, 11, tzinfo=timezone(timedelta(hours=8)))
+    det = datetime(2026, 12, 22, 11, 19, 7, tzinfo=timezone(timedelta(hours=8)))
+    # #4708 真实样本：ExpTime 早于开跑下界、detected_at 晚于开跑 → baseline 且非坏钟回退
+    assert classify_event_baseline("Sat Dec 19 21:19:44 CST 2026", det, t0) == ("baseline", False)
+    # 当日发生样本 → current 且非坏钟回退
+    assert classify_event_baseline("Thu Dec 24 17:07:22 CST 2026", det, t0) == ("current", False)
+    # 2010 坏钟 Java Date 与不可解析串仍走 clock_fallback=True 按 detected_at 判归属
+    assert classify_event_baseline("Fri Jan 1 00:00:00 CST 2010", det, t0) == ("current", True)
+    assert classify_event_baseline("Fri Jan 1 00:00:00 CST 2010", t0 - timedelta(hours=1), t0) == ("baseline", True)
+    assert classify_event_baseline("not-a-date", det, t0) == ("current", True)
+
+
+def test_4708_handoff_outputs_normalize_exp_time_and_baseline_end_to_end(tmp_path):
+    storage = tmp_path / "center"
+    # first_run_started_at = 2026-12-22 11:18:11+08:00
+    t0 = datetime(2026, 12, 22, 3, 18, 11, tzinfo=timezone.utc)
+    db = _setup_base_db(
+        run_id=101, hosts=("host-a",), started_at=t0,
+        build="MLD-NX3-16-261219V184", product="MLD-NX3",
+    )
+    d_anr, d_swt = uuid4(), uuid4()
+    db.dles.extend([
+        SimpleNamespace(
+            id=d_anr, serial="SN001", platform="mtk", plan_run_id=101, host_id="host-a",
+            occurrence_key="occ-anr-1224",
+            detected_at=datetime(2026, 12, 24, 9, 7, 38, tzinfo=timezone.utc),
+            local_path="/hdd/SN001/aee_exp/2026_1224_170721_542_db.00.ANR",
+            remote_path=None,
+        ),
+        SimpleNamespace(
+            id=d_swt, serial="SN001", platform="mtk", plan_run_id=101, host_id="host-a",
+            occurrence_key="occ-swt-1219",
+            # detected_at 故意晚于 first_run_started_at：旧逻辑误回退会把它判成 current
+            detected_at=datetime(2026, 12, 22, 3, 19, 7, tzinfo=timezone.utc),
+            local_path="/hdd/SN001/aee_exp/2026_1219_211944_906_db.fatal.00.SWT",
+            remote_path=None,
+        ),
+    ])
+    org = storage / "dedup" / "101" / "mtk" / "host-a_Result_org.xls"
+    rows = [
+        # 故意把本次数字格式 ANR 放前面、历史 Java Date SWT 放后面，验证归一化后排序按 ExpTime
+        {
+            "Path": "/s/SN001/aee_exp/2026_1224_170721_542_db.00.ANR/d.DEC/__exp_main.txt",
+            "DeviceId": "SN001",
+            "ExpTime": "2026-12-24 17:07:22",
+            "ExpClass": "ANR",
+            "ExpType": "system_app_anr",
+            "Package": "com.demo.app",
+            "CurProcess": "com.demo.app",
+            "CausedBy": "AnrCurrentDemo",
+        },
+        {
+            "Path": "/s/SN001/aee_exp/2026_1219_211944_906_db.fatal.00.SWT/d.DEC/__exp_main.txt",
+            "DeviceId": "SN001",
+            "ExpTime": "Sat Dec 19 21:19:44 CST 2026",
+            "ExpClass": "SWT",
+            "ExpType": "system_server_watchdog",
+            "Package": "system_server",
+            "CurProcess": "system_server",
+            "CausedBy": "SwtHistoryDemo",
+        },
+    ]
+    _write_org_xls(org, rows)
+    _write_mapping_json(org, [
+        {"sheet": "aeeexp", "row": 2, "path": rows[0]["Path"], "mapped": True, "dle_id": str(d_anr), "occurrence_key": "occ-anr-1224"},
+        {"sheet": "aeeexp", "row": 3, "path": rows[1]["Path"], "mapped": True, "dle_id": str(d_swt), "occurrence_key": "occ-swt-1219"},
+    ])
+    db.artifacts.append(
+        SimpleNamespace(
+            id=1, plan_run_id=101, host_id="host-a", storage_uri=str(org),
+            artifact_type="scan_result_xls",
+            created_at=datetime(2026, 12, 28, 2, 20, tzinfo=timezone.utc),
+        )
+    )
+
+    manifest = create_handoff_bundle(
+        db, plan_run_ids=[101], platform="mtk",
+        storage_root=str(storage), scan_tool=_create_stub_dedup_org_tool(tmp_path),
+    )
+
+    # 1) manifest.builds[].events[].exp_time 全部归一化，且按 ExpTime 稳定升序（12-19 在 12-24 之前）
+    b = manifest["builds"][0]
+    events = b["events"]
+    assert len(events) == 2
+    assert [ev["exp_time"] for ev in events] == ["2026-12-19 21:19:44", "2026-12-24 17:07:22"]
+    ev_by_class = {ev["exp_class"]: ev for ev in events}
+    assert ev_by_class["SWT"]["baseline_class"] == "baseline"
+    assert ev_by_class["SWT"]["clock_fallback"] is False
+    assert ev_by_class["ANR"]["baseline_class"] == "current"
+    assert ev_by_class["ANR"]["clock_fallback"] is False
+
+    # 2) manifest.builds[].issues[].form_fields.ExpTime（覆盖 builder 对 final_xls 的兜底归一化）
+    assert b["baseline_distribution"] == {"current_only": 1, "mixed": 0, "baseline_only": 1}
+    issues_by_class = {i["form_fields"]["ExpClass"]: i for i in b["issues"]}
+    swt_issue = issues_by_class["SWT"]
+    anr_issue = issues_by_class["ANR"]
+    assert swt_issue["form_fields"]["ExpTime"] == "2026-12-19 21:19:44"
+    assert swt_issue["baseline_class"] == "baseline_only"
+    assert swt_issue["clock_fallback_count"] == 0
+    assert anr_issue["form_fields"]["ExpTime"] == "2026-12-24 17:07:22"
+    assert anr_issue["baseline_class"] == "current_only"
+    assert anr_issue["clock_fallback_count"] == 0
+
+    # 3) preview_xls（ExpTime 列）
+    preview_path, _, _ = resolve_handoff_download_file(
+        manifest["handoff_id"], "preview_xls", storage_root=str(storage),
+    )
+    psh = xlrd.open_workbook(str(preview_path)).sheet_by_name("aeeexp")
+    phdr = [str(v) for v in psh.row_values(0)]
+    exp_col = phdr.index("ExpTime")
+    cls_col = phdr.index("ExpClass")
+    prow_by_cls = {str(psh.cell_value(r, cls_col)): psh.cell_value(r, exp_col) for r in range(1, psh.nrows)}
+    assert prow_by_cls == {"SWT": "2026-12-19 21:19:44", "ANR": "2026-12-24 17:07:22"}
+
+    # 4) review_workbook.xls Sheet 4（全部唯一事件：ExpTime 列 + 坏钟回退列）
+    review_path, _, _ = resolve_handoff_download_file(
+        manifest["handoff_id"], "review_workbook", storage_root=str(storage),
+    )
+    rwb = xlrd.open_workbook(str(review_path))
+    assert rwb.sheet_names()[3] == "全部唯一事件"
+    ssh = rwb.sheet_by_index(3)
+    shdr = [str(v) for v in ssh.row_values(0)]
+    s_exp_col = shdr.index("ExpTime")
+    s_fb_col = shdr.index("坏钟回退")
+    s_cls_col = shdr.index("ExpClass")
+    srows = {str(ssh.cell_value(r, s_cls_col)): r for r in range(1, ssh.nrows)}
+    assert set(srows) == {"SWT", "ANR"}
+    assert ssh.cell_value(srows["SWT"], s_exp_col) == "2026-12-19 21:19:44"
+    assert ssh.cell_value(srows["SWT"], s_fb_col) == "否"
+    assert ssh.cell_value(srows["ANR"], s_exp_col) == "2026-12-24 17:07:22"
+    assert ssh.cell_value(srows["ANR"], s_fb_col) == "否"

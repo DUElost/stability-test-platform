@@ -1,7 +1,6 @@
 package logfunnel
 
 import (
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -242,7 +241,7 @@ func ParseMTKEventDir(eventDir string) MTKEventMetadata {
 }
 
 func parseZZInternal(zzPath string) (MTKEventMetadata, bool) {
-	raw, err := os.ReadFile(zzPath)
+	raw, err := readFileBounded(zzPath, maxMTKZZInternalBytes)
 	if err != nil {
 		return MTKEventMetadata{}, false
 	}
@@ -305,7 +304,7 @@ func parseZZInternal(zzPath string) (MTKEventMetadata, bool) {
 }
 
 func parseExpMainTxt(expMainPath string) MTKEventMetadata {
-	raw, err := os.ReadFile(expMainPath)
+	raw, err := readFileBounded(expMainPath, maxMTKExpMainBytes)
 	if err != nil {
 		return MTKEventMetadata{}
 	}

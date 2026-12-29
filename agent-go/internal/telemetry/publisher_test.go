@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -304,5 +305,191 @@ func TestPublisherHotplugCapabilitiesEdgeEventAndProbeResilience(t *testing.T) {
 	stopRun()
 	if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("Publisher.Run exit err = %v", err)
+	}
+}
+
+type u4FakeStore struct {
+	putDeviceFn func(ctx context.Context, d *agentv2.DeviceTelemetryDelta) (uint64, error)
+	edgeCount   atomic.Int32
+}
+
+func (s *u4FakeStore) PutHostPresence(_ context.Context, _ *agentv2.HostTelemetrySnapshot) (uint64, error) {
+	return 1, nil
+}
+
+func (s *u4FakeStore) PutDevicePresence(ctx context.Context, d *agentv2.DeviceTelemetryDelta) (uint64, error) {
+	if s.putDeviceFn != nil {
+		return s.putDeviceFn(ctx, d)
+	}
+	return 1, nil
+}
+
+func (s *u4FakeStore) PutHostCapabilities(_ context.Context, _ *agentv2.HostCapabilitiesSnapshot) (uint64, error) {
+	return 1, nil
+}
+
+func (s *u4FakeStore) PublishCore(_ string, _ []byte) error {
+	s.edgeCount.Add(1)
+	return nil
+}
+
+func TestPublisherDevicePresenceBoundedConcurrency(t *testing.T) {
+	const deviceCount = 100
+	const perCallDelay = 20 * time.Millisecond
+
+	var inFlight, maxInFlight, completed atomic.Int32
+	store := &u4FakeStore{}
+	store.putDeviceFn = func(ctx context.Context, _ *agentv2.DeviceTelemetryDelta) (uint64, error) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		timer := time.NewTimer(perCallDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		completed.Add(1)
+		return 1, nil
+	}
+
+	pub, err := NewPublisher(
+		PublisherConfig{HostID: "host-u4"},
+		store,
+		&fakeTracker{ch: make(chan adb.TrackEvent)},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+
+	devices := make([]adb.DeviceInfo, 0, deviceCount)
+	for i := 0; i < deviceCount; i++ {
+		devices = append(devices, adb.DeviceInfo{Serial: "DEV" + strconv.Itoa(i), State: adb.StateDevice})
+	}
+
+	start := time.Now()
+	pub.publishPresence(context.Background(), devices, true)
+	elapsed := time.Since(start)
+
+	if completed.Load() != deviceCount {
+		t.Fatalf("PutDevicePresence completed %d, want %d", completed.Load(), deviceCount)
+	}
+	serialFloor := time.Duration(deviceCount) * perCallDelay
+	if elapsed >= serialFloor/2 {
+		t.Fatalf("publishPresence took %v, want significantly below serial %v", elapsed, serialFloor)
+	}
+	if maxInFlight.Load() <= 1 {
+		t.Fatalf("maxInFlight = %d, want concurrent execution (>1)", maxInFlight.Load())
+	}
+	if maxInFlight.Load() > DefaultMaxProbeConcurrency {
+		t.Fatalf("maxInFlight = %d exceeds bound %d", maxInFlight.Load(), DefaultMaxProbeConcurrency)
+	}
+	if store.edgeCount.Load() != 1 {
+		t.Fatalf("PublishCore edge count = %d, want 1", store.edgeCount.Load())
+	}
+}
+
+func TestPublisherDevicePresenceOnErrorSerialized(t *testing.T) {
+	const deviceCount = 64
+	var onErrCount int
+	var onErrStages []string
+
+	store := &u4FakeStore{}
+	store.putDeviceFn = func(_ context.Context, _ *agentv2.DeviceTelemetryDelta) (uint64, error) {
+		return 0, errors.New("simulated kv put failure")
+	}
+
+	pub, err := NewPublisher(
+		PublisherConfig{
+			HostID:              "host-u4-err",
+			MaxProbeConcurrency: 16,
+			OnError: func(stage string, _ error) {
+				// Intentionally plain non-atomic state with an overlap window:
+				// Publisher.reportError must serialize OnError invocations.
+				time.Sleep(1 * time.Millisecond)
+				onErrCount++
+				onErrStages = append(onErrStages, stage)
+			},
+		},
+		store,
+		&fakeTracker{ch: make(chan adb.TrackEvent)},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+
+	devices := make([]adb.DeviceInfo, deviceCount)
+	for i := range devices {
+		devices[i] = adb.DeviceInfo{Serial: "E" + strconv.Itoa(i), State: adb.StateDevice}
+	}
+	pub.publishPresence(context.Background(), devices, false)
+	if onErrCount != deviceCount {
+		t.Fatalf("OnError calls = %d, want %d", onErrCount, deviceCount)
+	}
+	for _, st := range onErrStages {
+		if st != "put_device_presence" {
+			t.Fatalf("unexpected OnError stage %q", st)
+		}
+	}
+}
+
+func TestPublisherDevicePresenceRespectsContextCancel(t *testing.T) {
+	const deviceCount = 100
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var started atomic.Int32
+	store := &u4FakeStore{}
+	store.putDeviceFn = func(ctx context.Context, _ *agentv2.DeviceTelemetryDelta) (uint64, error) {
+		if started.Add(1) == 4 {
+			cancel()
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return 1, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+
+	pub, err := NewPublisher(
+		PublisherConfig{HostID: "host-u4-cancel", MaxProbeConcurrency: 8},
+		store,
+		&fakeTracker{ch: make(chan adb.TrackEvent)},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+	devices := make([]adb.DeviceInfo, deviceCount)
+	for i := range devices {
+		devices[i] = adb.DeviceInfo{Serial: "C" + strconv.Itoa(i), State: adb.StateDevice}
+	}
+
+	start := time.Now()
+	pub.publishPresence(ctx, devices, true)
+	elapsed := time.Since(start)
+
+	if started.Load() >= int32(deviceCount) {
+		t.Fatalf("started %d PutDevicePresence calls after ctx cancellation, want early stop", started.Load())
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("publishPresence on cancel took %v, want prompt return", elapsed)
+	}
+	if store.edgeCount.Load() != 0 {
+		t.Fatalf("PublishCore edge emitted after ctx cancellation: %d", store.edgeCount.Load())
 	}
 }
