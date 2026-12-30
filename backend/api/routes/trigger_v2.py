@@ -1,19 +1,19 @@
-"""V2-S5 U2 无前端触发 API 路由（#4683 v1.2 / #4686）。
+"""V2-S5 无前端触发 API 路由（#4683 v1.3 / #4686 / #4687）。
 
 挂载前缀：``/api/v2/triggers``
-- 仅暴露 3 个端点：``GET /catalog``、``GET /devices``、``POST /preview``
-  （``POST /dispatch`` 归 U3）；不新增 admin-only GET；
+- 暴露 4 个端点：``GET /catalog``、``GET /devices``、``POST /preview``、``POST /dispatch``；
+  不新增 admin-only GET；
 - 全部端点强制 ``Depends(get_async_db)`` 与 ``Depends(get_current_active_user_async)``，
-  返回 ``ApiResponse[具体模型]``；
+  返回 ``ApiResponse[具体模型]``；``/api/v2/*`` 写路由天然受 ``CSRFOriginMiddleware`` 保护；
 - 开关 ``STP_V2_*=0``：GET 返回 HTTP 200 + ``v2_enabled=false``（零 NATS 连接/查询），
-  POST /preview 返回 HTTP 503 ``V2_TRIGGER_DISABLED``。
+  POST /preview 与 POST /dispatch 返回 HTTP 503 ``V2_TRIGGER_DISABLED``。
 """
 
 from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.response import ApiResponse, ok
@@ -21,6 +21,8 @@ from backend.api.routes.auth import User, get_current_active_user_async
 from backend.api.schemas.trigger_v2 import (
     TriggerCatalogOut,
     TriggerDevicesOut,
+    TriggerDispatchIn,
+    TriggerDispatchOut,
     TriggerV2PreviewIn,
     TriggerV2PreviewOut,
 )
@@ -30,6 +32,7 @@ from backend.services.trigger_v2 import (
     build_trigger_catalog_async,
     build_trigger_devices_async,
     build_trigger_preview_async,
+    dispatch_trigger_v2_async,
 )
 
 router = APIRouter(prefix="/api/v2/triggers", tags=["triggers-v2"])
@@ -128,6 +131,26 @@ async def post_trigger_preview(
     """零副作用干跑预检：编译唯一规范 ``v2_steps``、硬门禁与不可变确认指纹。"""
     try:
         result = await build_trigger_preview_async(db, body)
+    except TriggerV2Error as exc:
+        _raise_http(exc)
+    return ok(result)
+
+
+@router.post(
+    "/dispatch",
+    response_model=ApiResponse[TriggerDispatchOut],
+)
+async def post_trigger_dispatch(
+    body: TriggerDispatchIn,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+    user: User = Depends(get_current_active_user_async),
+) -> ApiResponse[TriggerDispatchOut]:
+    """原子入队派发 V2 触发：锁内复算确认指纹、按用户作用域幂等、审计留痕。"""
+    try:
+        result = await dispatch_trigger_v2_async(
+            db, body, user=user, request=request
+        )
     except TriggerV2Error as exc:
         _raise_http(exc)
     return ok(result)

@@ -592,3 +592,310 @@ def test_apply_probe_result_uhubctl_debounce_for_active_jobs():
         active_jobs=1,
     )
     assert busy_r2[HEALTH_PROBE_EXTRA_KEY]["powered_off_ports"] == ["1-5.1:2"]
+
+
+# ---------------------------------------------------------------------------
+# #4259：probe_one_host 三段短事务（SSH 期间零 DB 会话 / 并发心跳不丢更新 /
+# 凭据迁移持久化 / 探针期间主机被删除 / 写回锁降级 FOR NO KEY UPDATE）
+# ---------------------------------------------------------------------------
+
+
+def _create_probe_host(host_id: str, *, extra=None, ssh_password_enc=None, ip="192.0.2.120"):
+    from backend.core.database import SessionLocal
+    from backend.core.ssh_security import encrypt_ssh_password
+    from backend.models.enums import HostStatus
+    from backend.models.host import Host
+
+    db = SessionLocal()
+    try:
+        host = Host(
+            id=host_id,
+            hostname=host_id,
+            ip_address=ip,
+            status=HostStatus.ONLINE.value,
+            ssh_user="root",
+            ssh_port=22,
+            ssh_password_enc=(
+                ssh_password_enc
+                if ssh_password_enc is not None
+                else encrypt_ssh_password("not-logged")
+            ),
+            extra=extra if extra is not None else {"health": {"status": "HEALTHY", "reasons": []}},
+        )
+        db.add(host)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _quiet_probe_round():
+    return ProbeRound(
+        journal=parse_journal_probe(["unrelated kernel line"]),
+        topology=classify_lsusb_topology(_LSUSB_OK),
+    )
+
+
+def test_probe_one_host_holds_no_db_connection_during_ssh(engine, monkeypatch):
+    """SSH 与远程采集回调期间，sync 连接池不得被本探针新占连接。"""
+    from backend.core import database
+    from backend.services.host_health_probe import probe_one_host
+
+    _create_probe_host("probe-short-tx-pool")
+    baseline = database.engine.pool.checkedout()
+    seen: list[tuple[str, int]] = []
+
+    class _FakeClient:
+        def close(self):
+            return None
+
+    def _fake_connect(**kwargs):
+        seen.append(("ssh_connect", database.engine.pool.checkedout()))
+        return _FakeClient()
+
+    def _fake_collect(client, *, sudo_password, timeout):
+        seen.append(("collect_round", database.engine.pool.checkedout()))
+        return _quiet_probe_round()
+
+    summary = probe_one_host(
+        "probe-short-tx-pool",
+        timeout=5,
+        strike_need=2,
+        ssh_connect=_fake_connect,
+        collect_round=_fake_collect,
+    )
+    assert summary["ok"] is True
+    assert [name for name, _ in seen] == ["ssh_connect", "collect_round"]
+    assert all(checked == baseline for _, checked in seen), (
+        f"SSH 采集期间仍持有 DB 连接：baseline={baseline}, seen={seen}"
+    )
+
+
+def test_probe_one_host_succeeds_when_ssh_outlasts_idle_in_tx_timeout(engine, monkeypatch):
+    """真实 PG：idle_in_transaction_session_timeout=200ms 时，SSH 模拟耗时 >350ms 仍成功。
+
+    若 SSH 仍包在 DB 事务内（旧实现），事务空闲超 200ms 会被 PG 以 25P03 掐断，
+    本用例必红。
+    """
+    import time
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.core.database import get_sync_engine_kwargs
+    from backend.models.host import Host
+    from backend.services.host_health_probe import (
+        HEALTH_PROBE_EXTRA_KEY,
+        probe_one_host,
+    )
+
+    raw_url = engine.url.render_as_string(hide_password=False)
+    if raw_url.startswith("sqlite"):
+        pytest.skip("需要 PostgreSQL")
+    monkeypatch.setenv("STP_DB_IDLE_IN_TX_TIMEOUT_MS", "200")
+    monkeypatch.setenv("STP_DB_LOCK_TIMEOUT_MS", "5000")
+    probe_engine = create_engine(raw_url, **get_sync_engine_kwargs(raw_url))
+    ProbeSession = sessionmaker(
+        bind=probe_engine, autocommit=False, autoflush=False, future=True,
+    )
+    monkeypatch.setattr("backend.services.host_health_probe.SessionLocal", ProbeSession)
+    try:
+        _create_probe_host("probe-short-tx-idle")
+
+        class _FakeClient:
+            def close(self):
+                return None
+
+        def _fake_collect(client, *, sudo_password, timeout):
+            time.sleep(0.4)
+            return _quiet_probe_round()
+
+        summary = probe_one_host(
+            "probe-short-tx-idle",
+            timeout=5,
+            strike_need=2,
+            ssh_connect=lambda **kwargs: _FakeClient(),
+            collect_round=_fake_collect,
+        )
+        assert summary["ok"] is True, summary
+        with ProbeSession() as db:
+            host = db.get(Host, "probe-short-tx-idle")
+            assert host.extra[HEALTH_PROBE_EXTRA_KEY]["verdict"] == summary["verdict"]
+    finally:
+        probe_engine.dispose()
+
+
+def test_probe_one_host_phase_c_merges_latest_heartbeat_extra(engine, monkeypatch):
+    """SSH 期间并发心跳写入的新字段必须保留，且回写逻辑基于最新 extra 计算。"""
+    from backend.core.database import SessionLocal
+    from backend.models.host import Host
+    from backend.services.host_health_probe import (
+        HEALTH_PROBE_EXTRA_KEY,
+        UHUBCTL_STATUS_OK,
+        UhubctlProbeFacts,
+        probe_one_host,
+    )
+
+    _create_probe_host(
+        "probe-heartbeat-merge",
+        extra={"capacity": {"active_jobs": 0}, "health": {"reasons": []}},
+    )
+
+    class _FakeClient:
+        def close(self):
+            return None
+
+    def _fake_collect(client, *, sudo_password, timeout):
+        db = SessionLocal()
+        try:
+            host = db.get(Host, "probe-heartbeat-merge")
+            host.extra = {
+                "capacity": {"active_jobs": 1},
+                "health": {"reasons": ["usb_tree_empty"]},
+                "heartbeat_marker": "fresh",
+            }
+            db.add(host)
+            db.commit()
+        finally:
+            db.close()
+        return ProbeRound(
+            journal=parse_journal_probe(["unrelated kernel line"]),
+            topology=classify_lsusb_topology(_LSUSB_OK),
+            uhubctl=UhubctlProbeFacts(
+                status=UHUBCTL_STATUS_OK,
+                powered_off_ports=("1-5.1:2",),
+            ),
+        )
+
+    summary = probe_one_host(
+        "probe-heartbeat-merge",
+        timeout=5,
+        strike_need=2,
+        ssh_connect=lambda **kwargs: _FakeClient(),
+        collect_round=_fake_collect,
+    )
+    assert summary["ok"] is True
+
+    db = SessionLocal()
+    try:
+        host = db.get(Host, "probe-heartbeat-merge")
+        extra = host.extra
+    finally:
+        db.close()
+    assert extra["heartbeat_marker"] == "fresh"
+    assert extra["capacity"]["active_jobs"] == 1
+    assert extra["health"]["reasons"] == ["usb_tree_empty"]
+    probe_block = extra[HEALTH_PROBE_EXTRA_KEY]
+    assert probe_block["uhubctl_raw_off_ports"] == ["1-5.1:2"]
+    # 最新 extra 的 active_jobs=1 命中防抖：首轮不确认断电端口
+    assert probe_block["powered_off_ports"] == []
+
+
+def test_probe_one_host_persists_credential_migration_even_when_ssh_fails(engine):
+    """migrated=True 的凭据迁移必须在阶段 (a) 退出前落库；SSH 失败仍写 probe_error。"""
+    from backend.core.database import SessionLocal
+    from backend.models.host import Host
+    from backend.services.host_health_probe import (
+        HEALTH_PROBE_EXTRA_KEY,
+        probe_one_host,
+    )
+
+    _create_probe_host(
+        "probe-cred-migrate",
+        extra={"ssh_password": "legacy-secret", "health": {"reasons": []}},
+        ssh_password_enc="",
+    )
+
+    def _failing_connect(**kwargs):
+        raise RuntimeError("ssh boom")
+
+    summary = probe_one_host(
+        "probe-cred-migrate",
+        timeout=5,
+        strike_need=2,
+        ssh_connect=_failing_connect,
+        collect_round=_quiet_probe_round,
+    )
+    assert summary["ok"] is False
+    assert summary["error"] == "RuntimeError"
+
+    db = SessionLocal()
+    try:
+        host = db.get(Host, "probe-cred-migrate")
+        assert host.ssh_password_enc
+        assert "ssh_password" not in (host.extra or {})
+        probe_block = host.extra[HEALTH_PROBE_EXTRA_KEY]
+        assert probe_block["verdict"] == "probe_error"
+        assert "ssh_or_remote_failed" in probe_block["signals"]
+    finally:
+        db.close()
+
+
+def test_probe_one_host_returns_host_not_found_if_deleted_during_ssh(engine):
+    """探针期间主机被删：阶段 (c) 安全返回 host_not_found，不抛异常。"""
+    from backend.core.database import SessionLocal
+    from backend.models.host import Host
+    from backend.services.host_health_probe import probe_one_host
+
+    _create_probe_host("probe-deleted-midflight")
+
+    class _FakeClient:
+        def close(self):
+            return None
+
+    def _fake_collect(client, *, sudo_password, timeout):
+        db = SessionLocal()
+        try:
+            db.query(Host).filter(Host.id == "probe-deleted-midflight").delete()
+            db.commit()
+        finally:
+            db.close()
+        return _quiet_probe_round()
+
+    summary = probe_one_host(
+        "probe-deleted-midflight",
+        timeout=5,
+        strike_need=2,
+        ssh_connect=lambda **kwargs: _FakeClient(),
+        collect_round=_fake_collect,
+    )
+    assert summary == {
+        "host_id": "probe-deleted-midflight",
+        "ok": False,
+        "error": "host_not_found",
+    }
+
+
+def test_probe_one_host_writeback_uses_for_no_key_update(engine, monkeypatch):
+    """阶段 (c) 写回现读 Host 必须用 FOR NO KEY UPDATE（with_for_update(key_share=True)）。"""
+    from sqlalchemy import event
+
+    from backend.core import database
+    from backend.services.host_health_probe import probe_one_host
+
+    if engine.dialect.name != "postgresql":
+        pytest.skip("FOR NO KEY UPDATE 仅在 PostgreSQL 编译/下发")
+    _create_probe_host("probe-lock-degrade")
+
+    statements: list[str] = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(database.engine, "before_cursor_execute", _capture)
+    try:
+        summary = probe_one_host(
+            "probe-lock-degrade",
+            timeout=5,
+            strike_need=2,
+            ssh_connect=lambda **kwargs: type(
+                "_FakeClient", (), {"close": lambda self: None}
+            )(),
+            collect_round=lambda client, *, sudo_password, timeout: _quiet_probe_round(),
+        )
+    finally:
+        event.remove(database.engine, "before_cursor_execute", _capture)
+    assert summary["ok"] is True
+    assert any(
+        "FOR NO KEY UPDATE" in stmt and "host" in stmt.lower()
+        for stmt in statements
+    ), f"未观察到 Host 写回的 FOR NO KEY UPDATE 锁：{statements}"

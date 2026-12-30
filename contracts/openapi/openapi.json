@@ -4050,6 +4050,32 @@
         "title": "ApiResponse[TriggerDevicesOut]",
         "type": "object"
       },
+      "ApiResponse_TriggerDispatchOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TriggerDispatchOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[TriggerDispatchOut]",
+        "type": "object"
+      },
       "ApiResponse_TriggerV2PreviewOut_": {
         "properties": {
           "data": {
@@ -27112,6 +27138,292 @@
         "title": "TriggerDevicesOut",
         "type": "object"
       },
+      "TriggerDispatchIn": {
+        "additionalProperties": false,
+        "description": "``POST /api/v2/triggers/dispatch`` 请求体（preview 同构参数 + 确认指纹 + 可选幂等键）。",
+        "properties": {
+          "confirmation_fingerprint": {
+            "description": "来自 /preview 的不可变确认指纹（stp-v2-trigger-v1:<64hex>）",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Confirmation Fingerprint",
+            "type": "string"
+          },
+          "device_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Device Ids",
+            "type": "array"
+          },
+          "firmware_manifest_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Manifest Sha256"
+          },
+          "firmware_object_key": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware Object Key"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "按用户作用域隔离的幂等键（24h 有界判重窗）",
+            "title": "Idempotency Key"
+          },
+          "mode": {
+            "default": "declarative",
+            "enum": [
+              "declarative",
+              "plan_id"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "network_pool_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Pool Id"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "serials": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Serials",
+            "type": "array"
+          },
+          "skip_disarm": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "禁止字段：V2 触发恒保留 Stage 5A 解除义务，任何非空取值返回 422",
+            "title": "Skip Disarm"
+          },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/TriggerV2StepIn"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "suite_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite Id"
+          },
+          "timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 2592000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Seconds"
+          },
+          "vbus_slot": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vbus Slot"
+          }
+        },
+        "required": [
+          "confirmation_fingerprint"
+        ],
+        "title": "TriggerDispatchIn",
+        "type": "object"
+      },
+      "TriggerDispatchOut": {
+        "description": "``POST /api/v2/triggers/dispatch`` 响应（脱敏；严禁回吐凭据或 409 新指纹）。",
+        "properties": {
+          "confirmation_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Fingerprint"
+          },
+          "delivery_url": {
+            "title": "Delivery Url",
+            "type": "string"
+          },
+          "enqueued_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enqueued At"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "idempotent_replay": {
+            "default": false,
+            "title": "Idempotent Replay",
+            "type": "boolean"
+          },
+          "monitor_url": {
+            "title": "Monitor Url",
+            "type": "string"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "root_plan_run_id": {
+            "title": "Root Plan Run Id",
+            "type": "integer"
+          },
+          "specialty_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specialty Key"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          },
+          "workflow_version": {
+            "default": 2,
+            "title": "Workflow Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plan_run_id",
+          "root_plan_run_id",
+          "status",
+          "monitor_url",
+          "delivery_url"
+        ],
+        "title": "TriggerDispatchOut",
+        "type": "object"
+      },
       "TriggerExcludedDeviceOut": {
         "properties": {
           "detail": {
@@ -48755,6 +49067,53 @@
           }
         ],
         "summary": "Get Trigger Devices",
+        "tags": [
+          "triggers-v2"
+        ]
+      }
+    },
+    "/api/v2/triggers/dispatch": {
+      "post": {
+        "description": "原子入队派发 V2 触发：锁内复算确认指纹、按用户作用域幂等、审计留痕。",
+        "operationId": "post_trigger_dispatch_api_v2_triggers_dispatch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerDispatchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_TriggerDispatchOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Trigger Dispatch",
         "tags": [
           "triggers-v2"
         ]

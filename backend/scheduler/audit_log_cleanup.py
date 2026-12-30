@@ -177,6 +177,7 @@ BUSINESS_ACTIONS_ALLOWLIST: frozenset[str] = frozenset({
     "update_watcher_admin_state",
     "upgrade_gate_acquire",
     "upgrade_gate_release",
+    "v2_trigger_plan_run_dispatched",  # V2-S5-U3 #4687 V2 触发原子入队派发审计；business 90d
 })
 
 #: 显式层（business 是 NOT IN 兜底，不枚举——对新 action 封闭，ADR-0049 D2）。

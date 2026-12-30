@@ -65,8 +65,8 @@
 
 - **已完成（2026-12-23）**：`spd_dump_vbus@20261223` 与 `flash_firmware_unisoc_bsl_vbus@1.0.0` 已发布到站点包源并完成 `POST /api/v1/scripts/scan`；`P532AA_EVT_16.0_DailyBuild_userdebug_202612230002` / `202612220001` / `202612200001` 三个版本已用 `tools/dev/stage_firmware_manifest.py` 封包。生产控制面已切换并完成 11 台 host / 170 台设备批量刷机（含 `oobe_skip` 与 `check_device`；其中 15.93 两个端口设备在补连接后补刷），设备均回读目标 `build_display_id` 并 ONLINE。
 - **已完成（2026-12-24）**：`flash_firmware_unisoc_bsl_vbus@1.0.1` 实现 SIGTERM 即时断电隔离、host 隔离标记（`usb_power_isolated`）、心跳暴露与非 VBUS 预检阻断，并补充临界区内/临界区前/成功后 SIGTERM 与失败/恢复测试。
-- **未完成与后续（截至 2026-12-24）**：
-  - 全速入口 gadget 打开竞态（#4660）已实现于 `spd_dump_vbus@20261225` + `flash_firmware_unisoc_bsl_vbus@1.0.3`（事件驱动 hotplug、就绪握手、`spdio_init` 重试、单调 deadline），待 `--publish` + `scan` 激活与真机验证；
+- **已完成（2026-12-29）**：`spd_dump_vbus@20261225` 与 `flash_firmware_unisoc_bsl_vbus@1.0.3` 已发布并完成 `POST /api/v1/scripts/scan` 激活，模板 pin 追平 1.0.3；P532AA 真机完成两台全包金丝雀与 6+40 轮切电入口回归，入口就绪、两次 `Opened`、high-speed 重枚举、`BSL_CONNECT` 与 `rc=0` 检查全部通过。
+- **未完成与后续（截至 2026-12-29）**：
   - 展锐 VBUS 槽位采集/写入工具化需求已登记 #4656；
   - 控制面同步 DB 连接池饱和导致 `critical_section_enter_denied:pre_register_failed` 已定位到 `QueuePool`（`STP_DB_SYNC_POOL_SIZE` / `STP_DB_SYNC_MAX_OVERFLOW` 默认 5/5，`STP_DB_POOL_TIMEOUT` 默认 2s），待治理根因，暂不补脚本兜底；
   - 主机 USB 异常恢复目前为运维手册临时流程，是否产品化为平台命令待评估；
