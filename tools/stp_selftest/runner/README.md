@@ -68,7 +68,7 @@ sha256sum -c "$BASE/frozen.sha256"
 
 ## P07 普通中止与原设备再认领
 
-沿用 [#4580 冻结配置](../../../docs/notes/testing/2026-12-22-stp-selftest-timing.md)。单机先正常执行 30 次，再复用计划中止。中止场景的查询间隔为 0.75 秒，其余时间预算与 `ten.json` 相同。先按上文准备候选、场景副本及独立输出目录。
+沿用 [#4580 冻结配置](../../../docs/notes/testing/2026-12-22-stp-selftest-timing.md)。单机先正常执行 30 次，再复用计划中止。中止场景的查询间隔为 0.75 秒，其余时间预算与 `ten.json` 相同。默认在任一设备确认至少 1 次有效重启后立即发出普通中止；若需定点复现第 2 次或第 3 次重启在途时序，可在 `case="abort"` 场景中显式设置可选整数 `abort_after_accepted`（范围 1～3），要求同一设备先确认有效重启且虚拟 ADB 已受理达到指定次数的 `reboot_accepted` 后再发出中止。该字段未设置时不写入序列化配置，保持历史归档的 `config_sha256` 与 `timing.requested` 兼容。先按上文准备候选、场景副本及独立输出目录。
 
 ```bash
 ./scripts/project_python.sh -m tools.stp_selftest.runner proof "$EX/ten.json" "$RUN" "$BASE/p07" --u3 "$U3" \
@@ -89,7 +89,7 @@ ROUND="$BASE/p07/next-01"
 | 时间与停止 | 请求、API 回执、Agent 处理控制、该 Job 因中止进入收尾是四个独立观测。进入收尾证明巡检已经停止。旧样本仅用回执前匹配进度的末次采样作为请求下界。回执后才就绪本身不能证明新发命令。 |
 | 停止后的命令 | 仅按同一 Job 的中止收尾日志和 U2 新命令受理核对，留出日志毫秒截断区间。若能匹配到更早的发令记录则标出时序不确定。已证实停止后新受理判失败。缺时间或时钟不可比记未验证，保留其他已证实的错误。 |
 
-自 [#4638](https://github.com/DUElost/stability-test-platform/issues/4638) 起，受中止影响的 Job 必须由本轮普通控制发起：来源为失租、换主、强制中止、非本次普通中止的 `ABORT_LOCAL`、`CLEANUP` 或其他明确来源冲突时判 `FAIL`，回执和后续再认领成功不消除原失败。新版（含 `abort_request` 或内嵌 `diagnostics`）缺少整段或逐设备的 `abort_snapshot`、请求/控制/收尾时钟不可比时判 `UNVERIFIED`；已证实的确认回退、前缀丢失、错误归属、重复计数或停止后新发令仍判 `FAIL`。`replay --reclaim` 另核对后续轮使用同一候选、清单、计划、主机实例、设备 ID 和连续启动标识，归还审计沿用 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637)；后续目录的候选或清单校验冲突判失败，不降级为缺证。
+自 [#4638](https://github.com/DUElost/stability-test-platform/issues/4638) 起，受中止影响的 Job 必须由本轮普通控制发起：来源为失租、换主、强制中止、非本次普通中止的 `ABORT_LOCAL`、`CLEANUP` 或其他明确来源冲突时判 `FAIL`，回执和后续再认领成功不消除原失败。周期 `recovery_sync` 在同一 Job 收到本轮 `runner_acknowledged` 与 `control_abort(requested=true, force=false)` 且在请求时刻后记录的 `recovery_executor` `ABORT_LOCAL(reason=abort_requested)` 视为同一普通中止的兜底送达，不判来源冲突；缺少 `reason`、`reason=other`、`patrol_decision=true`、未配对本轮普通控制或早于请求的 `ABORT_LOCAL` 仍判 `FAIL`。新版（含 `abort_request` 或内嵌 `diagnostics`）缺少整段或逐设备的 `abort_snapshot`、请求/控制/收尾时钟不可比时判 `UNVERIFIED`；已证实的确认回退、前缀丢失、错误归属、重复计数或停止后新发令仍判 `FAIL`。`replay --reclaim` 另核对后续轮使用同一候选、清单、计划、主机实例、设备 ID 和连续启动标识，归还审计沿用 [#4637](https://github.com/DUElost/stability-test-platform/issues/4637)；后续目录的候选或清单校验冲突判失败，不降级为缺证。
 
 `report.json` 的 `rounds[].abort` 列出专项确认、成功明细、平台计数和差额，`devices[].abort.attempts` 保留周期、重试序号、启动标识、时序及明细命中情况。相对时间以轮次开始为零点。在本机隔离环境用请求的 UTC 和单调时钟锚点对齐，跨时钟不一致时不推断先后。专项状态仅保留末次发令时刻，只有能与当前周期和重试序号匹配时才列出。详见 [#4581 复判样本](../../../docs/notes/testing/2026-12-23-stp-selftest-p07.md)。
 
@@ -142,7 +142,7 @@ OUT="$RUN/evidence/u4-p02"
 | `observed_patrol_gaps_s` | 相邻不同且递增的可见巡检心跳之间的秒数。漏采时可能跨多轮，不代表精确的发送间隔。执行心跳、进度与巡检心跳不能互相替代 |
 | `events`、`prior`、`terminal_reason` | 区分 `patrol_stall_detected`、`job_running_timeout`、心跳 409 的 `JOB_NOT_RUNNING` 和 `lease_invalid`、恢复触发、收尾与终态。终态审计记录前后状态、前因、释放与欠账，最终原因取可识别的 Job 原因码。最终租约观测见 `no_active_lease`，设备解除回读另看 `devices[].releases` |
 | `terminal_count`、`released`、`debt`、`failures`、`missing` | 逐 Job 统计终态审计条数并给出唯一审计的释放、欠账字段。`failures` 记录冲突，`missing` 与 `gaps` 记录缺证；两者可同时存在，`FAIL` 优先于 `UNVERIFIED` |
-| `actions`、`gaps` | 只接受同一 Job 有直接记录的恢复动作。除原有 RESUME、ABORT_LOCAL 和 CLEANUP 外，含 #4578 修复的 Agent 还记录巡检专属的 NOOP 或 ABORT_LOCAL。后者两种带 `patrol_decision=true`。同步触发、批量成功和 `recovery_resume_unknown` 都不能证明 NOOP。无明细时保留空数组和 `recovery_action` 缺口 |
+| `actions`、`gaps` | 只接受同一 Job 有直接记录的恢复动作。除原有 RESUME、ABORT_LOCAL 和 CLEANUP 外，含 #4578 修复的 Agent 还记录巡检专属的 NOOP 或 ABORT_LOCAL。后者两种带 `patrol_decision=true`。`recovery_executor` 的 `ABORT_LOCAL` 仅按白名单投影 `reason=abort_requested`，其余非空原因统一折算为 `other`、不导出自由文本。同步触发、批量成功和 `recovery_resume_unknown` 都不能证明 NOOP。无明细时保留空数组和 `recovery_action` 缺口 |
 | `request`、`receipt_s`、`receipt_utc_ns`、`runner_acknowledged`、`source` | U4 发出普通中止和收到回执分别打点。回执关联以 Job 列表为准。`control_abort` 是 Agent 处理指令的日志，`patrol_stop` 表示停止巡检，`teardown` 表示进入收尾。没有直接证据时不据此还原精确的停止时刻 |
 | `unassigned` | 只有主机和实例的解包失败保留包名、版本与 errno。即便同一主机同时出现 `package_unavailable`，也不按时间邻近分配给 Job |
 
