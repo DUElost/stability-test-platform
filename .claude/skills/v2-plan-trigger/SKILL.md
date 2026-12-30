@@ -23,6 +23,8 @@ Agent 必须通过环境变量提供控制面地址与鉴权材料。脚本调�
 | `STP_PASSWORD` | 未提供 `STP_BEARER_TOKEN` 时用于换取 token 的密码（仅经环境变量读取） |
 | `STP_TIMEOUT_SECONDS` | 可选；单次 HTTP 请求超时秒数（默认 `30`） |
 
+调用内网控制面实例时，执行者必须清理 `HTTP_PROXY` 与 `HTTPS_PROXY`，或将目标主机加入 `NO_PROXY`，避免请求经代理转发失败。
+
 按顺序执行以下步骤：
 
 1. 检查当前环境中是否已导出 `STP_BASE_URL`，以及 `STP_BEARER_TOKEN` 或 `STP_USERNAME` + `STP_PASSWORD`（仅检查变量是否非空，例如 `test -n "$STP_BASE_URL"`，不打印变量值）。
@@ -68,7 +70,6 @@ Agent 必须通过环境变量提供控制面地址与鉴权材料。脚本调�
   "specialty_key": "monkey",
   "project_id": 1,
   "serials": ["dev-demo-01"],
-  "network_pool_id": 1,
   "steps": [
     {
       "stage": "WORKFLOW_STAGE_PRE_TEST",
@@ -79,6 +80,10 @@ Agent 必须通过环境变量提供控制面地址与鉴权材料。脚本调�
   ]
 }
 ```
+
+上述示例未启用网络池。如果操作员启用活跃 `wifi` 网络池并传入顶层 `network_pool_id`，Agent 必须在 `steps` 中同步配置启用的网络消费步骤（例如 `script:setup_network`、`script:connect_wifi` 或 `script:monkey_setup`），否则控制面返回 HTTP 422 `NETWORK_POOL_REQUIRES_NETWORK_STEP`。
+
+如果步骤包含 `setup_network` 或 `teardown_network`，操作员必须确保目标主机的 `STP_PYTHON_BIN` 具备 Agent Python 依赖（例如 `pydantic`）。
 
 ## 四、干跑预览与一屏人工确认
 
