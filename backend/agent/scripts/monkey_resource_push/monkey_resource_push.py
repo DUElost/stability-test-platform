@@ -9,6 +9,11 @@ v1.0.1（#809）：aimwd 是普通脚本文件（旧 is_dir 守卫让它永远�
 v1.1.0（#1690）：所有 adb push（含 timeout=300 的媒体资源）接入 PROGRESS
 心跳——停滞钟只认 PROGRESS 戳（#115），长静默段会被误判停滞。
 
+v1.1.4（#4736）：bundle 支持 ``variants.json`` 按设备 ``ro.build.version.sdk``
+选择 APK（如 SDK<=36 用 20260317 APK、SDK37 用 20261225 APK）；无匹配/无 SDK/
+清单损坏 fail-closed。无 ``variants.json`` 的旧布局仍兼容根 ``aimonkey.apk``；
+metrics 记录选中的 ``aimonkey_variant`` / ``device_android_sdk`` / ``apk_sha256``。
+
 环境变量:
     STP_DEVICE_SERIAL      (required)
     STP_STEP_PARAMS        (optional JSON)
@@ -36,6 +41,12 @@ if str(_AGENT_ROOT) not in sys.path:
     sys.path.insert(0, str(_AGENT_ROOT))
 
 from aimonkey_paths import resolve_aimonkey_bundle_dir  # noqa: E402
+from _aimonkey_variant import (  # noqa: E402
+    AimonkeyVariantError,
+    parse_android_sdk,
+    select_apk,
+    sha256_file,
+)
 
 
 def _resolve_aimonkey_dir(cfg: dict) -> Path:
@@ -88,35 +99,28 @@ def main():
     push_resources = bool(args.get("push_resources", True))
 
     t0 = time.time()
-    required_files: list[tuple[str, str]] = []  # (local_name, remote_path)
+    required_files: list[tuple[str, str]] = []  # (local_path, remote_path)
     errors: list[str] = []
 
     # ── 必需文件 ──
     # aim 启动脚本
     local_aim = str(aimonkey_dir / "aim")
     if os.path.exists(local_aim):
-        required_files.append(("aim", "/data/local/tmp/aim"))
+        required_files.append((local_aim, "/data/local/tmp/aim"))
     else:
         errors.append("aim not found in resources")
-
-    # aimonkey.apk → monkey.apk
-    local_apk = str(aimonkey_dir / "aimonkey.apk")
-    if os.path.exists(local_apk):
-        required_files.append(("aimonkey.apk", "/data/local/tmp/monkey.apk"))
-    else:
-        errors.append("aimonkey.apk not found")
 
     # aim.jar
     local_jar = str(aimonkey_dir / "aim.jar")
     if os.path.exists(local_jar):
-        required_files.append(("aim.jar", "/data/local/tmp/aim.jar"))
+        required_files.append((local_jar, "/data/local/tmp/aim.jar"))
     else:
         errors.append("aim.jar not found")
 
     # MonkeyTest.sh 看门狗
     local_sh = str(aimonkey_dir / "MonkeyTestAi.sh")
     if os.path.exists(local_sh):
-        required_files.append(("MonkeyTestAi.sh", "/data/local/tmp/MonkeyTest.sh"))
+        required_files.append((local_sh, "/data/local/tmp/MonkeyTest.sh"))
     else:
         errors.append("MonkeyTestAi.sh not found")
 
@@ -124,8 +128,8 @@ def main():
     # Monkey 点击系统清理/文件管理删掉 /sdcard/blacklist.txt），并保留 /sdcard/ 兼容副本
     local_bl = str(aimonkey_dir / "blacklist.txt")
     if os.path.exists(local_bl):
-        required_files.append(("blacklist.txt", "/data/local/tmp/blacklist.txt"))
-        required_files.append(("blacklist.txt", "/sdcard/blacklist.txt"))
+        required_files.append((local_bl, "/data/local/tmp/blacklist.txt"))
+        required_files.append((local_bl, "/sdcard/blacklist.txt"))
 
     if errors:
         output_result(False, error_message="missing resources: " + "; ".join(errors))
@@ -137,14 +141,32 @@ def main():
         output_result(False, error_message=f"Device {serial} not reachable")
         sys.exit(1)
 
+    # ── 按设备 Android SDK 选择 aimonkey APK 变体（fail-closed）──
+    _, sdk_raw = _shell(serial, "getprop ro.build.version.sdk", timeout=10)
+    device_sdk = parse_android_sdk(sdk_raw)
+    try:
+        variant_id, apk_path = select_apk(aimonkey_dir, device_sdk)
+    except AimonkeyVariantError as exc:
+        output_result(
+            False,
+            error_message=f"aimonkey variant selection failed: {exc}",
+            metrics={
+                "serial": serial,
+                "device_android_sdk": device_sdk,
+                "aimonkey_dir": str(aimonkey_dir),
+            },
+        )
+        sys.exit(1)
+    aimonkey_apk_sha = sha256_file(apk_path)
+    required_files.append((str(apk_path), "/data/local/tmp/monkey.apk"))
+
     # ── 推送所有必需文件 ──
     pushed = 0
-    for local_name, remote_path in required_files:
-        local_path = str(aimonkey_dir / local_name)
+    for local_path, remote_path in required_files:
         if _push(serial, local_path, remote_path):
             pushed += 1
         else:
-            errors.append(f"push failed: {local_name}")
+            errors.append(f"push failed: {os.path.basename(local_path)}")
 
     # 设置权限并将看门狗脚本中的黑名单路径切到受保护的 /data/local/tmp/blacklist.txt
     _shell(serial, "chmod 755 /data/local/tmp/aim", timeout=10)
@@ -170,7 +192,7 @@ def main():
             errors.append("push failed: aimwd")
         else:
             pushed += 1
-        required_files.append(("aimwd", "/data/local/tmp/aimwd"))
+        required_files.append((str(local_aimwd), "/data/local/tmp/aimwd"))
         _shell(serial, "chmod 777 /data/local/tmp/aimwd", timeout=10)
     else:
         errors.append("missing resources: aimwd")
@@ -188,7 +210,7 @@ def main():
 
     # ── Post-check: 验证关键文件已就位 ──
     check_errors = []
-    for local_name, remote_path in required_files:
+    for _local_path, remote_path in required_files:
         if not _file_exists(serial, remote_path):
             check_errors.append(f"missing: {remote_path}")
         else:
@@ -197,18 +219,28 @@ def main():
                 check_errors.append(f"zero-size: {remote_path}")
 
     elapsed = round(time.time() - t0, 1)
+    variant_metrics = {
+        "aimonkey_variant": variant_id,
+        "device_android_sdk": device_sdk,
+        "aimonkey_apk_sha256": aimonkey_apk_sha,
+    }
 
     if errors or check_errors:
         output_result(
             False,
             error_message="; ".join(errors + check_errors),
-            metrics={"pushed": pushed, "checked": len(required_files) - len(check_errors), "duration_s": elapsed},
+            metrics={
+                "pushed": pushed,
+                "checked": len(required_files) - len(check_errors),
+                "duration_s": elapsed,
+                **variant_metrics,
+            },
         )
         sys.exit(1)
     else:
         output_result(
             True,
-            metrics={"pushed": pushed, "all_verified": True, "duration_s": elapsed},
+            metrics={"pushed": pushed, "all_verified": True, "duration_s": elapsed, **variant_metrics},
         )
 
 
