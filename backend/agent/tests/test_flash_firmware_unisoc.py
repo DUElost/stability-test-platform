@@ -467,3 +467,223 @@ def test_wipe_erases_userdata_metadata_misc(mod, monkeypatch):
     mod.wipe("SERIAL", mod.Progress(), [], {})
     erased = [c[1] for c in fake.calls if c[0] == "erase"]
     assert erased == ["userdata", "metadata", "misc"]
+
+
+def _guard_nv_bytes(items: list[tuple[int, bytes]], *, header: bool = False) -> bytes:
+    import struct as _st
+    buf = bytearray(b"\x11\x22\x33\x44")
+    for nid, payload in items:
+        buf.extend(_st.pack("<HH", nid, len(payload)))
+        buf.extend(payload)
+        pad = (-len(payload)) & 3
+        if pad:
+            buf.extend(b"\x00" * pad)
+    buf.extend(_st.pack("<HH", 0xFFFF, 0))
+    if header:
+        hdr = bytearray(0x200)
+        hdr[0:4] = b"VN\x00\x00"
+        return bytes(hdr) + bytes(buf)
+    return bytes(buf)
+
+
+def _guard_entry(preserve=False, *, part="l_fixnv1_a", fid="NV_LTE",
+                 ftype="NV_COMM_SLOT", fname="nvitem.bin"):
+    return {
+        "id": fid, "flush_type": ftype, "file": fname, "partitions": [part],
+        "preserve": preserve,
+    }
+
+
+def _setup_guard_fake_adb(mod, monkeypatch, tmp_path, *, dev_bytes, pac_bytes, dd_rc=0, pull_rc=0,
+                          cleanup_raises=False, write_pac=True):
+    exe = "/opt/stp-custom-adb/adb"
+    local_fw = tmp_path / "local_fw"
+    src_fw = tmp_path / "src_fw"
+    (local_fw / "images").mkdir(parents=True, exist_ok=True)
+    (src_fw / "images").mkdir(parents=True, exist_ok=True)
+    if write_pac:
+        (local_fw / "images" / "nvitem.bin").write_bytes(pac_bytes)
+
+    dev = mod.Cmd(exe, "SN1", mod.Progress(), [])
+    assert not hasattr(dev, "adb_bin")
+    events: list[str] = []
+    pull_dests: list[str] = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        assert cmd[0] == exe, f"expected Cmd.exe {exe!r}, got {cmd[0]!r}"
+        assert cmd[1:3] == ["-s", "SN1"]
+        sub = cmd[3:]
+        if sub and sub[0] == "shell" and len(sub) > 1 and sub[1].startswith("dd "):
+            events.append("dd")
+            return subprocess.CompletedProcess(cmd, dd_rc, "", "dd denied")
+        if sub and sub[0] == "pull":
+            events.append("pull")
+            pull_dests.append(sub[2])
+            if pull_rc == 0:
+                Path(sub[2]).write_bytes(dev_bytes)
+            return subprocess.CompletedProcess(cmd, pull_rc, "", "pull denied")
+        if sub and sub[0] == "shell" and len(sub) > 1 and sub[1].startswith("rm -f"):
+            events.append("rm")
+            if cleanup_raises:
+                raise RuntimeError("transport lost during cleanup")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
+    return dev, str(local_fw), str(src_fw), events, pull_dests
+
+
+def test_fastboot_nv_guard_uses_cmd_exe_and_skips_preserved_nv(mod, monkeypatch, tmp_path):
+    dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16)], header=True)
+    pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 16)], header=False)
+    dev, local_fw, src_fw, events, pull_dests = _setup_guard_fake_adb(
+        mod, monkeypatch, tmp_path, dev_bytes=dev_nv, pac_bytes=pac_nv
+    )
+    # Also put differing-length NV_NR target file in local cache: preserve=true must skip it.
+    (Path(local_fw) / "images" / "nr_nvitem.bin").write_bytes(
+        _guard_nv_bytes([(0x555, b"D" * 99)])
+    )
+    entries = [
+        _guard_entry(preserve=False),
+        _guard_entry(preserve=True, part="nr_downloadnv_a", fid="NV_NR",
+                     ftype="NV_COMM", fname="nr_nvitem.bin"),
+    ]
+    mod._check_nv_structure_compat(dev, local_fw, src_fw, entries, {}, mod.Progress(), [], mode="adb")
+    assert events == ["dd", "pull", "rm"]
+    assert all(not Path(p).exists() for p in pull_dests)
+
+
+@pytest.mark.parametrize("dd_rc,pull_rc", [(1, 0), (0, 1)])
+def test_fastboot_nv_guard_fail_closed_on_io_errors(mod, monkeypatch, tmp_path, dd_rc, pull_rc):
+    dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16)])
+    pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 16)])
+    dev, local_fw, src_fw, events, pull_dests = _setup_guard_fake_adb(
+        mod, monkeypatch, tmp_path, dev_bytes=dev_nv, pac_bytes=pac_nv, dd_rc=dd_rc, pull_rc=pull_rc
+    )
+    with pytest.raises(RuntimeError, match="failed to "):
+        mod._check_nv_structure_compat(
+            dev, local_fw, src_fw, [_guard_entry()], {}, mod.Progress(), [], mode="adb"
+        )
+    assert events[-1] == "rm"
+    assert all(not Path(p).exists() for p in pull_dests)
+
+
+@pytest.mark.parametrize("case", [
+    "length_diff", "dev_only_item", "pac_only_item", "no_end_marker", "truncated", "missing_pac",
+])
+def test_fastboot_nv_guard_rejects_structure_and_keyset_changes(
+    mod, monkeypatch, tmp_path, case
+):
+    dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16)])
+    pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 16)])
+    write_pac = True
+    match = "NV structure mismatch"
+    if case == "length_diff":
+        pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 12)])
+    elif case == "dev_only_item":
+        dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16), (0x777, b"Z" * 4)])
+    elif case == "pac_only_item":
+        pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 16), (0x778, b"Z" * 4)])
+    elif case == "no_end_marker":
+        dev_nv = dev_nv[:-4]
+        match = "invalid NV binary structure"
+    elif case == "truncated":
+        dev_nv = dev_nv[:6]
+        match = "invalid NV binary structure"
+    elif case == "missing_pac":
+        write_pac = False
+        match = "target NV image missing"
+
+    dev, local_fw, src_fw, _events, pull_dests = _setup_guard_fake_adb(
+        mod, monkeypatch, tmp_path, dev_bytes=dev_nv, pac_bytes=pac_nv, write_pac=write_pac
+    )
+    with pytest.raises(RuntimeError, match=match):
+        mod._check_nv_structure_compat(
+            dev, local_fw, src_fw, [_guard_entry()], {}, mod.Progress(), [], mode="adb"
+        )
+    assert all(not Path(p).exists() for p in pull_dests)
+
+
+def test_fastboot_nv_guard_recovery_mode_and_cleanup_does_not_mask(mod, monkeypatch, tmp_path):
+    dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16)])
+    pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 12)])
+    dev, local_fw, src_fw, _events, _pull = _setup_guard_fake_adb(
+        mod, monkeypatch, tmp_path, dev_bytes=dev_nv, pac_bytes=pac_nv, cleanup_raises=True
+    )
+    # Preserved NV skipped in fastboot recovery: no device read needed, passes.
+    mod._check_nv_structure_compat(
+        None, local_fw, src_fw, [_guard_entry(preserve=True)], {}, mod.Progress(), [], mode="fastboot"
+    )
+    # Unprotected NV write in fastboot recovery cannot read device NV via adb -> fail-closed.
+    with pytest.raises(RuntimeError, match="mode='fastboot'"):
+        mod._check_nv_structure_compat(
+            None, local_fw, src_fw, [_guard_entry(preserve=False)], {}, mod.Progress(), [], mode="fastboot"
+        )
+    # Mismatch RuntimeError must not be replaced by cleanup exception.
+    with pytest.raises(RuntimeError, match="NV structure mismatch"):
+        mod._check_nv_structure_compat(
+            dev, local_fw, src_fw, [_guard_entry(preserve=False)], {}, mod.Progress(), [], mode="adb"
+        )
+
+
+def test_fastboot_run_guard_failure_blocks_flash_and_reboot(mod, monkeypatch, tmp_path):
+    import os as _os
+    from contextlib import contextmanager
+    from types import SimpleNamespace as _NS
+
+    dev_nv = _guard_nv_bytes([(0x9C4, b"A" * 16)])
+    pac_nv = _guard_nv_bytes([(0x9C4, b"C" * 12)])
+    dev, local_fw, src_fw, _events, _pull = _setup_guard_fake_adb(
+        mod, monkeypatch, tmp_path, dev_bytes=dev_nv, pac_bytes=pac_nv
+    )
+    (Path(src_fw) / "manifest.json").write_text(
+        json.dumps({"version": "1.1", "version_prop": "ro.build.sw_internal_version"}),
+        encoding="utf-8",
+    )
+
+    class _CacheErr(Exception):
+        pass
+
+    @contextmanager
+    def _ensure(*_a, **_kw):
+        yield _NS(local_dir=local_fw)
+
+    monkeypatch.setattr(mod, "_load_firmware_cache_api", lambda: (_ensure, _CacheErr, 1, None))
+    monkeypatch.setattr(mod, "resolve_fastboot", lambda: "fastboot")
+    monkeypatch.setattr(mod, "probe_device", lambda serial, args, progress, log: ("adb", dev, None))
+    monkeypatch.setattr(
+        mod, "resolve_firmware",
+        lambda args, serial, progress, log: (
+            src_fw, {"version": "1.1", "version_prop": "ro.build.sw_internal_version"}
+        ),
+    )
+    monkeypatch.setattr(mod, "load_plan", lambda fw, manifest: [_guard_entry(preserve=False)])
+    monkeypatch.setattr(
+        mod, "getprop",
+        lambda dev, prop: "1.0" if prop == "ro.build.sw_internal_version" else "userdebug",
+    )
+    monkeypatch.setattr(mod, "preflight_required_images", lambda *a, **kw: {})
+    monkeypatch.setattr(mod, "ensure_root", lambda dev, progress, log: "0")
+    fds: list[int] = []
+    def _acq(progress):
+        fd = _os.open(str(tmp_path / "hlock"), _os.O_CREAT | _os.O_RDWR, 0o600)
+        fds.append(fd)
+        return fd
+    monkeypatch.setattr(mod, "acquire_host_lock", _acq)
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: None)
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda *a, **kw: None)
+
+    called: list[str] = []
+    monkeypatch.setattr(mod, "spl_decision", lambda *a, **kw: called.append("spl") or {})
+    monkeypatch.setattr(mod, "flash_partitions", lambda *a, **kw: called.append("flash") or {})
+
+    try:
+        with pytest.raises(RuntimeError, match="NV structure mismatch"):
+            mod.run({"force": True}, "SN1", mod.Progress(), [])
+    finally:
+        for fd in fds:
+            try:
+                _os.close(fd)
+            except OSError:
+                pass
+    assert called == []

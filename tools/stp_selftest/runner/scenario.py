@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 POS = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 STEPS = ("check_device", "sync_device_time", "unisoc_sysdump_config", "log_prepare",
@@ -60,6 +60,14 @@ class Scenario(BaseModel):
     window_s: POS | None = None
     max_stall_s: POS | None = None
     timing: Timing | None = None  # Archives written before #4580 lack timing.
+    abort_after_accepted: int | None = Field(default=None, ge=1, le=3)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if data.get("abort_after_accepted") is None:
+            data.pop("abort_after_accepted", None)
+        return data
 
     def fingerprint(self):
         raw = json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":"))
@@ -73,6 +81,8 @@ class Scenario(BaseModel):
             check(self.target and self.window_s and self.window_s <= self.settle_s, "fault_window")
         else:
             check(self.target is None and self.window_s is None, "unexpected_fault")
+        if self.case != "abort":
+            check(self.abort_after_accepted is None, "unexpected_abort_trigger")
         if self.timing:
             t = self.timing
             minimum = 3 * t.patrol_interval_s + 2 * t.wait_s
