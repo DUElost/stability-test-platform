@@ -36,6 +36,11 @@ v1.2.2（#809）：aimwd 按 is_file 推送并回验（旧 is_dir 守卫让它�
 chmod rc 检查；monkey_running 在 ≥15s 窗口复查（排除 MonkeyWatchdog——
 其 cmdline 也含 com.android.commands.monkey，不排除会让门禁失真），仍未见
 计入 errors 作为成功门禁。
+
+v1.2.6（#4736）：bundle 支持 ``variants.json`` 按设备 ``ro.build.version.sdk``
+选择 APK；无匹配/无 SDK/清单损坏 fail-closed；metrics 记录
+``aimonkey_variant`` / ``device_android_sdk`` / ``apk_sha256``。无
+``variants.json`` 的旧布局仍兼容根 ``aimonkey.apk``。
 """
 
 import os
@@ -51,6 +56,12 @@ if str(_AGENT_ROOT) not in sys.path:
     sys.path.insert(0, str(_AGENT_ROOT))
 
 from aimonkey_paths import resolve_aimonkey_bundle_dir  # noqa: E402
+from _aimonkey_variant import (  # noqa: E402
+    AimonkeyVariantError,
+    parse_android_sdk,
+    select_apk,
+    sha256_file,
+)
 
 
 # ── 资源解析 ──
@@ -133,6 +144,12 @@ def _get_device_model(serial: str) -> str:
     return model.strip()
 
 
+def _get_android_sdk(serial: str) -> int | None:
+    """获取设备 Android SDK 整数（ro.build.version.sdk）。"""
+    _, raw = _shell(serial, "getprop ro.build.version.sdk", timeout=10)
+    return parse_android_sdk(raw)
+
+
 # ── 主流程 ──
 
 def main():
@@ -160,8 +177,24 @@ def main():
         output_result(False, error_message=f"Device {serial} not reachable")
         return
 
-    # ── 1. 获取设备型号 ──
+    # ── 1. 获取设备型号 / Android SDK，选择 aimonkey APK 变体（fail-closed）──
     device_model = _get_device_model(serial)
+    device_sdk = _get_android_sdk(serial)
+    try:
+        aim_variant, apk_path = select_apk(aimonkey_dir, device_sdk)
+    except AimonkeyVariantError as exc:
+        output_result(
+            False,
+            error_message=f"aimonkey variant selection failed: {exc}",
+            metrics={
+                "serial": serial,
+                "device_model": device_model,
+                "device_android_sdk": device_sdk,
+                "aimonkey_dir": str(aimonkey_dir),
+            },
+        )
+        return
+    apk_sha = sha256_file(apk_path)
 
     # ── 2. 推送 monkey 二进制 (aim / aimwd / aim.jar / arm64-v8a / armeabi-v7a) ──
     for name in ["aim", "aim.jar"]:
@@ -192,11 +225,9 @@ def main():
     else:
         errors.append(f"aimwd bundle file missing: {local_aimwd}")
 
-    # 推送 aimonkey.apk → monkey.apk
-    local_apk = str(aimonkey_dir / "aimonkey.apk")
-    if os.path.exists(local_apk):
-        if not _push_file(serial, local_apk, "/data/local/tmp/monkey.apk"):
-            errors.append("push failed: aimonkey.apk")
+    # 推送选中的 aimonkey 变体 APK → /data/local/tmp/monkey.apk
+    if not _push_file(serial, str(apk_path), "/data/local/tmp/monkey.apk"):
+        errors.append(f"push failed: aimonkey.apk ({aim_variant})")
 
     # 设置权限（#809：rc 非零计入 errors——对未推成功的文件 chmod 失败可见）
     for f in ["aim", "aimwd"]:
@@ -319,6 +350,11 @@ def main():
         errors.append("monkey process not observed within 15s after start")
 
     elapsed = round(time.time() - t0, 1)
+    variant_metrics = {
+        "aimonkey_variant": aim_variant,
+        "device_android_sdk": device_sdk,
+        "aimonkey_apk_sha256": apk_sha,
+    }
 
     if errors:
         output_result(
@@ -332,6 +368,7 @@ def main():
                 "duration_s": elapsed,
                 "monkey_running": monkey_running,
                 "resource_push": resource_push_status,
+                **variant_metrics,
             },
         )
     else:
@@ -347,6 +384,7 @@ def main():
                 "push_resources": push_resources,
                 "resource_push": resource_push_status,
                 "blacklist": blacklist,
+                **variant_metrics,
             },
         )
 
