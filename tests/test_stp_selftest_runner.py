@@ -906,3 +906,113 @@ def test_compose_http_and_control_are_bound_to_admitted_container_ids(monkeypatc
     with pytest.raises(KeyError):
         lab.control("H02")
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"case": "normal", "abort_after_accepted": 2},
+        {"case": "ignore-reboot", "target": "P1H01D01", "window_s": 5, "abort_after_accepted": 2},
+        {"case": "reconnect", "target": "P1H01D01", "window_s": 2, "abort_after_accepted": 2},
+        {"case": "abort", "abort_after_accepted": 0},
+        {"case": "abort", "abort_after_accepted": 4},
+        {"case": "abort", "abort_after_accepted": True},
+        {"case": "abort", "abort_after_accepted": "2"},
+    ],
+)
+def test_abort_after_accepted_rejects_invalid_configs(invalid):
+    with pytest.raises((ValidationError, scenario.Mismatch)):
+        config(**invalid)
+
+
+def test_abort_after_accepted_preserves_legacy_fingerprint_and_waits_for_nth_attempt(
+    tmp_path, monkeypatch
+):
+    base = config(case="abort")
+    assert "abort_after_accepted" not in base.model_dump()
+    legacy_raw = json.dumps(base.model_dump(), sort_keys=True, separators=(",", ":"))
+    assert base.fingerprint() == hashlib.sha256(legacy_raw.encode()).hexdigest()
+
+    explicit = config(case="abort", abort_after_accepted=2)
+    assert explicit.model_dump()["abort_after_accepted"] == 2
+    assert explicit.fingerprint() != base.fingerprint()
+    assert scenario.Scenario.model_validate(explicit.model_dump()) == explicit
+
+    clock = Clock()
+    _, manifest, data = sample()
+    sn = "P1H01D01"
+    cfg = config(case="abort", settle_s=6, abort_after_accepted=2)
+    pools, devices = cfg.resolve(manifest, {"candidate": cfg.candidate})
+    events = tmp_path / "events.jsonl"
+    events.write_text(json.dumps(dict(host="H01", instance="H01", seq=0)) + "\n")
+    aborts = []
+    live = {
+        sn: dict(
+            id=1, host_id="test-1", adb_connected=True, status="ONLINE", active_lease_type=None
+        )
+    }
+
+    def control(name, action="status", target=None):
+        return dict(
+            host=name,
+            gaps=0,
+            instance=name,
+            devices=[dict(serial=sn, boot_id="boot0", ready=True, ignore_reboot=False)],
+        )
+
+    def abort(run_id):
+        aborts.append((clock(), run_id))
+        return dict(plan_run_id=run_id, already_terminal=False)
+
+    def observe(_):
+        if clock() == 2:
+            with events.open("a") as f:
+                for seq, row in (
+                    (1, dict(event="reboot_accepted", boot_id="boot0")),
+                    (2, dict(event="rebooted", boot_id="boot1", old_boot_id="boot0")),
+                    (3, dict(event="ready", boot_id="boot1", old_boot_id="boot0", ready=True)),
+                ):
+                    f.write(
+                        json.dumps(dict(host="H01", instance="H01", seq=seq, serial=sn, schema=1, **row))
+                        + "\n"
+                    )
+        elif clock() == 4:
+            with events.open("a") as f:
+                f.write(
+                    json.dumps(
+                        dict(
+                            host="H01",
+                            instance="H01",
+                            seq=4,
+                            serial=sn,
+                            schema=1,
+                            event="reboot_accepted",
+                            boot_id="boot1",
+                        )
+                    )
+                    + "\n"
+                )
+        return {}, {sn: dict(job_id=101, cycles_done=1, last_boot_id="boot1")}, {}
+
+    api = SimpleNamespace(
+        devices=lambda *_: live,
+        preview=lambda *_: {},
+        dispatch=lambda *_: 8,
+        read=lambda *_: dict(data["platform"], status="RUNNING"),
+        abort=abort,
+    )
+    monkeypatch.setattr(execute, "Client", lambda *_: api)
+    env = SimpleNamespace(
+        admit=lambda: None,
+        exchange=None,
+        control=control,
+        observe=observe,
+        paths={"H01": events},
+        instances={"H01": "H01"},
+        shared=tmp_path,
+    )
+    record = {"number": 1}
+    execute.execute(
+        env, cfg, {}, 7, devices, pools[0], record, lambda: True, lambda _: None, clock, clock.sleep
+    )
+    assert aborts == [(4, 8)]

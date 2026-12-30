@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .client import timestamp
+from .evidence import is_ordinary_abort_recovery
 from .timing import seconds
 
 
@@ -55,16 +56,25 @@ def boundaries(record, job, issues):
             issues.fail.add("abort_not_requested_for_job")
         # An ordinary abort must not be attributed to lease loss, recovery,
         # another control request or a non-abort teardown.
+        all_controls = [e for e in events if e["kind"] == "control_abort"]
         if job.get("source") not in (None, "runner_abort"):
             issues.fail.add("abort_source_conflict")
         if job.get("terminal_reason") not in (None, "abort"):
             issues.fail.add("abort_source_conflict")
-        if any(e["kind"] in ("ABORT_LOCAL", "CLEANUP", "lease_invalid") for e in events):
+        if any(
+            e["kind"] in ("CLEANUP", "lease_invalid")
+            or (
+                e["kind"] == "ABORT_LOCAL"
+                and not is_ordinary_abort_recovery(
+                    e, acknowledged=job.get("runner_acknowledged"), controls=all_controls
+                )
+            )
+            for e in events
+        ):
             issues.fail.add("abort_source_conflict")
         if any(e["kind"] in ("teardown", "terminal_reason") and e.get("reason") not in (None, "abort")
                for e in events):
             issues.fail.add("abort_source_conflict")
-        all_controls = [e for e in events if e["kind"] == "control_abort"]
         if all_controls and not controls:
             issues.fail.add("abort_source_conflict")
         if modern:
@@ -73,6 +83,19 @@ def boundaries(record, job, issues):
             issues.compare(job.get("released"), True, "abort_release")
             if terminal:
                 issues.compare(terminal[0].get("debt"), False, "abort_debt")
+            for e in events:
+                if is_ordinary_abort_recovery(
+                    e, acknowledged=job.get("runner_acknowledged"), controls=all_controls
+                ):
+                    t = timestamp(e.get("at"))
+                    if base is not None and request is not None and t is not None:
+                        delta = round(t.timestamp() - base, 6)
+                        if delta + 0.001 < request:
+                            issues.fail.add("abort_source_conflict")
+                        elif delta > record.get("elapsed_s", 0):
+                            issues.missing.add("abort_clock")
+                    elif t is None:
+                        issues.missing.add("abort_clock")
 
     def relative(event):
         t = timestamp(event.get("at"))

@@ -385,10 +385,19 @@ def _patch_advancing_clock(monkeypatch: pytest.MonkeyPatch, mod, *, start: float
         # the fake clock advances it together with time.time().
         return state["now"]
 
+    def fake_monotonic_ns() -> int:
+        return int(state["now"] * 1_000_000_000)
+
     def fake_sleep(seconds: float) -> None:
         state["now"] += float(seconds)
 
-    monkeypatch.setattr(mod, "time", SimpleNamespace(time=fake_time, monotonic=fake_monotonic, sleep=fake_sleep))
+    monkeypatch.setattr(
+        mod, "time",
+        SimpleNamespace(
+            time=fake_time, monotonic=fake_monotonic,
+            monotonic_ns=fake_monotonic_ns, sleep=fake_sleep,
+        ),
+    )
     return state
 
 
@@ -3866,3 +3875,417 @@ def test_v1010_wait_boot_completed_recomputes_deadline_after_stamp_and_rejects_l
     with pytest.raises(RuntimeError, match="within 1s"):
         mod.wait_boot_completed("adb", "SN1", mod.Progress(), 1)
 
+
+
+def _make_nv_blob(items: list[tuple[int, bytes]], *, with_flash_header: bool = False) -> bytes:
+    import struct
+
+    buf = bytearray(b"\x11\x22\x33\x44")
+    for nid, payload in items:
+        buf.extend(struct.pack("<HH", nid, len(payload)))
+        buf.extend(payload)
+        pad = (-len(payload)) & 3
+        if pad:
+            buf.extend(b"\x00" * pad)
+    buf.extend(struct.pack("<HH", 0xFFFF, 0))
+    if not with_flash_header:
+        return bytes(buf)
+    hdr = bytearray(0x200)
+    hdr[0:4] = b"VN\x00\x00"
+    return bytes(hdr) + bytes(buf)
+
+
+def test_parse_xml_nv_backup_ids_and_merge_preserves_calibration(tmp_path: Path) -> None:
+    mod = _load_module()
+    xml_path = tmp_path / "P525AAN.xml"
+    xml_path.write_text(
+        """<BMAConfig>
+  <NVBackup backup="1">
+    <NVItem name="Calibration" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="1"/></NVItem>
+    <NVItem name="IMEI" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="0"/></NVItem>
+    <NVItem name="TD_Calibration" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="1"/></NVItem>
+    <NVItem name="LTE_Cali_Band1" backup="1"><ID>0x9C4</ID><BackupFlag use="1"/></NVItem>
+  </NVBackup>
+</BMAConfig>
+""",
+        encoding="utf-8",
+    )
+    backup_ids = mod.parse_xml_nv_backup_ids(str(xml_path))
+    assert backup_ids == [(0x2, "Calibration"), (0x516, "TD_Calibration"), (0x9C4, "LTE_Cali_Band1")]
+
+    dev_raw = _make_nv_blob(
+        [
+            (0x2, b"\x0b\xff" + b"\xaa" * 10),
+            (0x9C4, b"\x01\x00" + b"\xbb" * 14),
+            (2595, b"\x00" * 9016),
+        ],
+        with_flash_header=True,
+    )
+    pac_nv = _make_nv_blob(
+        [
+            (0x2, b"\x0b\xff" + b"\x00" * 10),
+            (0x9C4, b"\x01\x00" + b"\x00" * 14),
+            (2595, b"\x55" * 4508),
+        ],
+        with_flash_header=False,
+    )
+    merged, stats = mod.merge_unisoc_fixnv(dev_raw, pac_nv, backup_ids)
+    assert stats["copied"] == 2
+    _, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert m_idx[2595][1] == 4508
+    assert merged[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+    assert merged[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
+
+
+def test_merge_unisoc_fixnv_rejects_calibration_mismatch() -> None:
+    mod = _load_module()
+    dev_raw = _make_nv_blob([(0x9C4, b"\x01\x00" + b"\xaa" * 10)], with_flash_header=True)
+    pac_nv = _make_nv_blob([(0x9C4, b"\x01\x00" + b"\x00" * 20)], with_flash_header=False)
+    with pytest.raises(ValueError, match="length mismatch"):
+        mod.merge_unisoc_fixnv(dev_raw, pac_nv, [(0x9C4, "LTE_Cali_Band1")])
+
+
+def test_build_spd_dump_args_with_merged_nv_still_blocks_unmerged_nv(tmp_path: Path) -> None:
+    mod = _load_module()
+    ver_dir = _create_firmware_dir(tmp_path / "fw", family="P525AA", version="v36", models=["MLY-LX2"], plan=_p525aa_plan())
+    merged_path = tmp_path / "l_fixnv1_a_merged.bin"
+    merged_path.write_bytes(b"merged")
+    cmd = mod.build_spd_dump_args(
+        "/usr/local/bin/spd_dump",
+        str(ver_dir / "images"),
+        str(tmp_path / "s.img"),
+        merged_nv=("l_fixnv1_a", str(merged_path)),
+    )
+    written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
+    assert ("l_fixnv1_a", str(merged_path)) in written
+
+
+def test_merge_unisoc_fixnv_rejects_empty_or_unmatched_backup_ids() -> None:
+    mod = _load_module()
+    dev_raw = _make_nv_blob([(0x9C4, b"A" * 16)], with_flash_header=True)
+    pac_nv = _make_nv_blob([(0x9C4, b"B" * 16)], with_flash_header=False)
+    with pytest.raises(ValueError, match="empty"):
+        mod.merge_unisoc_fixnv(dev_raw, pac_nv, [])
+    with pytest.raises(ValueError, match="no NVBackup items matched"):
+        mod.merge_unisoc_fixnv(dev_raw, pac_nv, [(0x777, "missing_on_both")])
+
+
+def test_find_nv_xml_path_unique_nvbackup_and_partition_size(tmp_path: Path) -> None:
+    mod = _load_module()
+    cache_images = tmp_path / "cache" / "images"
+    src_images = tmp_path / "src" / "images"
+    cache_images.mkdir(parents=True)
+    src_images.mkdir(parents=True)
+
+    (cache_images / "a_other.xml").write_text("<BMAConfig><Other/></BMAConfig>", encoding="utf-8")
+    pac_xml = src_images / "P525AAN.xml"
+    pac_xml.write_text(
+        '<BMAConfig><NVBackup backup="1">'
+        '<NVItem name="LTE_Cali_Band1" backup="1"><ID>0x9C4</ID></NVItem>'
+        '</NVBackup><Partitions>'
+        '<Partition id="l_fixnv1_a" size="2" />'
+        '<Partition id="nr_downloadnv_a" size="35" />'
+        '<Partition id="userdata" size="0xFFFFFFFF" />'
+        '</Partitions></BMAConfig>',
+        encoding="utf-8",
+    )
+    # Non-NV XML in local cache is skipped; fallback finds the NV XML in source images dir.
+    assert mod._find_nv_xml_path(str(cache_images), str(src_images)) == str(pac_xml)
+    assert mod.parse_xml_partition_size_bytes(str(pac_xml), "l_fixnv1_a") == 2 * 1024 * 1024
+    assert mod.parse_xml_partition_size_bytes(str(pac_xml), "nr_downloadnv_a") == 35 * 1024 * 1024
+    assert mod.parse_xml_partition_size_bytes(str(pac_xml), "userdata") is None
+    assert mod.parse_xml_partition_size_bytes(str(pac_xml), "absent") is None
+
+    # Lexicographically later XML with <NVBackup> beats an earlier non-NV XML in same dir.
+    (src_images / "a_config.xml").write_text("<BMAConfig><Foo/></BMAConfig>", encoding="utf-8")
+    assert mod._find_nv_xml_path(str(src_images)) == str(pac_xml)
+
+    # Two <NVBackup> XMLs in the same dir are ambiguous -> None (fail-closed).
+    (src_images / "b_other_nv.xml").write_text(
+        '<BMAConfig><NVBackup backup="1"/></BMAConfig>', encoding="utf-8"
+    )
+    assert mod._find_nv_xml_path(str(src_images)) is None
+
+
+def test_load_flash_spec_rejects_multiple_nv_merge_targets(tmp_path: Path) -> None:
+    mod = _load_module()
+    plan = _p525aa_plan()
+    plan["entries"].append({
+        "id": "NV_NR", "file": "nr_nv.bin", "sparse": False,
+        "partitions": ["nr_downloadnv_a"], "flush_type": "NV_COMM", "preserve": True,
+    })
+    ver_dir = _create_firmware_dir(tmp_path / "fw", family="P525AA", version="v36", plan=plan)
+    with pytest.raises(mod.FlashRejectedError, match="multiple NV merge targets"):
+        mod._load_flash_spec(str(ver_dir / "images"), route={"version": "v36"})
+
+
+def test_backup_device_nv_partition_waits_root_and_retries_dd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    dev_nv = _make_nv_blob([(0x9C4, b"D" * 16)], with_flash_header=True)
+    state = {"gs": 0, "dd": 0}
+    calls: list[list[str]] = []
+    _patch_advancing_clock(monkeypatch, mod)
+
+    def fake_adb(_adb: str, _serial: str, args: list, timeout: float = 30):
+        calls.append(list(args))
+        if args == ["root"]:
+            return 0, "restarting adbd as root", ""
+        if args == ["get-state"]:
+            state["gs"] += 1
+            return (0, "offline", "") if state["gs"] == 1 else (0, "device", "")
+        if args and args[0] == "shell" and len(args) > 1 and args[1].startswith("dd "):
+            state["dd"] += 1
+            return (1, "", "device not found") if state["dd"] == 1 else (0, "", "")
+        if args and args[0] == "pull":
+            Path(args[2]).write_bytes(dev_nv)
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(mod, "run_adb", fake_adb)
+    monkeypatch.setattr(
+        mod, "run_spd_dump",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("spd_dump fallback must not run")),
+    )
+    out = tmp_path / "backup.bin"
+    raw, method = mod._backup_device_nv_partition(
+        "adb", "SN1", "/bin/spd_dump", "l_fixnv1_a", "f1", "0x1", "f2", "0x2", str(out),
+        usb_port=None, progress=mod.Progress(), log=[],
+    )
+    assert method == "adb_pull"
+    assert raw == dev_nv
+    assert state["gs"] == 2
+    assert state["dd"] == 2
+    assert ["root"] in calls
+
+
+def _setup_bsl_nv_run(monkeypatch: pytest.MonkeyPatch, mod, tmp_path: Path, *,
+                      nv_part: str = "l_fixnv1_a", nv_id: str = "NV_LTE",
+                      nv_ftype: str = "NV_COMM_SLOT", pac_file: str = "lte_nv.bin",
+                      xml_part_size: str = "2") -> tuple:
+    plan = _p525aa_plan()
+    plan["entries"] = [
+        e for e in plan["entries"] if e.get("id") not in ("NV_LTE", "Super")
+    ]
+    plan["entries"].append({
+        "id": nv_id, "file": pac_file, "sparse": False,
+        "partitions": [nv_part], "flush_type": nv_ftype, "preserve": True,
+    })
+    ver_dir = _create_firmware_dir(
+        tmp_path / "src", family="P525AA", version="v36", models=["MLY-LX2"], plan=plan
+    )
+    images = ver_dir / "images"
+    pac_nv = _make_nv_blob([(0x9C4, b"P" * 16), (0x1234, b"Q" * 8)], with_flash_header=False)
+    (images / pac_file).write_bytes(pac_nv)
+    dev_nv = _make_nv_blob([(0x9C4, b"D" * 16), (0x1234, b"R" * 8)], with_flash_header=True)
+    xml_path = images / "P525AAN.xml"
+    xml_path.write_text(
+        '<BMAConfig><NVBackup backup="1">'
+        '<NVItem name="LTE_Cali_Band1" backup="1"><ID>0x9C4</ID><BackupFlag use="1"/></NVItem>'
+        f'</NVBackup><Partitions><Partition id="{nv_part}" size="{xml_part_size}" />'
+        '</Partitions></BMAConfig>',
+        encoding="utf-8",
+    )
+
+    # Sealed cache missing both XML and nvitem.bin in local images/ (old staging profile).
+    cache_root = tmp_path / "sealed_cache"
+    (cache_root / "images").mkdir(parents=True)
+
+    from contextlib import contextmanager
+
+    class _FakeCacheError(Exception):
+        pass
+
+    @contextmanager
+    def _fake_ensure(*_a, **_kw):
+        yield SimpleNamespace(local_dir=str(cache_root))
+
+    events: list[str] = []
+    captured: dict = {
+        "xml_path": xml_path,
+        "merged_files": [],
+        "merged_bytes": None,
+        "read_part_args": None,
+        "dd_rc": 0,
+        "pull_rc": 0,
+    }
+
+    def fake_run_adb(_adb: str, _serial: str, a: list, timeout: float = 30):
+        if a == ["root"]:
+            return 0, "", ""
+        if a == ["get-state"]:
+            return 0, "device", ""
+        if a and a[0] == "shell" and len(a) > 1 and str(a[1]).startswith("dd "):
+            rc = captured["dd_rc"]
+            return rc, "", "permission denied" if rc else ""
+        if a and a[0] == "pull":
+            if captured["pull_rc"] == 0:
+                Path(a[2]).write_bytes(dev_nv)
+            return captured["pull_rc"], "", "not root"
+        return 0, "", ""
+
+    def fake_run_spd_dump(cmd: list, *_a, **_kw) -> float:
+        if "read_part" in cmd:
+            idx = cmd.index("read_part")
+            captured["read_part_args"] = cmd[idx:idx + 5]
+            Path(cmd[idx + 4]).write_bytes(dev_nv)
+            events.append("backup-spd")
+            return 1.0
+        written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
+        nv_writes = [(p, fp) for p, fp in written if p == nv_part]
+        assert len(nv_writes) == 1, f"expected exactly one write_part for {nv_part}: {nv_writes}"
+        nv_file = Path(nv_writes[0][1])
+        assert nv_file.is_file(), "merged NV file must still exist when spd_dump is invoked"
+        assert nv_file.name.endswith("_merged.bin")
+        captured["merged_files"].append(nv_file)
+        captured["merged_bytes"] = nv_file.read_bytes()
+        events.append("write")
+        return 1.0
+
+    monkeypatch.setattr(mod, "_load_firmware_cache_api", lambda: (_fake_ensure, _FakeCacheError, None))
+    monkeypatch.setattr(mod, "resolve_adb", lambda: "adb")
+    monkeypatch.setattr(mod, "run_adb", fake_run_adb)
+    monkeypatch.setattr(
+        mod, "resolve_firmware_target",
+        lambda args, adb, serial: (
+            str(ver_dir), str(images),
+            {"version_prop": "ro.build.sw_internal_version", "version": "v36"},
+            {"version": "v36", "family": "P525AA"},
+        ),
+    )
+    monkeypatch.setattr(mod, "resolve_spd_dump", lambda route=None: "/bin/spd_dump")
+    monkeypatch.setattr(mod, "_detect_storage_type", lambda *a, **kw: "ufs")
+    monkeypatch.setattr(mod, "resolve_device_usb_port", lambda *a, **kw: "1-1")
+    monkeypatch.setattr(mod, "check_no_unisoc_download_port", lambda **kw: [])
+    monkeypatch.setattr(mod, "getprop",
+                        lambda adb, serial, prop: "v36" if prop == "ro.build.sw_internal_version"
+                        else "userdebug" if prop == "ro.build.type" else "")
+    monkeypatch.setattr(mod, "_capture_pre_reboot_evidence", lambda *a: {})
+    monkeypatch.setattr(mod, "_verify_post_reboot_evidence", lambda *a, **kw: {})
+    monkeypatch.setattr(mod, "_wait_download_port_clear", lambda *a: None)
+    monkeypatch.setattr(mod, "wait_boot_completed", lambda *a: 1.0)
+    monkeypatch.setattr(mod, "_wait_boot_stabilize", lambda *a: 0.0)
+    monkeypatch.setattr(mod, "_firmware_cache_metrics", lambda *a: {})
+    monkeypatch.setattr(mod, "run_spd_dump", fake_run_spd_dump)
+
+    def _acquire(progress, timeout_seconds=7200):
+        events.append("lock")
+        return os.open(str(tmp_path / "host.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+
+    def _release(fd, locked=True):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    monkeypatch.setattr(mod, "acquire_host_lock", _acquire)
+    monkeypatch.setattr(mod, "_release_host_lock", _release)
+
+    orig_backup = mod._backup_device_nv_partition
+
+    def _wrapped_backup(*a, **kw):
+        events.append("backup")
+        return orig_backup(*a, **kw)
+
+    monkeypatch.setattr(mod, "_backup_device_nv_partition", _wrapped_backup)
+
+    args = {
+        "firmware_dir": str(ver_dir),
+        "flash_spl": "never",
+        "skip_battery": True,
+        "verify_root": False,
+        "require_port_binding": False,
+    }
+    return args, events, captured
+
+
+def test_bsl_run_nv_merge_old_sealed_cache_and_critical_section_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, captured = _setup_bsl_nv_run(monkeypatch, mod, tmp_path)
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-1")[1])
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    res = mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock", "enter", "backup", "write", "exit"]
+    assert res["metrics"]["nv_merge"]["backup_method"] == "adb_pull"
+    assert res["metrics"]["nv_merge"]["copied"] == 1
+
+    _, idx = mod.index_unisoc_nv_payload(captured["merged_bytes"])
+    assert idx[0x9C4][1] == 16
+    off = idx[0x9C4][0]
+    assert captured["merged_bytes"][off:off + 16] == b"D" * 16
+    # Temp merge dir cleaned up after run() finishes.
+    assert not captured["merged_files"][0].parent.exists()
+
+
+def test_bsl_run_nv_merge_enter_denied_runs_no_backup_or_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, _captured = _setup_bsl_nv_run(monkeypatch, mod, tmp_path)
+    def _deny(**kw):
+        events.append("enter")
+        raise mod.CriticalSectionDenied("busy")
+    monkeypatch.setattr(mod, "_cs_request_enter", _deny)
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    with pytest.raises(mod.FlashRejectedError, match="critical_section_enter_denied"):
+        mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock", "enter"]
+
+
+def test_bsl_run_nv_merge_spd_fallback_reads_xml_partition_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, captured = _setup_bsl_nv_run(
+        monkeypatch, mod, tmp_path,
+        nv_part="nr_downloadnv_a", nv_id="NV_NR", nv_ftype="NV_COMM",
+        pac_file="nr_nv.bin", xml_part_size="35",
+    )
+    captured["dd_rc"] = 1
+    captured["pull_rc"] = 1
+    _patch_advancing_clock(monkeypatch, mod)
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-2")[1])
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    res = mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock", "enter", "backup", "backup-spd", "write", "exit"]
+    rp = captured["read_part_args"]
+    assert rp is not None
+    assert rp[0] == "read_part" and rp[1] == "nr_downloadnv_a"
+    assert rp[3] == hex(35 * 1024 * 1024)
+    assert res["metrics"]["nv_merge"]["backup_method"] == "spd_dump_read_part"
+
+
+def test_bsl_run_nv_merge_rejects_empty_nvbackup_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, captured = _setup_bsl_nv_run(monkeypatch, mod, tmp_path)
+    captured["xml_path"].write_text(
+        '<BMAConfig><NVBackup backup="1"></NVBackup></BMAConfig>', encoding="utf-8"
+    )
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-3")[1])
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    with pytest.raises(mod.FlashRejectedError, match="empty <NVBackup>"):
+        mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock"]
+
+
+def test_bsl_run_nv_merge_missing_xml_rejected_before_enter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, captured = _setup_bsl_nv_run(monkeypatch, mod, tmp_path)
+    captured["xml_path"].unlink()
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-4")[1])
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    with pytest.raises(mod.FlashRejectedError, match="nv_merge enabled"):
+        mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock"]

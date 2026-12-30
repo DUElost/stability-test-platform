@@ -565,6 +565,18 @@ def collect_unisoc_bsl_relpaths(
         rels.add(f"images/{rel}")
     for _part, rel in spec["rel_parts"]:
         rels.add(f"images/{str(rel).strip().replace(chr(92), '/')}")
+    for item in plan.get("entries") or []:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("id") or "").strip()
+        ftype = str(item.get("flush_type") or "").strip()
+        fname = str(item.get("file") or "").strip()
+        if fname and (fid in ("NV_LTE", "NV_NR") or ftype in ("NV_COMM_SLOT", "NV_COMM")):
+            rels.add(f"images/{fname.replace(chr(92), '/')}")
+    images_dir = version_dir / "images"
+    if images_dir.is_dir():
+        for xml_p in sorted(images_dir.glob("*.xml")):
+            rels.add(f"images/{xml_p.name}")
     if spec["has_super"]:
         if write_trimmed:
             rels.add(_write_super_trimmed(version_dir, spec))
