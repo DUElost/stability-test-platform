@@ -75,6 +75,7 @@ Owner 于 2026-12-09 裁定 V2 控制面收束为 **`PostgreSQL + NATS JetStream
 
 - **备选 A（PG + Redis + gRPC，零新增中间件）**：不采用。虽无需新增进程，但控制面重启发版仍会引发 150 台 Agent 瞬时断连重连，且仍需长期维护 Redis + SAQ + APScheduler 多套并发与选主胶水。
 - **备选 B（引入 Kafka + Redis + Etcd 重型集群）**：不采用。运维与内存开销远超内网单控制面宿主机定位，违背 V2「极简可维护」北极星目标。
+- **备选 C（仿照 Go Agent 将 FastAPI 控制面整体重写为 Go / Rust）**：不采用（Owner 2026-12-30 锁定维持不变，详见 [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。V2 已将高频遥测卸载至 NATS KV、大文件直连对象存储、高频执行下沉至 Go Agent，控制面瓶颈在于存量同步 DB 文件（`#517`）与三代叠加历史代码（`#4689`），而非 Python 语言本身；整站重写会制造高昂停摆成本，若未来实测出现极热消费瓶颈仅考虑单点下沉独立 Go worker。
 - **选定方案（PG + NATS JetStream）**：单二进制 ~20 MB 同时覆盖消息总线、持久化队列与 KV 实时态；控制面滚动重启时 Agent 与 NATS 长连接零中断；长期可物理移除 Redis、SAQ、APScheduler 与 `python-socketio`。
 
 ---
@@ -99,3 +100,4 @@ Owner 于 2026-12-09 裁定 V2 控制面收束为 **`PostgreSQL + NATS JetStream
 - 总纲设计：[`docs/design/2026-12-08-test-plan-workflow-skeleton.md`](../design/2026-12-08-test-plan-workflow-skeleton.md)
 - 过渡登记簿：[`docs/governance/transitions.json`](../governance/transitions.json)
 - 连接预算门禁：`tools/dev/check_db_pool_budget.py`
+- 已裁定维持不变边界：[`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)
