@@ -1,4 +1,4 @@
-"""V2-S5 U2 无前端触发 API（catalog / devices / preview）Pydantic v2 Schema（#4683 v1.2 / #4686）。
+"""V2-S5 无前端触发 API（catalog / devices / preview / dispatch）Pydantic v2 Schema（#4683 v1.3 / #4686 / #4687）。
 
 全部响应经 ``ApiResponse[具体模型]`` 包装；请求模型使用 ``extra="forbid"`` 拒绝未声明字段
 （含任何凭据/密码字段）。所有对外返回的字段均属于独立收窄的安全白名单，不含
@@ -68,6 +68,22 @@ class TriggerV2PreviewIn(BaseModel):
     skip_disarm: Optional[bool] = Field(
         default=None,
         description="禁止字段：V2 触发恒保留 Stage 5A 解除义务，任何非空取值返回 422",
+    )
+
+
+class TriggerDispatchIn(TriggerV2PreviewIn):
+    """``POST /api/v2/triggers/dispatch`` 请求体（preview 同构参数 + 确认指纹 + 可选幂等键）。"""
+
+    confirmation_fingerprint: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="来自 /preview 的不可变确认指纹（stp-v2-trigger-v1:<64hex>）",
+    )
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="按用户作用域隔离的幂等键（24h 有界判重窗）",
     )
 
 
@@ -310,3 +326,24 @@ class TriggerV2PreviewOut(BaseModel):
     confirmation_fingerprint: Optional[str] = None
     monitor_url_template: str = "/execution/plan-runs/{plan_run_id}?section=monitoring"
     delivery_url_template: str = "/execution/plan-runs/{plan_run_id}?section=delivery"
+
+
+# ── dispatch ────────────────────────────────────────────────────────────────
+
+
+class TriggerDispatchOut(BaseModel):
+    """``POST /api/v2/triggers/dispatch`` 响应（脱敏；严禁回吐凭据或 409 新指纹）。"""
+
+    v2_enabled: bool = True
+    workflow_version: int = 2
+    specialty_key: Optional[str] = None
+    plan_id: Optional[int] = None
+    plan_run_id: int
+    root_plan_run_id: int
+    status: str
+    idempotent_replay: bool = False
+    confirmation_fingerprint: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    enqueued_at: Optional[str] = None
+    monitor_url: str
+    delivery_url: str

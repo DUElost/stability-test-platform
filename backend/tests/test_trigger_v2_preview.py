@@ -400,7 +400,7 @@ async def _seed_host(
     host_ip = ip or _next_host_ip()
     hid = host_id or f"u2-host-{uuid.uuid4().hex[:8]}"
     caps = (
-        ["finishing_guard_v2", "atomic_commit", "force_abort"]
+        ["v2_six_stage"]
         if agent_capabilities is None
         else list(agent_capabilities)
     )
@@ -1059,6 +1059,88 @@ async def test_preview_rejects_skip_disarm_and_credentials(
     assert cred_resp.status_code == 422, cred_resp.text
     assert cred_resp.json()["detail"]["code"] == "CREDENTIAL_IN_STEP_PARAMS_FORBIDDEN"
     assert _SECRET_STEP_PASSWORD not in cred_resp.text
+
+
+@pytest.mark.asyncio
+async def test_preview_rejects_nested_params_json(monkeypatch, async_db_factory):
+    _set_v2_env(monkeypatch, enabled=True)
+    await _seed_core_scripts(async_db_factory)
+    _host_id, device_id = await _seed_host_device(async_db_factory)
+    app = _build_app(async_db_factory)
+    nested_secret = "nested-secret-pw"
+
+    async with _client(app) as client:
+        for params in (
+            {"params_json": '{"password": "' + nested_secret + '"}'},
+            {"nested": {"Params_Json": '{"password": "' + nested_secret + '"}'}},
+            {"items": [{"PARAMS_JSON": "{}"}]},
+        ):
+            resp = await client.post(
+                "/api/v2/triggers/preview",
+                json=_monkey_body(
+                    [device_id],
+                    steps=[
+                        {
+                            "step_id": "noop-1",
+                            "stage": "WORKFLOW_STAGE_TEST_LAUNCH",
+                            "action": "builtin:noop",
+                            "params": params,
+                        }
+                    ],
+                ),
+            )
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["detail"]["code"] == "PARAMS_JSON_FORBIDDEN"
+            assert nested_secret not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_host_v2_capable_rejects_v1_only_capabilities(
+    monkeypatch, async_db_factory
+):
+    _set_v2_env(monkeypatch, enabled=True)
+    v1_host = await _seed_host(
+        async_db_factory,
+        agent_capabilities=["usb_net", "flash", "finishing_guard_v2"],
+    )
+    v1_dev = await _seed_device(async_db_factory, v1_host, serial="u2-v1-only")
+    v2_host = await _seed_host(
+        async_db_factory, agent_capabilities=["v2_six_stage"]
+    )
+    v2_dev = await _seed_device(async_db_factory, v2_host, serial="u2-v2-cap")
+    app = _build_app(async_db_factory)
+
+    async with _client(app) as client:
+        resp = await client.get(
+            "/api/v2/triggers/devices",
+            params={"device_ids": f"{v1_dev},{v2_dev}"},
+        )
+    assert resp.status_code == 200, resp.text
+    items = {item["device_id"]: item for item in resp.json()["data"]["devices"]}
+    assert items[v1_dev]["host_v2_capable"] is False
+    assert "host_not_v2_capable" in items[v1_dev]["blocking_reasons"]
+    assert items[v1_dev]["available"] is False
+    assert items[v2_dev]["host_v2_capable"] is True
+
+    # 正反直测能力集判据与 KV agent_version 分支
+    assert trigger_v2_mod._host_v2_capable(
+        SimpleNamespace(agent_capabilities=["usb_net", "flash"]), None
+    ) is False
+    assert trigger_v2_mod._host_v2_capable(
+        SimpleNamespace(agent_capabilities=["finishing_guard_v2", "atomic_commit"]),
+        None,
+    ) is False
+    assert trigger_v2_mod._host_v2_capable(
+        SimpleNamespace(agent_capabilities=["v2_six_stage"]), None
+    ) is True
+    assert trigger_v2_mod._host_v2_capable(
+        None,
+        SimpleNamespace(capabilities=["usb_net"], agent_version="1.9.9"),
+    ) is False
+    assert trigger_v2_mod._host_v2_capable(
+        None,
+        SimpleNamespace(capabilities=["finishing_guard_v2"], agent_version="2.0.0"),
+    ) is True
 
 
 @pytest.mark.asyncio

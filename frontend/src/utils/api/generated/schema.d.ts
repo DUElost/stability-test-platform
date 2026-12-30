@@ -5863,6 +5863,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/triggers/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Trigger Dispatch
+         * @description 原子入队派发 V2 触发：锁内复算确认指纹、按用户作用域幂等、审计留痕。
+         */
+        post: operations["post_trigger_dispatch_api_v2_triggers_dispatch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/triggers/preview": {
         parameters: {
             query?: never;
@@ -7335,6 +7355,11 @@ export interface components {
         /** ApiResponse[TriggerDevicesOut] */
         ApiResponse_TriggerDevicesOut_: {
             data?: components["schemas"]["TriggerDevicesOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[TriggerDispatchOut] */
+        ApiResponse_TriggerDispatchOut_: {
+            data?: components["schemas"]["TriggerDispatchOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[TriggerV2PreviewOut] */
@@ -16725,6 +16750,98 @@ export interface components {
              * @default true
              */
             v2_enabled: boolean;
+        };
+        /**
+         * TriggerDispatchIn
+         * @description ``POST /api/v2/triggers/dispatch`` 请求体（preview 同构参数 + 确认指纹 + 可选幂等键）。
+         */
+        TriggerDispatchIn: {
+            /**
+             * Confirmation Fingerprint
+             * @description 来自 /preview 的不可变确认指纹（stp-v2-trigger-v1:<64hex>）
+             */
+            confirmation_fingerprint: string;
+            /** Device Ids */
+            device_ids?: number[];
+            /** Firmware Manifest Sha256 */
+            firmware_manifest_sha256?: string | null;
+            /** Firmware Object Key */
+            firmware_object_key?: string | null;
+            /**
+             * Idempotency Key
+             * @description 按用户作用域隔离的幂等键（24h 有界判重窗）
+             */
+            idempotency_key?: string | null;
+            /**
+             * Mode
+             * @default declarative
+             * @enum {string}
+             */
+            mode: "declarative" | "plan_id";
+            /** Network Pool Id */
+            network_pool_id?: number | null;
+            /** Plan Id */
+            plan_id?: number | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Serials */
+            serials?: string[];
+            /**
+             * Skip Disarm
+             * @description 禁止字段：V2 触发恒保留 Stage 5A 解除义务，任何非空取值返回 422
+             */
+            skip_disarm?: boolean | null;
+            /** Specialty Key */
+            specialty_key?: string | null;
+            /** Steps */
+            steps?: components["schemas"]["TriggerV2StepIn"][];
+            /** Suite Id */
+            suite_id?: number | null;
+            /** Timeout Seconds */
+            timeout_seconds?: number | null;
+            /** Vbus Slot */
+            vbus_slot?: string | null;
+        };
+        /**
+         * TriggerDispatchOut
+         * @description ``POST /api/v2/triggers/dispatch`` 响应（脱敏；严禁回吐凭据或 409 新指纹）。
+         */
+        TriggerDispatchOut: {
+            /** Confirmation Fingerprint */
+            confirmation_fingerprint?: string | null;
+            /** Delivery Url */
+            delivery_url: string;
+            /** Enqueued At */
+            enqueued_at?: string | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /**
+             * Idempotent Replay
+             * @default false
+             */
+            idempotent_replay: boolean;
+            /** Monitor Url */
+            monitor_url: string;
+            /** Plan Id */
+            plan_id?: number | null;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /** Root Plan Run Id */
+            root_plan_run_id: number;
+            /** Specialty Key */
+            specialty_key?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
+            /**
+             * Workflow Version
+             * @default 2
+             */
+            workflow_version: number;
         };
         /** TriggerExcludedDeviceOut */
         TriggerExcludedDeviceOut: {
@@ -28020,6 +28137,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_TriggerDevicesOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_trigger_dispatch_api_v2_triggers_dispatch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerDispatchIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_TriggerDispatchOut_"];
                 };
             };
             /** @description Validation Error */
