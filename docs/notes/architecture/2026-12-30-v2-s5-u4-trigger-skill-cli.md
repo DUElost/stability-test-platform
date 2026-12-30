@@ -38,11 +38,12 @@ Related ADRs: [ADR-0058](../../adr/ADR-0058-planned-batch-execution.md), [ADR-00
 
 ## Verification
 
-- `/home/debian13/stability-test-platform/.venv/bin/python scripts/run_pytest.py tests/test_v2_trigger_skill_cli.py -v`：**8 passed in 3.96s**（覆盖零第三方依赖 AST 断言与 `-I -S` 隔离运行、S7 frontmatter 与完整 YAML 解析、`.agents/skills` symlink 同源、`check-internal-ip-leak.py` 复用扫描、ADR-0059 禁用词检查、`POST /api/v1/auth/token` `application/x-www-form-urlencoded` 表单与零 Cookie Bearer 请求、4 子命令闭环、`v2_enabled=false` 提示、重复查询参数无 `[]`、缺/冲突 `confirmation_fingerprint` 零请求拦截、409 漂移与幂等冲突及 503 单发中止且剥离异常回吐指纹、凭据脱敏与非法 `STP_BASE_URL` 拦截）。
+- `/home/debian13/stability-test-platform/.venv/bin/python scripts/run_pytest.py tests/test_v2_trigger_skill_cli.py tests/test_source_scan_anchor_ratchet.py -v`：**18 passed in 20.23s**（含 `v2_trigger_skill_cli` 8 项与源扫描否定断言锚点棘轮 10 项；首轮 CI `pr-agent-tests` 曾因 `SKILL.md` 禁用词裸 `assert ... not in` 触发 #2639 棘轮，已改为 `SourceGuard.of_repo_path(...).anchored("name: v2-plan-trigger")` + `assert_absent(...)` 修复）。
+- `/home/debian13/stability-test-platform/.venv/bin/python -m ruff check tests/test_v2_trigger_skill_cli.py .claude/skills/v2-plan-trigger/scripts/v2_trigger.py`：`All checks passed!`。
 - `/home/debian13/stability-test-platform/.venv/bin/python tools/dev/check_governance_surface.py --check --base origin/main`：通过（`[OK] 治理面结构检查通过（阻塞项全绿：S1–S15、S5x）`，含 S7 与 S10）。
 - `/home/debian13/stability-test-platform/.venv/bin/python tools/dev/check-internal-ip-leak.py --check`：通过（`5132 个文件无真实内网主机地址`）。
 - 专项静态检查：`compileall`、`py_compile` 通过；`lint-imports --no-cache` C1–C5 **5 kept, 0 broken**；`tools/dev/check_sync_db_ratchet.py` **77 / 77**（V2 同步鉴权引用 0）。
-- `/home/debian13/stability-test-platform/.venv/bin/python scripts/run_gates.py check:quick`：`schema-at-head` WARN（未配置 `DATABASE_URL` 跳过）、`env-inventory` 通过（373 个读取名）、`ruff` 通过（`All checks passed!`）；随后在 `eslint` 处报 `sh: 1: eslint: not found`（退出码 `1`，因独立 worktree 未安装 `frontend/node_modules`，且主工作树 `frontend/node_modules/.bin/openapi-typescript` 亦缺失）；前端与其余 CI 门禁以远端 6 项 required CI（含 `lint`）结果为准。
+- `/home/debian13/stability-test-platform/.venv/bin/python scripts/run_gates.py check:quick`（首轮提交前）：`schema-at-head` WARN（未配置 `DATABASE_URL` 跳过）、`env-inventory` 通过（373 个读取名）、`ruff` 通过（`All checks passed!`）；随后在 `eslint` 处报 `sh: 1: eslint: not found`（退出码 `1`，因独立 worktree 未安装 `frontend/node_modules`，且主工作树 `frontend/node_modules/.bin/openapi-typescript` 亦缺失）；远端 CI 6 项 required checks 以最新提交结果为准。
 
 ## Revisit
 

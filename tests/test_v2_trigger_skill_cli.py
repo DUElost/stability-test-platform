@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
+from tools.dev.source_anchor import SourceGuard
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / ".claude" / "skills" / "v2-plan-trigger"
 SKILL_MD = SKILL_DIR / "SKILL.md"
@@ -175,7 +177,10 @@ def test_skill_frontmatter_symlink_and_content_hygiene() -> None:
         hits = leak_mod.scan_text(path.read_text(encoding="utf-8"), rel)
         assert hits == [], f"ip/serial leak hit in {rel}: {hits}"
 
-    # Verify required SOP invariants and ADR-0059 strength-word discipline.
+    # Verify required SOP invariants and ADR-0059 strength-word discipline via SourceGuard.
+    skill_guard = SourceGuard.of_repo_path(
+        SKILL_MD.relative_to(REPO_ROOT)
+    ).anchored("name: v2-plan-trigger")
     for required_token in (
         "v2_enabled=false",
         "STP_BASE_URL",
@@ -198,10 +203,13 @@ def test_skill_frontmatter_symlink_and_content_hygiene() -> None:
         "https://stp.example.invalid",
         "dev-demo-01",
     ):
-        assert required_token in skill_text, f"SKILL.md missing required token: {required_token}"
+        assert required_token in skill_guard.text, f"SKILL.md missing required token: {required_token}"
 
     for banned_word in ("严禁", "禁止", "应当", "务必"):
-        assert banned_word not in skill_text, f"ADR-0059 banned strength word in SKILL.md: {banned_word}"
+        skill_guard.assert_absent(
+            banned_word,
+            why=f"ADR-0059 写作约定不得使用强度词 {banned_word!r}",
+        )
 
 
 def test_auth_token_form_urlencoded_and_bearer_without_cookies() -> None:
