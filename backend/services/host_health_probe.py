@@ -619,12 +619,18 @@ def probe_one_host(
     ssh_connect=None,
     collect_round=None,
 ) -> dict[str, Any]:
-    """单机探针：SSH → 对账 → 写 extra → 可选审计。返回摘要（无凭据）。"""
+    """单机探针：短读凭据 → 事务外 SSH 采集 → 短写回 extra → 可选审计（#4259）。
+
+    三段短事务：SSH/远程采集耗时约 50–58s，期间不得持有 DB 会话/连接（否则以
+    ``idle in transaction`` 占住过渡同步池并触发 ``idle_in_transaction_session_timeout``）。
+    返回摘要（无凭据）。
+    """
     ssh_connect = ssh_connect or create_ssh_client
     collect_round = collect_round or collect_probe_round_via_ssh
     now = datetime.now(timezone.utc)
     summary: dict[str, Any] = {"host_id": host_id, "ok": False}
 
+    # 阶段 (a)：短读/迁移事务——读完凭据与纯 Python 标量后立即释放连接回池
     with SessionLocal() as db:
         host = db.get(Host, host_id)
         if host is None:
@@ -634,8 +640,6 @@ def probe_one_host(
             creds, migrated = resolve_host_ssh_credentials(
                 host, inventory_lookup=_resolve_ssh_creds,
             )
-            if migrated:
-                db.add(host)
         except Exception:
             logger.warning(
                 "host_health_probe_creds_failed host=%s", host_id,
@@ -652,92 +656,73 @@ def probe_one_host(
             db.add(host)
             db.commit()
             return summary
-
-        client = None
-        try:
-            host_ip = getattr(host, "ip_address", None) or getattr(host, "ip", None) or ""
-            client = ssh_connect(
-                hostname=host_ip,
-                port=int(getattr(host, "ssh_port", None) or 22),
-                username=creds.user,
-                password=creds.password,
-                key_path=creds.key_path,
-                known_hosts_path=creds.known_hosts_path,
-                timeout=timeout,
-            )
-            cap = (host.extra or {}).get("capacity") if isinstance(host.extra, dict) else {}
-            topo_cap = cap.get("usb_hub_topology") if isinstance(cap, dict) else {}
-            raw_unbound = topo_cap.get("unbound_hubs") if isinstance(topo_cap, dict) else 0
-            unbound_hubs = (
-                int(raw_unbound)
-                if isinstance(raw_unbound, (int, float)) and not isinstance(raw_unbound, bool)
-                else 0
-            )
-            raw_active = cap.get("active_jobs") if isinstance(cap, dict) else 0
-            active_jobs = (
-                int(raw_active)
-                if isinstance(raw_active, (int, float)) and not isinstance(raw_active, bool)
-                else 0
-            )
-            if collect_round is collect_probe_round_via_ssh:
-                round_ = collect_round(
-                    client,
-                    sudo_password=creds.password,
-                    timeout=timeout,
-                    skip_uhubctl=unbound_hubs > 0,
-                )
-            else:
-                round_ = collect_round(
-                    client, sudo_password=creds.password, timeout=timeout,
-                )
-            result = reconcile_agent_health(
-                _agent_reasons_from_extra(host.extra), round_,
-            )
-            host.extra = apply_probe_result_to_extra(
-                host.extra,
-                verdict=result.verdict.value,
-                signals=result.signals,
-                topology=round_.topology.classification,
-                now=now,
-                strike_need=strike_need,
-                uhubctl_status=round_.uhubctl.status,
-                raw_powered_off_ports=round_.uhubctl.powered_off_ports,
-                active_jobs=active_jobs,
-            )
-            probe_block = (host.extra or {}).get(HEALTH_PROBE_EXTRA_KEY, {})
-            strike_open = bool(probe_block.get("strike_open"))
-            powered_off_ports = list(probe_block.get("powered_off_ports") or [])
-            if strike_open and result.verdict == ProbeVerdict.AGENT_MUTE:
-                record_audit(
-                    db,
-                    action="host_health_probe_agent_mute",
-                    resource_type="host",
-                    resource_id=host_id,
-                    details={
-                        "verdict": result.verdict.value,
-                        "signals": list(result.signals),
-                        "topology": round_.topology.classification,
-                        "strike_need": strike_need,
-                    },
-                    username="system",
-                )
+        if migrated:
+            # 凭据迁移必须在本段会话退出前落库，不能因只读会话关闭而丢失
             db.add(host)
             db.commit()
-            summary.update(
-                {
-                    "ok": True,
-                    "verdict": result.verdict.value,
-                    "strike_open": strike_open,
-                    "topology": round_.topology.classification,
-                    "powered_off_ports": powered_off_ports,
-                }
+
+        host_ip = getattr(host, "ip_address", None) or getattr(host, "ip", None) or ""
+        ssh_port = int(getattr(host, "ssh_port", None) or 22)
+        cap = (host.extra or {}).get("capacity") if isinstance(host.extra, dict) else {}
+        topo_cap = cap.get("usb_hub_topology") if isinstance(cap, dict) else {}
+        raw_unbound = topo_cap.get("unbound_hubs") if isinstance(topo_cap, dict) else 0
+        unbound_hubs = (
+            int(raw_unbound)
+            if isinstance(raw_unbound, (int, float)) and not isinstance(raw_unbound, bool)
+            else 0
+        )
+
+    # 阶段 (b)：事务外 SSH 采集（零打开的 Session / 零 DB 事务）
+    client = None
+    probe_exc: Optional[BaseException] = None
+    round_: Optional[ProbeRound] = None
+    try:
+        client = ssh_connect(
+            hostname=host_ip,
+            port=ssh_port,
+            username=creds.user,
+            password=creds.password,
+            key_path=creds.key_path,
+            known_hosts_path=creds.known_hosts_path,
+            timeout=timeout,
+        )
+        if collect_round is collect_probe_round_via_ssh:
+            round_ = collect_round(
+                client,
+                sudo_password=creds.password,
+                timeout=timeout,
+                skip_uhubctl=unbound_hubs > 0,
             )
+        else:
+            round_ = collect_round(
+                client, sudo_password=creds.password, timeout=timeout,
+            )
+    except Exception as exc:
+        probe_exc = exc
+        logger.warning(
+            "host_health_probe_failed host=%s err=%s",
+            host_id, type(exc).__name__,
+        )
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    # 阶段 (c)：短写回事务——现读最新行并 FOR NO KEY UPDATE（防并发心跳丢更新，
+    # 且不阻塞子表 Device/JobInstance 外键的 FOR KEY SHARE）
+    with SessionLocal() as db:
+        host = (
+            db.query(Host)
+            .filter(Host.id == host_id)
+            .with_for_update(key_share=True)
+            .first()
+        )
+        if host is None:
+            summary["error"] = "host_not_found"
             return summary
-        except Exception as exc:
-            logger.warning(
-                "host_health_probe_failed host=%s err=%s",
-                host_id, type(exc).__name__,
-            )
+        if probe_exc is not None:
             host.extra = apply_probe_result_to_extra(
                 host.extra,
                 verdict=PROBE_ERROR_VERDICT,
@@ -748,14 +733,60 @@ def probe_one_host(
             )
             db.add(host)
             db.commit()
-            summary["error"] = type(exc).__name__
+            summary["error"] = type(probe_exc).__name__
             return summary
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    pass
+
+        # 基于现读的最新 extra 计算：SSH 期间并发心跳可能已更新 active_jobs / reasons
+        cap = (host.extra or {}).get("capacity") if isinstance(host.extra, dict) else {}
+        raw_active = cap.get("active_jobs") if isinstance(cap, dict) else 0
+        active_jobs = (
+            int(raw_active)
+            if isinstance(raw_active, (int, float)) and not isinstance(raw_active, bool)
+            else 0
+        )
+        result = reconcile_agent_health(
+            _agent_reasons_from_extra(host.extra), round_,
+        )
+        host.extra = apply_probe_result_to_extra(
+            host.extra,
+            verdict=result.verdict.value,
+            signals=result.signals,
+            topology=round_.topology.classification,
+            now=now,
+            strike_need=strike_need,
+            uhubctl_status=round_.uhubctl.status,
+            raw_powered_off_ports=round_.uhubctl.powered_off_ports,
+            active_jobs=active_jobs,
+        )
+        probe_block = (host.extra or {}).get(HEALTH_PROBE_EXTRA_KEY, {})
+        strike_open = bool(probe_block.get("strike_open"))
+        powered_off_ports = list(probe_block.get("powered_off_ports") or [])
+        if strike_open and result.verdict == ProbeVerdict.AGENT_MUTE:
+            record_audit(
+                db,
+                action="host_health_probe_agent_mute",
+                resource_type="host",
+                resource_id=host_id,
+                details={
+                    "verdict": result.verdict.value,
+                    "signals": list(result.signals),
+                    "topology": round_.topology.classification,
+                    "strike_need": strike_need,
+                },
+                username="system",
+            )
+        db.add(host)
+        db.commit()
+        summary.update(
+            {
+                "ok": True,
+                "verdict": result.verdict.value,
+                "strike_open": strike_open,
+                "topology": round_.topology.classification,
+                "powered_off_ports": powered_off_ports,
+            }
+        )
+        return summary
 
 
 def run_probe_sweep_once(
