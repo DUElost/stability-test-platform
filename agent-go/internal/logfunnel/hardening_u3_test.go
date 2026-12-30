@@ -203,7 +203,8 @@ func TestUNISOCMultiOccurrenceHardlinkSharingAndInodeDedup(t *testing.T) {
 		},
 	}
 
-	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	// Settle is disabled (-1) here to keep this single-tick hardlink/inode-dedup quota test orthogonal (#4707 v1.2 §5).
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{ArchiveSettleWindow: -1, Clock: func() time.Time { return now }})
 	job := engine.JobInfo{JobID: 46971, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-u3", DeviceSerial: "UNI-HL-01", ExecutionEpoch: 1, LeaseFencingToken: 1}
 	var occKeys []string
 	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) {
@@ -325,7 +326,8 @@ func TestUNISOCMultiOccurrenceCopyFallbackPartialQuotaRejection(t *testing.T) {
 		},
 	}
 
-	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	// Settle is disabled (-1) here to keep this single-tick copy-fallback quota rejection test orthogonal (#4707 v1.2 §5).
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{ArchiveSettleWindow: -1, Clock: func() time.Time { return now }})
 	job := engine.JobInfo{JobID: 46972, PlanRunID: 2, RootPlanRunID: 2, HostID: "h-u3", DeviceSerial: "UNI-FB-01", ExecutionEpoch: 1, LeaseFencingToken: 1}
 	var mu sync.Mutex
 	var occKeys []string

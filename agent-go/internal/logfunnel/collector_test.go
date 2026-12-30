@@ -937,3 +937,468 @@ func TestUNISOCCollectorRealADBClientTCP5037SyncInterop(t *testing.T) {
 		t.Fatalf("expected emitted health COLLECTOR_HEALTH_PERMISSION_DENIED, got %v", lastH)
 	}
 }
+
+func makeSingleOccInfo(eventID, eventName, kickDT, proc, tag string) string {
+	return fmt.Sprintf(
+		"{\"event_id\":%q,\"event_name\":%q}\n{\"kick_datetime\":%q,\"proc\":%q,\"tag\":%q}\n",
+		eventID, eventName, kickDT, proc, tag,
+	)
+}
+
+func setRemoteDirFile(dev *fakeDeviceClient, remoteDir, relPath string, data []byte, modTime time.Time) {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	parts := strings.Split(relPath, "/")
+	curDir := remoteDir
+	for i := 0; i < len(parts)-1; i++ {
+		sub := parts[i]
+		subFull := path.Join(curDir, sub)
+		found := false
+		for _, e := range dev.dirs[curDir] {
+			if e.Name == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			dev.dirs[curDir] = append(dev.dirs[curDir], adb.DirEntry{Name: sub, Mode: posixTypeDir | 0o755, ModTime: modTime})
+		}
+		if _, ok := dev.dirs[subFull]; !ok {
+			dev.dirs[subFull] = []adb.DirEntry{}
+		}
+		curDir = subFull
+	}
+	base := parts[len(parts)-1]
+	full := path.Join(curDir, base)
+	dev.files[full] = data
+	dev.fileModTime[full] = modTime
+	updated := false
+	for i, e := range dev.dirs[curDir] {
+		if e.Name == base {
+			dev.dirs[curDir][i] = adb.DirEntry{Name: base, Mode: posixTypeReg | 0o644, Size: uint32(len(data)), ModTime: modTime}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		dev.dirs[curDir] = append(dev.dirs[curDir], adb.DirEntry{Name: base, Mode: posixTypeReg | 0o644, Size: uint32(len(data)), ModTime: modTime})
+	}
+}
+
+func renameRemoteSubdir(dev *fakeDeviceClient, parentDir, oldName, newName string) {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	oldFull := path.Join(parentDir, oldName)
+	newFull := path.Join(parentDir, newName)
+	for i, e := range dev.dirs[parentDir] {
+		if e.Name == oldName {
+			e.Name = newName
+			dev.dirs[parentDir][i] = e
+			break
+		}
+	}
+	oldPrefix := oldFull + "/"
+	dirMoves := make(map[string][]adb.DirEntry)
+	for k, v := range dev.dirs {
+		if k == oldFull {
+			dirMoves[newFull] = v
+			delete(dev.dirs, k)
+		} else if strings.HasPrefix(k, oldPrefix) {
+			dirMoves[newFull+strings.TrimPrefix(k, oldFull)] = v
+			delete(dev.dirs, k)
+		}
+	}
+	for k, v := range dirMoves {
+		dev.dirs[k] = v
+	}
+	fileMoves := make(map[string][]byte)
+	mtMoves := make(map[string]time.Time)
+	for k, v := range dev.files {
+		if strings.HasPrefix(k, oldPrefix) {
+			nk := newFull + strings.TrimPrefix(k, oldFull)
+			fileMoves[nk] = v
+			delete(dev.files, k)
+			if mt, ok := dev.fileModTime[k]; ok {
+				mtMoves[nk] = mt
+				delete(dev.fileModTime, k)
+			}
+		}
+	}
+	for k, v := range fileMoves {
+		dev.files[k] = v
+	}
+	for k, v := range mtMoves {
+		dev.fileModTime[k] = v
+	}
+}
+
+func TestUNISOCCollectorB1TimingAndRegularTarImmediateEmit(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.clock = func() time.Time { return now }
+
+	dirB1 := "JE.103000010"
+	remoteB1 := path.Join(UnisocUniviewRoot, dirB1)
+	infoB1 := makeSingleOccInfo("103000010", "Java Crash", "2026-12-29_10:00:00.123", "com.demo.b1", "system_app_crash")
+
+	dirReg := "JE.103000011"
+	remoteReg := path.Join(UnisocUniviewRoot, dirReg)
+	infoReg := makeSingleOccInfo("103000011", "Java Crash", "2026-12-29_10:00:01.000", "com.demo.reg", "system_app_crash")
+	regTar := compressGzip(t, buildTarBytes(t, map[string][]byte{
+		"001-2026-12-29_10-00-01/DUMPSYS_WINDOW": []byte("regular-tar-payload"),
+	}))
+
+	dev := &fakeDeviceClient{
+		props:       map[string]string{"ro.soc.manufacturer": "UNISOC"},
+		dirs:        map[string][]adb.DirEntry{UnisocUniviewRoot: {{Name: dirB1, Mode: posixTypeDir | 0o755}, {Name: dirReg, Mode: posixTypeDir | 0o755}}},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+	}
+	// T+0s: B-1 dir has only unievent_info + shell exp_main.txt; regular dir has valid .tar.gz.
+	setRemoteDirFile(dev, remoteB1, UniviewInfoFilename, []byte(infoB1), now)
+	setRemoteDirFile(dev, remoteB1, "001-2026-12-29_10-00-00/exp_main.txt", []byte("shell"), now)
+	setRemoteDirFile(dev, remoteReg, UniviewInfoFilename, []byte(infoReg), now)
+	setRemoteDirFile(dev, remoteReg, "001-2026-12-29_10-00-01.tar.gz", regTar, now)
+
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	job := engine.JobInfo{JobID: 47071, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-v2u1", DeviceSerial: "UNI-B1", ExecutionEpoch: 1, LeaseFencingToken: 1}
+	var occs []*agentv2.LogOccurrenceSummary
+	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) { occs = append(occs, o) })
+
+	// T+0s: regular tar.gz emits immediately (zero wait); B-1 shell-only stays pending.
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+0s pollOnce: %v", err)
+	}
+	if len(occs) != 1 || occs[0].GetEventDirName() != dirReg {
+		t.Fatalf("T+0s: expected ONLY regular tar dir %s to emit immediately, got %v", dirReg, occs)
+	}
+
+	// T+2s: write DUMPSYS_ACTIVITY into unsuffixed 001-.../ (unievent_info unchanged).
+	now = now.Add(2 * time.Second)
+	setRemoteDirFile(dev, remoteB1, "001-2026-12-29_10-00-00/DUMPSYS_ACTIVITY", []byte("partial-dump"), now)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+2s pollOnce: %v", err)
+	}
+	if len(occs) != 1 {
+		t.Fatalf("T+2s: unsuffixed dir must NOT emit early, got %d occs", len(occs))
+	}
+
+	// T+5s: identical second tick while still unsuffixed -> MUST STILL NOT emit early (B-1).
+	now = now.Add(3 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+5s pollOnce: %v", err)
+	}
+	if len(occs) != 1 {
+		t.Fatalf("T+5s B-1 regression: static unsuffixed dir emitted early! got %d occs", len(occs))
+	}
+
+	// T+8s: append SYS_WINSCOPE/* + pid_123_half and rename 001-... -> 001-...tar.gz/ (unievent_info unchanged!).
+	now = now.Add(3 * time.Second)
+	setRemoteDirFile(dev, remoteB1, "001-2026-12-29_10-00-00/SYS_WINSCOPE/trace.pb", []byte("winscope"), now)
+	setRemoteDirFile(dev, remoteB1, "001-2026-12-29_10-00-00/pid_123_half", []byte("half"), now)
+	renameRemoteSubdir(dev, remoteB1, "001-2026-12-29_10-00-00", "001-2026-12-29_10-00-00.tar.gz")
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+8s pollOnce: %v", err)
+	}
+	if len(occs) != 1 {
+		t.Fatalf("T+8s: first observation of committed .tar.gz/ dir must wait one more stable tick, got %d occs", len(occs))
+	}
+
+	// T+10s: second stable observation of 001-...tar.gz/ -> emits ONCE with complete payload!
+	now = now.Add(2 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+10s pollOnce: %v", err)
+	}
+	if len(occs) != 2 || occs[1].GetEventDirName() != dirB1 {
+		t.Fatalf("T+10s: expected B-1 dir to emit on 2nd stable committed tick, got %d occs", len(occs))
+	}
+	ent, err := spool.Lookup(occs[1].GetOccurrenceKey())
+	if err != nil {
+		t.Fatalf("Lookup B-1 spool entry: %v", err)
+	}
+	for _, rel := range []string{
+		"001-2026-12-29_10-00-00.tar.gz/DUMPSYS_ACTIVITY",
+		"001-2026-12-29_10-00-00.tar.gz/SYS_WINSCOPE/trace.pb",
+		"001-2026-12-29_10-00-00.tar.gz/pid_123_half",
+	} {
+		if _, err := os.Stat(filepath.Join(ent.LocalDir, rel)); err != nil {
+			t.Fatalf("expected complete file %s in B-1 spool dir: %v", rel, err)
+		}
+	}
+
+	// T+12s: subsequent poll MUST NOT duplicate either occurrence.
+	now = now.Add(2 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+12s pollOnce: %v", err)
+	}
+	if len(occs) != 2 || len(col.pendingSettle) != 0 {
+		t.Fatalf("T+12s: expected no duplicates and empty pendingSettle, got occs=%d pending=%d", len(occs), len(col.pendingSettle))
+	}
+}
+
+func TestUNISOCCollectorCorruptTarFallbackAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC)
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.clock = func() time.Time { return now }
+
+	dirName := "JE.103000020"
+	remoteDir := path.Join(UnisocUniviewRoot, dirName)
+	infoText := makeSingleOccInfo("103000020", "Java Crash", "2026-12-29_11:00:00", "com.demo.corrupt", "system_app_crash")
+	goodGz := compressGzip(t, buildTarBytes(t, map[string][]byte{"001/DUMPSYS_WINDOW": []byte("payload-bytes")}))
+	corruptName := "001-2026-12-29_11-00-00.tar.gz"
+
+	dev := &fakeDeviceClient{
+		props:       map[string]string{"ro.soc.manufacturer": "UNISOC"},
+		dirs:        map[string][]adb.DirEntry{UnisocUniviewRoot: {{Name: dirName, Mode: posixTypeDir | 0o755}}},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+	}
+	setRemoteDirFile(dev, remoteDir, UniviewInfoFilename, []byte(infoText), now)
+	setRemoteDirFile(dev, remoteDir, corruptName, goodGz[:len(goodGz)/2], now)
+	setRemoteDirFile(dev, remoteDir, "001-2026-12-29_11-00-00/DUMPSYS_WINDOW", []byte("complete-dir-payload"), now)
+
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	job := engine.JobInfo{JobID: 47072, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-v2u1", DeviceSerial: "UNI-CORRUPT", ExecutionEpoch: 1, LeaseFencingToken: 1}
+	var occs []*agentv2.LogOccurrenceSummary
+	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) { occs = append(occs, o) })
+
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+0s pollOnce: %v", err)
+	}
+	if len(occs) != 0 {
+		t.Fatalf("T+0s: expected pending while only corrupt tar + unsuffixed dir exist, got %d", len(occs))
+	}
+
+	now = now.Add(21 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+21s pollOnce: %v", err)
+	}
+	if len(occs) != 1 {
+		t.Fatalf("T+21s: expected 1 emitted occurrence after settle expiry, got %d", len(occs))
+	}
+	ent, err := spool.Lookup(occs[0].GetOccurrenceKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ent.LocalDir, corruptName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt %s MUST be excluded from spooled dir, stat err=%v", corruptName, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(ent.LocalDir, "001-2026-12-29_11-00-00/DUMPSYS_WINDOW")); err != nil || string(b) != "complete-dir-payload" {
+		t.Fatalf("expected valid expanded dir payload in spool, got %q err=%v", string(b), err)
+	}
+	if _, recorded := col.seenArchives[dirName][corruptName]; recorded {
+		t.Fatalf("corrupt archive %s MUST NOT be recorded in seenArchives", corruptName)
+	}
+}
+
+func TestUNISOCCollectorThrottledNoTarTimeoutAndRebootExempt(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.clock = func() time.Time { return now }
+
+	jeDir := "JE.103000030"
+	anrDir := "ANR.103000031"
+	rebootDir := "Reboot.103000032"
+	rebootInfo := "{\"event_id\":\"103000032\",\"event_name\":\"Boot Category\"}\n" +
+		"{\"kick_datetime\":\"2026-12-29_12:00:00\",\"reboot_reason\":\"ap_watchdog\"}\n"
+
+	dev := &fakeDeviceClient{
+		props: map[string]string{"ro.soc.manufacturer": "UNISOC"},
+		dirs: map[string][]adb.DirEntry{
+			UnisocUniviewRoot: {
+				{Name: jeDir, Mode: posixTypeDir | 0o755},
+				{Name: anrDir, Mode: posixTypeDir | 0o755},
+				{Name: rebootDir, Mode: posixTypeDir | 0o755},
+			},
+		},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+	}
+	setRemoteDirFile(dev, path.Join(UnisocUniviewRoot, jeDir), UniviewInfoFilename, []byte(makeSingleOccInfo("103000030", "Java Crash", "2026-12-29_12:00:00", "com.demo.je", "system_app_crash")), now)
+	setRemoteDirFile(dev, path.Join(UnisocUniviewRoot, anrDir), UniviewInfoFilename, []byte(makeSingleOccInfo("103000031", "ANR", "2026-12-29_12:00:00", "com.demo.anr", "system_app_anr")), now)
+	setRemoteDirFile(dev, path.Join(UnisocUniviewRoot, rebootDir), UniviewInfoFilename, []byte(rebootInfo), now)
+
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	job := engine.JobInfo{JobID: 47073, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-v2u1", DeviceSerial: "UNI-THROTTLE", ExecutionEpoch: 1, LeaseFencingToken: 1}
+	var occs []*agentv2.LogOccurrenceSummary
+	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) { occs = append(occs, o) })
+
+	// T+0s: Reboot without tar emits immediately; JE & ANR wait for settle window.
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+0s pollOnce: %v", err)
+	}
+	if len(occs) != 1 || occs[0].GetEventDirName() != rebootDir {
+		t.Fatalf("T+0s: expected ONLY Reboot without tar to emit immediately, got %v", occs)
+	}
+
+	// T+21s: throttled JE & ANR expire settle window and emit to preserve Count/MTBF.
+	now = now.Add(21 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("T+21s pollOnce: %v", err)
+	}
+	if len(occs) != 3 || len(col.seenOccKeys) != 3 || len(col.pendingSettle) != 0 {
+		t.Fatalf("T+21s: expected all 3 emitted/seen and empty pendingSettle, got occs=%d seen=%d pending=%d", len(occs), len(col.seenOccKeys), len(col.pendingSettle))
+	}
+}
+
+func TestUNISOCCollectorMixedMultiOccurrenceAndFlushFinalDrain(t *testing.T) {
+	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.clock = func() time.Time { return now }
+
+	dirName := "JE.103000040"
+	remoteDir := path.Join(UnisocUniviewRoot, dirName)
+	infoText := "{\"event_id\":\"103000040\",\"event_name\":\"Java Crash\"}\n" +
+		"{\"kick_datetime\":\"2026-12-29_13:00:01\",\"proc\":\"com.demo.ready\",\"tag\":\"system_app_crash\"}\n" +
+		"{\"kick_datetime\":\"2026-12-29_13:00:05\",\"proc\":\"com.demo.pending\",\"tag\":\"system_app_crash\"}\n"
+	readyTarName := "001-2026-12-29_13-00-01.tar.gz"
+	readyTar := compressGzip(t, buildTarBytes(t, map[string][]byte{"001/DUMPSYS_WINDOW": []byte("ready-tar")}))
+	pendingDirName := "002-2026-12-29_13-00-05"
+
+	dev := &fakeDeviceClient{
+		props:       map[string]string{"ro.soc.manufacturer": "UNISOC"},
+		dirs:        map[string][]adb.DirEntry{UnisocUniviewRoot: {{Name: dirName, Mode: posixTypeDir | 0o755}}},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+	}
+	setRemoteDirFile(dev, remoteDir, UniviewInfoFilename, []byte(infoText), now)
+	setRemoteDirFile(dev, remoteDir, readyTarName, readyTar, now)
+	setRemoteDirFile(dev, remoteDir, pendingDirName+"/DUMPSYS_ACTIVITY", []byte("writing"), now)
+
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	job := engine.JobInfo{JobID: 47074, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-v2u1", DeviceSerial: "UNI-MIXED", ExecutionEpoch: 1, LeaseFencingToken: 1}
+	var occs []*agentv2.LogOccurrenceSummary
+	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) { occs = append(occs, o) })
+
+	// Tick 1: emits ONLY ready regular tar occurrence; pending unsuffixed occurrence stays pending.
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("tick 1 pollOnce: %v", err)
+	}
+	if len(occs) != 1 || !strings.Contains(occs[0].GetIssueSignature(), "com.demo.ready") {
+		t.Fatalf("tick 1: expected only com.demo.ready, got %v", occs)
+	}
+	ent1, err := spool.Lookup(occs[0].GetOccurrenceKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ent1.LocalDir, readyTarName)); err != nil {
+		t.Fatalf("expected %s in occ1 spool dir: %v", readyTarName, err)
+	}
+	if _, err := os.Stat(filepath.Join(ent1.LocalDir, pendingDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sibling pending dir %s MUST NOT leak into occ1 spool dir", pendingDirName)
+	}
+
+	// Tick 2 (still in window): occ1 MUST NOT duplicate; occ2 still pending.
+	now = now.Add(3 * time.Second)
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("tick 2 pollOnce: %v", err)
+	}
+	if len(occs) != 1 || len(col.pendingSettle) != 1 {
+		t.Fatalf("tick 2: expected occs=1 pending=1, got occs=%d pending=%d", len(occs), len(col.pendingSettle))
+	}
+
+	// FlushFinal drains occ2 immediately and clears pendingSettle.
+	wm, err := col.FlushFinal(context.Background(), job)
+	if err != nil {
+		t.Fatalf("FlushFinal: %v", err)
+	}
+	if !wm.Complete || wm.OccurrenceCount != 2 || len(col.pendingSettle) != 0 {
+		t.Fatalf("FlushFinal: expected Complete=true Occ=2 pending=0, got wm=%+v pending=%d", wm, len(col.pendingSettle))
+	}
+	if len(occs) != 2 || !strings.Contains(occs[1].GetIssueSignature(), "com.demo.pending") {
+		t.Fatalf("expected occ2 com.demo.pending, got %v", occs)
+	}
+	ent2, err := spool.Lookup(occs[1].GetOccurrenceKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ent2.LocalDir, readyTarName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sibling archive %s MUST NOT leak into occ2 spool dir", readyTarName)
+	}
+	if _, err := os.Stat(filepath.Join(ent2.LocalDir, pendingDirName, "DUMPSYS_ACTIVITY")); err != nil {
+		t.Fatalf("expected %s payload in occ2 spool dir: %v", pendingDirName, err)
+	}
+}
+
+func TestUNISOCCollectorReusedDirBaselineArchiveIsolationAndPendingCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	spool, err := OpenSpool(filepath.Join(t.TempDir(), "spool"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.clock = func() time.Time { return now }
+
+	dirName := "JE.103000050"
+	remoteDir := path.Join(UnisocUniviewRoot, dirName)
+	oldInfo := makeSingleOccInfo("103000050", "Java Crash", "2026-12-29_13:00:00", "com.demo.old", "system_app_crash")
+	oldTarName := "001-2026-12-29_13-00-00.tar.gz"
+	oldTar := compressGzip(t, buildTarBytes(t, map[string][]byte{"001/DUMPSYS_WINDOW": []byte("old-baseline-tar")}))
+
+	dev := &fakeDeviceClient{
+		props:       map[string]string{"ro.soc.manufacturer": "UNISOC"},
+		dirs:        map[string][]adb.DirEntry{UnisocUniviewRoot: {{Name: dirName, Mode: posixTypeDir | 0o755}}},
+		files:       map[string][]byte{},
+		fileModTime: map[string]time.Time{},
+	}
+	setRemoteDirFile(dev, remoteDir, UniviewInfoFilename, []byte(oldInfo), now)
+	setRemoteDirFile(dev, remoteDir, oldTarName, oldTar, now)
+
+	col := NewUNISOCCollector(dev, spool, CollectorConfig{Clock: func() time.Time { return now }})
+	job := engine.JobInfo{JobID: 47075, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-v2u1", DeviceSerial: "UNI-ISO", ExecutionEpoch: 1, LeaseFencingToken: 1}
+	var occs []*agentv2.LogOccurrenceSummary
+	col.SetEmitters(nil, func(o *agentv2.LogOccurrenceSummary) { occs = append(occs, o) })
+
+	if _, err := col.FreezeBaseline(context.Background(), job); err != nil {
+		t.Fatalf("FreezeBaseline: %v", err)
+	}
+
+	// Post-baseline append adds 002-new.tar.gz and new occurrence.
+	now = now.Add(10 * time.Second)
+	newInfo := oldInfo + "{\"kick_datetime\":\"2026-12-29_14:00:10\",\"proc\":\"com.demo.new\",\"tag\":\"system_app_crash\"}\n"
+	newTarName := "002-2026-12-29_14-00-10.tar.gz"
+	newTar := compressGzip(t, buildTarBytes(t, map[string][]byte{"002/DUMPSYS_WINDOW": []byte("new-tar")}))
+	setRemoteDirFile(dev, remoteDir, UniviewInfoFilename, []byte(newInfo), now)
+	setRemoteDirFile(dev, remoteDir, newTarName, newTar, now)
+
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("pollOnce: %v", err)
+	}
+	if len(occs) != 1 || !strings.Contains(occs[0].GetIssueSignature(), "com.demo.new") {
+		t.Fatalf("expected 1 new occurrence, got %v", occs)
+	}
+	ent, err := spool.Lookup(occs[0].GetOccurrenceKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ent.LocalDir, oldTarName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("baseline archive %s MUST NOT be copied/linked into new occurrence spool dir", oldTarName)
+	}
+	if _, err := os.Stat(filepath.Join(ent.LocalDir, newTarName)); err != nil {
+		t.Fatalf("expected new archive %s in spool dir: %v", newTarName, err)
+	}
+
+	// Seed a stale pendingSettle entry for dirName and verify len(toEmit)==0 clears it.
+	col.mu.Lock()
+	col.pendingSettle["stale-occ-key"] = &pendingSettleEntry{dirName: dirName, firstSeen: now}
+	col.mu.Unlock()
+	now = now.Add(5 * time.Second)
+	setRemoteDirFile(dev, remoteDir, "touch.txt", []byte("x"), now) // change dir sig so ingestDir runs
+	if err := col.pollOnce(context.Background(), job); err != nil {
+		t.Fatalf("cleanup pollOnce: %v", err)
+	}
+	if len(col.pendingSettle) != 0 {
+		t.Fatalf("expected stale pendingSettle cleared when len(toEmit)==0, got %d", len(col.pendingSettle))
+	}
+}
