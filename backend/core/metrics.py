@@ -775,6 +775,17 @@ db_deadlock_total = Counter(
     ['engine'],  # sync | async
 ) if PROMETHEUS_AVAILABLE else _MockMetric()
 
+# #4259：运行期 PG 会话级超时护栏（lock_timeout 默认 5000ms / 55P03；
+# idle_in_transaction_session_timeout 默认 30000ms / 25P03）触发的计数。
+# 稳态为 0：任何增量都说明某条路径等锁或空闲持事务超过了会话默认值；护栏把
+# 原本会抽干整池的故障收窄成单请求快失败，本指标负责让它可见而非静默。
+# kind 值域严格限定 lock_timeout | idle_in_tx（与 database.py 分类器同一白名单）。
+db_session_timeout_total = Counter(
+    'stability_db_session_timeout_total',
+    'PostgreSQL session timeout guardrails hit (lock_timeout 55P03 / idle_in_transaction_session_timeout 25P03)',
+    ['engine', 'kind'],  # engine: sync | async；kind: lock_timeout | idle_in_tx
+) if PROMETHEUS_AVAILABLE else _MockMetric()
+
 # 锁序修复（#1959/#1980/#1985/#2022）消掉了「环路等待」，但**代价会转移到普通等待**：
 # 保留清理事务持有 plan_run 与候选子树行锁期间，热路径（complete / 批量续租）会在同一
 # 批行上排队；反向亦然。这类等待对 `stability_db_deadlock_total` **完全不可见**——
@@ -1633,6 +1644,22 @@ def record_db_deadlock(engine_label: str) -> None:
     label = (engine_label or "unknown")[:16]
     try:
         db_deadlock_total.labels(engine=label).inc()
+    except (TypeError, ValueError):
+        return
+
+
+_DB_SESSION_TIMEOUT_KINDS = frozenset({"lock_timeout", "idle_in_tx"})
+
+
+def record_db_session_timeout(engine_label: str, kind: str) -> None:
+    """#4259：按引擎与种类累计 PG 会话超时护栏触发（55P03 / 25P03）。"""
+    if not PROMETHEUS_AVAILABLE:
+        return
+    label = (engine_label or "unknown")[:16]
+    if kind not in _DB_SESSION_TIMEOUT_KINDS:
+        return
+    try:
+        db_session_timeout_total.labels(engine=label, kind=kind).inc()
     except (TypeError, ValueError):
         return
 

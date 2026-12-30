@@ -108,8 +108,8 @@ PINNED_SCRIPTS: dict[str, str] = {
 #: 1.0.12 并移除此条。
 #:
 #: 12-24 #4659 登记 flash_firmware_unisoc_bsl_vbus 1.0.1，复核后以 1.0.2 补强并追平模板。
-#: 12-25 #4660 入口竞态根治发布 1.0.3（新工具 spd_dump_vbus@20261225）；生产尚未
-#: `--publish` + `scan` 激活，pin 暂留 1.0.2，激活后追平 1.0.3 并移除此例外。
+#: 12-25 #4660 入口竞态根治发布 1.0.3（新工具 spd_dump_vbus@20261225）；12-29 生产已完成
+#: `--publish` + `scan` 激活并在 P532AA 真机完成金丝雀与切电入口回归，模板 pin 追平 1.0.3。
 EXCEPTIONS: dict[str, tuple[str, str]] = {
     "script:powercycle_adb_patrol": (
         "1.0.1",
@@ -125,11 +125,6 @@ EXCEPTIONS: dict[str, tuple[str, str]] = {
         "1.0.11",
         "#4387 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl@1.0.12 后，"
         "将 flash_unisoc_bsl.json 模板 pin 追平至 1.0.12 并移除此例外",
-    ),
-    "script:flash_firmware_unisoc_bsl_vbus": (
-        "1.0.2",
-        "#4660 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl_vbus@1.0.3 后，"
-        "将 flash_unisoc_bsl_vbus.json 模板 pin 追平至 1.0.3 并移除此例外",
     ),
 }
 

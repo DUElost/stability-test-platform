@@ -19,10 +19,11 @@ const maxPullAttemptsPerEntry = 3
 
 // CollectorConfig tunes MTK and UNISOC single-reconciler 4B collectors.
 type CollectorConfig struct {
-	PollInterval   time.Duration
-	HealthInterval time.Duration
-	PullLimits     PullLimits
-	Clock          func() time.Time
+	PollInterval        time.Duration
+	HealthInterval      time.Duration
+	ArchiveSettleWindow time.Duration
+	PullLimits          PullLimits
+	Clock               func() time.Time
 }
 
 func (c CollectorConfig) withDefaults() CollectorConfig {
@@ -32,6 +33,9 @@ func (c CollectorConfig) withDefaults() CollectorConfig {
 	}
 	if out.HealthInterval <= 0 {
 		out.HealthInterval = DefaultHealthInterval
+	}
+	if out.ArchiveSettleWindow == 0 {
+		out.ArchiveSettleWindow = DefaultArchiveSettleWindow
 	}
 	out.PullLimits = out.PullLimits.withDefaults()
 	if out.Clock == nil {

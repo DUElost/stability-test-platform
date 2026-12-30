@@ -34,12 +34,20 @@ const (
 // hardlinkFile is indirection solely for deterministic cross-device fallback testing.
 var hardlinkFile = os.Link
 
+type pendingSettleEntry struct {
+	dirName     string
+	firstSeen   time.Time
+	observation string
+}
+
 // UNISOCCollector implements the single-reconciler UNISOC uniview Stage 4B log funnel
 // (ADR-0076 D2/D3, ADR-0032 D8, ADR-0062 D2.5):
 //   - monitors ONLY /data/ylog/uniview_exception
-//   - tracks per-directory remote content signatures (size+mtime/hash of unievent_info)
-//     so reused {Type}.{event_id} directories (#2010) appending new crashes post-baseline
-//     are reliably detected without re-pulling unchanged historical directories
+//   - tracks per-directory remote content signatures (size+mtime/hash of unievent_info
+//     combined with remote directory entry digest) so reused {Type}.{event_id} directories
+//     (#2010) appending new crashes or committing/renaming archives post-baseline are
+//     reliably detected without re-pulling unchanged historical directories
+//   - validates archive candidates physically and enforces bounded settle before emitting
 //   - handles write-in-progress races (missing/empty unievent_info is retried, NEVER
 //     permanently black-holed)
 //   - enforces #2083 normalboot filtering and ADR-0062 §3 canonical occurrence_key
@@ -58,7 +66,10 @@ type UNISOCCollector struct {
 	lastHealth         agentv2.CollectorHealthStatus
 	dirProcessedSig    map[string]string
 	baselineOccKeys    map[string]struct{}
+	baselineArchives   map[string]map[string]struct{}
 	seenOccKeys        map[string]struct{}
+	seenArchives       map[string]map[string]struct{}
+	pendingSettle      map[string]*pendingSettleEntry
 	pullFailures       map[string]int
 	incompleteAttempts map[string]int
 	seq                uint64
@@ -75,7 +86,10 @@ func NewUNISOCCollector(dev DeviceClient, spool *SpoolManager, cfg CollectorConf
 		lastHealth:         agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_UNSPECIFIED,
 		dirProcessedSig:    make(map[string]string),
 		baselineOccKeys:    make(map[string]struct{}),
+		baselineArchives:   make(map[string]map[string]struct{}),
 		seenOccKeys:        make(map[string]struct{}),
+		seenArchives:       make(map[string]map[string]struct{}),
+		pendingSettle:      make(map[string]*pendingSettleEntry),
 		pullFailures:       make(map[string]int),
 		incompleteAttempts: make(map[string]int),
 	}
@@ -132,11 +146,12 @@ func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInf
 
 	baseSigs := make(map[string]string, len(dirs))
 	baseKeys := make(map[string]struct{})
+	baseArchives := make(map[string]map[string]struct{})
 	for _, dirName := range dirs {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		sig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
+		infoSig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
 		if statErr != nil {
 			if engine.HealthStatusFromError(statErr) == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
 				he := ClassifyIOError(statErr, "unisoc_baseline_stat:"+dirName)
@@ -150,6 +165,31 @@ func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInf
 			// post-baseline writes into it are not missed.
 			continue
 		}
+		entries, listErr := c.listUniviewSubdirEntries(ctx, info.DeviceSerial, dirName)
+		if listErr != nil {
+			if engine.HealthStatusFromError(listErr) == agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED {
+				he := ClassifyIOError(listErr, "unisoc_baseline_list:"+dirName)
+				c.setHealth(he.CollectorHealthStatus(), true)
+				return 0, he
+			}
+			continue
+		}
+		archSet := make(map[string]struct{})
+		for _, ent := range entries {
+			if ent.Name == "" || ent.Name == "." || ent.Name == ".." {
+				continue
+			}
+			if (ent.Mode & posixTypeMask) == posixTypeLink {
+				continue
+			}
+			if isUniviewArchiveEntryName(ent.Name) {
+				archSet[ent.Name] = struct{}{}
+			}
+		}
+		if len(archSet) > 0 {
+			baseArchives[dirName] = archSet
+		}
+		sig := infoSig + "|e=" + digestRemoteDirEntries(entries)
 		text, pullErr := c.pullUniviewInfoText(ctx, info.DeviceSerial, dirName)
 		if pullErr != nil {
 			if isPermissionDeniedError(pullErr) {
@@ -190,6 +230,16 @@ func (c *UNISOCCollector) FreezeBaseline(ctx context.Context, info engine.JobInf
 	}
 	for k := range baseKeys {
 		c.baselineOccKeys[k] = struct{}{}
+	}
+	for d, archs := range baseArchives {
+		dst := c.baselineArchives[d]
+		if dst == nil {
+			dst = make(map[string]struct{}, len(archs))
+			c.baselineArchives[d] = dst
+		}
+		for name := range archs {
+			dst[name] = struct{}{}
+		}
 	}
 	c.baselineFrozen = nowMs
 	c.lastPollOK = nowMs
@@ -235,12 +285,13 @@ func (c *UNISOCCollector) Run(
 	}
 }
 
-// FlushFinal performs one final Stage 5B drain pass and returns the authoritative watermark.
+// FlushFinal performs one final Stage 5B drain pass (forcing any pending settle
+// occurrences to materialize to preserve Count/MTBF) and returns the authoritative watermark.
 func (c *UNISOCCollector) FlushFinal(ctx context.Context, info engine.JobInfo) (engine.CollectorWatermark, error) {
 	if err := ctx.Err(); err != nil {
 		return c.snapshotWatermark(false), err
 	}
-	pollErr := c.pollOnce(ctx, info)
+	pollErr := c.pollOnceWithMode(ctx, info, true)
 	wm := c.snapshotWatermark(pollErr == nil)
 	if pollErr != nil {
 		c.emitHealth(info, wm.LastHealth, "unisoc_flush_final_error:"+pollErr.Error())
@@ -251,6 +302,10 @@ func (c *UNISOCCollector) FlushFinal(ctx context.Context, info engine.JobInfo) (
 }
 
 func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) error {
+	return c.pollOnceWithMode(ctx, info, false)
+}
+
+func (c *UNISOCCollector) pollOnceWithMode(ctx context.Context, info engine.JobInfo, flushFinal bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -270,7 +325,7 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 			return err
 		}
 
-		remoteSig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
+		infoSig, exists, statErr := c.probeUniviewInfoSig(ctx, info.DeviceSerial, dirName)
 		if statErr != nil {
 			he := ClassifyIOError(statErr, "unisoc_stat:"+dirName)
 			c.setHealth(he.CollectorHealthStatus(), false)
@@ -286,21 +341,37 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 			continue
 		}
 
+		entries, listErr := c.listUniviewSubdirEntries(ctx, info.DeviceSerial, dirName)
+		if listErr != nil {
+			if isNotFoundError(listErr) {
+				// Disappeared between Stat64 and List; do not mark processed.
+				continue
+			}
+			he := ClassifyIOError(listErr, "unisoc_list:"+dirName)
+			c.setHealth(he.CollectorHealthStatus(), false)
+			c.emitHealth(info, he.CollectorHealthStatus(), he.Error())
+			if firstErr == nil {
+				firstErr = he
+			}
+			continue
+		}
+		remoteSig := infoSig + "|e=" + digestRemoteDirEntries(entries)
+
 		c.mu.Lock()
 		prevSig := c.dirProcessedSig[dirName]
 		fails := c.pullFailures[dirName+"|"+remoteSig]
+		hasPending := c.hasPendingSettleForDirLocked(dirName)
 		c.mu.Unlock()
 
-		// Fast path: if remote size+mtime matches the prefix of prevSig, check whether
-		// we already processed this exact revision.
-		if prevSig != "" && (prevSig == remoteSig || strings.HasPrefix(prevSig, remoteSig+"|h=")) {
+		// Fast path: skip unchanged directories ONLY when no occurrence is waiting to settle.
+		if !hasPending && prevSig != "" && (prevSig == remoteSig || strings.HasPrefix(prevSig, remoteSig+"|h=")) {
 			continue
 		}
 		if fails >= maxPullAttemptsPerEntry {
 			continue
 		}
 
-		finalSig, markDone, ingestErr := c.ingestDir(ctx, info, dirName, remoteSig)
+		finalSig, markDone, ingestErr := c.ingestDir(ctx, info, dirName, remoteSig, flushFinal)
 		if ingestErr != nil {
 			he := ClassifyIOError(ingestErr, "ingest_unisoc:"+dirName)
 			failKey := dirName + "|" + remoteSig
@@ -348,13 +419,15 @@ func (c *UNISOCCollector) pollOnce(ctx context.Context, info engine.JobInfo) err
 }
 
 // ingestDir pulls dirName into an isolated staging directory, parses ALL reportable
-// occurrences, emits unseen post-baseline occurrences with unique canonical occurrence_keys,
-// and returns (effectiveSig, markProcessed, err).
+// occurrences, validates archive candidates with bounded settle (v1.2 §2.2/§2.3),
+// emits ready unseen post-baseline occurrences with isolated spool directories and
+// unique canonical occurrence_keys, and returns (effectiveSig, markProcessed, err).
 func (c *UNISOCCollector) ingestDir(
 	ctx context.Context,
 	info engine.JobInfo,
 	dirName string,
 	remoteSig string,
+	flushFinal bool,
 ) (string, bool, error) {
 	stagingParent := ""
 	if c.spool != nil {
@@ -367,11 +440,8 @@ func (c *UNISOCCollector) ingestDir(
 	if err != nil {
 		return "", false, ClassifyIOError(err, "mktemp_unisoc_pull")
 	}
-	cleanupTmp := true
 	defer func() {
-		if cleanupTmp {
-			_ = os.RemoveAll(tmpDir)
-		}
+		_ = os.RemoveAll(tmpDir)
 	}()
 
 	remotePath := path.Join(UnisocUniviewRoot, dirName)
@@ -404,8 +474,9 @@ func (c *UNISOCCollector) ingestDir(
 
 	case UnisocParseNormalbootOnly:
 		// #2083 invariant: normalboot-only dir is NOT a reportable anomaly.
-		// Record effectiveSig so unchanged dir isn't re-pulled, while any later
-		// crash appended to this dir will change remoteSig and be picked up.
+		// Clear any stale pending settle entries and record effectiveSig so unchanged
+		// dir isn't re-pulled, while any later crash appended will change remoteSig.
+		c.clearPendingSettleForDir(dirName)
 		return effectiveSig, true, nil
 	}
 
@@ -446,15 +517,60 @@ func (c *UNISOCCollector) ingestDir(
 		seenBatch[occKey] = struct{}{}
 		toEmit = append(toEmit, pendingOcc{meta: occ, occKey: occKey})
 	}
+	excludedArchives := c.excludedArchivesForDirLocked(dirName)
 	c.mu.Unlock()
 
 	if len(toEmit) == 0 {
+		c.clearPendingSettleForDir(dirName)
 		return effectiveSig, true, nil
 	}
 
-	nowMs := c.cfg.Clock().UnixMilli()
-	sourceDir := tmpDir
-	for i, item := range toEmit {
+	usedArchives := make(map[string]struct{})
+	activePending := make(map[string]struct{})
+	isRebootDir := strings.HasPrefix(strings.ToLower(dirName), "reboot")
+	now := c.cfg.Clock()
+	nowMs := now.UnixMilli()
+	pendingCount := 0
+
+	for _, item := range toEmit {
+		match := matchUniviewArchiveInDir(tmpDir, item.meta, excludedArchives, usedArchives)
+		if match.Name != "" {
+			usedArchives[match.Name] = struct{}{}
+		}
+
+		c.mu.Lock()
+		settle, ok := c.pendingSettle[item.occKey]
+		if !ok {
+			settle = &pendingSettleEntry{
+				dirName:   dirName,
+				firstSeen: now,
+			}
+			c.pendingSettle[item.occKey] = settle
+		}
+		firstSeen := settle.firstSeen
+		prevObs := settle.observation
+		c.mu.Unlock()
+
+		ready, nextObs := evaluateArchiveSettle(
+			match,
+			prevObs,
+			firstSeen,
+			now,
+			c.cfg.ArchiveSettleWindow,
+			isRebootDir,
+			flushFinal,
+		)
+		if !ready {
+			c.mu.Lock()
+			if cur := c.pendingSettle[item.occKey]; cur != nil {
+				cur.observation = nextObs
+			}
+			c.mu.Unlock()
+			activePending[item.occKey] = struct{}{}
+			pendingCount++
+			continue
+		}
+
 		var targetDir string
 		if c.spool != nil {
 			dir, err := c.spool.OccurrenceDir(info.JobID, item.occKey)
@@ -465,19 +581,11 @@ func (c *UNISOCCollector) ingestDir(
 			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 				return "", false, ClassifyIOError(err, "mkdir_unisoc_spool_parent")
 			}
-			if i == 0 {
-				if err := replaceDirAtomically(tmpDir, dir); err != nil {
-					if !alreadyRegistered {
-						_ = os.Remove(filepath.Dir(dir))
-					}
-					return "", false, err
+			if err := linkOrCopyDirContentsFiltered(tmpDir, dir, match.Name); err != nil {
+				if !alreadyRegistered {
+					_ = os.Remove(filepath.Dir(dir))
 				}
-				cleanupTmp = false
-				sourceDir = dir
-			} else {
-				if err := linkOrCopyDirContents(sourceDir, dir); err != nil {
-					return "", false, err
-				}
+				return "", false, err
 			}
 			targetDir = dir
 			if err := c.spool.Register(SpoolEntry{
@@ -502,7 +610,14 @@ func (c *UNISOCCollector) ingestDir(
 		}
 
 		c.mu.Lock()
+		delete(c.pendingSettle, item.occKey)
 		c.seenOccKeys[item.occKey] = struct{}{}
+		if match.Name != "" {
+			if c.seenArchives[dirName] == nil {
+				c.seenArchives[dirName] = make(map[string]struct{})
+			}
+			c.seenArchives[dirName][match.Name] = struct{}{}
+		}
 		c.seq++
 		seq := c.seq
 		c.emittedCount++
@@ -543,7 +658,69 @@ func (c *UNISOCCollector) ingestDir(
 		}
 	}
 
+	c.mu.Lock()
+	for k, entry := range c.pendingSettle {
+		if entry.dirName == dirName {
+			if _, keep := activePending[k]; !keep {
+				delete(c.pendingSettle, k)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if pendingCount > 0 {
+		// Keep dirName unmarked in dirProcessedSig so the next poll keeps observing it.
+		return effectiveSig, false, nil
+	}
 	return effectiveSig, true, nil
+}
+
+func (c *UNISOCCollector) excludedArchivesForDirLocked(dirName string) map[string]struct{} {
+	base := c.baselineArchives[dirName]
+	seen := c.seenArchives[dirName]
+	out := make(map[string]struct{}, len(base)+len(seen))
+	for name := range base {
+		out[name] = struct{}{}
+	}
+	for name := range seen {
+		out[name] = struct{}{}
+	}
+	return out
+}
+
+func (c *UNISOCCollector) hasPendingSettleForDirLocked(dirName string) bool {
+	for _, entry := range c.pendingSettle {
+		if entry.dirName == dirName {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *UNISOCCollector) clearPendingSettleForDir(dirName string) {
+	c.mu.Lock()
+	for k, entry := range c.pendingSettle {
+		if entry.dirName == dirName {
+			delete(c.pendingSettle, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *UNISOCCollector) listUniviewSubdirEntries(ctx context.Context, serial, dirName string) ([]adb.DirEntry, error) {
+	remoteDir := path.Join(UnisocUniviewRoot, dirName)
+	entries, err := c.dev.List(ctx, serial, remoteDir)
+	if err == nil {
+		return entries, nil
+	}
+	if isPermissionDeniedError(err) {
+		return nil, &HealthError{
+			Status: agentv2.CollectorHealthStatus_COLLECTOR_HEALTH_PERMISSION_DENIED,
+			Detail: remoteDir,
+			Err:    err,
+		}
+	}
+	return nil, err
 }
 
 func (c *UNISOCCollector) probeUniviewInfoSig(ctx context.Context, serial, dirName string) (string, bool, error) {
@@ -608,11 +785,13 @@ func readLocalUniviewInfo(dir string) ([]byte, error) {
 	return readFileBounded(filepath.Join(dir, UniviewInfoLegacyFilename), maxBaselineInfoBytes)
 }
 
-// linkOrCopyDirContents replicates srcDir into dstDir atomically, preferring
+// linkOrCopyDirContentsFiltered replicates srcDir into dstDir atomically, preferring
 // same-filesystem hardlinks for regular files to avoid N× disk amplification on
 // reused UNISOC directories and safely falling back to copy on cross-device or
-// hardlink errors.
-func linkOrCopyDirContents(srcDir, dstDir string) error {
+// hardlink errors. Any top-level entry matching isUniviewArchiveEntryName is included
+// ONLY when its name equals keepArchiveName (isolating baseline, corrupt, and sibling
+// occurrence archives from this occurrence's spool directory).
+func linkOrCopyDirContentsFiltered(srcDir, dstDir, keepArchiveName string) error {
 	parentDir := filepath.Dir(dstDir)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return ClassifyIOError(err, "mkdir_link_parent")
@@ -635,12 +814,18 @@ func linkOrCopyDirContents(srcDir, dstDir string) error {
 		if p == srcDir {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
 		rel, err := filepath.Rel(srcDir, p)
 		if err != nil {
 			return err
+		}
+		if filepath.Dir(rel) == "." && isUniviewArchiveEntryName(rel) && rel != keepArchiveName {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
 		dstPath := filepath.Join(stageDir, rel)
 		if d.IsDir() {
