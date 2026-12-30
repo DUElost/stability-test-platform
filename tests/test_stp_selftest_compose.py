@@ -349,3 +349,295 @@ def test_expansion_never_removes_h01(tmp_path, manifest, monkeypatch):
     assert engine.operate(args, run, manifest, cfg, docker, lambda *args: calls.append(args))["permit"]
     assert [cmd[3] for cmd in calls] == ["create", "up"]
     assert all("--no-recreate" in cmd and "--no-build" in cmd for cmd in calls)
+
+
+def _stage_fixture(spec, stage="1x1"):
+    expected = layout.inventory(spec, PROJECT, stage)
+    members = dict(container=dict(server="srv-id", **{row["service"]: row["service"] + "-id" for row in expected["hosts"]}))
+    owners = {}
+    hosts_obs = []
+    devices_obs = []
+    for i, row in enumerate(expected["hosts"], 1):
+        owners[row["name"]] = dict(
+            since=90,
+            instance=f"inst-{i}",
+            status=dict(instance=f"inst-{i}", host=row["name"], devices=row["devices"]),
+        )
+        hosts_obs.append(dict(
+            id=row["host_id"], ip=row["ip"], address=row["ip"], status="ONLINE",
+            heartbeat="1970-01-01 00:01:40+00:00", process=f"p{i}",
+        ))
+        for dev in row["devices"]:
+            product = {"MTK": "stp_mt6789", "UNISOC": "stp_ums9230"}[dev["platform"]]
+            devices_obs.append(dict(
+                serial=dev["serial"], model="STP_" + dev["platform"], product=product,
+                host=row["host_id"], state="device",
+            ))
+    return expected, members, owners, dict(hosts=hosts_obs, devices=devices_obs)
+
+
+def _check_fixture(spec):
+    expected, members, owners, converged = _stage_fixture(spec, "1x1")
+    return expected, members, owners["H01"], converged
+
+
+def test_start_waits_for_initial_host_and_device_heartbeats(spec):
+    expected, members, owner, converged = _check_fixture(spec)
+    row = expected["hosts"][0]
+    stale_pre_start = dict(
+        hosts=[dict(id=row["host_id"], ip=row["ip"], address=row["ip"], status="ONLINE",
+                    heartbeat="1970-01-01 00:01:20+00:00", process="old")],
+        devices=[],
+    )
+    host_only = dict(hosts=converged["hosts"], devices=[])
+    sequence = iter([dict(hosts=[], devices=[]), stale_pre_start, host_only, converged])
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        if "inventory" in cmd:
+            return json.dumps(next(sequence))
+        raise AssertionError(cmd)
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    result = engine.check(
+        docker, expected, members, engine.START_WAIT_TIMEOUT,
+        poll_s=2, now=lambda: 101, monotonic=lambda: clock[0], sleep=sleep,
+    )
+    assert result["permit"] is True
+    assert sleeps == [2, 2, 2]
+
+
+def test_start_waits_for_5x10_expansion_partial_hosts_then_converges(spec):
+    expected, members, owners, converged = _stage_fixture(spec, "5x10")
+    h01_only = dict(hosts=converged["hosts"][:1], devices=converged["devices"][:10])
+    partial_devices = dict(hosts=converged["hosts"], devices=converged["devices"][:30])
+    sequence = iter([h01_only, partial_devices, converged])
+    cid_to_host = {row["service"] + "-id": row["name"] for row in expected["hosts"]}
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owners[cid_to_host[cmd[1]]])
+        if "inventory" in cmd:
+            return json.dumps(next(sequence))
+        raise AssertionError(cmd)
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    result = engine.check(
+        docker, expected, members, engine.START_WAIT_TIMEOUT,
+        poll_s=2, now=lambda: 101, monotonic=lambda: clock[0], sleep=sleep,
+    )
+    assert result["permit"] is True
+    assert sleeps == [2, 2]
+
+
+def test_start_wait_timeout_fails_closed(spec):
+    expected, members, owner, _ = _check_fixture(spec)
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(dict(hosts=[], devices=[]))
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    with pytest.raises(ValueError, match="host inventory mismatch"):
+        engine.check(
+            docker, expected, members, 5, poll_s=2,
+            now=lambda: 101, monotonic=lambda: clock[0], sleep=sleep,
+        )
+    assert sleeps == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["probe", "foreign_host", "wrong_ip", "wrong_host_ip", "retired_host", "foreign_device",
+     "offline_foreign_device", "wrong_device_host", "wrong_device_model", "wrong_device_product",
+     "virtual_device", "stale_after_start", "clock_ahead"],
+)
+def test_start_wait_never_retries_non_transient_errors(spec, fault):
+    expected, members, owner, converged = _check_fixture(spec)
+    observed = copy.deepcopy(converged)
+    owner = copy.deepcopy(owner)
+    now_value = 101
+    if fault == "foreign_host":
+        observed["hosts"].append(dict(observed["hosts"][0], id="foreign-host"))
+    elif fault == "wrong_ip":
+        observed["hosts"][0]["address"] = "192.0.2.99"
+    elif fault == "wrong_host_ip":
+        observed["hosts"][0]["ip"] = "192.0.2.99"
+    elif fault == "retired_host":
+        observed["hosts"][0]["status"] = "RETIRED"
+    elif fault == "foreign_device":
+        observed["devices"].append(dict(observed["devices"][0], serial="FOREIGN01"))
+    elif fault == "offline_foreign_device":
+        observed["devices"].append(dict(observed["devices"][0], serial="FOREIGN01", state="offline"))
+    elif fault == "wrong_device_host":
+        observed["devices"][0]["host"] = "other-host"
+    elif fault == "wrong_device_model":
+        observed["devices"][0]["model"] = "OTHER_MODEL"
+    elif fault == "wrong_device_product":
+        observed["devices"][0]["product"] = "other_product"
+    elif fault == "virtual_device":
+        owner["status"]["devices"] = []
+    elif fault == "stale_after_start":
+        now_value = 250
+    elif fault == "clock_ahead":
+        now_value = 95
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            if fault == "probe":
+                raise subprocess.CalledProcessError(1, cmd)
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(observed)
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    exc_type = subprocess.CalledProcessError if fault == "probe" else ValueError
+    with pytest.raises(exc_type):
+        engine.check(
+            docker, expected, members, 5,
+            poll_s=2, now=lambda: now_value, monotonic=lambda: clock[0], sleep=sleep,
+        )
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "fault"),
+    [
+        ("5x10", "partial_hosts_foreign_device"),
+        ("5x10", "partial_hosts_offline_foreign_device"),
+        ("5x10", "partial_hosts_misbound_device_host"),
+        ("5x10", "partial_hosts_misbound_device_product"),
+        ("5x10", "partial_hosts_h01_stale_after_start"),
+        ("5x10", "partial_hosts_h01_clock_ahead"),
+        ("5x10", "partial_hosts_transient_foreign_device"),
+        ("1x10", "old_beat_foreign_device"),
+        ("1x10", "old_beat_misbound_device"),
+        ("1x10", "partial_devices_one_misbound"),
+        ("1x10", "partial_devices_offline_foreign"),
+    ],
+)
+def test_partial_expansion_and_old_beat_fail_closed_without_retry(spec, stage, fault):
+    expected, members, owners, converged = _stage_fixture(spec, stage)
+    cid_to_host = {row["service"] + "-id": row["name"] for row in expected["hosts"]}
+    now_value = 101
+    if stage == "5x10":
+        first_obs = dict(
+            hosts=copy.deepcopy(converged["hosts"][:1]),
+            devices=copy.deepcopy(converged["devices"][:10]),
+        )
+    else:
+        first_obs = dict(
+            hosts=copy.deepcopy(converged["hosts"]),
+            devices=copy.deepcopy(converged["devices"][:1]),
+        )
+    if fault == "partial_hosts_foreign_device":
+        first_obs["devices"].append(dict(first_obs["devices"][0], serial="FOREIGN01"))
+    elif fault == "partial_hosts_offline_foreign_device":
+        first_obs["devices"].append(dict(first_obs["devices"][0], serial="FOREIGN01", state="offline"))
+    elif fault == "partial_hosts_misbound_device_host":
+        first_obs["devices"][0]["host"] = "other-host"
+    elif fault == "partial_hosts_misbound_device_product":
+        first_obs["devices"][0]["product"] = "other_product"
+    elif fault == "partial_hosts_h01_stale_after_start":
+        now_value = 250
+    elif fault == "partial_hosts_h01_clock_ahead":
+        now_value = 95
+    elif fault == "partial_hosts_transient_foreign_device":
+        first_obs["devices"].append(dict(first_obs["devices"][0], serial="FOREIGN01"))
+    elif fault == "old_beat_foreign_device":
+        first_obs["hosts"][0]["heartbeat"] = "1970-01-01 00:01:20+00:00"
+        first_obs["devices"].append(dict(first_obs["devices"][0], serial="FOREIGN01"))
+    elif fault == "old_beat_misbound_device":
+        first_obs["hosts"][0]["heartbeat"] = "1970-01-01 00:01:20+00:00"
+        first_obs["devices"][0]["host"] = "other-host"
+    elif fault == "partial_devices_one_misbound":
+        first_obs["devices"][0]["host"] = "other-host"
+    elif fault == "partial_devices_offline_foreign":
+        first_obs["devices"].append(dict(first_obs["devices"][0], serial="FOREIGN01", state="offline"))
+
+    # If a transient foreign device were erroneously retried, the 2nd poll would converge clean.
+    polls = iter([first_obs, converged])
+    clock, sleeps = [0.0], []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owners[cid_to_host[cmd[1]]])
+        return json.dumps(next(polls, first_obs))
+
+    def sleep(dt):
+        sleeps.append(dt)
+        clock[0] += dt
+
+    with pytest.raises(ValueError):
+        engine.check(
+            docker, expected, members, 5,
+            poll_s=2, now=lambda: now_value, monotonic=lambda: clock[0], sleep=sleep,
+        )
+    assert sleeps == []
+
+
+def test_standalone_check_never_retries_and_operate_scopes_wait(tmp_path, spec, monkeypatch):
+    expected, members, owner, _ = _check_fixture(spec)
+    sleeps = []
+
+    def docker(*cmd):
+        if "probe" in cmd:
+            return ""
+        if "lab.host" in cmd:
+            return json.dumps(owner)
+        return json.dumps(dict(hosts=[], devices=[]))
+
+    with pytest.raises(ValueError, match="host inventory mismatch"):
+        engine.check(
+            docker, expected, members, 0, poll_s=2,
+            now=lambda: 101, monotonic=lambda: 0.0, sleep=sleeps.append,
+        )
+    assert sleeps == []
+
+    cfg = layout.compose(tmp_path, expected, IMAGE, USER)
+    (tmp_path / "evidence").mkdir()
+    layout.write(tmp_path / "evidence/images.json", {s["image"]: "pinned" for s in cfg["services"].values()})
+    monkeypatch.setattr(engine, "ip", lambda *_: [{"addr_info": [{"local": "192.0.2.201"}]}])
+    monkeypatch.setattr(engine, "owned", lambda *_: {"network": {}, "container": {"h01": "h01-id"}})
+    monkeypatch.setattr(engine, "verify_storage", lambda *_: {"free": 2 << 30})
+    monkeypatch.setattr(engine, "preflight", lambda *_: None)
+    monkeypatch.setattr(engine, "validate_resources", lambda *a, **k: None)
+    seen_waits = []
+    monkeypatch.setattr(
+        engine, "check", lambda _d, _m, _mem, wait_s=0: (seen_waits.append(wait_s) or {"permit": True})
+    )
+    run = dict(project=PROJECT)
+    start_args = SimpleNamespace(
+        root=tmp_path, action="start", rehearsal_ip="192.0.2.201", control_ip="192.0.2.200"
+    )
+    check_args = SimpleNamespace(root=tmp_path, action="check")
+    engine.operate(start_args, run, expected, cfg, lambda *_: json.dumps("pinned"), lambda *_: "")
+    engine.operate(check_args, run, expected, cfg, lambda *_: json.dumps("pinned"), lambda *_: "")
+    assert seen_waits == [engine.START_WAIT_TIMEOUT, 0]

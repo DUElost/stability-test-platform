@@ -7,6 +7,12 @@ import {
   type V2InfraHealthOut,
   type V2PresignDownloadOut,
   type V2PresignUploadOut,
+  type V2TriggerCatalogOut,
+  type V2TriggerDevicesOut,
+  type V2TriggerDispatchIn,
+  type V2TriggerDispatchOut,
+  type V2TriggerPreviewIn,
+  type V2TriggerPreviewOut,
 } from './v2Client';
 
 describe('v2Api (OpenAPI 3.1 generated client, ADR-0078 D1)', () => {
@@ -335,5 +341,154 @@ describe('v2Api (OpenAPI 3.1 generated client, ADR-0078 D1)', () => {
         data: abortBody,
       }),
     );
+  });
+
+  it('covers triggers catalog/devices/preview/dispatch client methods', async () => {
+    const spy = vi.spyOn(apiClient, 'request').mockResolvedValue({
+      data: { data: {}, error: null },
+    } as never);
+
+    const catalogSample = {
+      v2_enabled: true,
+      degraded: false,
+      projects: [],
+      specialties: [],
+      scripts: [],
+      network_pools: [],
+      mtbf_suites: [],
+      builtin_actions: [],
+    } as unknown as V2TriggerCatalogOut;
+    spy.mockResolvedValueOnce({ data: { data: catalogSample, error: null } } as never);
+    expect(await v2Api.triggers.catalog()).toEqual(catalogSample);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseURL: '',
+        method: 'GET',
+        url: '/api/v2/triggers/catalog',
+        paramsSerializer: { indexes: null },
+      }),
+    );
+
+    const devicesSample = {
+      v2_enabled: true,
+      kv_available: false,
+      degraded: false,
+      total: 0,
+      devices: [],
+    } as unknown as V2TriggerDevicesOut;
+    spy.mockResolvedValueOnce({ data: { data: devicesSample, error: null } } as never);
+    expect(
+      await v2Api.triggers.devices({
+        device_ids: ['1', '2'],
+        serials: ['SN-A', 'SN-B'],
+      }),
+    ).toEqual(devicesSample);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseURL: '',
+        method: 'GET',
+        url: '/api/v2/triggers/devices',
+        params: { device_ids: ['1', '2'], serials: ['SN-A', 'SN-B'] },
+        paramsSerializer: { indexes: null },
+      }),
+    );
+
+    const previewBody = {
+      mode: 'declarative',
+      specialty_key: 'monkey',
+      device_ids: [7],
+      steps: [
+        {
+          step_id: 'noop-1',
+          stage: 'WORKFLOW_STAGE_TEST_LAUNCH',
+          action: 'builtin:noop',
+          params: {},
+        },
+      ],
+    } as V2TriggerPreviewIn;
+    const previewSample = {
+      v2_enabled: true,
+      mode: 'declarative',
+      workflow_version: 2,
+      specialty_key: 'monkey',
+      timeout_seconds: 0,
+      v2_steps: [],
+      plan_snapshot: {},
+      run_context: { execution_engine: 'v2' },
+      resolved_devices: [],
+      excluded_devices: [],
+      host_readiness: [],
+      fatal_blockers: [],
+      queueable_blockers: [],
+      warnings: [],
+      confirmation_items: [],
+      confirmation_fingerprint: 'stp-v2-trigger-v1:' + 'a'.repeat(64),
+      monitor_url_template: '/execution/plan-runs/{plan_run_id}?section=monitoring',
+      delivery_url_template: '/execution/plan-runs/{plan_run_id}?section=delivery',
+    } as unknown as V2TriggerPreviewOut;
+    spy.mockResolvedValueOnce({ data: { data: previewSample, error: null } } as never);
+    expect(await v2Api.triggers.preview(previewBody)).toEqual(previewSample);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseURL: '',
+        method: 'POST',
+        url: '/api/v2/triggers/preview',
+        data: previewBody,
+        paramsSerializer: { indexes: null },
+      }),
+    );
+
+    const dispatchBody: V2TriggerDispatchIn = {
+      ...previewBody,
+      confirmation_fingerprint: 'stp-v2-trigger-v1:' + 'a'.repeat(64),
+      idempotency_key: 'idem-1',
+    };
+    const dispatchSample = {
+      v2_enabled: true,
+      workflow_version: 2,
+      specialty_key: 'monkey',
+      plan_id: 3,
+      plan_run_id: 42,
+      root_plan_run_id: 42,
+      status: 'QUEUED',
+      idempotent_replay: false,
+      confirmation_fingerprint: dispatchBody.confirmation_fingerprint,
+      idempotency_key: 'idem-1',
+      enqueued_at: '2026-12-29T00:00:00Z',
+      monitor_url: '/execution/plan-runs/42?section=monitoring',
+      delivery_url: '/execution/plan-runs/42?section=delivery',
+    } as unknown as V2TriggerDispatchOut;
+    spy.mockResolvedValueOnce({ data: { data: dispatchSample, error: null } } as never);
+    expect(await v2Api.triggers.dispatch(dispatchBody)).toEqual(dispatchSample);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseURL: '',
+        method: 'POST',
+        url: '/api/v2/triggers/dispatch',
+        data: dispatchBody,
+        paramsSerializer: { indexes: null },
+      }),
+    );
+
+    // 调用方显式传入的 paramsSerializer 覆盖默认值
+    const customSerializer = { indexes: null } as const;
+    spy.mockResolvedValueOnce({ data: { data: catalogSample, error: null } } as never);
+    await v2Api.triggers.catalog({ paramsSerializer: customSerializer });
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ paramsSerializer: customSerializer }),
+    );
+  });
+
+  it('serializes trigger array query params without brackets via real axios getUri', () => {
+    const uri = apiClient.getUri({
+      method: 'GET',
+      url: '/api/v2/triggers/devices',
+      params: { device_ids: ['1', '2'], serials: ['SN-A', 'SN-B'] },
+      paramsSerializer: { indexes: null },
+    });
+    expect(uri).toContain('device_ids=1&device_ids=2');
+    expect(uri).toContain('serials=SN-A&serials=SN-B');
+    expect(uri).not.toContain('[]');
+    expect(uri).not.toContain('%5B%5D');
   });
 });

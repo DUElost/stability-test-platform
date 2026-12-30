@@ -1420,3 +1420,42 @@ tests:
             exp_annotations:
               summary: Host USB/ADB self-heal fuse tripped (hardware_suspect)
               description: "主机 192-0-2-88 的 USB/ADB 自动恢复已触发持久化熔断（state=hardware_suspect， ADR-0037 D9 / #2972），Agent 已停止继续自动尝试。请在 /hosts 页面查看该主机自愈诊断卡中的 fuse_reason 与最近标记；若为 hardware_suspect（如 probe -110 / 重试后树仍空）， 按 docs/operations/incident-2026-07-29-host-8-87-xhci-death-and-adb-outage.md §6.1 确认空闲后人工重启主机或检修 Hub/供电。"
+
+  # #4259：PG 会话级超时护栏触发（55P03 lock_timeout / 25P03 idle_in_tx）
+  - interval: 1m
+    input_series:
+      - series: 'stability_db_session_timeout_total{engine="sync",kind="lock_timeout"}'
+        values: '0+1x20'
+      - series: 'stability_db_session_timeout_total{engine="async",kind="idle_in_tx"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StabilityDbSessionTimeoutDetected
+        exp_alerts:
+          - exp_labels:
+              engine: sync
+              kind: lock_timeout
+              severity: warning
+            exp_annotations:
+              summary: Backend hit a PostgreSQL session timeout guardrail (55P03 lock_timeout / 25P03 idle_in_tx)
+              description: >-
+                Backend 触发了运行期 PG 会话级超时护栏。kind=lock_timeout 表示 SQLSTATE 55P03：
+                某条语句等锁超过 lock_timeout（默认 5s），先看同批行上的持锁方与锁序（对照
+                StabilityDbDeadlockDetected / StabilityDbLockWaitSustained 的描述）；kind=idle_in_tx
+                表示 SQLSTATE 25P03：事务空闲超过 idle_in_transaction_session_timeout（默认 30s），
+                说明某条路径在事务内跨网络/磁盘 I/O 或漏提交，按日志 db_session_timeout_detected
+                的 engine/kind/statement 定位调用点。若确认合法长批任务被误伤，在局部事务内
+                SET LOCAL 放宽，或临时设 STP_DB_IDLE_IN_TX_TIMEOUT_MS / STP_DB_LOCK_TIMEOUT_MS=0
+                关闭对应护栏（应急回退，改 env 后需重启控制面）。
+
+  # #4259：护栏无增量（恒 0）时不得告警
+  - interval: 1m
+    input_series:
+      - series: 'stability_db_session_timeout_total{engine="sync",kind="lock_timeout"}'
+        values: '0x20'
+      - series: 'stability_db_session_timeout_total{engine="async",kind="idle_in_tx"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StabilityDbSessionTimeoutDetected
+        exp_alerts: []
