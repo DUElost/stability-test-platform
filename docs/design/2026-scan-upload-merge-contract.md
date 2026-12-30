@@ -40,7 +40,7 @@ Phase A–D 尚未实施。以下执行契约继续描述当前实现；切换�
 2. 控制面必须把本轮 UNISOC 中心 `*_org.xls` 路径写进 UTF-8 临时清单文件，持 `_exclusive_merge_tool_lock` 锁调用 `scan_result.py -merge_files_list <listfile> -o <output_dir>`（cwd 为包内脚本父目录，超时 300s，失败语义与 MTK 链一致，输入 `*_org.xls` 原件由工具只读打开，控制面不得改写中心原件，并在子进程结束后的 `finally` 删除临时清单）；控制面不得对平铺 `*_org.xls` 调用 `scan_result.py -d`；
 3. 控制面必须校验并收割 `<output_dir>/Result_MergeFiles.xls`，再走既有发布 → 登记管线落 `dedup/{run_id}/merge/unisoc/`；`<output_dir>` 在发布到中心或失败后清理，中心未配置且登记成功时保留作交付目录。
 
-`stp.issue_match_*` 仍只约束 `DEDUP_FIRST` 分区的问题归并（ADR-0062 D6），与本节两条 merge 链无关。
+`stp.issue_match_*` 仍只约束 `DEDUP_FIRST` 分区的问题归并（ADR-0062 D6），与本节两条 merge 链无关。UNISOC `DEDUP_FIRST` 分区的离线扫描、跨机归并与 B11 控制面交付契约见下方「B21 UNISOC `DEDUP_FIRST` 离线扫描与 B11 控制面交付」。
 
 ### merge 产物表头契约（#2256）
 
@@ -170,6 +170,16 @@ extract），现行分区沿用上面两条前置判据，且**混合运行时�
 侧或另一平台的旧报表不能替它完成归档。没有模式记录的存量运行保持 run 级语义
 （任意一份 merge 报表 + extract 记录）。
 
+### B21 UNISOC `DEDUP_FIRST` 离线扫描与 B11 控制面交付（ADR-0062 阶段 C，#4529）
+
+对 `partition_mode.mode = 'DEDUP_FIRST'` 的 UNISOC 分区，控制面与 Agent 必须按以下跨进程契约执行，不得回退到 `CURRENT` 旧链：
+
+1. **准入与自动上送抑制**：控制面只有在目标 Agent host 上报 `unisoc_dedup_first_v1` 能力且 `STP_AEE_NFS_ROOT` 在位可写时，才可以将 UNISOC 分区固化为 `DEDUP_FIRST`。对 `DEDUP_FIRST` 或待定模候选分区，控制面在事件入库、状态重放与未归属认领路径不得将常规 `UNIVIEW` 事件置为 `UPLOAD_PENDING`。对上述分区，Agent 必须将常规 `UNIVIEW` 事件保留为 `LOCAL`，只有在 S7 选中为代表或触发 HddSpill 溢出时才可以上传至中心存储。
+2. **旧链 SAQ 跳过语义**：控制面 SAQ `scan_task` 遇到 `DEDUP_FIRST` 分区时必须跳过旧链派发（记录 `saq_scan_skip_legacy_for_partition` 并返回 HTTP 200 无动作），中心存储不生成扁平 `dedup/{run_id}/unisoc/` 目录。执行者不得通过手动 `POST /dedup/scan` 或 `POST /dedup/merge` 驱动 `DEDUP_FIRST` 分区。
+3. **Agent 唯一 ADB 采集与离线 S4 扫描**：Agent 必须仅由 `UnisocUniviewReconciler` 经 ADB 采集展锐异常事件并落盘至不可变本地目录 `uniview_events/{plan_run_id}/{folder}/{serial}/`（含按需落盘的限流 JE/ANR 侧车）。S4 轮次扫描时，Agent `UnisocScanRunner` 必须纯离线调用已发布且 `release.json` 校验通过的 `Scan-Result-GT >= 2.0.0`（`scan_result.py -d` 输出 `*_org.xls`、`stp.scan_membership` 成员关系文件与 `--allow-empty` 零结果证明），并将报表与伴随映射写入 `{root}/dedup/{run_id}/_rounds/{round_id}/unisoc/`。在展锐 `DEDUP_FIRST` 分区的 S4 扫描阶段，Agent 不得调用 `scan_log_gt.py` 或经 ADB 重新拉取设备日志。
+4. **控制面跨机归并与 S8 代表发布**：控制面 `shadow_merge` 必须调用已发布 `Scan-Result-GT` 的 `-match_issues` 入口完成跨主机问题归并并写入 `representative_selection`。S8 `EvidenceUploader` 必须只将选中的代表事件目录复制到 `{root}/evidence/{主PlanRun编号}_{采集时目录名}/{SN}/{事件目录名}/`；收到校验回执后控制面登记 `delivery_version` 与 `{root}/_meta/{run_id}/_delivery/unisoc/v{n}.json`。UNISOC 交付目录无 `.dbg` / `.DEC`，控制面与 Agent 均不得调用 MTK `aee_extract`。
+5. **B11 控制面交付至 15.4**：操作员通过控制面 `/api/v1/jira/handoff/{preflight,bundles,export}`（前端 `/issue-tracker?tab=handoff`，`platform="unisoc"`）执行 A 段覆盖率与身份预检并在 `{root}/_meta/handoff/{handoff_id}/` 冻结 `manifest.json`（零 15.4 写入），再由人工显式指定 `target_folder_name` 与 `merge_strategy` 后执行 B 段受控导出，向 15.4 写入 Yloginfo 布局（`{folder}/{serial}/{entry}/`，无 `aee_exp/`）并发布 `Result_None_None_MonkeyAEE_SPRD_<ts>.xls`。操作 SOP 见 `.claude/skills/unisoc-stability-result-collect/SKILL.md`。
+
 **判据为什么不能写成「`REMOTE` 即终态」**（生产反例，2026-09-16 只读核对）：
 run 400（SUCCESS）**有** `merge_result_xls`、`jira/400/` 在，其 2 行 UNIVIEW 正常
 `ARCHIVED`；同批 run 401/410/411/412（均 FAILED）**无**产物的行停在 `REMOTE`。
@@ -225,6 +235,7 @@ unlinked_fixable、not_yet_archived。链接故障只看
 | 上传清单分片 | `{root}/_meta/{run_id}/{host_id}.json`（#2188 D 步；scan 侧聚合后注册产物，与 run 同生命周期） |
 | 证据区（B8 G6） | `{root}/evidence/{主PlanRun编号}_{采集时目录名}/{SN}/{事件目录名}/`（ADR-0062 D9 第 6 条；按链留存，不进 `RUN_FAMILIES`） |
 | 交付统计导出（B8 G7） | `{root}/_meta/{run_id}/_delivery/{platform}/v{n}.json`（D9 第 8 条；下载按 `delivery_version` 登记定位） |
+| B11 提单冻结包（B11） | `{root}/_meta/handoff/{handoff_id}/`（A 段冻结 `manifest.json`、预览/审阅表与 B 段导出回执；零 15.4 写入） |
 | 代表证据下载（B8 G7） | 按 `evidence_publication.destination_rel_path`，仅 `VERIFIED`；`DLE.remote_path` 只留作溢出补扫 |
 | 补跑派生族（B8 U5） | `{root}/compat_reruns/{plan_run_id}/{platform}/r{compat_rerun_id}/`（#4045：一次受控兼容补跑的独立产物与独占副本） |
 
