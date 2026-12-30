@@ -68,7 +68,7 @@
 
 ## 3. 备选方案与权衡
 
-- **备选 A（全量迁移前端至 Next.js / Vue / Svelte）**：不采用。现行 React 19 + Vite + TanStack 技术栈完全现代且无性能短板，重写框架只会增加巨额无收益返工。
+- **备选 A（全量迁移前端至 Next.js / Vue / Svelte）**：不采用（Owner 2026-12-09 裁定、2026-12-30 重申维持不变，详见 [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。现行 React 19 + Vite + TanStack 技术栈完全现代且无性能短板，重写框架只会增加巨额无收益返工；长期复利应来自页面减法（`#4742`）与 OpenAPI 自动生成类型。
 - **备选 B（继续手工维护 `types.ts` 与 `socket.io-client`）**：不采用。3,941 行手写类型是持续维护债，`python-socketio` 阻碍控制面移除粘性会话与简化 ASGI 栈。
 
 ---
@@ -95,3 +95,4 @@
 - 总纲设计：[`docs/design/2026-12-08-test-plan-workflow-skeleton.md`](../design/2026-12-08-test-plan-workflow-skeleton.md)
 - 前端安全基线：[ADR-0024](./ADR-0024-browser-session-security-hardening.md)
 - UI 治理契约：[`docs/design/2026-11-23-frontend-ui-governance-contract.md`](../design/2026-11-23-frontend-ui-governance-contract.md)
+- 已裁定维持不变边界：[`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)

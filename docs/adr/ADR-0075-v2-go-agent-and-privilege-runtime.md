@@ -84,7 +84,8 @@ Go Agent 在向全网 78+ 生产主机放量前，实施者与运维方必须依
 
 - **备选 A（继续优化 Python Agent，用异步重写）**：不采用。仍受限于 GIL、宿主 Python/pip 运维脆弱性、打包体积与高频子进程开销，无法实现单机 100+ 台带机与零依赖原子自更新。
 - **备选 B（Rust 重写 Agent）**：不采用。Go 在 goroutine 并发模型、原生静态交叉编译速度、团队可读性与 `nats.go` 官方生态上投入产出比明显更高。
-- **备选 C（一次性把 98 个脚本全改写成 Go）**：不采用。工作量巨大且容易破坏久经验证的机型刷机细节；`os/exec` 兼容层可实现平滑渐进演进。
+- **备选 C（一次性把 98 个脚本全改写成 Go）**：不采用。工作量巨大且容易破坏久经验证的机型刷机细节；`os/exec` 兼容层可实现平滑渐进演进（高频通用与专项驱动按 `#4738` 分批收编进 `builtin:*`）。
+- **备选 D（逆向或自研重写芯片原厂闭源刷机协议 `SPFlashTool` / `spd_dump`）**：不采用（Owner 2026-12-30 锁定维持不变，详见 [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。芯片厂商私有烧录协议迭代快、机型特判多，逆向重写维护成本高且风险不可控；平台保持 Go `execrunner` 托管原厂二进制，并聚焦外层不可变固件清单、端口隔离与 K-Lane 互斥。
 
 ---
 
@@ -107,3 +108,4 @@ Go Agent 在向全网 78+ 生产主机放量前，实施者与运维方必须依
 - 总纲设计：[`docs/design/2026-12-08-test-plan-workflow-skeleton.md`](../design/2026-12-08-test-plan-workflow-skeleton.md)
 - Protobuf 契约：`contracts/proto/agent_v2.proto`
 - 提权基线：[ADR-0037](./ADR-0037-agent-host-privilege-boundary.md)
+- 已裁定维持不变边界：[`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)
