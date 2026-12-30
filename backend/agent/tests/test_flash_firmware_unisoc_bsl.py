@@ -385,10 +385,19 @@ def _patch_advancing_clock(monkeypatch: pytest.MonkeyPatch, mod, *, start: float
         # the fake clock advances it together with time.time().
         return state["now"]
 
+    def fake_monotonic_ns() -> int:
+        return int(state["now"] * 1_000_000_000)
+
     def fake_sleep(seconds: float) -> None:
         state["now"] += float(seconds)
 
-    monkeypatch.setattr(mod, "time", SimpleNamespace(time=fake_time, monotonic=fake_monotonic, sleep=fake_sleep))
+    monkeypatch.setattr(
+        mod, "time",
+        SimpleNamespace(
+            time=fake_time, monotonic=fake_monotonic,
+            monotonic_ns=fake_monotonic_ns, sleep=fake_sleep,
+        ),
+    )
     return state
 
 
@@ -4017,7 +4026,7 @@ def test_backup_device_nv_partition_waits_root_and_retries_dd(
     dev_nv = _make_nv_blob([(0x9C4, b"D" * 16)], with_flash_header=True)
     state = {"gs": 0, "dd": 0}
     calls: list[list[str]] = []
-    monkeypatch.setattr(mod.time, "sleep", lambda *_a: None)
+    _patch_advancing_clock(monkeypatch, mod)
 
     def fake_adb(_adb: str, _serial: str, args: list, timeout: float = 30):
         calls.append(list(args))
@@ -4239,7 +4248,7 @@ def test_bsl_run_nv_merge_spd_fallback_reads_xml_partition_size(
     )
     captured["dd_rc"] = 1
     captured["pull_rc"] = 1
-    monkeypatch.setattr(mod.time, "sleep", lambda *_a: None)
+    _patch_advancing_clock(monkeypatch, mod)
     monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-2")[1])
     monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
 
@@ -4263,7 +4272,20 @@ def test_bsl_run_nv_merge_rejects_empty_nvbackup_fail_closed(
     monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-3")[1])
     monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
 
-    with pytest.raises(mod.FlashRejectedError, match="nv_merge failed"):
+    with pytest.raises(mod.FlashRejectedError, match="empty <NVBackup>"):
         mod.run(args, "SN1", mod.Progress(), [])
-    assert "write" not in events
-    assert events[-1] == "exit"
+    assert events == ["lock"]
+
+
+def test_bsl_run_nv_merge_missing_xml_rejected_before_enter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module()
+    args, events, captured = _setup_bsl_nv_run(monkeypatch, mod, tmp_path)
+    captured["xml_path"].unlink()
+    monkeypatch.setattr(mod, "_cs_request_enter", lambda **kw: (events.append("enter"), "rid-4")[1])
+    monkeypatch.setattr(mod, "_cs_request_exit", lambda rid, **kw: events.append("exit"))
+
+    with pytest.raises(mod.FlashRejectedError, match="nv_merge enabled"):
+        mod.run(args, "SN1", mod.Progress(), [])
+    assert events == ["lock"]

@@ -2091,6 +2091,46 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                     nv_merge_metrics: Optional[Dict[str, object]] = None
                     nv_target = spec.get("nv_merge_target")
 
+                    # Pure read-only preflight BEFORE critical-section enter: missing
+                    # XML/PAC NV or empty <NVBackup> rejects without a pointless enter/exit.
+                    # Device-side backup + merge stay AFTER enter (ADR-0065 D14).
+                    nv_preflight: Optional[Tuple[str, str, bytes, List[Tuple[int, str]], int]] = None
+                    if flash_nv_merge and isinstance(nv_target, tuple) and len(nv_target) == 2:
+                        nv_part, nv_rel = nv_target
+                        # fw_dir is the source <version>/images dir: old sealed caches lack
+                        # XML/nvitem in local_images and fall back to fw_dir below.
+                        xml_path = _find_nv_xml_path(local_images, fw_dir)
+                        pac_nv_path = os.path.join(local_images, nv_rel)
+                        if not os.path.isfile(pac_nv_path):
+                            pac_nv_path = os.path.join(fw_dir, nv_rel)
+                        if not xml_path or not os.path.isfile(pac_nv_path):
+                            raise FlashRejectedError(
+                                f"nv_merge enabled but unique <NVBackup> XML ({xml_path!r}) "
+                                f"or PAC NV ({pac_nv_path!r}) missing",
+                                route=route,
+                            )
+                        try:
+                            with open(pac_nv_path, "rb") as fh:
+                                pac_nv_bytes = fh.read()
+                            backup_ids = parse_xml_nv_backup_ids(xml_path)
+                        except Exception as exc:
+                            raise FlashRejectedError(
+                                f"nv_merge preflight failed for {nv_part}: {exc}", route=route
+                            ) from exc
+                        if not backup_ids:
+                            raise FlashRejectedError(
+                                f"nv_merge enabled but XML {xml_path!r} has empty <NVBackup> list",
+                                route=route,
+                            )
+                        part_size = parse_xml_partition_size_bytes(xml_path, nv_part)
+                        if part_size is None:
+                            part_size = max(
+                                32 * 1024 * 1024,
+                                (((len(pac_nv_bytes) * 5 // 4) + 1024 * 1024 - 1)
+                                 // (1024 * 1024)) * 1024 * 1024,
+                            )
+                        nv_preflight = (nv_part, xml_path, pac_nv_bytes, backup_ids, part_size)
+
                     # ADR-0065 D14: enter AFTER lock + download-port gate, BEFORE any
                     # irreversible side effect — including NV backup's adb root / spd_dump
                     # reboot, read_part and reset.
@@ -2110,33 +2150,12 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         request_id=cs_rid or "",
                     )
 
-                    if flash_nv_merge and isinstance(nv_target, tuple) and len(nv_target) == 2:
-                        nv_part, nv_rel = nv_target
-                        # fw_dir is the source <version>/images dir: old sealed caches lack
-                        # XML/nvitem in local_images and fall back to fw_dir below.
-                        xml_path = _find_nv_xml_path(local_images, fw_dir)
-                        pac_nv_path = os.path.join(local_images, nv_rel)
-                        if not os.path.isfile(pac_nv_path):
-                            pac_nv_path = os.path.join(fw_dir, nv_rel)
-                        if not xml_path or not os.path.isfile(pac_nv_path):
-                            raise FlashRejectedError(
-                                f"nv_merge enabled but unique <NVBackup> XML ({xml_path!r}) "
-                                f"or PAC NV ({pac_nv_path!r}) missing",
-                                route=route,
-                            )
+                    if nv_preflight is not None:
+                        nv_part, xml_path, pac_nv_bytes, backup_ids, part_size = nv_preflight
                         nv_tmp_dir_obj = tempfile.TemporaryDirectory(prefix="stp_nv_merge_")
                         bk_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_backup.bin")
                         merged_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_merged.bin")
                         try:
-                            with open(pac_nv_path, "rb") as fh:
-                                pac_nv_bytes = fh.read()
-                            part_size = parse_xml_partition_size_bytes(xml_path, nv_part)
-                            if part_size is None:
-                                part_size = max(
-                                    32 * 1024 * 1024,
-                                    (((len(pac_nv_bytes) * 5 // 4) + 1024 * 1024 - 1)
-                                     // (1024 * 1024)) * 1024 * 1024,
-                                )
                             dev_raw, bk_method = _backup_device_nv_partition(
                                 adb_bin,
                                 serial,
@@ -2152,7 +2171,6 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                                 log=log,
                                 read_size_bytes=part_size,
                             )
-                            backup_ids = parse_xml_nv_backup_ids(xml_path)
                             merged_bytes, merge_stats = merge_unisoc_fixnv(
                                 dev_raw, pac_nv_bytes, backup_ids
                             )
@@ -2173,6 +2191,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                             raise FlashRejectedError(
                                 f"nv_merge failed for {nv_part}: {exc}", route=route
                             ) from exc
+
                     cmd = build_spd_dump_args(
                         spd_dump_bin,
                         local_images,
