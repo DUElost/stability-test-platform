@@ -103,9 +103,9 @@ PINNED_SCRIPTS: dict[str, str] = {
 #: 12-04 #4363 登记 log_prepare@1.2.0（同步旧 aee_prepare 默认）时曾临时留 1.1.0 例外；
 #: #4369 确认生产 --publish + scan 激活后将 11 套稳定性模板 pin 追平至 1.2.0 并移除此条。
 #:
-#: 12-07 #4387 登记 flash_firmware_unisoc_bsl@1.0.12（新增 splloader 与 deltanv
-#: 刷写），生产尚未 `--publish` + `scan` 激活；pin 停在已激活的 1.0.11，激活后追平
-#: 1.0.12 并移除此条。
+#: 12-07 #4387 起登记 flash_firmware_unisoc_bsl@1.0.12（1.0.12 包已落站点但模板 pin 仍停
+#: 在 1.0.11）；#4735 返修后 head 为 1.0.13（NV 校准合并），待 1.0.13 生产发布激活后
+#: 一并追平并移除该例外。
 #:
 #: 12-24 #4659 登记 flash_firmware_unisoc_bsl_vbus 1.0.1，复核后以 1.0.2 补强并追平模板。
 #: 12-25 #4660 入口竞态根治发布 1.0.3（新工具 spd_dump_vbus@20261225）；12-29 生产已完成
@@ -121,10 +121,17 @@ EXCEPTIONS: dict[str, tuple[str, str]] = {
         "#4582 支持补核的 Agent 到位且巡检 1.0.2、收尾 1.0.1 两包发布、扫描激活后，"
         "同时追平 powercycle_adb.json 两个版本并移除两条例外",
     ),
+    "script:flash_firmware_unisoc": (
+        "1.0.10",
+        "#4735 flash_firmware_unisoc@1.0.11（fastboot NV 结构守卫）尚未发布激活；生产 --publish + "
+        "POST /api/v1/scripts/scan 激活 1.0.11 后，将 flash_unisoc.json 模板 pin 追平至 1.0.11 "
+        "并移除此例外",
+    ),
     "script:flash_firmware_unisoc_bsl": (
         "1.0.11",
-        "#4387 生产 --publish + POST /api/v1/scripts/scan 激活 flash_firmware_unisoc_bsl@1.0.12 后，"
-        "将 flash_unisoc_bsl.json 模板 pin 追平至 1.0.12 并移除此例外",
+        "#4735 flash_firmware_unisoc_bsl@1.0.13（NV 校准合并，含 1.0.12 起未追平变更）尚未发布激活；"
+        "生产 --publish + POST /api/v1/scripts/scan 激活 1.0.13 后，将 flash_unisoc_bsl.json "
+        "模板 pin 追平至 1.0.13 并移除此例外",
     ),
 }
 
