@@ -50,6 +50,11 @@ const (
 	// DefaultSpoolRetention is the minimum local retention period AFTER remote verification.
 	DefaultSpoolRetention = 7 * 24 * time.Hour
 
+	// DefaultArchiveSettleWindow is the bounded settle window for non-atomic UNISOC
+	// uniview archive writes before emitting a pending occurrence (Issue #4707).
+	// A value of 0 in CollectorConfig selects this default; a negative value disables settle.
+	DefaultArchiveSettleWindow = 20 * time.Second
+
 	// maxSummaryExcerptLen caps LogOccurrenceSummary.summary_excerpt length.
 	maxSummaryExcerptLen = 512
 )

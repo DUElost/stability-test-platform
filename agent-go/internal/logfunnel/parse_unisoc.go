@@ -52,6 +52,7 @@ type UnisocEventMetadata struct {
 	EventName       string
 	SummaryExcerpt  string
 	RawTimestamp    string
+	KickDatetime    string
 	OccurredAtMs    int64
 	SoftwareVersion string
 }
@@ -261,8 +262,9 @@ func buildUnisocOccurrenceMetadata(folded map[string]any, dirName, swVersion str
 		}
 	}
 
+	kickDT := cleanAnyString(folded["kick_datetime"])
 	rawTS := firstNonEmptyString(
-		cleanAnyString(folded["kick_datetime"]),
+		kickDT,
 		cleanAnyString(folded["event_time"]),
 		cleanAnyString(folded["timestamp"]),
 	)
@@ -297,6 +299,7 @@ func buildUnisocOccurrenceMetadata(folded map[string]any, dirName, swVersion str
 		EventName:       eventName,
 		SummaryExcerpt:  truncateSummary(strings.Join(excerptParts, " | "), maxSummaryExcerptLen),
 		RawTimestamp:    rawTS,
+		KickDatetime:    kickDT,
 		OccurredAtMs:    occurredMs,
 		SoftwareVersion: swVersion,
 	}
