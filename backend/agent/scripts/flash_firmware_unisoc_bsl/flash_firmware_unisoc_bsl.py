@@ -22,6 +22,14 @@ Implements Scheme 2 flashing inside the STP agent script contract:
 7. Verify positive reboot evidence and read back manifest.version_prop == manifest.version
    after cold boot, plus optional build_type / incremental / root checks.
 
+v1.0.13（2026-12-30 / #4735）：DLoader 口径 NV 校准保留合并（`flash_nv_merge`，默认 true）。
+1. 计划含单个 NV 目标（`NV_LTE`/`NV_NR` 或 `NV_COMM*`，保护分区由 `is_protected_partition` 继续拦未合并直写）时，
+   在 ADR-0065 临界区 `enter` 许可之后备份设备 NV（先 `adb root` 等 adbd 恢复 + `dd`/`pull`，失败回退
+   `spd_dump read_part`，长度取 PAC XML `<Partition size>` 分区字节数而非固定 2 MiB），按 XML `<NVBackup>`
+   把设备校准项合入目标 PAC nvitem，再随 `write_part` 写入合并产物。空 `NVBackup`、`copied=0`、
+   校准长度/版本不一致、XML 多义或存量封包 cache 缺 XML/nvitem 回退源镜像目录失败均 fail-closed。
+2. 多 NV 目标 plan 在 `_load_flash_spec` 显式拒绝（暂不支持一次刷写合并多个 NV 分区）。
+
 v1.0.12（2026-12-07）：对齐 Windows ResearchDownload 默认刷写策略，支持刷写 `splloader`
 （`spl_a`）与 `*_deltanv*`（`Modem_LTE_DELTANV` / `Modem_NR_DELTANV`）：
 1. 基于 P525AAN（`rfhw.id=41008`）72 小时同机对照实验：仅补刷 `spl_a` 或 `spl_a` +
@@ -547,12 +555,16 @@ def _load_flash_spec(
         for part in parts:
             if part == "userdata":
                 continue
-            if (
-                nv_merge_target is None
-                and (fid in _NV_MERGE_IDS or ftype in _NV_MERGE_FLUSH_TYPES)
-                and rel_path
-            ):
-                nv_merge_target = (part, rel_path)
+            if (fid in _NV_MERGE_IDS or ftype in _NV_MERGE_FLUSH_TYPES) and rel_path:
+                if nv_merge_target is not None and nv_merge_target[0] != part:
+                    raise FlashRejectedError(
+                        f"plan.json has multiple NV merge targets "
+                        f"({nv_merge_target[0]!r} and {part!r}); only a single NV merge target "
+                        f"is supported in {plan_path}",
+                        route=route,
+                    )
+                if nv_merge_target is None:
+                    nv_merge_target = (part, rel_path)
             if part == "splloader" or fid in _SPL_LOADER_IDS:
                 if not include_spl or fid != want_spl_id:
                     continue
@@ -674,6 +686,9 @@ def merge_unisoc_fixnv(
     merged = bytearray(pac_clean)
     struct.pack_into("<I", merged, 0, int(time.monotonic_ns()) & 0xFFFFFFFF)
 
+    if not backup_ids:
+        raise ValueError("NVBackup item list is empty; refusing to write unmerged NV")
+
     copied = 0
     for nid, name in backup_ids:
         if nid not in dev_idx or nid not in pac_idx:
@@ -694,6 +709,12 @@ def merge_unisoc_fixnv(
         merged[poff:poff + plen] = dev_nv[doff:doff + dlen]
         copied += 1
 
+    if copied == 0:
+        raise ValueError(
+            f"no NVBackup items matched between device and PAC "
+            f"(total_backup_ids={len(backup_ids)}); refusing to write unmerged NV"
+        )
+
     return bytes(merged), {
         "copied": copied,
         "total_backup_ids": len(backup_ids),
@@ -702,13 +723,58 @@ def merge_unisoc_fixnv(
     }
 
 
+def _xml_has_nv_backup(xml_path: str) -> bool:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError):
+        return False
+    for el in root.iter():
+        tag = el.tag if isinstance(el.tag, str) else ""
+        if tag.split("}")[-1] == "NVBackup":
+            return True
+    return False
+
+
 def _find_nv_xml_path(*search_dirs: Optional[str]) -> Optional[str]:
+    """Return the unique XML containing <NVBackup> in the first matching dir, else None."""
     for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
-        xmls = sorted(f for f in os.listdir(d) if f.lower().endswith(".xml"))
-        if xmls:
-            return os.path.join(d, xmls[0])
+        xmls = sorted(
+            os.path.join(d, f)
+            for f in os.listdir(d)
+            if f.lower().endswith(".xml")
+            and os.path.isfile(os.path.join(d, f))
+        )
+        nvb_xmls = [p for p in xmls if _xml_has_nv_backup(p)]
+        if len(nvb_xmls) == 1:
+            return nvb_xmls[0]
+        if len(nvb_xmls) > 1:
+            return None
+    return None
+
+
+def parse_xml_partition_size_bytes(xml_path: str, partition: str) -> Optional[int]:
+    """Read <Partition id="..." size="<MiB>"> size in bytes (None if absent/dynamic)."""
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    for el in root.iter():
+        tag = el.tag if isinstance(el.tag, str) else ""
+        if tag.split("}")[-1] != "Partition":
+            continue
+        pid = str(el.attrib.get("id") or el.attrib.get("name") or "").strip()
+        if pid != partition:
+            continue
+        raw_size = str(el.attrib.get("size") or "").strip()
+        try:
+            val = int(raw_size, 16) if raw_size.lower().startswith("0x") else int(raw_size)
+        except ValueError:
+            return None
+        if val <= 0 or val >= 0xFFFFFFFF or val > 512:
+            return None
+        return val * 1024 * 1024
     return None
 
 
@@ -726,16 +792,31 @@ def _backup_device_nv_partition(
     usb_port: Optional[str],
     progress: Progress,
     log: list,
+    read_size_bytes: Optional[int] = None,
 ) -> Tuple[bytes, str]:
     """Read existing fixnv partition via adb root (fast) or spd_dump read_part fallback."""
     remote_tmp = f"/data/local/tmp/_stp_nv_bk_{os.getpid()}.bin"
     run_adb(adb_bin, serial, ["root"], timeout=15)
-    rc_cp, _, _ = run_adb(
-        adb_bin,
-        serial,
-        ["shell", f"dd if=/dev/block/by-name/{nv_part} of={remote_tmp} bs=1048576"],
-        timeout=30,
-    )
+    time.sleep(2.0)
+    for attempt in range(10):
+        gs_rc, gs_out, _ = run_adb(adb_bin, serial, ["get-state"], timeout=10)
+        if gs_rc == 0 and gs_out.strip() == "device":
+            break
+        if attempt < 9:
+            time.sleep(1.0)
+
+    rc_cp = -1
+    for attempt in range(3):
+        rc_cp, _, _ = run_adb(
+            adb_bin,
+            serial,
+            ["shell", f"dd if=/dev/block/by-name/{nv_part} of={remote_tmp} bs=1048576"],
+            timeout=60,
+        )
+        if rc_cp == 0:
+            break
+        if attempt < 2:
+            time.sleep(1.0)
     if rc_cp == 0:
         rc_pull, _, _ = run_adb(adb_bin, serial, ["pull", remote_tmp, out_path], timeout=30)
         run_adb(adb_bin, serial, ["shell", f"rm -f {remote_tmp}"], timeout=10)
@@ -755,7 +836,9 @@ def _backup_device_nv_partition(
         "fdl", fdl2, fdl2_base,
         "disable_transcode",
         "timeout", "15000",
-        "read_part", nv_part, "0", "0x200000", out_path,
+        "read_part", nv_part, "0",
+        hex(int(read_size_bytes)) if read_size_bytes and read_size_bytes > 0 else "0x200000",
+        out_path,
         "reset",
     ])
     progress.stamp(stage="nv-backup-bsl", partition=nv_part)
@@ -2007,21 +2090,53 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                     merged_nv_arg: Optional[Tuple[str, str]] = None
                     nv_merge_metrics: Optional[Dict[str, object]] = None
                     nv_target = spec.get("nv_merge_target")
+
+                    # ADR-0065 D14: enter AFTER lock + download-port gate, BEFORE any
+                    # irreversible side effect — including NV backup's adb root / spd_dump
+                    # reboot, read_part and reset.
+                    try:
+                        cs_rid = _cs_request_enter(
+                            min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
+                            step_key="flash_firmware_unisoc_bsl",
+                        )
+                    except CriticalSectionDenied as exc:
+                        raise FlashRejectedError(
+                            f"critical_section_enter_denied:{exc.reason}",
+                            route=route,
+                        ) from exc
+                    progress.stamp(
+                        stage="critical-section-enter",
+                        granted=cs_rid is not None,
+                        request_id=cs_rid or "",
+                    )
+
                     if flash_nv_merge and isinstance(nv_target, tuple) and len(nv_target) == 2:
                         nv_part, nv_rel = nv_target
+                        # fw_dir is the source <version>/images dir: old sealed caches lack
+                        # XML/nvitem in local_images and fall back to fw_dir below.
                         xml_path = _find_nv_xml_path(local_images, fw_dir)
                         pac_nv_path = os.path.join(local_images, nv_rel)
                         if not os.path.isfile(pac_nv_path):
                             pac_nv_path = os.path.join(fw_dir, nv_rel)
                         if not xml_path or not os.path.isfile(pac_nv_path):
                             raise FlashRejectedError(
-                                f"nv_merge enabled but XML ({xml_path!r}) or PAC NV ({pac_nv_path!r}) missing",
+                                f"nv_merge enabled but unique <NVBackup> XML ({xml_path!r}) "
+                                f"or PAC NV ({pac_nv_path!r}) missing",
                                 route=route,
                             )
                         nv_tmp_dir_obj = tempfile.TemporaryDirectory(prefix="stp_nv_merge_")
                         bk_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_backup.bin")
                         merged_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_merged.bin")
                         try:
+                            with open(pac_nv_path, "rb") as fh:
+                                pac_nv_bytes = fh.read()
+                            part_size = parse_xml_partition_size_bytes(xml_path, nv_part)
+                            if part_size is None:
+                                part_size = max(
+                                    32 * 1024 * 1024,
+                                    (((len(pac_nv_bytes) * 5 // 4) + 1024 * 1024 - 1)
+                                     // (1024 * 1024)) * 1024 * 1024,
+                                )
                             dev_raw, bk_method = _backup_device_nv_partition(
                                 adb_bin,
                                 serial,
@@ -2035,9 +2150,8 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                                 usb_port=usb_port,
                                 progress=progress,
                                 log=log,
+                                read_size_bytes=part_size,
                             )
-                            with open(pac_nv_path, "rb") as fh:
-                                pac_nv_bytes = fh.read()
                             backup_ids = parse_xml_nv_backup_ids(xml_path)
                             merged_bytes, merge_stats = merge_unisoc_fixnv(
                                 dev_raw, pac_nv_bytes, backup_ids
@@ -2059,24 +2173,6 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                             raise FlashRejectedError(
                                 f"nv_merge failed for {nv_part}: {exc}", route=route
                             ) from exc
-
-                    # ADR-0065: enter AFTER lock + download-port gate, BEFORE first
-                    # irreversible reboot/write (adb reboot autodloader / spd_dump).
-                    try:
-                        cs_rid = _cs_request_enter(
-                            min_critical_section_seconds=_MIN_CRITICAL_SECTION_SECONDS,
-                            step_key="flash_firmware_unisoc_bsl",
-                        )
-                    except CriticalSectionDenied as exc:
-                        raise FlashRejectedError(
-                            f"critical_section_enter_denied:{exc.reason}",
-                            route=route,
-                        ) from exc
-                    progress.stamp(
-                        stage="critical-section-enter",
-                        granted=cs_rid is not None,
-                        request_id=cs_rid or "",
-                    )
                     cmd = build_spd_dump_args(
                         spd_dump_bin,
                         local_images,

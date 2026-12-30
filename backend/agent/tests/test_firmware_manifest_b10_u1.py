@@ -538,3 +538,29 @@ def test_first_seal_is_additive_only(tmp_path: Path):
     assert new_files == {"staging_manifest.json"}
     for rel, mtime in before.items():
         assert (root / rel).stat().st_mtime_ns == mtime
+
+
+def test_stage_unisoc_bsl_includes_nv_and_xml(tmp_path: Path):
+    stage = _load_stage()
+    root = tmp_path / "p525_nv"
+    root.mkdir()
+    _make_unisoc_fastboot_bsl(root)
+    plan_p = root / "images" / "plan.json"
+    plan = json.loads(plan_p.read_text(encoding="utf-8"))
+    plan["entries"].extend([
+        {"id": "NV_LTE", "file": "lte_nvitem.bin", "partitions": ["l_fixnv1_a"],
+         "flush_type": "NV_COMM_SLOT", "preserve": True},
+        {"id": "NV_NR", "file": "nr_nvitem.bin", "partitions": ["nr_downloadnv_a"],
+         "flush_type": "NV_COMM", "preserve": True},
+    ])
+    plan_p.write_text(json.dumps(plan), encoding="utf-8")
+    _write(root / "images" / "lte_nvitem.bin", b"nv-lte")
+    _write(root / "images" / "nr_nvitem.bin", b"nv-nr")
+    _write(root / "images" / "P525AAN.xml", b"<BMAConfig/>")
+
+    result = stage.stage_version_dir(root)
+    bsl = {e["relpath"] for e in result["profiles"]["unisoc_bsl"]["files"]}
+    assert "images/lte_nvitem.bin" in bsl
+    assert "images/nr_nvitem.bin" in bsl
+    assert "images/P525AAN.xml" in bsl
+    assert "images/plan.json" in bsl

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Flash one Unisoc (SPRD) device to a firmware version prepared from a .pac.
 
+v1.0.11（2026-12-30 / #4735）：fastboot 写入前新增 NV 结构守卫（仅检查 `_planned_partitions`
+实际会写的 NV 条目；preserve=true 跳过的 NV 不拦）。在 `ensure_root` 后、`reboot bootloader` 前
+用 `adb dd` + `pull`（走 `Cmd.exe`）回读设备 NV，严格校验 `0xFFFF` 结束标记与边界后逐项比对
+item 集合与长度；任何读取/解析失败、item 增删或长度变化均 fail-closed，提示改用 BSL NV 合并。
+设备已进入 fastboot 恢复模式且计划会写 NV 时无法经 adb 回读，同样 fail-closed 拒绝直写。
+
 v1.0.10（2026-12-23 / #4597 / #4611 T1-2）：修复封包固件刷完 `super` 后报
 `image missing: .../images/deltanv.bin` 半砖滞留 fastboot。① `flash_partitions` /
 `spl_decision` 支持 `fallback_fw_dir=fw_dir`（与 BSL 1.0.12 同口径）：存量已封包
@@ -133,6 +139,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -902,69 +909,123 @@ def wait_boot(serial: str, progress: Progress, log: list, timeout: int) -> dict:
 # ── main flow ──────────────────────────────────────────────────────────────
 
 def _index_nv_lengths(buf: bytes) -> dict:
+    """Validate Unisoc NV payload and return {nid: length} (aligned with BSL parser)."""
     import struct
     nv = buf[0x200:] if buf[:4] == b"VN\x00\x00" else buf
+    if len(nv) <= 4:
+        raise ValueError(f"NV payload too short: {len(nv)} bytes")
     items = {}
     pos = 4
+    found_end = False
     while pos + 4 <= len(nv):
         nid, nlen = struct.unpack_from("<HH", nv, pos)
         if nid == 0xFFFF:
+            found_end = True
             break
         if nid == 0 and nlen == 0:
-            break
+            raise ValueError(f"invalid zero NV entry at offset {hex(pos)}")
+        if pos + 4 + nlen > len(nv):
+            raise ValueError(f"truncated NV item {hex(nid)} at offset {hex(pos)} (len={nlen})")
         items[nid] = nlen
         pos += 4 + ((nlen + 3) & ~3)
+    if not found_end:
+        raise ValueError("NV payload missing 0xFFFF end marker")
+    if not items:
+        raise ValueError("NV payload contains no items")
     return items
 
 
-def _check_nv_structure_compat(dev, fw_dir: str, entries: list,
-                               progress: Progress, log: list) -> None:
-    """Fail-closed in fastboot path if target nvitem.bin changes NV item lengths."""
-    for e in entries:
+def _check_nv_structure_compat(dev, local_fw: str, fallback_fw_dir: str, entries: list,
+                               args: dict, progress: Progress, log: list,
+                               *, mode: str = "adb") -> None:
+    """Fail-closed before fastboot writes any NV partition whose layout cannot be verified.
+
+    Only partitions that _planned_partitions() will actually write are checked (preserve=true
+    NV entries are never flashed by fastboot and need no guard). adb pull uses dev.run()
+    (Cmd.exe); any read/parse failure or item set/length mismatch raises RuntimeError.
+    """
+    planned_nv: list = []
+    seen = set()
+    for part, e in _planned_partitions(entries, args):
         fid = str(e.get("id") or "")
         ftype = str(e.get("flush_type") or "")
         if fid not in ("NV_LTE", "NV_NR") and ftype not in ("NV_COMM_SLOT", "NV_COMM"):
             continue
-        parts = e.get("partitions") or []
-        fname = str(e.get("file") or "")
-        if not parts or not fname:
+        if part in seen:
             continue
-        nv_part = parts[0]
-        pac_path = os.path.join(fw_dir, "images", fname)
+        seen.add(part)
+        planned_nv.append((part, e))
+
+    if not planned_nv:
+        return
+    if mode != "adb" or dev is None:
+        raise RuntimeError(
+            f"refusing to write NV partitions {sorted(seen)} in mode={mode!r}: "
+            "cannot read device NV via adb to verify NV structure "
+            "(flash from adb mode or use flash_firmware_unisoc_bsl NV merge)"
+        )
+
+    for nv_part, e in planned_nv:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", nv_part):
+            raise RuntimeError(f"invalid NV partition name: {nv_part!r}")
+        rel = str(e.get("raw") or e.get("file") or "").strip()
+        if not rel:
+            raise RuntimeError(f"NV entry for {nv_part} has no image file in plan")
+        pac_path = image_for(local_fw, e, fallback_fw_dir=fallback_fw_dir)
         if not os.path.isfile(pac_path):
-            continue
-        remote_tmp = f"/data/local/tmp/_stp_nv_chk_{os.getpid()}.bin"
-        local_tmp = f"/tmp/_stp_nv_chk_{os.getpid()}.bin"
+            raise RuntimeError(f"target NV image missing for {nv_part}: {pac_path}")
+
+        remote_tmp = f"/data/local/tmp/_stp_nv_chk_{os.getpid()}_{nv_part}.bin"
+        fd, local_tmp = tempfile.mkstemp(prefix=f"_stp_nv_chk_{nv_part}_", suffix=".bin")
+        os.close(fd)
         try:
-            r = dev.run(["shell", f"dd if=/dev/block/by-name/{nv_part} of={remote_tmp} bs=1048576"], timeout=20)
+            r = dev.run(
+                ["shell", f"dd if=/dev/block/by-name/{nv_part} of={remote_tmp} bs=1048576"],
+                timeout=60,
+            )
             if r.returncode != 0:
-                continue
-            rp = subprocess.run([dev.adb_bin, "-s", dev.serial, "pull", remote_tmp, local_tmp],
-                                capture_output=True, text=True, timeout=20)
-            if rp.returncode != 0 or not os.path.isfile(local_tmp):
-                continue
-            with open(local_tmp, "rb") as fh:
-                dev_lens = _index_nv_lengths(fh.read())
-            with open(pac_path, "rb") as fh:
-                pac_lens = _index_nv_lengths(fh.read())
-            mismatches = [
-                f"NV {nid} ({hex(nid)}): device={dev_lens[nid]}, target={pac_lens[nid]}"
-                for nid in sorted(set(dev_lens) & set(pac_lens))
-                if dev_lens[nid] != pac_lens[nid]
-            ]
-            if mismatches:
                 raise RuntimeError(
-                    f"NV structure mismatch on {nv_part} ({'; '.join(mismatches[:5])}); "
+                    f"failed to read device NV partition {nv_part} via dd "
+                    f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()[:200]}"
+                )
+            rp = dev.run(["pull", remote_tmp, local_tmp], timeout=60)
+            if rp.returncode != 0 or not os.path.isfile(local_tmp) or os.path.getsize(local_tmp) == 0:
+                raise RuntimeError(
+                    f"failed to pull device NV partition {nv_part} (rc={rp.returncode}): "
+                    f"{(rp.stderr or rp.stdout or '').strip()[:200]}"
+                )
+            try:
+                with open(local_tmp, "rb") as fh:
+                    dev_lens = _index_nv_lengths(fh.read())
+                with open(pac_path, "rb") as fh:
+                    pac_lens = _index_nv_lengths(fh.read())
+            except ValueError as exc:
+                raise RuntimeError(f"invalid NV binary structure on {nv_part}: {exc}") from exc
+
+            problems = []
+            for nid in sorted(set(dev_lens) ^ set(pac_lens)):
+                side = "device-only" if nid in dev_lens else "target-only"
+                problems.append(f"NV {hex(nid)} ({side})")
+            for nid in sorted(set(dev_lens) & set(pac_lens)):
+                if dev_lens[nid] != pac_lens[nid]:
+                    problems.append(
+                        f"NV {nid} ({hex(nid)}): device={dev_lens[nid]}, target={pac_lens[nid]}"
+                    )
+            if problems:
+                raise RuntimeError(
+                    f"NV structure mismatch on {nv_part} ({'; '.join(problems[:5])}); "
                     "fastboot cannot merge calibration NV — use flash_firmware_unisoc_bsl or Windows tool"
                 )
             progress.stamp(stage="nv-compat-ok", partition=nv_part, items=len(pac_lens))
         finally:
-            dev.run(["shell", f"rm -f {remote_tmp}"], timeout=10)
-            if os.path.exists(local_tmp):
-                try:
-                    os.remove(local_tmp)
-                except OSError:
-                    pass
+            try:
+                dev.run(["shell", f"rm -f {remote_tmp}"], timeout=10)
+            except Exception:
+                pass
+            try:
+                os.remove(local_tmp)
+            except OSError:
+                pass
 
 
 def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
@@ -1067,10 +1128,15 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
 
             if mode == "adb":
                 root_uid = ensure_root(dev, progress, log)
-                _check_nv_structure_compat(dev, fw_dir, entries, progress, log)
+                _check_nv_structure_compat(
+                    dev, local_fw, fw_dir, entries, args, progress, log, mode=mode
+                )
                 spl = spl_decision(local_fw, entries, serial, args, progress, log,
                                    fallback_fw_dir=fw_dir)
             else:
+                _check_nv_structure_compat(
+                    dev, local_fw, fw_dir, entries, args, progress, log, mode=mode
+                )
                 spl = {"mode": "auto", "action": "skipped",
                        "reason": "recovery: device started in fastboot, boot0 not touched"}
             progress.stamp(stage="spl-check", **{k: v for k, v in spl.items() if k != "image"})
