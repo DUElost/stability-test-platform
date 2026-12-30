@@ -93,11 +93,14 @@ import math
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
 
 _PROGRESS_PREFIX = "PROGRESS "
@@ -252,6 +255,10 @@ _PROTECTED_NV_PREFIXES: Tuple[str, ...] = (
 _SPL_LOADER_IDS = frozenset({"SPLLoaderUFS", "SPLLoaderEMMC", "SPLLoader"})
 _DELTANV_IDS = frozenset({"Modem_LTE_DELTANV", "Modem_NR_DELTANV"})
 _DELTANV_PREFIXES: Tuple[str, ...] = ("l_deltanv", "nr_deltanv")
+_NV_MERGE_IDS = frozenset({"NV_LTE", "NV_NR"})
+_NV_MERGE_FLUSH_TYPES = frozenset({"NV_COMM_SLOT", "NV_COMM"})
+_NV_FLASH_HEADER_MAGIC = b"VN\x00\x00"
+_NV_FLASH_HEADER_SIZE = 0x200
 
 _TAIL_PARTITIONS = frozenset({"cache", "blackbox"})
 _SKIP_PLAN_IDS = frozenset({"FDL", "FDL2"})
@@ -495,6 +502,7 @@ def _load_flash_spec(
     tail_parts: List[Tuple[str, str]] = []
     seen_parts = set()
     has_super = False
+    nv_merge_target: Optional[Tuple[str, str]] = None
 
     for item in entries:
         if not isinstance(item, dict):
@@ -539,6 +547,12 @@ def _load_flash_spec(
         for part in parts:
             if part == "userdata":
                 continue
+            if (
+                nv_merge_target is None
+                and (fid in _NV_MERGE_IDS or ftype in _NV_MERGE_FLUSH_TYPES)
+                and rel_path
+            ):
+                nv_merge_target = (part, rel_path)
             if part == "splloader" or fid in _SPL_LOADER_IDS:
                 if not include_spl or fid != want_spl_id:
                     continue
@@ -586,7 +600,178 @@ def _load_flash_spec(
         "super_rel": super_rel,
         "super_file": super_file,
         "super_sparse": super_sparse,
+        "nv_merge_target": nv_merge_target,
     }
+
+
+def parse_xml_nv_backup_ids(xml_path: str) -> List[Tuple[int, str]]:
+    """Parse <NVBackup> items from PAC XML matching DLoader NVBackup rules."""
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    ids: List[Tuple[int, str]] = []
+    seen: set = set()
+    for nvb in root.iter("NVBackup"):
+        if nvb.attrib.get("backup", "1") != "1":
+            continue
+        for item in nvb.findall("NVItem"):
+            if item.attrib.get("backup", "1") != "1":
+                continue
+            bf = item.find("BackupFlag")
+            if bf is not None and bf.attrib.get("use", "0") != "1":
+                continue
+            name = str(item.attrib.get("name") or "").strip()
+            raw_id = (item.findtext("ID") or "").strip()
+            if not raw_id:
+                continue
+            val = int(raw_id, 16) if raw_id.lower().startswith("0x") else int(raw_id)
+            if val == 0xFFFFFFFF:
+                if name == "Calibration":
+                    nid = 0x2
+                elif name == "TD_Calibration":
+                    nid = 0x516
+                else:
+                    continue
+            else:
+                nid = val
+            if nid not in seen:
+                seen.add(nid)
+                ids.append((nid, name))
+    return ids
+
+
+def index_unisoc_nv_payload(buf: bytes) -> Tuple[bytes, Dict[int, Tuple[int, int]]]:
+    """Validate Unisoc NV binary (stripping 0x200 flash header if present) and index item offsets."""
+    nv = buf[_NV_FLASH_HEADER_SIZE:] if buf[:4] == _NV_FLASH_HEADER_MAGIC else buf
+    if len(nv) <= 4:
+        raise ValueError(f"NV payload too short: {len(nv)} bytes")
+    items: Dict[int, Tuple[int, int]] = {}
+    pos = 4
+    found_end = False
+    while pos + 4 <= len(nv):
+        nid, nlen = struct.unpack_from("<HH", nv, pos)
+        if nid == 0xFFFF:
+            found_end = True
+            break
+        if nid == 0 and nlen == 0:
+            raise ValueError(f"invalid zero NV entry at offset {hex(pos)}")
+        if pos + 4 + nlen > len(nv):
+            raise ValueError(f"truncated NV item {hex(nid)} at offset {hex(pos)} (len={nlen})")
+        items[nid] = (pos + 4, nlen)
+        pos += 4 + ((nlen + 3) & ~3)
+    if not found_end:
+        raise ValueError("NV payload missing 0xFFFF end marker")
+    return nv, items
+
+
+def merge_unisoc_fixnv(
+    dev_raw: bytes,
+    pac_nv: bytes,
+    backup_ids: List[Tuple[int, str]],
+) -> Tuple[bytes, Dict[str, int]]:
+    """Merge device calibration/backup NV items into target PAC nvitem.bin per DLoader rules."""
+    dev_nv, dev_idx = index_unisoc_nv_payload(dev_raw)
+    pac_clean, pac_idx = index_unisoc_nv_payload(pac_nv)
+    merged = bytearray(pac_clean)
+    struct.pack_into("<I", merged, 0, int(time.monotonic_ns()) & 0xFFFFFFFF)
+
+    copied = 0
+    for nid, name in backup_ids:
+        if nid not in dev_idx or nid not in pac_idx:
+            continue
+        doff, dlen = dev_idx[nid]
+        poff, plen = pac_idx[nid]
+        if dlen != plen:
+            raise ValueError(
+                f"NV backup item length mismatch for {name} ({hex(nid)}): "
+                f"device={dlen}, pac={plen}"
+            )
+        if nid in (0x2, 0x516) and dlen >= 2:
+            if dev_nv[doff:doff + 2] != pac_clean[poff:poff + 2]:
+                raise ValueError(
+                    f"NV calibration version mismatch for {name} ({hex(nid)}): "
+                    f"device={dev_nv[doff:doff + 2].hex()}, pac={pac_clean[poff:poff + 2].hex()}"
+                )
+        merged[poff:poff + plen] = dev_nv[doff:doff + dlen]
+        copied += 1
+
+    return bytes(merged), {
+        "copied": copied,
+        "total_backup_ids": len(backup_ids),
+        "dev_items": len(dev_idx),
+        "pac_items": len(pac_idx),
+    }
+
+
+def _find_nv_xml_path(*search_dirs: Optional[str]) -> Optional[str]:
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        xmls = sorted(f for f in os.listdir(d) if f.lower().endswith(".xml"))
+        if xmls:
+            return os.path.join(d, xmls[0])
+    return None
+
+
+def _backup_device_nv_partition(
+    adb_bin: str,
+    serial: str,
+    spd_dump_bin: str,
+    nv_part: str,
+    fdl1: str,
+    fdl1_base: str,
+    fdl2: str,
+    fdl2_base: str,
+    out_path: str,
+    *,
+    usb_port: Optional[str],
+    progress: Progress,
+    log: list,
+) -> Tuple[bytes, str]:
+    """Read existing fixnv partition via adb root (fast) or spd_dump read_part fallback."""
+    remote_tmp = f"/data/local/tmp/_stp_nv_bk_{os.getpid()}.bin"
+    run_adb(adb_bin, serial, ["root"], timeout=15)
+    rc_cp, _, _ = run_adb(
+        adb_bin,
+        serial,
+        ["shell", f"dd if=/dev/block/by-name/{nv_part} of={remote_tmp} bs=1048576"],
+        timeout=30,
+    )
+    if rc_cp == 0:
+        rc_pull, _, _ = run_adb(adb_bin, serial, ["pull", remote_tmp, out_path], timeout=30)
+        run_adb(adb_bin, serial, ["shell", f"rm -f {remote_tmp}"], timeout=10)
+        if rc_pull == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            with open(out_path, "rb") as fh:
+                return fh.read(), "adb_pull"
+
+    run_adb(adb_bin, serial, ["shell", f"rm -f {remote_tmp}"], timeout=10)
+    cmd: List[str] = [spd_dump_bin]
+    if usb_port is not None:
+        cmd.extend(["--usb-port", usb_port])
+    cmd.extend([
+        "--verbose", "1",
+        "--wait", "60",
+        "keep_charge", "1",
+        "fdl", fdl1, fdl1_base,
+        "fdl", fdl2, fdl2_base,
+        "disable_transcode",
+        "timeout", "15000",
+        "read_part", nv_part, "0", "0x200000", out_path,
+        "reset",
+    ])
+    progress.stamp(stage="nv-backup-bsl", partition=nv_part)
+    run_spd_dump(
+        cmd,
+        adb_bin,
+        serial,
+        progress,
+        log,
+        timeout_seconds=180.0,
+        expected_usb_port=usb_port,
+    )
+    _wait_download_port_clear(usb_port, log)
+    wait_boot_completed(adb_bin, serial, progress, 180)
+    with open(out_path, "rb") as fh:
+        return fh.read(), "spd_dump_read_part"
 
 
 def resolve_adb() -> str:
@@ -1106,6 +1291,7 @@ def build_spd_dump_args(
     *,
     usb_port: Optional[str] = None,
     fallback_fw_dir: Optional[str] = None,
+    merged_nv: Optional[Tuple[str, str]] = None,
 ) -> List[str]:
     """Build Scheme 2 spd_dump command line from plan.json, asserting no protected NV partitions are touched."""
     if spec is None:
@@ -1138,6 +1324,10 @@ def build_spd_dump_args(
     for part, _ in parts_to_flash:
         if is_protected_partition(part):
             raise RuntimeError(f"refusing to write protected NV partition: {part}")
+
+    if merged_nv is not None:
+        nv_part, nv_merged_path = merged_nv
+        parts_to_flash.insert(0, (nv_part, nv_merged_path))
 
     cmd: List[str] = [spd_dump_bin]
     if usb_port is not None:
@@ -1560,6 +1750,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
         progress.stamp(stage="preflight", serial=serial, spd_dump=spd_dump_bin)
         flash_spl_mode = _parse_flash_spl_mode(args.get("flash_spl"), route=route)
         flash_deltanv = _bool(args.get("flash_deltanv"), True)
+        flash_nv_merge = _bool(args.get("flash_nv_merge"), True)
         storage_type = _detect_storage_type(adb_bin, serial)
         spec = _load_flash_spec(
             fw_dir,
@@ -1726,6 +1917,8 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                     "flash_spl": flash_spl_mode,
                     "spl_action": spl_action,
                     "flash_deltanv": flash_deltanv,
+                    "flash_nv_merge": flash_nv_merge,
+                    "nv_merge_target": spec.get("nv_merge_target"),
                     "non_target_download_ports_ignored": dry_ignored_ports,
                     "warnings": [entry for entry in log if entry.startswith("WARNING:")],
                 }
@@ -1779,6 +1972,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                 ignored_download_ports: List[str] = []
                 boot_seconds: Optional[float] = None
                 stabilize_actual = 0.0
+                nv_tmp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
                 try:
                     def _assert_live_usb_port(stage_label: str) -> None:
                         live_port = resolve_device_usb_port(
@@ -1810,6 +2004,62 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         progress=progress,
                     )
                     _assert_live_usb_port("before launching spd_dump")
+                    merged_nv_arg: Optional[Tuple[str, str]] = None
+                    nv_merge_metrics: Optional[Dict[str, object]] = None
+                    nv_target = spec.get("nv_merge_target")
+                    if flash_nv_merge and isinstance(nv_target, tuple) and len(nv_target) == 2:
+                        nv_part, nv_rel = nv_target
+                        xml_path = _find_nv_xml_path(local_images, fw_dir)
+                        pac_nv_path = os.path.join(local_images, nv_rel)
+                        if not os.path.isfile(pac_nv_path):
+                            pac_nv_path = os.path.join(fw_dir, nv_rel)
+                        if not xml_path or not os.path.isfile(pac_nv_path):
+                            raise FlashRejectedError(
+                                f"nv_merge enabled but XML ({xml_path!r}) or PAC NV ({pac_nv_path!r}) missing",
+                                route=route,
+                            )
+                        nv_tmp_dir_obj = tempfile.TemporaryDirectory(prefix="stp_nv_merge_")
+                        bk_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_backup.bin")
+                        merged_path = os.path.join(nv_tmp_dir_obj.name, f"{nv_part}_merged.bin")
+                        try:
+                            dev_raw, bk_method = _backup_device_nv_partition(
+                                adb_bin,
+                                serial,
+                                spd_dump_bin,
+                                nv_part,
+                                os.path.join(local_images, fdl1_file),
+                                fdl1_base,
+                                os.path.join(local_images, fdl2_file),
+                                fdl2_base,
+                                bk_path,
+                                usb_port=usb_port,
+                                progress=progress,
+                                log=log,
+                            )
+                            with open(pac_nv_path, "rb") as fh:
+                                pac_nv_bytes = fh.read()
+                            backup_ids = parse_xml_nv_backup_ids(xml_path)
+                            merged_bytes, merge_stats = merge_unisoc_fixnv(
+                                dev_raw, pac_nv_bytes, backup_ids
+                            )
+                            with open(merged_path, "wb") as fh:
+                                fh.write(merged_bytes)
+                            merged_nv_arg = (nv_part, merged_path)
+                            nv_merge_metrics = {
+                                "enabled": True,
+                                "partition": nv_part,
+                                "backup_method": bk_method,
+                                "xml": os.path.basename(xml_path),
+                                **merge_stats,
+                            }
+                            progress.stamp(stage="nv-merge", partition=nv_part, **merge_stats)
+                        except Exception as exc:
+                            nv_tmp_dir_obj.cleanup()
+                            nv_tmp_dir_obj = None
+                            raise FlashRejectedError(
+                                f"nv_merge failed for {nv_part}: {exc}", route=route
+                            ) from exc
+
                     # ADR-0065: enter AFTER lock + download-port gate, BEFORE first
                     # irreversible reboot/write (adb reboot autodloader / spd_dump).
                     try:
@@ -1834,6 +2084,7 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         spec=spec,
                         usb_port=usb_port,
                         fallback_fw_dir=fw_dir,
+                        merged_nv=merged_nv_arg,
                     )
                     reboot_anchor = time.monotonic()
                     _LAST_REBOOT_SENT_AT["value"] = None
@@ -1868,6 +2119,8 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         )
                         stabilize_actual = _wait_boot_stabilize(boot_stabilize_seconds, progress)
                 finally:
+                    if nv_tmp_dir_obj is not None:
+                        nv_tmp_dir_obj.cleanup()
                     _release_host_lock(lock_fd, locked=True)
 
                 if boot_seconds is None:
@@ -1948,6 +2201,8 @@ def run(args: dict, serial: str, progress: Progress, log: list) -> dict:
                         "flash_spl": flash_spl_mode,
                         "spl_action": spl_action,
                         "flash_deltanv": flash_deltanv,
+                        "flash_nv_merge": flash_nv_merge,
+                        "nv_merge": nv_merge_metrics,
                         "non_target_download_ports_ignored": ignored_download_ports,
                         "warnings": [entry for entry in log if entry.startswith("WARNING:")],
                         "duration_seconds": round(time.time() - t0, 1),

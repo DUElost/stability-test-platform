@@ -3866,3 +3866,86 @@ def test_v1010_wait_boot_completed_recomputes_deadline_after_stamp_and_rejects_l
     with pytest.raises(RuntimeError, match="within 1s"):
         mod.wait_boot_completed("adb", "SN1", mod.Progress(), 1)
 
+
+
+def _make_nv_blob(items: list[tuple[int, bytes]], *, with_flash_header: bool = False) -> bytes:
+    import struct
+
+    buf = bytearray(b"\x11\x22\x33\x44")
+    for nid, payload in items:
+        buf.extend(struct.pack("<HH", nid, len(payload)))
+        buf.extend(payload)
+        pad = (-len(payload)) & 3
+        if pad:
+            buf.extend(b"\x00" * pad)
+    buf.extend(struct.pack("<HH", 0xFFFF, 0))
+    if not with_flash_header:
+        return bytes(buf)
+    hdr = bytearray(0x200)
+    hdr[0:4] = b"VN\x00\x00"
+    return bytes(hdr) + bytes(buf)
+
+
+def test_parse_xml_nv_backup_ids_and_merge_preserves_calibration(tmp_path: Path) -> None:
+    mod = _load_module()
+    xml_path = tmp_path / "P525AAN.xml"
+    xml_path.write_text(
+        """<BMAConfig>
+  <NVBackup backup="1">
+    <NVItem name="Calibration" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="1"/></NVItem>
+    <NVItem name="IMEI" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="0"/></NVItem>
+    <NVItem name="TD_Calibration" backup="1"><ID>0xFFFFFFFF</ID><BackupFlag use="1"/></NVItem>
+    <NVItem name="LTE_Cali_Band1" backup="1"><ID>0x9C4</ID><BackupFlag use="1"/></NVItem>
+  </NVBackup>
+</BMAConfig>
+""",
+        encoding="utf-8",
+    )
+    backup_ids = mod.parse_xml_nv_backup_ids(str(xml_path))
+    assert backup_ids == [(0x2, "Calibration"), (0x516, "TD_Calibration"), (0x9C4, "LTE_Cali_Band1")]
+
+    dev_raw = _make_nv_blob(
+        [
+            (0x2, b"\x0b\xff" + b"\xaa" * 10),
+            (0x9C4, b"\x01\x00" + b"\xbb" * 14),
+            (2595, b"\x00" * 9016),
+        ],
+        with_flash_header=True,
+    )
+    pac_nv = _make_nv_blob(
+        [
+            (0x2, b"\x0b\xff" + b"\x00" * 10),
+            (0x9C4, b"\x01\x00" + b"\x00" * 14),
+            (2595, b"\x55" * 4508),
+        ],
+        with_flash_header=False,
+    )
+    merged, stats = mod.merge_unisoc_fixnv(dev_raw, pac_nv, backup_ids)
+    assert stats["copied"] == 2
+    _, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert m_idx[2595][1] == 4508
+    assert merged[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+    assert merged[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
+
+
+def test_merge_unisoc_fixnv_rejects_calibration_mismatch() -> None:
+    mod = _load_module()
+    dev_raw = _make_nv_blob([(0x9C4, b"\x01\x00" + b"\xaa" * 10)], with_flash_header=True)
+    pac_nv = _make_nv_blob([(0x9C4, b"\x01\x00" + b"\x00" * 20)], with_flash_header=False)
+    with pytest.raises(ValueError, match="length mismatch"):
+        mod.merge_unisoc_fixnv(dev_raw, pac_nv, [(0x9C4, "LTE_Cali_Band1")])
+
+
+def test_build_spd_dump_args_with_merged_nv_still_blocks_unmerged_nv(tmp_path: Path) -> None:
+    mod = _load_module()
+    ver_dir = _create_firmware_dir(tmp_path / "fw", family="P525AA", version="v36", models=["MLY-LX2"], plan=_p525aa_plan())
+    merged_path = tmp_path / "l_fixnv1_a_merged.bin"
+    merged_path.write_bytes(b"merged")
+    cmd = mod.build_spd_dump_args(
+        "/usr/local/bin/spd_dump",
+        str(ver_dir / "images"),
+        str(tmp_path / "s.img"),
+        merged_nv=("l_fixnv1_a", str(merged_path)),
+    )
+    written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
+    assert ("l_fixnv1_a", str(merged_path)) in written
