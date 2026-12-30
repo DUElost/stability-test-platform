@@ -171,11 +171,12 @@ def reconcile(manifest, observed, owners, now):
             == targets, "device assignment mismatch")
 
 
-def awaiting_first_heartbeat(manifest, observed, owners):
+def awaiting_first_heartbeat(manifest, observed, owners, now):
     """True only while newly started Agents have not finished initial host/device registration."""
     hosts = {r["host_id"]: r for r in manifest["hosts"]}
-    seen_hosts = {h["id"]: h for h in observed["hosts"]}
-    if not seen_hosts.keys() <= hosts.keys():
+    observed_hosts = observed["hosts"]
+    seen_hosts = {h["id"]: h for h in observed_hosts}
+    if len(seen_hosts) != len(observed_hosts) or not seen_hosts.keys() <= hosts.keys():
         return False
     targets = {}
     for row in manifest["hosts"]:
@@ -190,33 +191,36 @@ def awaiting_first_heartbeat(manifest, observed, owners):
         for dev in row["devices"]:
             product = {"MTK": "stp_mt6789", "UNISOC": "stp_ums9230"}[dev["platform"]]
             targets[dev["serial"]] = (row["host_id"], "STP_" + dev["platform"], product)
+    pending_host = len(seen_hosts) < len(hosts)
     for host_id, host in seen_hosts.items():
         row = hosts[host_id]
         if not (host["ip"] == host["address"] == row["ip"]):
             return False
         owner = owners[row["name"]]
         beat = datetime.fromisoformat(host["heartbeat"]).timestamp() if host["heartbeat"] else 0
-        if host["process"] and beat >= owner["since"] and host["status"] != "ONLINE":
-            return False
-    if len(seen_hosts) < len(hosts):
-        return True
-    for host_id, host in seen_hosts.items():
-        row = hosts[host_id]
-        owner = owners[row["name"]]
-        beat = datetime.fromisoformat(host["heartbeat"]).timestamp() if host["heartbeat"] else 0
         if not host["process"] or beat < owner["since"]:
-            return True
+            pending_host = True
+        elif host["status"] != "ONLINE" or not (0 <= now - beat <= 120):
+            return False
     observed_devices = observed["devices"]
     if not {d["serial"] for d in observed_devices} <= targets.keys():
         return False
     ready = {}
     for dev in observed_devices:
+        expected_host, expected_model, expected_product = targets[dev["serial"]]
         if dev["state"] == "device":
             actual = (dev["host"], dev["model"], dev["product"])
-            if targets.get(dev["serial"]) != actual:
+            if actual != (expected_host, expected_model, expected_product):
                 return False
             ready[dev["serial"]] = actual
-    return len(ready) < len(targets)
+        else:
+            if (
+                (dev.get("host") and dev["host"] != expected_host)
+                or (dev.get("model") and dev["model"] != expected_model)
+                or (dev.get("product") and dev["product"] != expected_product)
+            ):
+                return False
+    return pending_host or len(ready) < len(targets)
 
 
 def check(docker, manifest, members, wait_s=0, *, poll_s=START_WAIT_POLL,
@@ -232,11 +236,16 @@ def check(docker, manifest, members, wait_s=0, *, poll_s=START_WAIT_POLL,
                             *[addr for addr in peers if addr != row["ip"]])
             owners[row["name"]] = json.loads(output)
         observed = json.loads(docker("exec", names["server"], "python", "-m", "lab.server", "inventory"))
+        stamp = now()
         try:
-            reconcile(manifest, observed, owners, now())
+            reconcile(manifest, observed, owners, stamp)
             break
         except ValueError:
-            if wait_s <= 0 or not awaiting_first_heartbeat(manifest, observed, owners) or monotonic() >= deadline:
+            if (
+                wait_s <= 0
+                or not awaiting_first_heartbeat(manifest, observed, owners, stamp)
+                or monotonic() >= deadline
+            ):
                 raise
             sleep(min(poll_s, max(0, deadline - monotonic())))
     return dict(permit=True, project=manifest["project"], stage=manifest["stage"], owners=owners, **observed)

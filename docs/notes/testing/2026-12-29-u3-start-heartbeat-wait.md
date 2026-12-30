@@ -16,9 +16,9 @@ Class: testing
    - `operate()` 仅在 `args.action == "start"` 时向 `check()` 传入 `START_WAIT_TIMEOUT`；独立的 `args.action == "check"`（含 U4 `Compose.__init__` 准入复核）保持 `wait_s=0`，零重试立即失败。
 2. **仅对确认属于首轮注册未就绪的 `reconcile` 异常重试（`awaiting_first_heartbeat`）**：
    - `lab.server probe` 与每台主机的 `lab.host check` 均不捕获异常，网络隔离失败、端口探测失败或容器异常立即终止。
-   - 仅当 `reconcile()` 抛出 `ValueError` 且 `awaiting_first_heartbeat(manifest, observed, owners)` 为真、且单调时钟未超 65 秒时才按 2 秒步长重试。
-   - `awaiting_first_heartbeat` 仅在满足以下全部前置条件时放行等待：观测主机集合为清单子集、已报主机 IP/地址一致、新心跳后的主机处于 `ONLINE`、本地虚拟 ADB 清单与清单一致、观测设备集合为目标设备子集且已 `device` 态设备的 `(host, model, product)` 均匹配，且仍缺少主机注册、新启后的首轮心跳（`beat < owner["since"]`）或目标设备未报齐。
-   - 外来主机、错误 IP/地址、已心跳但非 `ONLINE` 主机、外来设备、设备错绑主机/型号、本地虚拟设备清单不符、健康后心跳陈旧以及超时均保持零重试或到期立即失败（fail-closed）。
+   - 每次迭代统一采样单次 `stamp = now()` 并传入 `reconcile(..., stamp)` 与 `awaiting_first_heartbeat(..., stamp)`；仅当 `reconcile()` 抛出 `ValueError` 且 `awaiting_first_heartbeat(...)` 为真、且单调时钟未超 65 秒时才按 2 秒步长重试。
+   - `awaiting_first_heartbeat` 先校验全部已观测实体，再判断是否仍有待注册项（不在设备与新鲜度校验前提前返回 `True`）：要求观测主机无重复且为清单子集、本地虚拟 ADB 清单与清单一致、已报主机 IP/地址一致、已发新心跳（`beat >= owner["since"]`）的主机处于 `ONLINE` 且满足 `0 <= now - beat <= 120`、全部观测设备序列号为目标子集且 `state == "device"` 设备的 `(host, model, product)` 完全匹配（非 `device` 态非空字段不冲突），全部通过后仅在仍缺主机注册、新启首轮心跳（`beat < owner["since"]`）或目标设备未报齐时返回 `True`。
+   - 外来主机、重复主机 ID、错误 IP/地址、已心跳但非 `ONLINE` 主机、启动后心跳陈旧或时钟超前、外来设备（含 `offline` 态与瞬时出现）、设备错绑主机/型号/product、本地虚拟设备清单不符以及超时均保持零重试或到期立即失败（fail-closed）。
 
 ## Alternatives
 
@@ -35,7 +35,7 @@ Class: testing
     tests/test_virtual_adb.py tests/test_inner_import_ratchet.py \
     -q -p no:cacheprovider --tb=short
   ```
-  结果：81 passed。新增单测覆盖：`start` 在空主机、`1x1→1x10` 旧心跳（`beat < since`）、缺设备三阶段依次重试后收敛返回 `permit=True`；超时按步长退出并抛出原异常；8 类非瞬时错误（`probe` 失败、外来主机、错误 IP、`RETIRED` 主机、外来设备、错绑主机、虚拟设备不符、启动后心跳陈旧）均零重试立即失败；独立 `check` 零重试；`operate()` 仅对 `start` 传 `65`、对 `check` 传 `0`。
+  结果：98 passed。新增单测覆盖：`1x1` 三阶段首心跳收敛与 `5x10` 扩容部分主机/设备收敛；超时按步长退出并抛出原异常；13 类单主机非瞬时错误（`probe`、外来主机、错误 `address`/`ip`、`RETIRED` 主机、外来设备含 `offline` 态、错绑 `host`/`model`/`product`、虚拟设备不符、启动后陈旧心跳与时钟超前）零重试失败；11 类 `5x10` 部分主机上报及 `1x10` 旧心跳/部分设备上报叠加外来设备、瞬时外来设备、错绑设备、H01 陈旧心跳与时钟超前零重试失败；独立 `check` 零重试；`operate()` 仅对 `start` 传 `65`、对 `check` 传 `0`。可逆变异自证：`M2b`（删外来设备集合校验，7 failed）、`M4`（删错绑设备校验，4 failed）、删启动后新鲜度校验（2 failed）、恢复 `pending_host` 提前返回（7 failed）均红灯拦截。
 - 静态与门禁检查：
   - `./scripts/project_python.sh -B tools/dev/check-internal-ip-leak.py --check`：通过（5125 个文件无真实内网主机地址）。
   - `./scripts/project_python.sh -B scripts/run_gates.py check:quick`：19 gates 全部通过（`schema-at-head` 因未配置 `DATABASE_URL` WARN 跳过，其余 18 项实跑绿）。
