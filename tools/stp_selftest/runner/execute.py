@@ -66,6 +66,32 @@ def artifacts(record, shared):
                     record["files"][job["device_serial"]] = file
 
 
+def should_abort(scenario, record, counts, states):
+    if scenario.case != "abort" or "abort" in record:
+        return False
+    required = scenario.abort_after_accepted
+    for e in record["events"]:
+        sn = e["serial"]
+        if (
+            e["event"] == "ready"
+            and e["ready"]
+            and e["boot_id"] != e["old_boot_id"]
+            and counts.get(sn)
+            and e["boot_id"] == states[sn]["last_boot_id"]
+            and (
+                required is None
+                or sum(
+                    1
+                    for x in record["events"]
+                    if x["event"] == "reboot_accepted" and x["serial"] == sn
+                )
+                >= required
+            )
+        ):
+            return True
+    return False
+
+
 def execute(env, scenario, payload, plan_id, devices, serials, record, accepting, publish,
             clock=time.monotonic, sleep=time.sleep):
     grouped = defaultdict(list)
@@ -167,11 +193,7 @@ def execute(env, scenario, payload, plan_id, devices, serials, record, accepting
                 if all(returned(live[s]) for s in serials) and all(observed[s]["ready"] for s in serials):
                     record["returned_s"] = elapsed()
                     break
-            elif scenario.case == "abort" and "abort" not in record and any(
-                e["event"] == "ready" and e["ready"] and e["boot_id"] != e["old_boot_id"]
-                and counts.get(e["serial"]) and e["boot_id"] == states[e["serial"]]["last_boot_id"]
-                for e in record["events"]
-            ):
+            elif should_abort(scenario, record, counts, states):
                 # Save the last observation, before any request can affect the Agent.
                 record["abort_snapshot"] = {
                     sn: select(record["agents"][sn], "job_id serial phase cycles_done last_boot_id confirmed_boots")

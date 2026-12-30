@@ -27,7 +27,7 @@ MESSAGES = {
     "recovery_executor": (
         ("RESUME", r"recovery_resume job=(?P<job>\d+)\b"),
         ("CLEANUP", r"recovery_cleanup job=(?P<job>\d+)\b"),
-        ("ABORT_LOCAL", r"recovery_abort_local(?:_deferred_cleanup)? job=(?P<job>\d+)\b"),
+        ("ABORT_LOCAL", r"recovery_abort_local(?:_deferred_cleanup)? job=(?P<job>\d+)\b(?:\s+reason=(?P<reason>\S+))?"),
     ),
     "control_handler": (
         ("control_abort", r"control_abort job_id=(?P<job>\d+) requested=(?P<requested>True|False) force=(?P<force>True|False)"),
@@ -54,6 +54,10 @@ def agent_event(line):
         data = match.groupdict()
         if header[2] == "patrol_recovery" and kind in ("NOOP", "ABORT_LOCAL"):
             data["patrol_decision"] = True
+        if header[2] == "recovery_executor" and kind == "ABORT_LOCAL":
+            raw_reason = data.pop("reason", None)
+            if raw_reason is not None:
+                data["reason"] = "abort_requested" if raw_reason == "abort_requested" else "other"
         if "tool" in data and data["tool"] not in STEPS + RETURN_STEPS:
             return None
         for key in data.keys() & {"job", "cycle", "errno"}:

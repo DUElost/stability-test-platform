@@ -8,7 +8,16 @@ import pytest
 from test_stp_selftest_evidence import SN, archive, lab
 from test_stp_selftest_runner import sample
 
-from tools.stp_selftest.runner import campaign, evidence, judge, proof, reclaim, report, scenario
+from tools.stp_selftest.runner import (
+    campaign,
+    diagnostics,
+    evidence,
+    judge,
+    proof,
+    reclaim,
+    report,
+    scenario,
+)
 
 BASE = 1_790_000_000
 
@@ -502,3 +511,86 @@ def test_paired_reclaim_validation_mismatch_is_failure(tmp_path, change, code):
     assert report.render(tmp_path, reclaim=child) == 1
     result = json.loads((tmp_path / "report.json").read_bytes())
     assert result["status"] == "FAIL" and code in result["failures"]
+
+
+@pytest.mark.parametrize(
+    ("log_msg", "emit_at"),
+    [
+        ("recovery_abort_local_deferred_cleanup job=101 reason=abort_requested", 12.5),
+        ("recovery_abort_local job=101 reason=abort_requested", 12.5),
+        ("recovery_abort_local_deferred_cleanup job=101 reason=abort_requested", 10.5),
+    ],
+)
+def test_recovery_abort_requested_echo_passes_and_allows_reclaim(tmp_path, log_msg, emit_at):
+    cfg, manifest, r = halted(accepted=9.5, ready=10.5, saved=2)
+    cfg = cfg.model_copy(update={"abort_after_accepted": 2})
+    ts = datetime.fromtimestamp(BASE + emit_at, UTC).strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+    parsed = diagnostics.agent_event(f"{ts} WARNING backend.agent.recovery_executor {log_msg}")
+    assert parsed is not None and parsed["kind"] == "ABORT_LOCAL"
+    assert parsed["reason"] == "abort_requested"
+    r["diagnostics"]["jobs"][SN]["events"].insert(2, parsed)
+    archive(tmp_path, cfg, manifest, r)
+    summary = report.summarize(tmp_path)
+    assert summary["status"] == "PASS" and not summary["failures"] and not summary["missing"]
+    job_ev = summary["rounds"][0]["evidence"]["jobs"][0]
+    assert job_ev["source"] == "runner_abort"
+    assert "ABORT_LOCAL" in job_ev["actions"]
+    assert reclaim.can_reclaim(summary)
+    child = tmp_path / "reclaim"
+    follow, env, record = subsequent()
+    record = json.loads(json.dumps(record).replace("boot2", "next2").replace("boot1", "boot2"))
+    save_follow(child, follow, env, record)
+    assert report.render(tmp_path, reclaim=child) == 0
+
+
+@pytest.mark.parametrize(
+    "case,expected_status,expected_code",
+    [
+        ("missing_reason", "FAIL", "abort_source_conflict"),
+        ("other_reason", "FAIL", "abort_source_conflict"),
+        ("patrol_decision", "FAIL", "abort_source_conflict"),
+        ("no_control", "FAIL", "abort_source_conflict"),
+        ("requested_false", "FAIL", "abort_source_conflict"),
+        ("force_true", "FAIL", "abort_source_conflict"),
+        ("unacknowledged", "FAIL", "abort_source_conflict"),
+        ("paired_plus_other", "FAIL", "abort_source_conflict"),
+        ("before_request", "FAIL", "abort_source_conflict"),
+        ("after_round", "UNVERIFIED", "abort_clock"),
+    ],
+)
+def test_recovery_abort_local_rejects_unpaired_wrong_reason_or_early_clock(
+    tmp_path, case, expected_status, expected_code
+):
+    cfg, manifest, r = halted(accepted=9.5, ready=10.5, saved=2)
+    events = r["diagnostics"]["jobs"][SN]["events"]
+    if case == "missing_reason":
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5)))
+    elif case == "other_reason":
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="other"))
+    elif case == "patrol_decision":
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), patrol_decision=True))
+    elif case == "no_control":
+        events.pop(0)
+        events.insert(1, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="abort_requested"))
+    elif case == "requested_false":
+        events[0]["requested"] = False
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="abort_requested"))
+    elif case == "force_true":
+        events[0]["force"] = True
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="abort_requested"))
+    elif case == "unacknowledged":
+        r["abort"]["abort_requested_jobs"] = [102]
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="abort_requested"))
+    elif case == "paired_plus_other":
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(12.5), reason="abort_requested"))
+        events.insert(3, dict(kind="ABORT_LOCAL", job=101, at=at(12.6), reason="other"))
+    elif case == "before_request":
+        events.insert(0, dict(kind="ABORT_LOCAL", job=101, at=at(9.0), reason="abort_requested"))
+    else:
+        events.insert(2, dict(kind="ABORT_LOCAL", job=101, at=at(50.0), reason="abort_requested"))
+    archive(tmp_path, cfg, manifest, r)
+    summary = report.summarize(tmp_path)
+    assert summary["status"] == expected_status
+    bucket = summary["failures"] if expected_status == "FAIL" else summary["missing"]
+    assert expected_code in bucket
+    assert not reclaim.can_reclaim(summary)
