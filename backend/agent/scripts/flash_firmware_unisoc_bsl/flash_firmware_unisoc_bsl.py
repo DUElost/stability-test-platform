@@ -22,6 +22,12 @@ Implements Scheme 2 flashing inside the STP agent script contract:
 7. Verify positive reboot evidence and read back manifest.version_prop == manifest.version
    after cold boot, plus optional build_type / incremental / root checks.
 
+v1.0.14（2026-12-31）：修复 `merge_unisoc_fixnv` 写入 `l_fixnv1_a` 缺少 512 字节 `VN\x00\x00` 分区头
+导致真机 `spd_dump write_part` 在 `END_DATA` 报 `0x00a2` / `0x0084` 失败：
+1. `merge_unisoc_fixnv` 在设备源镜像携带 `VN\x00\x00` 头时，按 DLoader 协议重建 0x200 字节头
+   （`fixnv_size`、payload 16-bit one's-complement 校验和 `crc16_sum` 非零、`seq + 1`），并零填充至
+   `0x200 + fixnv_size` 后再输出写入。
+
 v1.0.13（2026-12-30 / #4735）：DLoader 口径 NV 校准保留合并（`flash_nv_merge`，默认 true）。
 1. 计划含单个 NV 目标（`NV_LTE`/`NV_NR` 或 `NV_COMM*`，保护分区由 `is_protected_partition` 继续拦未合并直写）时，
    在 ADR-0065 临界区 `enter` 许可之后备份设备 NV（先 `adb root` 等 adbd 恢复 + `dd`/`pull`，失败回退
@@ -675,6 +681,20 @@ def index_unisoc_nv_payload(buf: bytes) -> Tuple[bytes, Dict[int, Tuple[int, int
     return nv, items
 
 
+def _unisoc_nv_crc16(data: bytes) -> int:
+    """Compute Unisoc 16-bit one's-complement checksum over uint16_le words (never 0)."""
+    s = 0
+    n = len(data)
+    for i in range(0, n - 1, 2):
+        s += data[i] | (data[i + 1] << 8)
+    if n & 1:
+        s += data[-1]
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    csum = (~s) & 0xFFFF
+    return 0xFFFF if csum == 0 else csum
+
+
 def merge_unisoc_fixnv(
     dev_raw: bytes,
     pac_nv: bytes,
@@ -715,7 +735,19 @@ def merge_unisoc_fixnv(
             f"(total_backup_ids={len(backup_ids)}); refusing to write unmerged NV"
         )
 
-    return bytes(merged), {
+    out_bytes = bytes(merged)
+    if dev_raw[:4] == _NV_FLASH_HEADER_MAGIC and len(dev_raw) >= _NV_FLASH_HEADER_SIZE:
+        fixnv_size = struct.unpack_from("<I", dev_raw, 4)[0]
+        seq = struct.unpack_from("<I", dev_raw, 12)[0]
+        if fixnv_size < len(out_bytes):
+            fixnv_size = max(0x100000, (len(out_bytes) + 0xFFF) & ~0xFFF)
+        body = out_bytes + b"\x00" * (fixnv_size - len(out_bytes))
+        csum = _unisoc_nv_crc16(body)
+        hdr = bytearray(_NV_FLASH_HEADER_SIZE)
+        struct.pack_into("<4sIII", hdr, 0, _NV_FLASH_HEADER_MAGIC, fixnv_size, csum, (seq + 1) & 0xFFFFFFFF)
+        out_bytes = bytes(hdr) + body
+
+    return out_bytes, {
         "copied": copied,
         "total_backup_ids": len(backup_ids),
         "dev_items": len(dev_idx),

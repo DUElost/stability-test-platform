@@ -3931,10 +3931,11 @@ def test_parse_xml_nv_backup_ids_and_merge_preserves_calibration(tmp_path: Path)
     )
     merged, stats = mod.merge_unisoc_fixnv(dev_raw, pac_nv, backup_ids)
     assert stats["copied"] == 2
-    _, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert merged[:4] == b"VN\x00\x00"
+    m_nv, m_idx = mod.index_unisoc_nv_payload(merged)
     assert m_idx[2595][1] == 4508
-    assert merged[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
-    assert merged[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
+    assert m_nv[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+    assert m_nv[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
 
 
 def test_merge_unisoc_fixnv_rejects_calibration_mismatch() -> None:
@@ -4213,10 +4214,11 @@ def test_bsl_run_nv_merge_old_sealed_cache_and_critical_section_order(
     assert res["metrics"]["nv_merge"]["backup_method"] == "adb_pull"
     assert res["metrics"]["nv_merge"]["copied"] == 1
 
-    _, idx = mod.index_unisoc_nv_payload(captured["merged_bytes"])
+    assert captured["merged_bytes"][:4] == b"VN\x00\x00"
+    merged_payload, idx = mod.index_unisoc_nv_payload(captured["merged_bytes"])
     assert idx[0x9C4][1] == 16
     off = idx[0x9C4][0]
-    assert captured["merged_bytes"][off:off + 16] == b"D" * 16
+    assert merged_payload[off:off + 16] == b"D" * 16
     # Temp merge dir cleaned up after run() finishes.
     assert not captured["merged_files"][0].parent.exists()
 
@@ -4289,3 +4291,43 @@ def test_bsl_run_nv_merge_missing_xml_rejected_before_enter(
     with pytest.raises(mod.FlashRejectedError, match="nv_merge enabled"):
         mod.run(args, "SN1", mod.Progress(), [])
     assert events == ["lock"]
+
+
+def test_merge_unisoc_fixnv_rebuilds_vn_flash_header_and_crc() -> None:
+    import struct
+
+    mod = _load_module()
+    assert mod._unisoc_nv_crc16(b"\x01\x00\xfe\xff") == 0xFFFF
+    assert mod._unisoc_nv_crc16(b"\xff\xff\xff\xff\x02\x00") == 0xFFFD
+    assert mod._unisoc_nv_crc16(b"\x01\x00\x02") == 0xFFFC
+    assert mod._unisoc_nv_crc16(b"\x01\x00\x02\x00") == 0xFFFC
+
+    dev_raw = bytearray(_make_nv_blob([(0x2, b"\x0b\xff" + b"\xaa" * 10)], with_flash_header=True))
+    struct.pack_into("<III", dev_raw, 4, 0x4000, 0x1234, 0xFFFFFFFF)
+    pac_nv = _make_nv_blob([(0x2, b"\x0b\xff" + b"\x00" * 10)], with_flash_header=False)
+
+    merged, stats = mod.merge_unisoc_fixnv(bytes(dev_raw), pac_nv, [(0x2, "Calibration")])
+    assert stats["copied"] == 1
+    assert len(merged) == 0x200 + 0x4000
+    magic, fixnv_size, csum, seq = struct.unpack_from("<4sIII", merged, 0)
+    assert magic == b"VN\x00\x00"
+    assert fixnv_size == 0x4000
+    assert seq == 0
+    assert csum != 0
+    # Independent 16-bit one's-complement checksum over uint16_le words of merged[0x200:]
+    words = struct.unpack_from(f"<{0x4000 // 2}H", merged, 0x200)
+    acc = sum(words)
+    while acc >> 16:
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    expected_csum = (~acc) & 0xFFFF or 0xFFFF
+    assert csum == expected_csum
+    m_nv, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert m_nv[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+    assert merged[-16:] == b"\x00" * 16
+
+    # Small/zero fixnv_size in device header expands to at least 0x100000
+    struct.pack_into("<III", dev_raw, 4, 8, 0x1234, 0x65)
+    merged_min, _ = mod.merge_unisoc_fixnv(bytes(dev_raw), pac_nv, [(0x2, "Calibration")])
+    assert len(merged_min) == 0x200 + 0x100000
+    assert struct.unpack_from("<I", merged_min, 4)[0] == 0x100000
+    assert struct.unpack_from("<I", merged_min, 12)[0] == 0x66
