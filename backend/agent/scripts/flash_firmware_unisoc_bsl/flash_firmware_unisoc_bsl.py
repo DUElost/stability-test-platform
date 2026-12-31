@@ -744,7 +744,7 @@ def merge_unisoc_fixnv(
         body = out_bytes + b"\x00" * (fixnv_size - len(out_bytes))
         csum = _unisoc_nv_crc16(body)
         hdr = bytearray(_NV_FLASH_HEADER_SIZE)
-        struct.pack_into("<4sIII", hdr, 0, _NV_FLASH_HEADER_MAGIC, fixnv_size, csum, seq + 1)
+        struct.pack_into("<4sIII", hdr, 0, _NV_FLASH_HEADER_MAGIC, fixnv_size, csum, (seq + 1) & 0xFFFFFFFF)
         out_bytes = bytes(hdr) + body
 
     return out_bytes, {

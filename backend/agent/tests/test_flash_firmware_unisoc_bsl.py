@@ -4297,11 +4297,13 @@ def test_merge_unisoc_fixnv_rebuilds_vn_flash_header_and_crc() -> None:
     import struct
 
     mod = _load_module()
-    assert mod._unisoc_nv_crc16(b"\x00\x00\x00\x00") == 0xFFFF
-    assert mod._unisoc_nv_crc16(b"\x01\x00\x02\x00") == ((~(0x0001 + 0x0002)) & 0xFFFF)
+    assert mod._unisoc_nv_crc16(b"\x01\x00\xfe\xff") == 0xFFFF
+    assert mod._unisoc_nv_crc16(b"\xff\xff\xff\xff\x02\x00") == 0xFFFD
+    assert mod._unisoc_nv_crc16(b"\x01\x00\x02") == 0xFFFC
+    assert mod._unisoc_nv_crc16(b"\x01\x00\x02\x00") == 0xFFFC
 
     dev_raw = bytearray(_make_nv_blob([(0x2, b"\x0b\xff" + b"\xaa" * 10)], with_flash_header=True))
-    struct.pack_into("<III", dev_raw, 4, 0x4000, 0x1234, 0x65)
+    struct.pack_into("<III", dev_raw, 4, 0x4000, 0x1234, 0xFFFFFFFF)
     pac_nv = _make_nv_blob([(0x2, b"\x0b\xff" + b"\x00" * 10)], with_flash_header=False)
 
     merged, stats = mod.merge_unisoc_fixnv(bytes(dev_raw), pac_nv, [(0x2, "Calibration")])
@@ -4310,8 +4312,22 @@ def test_merge_unisoc_fixnv_rebuilds_vn_flash_header_and_crc() -> None:
     magic, fixnv_size, csum, seq = struct.unpack_from("<4sIII", merged, 0)
     assert magic == b"VN\x00\x00"
     assert fixnv_size == 0x4000
-    assert seq == 0x66
+    assert seq == 0
     assert csum != 0
-    assert csum == mod._unisoc_nv_crc16(merged[0x200:])
-    assert merged[0x210:] != b""
+    # Independent 16-bit one's-complement checksum over uint16_le words of merged[0x200:]
+    words = struct.unpack_from(f"<{0x4000 // 2}H", merged, 0x200)
+    acc = sum(words)
+    while acc >> 16:
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    expected_csum = (~acc) & 0xFFFF or 0xFFFF
+    assert csum == expected_csum
+    m_nv, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert m_nv[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
     assert merged[-16:] == b"\x00" * 16
+
+    # Small/zero fixnv_size in device header expands to at least 0x100000
+    struct.pack_into("<III", dev_raw, 4, 8, 0x1234, 0x65)
+    merged_min, _ = mod.merge_unisoc_fixnv(bytes(dev_raw), pac_nv, [(0x2, "Calibration")])
+    assert len(merged_min) == 0x200 + 0x100000
+    assert struct.unpack_from("<I", merged_min, 4)[0] == 0x100000
+    assert struct.unpack_from("<I", merged_min, 12)[0] == 0x66
