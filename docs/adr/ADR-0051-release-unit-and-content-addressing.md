@@ -1,6 +1,6 @@
 # ADR-0051：发布单元与内容寻址——不可变性从源码目录移到包
 
-- 状态：**Accepted** v1.9（2026-09-26 D7 激活完成 + 第 4 片 a/b；决策不变。历史修订见下表）
+- 状态：**Accepted** v1.10（2026-12-31 修订 D8 过渡登记簿取消到期阻断；历史修订见下表）
 - 优先级：P1（脚本目录 12 天翻倍、控制面部署源与开发工作区同一棵检出已造成事故；多站点交付 ADR-0041 依赖可 digest 校验的发布物）
 - 目标里程碑：M7
 - 日期：2026-09-22
@@ -25,6 +25,7 @@
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| v1.10 | 2026-12-31 | **修订 D8（Owner 2026-12-31 裁决）**：`docs/governance/transitions.json` 门禁（`tools/dev/check_transitions.py`）取消 `due` 到期红灯阻断，仅保留 schema 校验与 `exit` 锚点可解析性检查，超期条目改为输出 `[WARN]` 提醒、不再阻塞 PR；同期按台账 schema（保留 `evidence`）将 4 条历史 V1 过渡项从在途移出：`dedup-scan-env-fallback-window` 转 `done`（PR `#4673` 代码收口）、`plan-run-retention-disabled` 转 `dropped` 并转出为独立治理 Issue `#4757`、`host-resources-digest-column` 与 `compat-reruns-auto-window` 依 Owner 裁决转 `dropped`（均保留审计证据，不再作为在途过渡跟踪）。 |
 | v1.9 | 2026-09-26 | **D7 激活 + 第 4 片 a/b（非决策变更）**：激活——canary 设备 867 刷机 run 575（`argv0=tools_cache/flashtool/1.2444.00.100/flash_tool`，3.6G 真刷）与 Monkey run 576（15/15 巡检）均经 `required_tool_injected` 取工具；owner 确认后 15 个在用计划重指（审计 `changed=['steps']`，链不变，plan 68 删 `flash_tool_dir`）；48/48 主机 tools_cache 预热；18:44 全机队回归 `monkey_resource_push 1.1.1` 476 次成功。第 4 片 a：撤 `STP_FLASH_TOOL_DIR` 的 hot-update 渲染与路径核验登记，台账 `flash-tool-dir-env-injection` 结项（该键仍是步骤级注入键，不属 §6「无读取点」语义，存量主机旧行惰性）；b：四消费族 10 个旧版本 `retired:true`（换 rev 后 scan 停用；只读推演与启用步骤交集为空，唯 plan 13 [废弃] 的禁用步骤引用 1.3.15/1.0.4）。c（host-resources 通道下线）另片。**同日补记（#3417 正文措辞修订，决策不变）**：① D2「存量 208 个版本目录」改为不带数字的表述并补计数口径（2026-09-22 基线：manifest 全集 36 族 / 211 条目；平台脚本子集 35 族 / 210 个 `v*` 目录；等价证明子集 208），报数须注明口径与时点（#3205）；② §5 Phase 2b 行把「`agent-code` 排除 `scripts/`」移出 2b 范围、注明归 Phase 3，与 v1.1 勘误一致。 |
 | v1.8 | 2026-09-26 | **落地状态刷新（非决策变更）**：纠正 v1.6 起遗留的失实状态——「落地状态」行与 Phase 1 表格行仍称「生产 `.env.backend` 仍指开发检出」，D6 已于 2026-09-25 实切（v1.6 当时只加了修订行、漏改这两处）；D7 三片合入（#3365 机制 / #3369 工具登记与发布守卫 / #3378 消费族新版本）且工具包与四个新脚本包已发布到站点、经站点真实数据端到端核验；`check_script_packages --publish` 改为原子落位 + 只增不改（#3379）；D8 `check_new_script_family` 退役（#3371，ADR-0033 v1.14）；Phase 2b 表格补 ✅；fleet 包模式 Prometheus 出口首个真值 `package=48`。 |
 | v1.7 | 2026-09-26 | **D7 补「脚本→工具绑定」条款（owner 裁决：脚本包声明依赖）**：D7 原文只定了方向（flashtool/aimonkey 改 `tool_manifest.json` 条目），未定消费脚本如何绑定到工具版本。裁定：消费族**新版本**在包内 `capabilities.json` 声明 `requires_tools: {<族>: {version, env}}`；引擎执行前经 `tools_cache` 整包核验拉取 `kind=tool` 包，把包根注入**本步**子进程 env 的 `env` 键（沿用消费方既有键名，如 `STP_FLASH_TOOL_DIR`）——fail-closed（缺包/坏 sha/退役/坏声明 = 步骤 exit 2，**不回退**主机同名键）；`verify_scripts` 同时核验预热依赖（刷机工具在派发前入缓存）。工具版本随脚本版本内容寻址（换工具 = 发脚本新版本 + 重指计划）；**不新增主机 env 键**（合 ADR-0033 §5.4 例外③）。否决「主机级包引用键（展锐先例）」：新增工具私有 env 键、全 fleet 单版本且工具版本不进脚本身份、env 变更还受 #3356（渲染 env 不在收敛判据）所限。判据单源 `backend/agent/tool_requirements.py`（Agent 运行时与 `check_script_packages` 门禁共用）。 |
@@ -171,7 +172,7 @@ ADR-0039 转 Superseded 的时机 = 本 ADR Accepted 当日（§9）。
 - **减**（各有顺序约束）：`check-script-version-immutability.py`（Phase 3 后无对象）、`check_new_script_family.py`（并入包登记门禁）、`check-deploy-source.sh`（D6 落地后由结构替代）、scan `allow_deactivate` 开关（D6-D2 后）。
 - **加**：
   1. **git 侧棘轮**：判据钉在 `git ls-tree` 版本目录计数 + `tool_manifest.json` 条目数，**不连生产库**（继承 ADR-0039 D7）。`check_unreferenced_script_versions.py` 是账本（exit 0；未设 root exit 2），做 gate 须**新写判据**，不能复用其退出码。例外声明格式与 `check_new_script_family` 的归类声明**先统一**，避免两道门禁互咬。
-  2. **过渡登记簿**：`AGENTS.md` 要求「止血必须写终态出口」，但 docs 内「过渡 / 止血 / 技术债」448 处、143 文件，无一有到期机制。登记簿字段 = 对象 / owner / 终态出口（指向本 ADR 某 Phase）/ 到期日；超期未撤即红。
+  2. **过渡登记簿（v1.10 修订）**：`AGENTS.md` 要求「止血必须写终态出口」。登记簿保留 `id` / `what` / `exit` / `due` / `status` / `evidence` 结构；`check_transitions.py` 必须校验 schema 与 `exit` 锚点可解析性，不得因 `due` 到期返回非零退出码阻断 CI（超期条目仅输出提醒，实际治理与排期由 Issue/ADR 跟踪）。
 
 ---
 

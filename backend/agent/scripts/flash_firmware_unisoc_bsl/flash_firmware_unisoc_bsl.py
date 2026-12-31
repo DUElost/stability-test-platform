@@ -22,6 +22,20 @@ Implements Scheme 2 flashing inside the STP agent script contract:
 7. Verify positive reboot evidence and read back manifest.version_prop == manifest.version
    after cold boot, plus optional build_type / incremental / root checks.
 
+v1.0.15（2026-12-31）：修复 `v1.0.13`（`0x00a2`/`0x0084`）与 `v1.0.14`（`0x008a`）写入 `l_fixnv1_a` 失败：
+1. 反汇编 `lk-fdl2-sign.bin` 证实：`dl_download_start` 要求 NV 上传长度 `<= FIXNV_SIZE`（`0x100000`），
+   且 `dl_write_nv_img` 会自行构建 `0x200` 字节 `VN\x00\x00` 分区头（`version=0x65`）并同时写入
+   主备分区（`l_fixnv1_a` / `l_fixnv2_a`）；`v1.0.14` 预置头并填充至 `0x100200` 导致 `START_DATA` 报
+   `0x008a`（`BSL_REP_DOWN_SIZE_ERROR`）。
+2. `verify_nv_checksum` 在末块 `MIDST_DATA` 收齐时校验 `uint32(byte_sum(buf, len)) == START_DATA.checksum`；
+   `spd_dump@20261119` 的 `write_part` 仅发 76 字节头（无 4 字节 checksum，FDL2 按 `0` 校验），导致
+   `v1.0.13` 末块报 `0x00a2`、后续 `END_DATA` 报 `0x0084`。
+3. 移除 `merge_unisoc_fixnv` 的 `0x200` 头重建与 `0x100000` 零填充，输出裸合并 NV payload（同时在
+   `merge_stats` 记录 `nv_bytes` 与 `nv_checksum`）；将 `requires_tools.spd_dump` 升至 `20261231`，
+   合并 NV 分区改走 `spd_dump write_nv`（发送 80 字节 `BSL_CMD_START_DATA` 携带 32-bit 字节和校验）。
+
+v1.0.14（2026-12-31）：（已由 `v1.0.15` 取代）曾尝试在 `merge_unisoc_fixnv` 预置 `0x200` `VN\x00\x00` 头并填充至 `0x100200`，真机金丝雀在 `START_DATA` 报 `0x008a`。
+
 v1.0.13（2026-12-30 / #4735）：DLoader 口径 NV 校准保留合并（`flash_nv_merge`，默认 true）。
 1. 计划含单个 NV 目标（`NV_LTE`/`NV_NR` 或 `NV_COMM*`，保护分区由 `is_protected_partition` 继续拦未合并直写）时，
    在 ADR-0065 临界区 `enter` 许可之后备份设备 NV（先 `adb root` 等 adbd 恢复 + `dd`/`pull`，失败回退
@@ -680,7 +694,13 @@ def merge_unisoc_fixnv(
     pac_nv: bytes,
     backup_ids: List[Tuple[int, str]],
 ) -> Tuple[bytes, Dict[str, int]]:
-    """Merge device calibration/backup NV items into target PAC nvitem.bin per DLoader rules."""
+    """Merge device calibration/backup NV items into target PAC nvitem.bin per DLoader rules.
+
+    Outputs the raw NV payload (no 0x200 ``VN\\x00\\x00`` flash header, no padding to FIXNV_SIZE):
+    FDL2 ``dl_download_start`` enforces ``size <= FIXNV_SIZE`` (0x100000), verifies the 32-bit
+    byte-sum passed in the 80-byte ``BSL_CMD_START_DATA`` packet (via ``spd_dump write_nv``), and
+    ``dl_write_nv_img`` itself constructs and writes the 0x200 header to primary and backup slots.
+    """
     dev_nv, dev_idx = index_unisoc_nv_payload(dev_raw)
     pac_clean, pac_idx = index_unisoc_nv_payload(pac_nv)
     merged = bytearray(pac_clean)
@@ -715,11 +735,14 @@ def merge_unisoc_fixnv(
             f"(total_backup_ids={len(backup_ids)}); refusing to write unmerged NV"
         )
 
-    return bytes(merged), {
+    out_bytes = bytes(merged)
+    return out_bytes, {
         "copied": copied,
         "total_backup_ids": len(backup_ids),
         "dev_items": len(dev_idx),
         "pac_items": len(pac_idx),
+        "nv_bytes": len(out_bytes),
+        "nv_checksum": sum(out_bytes) & 0xFFFFFFFF,
     }
 
 
@@ -1408,8 +1431,10 @@ def build_spd_dump_args(
         if is_protected_partition(part):
             raise RuntimeError(f"refusing to write protected NV partition: {part}")
 
+    nv_write_part: Optional[str] = None
     if merged_nv is not None:
         nv_part, nv_merged_path = merged_nv
+        nv_write_part = nv_part
         parts_to_flash.insert(0, (nv_part, nv_merged_path))
 
     cmd: List[str] = [spd_dump_bin]
@@ -1433,7 +1458,8 @@ def build_spd_dump_args(
         cmd.extend(["erase_part", part])
     cmd.extend(["write_part", "userdata", userdata])
     for part, img_path in parts_to_flash:
-        cmd.extend(["write_part", part, img_path])
+        op = "write_nv" if (nv_write_part is not None and part == nv_write_part) else "write_part"
+        cmd.extend([op, part, img_path])
     cmd.append("reset")
     return cmd
 

@@ -333,5 +333,5 @@ canary 真机刷机 run 575 与 Monkey run 576 实证从 `tools_cache` 取工具
   `host-resources-layer`。
 - **实施（2026-09-26，代码面全部落地）**：R1 #3437 / R2 #3441 / R3 #3442 / R4a #3443（wrapper，ADR-0037 回填）/ R4b（Agent 停报、
   契约与镜像的 `full` / `resources` kind 退役、心跳路由停写）；台账 `host-resources-layer` 结项。R4 的「删列另起迁移，留一个
-  版本窗口」登记为新过渡项 `host-resources-digest-column`。上线激活顺序：控制面部署含 R1 的 rev → `update_agent.yml` 装新
+  版本窗口」原登记为过渡项 `host-resources-digest-column`（2026-12-31 按 Owner 裁决于台账转 `dropped`，保留只读兼容、后续随迁移压平/库清理删列）。上线激活顺序：控制面部署含 R1 的 rev → `update_agent.yml` 装新
   wrapper → 全机队热更新（Agent 停报）。实施中的两处勘误见 D8 R2（漏算的安装期消费方）与 R4（不存在的「资源相关告警」）。

@@ -3931,10 +3931,14 @@ def test_parse_xml_nv_backup_ids_and_merge_preserves_calibration(tmp_path: Path)
     )
     merged, stats = mod.merge_unisoc_fixnv(dev_raw, pac_nv, backup_ids)
     assert stats["copied"] == 2
-    _, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert stats["nv_bytes"] == len(merged)
+    assert stats["nv_checksum"] == (sum(merged) & 0xFFFFFFFF)
+    assert merged[:4] != b"VN\x00\x00"
+    assert len(merged) == len(pac_nv)
+    m_nv, m_idx = mod.index_unisoc_nv_payload(merged)
     assert m_idx[2595][1] == 4508
-    assert merged[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
-    assert merged[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
+    assert m_nv[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+    assert m_nv[m_idx[0x9C4][0]:m_idx[0x9C4][0] + 16] == b"\x01\x00" + b"\xbb" * 14
 
 
 def test_merge_unisoc_fixnv_rejects_calibration_mismatch() -> None:
@@ -3957,7 +3961,10 @@ def test_build_spd_dump_args_with_merged_nv_still_blocks_unmerged_nv(tmp_path: P
         merged_nv=("l_fixnv1_a", str(merged_path)),
     )
     written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
-    assert ("l_fixnv1_a", str(merged_path)) in written
+    written_nv = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_nv"]
+    assert written_nv == [("l_fixnv1_a", str(merged_path))]
+    assert all(part != "l_fixnv1_a" for part, _ in written)
+    assert any(part == "userdata" for part, _ in written)
 
 
 def test_merge_unisoc_fixnv_rejects_empty_or_unmatched_backup_ids() -> None:
@@ -4133,8 +4140,10 @@ def _setup_bsl_nv_run(monkeypatch: pytest.MonkeyPatch, mod, tmp_path: Path, *,
             events.append("backup-spd")
             return 1.0
         written = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_part"]
-        nv_writes = [(p, fp) for p, fp in written if p == nv_part]
-        assert len(nv_writes) == 1, f"expected exactly one write_part for {nv_part}: {nv_writes}"
+        assert all(p != nv_part for p, _ in written), f"unexpected write_part for {nv_part}"
+        nv_writes = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "write_nv"]
+        nv_writes = [(p, fp) for p, fp in nv_writes if p == nv_part]
+        assert len(nv_writes) == 1, f"expected exactly one write_nv for {nv_part}: {nv_writes}"
         nv_file = Path(nv_writes[0][1])
         assert nv_file.is_file(), "merged NV file must still exist when spd_dump is invoked"
         assert nv_file.name.endswith("_merged.bin")
@@ -4213,10 +4222,13 @@ def test_bsl_run_nv_merge_old_sealed_cache_and_critical_section_order(
     assert res["metrics"]["nv_merge"]["backup_method"] == "adb_pull"
     assert res["metrics"]["nv_merge"]["copied"] == 1
 
-    _, idx = mod.index_unisoc_nv_payload(captured["merged_bytes"])
+    assert captured["merged_bytes"][:4] != b"VN\x00\x00"
+    merged_payload, idx = mod.index_unisoc_nv_payload(captured["merged_bytes"])
+    assert res["metrics"]["nv_merge"]["nv_bytes"] == len(captured["merged_bytes"])
+    assert res["metrics"]["nv_merge"]["nv_checksum"] == (sum(captured["merged_bytes"]) & 0xFFFFFFFF)
     assert idx[0x9C4][1] == 16
     off = idx[0x9C4][0]
-    assert captured["merged_bytes"][off:off + 16] == b"D" * 16
+    assert merged_payload[off:off + 16] == b"D" * 16
     # Temp merge dir cleaned up after run() finishes.
     assert not captured["merged_files"][0].parent.exists()
 
@@ -4289,3 +4301,24 @@ def test_bsl_run_nv_merge_missing_xml_rejected_before_enter(
     with pytest.raises(mod.FlashRejectedError, match="nv_merge enabled"):
         mod.run(args, "SN1", mod.Progress(), [])
     assert events == ["lock"]
+
+
+def test_merge_unisoc_fixnv_outputs_raw_payload_without_vn_header() -> None:
+    mod = _load_module()
+    dev_raw = bytearray(_make_nv_blob([(0x2, b"\x0b\xff" + b"\xaa" * 10)], with_flash_header=True))
+    struct.pack_into("<III", dev_raw, 4, 0x100000, 0x1234, 0x65)
+    pac_nv = _make_nv_blob([(0x2, b"\x0b\xff" + b"\x00" * 10)], with_flash_header=False)
+
+    merged, stats = mod.merge_unisoc_fixnv(bytes(dev_raw), pac_nv, [(0x2, "Calibration")])
+    assert stats["copied"] == 1
+    assert merged[:4] != b"VN\x00\x00"
+    assert len(merged) == len(pac_nv)
+    assert len(merged) % 2 == 0
+    assert stats["nv_bytes"] == len(merged)
+    assert stats["nv_checksum"] == (sum(merged) & 0xFFFFFFFF)
+    assert stats["nv_checksum"] != 0
+    m_nv, m_idx = mod.index_unisoc_nv_payload(merged)
+    assert m_nv[m_idx[0x2][0]:m_idx[0x2][0] + 12] == b"\x0b\xff" + b"\xaa" * 10
+
+    caps = json.loads((_SCRIPT.parent / "capabilities.json").read_text(encoding="utf-8"))
+    assert caps["requires_tools"]["spd_dump"]["version"] == "20261231"

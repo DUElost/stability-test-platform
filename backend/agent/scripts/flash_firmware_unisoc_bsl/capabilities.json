@@ -10,7 +10,7 @@
   ],
   "requires_tools": {
     "spd_dump": {
-      "version": "20261119",
+      "version": "20261231",
       "env": "STP_SPD_DUMP_DIR"
     }
   }
