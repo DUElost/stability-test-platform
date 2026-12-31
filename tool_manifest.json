@@ -1034,6 +1034,14 @@
           "retired": false,
           "script": "flash_firmware_unisoc_bsl.py",
           "version": "1.0.13"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc_bsl/1.0.14.tar.gz",
+          "package_sha256": "93d9eec4d502eacb81265593c5ead37efc579d389fa4c140e42bc311ba83a17e",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc_bsl.py",
+          "version": "1.0.14"
         }
       ]
     },
