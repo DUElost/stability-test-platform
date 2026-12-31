@@ -323,7 +323,7 @@ jobs:
             -not -path '*/node_modules/*' \
             | xargs python tools/dev/collapse-blank-pollution.py --check -q
 
-      # ADR-0051 D8：过渡登记簿（lint + 到期执法；退出锚必须可解析）。
+      # ADR-0051 v1.10 D8：过渡登记簿（schema lint + 退出锚校验；到期仅提醒不阻断）。
       - name: 过渡登记簿检查(ADR-0051)
         run: |
           python tools/dev/check_transitions.py --self-test

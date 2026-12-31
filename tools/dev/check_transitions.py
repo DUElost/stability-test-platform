@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""过渡登记簿门禁（ADR-0051 D8）：`docs/governance/transitions.json` 的 lint + 到期执法。
+"""过渡登记簿门禁（ADR-0051 v1.10 D8）：`docs/governance/transitions.json` 的 schema lint + exit 锚校验（到期仅提醒，不阻断 CI）。
 
-AGENTS.md 要求「临时止血必须标注为过渡并写明终态出口——不标注的止血会沉淀为技术债」，
-但标注本身此前**没有到期机制**：448 处「过渡/止血」措辞里，真正在途的机制性过渡
-（env 注入、双轨回退、逃生阀窗口……）与历史陈述混在一起，无人被迫回收。
-本门禁把台账变成可机检的承诺：
+AGENTS.md 要求「临时止血必须标注为过渡并写明终态出口——不标注的止血会沉淀为技术债」。
+本门禁校验登记簿的结构与终态出口锚点，同时取消 `due` 到期红灯阻断（Owner 2026-12-31 裁决，
+ADR-0051 v1.10 D8）：
 
 - **schema**：条目字段恰好 {id, what, exit, due, status, evidence?}；id 唯一 kebab-case；
   `status ∈ {active, done, dropped}`；due 为 `YYYY-MM-DD`；
-- **到期执法（active）**：`due` 已过而未撤 → 红。续期是合法动作，但必须走 PR
-  （改 due + 在 what 里写明为什么续）——让"忘了"变成"当着评审改日期"；
+- **到期提醒（active，不阻断）**：`due` 已过且仍 active 时仅输出 `[WARN]` 提醒，不再返回非零退出码；
+  实际治理与排期由 Issue/ADR 跟踪，避免到期日无差别阻断全部 PR；
 - **exit 锚点可解析（active）**：`adr:ADR-NNNN#条款` → 文件存在且条款标题在场；
   `issue:#N` → 格式合法（门禁不连 GitHub）；禁止 "以后再说" 式空出口；
 - **撤销留证（done/dropped）**：`evidence` 非空（PR 号 / commit / 文档行）。
@@ -114,21 +113,31 @@ def resolve_exit(exit_ref: str, repo_root: Path) -> str | None:
     return f"exit 前缀必须是 adr: 或 issue:#，实际 {exit_ref!r}（禁止『以后再说』）"
 
 
+def find_overdue_warnings(doc: dict, today: dt.date) -> list[str]:
+    """纯函数：返回已过 due 且仍 active 的提醒清单（仅 advisory，不阻断 CI）。"""
+    warns: list[str] = []
+    if not isinstance(doc, dict) or not isinstance(doc.get("transitions"), list):
+        return warns
+    for t in doc["transitions"]:
+        if not isinstance(t, dict) or t.get("status") != "active":
+            continue
+        due = _parse_date(str(t.get("due", "")))
+        if due is not None and due < today:
+            warns.append(
+                f"{t['id']}: 过渡参考日期已过（due={t['due']} < {today.isoformat()}，仅提醒不阻断）"
+            )
+    return warns
+
+
 def check_ledger(doc: dict, today: dt.date, repo_root: Path) -> list[str]:
-    """lint + 到期 + exit 锚点的合并判据。"""
+    """lint + exit 锚点的合并判据（ADR-0051 v1.10 D8：到期不再判红阻断）。"""
+    _ = today  # 保留参数签名兼容调用方；到期提示改由 find_overdue_warnings 输出
     errs = lint_ledger(doc)
     if errs:
         return errs
     for t in doc["transitions"]:
         if t["status"] != "active":
             continue
-        due = _parse_date(str(t["due"]))
-        assert due is not None
-        if due < today:
-            errs.append(
-                f"{t['id']}: 过渡已到期（due={t['due']} < {today.isoformat()}）且仍 active——"
-                "撤账（done + evidence）或走 PR 续期（改 due 并在 what 写明理由）"
-            )
         err = resolve_exit(str(t["exit"]), repo_root)
         if err:
             errs.append(f"{t['id']}: exit 锚不可解析：{err}")
@@ -163,11 +172,15 @@ def run_self_test() -> int:
         if not lint_ledger(bad):
             failures.append(f"{why} 应红")
     overdue = {"schema_version": 1, "transitions": [entry(due="2026-01-01")]}
-    if not any("已到期" in e for e in check_ledger(overdue, today, REPO_ROOT)):
-        failures.append("active 过期应红")
+    if check_ledger(overdue, today, REPO_ROOT):
+        failures.append("active 过期不应阻断（ADR-0051 v1.10 D8）")
+    if not find_overdue_warnings(overdue, today):
+        failures.append("active 过期应产生 advisory 提醒")
     future = {"schema_version": 1, "transitions": [entry(due="2027-01-01")]}
     if check_ledger(future, today, REPO_ROOT):
         failures.append("未到期应绿")
+    if find_overdue_warnings(future, today):
+        failures.append("未到期不应产生提醒")
     badadr = {"schema_version": 1, "transitions": [entry(exit="adr:ADR-9999#D1")]}
     if not any("exit 锚" in e for e in check_ledger(badadr, today, REPO_ROOT)):
         failures.append("不存在的 ADR 锚应红")
@@ -181,7 +194,7 @@ def run_self_test() -> int:
         for f in failures:
             print(f"[SELFTEST-FAIL] {f}", file=sys.stderr)
         return 1
-    print("[OK] check_transitions self-test 红绿双向（schema/词表/到期/续期绿/exit 锚三类/evidence）")
+    print("[OK] check_transitions self-test 红绿双向（schema/词表/到期不阻断/exit 锚三类/evidence）")
     return 0
 
 
@@ -205,6 +218,8 @@ def main() -> int:
             print(f"[FAIL] {e}", file=sys.stderr)
         print(f"[FAIL] 过渡登记簿：{len(errs)} 项违例", file=sys.stderr)
         return 1
+    for w in find_overdue_warnings(doc, today):
+        print(f"[WARN] {w}", file=sys.stderr)
     active = [t for t in doc["transitions"] if t["status"] == "active"]
     print(f"[OK] 过渡登记簿一致（{len(doc['transitions'])} 条 / {len(active)} 在途）")
     return 0

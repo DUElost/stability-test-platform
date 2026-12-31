@@ -138,7 +138,7 @@ GATES = {
         ROOT,
         None,
     ),
-    # ADR-0051 D8：过渡登记簿——lint + 到期执法（due 过了仍 active 即红；exit 锚必须可解析）。
+    # ADR-0051 v1.10 D8：过渡登记簿——schema lint + exit 锚校验（到期仅提醒不阻断）。
     "transitions": (
         f"{PY} tools/dev/check_transitions.py --self-test && "
         f"{PY} tools/dev/check_transitions.py",

@@ -339,3 +339,4 @@
 | 2026-12-02 | ADR-0070 v1.0 转 Accepted（antigravity，Owner 裁决，#4296，`归属域：n/a`）：PR #4313 第 2 轮独立复核通过后转正，并定清 `next_plan_id` / `on_fail_plan_id` 并行独立幂等防环与 `manual_attach` 保留原 `run_type`；`归属域：n/a` 不进 §5.2 域行 |
 | 2026-12-02 | ADR-0058 v1.8（D13 双轨规划、Gate-0 入口首审、L4 真实用户入口验收与 #3950–#3953 收口，Owner 2026-12-02 裁决）：`batch-delivery` 行锚点（D8）与分层不变，不新增 Registry 字段或队列门禁，仅登记版本变化与验收主体独立边界 |
 | 2026-12-25 | ADR-0058 v1.9（D6 实证复发收口：#4622 / PR #4648 落地 FIFO 极窄双轴机械复核闸门，Owner 2026-12-24 选项 A 裁决）：`batch-delivery` 行锚点（D8）与分层不变，不新增 Registry 字段或 required checks，仅登记版本变化、同步 `batch-delivery` 复议触发器至 §6 v1.9 轴 3 棘轮与高危/自证 PR 的队列前置机械拦截边界 |
+| 2026-12-31 | ADR-0051 v1.10（Owner 2026-12-31 裁决，#4757）：D8 过渡登记簿门禁（`tools/dev/check_transitions.py`）取消 `due` 到期红灯阻断、改为仅输出提醒，并移除 4 条历史 V1 过渡项（保留期问题转出至 #4757）；`script-version-immutability` 行锚点（D1）与包不可变契约范围不变，仅登记版本变化 |
