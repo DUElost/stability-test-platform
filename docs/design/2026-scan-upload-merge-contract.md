@@ -254,7 +254,7 @@ unlinked_fixable、not_yet_archived。链接故障只看
 父目录，**不得**触碰 `evidence/`、`devices/`、`dedup/` 与 `source_records[].source_path`
 指向的共享源。登记行本身不删，回收动作写 `compat_rerun_purge` 审计并把
 `compat_rerun.artifact_purged_at` 记下（审计事实与累计发生数的可追溯入口）。自动回收窗口
-未开，顺延见过渡台账 `compat-reruns-auto-window`（出口 #3230）。
+未开，原过渡台账 `compat-reruns-auto-window` 已于 2026-12-31 按 Owner 裁决转 `dropped`（保持人工逐笔确认，不计划为 V1 开放自动调度窗口）。
 
 `merge/{platform}/` 是**平台分区**形态：下游 `dedup_extract._merge_uri_is_platform_partitioned`
 按 `PlanRunArtifact.storage_uri` 的**路径形状**判定平台，并据此决定 jira bundle 的落点

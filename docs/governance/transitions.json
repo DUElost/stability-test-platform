@@ -26,6 +26,14 @@
       "evidence": "2026-09-24 落地审查修复 PR：默认改 strict、tree 回退代码删除（off/on 仅余告警别名，解析分支随别名一并移除于 fleet env 模板清理单）"
     },
     {
+      "id": "dedup-scan-env-fallback-window",
+      "what": "ScanRunner 的「包面失败→env 路径」C3 回退窗口（#3075：回退保留一个版本窗口）。2026-11-01 短续期至 2026-11-23；2026-11-24 复核后短续期至 2026-12-15；2026-12-16 窄化为 ScanRunner/Start-Log-Scan 专属并短续期至 2026-12-31；2026-12-25 代码收口：移除 ScanRunner env 回退与 EvidenceUploader env 候选，退役 STP_DEDUP_SCAN_{PYTHON,SCRIPT} 与源键（已移除，§6/RETIRED_ENV_KEYS），包引用为唯一配置通道；生产包引用已启并完成 38 台空闲主机验证，余下忙碌主机待收敛",
+      "exit": "issue:#3075",
+      "due": "2026-12-31",
+      "status": "done",
+      "evidence": "2026-12-25 PR #4673 代码面已彻底移除 ScanRunner/EvidenceUploader 的 env 路径回退与 STP_DEDUP_SCAN_{PYTHON,SCRIPT}（已登记 §6/RETIRED_ENV_KEYS），包引用成为唯一通道；2026-12-31 Owner 裁决按代码收口结项，余下忙碌主机热更新收敛属常规运维跟进（跟踪 #3075）"
+    },
+    {
       "id": "control-plane-env-lives-in-checkout",
       "what": "发布根 .env.backend 是指向开发仓根的 symlink（Phase 1 切了部署源，env 源仍挂靠检出；独立站点 env 属多站点交付续集）",
       "exit": "adr:ADR-0051#D6",
@@ -42,6 +50,14 @@
       "evidence": "2026-09-24 部署（#3250 合入后）：两行 id=216/217 经 admin PUT is_active=false 软退役，复扫 unregistered_active=[]"
     },
     {
+      "id": "plan-run-retention-disabled",
+      "what": "生产 PLAN_RUN_RETENTION_DAYS=36500（代码默认 3）：PlanRun 保留清理实际停用，保留全部运行明细（owner 2026-09-25 确认有意）。代价是 plan_run/job_instance/step_trace/产物登记/逐用例结果无界增长（150 host×25 device 约 15k job/天）；已转出为正式治理 Issue #4757",
+      "exit": "issue:#4757",
+      "due": "2026-12-31",
+      "status": "dropped",
+      "evidence": "2026-12-31 Owner 裁决转出为独立治理 Issue #4757（关联 #3230 / #3326 / #3327 / #3233 / #3457）持续跟踪，不再由过渡台账承担跟踪"
+    },
+    {
       "id": "center-storage-interim-dedup",
       "what": "中心存储 devices/ 跨 run 硬链接止血已由 B8 G0-a 退役；旧日志只读，新日志根为 CIFS，不再适用硬链接。历史执行证据见 #3308",
       "exit": "issue:#3800",
@@ -56,6 +72,22 @@
       "due": "2026-12-31",
       "status": "done",
       "evidence": "2026-09-26 ADR-0040 D8 R1–R4 全部落地：R1 #3437（控制面停判停推，plan_convergence 单层）/ R2 #3441（Ansible 停推，resources/ 整树 host-local；ModemManager 规则改固定形态）/ R3 #3442（release manifest 去 host-resources 分量，bundle 不再携带资源）/ R4a #3443（wrapper 删 apply-resources 与 write-digest --kind，ADR-0037 回填）/ R4b（Agent 停报资源身份、契约与镜像的 full/resources kind 退役、心跳路由停写列）——代码中已无该层的判定、下发、上报与写入；主机 resources/ protect-only 保留（不做主机清理）。上线激活顺序：控制面部署含 R1 的 rev → update_agent.yml 装新 wrapper → 全机队热更新"
+    },
+    {
+      "id": "host-resources-digest-column",
+      "what": "host.agent_resources_digest 列与 HostOut / HeartbeatIn 的 agent_resources_digest 字段在 ADR-0040 D8 R4 后弃用保留：控制面不再写、Agent 不再报（旧 Agent 心跳仍可带该键，照收忽略），HostOut 只回显停写前的存量值——留一个版本窗口供旧 Agent 与外部读者过渡，窗口后另起迁移删列并撤字段",
+      "exit": "adr:ADR-0040#D8",
+      "due": "2026-12-31",
+      "status": "dropped",
+      "evidence": "2026-12-31 Owner 裁决退出过渡台账主动跟踪：该列与字段已停写停报（ADR-0040 D8 R4），无运行风险，保持只读兼容并在后续数据库清理/迁移压平窗口另行删列，不再由过渡台账跟踪"
+    },
+    {
+      "id": "compat-reruns-auto-window",
+      "what": "B8 U5（#4045 裁决 1 = (a)+(c)）：compat_reruns/ 派生族的回收只交付「计量 + Dry-run + 人工逐笔确认」，不接任何调度任务、不开自动窗口。两个原因缺一不可——引用保护闭环尚未在生产验证；而生产 PLAN_RUN_RETENTION_DAYS=36500 若被本族沿用，判定永不产出候选，空清单会被读成「没有要回收的产物」（现由 COMPAT_RERUNS_RETENTION_DAYS 独立旋钮消除，anchor_note 负责把它显式报出来）。窗口放开的前提：#4045 验收第 2 条的四路对拍与逐条保留判据在生产各跑通一次",
+      "exit": "issue:#3230",
+      "due": "2026-12-31",
+      "status": "dropped",
+      "evidence": "2026-12-31 Owner 裁决退出过渡台账主动跟踪：V1 compat_reruns/ 保持人工逐笔确认回收策略（backend/services/compat_rerun_retention.py），不再计划为 V1 开自动调度窗口（原 #4045 / #3230 保留记录）"
     },
     {
       "id": "v2-dual-db-pool-shrink",
