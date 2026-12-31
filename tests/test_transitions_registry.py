@@ -46,14 +46,19 @@ def test_real_ledger_shape():
     assert all(t["exit"].startswith(("adr:", "issue:#")) for t in doc["transitions"])
 
 
-def test_checker_rejects_expired_active_on_real_ledger(checker, tmp_path):
-    """到期执法有牙：把真实台账任一 active 条目 due 改到过去 → 红（不是格式摆设）。"""
+def test_checker_does_not_block_expired_active_on_real_ledger(checker):
+    """ADR-0051 v1.10 D8：到期不再阻断 CI，但仍产出 advisory 提醒；无效 exit 锚仍必须判红。"""
     import datetime as dt
+
     doc = json.loads((ROOT / "docs/governance/transitions.json").read_text(encoding="utf-8"))
     assert doc["transitions"], "台账不得清空（清空即绕过）"
-    # 取「任一 active」而非 [0]：条目结项转 done 后 [0] 可能不再 active（done 条目过期不判红），
-    # 硬取下标会让本守卫随台账演进静默失效（2026-09-26 flash-tool-dir-env-injection 结项即此形态）
     active = next(t for t in doc["transitions"] if t["status"] == "active")
     active["due"] = "2020-01-01"
     errs = checker.check_ledger(doc, dt.date(2026, 9, 24), ROOT)
-    assert any("已到期" in e for e in errs), errs
+    assert errs == [], errs
+    warns = checker.find_overdue_warnings(doc, dt.date(2026, 9, 24))
+    assert any(active["id"] in w for w in warns), warns
+
+    active["exit"] = "adr:ADR-9999#D1"
+    errs_bad_exit = checker.check_ledger(doc, dt.date(2026, 9, 24), ROOT)
+    assert any("exit 锚" in e for e in errs_bad_exit), errs_bad_exit
