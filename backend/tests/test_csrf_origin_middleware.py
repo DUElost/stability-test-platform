@@ -42,6 +42,14 @@ def _build_app(enabled: bool = True) -> TestClient:
     def ping_delete(n: int):
         return {"ok": True}
 
+    @app.post("/api/v1/auth/token")
+    def auth_token():
+        return {"ok": True}
+
+    @app.post("/api/v1/auth/login")
+    def auth_login():
+        return {"ok": True}
+
     @app.post("/health/probe")
     def probe():
         return {"ok": True}
@@ -195,3 +203,51 @@ def test_metric_does_not_increment_on_passes():
 
     for reason, value in snapshot.items():
         assert _metric(reason) == value, f"{reason} unexpectedly incremented"
+
+
+def test_headless_auth_token_without_browser_headers_passes():
+    client = _build_app()
+    before = _metric("missing_origin_and_referer")
+    r = client.post("/api/v1/auth/token")
+    assert r.status_code == 200
+    assert _metric("missing_origin_and_referer") == before
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://evil.example.com"},
+        {"Origin": "null"},
+        {"Origin": ""},
+        {"Referer": "https://attacker.example.com/x"},
+        {"Referer": ""},
+    ],
+)
+def test_auth_token_with_disallowed_origin_or_referer_blocked(headers):
+    client = _build_app()
+    r = client.post("/api/v1/auth/token", headers=headers)
+    assert r.status_code == 403
+    assert r.json()["detail"] == "CSRF check failed"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Cookie": "access_token=dummy"},
+        {"Cookie": ""},
+        {"Cookie": "access_token=dummy", "Origin": "https://evil.example.com"},
+        {"Cookie": "access_token=dummy", "Referer": "https://attacker.example.com/x"},
+    ],
+)
+def test_auth_token_with_cookie_without_allowed_origin_blocked(headers):
+    client = _build_app()
+    r = client.post("/api/v1/auth/token", headers=headers)
+    assert r.status_code == 403
+    assert r.json()["detail"] == "CSRF check failed"
+
+
+def test_headless_auth_login_without_browser_headers_blocked():
+    client = _build_app()
+    r = client.post("/api/v1/auth/login")
+    assert r.status_code == 403
+    assert r.json()["detail"] == "CSRF check failed"

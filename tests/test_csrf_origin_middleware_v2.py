@@ -503,3 +503,39 @@ def test_real_stack_exporter_token_bypasses_csrf_for_v2_callbacks(
         passed_no_origin.json()["detail"]["code"]
         == "delivery_exporter_unauthorized"
     )
+
+
+def test_real_stack_auth_token_headless_csrf_boundary():
+    """#4747: 无头无 Cookie POST /api/v1/auth/token 通过 CSRF（缺表单体 → 422）；
+    带恶意 Origin、恶意 Referer 或带 Cookie 缺 Origin 仍返 403 CSRF check failed。
+    """
+    client, _allowed = _real_stack()
+
+    headless = client.post("/api/v1/auth/token")
+    assert headless.status_code == 422
+    assert headless.json() != CSRF_DETAIL
+
+    bad_origin = client.post(
+        "/api/v1/auth/token",
+        headers={"Origin": EVIL_ORIGIN},
+    )
+    assert bad_origin.status_code == 403
+    assert bad_origin.json() == CSRF_DETAIL
+
+    bad_referer = client.post(
+        "/api/v1/auth/token",
+        headers={"Referer": "https://evil.example.com/x"},
+    )
+    assert bad_referer.status_code == 403
+    assert bad_referer.json() == CSRF_DETAIL
+
+    with_cookie = client.post(
+        "/api/v1/auth/token",
+        headers={"Cookie": "access_token=dummy"},
+    )
+    assert with_cookie.status_code == 403
+    assert with_cookie.json() == CSRF_DETAIL
+
+    login_headless = client.post("/api/v1/auth/login")
+    assert login_headless.status_code == 403
+    assert login_headless.json() == CSRF_DETAIL

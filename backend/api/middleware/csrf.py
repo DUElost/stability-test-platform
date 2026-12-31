@@ -12,8 +12,12 @@ Why: 浏览器 cookie 会话切换后,所有 cookie-authed 写操作天然暴露
   2) Authorization: Bearer ...                → 浏览器不会跨站自动重放 Bearer
   3) X-Agent-Secret header                    → Agent / server-to-server
   4) X-STP-Exporter-Token header              → stp-exporter 回调(端点自验密钥)
-  5) Origin header in allowed_origins         → 严格 string match
-  6) Referer header → scheme://host[:port] in allowed_origins → 命中
+  5) POST /api/v1/auth/token 且同时不含 Origin、Referer、Cookie
+                                              → 无头客户端表单换发 Bearer token
+                                                (/api/v1/auth/token 不读/不写 Cookie;
+                                                携带任意 Origin/Referer/Cookie 仍走 6/7)
+  6) Origin header in allowed_origins         → 严格 string match
+  7) Referer header → scheme://host[:port] in allowed_origins → 命中
 
 降级:STP_CSRF_ENABLED=0 / false / no 关闭整体中间件,便于排障。
 
@@ -35,6 +39,7 @@ from backend.core.metrics import csrf_rejected_total
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 DEFAULT_PROTECTED_PREFIX: tuple[str, ...] = ("/api/v1/", "/api/v2/")
+HEADLESS_AUTH_TOKEN_PATH = "/api/v1/auth/token"
 
 
 def _normalize_protected_prefixes(
@@ -96,6 +101,18 @@ class CSRFOriginMiddleware:
         # stp-exporter 回调(claim/render-final-xls/complete)携带专用共享密钥头,
         # 端点内 verify_exporter_token 常量时间核验;浏览器跨站无法预置自定义头。
         if headers.get("x-stp-exporter-token"):
+            return await self.app(scope, receive, send)
+
+        # 无头客户端表单换发 Bearer token(#4747):/api/v1/auth/token 不读/不写 Cookie,
+        # 仅在请求头同时不含 Origin/Referer/Cookie 时放行;任何带浏览器来源头或 Cookie
+        # (含恶意值、null 或空值)的请求仍走下方白名单校验并默认 403。
+        if (
+            method == "POST"
+            and path == HEADLESS_AUTH_TOKEN_PATH
+            and "origin" not in headers
+            and "referer" not in headers
+            and "cookie" not in headers
+        ):
             return await self.app(scope, receive, send)
 
         origin = headers.get("origin")
