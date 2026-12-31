@@ -1042,6 +1042,14 @@
           "retired": false,
           "script": "flash_firmware_unisoc_bsl.py",
           "version": "1.0.14"
+        },
+        {
+          "artifact": "packages/flash_firmware_unisoc_bsl/1.0.15.tar.gz",
+          "package_sha256": "6bb98646ef2b45875fa1c229ab3ccd3475bd5f516eb27cf17805cd30910cf3cd",
+          "python": null,
+          "retired": false,
+          "script": "flash_firmware_unisoc_bsl.py",
+          "version": "1.0.15"
         }
       ]
     },
@@ -3160,6 +3168,14 @@
           "retired": false,
           "script": "spd_dump",
           "version": "20261119"
+        },
+        {
+          "artifact": "packages/spd_dump/20261231.tar.gz",
+          "package_sha256": "011cff1d65b64c539d6b499e0d80a35c5fd5fec20c5c129e8de87870db1d2843",
+          "python": null,
+          "retired": false,
+          "script": "spd_dump",
+          "version": "20261231"
         }
       ]
     },
