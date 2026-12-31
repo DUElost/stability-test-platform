@@ -10,14 +10,13 @@ Covers ``GET /plan-runs``、``GET /plan-runs/{id}``、``GET /plan-runs/{id}/jobs
 
 from __future__ import annotations
 
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from backend.services.errors import NotFound
 from backend.services.plan_parameter_projection import project_snapshot
 from sqlalchemy import String, cast, func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, defer, joinedload
 
 from backend.api.schemas.plan_run import (
     JobInstanceOut,
@@ -30,14 +29,17 @@ from backend.core.job_timeout_config import (
     PRECHECK_ACTIVE_STALE_SECONDS,
     PRECHECK_QUEUE_STALE_SECONDS,
 )
-from backend.models.enums import PlanRunStatus
-from backend.models.host import Device
+from backend.models.enums import TERMINAL_JOB_STATUSES, PlanRunStatus
+from backend.models.host import Device, Host
 from backend.models.job import JobInstance, StepTrace
 from backend.models.plan import Plan
 from backend.models.plan_run import PlanRun
 from backend.models.project import TestProject
 from backend.services.partition_scope import run_capabilities
-from backend.services.plan_run_devices import aggregate_plan_run_finishing
+from backend.services.plan_run_devices import (
+    aggregate_plan_run_finishing,
+    attach_finishing_trace_hints,
+)
 from backend.services.plan_run_read_common import (
     aware as _aware,
     iso as _iso,
@@ -86,12 +88,16 @@ def _validate_status_filters(statuses: Optional[list]) -> None:
 def _project_run_context(pr: PlanRun) -> Optional[dict]:
     if not isinstance(pr.run_context, dict):
         return pr.run_context
-    context = deepcopy(pr.run_context)
+    # #4745：浅拷贝顶层与 dispatch_state 即可隔离本函数的全部写入（pop outbox / 写派生字段），
+    # 避免 deepcopy 复制大体积 run_context（含随后即被丢弃的 v2_dispatch_outbox）。
+    context = dict(pr.run_context)
     # H1 纵深防御（#4683）：永不向外部读面透出 V2 内部派发缓冲。
     context.pop("v2_dispatch_outbox", None)
     state = context.get("dispatch_state")
     if not isinstance(state, dict):
         return context
+    state = dict(state)
+    context["dispatch_state"] = state
 
     status = str(state.get("status") or "")
     anchor_raw = (
@@ -161,6 +167,7 @@ def _plan_run_out(
     ui_status: str | None = None,
     finishing_kind_counts: dict | None = None,
     finishing_deadline_at: str | None = None,
+    include_plan_snapshot: bool = True,
 ) -> PlanRunDetailOut:
     return PlanRunDetailOut(
         id=pr.id,
@@ -172,7 +179,7 @@ def _plan_run_out(
         ended_at=_iso(pr.ended_at),
         result_summary=pr.result_summary,
         run_context=_project_run_context(pr),
-        plan_snapshot=pr.plan_snapshot,
+        plan_snapshot=pr.plan_snapshot if include_plan_snapshot else None,
         parent_plan_run_id=pr.parent_plan_run_id,
         root_plan_run_id=pr.root_plan_run_id,
         chain_index=pr.chain_index or 0,
@@ -242,6 +249,52 @@ def _plan_run_is_finishing_projection(
         job_rows, now=now, db=db, run_context=pr.run_context,
     )
     return agg.get("ui_status") == PLAN_RUN_UI_STATUS_FINISHING, agg
+
+
+def _batch_finishing_aggregates(
+    db: Session,
+    runs: list[PlanRun],
+    *,
+    now: datetime,
+) -> dict[int, dict[str, Any]]:
+    """批量预取非终态 Job / Host / StepTrace 后逐 Run 聚合 finishing（#4745）。
+
+    一次性查出全部候选 Run 的非终态 JobInstance，统一预取 Host 与
+    attach_finishing_trace_hints，消除逐 Run 查 Host / step_trace 的 N+1。
+    """
+    if not runs:
+        return {}
+    run_ids = [r.id for r in runs]
+    job_rows = list(
+        db.execute(
+            select(JobInstance).where(
+                JobInstance.plan_run_id.in_(run_ids),
+                JobInstance.status.notin_(TERMINAL_JOB_STATUSES),
+            )
+        ).scalars().all()
+    )
+    jobs_by_run: dict[int, list[JobInstance]] = {r.id: [] for r in runs}
+    for job in job_rows:
+        if job.plan_run_id is not None:
+            jobs_by_run.setdefault(int(job.plan_run_id), []).append(job)
+    hosts_by_id: dict[str, Host] = {}
+    host_ids = {j.host_id for j in job_rows if j.host_id}
+    if host_ids:
+        for host in db.execute(
+            select(Host).where(Host.id.in_(host_ids))
+        ).scalars().all():
+            hosts_by_id[host.id] = host
+    attach_finishing_trace_hints(db, job_rows)
+    return {
+        r.id: aggregate_plan_run_finishing(
+            jobs_by_run.get(r.id, []),
+            now=now,
+            db=db,
+            run_context=r.run_context,
+            hosts_by_id=hosts_by_id,
+        )
+        for r in runs
+    }
 
 
 def _step_out(t: StepTrace) -> StepTraceOut:
@@ -340,7 +393,7 @@ def build_plan_run_list_page(
     elif want_finishing and PlanRunStatus.RUNNING not in persisted_statuses:
         filter_statuses = list(persisted_statuses) + [PlanRunStatus.RUNNING]
 
-    base = select(PlanRun).options(joinedload(PlanRun.project))
+    base = select(PlanRun).options(joinedload(PlanRun.project), defer(PlanRun.plan_snapshot))
     base = _apply_plan_run_list_filters(
         base,
         plan_id=plan_id,
@@ -376,10 +429,12 @@ def build_plan_run_list_page(
         # 投影筛选需按 Job 级谓词精确求值，保证 total 与 items 同口径（D1.15）。
         # B3：与持久化 status 多选时按并集保留（不得丢普通 RUNNING / FAILED）。
         candidates = db.execute(base).scalars().unique().all()
+        agg_by_id = _batch_finishing_aggregates(db, candidates, now=now)
         matched: list[tuple[PlanRun, dict[str, Any]]] = []
         persisted_values = {s.value for s in persisted_statuses}
         for pr in candidates:
-            is_finishing, agg = _plan_run_is_finishing_projection(db, pr, now=now)
+            agg = agg_by_id[pr.id]
+            is_finishing = agg.get("ui_status") == PLAN_RUN_UI_STATUS_FINISHING
             keep = bool(want_finishing and is_finishing)
             if persisted_values and pr.status in persisted_values:
                 keep = True
@@ -405,20 +460,12 @@ def build_plan_run_list_page(
         )
         total = int(db.execute(count_stmt).scalar_one())
         runs = db.execute(base.offset(skip).limit(limit)).scalars().unique().all()
-        finishing_by_id = {}
-        if runs:
-            run_ids_for_jobs = [r.id for r in runs]
-            job_rows = db.execute(
-                select(JobInstance).where(JobInstance.plan_run_id.in_(run_ids_for_jobs))
-            ).scalars().all()
-            jobs_by_run: dict[int, list[JobInstance]] = {}
-            for job in job_rows:
-                jobs_by_run.setdefault(int(job.plan_run_id), []).append(job)
-            for pr in runs:
-                _is_f, agg = _plan_run_is_finishing_projection(
-                    db, pr, now=now, jobs=jobs_by_run.get(pr.id, []),
-                )
-                finishing_by_id[pr.id] = agg
+        # 仅非终态（持久化 RUNNING）Run 加载非终态 Job 并投影 finishing（#4745）；
+        # 终态历史 Run 不查 JobInstance 详情、Host 与 step_trace。
+        finishing_by_id: dict[int, dict[str, Any]] = {}
+        running_runs = [r for r in runs if r.status == PlanRunStatus.RUNNING.value]
+        if running_runs:
+            finishing_by_id = _batch_finishing_aggregates(db, running_runs, now=now)
 
     plan_ids = {r.plan_id for r in runs}
     plan_names: dict[int, str] = {}
@@ -448,6 +495,7 @@ def build_plan_run_list_page(
                 r,
                 plan_name=plan_names.get(r.plan_id),
                 device_count=device_counts.get(r.id, 0),
+                include_plan_snapshot=False,
                 ui_status=agg.get("ui_status"),
                 finishing_kind_counts=agg.get("finishing_kind_counts"),
                 finishing_deadline_at=agg.get("finishing_deadline_at"),
