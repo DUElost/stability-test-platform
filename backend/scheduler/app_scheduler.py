@@ -21,6 +21,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from backend.core.db_overload_state import record_control_plane_scheduler_started
+from backend.core.leader_election import hold_scheduler_leadership_async
 from backend.core.metrics import (
     record_apscheduler_job,
     saq_queue_depth as saq_queue_depth_gauge,
@@ -77,9 +78,7 @@ def _with_leadership(job_name: str, func: Callable) -> Callable:
     if asyncio.iscoroutinefunction(func):
         @functools.wraps(func)
         async def async_guard(*args, **kwargs):
-            from backend.core.leader_election import hold_scheduler_leadership
-
-            with hold_scheduler_leadership(job_name) as is_leader:
+            async with hold_scheduler_leadership_async(job_name) as is_leader:
                 if not is_leader:
                     logger.debug("scheduler_job_skipped_not_leader job=%s", job_name)
                     return {"skipped_not_leader": 1}

@@ -9,17 +9,19 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import threading
 from datetime import timezone
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError, TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import Session
 
 from backend.agent.contracts.kernel_usb_faults import KERNEL_ERROR_COUNTER_KEYS
 from backend.core.agent_secret import AgentSecretNotConfiguredError, require_agent_secret
 from backend.core.database import get_db
+from backend.core.exception_log import is_db_overload
 from backend.core.metrics import (
     chain_coverage_devices,
     device_online,
@@ -681,8 +683,48 @@ def verify_metrics_access(
     )
 
 
+#: #4745：单飞并发防堆积——上一轮 /metrics DB 刷新尚未返回时，后续并发抓取直接渲染当前
+#: 内存态指标，不排队抢 worker 线程或 sync 连接池（客户端超时断开不会取消线程内同步 DB I/O）。
+_METRICS_REFRESH_LOCK = threading.Lock()
+
+#: #4745：各刷新函数内部 except SQLAlchemyError / except Exception 会吞掉池超时或过载异常
+#: 并只记一条 exc_info=True 的 warning；外层仅靠 try/except 捕获不到它们，会逐组继续排队
+#: 干等 12 × pool_timeout。下面用线程局部状态 + 挂在 "backend" logger 上的捕获 handler
+#: 同步截获本线程刷新期日志里的过载异常（不依赖 propagate，因为 logging_setup 将
+#: "backend".propagate 设为 False，子 logger 记录不会上传到 root logger）。
+_metrics_failfast_local = threading.local()
+
+
+def _is_metrics_failfast_exc(exc: BaseException | None) -> bool:
+    return exc is not None and (
+        isinstance(exc, SQLAlchemyTimeoutError) or is_db_overload(exc)
+    )
+
+
+class _MetricsFailfastState:
+    __slots__ = ("exc",)
+
+    def __init__(self) -> None:
+        self.exc: Optional[BaseException] = None
+
+
+class _MetricsFailfastLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        states = getattr(_metrics_failfast_local, "states", None)
+        if not states or not record.exc_info:
+            return
+        exc = record.exc_info[1]
+        if _is_metrics_failfast_exc(exc):
+            for state in states:
+                if state.exc is None:
+                    state.exc = exc
+
+
+_METRICS_FAILFAST_LOG_HANDLER = _MetricsFailfastLogHandler(level=logging.DEBUG)
+
+
 @router.get("/metrics")
-async def metrics(
+def metrics(
     db: Session = Depends(get_db),
     _auth: None = Depends(verify_metrics_access),
 ):
@@ -691,19 +733,66 @@ async def metrics(
 
     Returns metrics in Prometheus exposition format.
     """
-    _refresh_fleet_gauges(db)
-    _refresh_host_device_adb_gauges(db)
-    _refresh_host_device_intent_gauges(db)
-    _refresh_host_health_gauges(db)
-    _refresh_host_health_probe_strike_gauges(db)
-    _refresh_script_presence_gauges(db)
-    _refresh_script_packages_mode_gauge(db)
-    _refresh_lock_wait_gauges(db)
-    _refresh_chain_coverage_gauges(db)
-    refresh_agent_heartbeat_timing_gauges(db)
-    refresh_db_growth_gauges(db)
-    refresh_device_return_debt_gauges(db)
-    _sweep_push_host_gauge_children(db)
+    # docstring 保持原字面量不变（FastAPI 将 docstring 导出为 OpenAPI description，
+    # 改动会触发 ADR-0078 openapi-drift / lint 门禁）。
+    # #4745：同步 def 由 Starlette 放入 worker 线程池执行；单飞未抢到锁直接渲染内存态；
+    # 任一刷新组命中池 TimeoutError / is_db_overload 立即中止剩余组并渲染 200。
+    if not _METRICS_REFRESH_LOCK.acquire(blocking=False):
+        logger.info("metrics_refresh_skipped_inflight")
+        data, content_type = get_metrics_response()
+        return Response(content=data, media_type=content_type)
+
+    # 13 组有序刷新列表；lambda 内保留对刷新函数的直接调用（运行时解析模块全局，
+    # 既支持既有 monkeypatch，也让 AST 生产者守卫直接看见调用点）。
+    refreshers: tuple[tuple[str, Callable[[Session], None]], ...] = (
+        ("_refresh_fleet_gauges", lambda d: _refresh_fleet_gauges(d)),
+        ("_refresh_host_device_adb_gauges", lambda d: _refresh_host_device_adb_gauges(d)),
+        ("_refresh_host_device_intent_gauges", lambda d: _refresh_host_device_intent_gauges(d)),
+        ("_refresh_host_health_gauges", lambda d: _refresh_host_health_gauges(d)),
+        ("_refresh_host_health_probe_strike_gauges", lambda d: _refresh_host_health_probe_strike_gauges(d)),
+        ("_refresh_script_presence_gauges", lambda d: _refresh_script_presence_gauges(d)),
+        ("_refresh_script_packages_mode_gauge", lambda d: _refresh_script_packages_mode_gauge(d)),
+        ("_refresh_lock_wait_gauges", lambda d: _refresh_lock_wait_gauges(d)),
+        ("_refresh_chain_coverage_gauges", lambda d: _refresh_chain_coverage_gauges(d)),
+        ("refresh_agent_heartbeat_timing_gauges", lambda d: refresh_agent_heartbeat_timing_gauges(d)),
+        ("refresh_db_growth_gauges", lambda d: refresh_db_growth_gauges(d)),
+        ("refresh_device_return_debt_gauges", lambda d: refresh_device_return_debt_gauges(d)),
+        ("_sweep_push_host_gauge_children", lambda d: _sweep_push_host_gauge_children(d)),
+    )
+    total = len(refreshers)
+    state = _MetricsFailfastState()
+    states = getattr(_metrics_failfast_local, "states", None)
+    if states is None:
+        states = []
+        _metrics_failfast_local.states = states
+    states.append(state)
+    capture_logger = logging.getLogger("backend")
+    capture_logger.addHandler(_METRICS_FAILFAST_LOG_HANDLER)
+    try:
+        for idx, (group_name, fn) in enumerate(refreshers):
+            try:
+                fn(db)
+            except Exception as exc:
+                if _is_metrics_failfast_exc(exc):
+                    state.exc = exc
+                else:
+                    logger.warning(
+                        "metrics_refresh_group_failed failed_group=%s",
+                        group_name,
+                        exc_info=True,
+                    )
+            if state.exc is not None:
+                logger.warning(
+                    "metrics_refresh_short_circuited failed_group=%s skipped_groups=%d",
+                    group_name,
+                    total - idx - 1,
+                )
+                break
+    finally:
+        capture_logger.removeHandler(_METRICS_FAILFAST_LOG_HANDLER)
+        states.remove(state)
+        _METRICS_REFRESH_LOCK.release()
+
     data, content_type = get_metrics_response()
     return Response(content=data, media_type=content_type)
 

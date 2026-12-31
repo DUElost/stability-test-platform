@@ -19,13 +19,21 @@ mock 看不见 psycopg / QueuePool 的归还行为，而 #703 的整条因果链
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 
 import pytest
 from sqlalchemy import text
 
+from sqlalchemy.ext.asyncio import AsyncConnection
+
 from backend.core import database as db_mod
-from backend.core.leader_election import advisory_lock_key, hold_scheduler_leadership
+from backend.core.leader_election import (
+    advisory_lock_key,
+    hold_scheduler_leadership,
+    hold_scheduler_leadership_async,
+)
 
 _PG_ONLY = pytest.mark.skipif(
     os.getenv("DATABASE_URL", "").startswith("sqlite"),
@@ -127,3 +135,145 @@ def test_unlock_failure_discards_the_lock_holding_connection(monkeypatch):
         assert acquired is True, "同 key 重取失败：锁仍挂在池里某条后端上"
         probe.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
         probe.commit()
+
+
+# ── #4745：hold_scheduler_leadership_async 在真实 PostgreSQL（asyncpg 驱动）上的语义 ──
+
+_JOB_ASYNC = "test_leader_election_txn_4745_async"
+
+
+async def _holders_async(probe, job_name: str = _JOB_ASYNC) -> list[tuple[int, str]]:
+    res = await probe.execute(
+        text(_HOLDERS_SQL), {"k": advisory_lock_key(job_name)}
+    )
+    return [(r[0], r[1]) for r in res.all()]
+
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_async_pg_commit_before_body_keeps_lock_and_exclusive_conn(monkeypatch):
+    """真 PG（asyncpg）：commit 后连接为 idle（非 idle in transaction），锁仍归本上下文独占。"""
+    monkeypatch.setenv("TESTING", "0")
+    key = advisory_lock_key(_JOB_ASYNC)
+
+    assert db_mod.async_engine.url.drivername.startswith('postgresql'), db_mod.async_engine.url
+
+    async with hold_scheduler_leadership_async(_JOB_ASYNC) as leader:
+        assert leader is True
+        # 模拟持锁期间另一个并发协程从 async 池取走一条连接——若 commit 误用了 Session，
+        # 锁已随连接回池，hog 可能直接拿到带锁连接（锁串号）。
+        async with db_mod.async_engine.connect() as hog:
+            async with db_mod.async_engine.connect() as probe:
+                held = await _holders_async(probe)
+                assert len(held) == 1, f'期望恰好一条持锁连接，实得 {held}'
+                pid, state = held[0]
+                assert state != 'idle in transaction', (
+                    f'取锁事务跨过了 job 体：state={state}（#703 idle in transaction 形态）'
+                )
+                hog_pid = (await hog.execute(text('SELECT pg_backend_pid()'))).scalar()
+                probe_pid = (await probe.execute(text('SELECT pg_backend_pid()'))).scalar()
+                assert pid != hog_pid, '锁随 commit 归还到了池里，被并发 hog 取走'
+                assert pid != probe_pid
+
+                r = await probe.execute(
+                    text('SELECT pg_try_advisory_lock(:k)'), {'k': key}
+                )
+                other_acquired = bool(r.scalar())
+                if other_acquired:
+                    await probe.execute(
+                        text('SELECT pg_advisory_unlock(:k)'), {'k': key}
+                    )
+                    await probe.commit()
+                assert not other_acquired, '第二个异步会话竟能取到同一 advisory key'
+
+    async with db_mod.async_engine.connect() as probe:
+        assert await _holders_async(probe) == [], '退出异步上下文后锁未释放'
+        await probe.execute(text('SELECT pg_advisory_unlock_all()'))
+        await probe.commit()
+    assert db_mod.async_engine.pool.checkedout() == 0, '存在未归还的 async 池连接'
+
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_async_pg_unlock_failure_discards_backend_before_close(monkeypatch):
+    """真 PG（#703 残留① 异步版）：unlock 失败先 invalidate 再 close，锁随后端进程消失。"""
+    monkeypatch.setenv("TESTING", "0")
+    key = advisory_lock_key(_JOB_ASYNC)
+
+    real_execute = AsyncConnection.execute
+    boom = {'armed': True}
+
+    async def _flaky_execute(self_, statement, *args, **kwargs):
+        if boom['armed'] and 'SELECT pg_advisory_unlock' in str(statement):
+            boom['armed'] = False
+            raise RuntimeError('simulated async unlock failure (backend still alive)')
+        return await real_execute(self_, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, 'execute', _flaky_execute)
+    try:
+        async with hold_scheduler_leadership_async(_JOB_ASYNC) as leader:
+            assert leader is True
+    finally:
+        monkeypatch.setattr(AsyncConnection, 'execute', real_execute)
+
+    assert boom['armed'] is False, 'unlock 故障未触发——本用例没测到失败路径'
+    async with db_mod.async_engine.connect() as probe:
+        assert await _holders_async(probe) == [], (
+            'unlock 失败的异步连接把锁带回 async 池——此后该 job 所有副本永无 leader'
+        )
+        acquired = bool(
+            (await probe.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key})).scalar()
+        )
+        assert acquired is True, '同 key 重取失败：锁仍挂在池里某条后端上'
+        await probe.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+        await probe.commit()
+    assert db_mod.async_engine.pool.checkedout() == 0, 'invalidate/close 泄漏了池连接'
+
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_async_pg_fail_closed_when_async_connect_raises(monkeypatch, caplog):
+    """真 PG 部署形态（TESTING=0 + PG URL）下 async_engine 连接失败 → fail-closed 跳过。"""
+    monkeypatch.setenv("TESTING", "0")
+    monkeypatch.delenv("STP_SCHEDULER_LEADER_ELECTION", raising=False)
+
+    class _BoomAsyncEngine:
+        async def connect(self):
+            raise RuntimeError('simulated asyncpg connect failure')
+
+    monkeypatch.setattr(db_mod, 'async_engine', _BoomAsyncEngine())
+    with caplog.at_level(logging.WARNING, logger='backend.core.leader_election'):
+        async with hold_scheduler_leadership_async(_JOB_ASYNC) as leader:
+            assert leader is False
+    assert 'scheduler_leadership_fail_closed' in caplog.text
+
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_with_leadership_coroutine_uses_asyncpg_advisory_lock_end_to_end(monkeypatch):
+    """_with_leadership 包协程作业时走 async_engine 选主：外部持锁则跳过，释放后正常执行。"""
+    from backend.scheduler.app_scheduler import _with_leadership
+
+    monkeypatch.setenv("TESTING", "0")
+    monkeypatch.delenv("STP_SCHEDULER_LEADER_ELECTION", raising=False)
+    job_name = 'test_4745_with_leadership_async_pg'
+    ran: list[int] = []
+
+    async def _job():
+        ran.append(1)
+        return {'ok': True}
+
+    wrapped = _with_leadership(job_name, _job)
+    assert asyncio.iscoroutinefunction(wrapped)
+
+    async with hold_scheduler_leadership_async(job_name) as outer_leader:
+        assert outer_leader is True
+        skipped = await wrapped()
+        assert skipped == {'skipped_not_leader': 1}, (
+            '外部会话持锁时 _with_leadership 协程仍执行——未走 async advisory lock'
+        )
+        assert ran == []
+
+    executed = await wrapped()
+    assert executed == {'ok': True}
+    assert ran == [1]

@@ -24,6 +24,23 @@
      ``require_admin`` → 退出 1；
    - 支持形态以外的动态前缀/路径形状引用同步鉴权依赖时 fail-closed 标
      ``manual_classify:*`` → 退出 1（交人工分类，不静默放行）。
+4. 事件循环同步 DB 静态棘轮（#4745 Unit P0-A，防误改复发）：
+   - 威胁模型：防止误改在 async 路由 / async 调度函数中重新引入同步 DB 依赖或调用，
+     避免事件循环冻结复发（非防刻意混淆绕过）；
+   - 形态 1（``backend/api/routes/*.py``）：任意 ``ast.AsyncFunctionDef`` 的参数默认值
+     （``args.defaults`` / ``args.kw_defaults``）或参数类型注解（含 ``Annotated[..., Depends(get_db)]``）
+     中出现 ``Depends(get_db)``（支持直接导入、``as`` 别名导入与模块属性形态）；
+     支持形态以外的动态 ``Depends(<非 Name/Attribute>)`` 或签名中脱离 ``Depends`` 的 ``get_db``
+     引用 fail-closed 标 ``manual_classify:*``；
+   - 形态 2（``backend/scheduler/*.py``）：任意 ``ast.AsyncFunctionDef`` 函数体内直接调用或引用
+     ``hold_scheduler_leadership`` / ``SessionLocal`` / ``get_db``（``ast.Name`` / ``ast.Attribute``
+     精确匹配）或 ``engine.connect``（``engine`` 或 ``*.engine`` 属性，不匹配 ``async_engine``）；
+   - 基线只降不升：路由基线 ``LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST`` 精确登记 19 处存量
+     ``(rel_path, func_name)``（``metrics.py::metrics`` 永久封禁，即使写入基线也判红）；
+     调度器基线为空集；新增命中、陈旧基线条目或禁用条目进基线均退出 1；
+   - 运行时语义（事件循环非阻塞、首错熔断耗时、PG advisory lock 事务边界）由
+     ``backend/tests/api/test_metrics_offloop_failfast_4745.py``、
+     ``tests/test_leader_election.py`` 与 ``backend/tests/core/test_leader_election_txn.py`` 承担。
 
 用法::
 
@@ -449,6 +466,407 @@ def evaluate_ratchet(
     return sorted(actual_set - baseline_set), sorted(baseline_set - actual_set)
 
 
+#: 事件循环同步 DB 守卫的目录前缀（#4745）。
+_SCHEDULER_DIR_PREFIX = "backend/scheduler/"
+_SCHEDULER_ASYNC_SYNC_DB_NAMES: frozenset[str] = frozenset(
+    {"hold_scheduler_leadership", "SessionLocal", "get_db"}
+)
+
+#: 存量 async 路由 Depends(get_db) 冻结基线（#4745 盘点：19 处低频 V1 路由）。
+#: 棘轮规则：只许减、不许增；迁移为同步 def 或 get_async_db 后须同 PR 删除对应条目。
+#: 严禁把 ("backend/api/routes/metrics.py", "metrics") 加入本表（永久封禁）。
+LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("backend/api/routes/ai_assistant.py", "test_ai_connection"),
+        ("backend/api/routes/ai_assistant.py", "approve_action"),
+        ("backend/api/routes/ai_assistant.py", "reject_action"),
+        ("backend/api/routes/ai_assistant.py", "cancel_action"),
+        ("backend/api/routes/dedup.py", "start_jira_run"),
+        ("backend/api/routes/dedup.py", "trigger_scan"),
+        ("backend/api/routes/dedup.py", "reload_agent_config"),
+        ("backend/api/routes/dedup.py", "trigger_merge"),
+        ("backend/api/routes/devices.py", "bulk_swipe_trail"),
+        ("backend/api/routes/devices.py", "bulk_skip_oobe"),
+        ("backend/api/routes/devices.py", "bulk_shutdown"),
+        ("backend/api/routes/devices.py", "bulk_silence"),
+        ("backend/api/routes/devices.py", "bulk_usb_net"),
+        ("backend/api/routes/hosts.py", "list_log_signal_dead_letters"),
+        ("backend/api/routes/hosts.py", "replay_log_signal_dead_letter"),
+        ("backend/api/routes/mtbf.py", "validate_runtask"),
+        ("backend/api/routes/plan_runs.py", "archive_plan_run_logs_endpoint"),
+        ("backend/api/routes/script_presence.py", "refresh_script_presence"),
+        ("backend/api/routes/suites.py", "import_suite"),
+    }
+)
+
+#: 调度器侧事件循环同步 DB 允许基线：空集（0 容忍）。
+LEGACY_ASYNC_SCHEDULER_SYNC_DB_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+
+#: 永久封禁集合：即使误加进基线或命中也必判红。
+PERMANENT_ASYNC_ROUTE_SYNC_DB_BAN: frozenset[tuple[str, str]] = frozenset(
+    {("backend/api/routes/metrics.py", "metrics")}
+)
+
+
+def _route_symbol_names(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """收集文件内 Depends 与 get_db 的可见局部名（含 as 别名），兼容无 import 代码片段。"""
+    depends_names = {"Depends"}
+    get_db_names = {"get_db"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name == "Depends":
+                    depends_names.add(local)
+                elif alias.name == "get_db":
+                    get_db_names.add(local)
+    return depends_names, get_db_names
+
+
+def _matches_symbol(node: ast.AST, local_names: set[str], attr_name: str) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in local_names
+    if isinstance(node, ast.Attribute):
+        return node.attr == attr_name
+    return False
+
+
+def async_route_sync_db_hits(
+    source: str,
+    rel: str = "<snippet>",
+) -> list[tuple[str, int, str]]:
+    """扫描单个路由模块，返回 ``[(func_name, lineno, kind), ...]``（#4745 形态 1）。
+
+    只匹配 ``ast.AsyncFunctionDef`` 的参数默认值与参数类型注解中的 ``Depends(get_db)``；
+    同步 ``def`` 与 ``Depends(get_async_db)`` 不命中。
+    """
+    tree = ast.parse(source, filename=rel)
+    depends_names, get_db_names = _route_symbol_names(tree)
+    out: list[tuple[str, int, str]] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef):
+            continue
+        exprs: list[ast.AST] = list(node.args.defaults) + [
+            d for d in node.args.kw_defaults if d is not None
+        ]
+        positional = list(node.args.posonlyargs) + list(node.args.args)
+        for arg in positional + list(node.args.kwonlyargs):
+            if arg.annotation is not None:
+                exprs.append(arg.annotation)
+        for extra in (node.args.vararg, node.args.kwarg):
+            if extra is not None and extra.annotation is not None:
+                exprs.append(extra.annotation)
+
+        depends_arg_node_ids: set[int] = set()
+        fn_hits: list[tuple[int, str]] = []
+        for expr in exprs:
+            for sub in ast.walk(expr):
+                if not (
+                    isinstance(sub, ast.Call)
+                    and _matches_symbol(sub.func, depends_names, "Depends")
+                ):
+                    continue
+                targets: list[ast.AST] = list(sub.args)
+                for kw in sub.keywords:
+                    if kw.arg == "dependency":
+                        targets.append(kw.value)
+                if not targets:
+                    continue
+                for target in targets:
+                    if isinstance(target, (ast.Name, ast.Attribute)):
+                        depends_arg_node_ids.add(id(target))
+                if any(
+                    _matches_symbol(t, get_db_names, "get_db") for t in targets
+                ):
+                    fn_hits.append(
+                        (sub.lineno, f"async_route_depends_get_db:{node.name}")
+                    )
+                else:
+                    # 支持形态以外的动态 Depends 参数表达式 fail-closed 交人工分类；
+                    # Depends(get_async_db) 的参数是 ast.Name，不在此列。
+                    for target in targets:
+                        if not isinstance(target, (ast.Name, ast.Attribute)):
+                            fn_hits.append(
+                                (
+                                    target.lineno,
+                                    f"manual_classify:async_route_depends_arg:{node.name}",
+                                )
+                            )
+
+        # 支持形态以外的签名内 get_db 直接引用（如默认值写裸 get_db）fail-closed。
+        for expr in exprs:
+            for sub in ast.walk(expr):
+                if (
+                    _matches_symbol(sub, get_db_names, "get_db")
+                    and id(sub) not in depends_arg_node_ids
+                ):
+                    fn_hits.append(
+                        (sub.lineno, f"manual_classify:async_route_get_db_ref:{node.name}")
+                    )
+
+        out.extend((node.name, lineno, kind) for lineno, kind in fn_hits)
+    return sorted(set(out))
+
+
+def _is_sync_engine_ref(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == "engine"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "engine"
+    return False
+
+
+def async_scheduler_sync_db_hits(
+    source: str,
+    rel: str = "<snippet>",
+) -> list[tuple[str, int, str]]:
+    """扫描单个调度器模块，返回 ``[(func_name, lineno, kind), ...]``（#4745 形态 2）。
+
+    精确匹配 ``Name`` / ``Attribute`` 名：``AsyncSessionLocal``、``hold_scheduler_leadership_async``、
+    ``async_engine.connect`` 均不命中。
+    """
+    tree = ast.parse(source, filename=rel)
+    out: list[tuple[str, int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id in _SCHEDULER_ASYNC_SYNC_DB_NAMES:
+                out.append((node.name, sub.lineno, f"name:{sub.id}"))
+            elif isinstance(sub, ast.Attribute):
+                if sub.attr in _SCHEDULER_ASYNC_SYNC_DB_NAMES:
+                    out.append((node.name, sub.lineno, f"attr:{sub.attr}"))
+                elif sub.attr == "connect" and _is_sync_engine_ref(sub.value):
+                    out.append((node.name, sub.lineno, "attr:engine.connect"))
+    return sorted(set(out))
+
+
+def scan_event_loop_sync_db(
+    root: Path = ROOT,
+) -> tuple[
+    dict[tuple[str, str], list[tuple[int, str]]],
+    dict[tuple[str, str], list[tuple[int, str]]],
+]:
+    """扫描 ``backend/api/routes/*.py`` 与 ``backend/scheduler/*.py``，按键 ``(rel, func)`` 聚合。"""
+    route_found: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    sched_found: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    routes_dir = root / "backend" / "api" / "routes"
+    if routes_dir.is_dir():
+        for path in sorted(routes_dir.glob("*.py")):
+            rel = path.relative_to(root).as_posix()
+            if is_excluded(rel, path.name):
+                continue
+            for func_name, lineno, kind in async_route_sync_db_hits(
+                path.read_text(encoding="utf-8"), rel
+            ):
+                route_found.setdefault((rel, func_name), []).append((lineno, kind))
+    sched_dir = root / "backend" / "scheduler"
+    if sched_dir.is_dir():
+        for path in sorted(sched_dir.glob("*.py")):
+            rel = path.relative_to(root).as_posix()
+            if is_excluded(rel, path.name):
+                continue
+            for func_name, lineno, kind in async_scheduler_sync_db_hits(
+                path.read_text(encoding="utf-8"), rel
+            ):
+                sched_found.setdefault((rel, func_name), []).append((lineno, kind))
+    return route_found, sched_found
+
+
+def evaluate_event_loop_ratchet(
+    route_hits: dict[tuple[str, str], list[tuple[int, str]]],
+    scheduler_hits: dict[tuple[str, str], list[tuple[int, str]]],
+    route_allowlist: Iterable[tuple[str, str]] = LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST,
+    scheduler_allowlist: Iterable[tuple[str, str]] = LEGACY_ASYNC_SCHEDULER_SYNC_DB_ALLOWLIST,
+) -> dict[str, list[tuple[str, str]]]:
+    """对比事件循环同步 DB 命中与单调只降基线，返回五类违规清单（全空即绿）。"""
+    route_allow = set(route_allowlist)
+    sched_allow = set(scheduler_allowlist)
+    route_keys = set(route_hits.keys())
+    sched_keys = set(scheduler_hits.keys())
+    new_routes = (route_keys - route_allow) | (
+        route_keys & PERMANENT_ASYNC_ROUTE_SYNC_DB_BAN
+    )
+    return {
+        "new_route_regressions": sorted(new_routes),
+        "stale_route_allowlist": sorted(route_allow - route_keys),
+        "forbidden_route_allowlist": sorted(route_allow & PERMANENT_ASYNC_ROUTE_SYNC_DB_BAN),
+        "new_scheduler_regressions": sorted(sched_keys - sched_allow),
+        "stale_scheduler_allowlist": sorted(sched_allow - sched_keys),
+    }
+
+
+def _event_loop_ratchet_self_test() -> None:
+    """#4745 事件循环同步 DB 守卫的有限 6 红 / 4 绿 + fail-closed 自证。"""
+    def _eval_sources(
+        snippets: list[tuple[str, str]],
+        *,
+        route_allowlist: Iterable[tuple[str, str]] = LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST,
+        scheduler_allowlist: Iterable[tuple[str, str]] = LEGACY_ASYNC_SCHEDULER_SYNC_DB_ALLOWLIST,
+    ) -> dict[str, list[tuple[str, str]]]:
+        route_found: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        sched_found: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for rel, source in snippets:
+            if rel.startswith(_ROUTES_DIR_PREFIX):
+                for fn, ln, kind in async_route_sync_db_hits(source, rel):
+                    route_found.setdefault((rel, fn), []).append((ln, kind))
+            elif rel.startswith(_SCHEDULER_DIR_PREFIX):
+                for fn, ln, kind in async_scheduler_sync_db_hits(source, rel):
+                    sched_found.setdefault((rel, fn), []).append((ln, kind))
+        return evaluate_event_loop_ratchet(
+            route_found,
+            sched_found,
+            route_allowlist=route_allowlist,
+            scheduler_allowlist=scheduler_allowlist,
+        )
+
+    # 红 1：metrics.py 中 async def metrics(db=Depends(get_db))（且永久封禁基线豁免）
+    red1_src = (
+        "from fastapi import Depends\n"
+        "from backend.core.database import get_db\n"
+        "async def metrics(db=Depends(get_db)):\n"
+        "    return db\n"
+    )
+    red1_rel = "backend/api/routes/metrics.py"
+    verdict = _eval_sources([(red1_rel, red1_src)])
+    assert ("backend/api/routes/metrics.py", "metrics") in verdict["new_route_regressions"]
+    verdict_banned_in_allow = _eval_sources(
+        [(red1_rel, red1_src)],
+        route_allowlist=set(LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST)
+        | {("backend/api/routes/metrics.py", "metrics")},
+    )
+    assert verdict_banned_in_allow["forbidden_route_allowlist"]
+    assert verdict_banned_in_allow["new_route_regressions"]
+
+    # 红 2：任意新路由 async def foo(db: Session = Depends(get_db))
+    red2 = _eval_sources([(
+        "backend/api/routes/new_route_4745.py",
+        "from fastapi import Depends\n"
+        "from sqlalchemy.orm import Session\n"
+        "from backend.core.database import get_db\n"
+        "async def foo(db: Session = Depends(get_db)):\n"
+        "    return db\n",
+    )])
+    assert ("backend/api/routes/new_route_4745.py", "foo") in red2["new_route_regressions"]
+
+    # 红 3：别名导入 Depends as D / get_db as _g + async def bar(db=D(_g))
+    red3 = _eval_sources([(
+        "backend/api/routes/alias_route.py",
+        "from fastapi import Depends as D\n"
+        "from backend.core.database import get_db as _g\n"
+        "async def bar(db=D(_g)):\n"
+        "    return db\n",
+    )])
+    assert ("backend/api/routes/alias_route.py", "bar") in red3["new_route_regressions"]
+
+    # 红 4：Annotated[Session, Depends(get_db)] 写在 async def 注解中
+    red4 = _eval_sources([(
+        "backend/api/routes/annotated_route.py",
+        "from typing import Annotated\n"
+        "from fastapi import Depends\n"
+        "from sqlalchemy.orm import Session\n"
+        "from backend.core.database import get_db\n"
+        "async def annotated_ep(db: Annotated[Session, Depends(get_db)]) -> None:\n"
+        "    return None\n",
+    )])
+    assert (
+        ("backend/api/routes/annotated_route.py", "annotated_ep")
+        in red4["new_route_regressions"]
+    )
+
+    # 红 5：backend/scheduler/foo.py 中 async def tick() 调用同步选主 / SessionLocal / engine.connect
+    for idx, body in enumerate((
+        "    with hold_scheduler_leadership(\"x\") as ok:\n        return ok\n",
+        "    db = SessionLocal()\n    return db\n",
+        "    conn = engine.connect()\n    return conn\n",
+        "    conn = db_mod.engine.connect()\n    return conn\n",
+    )):
+        rel = f"backend/scheduler/foo_{idx}.py"
+        verdict5 = _eval_sources([(rel, f"async def tick():\n{body}")])
+        assert any(k[0] == rel for k in verdict5["new_scheduler_regressions"]), (
+            rel, verdict5
+        )
+
+    # 红 6：LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST 残留陈旧条目
+    stale_verdict = _eval_sources(
+        [], route_allowlist=LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST
+    )
+    assert len(stale_verdict["stale_route_allowlist"]) == 19
+
+    # 边界补充：同一已登记文件中新增未登记的 async def 路由也不得继承文件级豁免
+    red_same_file = _eval_sources([(
+        "backend/api/routes/devices.py",
+        "from fastapi import Depends\n"
+        "from backend.core.database import get_db\n"
+        "async def brand_new_bulk_op(db=Depends(get_db)):\n"
+        "    return db\n",
+    )])
+    assert (
+        ("backend/api/routes/devices.py", "brand_new_bulk_op")
+        in red_same_file["new_route_regressions"]
+    )
+
+    # fail-closed：动态 Depends 参数表达式与裸 get_db 引用判为 manual_classify（必红）
+    fc1 = async_route_sync_db_hits(
+        "async def dyn_ep(db=Depends(factory())):\n    return db\n",
+        "backend/api/routes/dyn.py",
+    )
+    assert fc1 and any(kind.startswith("manual_classify:") for _, _, kind in fc1)
+    fc2 = async_route_sync_db_hits(
+        "async def bare_ep(db=get_db):\n    return db\n",
+        "backend/api/routes/bare.py",
+    )
+    assert fc2 and any(kind.startswith("manual_classify:") for _, _, kind in fc2)
+
+    # 绿 1：同步路由 def metrics(db: Session = Depends(get_db))
+    green1 = _eval_sources([(
+        "backend/api/routes/metrics.py",
+        "from fastapi import Depends\n"
+        "from sqlalchemy.orm import Session\n"
+        "from backend.core.database import get_db\n"
+        "def metrics(db: Session = Depends(get_db)):\n"
+        "    return db\n",
+    )], route_allowlist=frozenset())
+    assert not any(green1.values()), green1
+
+    # 绿 2：异步路由 async def foo(db: AsyncSession = Depends(get_async_db))
+    green2 = _eval_sources([(
+        "backend/api/routes/async_ok.py",
+        "from fastapi import Depends\n"
+        "from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "from backend.core.database import get_async_db\n"
+        "async def foo(db: AsyncSession = Depends(get_async_db)):\n"
+        "    return db\n",
+    )], route_allowlist=frozenset())
+    assert not any(green2.values()), green2
+
+    # 绿 3：调度器 async def tick() 使用 hold_scheduler_leadership_async 与 AsyncSessionLocal()
+    green3 = _eval_sources([(
+        "backend/scheduler/async_ok.py",
+        "async def tick():\n"
+        "    async with hold_scheduler_leadership_async(\"x\") as ok:\n"
+        "        async with AsyncSessionLocal() as s:\n"
+        "            async with async_engine.connect() as conn:\n"
+        "                return ok, s, conn\n",
+    )], route_allowlist=frozenset())
+    assert not any(green3.values()), green3
+
+    # 绿 4：全仓真实扫描（Part A/B 落地后）返回 0
+    assert len(LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST) == 19
+    assert ("backend/api/routes/metrics.py", "metrics") not in LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST
+    real_route_hits, real_sched_hits = scan_event_loop_sync_db(ROOT)
+    real_verdict = evaluate_event_loop_ratchet(
+        real_route_hits,
+        real_sched_hits,
+        route_allowlist=LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST,
+        scheduler_allowlist=LEGACY_ASYNC_SCHEDULER_SYNC_DB_ALLOWLIST,
+    )
+    assert not any(real_verdict.values()), real_verdict
+    assert len(real_route_hits) == 19, real_route_hits
+    assert real_sched_hits == {}, real_sched_hits
+
+
 def _self_test() -> None:
     """离线红绿双向自证（纯内存 AST，不依赖外部环境）。"""
     # 1) 纯异步路由/服务 + 文档提及 SessionLocal → 绿（零误报）
@@ -665,10 +1083,50 @@ eng = create_engine("postgresql+psycopg://u:p@h/db")
     )
     assert v2_sync_auth_hits(literal_v1, "backend/api/routes/legacy_v1.py") == []
 
+    _event_loop_ratchet_self_test()
+
     print(
         "[OK] check_sync_db_ratchet self-test 通过（纯异步绿 / get_db·SessionLocal·engine·"
-        "create_engine·新增·陈旧基线红 / V2 同步鉴权 5 红 4 绿 + 动态前缀 fail-closed）"
+        "create_engine·新增·陈旧基线红 / V2 同步鉴权 5 红 4 绿 + 动态前缀 fail-closed / "
+        "事件循环同步 DB 6 红 4 绿 + fail-closed）"
     )
+
+
+def _print_event_loop_verdict(
+    verdict: dict[str, list[tuple[str, str]]],
+    route_hits: dict[tuple[str, str], list[tuple[int, str]]],
+    sched_hits: dict[tuple[str, str], list[tuple[int, str]]],
+) -> None:
+    labels = {
+        "new_route_regressions": (
+            "新增 async 路由同步 get_db 依赖（违反 ADR-0074 D2 / #4745，改用同步 def "
+            "或 Depends(get_async_db)）"
+        ),
+        "stale_route_allowlist": (
+            "LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST 存在已迁清/删除的陈旧条目，请同 PR 下调基线"
+        ),
+        "forbidden_route_allowlist": (
+            "永久封禁项进入基线（backend/api/routes/metrics.py::metrics 永不豁免）"
+        ),
+        "new_scheduler_regressions": (
+            "async 调度函数引入同步 DB 调用/引用（改用 hold_scheduler_leadership_async / "
+            "AsyncSessionLocal / async_engine）"
+        ),
+        "stale_scheduler_allowlist": "调度器异步基线存在陈旧条目（基线恒为空集）",
+    }
+    for key, label in labels.items():
+        entries = verdict[key]
+        if not entries:
+            continue
+        print(f"[FAIL] {label}：", file=sys.stderr)
+        for rel, func_name in entries:
+            hits = (
+                route_hits.get((rel, func_name))
+                or sched_hits.get((rel, func_name))
+                or []
+            )
+            sample = ", ".join(f"L{ln}:{kind}" for ln, kind in hits[:3])
+            print(f"  + {rel}::{func_name} ({sample})", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -694,7 +1152,19 @@ def main(argv: list[str] | None = None) -> int:
 
     new_regressions, stale_entries = evaluate_ratchet(found, LEGACY_SYNC_DB_FILES)
     v2_auth_hits = scan_v2_sync_auth(ROOT)
-    if new_regressions or stale_entries or v2_auth_hits:
+    event_route_hits, event_sched_hits = scan_event_loop_sync_db(ROOT)
+    event_verdict = evaluate_event_loop_ratchet(
+        event_route_hits,
+        event_sched_hits,
+        route_allowlist=LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST,
+        scheduler_allowlist=LEGACY_ASYNC_SCHEDULER_SYNC_DB_ALLOWLIST,
+    )
+    if (
+        new_regressions
+        or stale_entries
+        or v2_auth_hits
+        or any(event_verdict.values())
+    ):
         if new_regressions:
             print("[FAIL] 检测到新增同步 DB 消费方（违反 ADR-0074 D2，必须改用 AsyncSessionLocal / get_async_db）：", file=sys.stderr)
             for rel in new_regressions:
@@ -714,11 +1184,14 @@ def main(argv: list[str] | None = None) -> int:
             for rel, hits in sorted(v2_auth_hits.items()):
                 sample = ", ".join(f"L{ln}:{kind}" for ln, kind in hits[:5])
                 print(f"  + {rel} ({sample})", file=sys.stderr)
+        _print_event_loop_verdict(event_verdict, event_route_hits, event_sched_hits)
         return 1
 
     print(
         f"[OK] sync-db-ratchet 通过：存量同步 DB 消费方 {len(found)} / 基线 {len(LEGACY_SYNC_DB_FILES)} 个文件"
-        f"（共扫描 {scanned} 个控制面生产文件，零新增回流；V2 同步鉴权引用 0）"
+        f"（共扫描 {scanned} 个控制面生产文件，零新增回流；V2 同步鉴权引用 0；"
+        f"事件循环同步 DB 路由 {len(event_route_hits)} / {len(LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST)}"
+        "、调度器 0）"
     )
     return 0
 

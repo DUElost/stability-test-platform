@@ -16,16 +16,24 @@ Postgres 多实例形态下连接 / 取锁失败 → ``yield False``（跳过本
 
 from __future__ import annotations
 
+import asyncio
 import os
+from contextlib import asynccontextmanager, contextmanager
+from types import SimpleNamespace
+
+import pytest
 
 # backend.core.database 在导入期解析 DATABASE_URL（root tests 无 conftest 注入）；
 # 各测试内会用 monkeypatch 覆盖 db_mod.DATABASE_URL 为目标形态。
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test-leader-election.db")
-
-from types import SimpleNamespace
+os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-leader-election-32b")
 
 import backend.core.database as db_mod
-from backend.core.leader_election import hold_scheduler_leadership
+import backend.scheduler.app_scheduler as app_scheduler_mod
+from backend.core.leader_election import (
+    hold_scheduler_leadership,
+    hold_scheduler_leadership_async,
+)
 
 _LOCK = "SELECT pg_try_advisory_lock(:k)"
 _UNLOCK = "SELECT pg_advisory_unlock(:k)"
@@ -202,3 +210,279 @@ class TestDocumentedFailOpenExemptions:
         self._never_connect(monkeypatch)
         with hold_scheduler_leadership("admission_pump") as leader:
             assert leader is True
+
+
+# ── #4745：hold_scheduler_leadership_async 离线调用序与 _with_leadership 选主接线 ──
+
+
+def _pg_async_env(monkeypatch, url='postgresql+asyncpg://u:p@db:5432/stp'):
+    monkeypatch.setenv("TESTING", "0")
+    monkeypatch.delenv("STP_SCHEDULER_LEADER_ELECTION", raising=False)
+    monkeypatch.setattr(db_mod, 'DATABASE_URL', url)
+
+
+class _FakeAsyncConn:
+    """假 ``AsyncConnection``：execute / commit / close / invalidate 全部为 async 方法。"""
+
+    def __init__(self, *, acquired=True, dialect='postgresql', fail_on=None):
+        self.calls: list[tuple[str, str]] = []
+        self._acquired = acquired
+        self.dialect = SimpleNamespace(name=dialect)
+        self._fail_on = fail_on
+
+    async def execute(self, statement, params=None):
+        sql = ' '.join(str(statement).split())
+        self.calls.append(('execute', sql))
+        if self._fail_on and self._fail_on in sql:
+            raise RuntimeError('connection reset')
+        return SimpleNamespace(scalar=lambda: self._acquired)
+
+    async def commit(self):
+        self.calls.append(('commit', ''))
+
+    async def close(self):
+        self.calls.append(('close', ''))
+
+    async def invalidate(self):
+        self.calls.append(('invalidate', ''))
+
+    @property
+    def stages(self) -> list[str]:
+        return [
+            ('lock' if s == _LOCK else 'unlock' if s == _UNLOCK else k)
+            for k, s in self.calls
+        ]
+
+
+def _fake_async_engine(conn=None, connect_raises=None):
+    async def _connect():
+        if connect_raises is not None:
+            raise connect_raises
+        return conn
+
+    return SimpleNamespace(connect=_connect)
+
+
+class TestAsyncElectionOfflineSequence:
+    def test_happy_path_commit_before_body_and_exclusive_until_close(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            async with hold_scheduler_leadership_async('device_lease_reconciler') as leader:
+                assert leader is True
+                # ① 进入 job 体前取锁事务必须已 commit（不得停在 idle in transaction）
+                assert conn.stages == ['lock', 'commit'], conn.stages
+                # ② 整个 job 体期间独占该连接，不得 close 回池
+                assert 'close' not in conn.stages
+
+        asyncio.run(_run())
+        assert conn.stages == ['lock', 'commit', 'unlock', 'commit', 'close'], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_accepts_psycopg_url_and_uses_async_engine_not_sync_pool(self, monkeypatch):
+        _pg_async_env(monkeypatch, url='postgresql+psycopg://u:p@db:5432/stp')
+        conn = _FakeAsyncConn(acquired=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+        monkeypatch.setattr(
+            db_mod, 'engine',
+            _fake_engine(connect_raises=AssertionError('不得触碰同步 engine'))
+        )
+
+        async def _run():
+            async with hold_scheduler_leadership_async('cron_check') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+        assert conn.stages == ['lock', 'commit', 'unlock', 'commit', 'close']
+
+    def test_not_acquired_yields_false_without_unlock(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=False)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            async with hold_scheduler_leadership_async('cron_check') as leader:
+                assert leader is False
+
+        asyncio.run(_run())
+        assert conn.stages == ['lock', 'close'], conn.stages
+
+    def test_unlock_failure_invalidates_before_close(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=True, fail_on='pg_advisory_unlock')
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            async with hold_scheduler_leadership_async('script_presence_sweep') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+        assert conn.stages == [
+            'lock', 'commit', 'unlock', 'invalidate', 'close',
+        ], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_connect_failure_fail_closed(self, monkeypatch, caplog):
+        _pg_async_env(monkeypatch)
+        monkeypatch.setattr(
+            db_mod, 'async_engine',
+            _fake_async_engine(connect_raises=RuntimeError('async pool exhausted'))
+        )
+
+        async def _run():
+            with caplog.at_level('WARNING', logger='backend.core.leader_election'):
+                async with hold_scheduler_leadership_async('cron_check') as leader:
+                    assert leader is False
+
+        asyncio.run(_run())
+        assert 'scheduler_leadership_fail_closed' in caplog.text
+
+    def test_lock_acquire_failure_fail_closed_and_closes(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(fail_on='pg_try_advisory_lock')
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            async with hold_scheduler_leadership_async('cron_check') as leader:
+                assert leader is False
+
+        asyncio.run(_run())
+        assert conn.stages == ['lock', 'close'], conn.stages
+
+    def test_non_postgres_dialect_probe_still_closes(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(dialect='sqlite')
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            async with hold_scheduler_leadership_async('cron_check') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+        assert conn.stages == ['close'], conn.stages
+
+
+class TestAsyncElectionExemptions:
+    def _never_connect(self, monkeypatch):
+        monkeypatch.setattr(
+            db_mod, 'async_engine',
+            _fake_async_engine(
+                connect_raises=AssertionError('豁免路径不得触达 async_engine')
+            )
+        )
+
+    def test_disabled_election_yields_true(self, monkeypatch):
+        self._never_connect(monkeypatch)
+        monkeypatch.setenv('TESTING', '0')
+        monkeypatch.setenv('STP_SCHEDULER_LEADER_ELECTION', '0')
+        monkeypatch.setattr(db_mod, 'DATABASE_URL', 'postgresql+asyncpg://u:p@db:5432/stp')
+
+        async def _run():
+            async with hold_scheduler_leadership_async('x') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+
+    def test_testing_env_yields_true(self, monkeypatch):
+        self._never_connect(monkeypatch)
+        monkeypatch.setenv('TESTING', '1')
+        monkeypatch.delenv('STP_SCHEDULER_LEADER_ELECTION', raising=False)
+        monkeypatch.setattr(db_mod, 'DATABASE_URL', 'postgresql+asyncpg://u:p@db:5432/stp')
+
+        async def _run():
+            async with hold_scheduler_leadership_async('x') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+
+    @pytest.mark.parametrize('url', ['sqlite:///./local.db', 'sqlite+aiosqlite:///./local.db', 'mysql+pymysql://u:p@h/db'])
+    def test_non_postgres_url_yields_true(self, monkeypatch, url):
+        self._never_connect(monkeypatch)
+        monkeypatch.setenv('TESTING', '0')
+        monkeypatch.delenv('STP_SCHEDULER_LEADER_ELECTION', raising=False)
+        monkeypatch.setattr(db_mod, 'DATABASE_URL', url)
+
+        async def _run():
+            async with hold_scheduler_leadership_async('x') as leader:
+                assert leader is True
+
+        asyncio.run(_run())
+
+
+class TestWithLeadershipWiring:
+    def test_async_job_uses_async_leadership_only(self, monkeypatch):
+        events: list[str] = []
+        allow = {'leader': True}
+
+        @asynccontextmanager
+        async def _fake_async_leadership(job_name):
+            events.append(f'enter:{job_name}')
+            try:
+                yield allow['leader']
+            finally:
+                events.append(f'exit:{job_name}')
+
+        def _sync_forbidden(_name):
+            raise AssertionError('async_guard 不得调用同步 hold_scheduler_leadership')
+
+        monkeypatch.setattr(
+            app_scheduler_mod, 'hold_scheduler_leadership_async', _fake_async_leadership
+        )
+        monkeypatch.setattr(
+            'backend.core.leader_election.hold_scheduler_leadership', _sync_forbidden
+        )
+        ran: list[int] = []
+
+        async def _job(x):
+            ran.append(x)
+            return {'ran': x}
+
+        wrapped = app_scheduler_mod._with_leadership('cron_check', _job)
+        assert asyncio.iscoroutinefunction(wrapped)
+
+        allow['leader'] = False
+        out1 = asyncio.run(wrapped(7))
+        assert out1 == {'skipped_not_leader': 1}
+        assert ran == []
+
+        allow['leader'] = True
+        out2 = asyncio.run(wrapped(7))
+        assert out2 == {'ran': 7}
+        assert ran == [7]
+        assert events == [
+            'enter:cron_check', 'exit:cron_check',
+            'enter:cron_check', 'exit:cron_check',
+        ]
+
+    def test_sync_job_still_uses_sync_leadership(self, monkeypatch):
+        events: list[str] = []
+
+        @contextmanager
+        def _fake_sync_leadership(job_name):
+            events.append(f'sync-enter:{job_name}')
+            try:
+                yield True
+            finally:
+                events.append(f'sync-exit:{job_name}')
+
+        @asynccontextmanager
+        async def _async_forbidden(_name):
+            raise AssertionError('sync_guard 不得使用 async leadership')
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(
+            'backend.core.leader_election.hold_scheduler_leadership', _fake_sync_leadership
+        )
+        monkeypatch.setattr(
+            app_scheduler_mod, 'hold_scheduler_leadership_async', _async_forbidden
+        )
+
+        def _job():
+            return {'ok': 1}
+
+        wrapped = app_scheduler_mod._with_leadership('recycler', _job)
+        assert not asyncio.iscoroutinefunction(wrapped)
+        assert wrapped() == {'ok': 1}
+        assert events == ['sync-enter:recycler', 'sync-exit:recycler']
