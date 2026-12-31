@@ -60,7 +60,7 @@ CHAIN_FAMILIES: tuple[str, ...] = (EVIDENCE_FAMILY,)
 #: ``python -m backend.scripts.compat_rerun_retention``。到期锚点是**本族自己的**
 #: ``COMPAT_RERUNS_RETENTION_DAYS``（裁决 1 = (a)：不继承 ``PLAN_RUN_RETENTION_DAYS``
 #: 的生产覆盖 36500，否则候选恒空、读数假干净）。**自动窗口未开**：回收只能逐笔点名
-#: 并人工确认，窗口顺延见过渡台账 ``compat-reruns-auto-window``（裁决 1 = (c)，出口 #3230）。
+#: 并人工确认（原过渡台账 ``compat-reruns-auto-window`` 已于 2026-12-31 转 ``dropped``，保持人工确认、不计划为 V1 开自动窗口）。
 COMPAT_RERUNS_FAMILY: str = "compat_reruns"
 
 #: 全部派生族。与 run/job/链族并列，仅用于登记与测量口径；回收另按逐笔判据。

@@ -152,7 +152,7 @@ class SchedulerSettings(DomainSettings):
 
     # ── B8 U5（#4045）：compat_reruns/ 派生族的留存与回收旋钮 ──
     # 裁决 1 = (a)：本族**自己的**保留天数，不继承 plan_run_retention_days。原因不是
-    # 美观：生产把 PLAN_RUN_RETENTION_DAYS 覆盖成 36500（`plan-run-retention-disabled`），
+    # 美观：生产把 PLAN_RUN_RETENTION_DAYS 覆盖成 36500（治理跟踪 #4757，原 `plan-run-retention-disabled` 已转出），
     # 若本族沿用同一旋钮，cutoff 落在 100 年后 → 候选恒空，而报表读起来像「没有要回收
     # 的东西」。缺省 3 与 run 级的**代码默认值**同义（不是生产覆盖值）；站点若要让补跑
     # 产物活过厂商回单周期，必须显式放宽它——回收只在人工逐次确认下发生，不会被遗忘。

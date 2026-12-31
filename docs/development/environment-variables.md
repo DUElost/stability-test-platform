@@ -121,8 +121,8 @@
 | `STP_RUN_CONSOLE_REPLAY_MAX_LINES` | RunConsole replay 单次回放行数上限（默认 `2000`；#1124） |
 | `STP_RUN_CONSOLE_TERMINAL_RETENTION_SECONDS` | RunConsole 终态运行记录保留秒数（默认 `3600`；#1124） |
 | `STP_RUN_CONSOLE_CANCEL_WAIT_SECONDS` | 跨实例 cancel 等待 owner ack 的上界秒数（默认 `3`；超时 fail-closed；#1737 P3） |
-| `PLAN_RUN_RETENTION_DAYS` | 已终态 PlanRun 及其明细的保留天数（默认 `3`）。明细随 run 一并删除：job、step_trace、产物登记、日志信号由 `run_retention_cleanup` 显式删除，逐用例结果经外键 `CASCADE` 删除。**生产覆盖为 `36500`**，即实际停用清理、保留全部历史（owner 2026-09-25 确认有意；过渡台账 `plan-run-retention-disabled`，出口是 #3230 G4 的长期事实层）。**新站点**若沿用默认值，3 天后会删掉全部运行明细——首跑前须显式决定 |
-| `COMPAT_RERUNS_RETENTION_DAYS` | `compat_reruns/` 派生族（一次受控兼容补跑的独立产物，#4045）自己的保留天数（默认 `3`）。**不得**继承 `PLAN_RUN_RETENTION_DAYS`：生产把它覆盖为 `36500`，沿用同一旋钮会让 Dry-run 候选恒空，而读数看起来像「没有要回收的产物」（裁决 1 = (a)）。站点若要让补跑产物活过厂商回单周期，**必须**显式放宽本值。`0` 沿用 PlanRun/audit 家族语义：cutoff=now，该层全部到期。本值**不**开启自动回收窗口——回收只能人工逐笔确认，自动窗口见过渡台账 `compat-reruns-auto-window` |
+| `PLAN_RUN_RETENTION_DAYS` | 已终态 PlanRun 及其明细的保留天数（默认 `3`）。明细随 run 一并删除：job、step_trace、产物登记、日志信号由 `run_retention_cleanup` 显式删除，逐用例结果经外键 `CASCADE` 删除。**生产覆盖为 `36500`**，即实际停用清理、保留全部历史（owner 2026-09-25 确认有意；治理已转出至 #4757，原过渡台账 `plan-run-retention-disabled` 已于 2026-12-31 `dropped`）。**新站点**若沿用默认值，3 天后会删掉全部运行明细——首跑前须显式决定 |
+| `COMPAT_RERUNS_RETENTION_DAYS` | `compat_reruns/` 派生族（一次受控兼容补跑的独立产物，#4045）自己的保留天数（默认 `3`）。**不得**继承 `PLAN_RUN_RETENTION_DAYS`：生产把它覆盖为 `36500`，沿用同一旋钮会让 Dry-run 候选恒空，而读数看起来像「没有要回收的产物」（裁决 1 = (a)）。站点若要让补跑产物活过厂商回单周期，**必须**显式放宽本值。`0` 沿用 PlanRun/audit 家族语义：cutoff=now，该层全部到期。本值**不**开启自动回收窗口——回收只能人工逐笔确认（原过渡台账 `compat-reruns-auto-window` 已于 2026-12-31 `dropped`，不再计划为 V1 开自动窗口） |
 | `COMPAT_RERUN_PURGE_BATCH_LIMIT` | 一次人工确认最多回收多少笔补跑产物（默认 `20`，下界 `1`）。上限必须为正：把 `0` 解释成「无上限」会把「想少删」变成最危险的动作（同 #2278 对 `PLAN_RUN_RETENTION_BATCH_SIZE` 的判定）。超过上限**整笔拒绝**，不做部分执行 |
 | `STP_ADMIN_USER` / `STP_ADMIN_PASSWORD` | Compose 开发初始化管理员；**禁止**用于生产默认值 |
 
