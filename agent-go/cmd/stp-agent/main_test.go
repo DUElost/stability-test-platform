@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1020,5 +1022,318 @@ func TestDaemonHandlesRepresentativeUploadGrantEndToEnd(t *testing.T) {
 	ent, err := postSpool.Lookup(occKey)
 	if err != nil || !ent.VerifiedRemote {
 		t.Fatalf("expected persisted VerifiedRemote=true after upload grant, got %+v (err=%v)", ent, err)
+	}
+}
+
+func TestDaemonStage4CUsesConfiguredUploaderAndNATSForIsolatedProgressE2E(t *testing.T) {
+	natsURL := startEmbeddedNATSForDaemon(t)
+	stateDir := t.TempDir()
+	scriptsRoot := filepath.Join(stateDir, "scripts")
+	scriptDir := filepath.Join(scriptsRoot, "custom_e2e_probe", "1.0.0")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nset -eu\n"
+	script += "printf \"layer-entries-ok\n\" > \"$STP_CUSTOM_ARTIFACT_DIR/sflist.txt\"\n"
+	script += "printf \"partial\" > \"$STP_CUSTOM_ARTIFACT_DIR/half.hprof.tmp\"\n"
+	script += "printf \"%s\\n\" \"{\\\"ts_unix_ms\\\":1767225600000,\\\"step_id\\\":\\\"s4c-e2e\\\",\\\"event\\\":\\\"systemui_restarted\\\",\\\"detail\\\":\\\"100->200\\\"}\" >> \"$STP_LOG_DIR/custom_4c_events.jsonl\"\n"
+	script += "printf \"%s\" \"{\\\"event\\\":\\\"incomplete_tail\\\"\" >> \"$STP_LOG_DIR/custom_4c_events.jsonl\"\n"
+	script += "printf \"%s\\n\" \"__STP_RESULT__:{\\\"success\\\":true,\\\"message\\\":\\\"probe_ok\\\",\\\"metrics\\\":{\\\"decision\\\":\\\"noop\\\"}}\"\n"
+	if err := os.WriteFile(filepath.Join(scriptDir, "run.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	putBodies := map[string][]byte{}
+	putContentTypes := map[string]string{}
+	var presignReqs []objstore.PresignUploadRequest
+	var completeReqs []objstore.CompleteUploadRequest
+	s3SawSecret := false
+	completeCh := make(chan string, 16)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v2/artifacts/presign-upload":
+			if r.Header.Get("X-Agent-Secret") != "e2e-agent-secret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req objstore.PresignUploadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			presignReqs = append(presignReqs, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": objstore.PresignUploadResponse{
+					UploadURL:  "http://" + r.Host + "/s3/" + req.ObjectKey,
+					Method:     "PUT",
+					Bucket:     "stp-custom-artifacts",
+					ObjectKey:  req.ObjectKey,
+					ExpiresAt:  time.Now().Add(10 * time.Minute).UTC(),
+					TTLSeconds: 900,
+					MaxBytes:   4 * 1024 * 1024 * 1024,
+				},
+				"error": nil,
+			})
+		case strings.HasPrefix(r.URL.Path, "/s3/"):
+			if r.Header.Get("X-Agent-Secret") != "" {
+				s3SawSecret = true
+			}
+			body, _ := io.ReadAll(r.Body)
+			key := strings.TrimPrefix(r.URL.Path, "/s3/")
+			mu.Lock()
+			putBodies[key] = body
+			putContentTypes[key] = r.Header.Get("Content-Type")
+			mu.Unlock()
+			w.Header().Set("ETag", "\"e2e-raw-etag\"")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/v2/artifacts/complete-upload":
+			var req objstore.CompleteUploadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			completeReqs = append(completeReqs, req)
+			data, ok := putBodies[req.ObjectKey]
+			mu.Unlock()
+			if !ok || int64(len(data)) != req.ExpectedSizeBytes {
+				http.Error(w, "size mismatch", http.StatusConflict)
+				return
+			}
+			sum := sha256.Sum256(data)
+			if hex.EncodeToString(sum[:]) != req.ExpectedSHA256 {
+				http.Error(w, "sha mismatch", http.StatusConflict)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": objstore.CompleteUploadResponse{
+					Verified:       true,
+					Bucket:         "stp-custom-artifacts",
+					ObjectKey:      req.ObjectKey,
+					SizeBytes:      int64(len(data)),
+					ETag:           "e2e-raw-etag",
+					ExpectedSHA256: req.ExpectedSHA256,
+					ZstdVerified:   req.ZstdVerified,
+					VerifiedAt:     time.Now().UTC(),
+				},
+				"error": nil,
+			})
+			select {
+			case completeCh <- req.ObjectKey:
+			default:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	defer cancelDaemon()
+	readyCh := make(chan struct{})
+	daemonDone := make(chan error, 1)
+	cfg := Config{
+		HostID:               "host-u1-e2e",
+		AgentInstanceID:      "host-u1-e2e-1",
+		AgentVersion:         "2.0.0-u1",
+		NATSURL:              natsURL,
+		NATSStreamMaxBytes:   64 * 1024 * 1024,
+		AgentSecret:          "e2e-agent-secret",
+		ControlPlaneURL:      srv.URL,
+		ADBAddr:              "127.0.0.1:1",
+		StateDir:             stateDir,
+		ScriptsRoot:          scriptsRoot,
+		LogFunnelEnabled:     false,
+		FlashKLaneLimit:      2,
+		HeartbeatInterval:    200 * time.Millisecond,
+		CapabilitiesInterval: 200 * time.Millisecond,
+		ShutdownGrace:        3 * time.Second,
+	}
+	go func() {
+		daemonDone <- RunWithOptions(daemonCtx, cfg, nil, RuntimeOptions{
+			OnReady: func() { close(readyCh) },
+		})
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not become ready")
+	}
+
+	cpCtx, cancelCP := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelCP()
+	cpClient, err := natsclient.Connect(cpCtx, natsclient.Config{URL: natsURL, HostID: "control-plane-e2e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpClient.Close()
+
+	evStream, err := cpClient.JetStream().Stream(cpCtx, natsclient.StreamEvents)
+	if err != nil {
+		t.Fatalf("Stream(STP_EVENTS): %v", err)
+	}
+	compCons, err := evStream.CreateOrUpdateConsumer(cpCtx, jetstream.ConsumerConfig{
+		Durable:       "cp_u1_e2e_complete",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		FilterSubject: natsclient.JobEventSubject(4321, "complete"),
+	})
+	if err != nil {
+		t.Fatalf("CreateOrUpdateConsumer: %v", err)
+	}
+
+	dispatch := &agentv2.StageDispatchCommand{
+		CommandId:                "cmd-e2e-4c",
+		PlanRunId:                321,
+		RootPlanRunId:            320,
+		JobId:                    4321,
+		HostId:                   "host-u1-e2e",
+		DeviceSerial:             "SER-U1-E2E-1",
+		ExecutionEpoch:           1,
+		LeaseFencingToken:        555,
+		SpecialtyKey:             "powercycle",
+		EffectiveDurationSeconds: 30,
+		Steps: []*agentv2.StageStepSpec{
+			{
+				StepId:          "s4c-e2e",
+				Stage:           agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM,
+				ActionKind:      agentv2.ActionKind_ACTION_KIND_SCRIPT,
+				ActionName:      "custom_e2e_probe",
+				ActionVersion:   "1.0.0",
+				IntervalSeconds: 10,
+				TimeoutSeconds:  10,
+				NonFatal:        true,
+			},
+		},
+	}
+	if _, err := cpClient.PublishEventEnvelope(cpCtx, natsclient.HostCommandSubject("host-u1-e2e", "dispatch"), "disp-e2e-4321", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload:       &agentv2.Envelope_StageDispatch{StageDispatch: dispatch},
+	}); err != nil {
+		t.Fatalf("publish dispatch: %v", err)
+	}
+
+	wantStepKey := engine.SafeCustom4CStepKey("s4c-e2e")
+	wantKey := "custom-artifacts/321/jobs/4321/steps/" + wantStepKey + "/sflist.txt"
+	var gotCompletedKey string
+	select {
+	case gotCompletedKey = <-completeCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for 4C raw artifact complete-upload (main.go objClient wiring broken?)")
+	}
+	if gotCompletedKey != wantKey {
+		t.Fatalf("completed object key = %q, want %q", gotCompletedKey, wantKey)
+	}
+
+	kv, err := cpClient.JetStream().KeyValue(cpCtx, natsclient.KVJobProgress)
+	if err != nil {
+		t.Fatalf("KeyValue(job_progress): %v", err)
+	}
+	var job4cSummary engine.Custom4CJobSummary
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entry, getErr := kv.Get(cpCtx, natsclient.JobCustom4CKey(4321))
+		if getErr == nil {
+			if uErr := json.Unmarshal(entry.Value(), &job4cSummary); uErr == nil && job4cSummary.UploadOK >= 1 && len(job4cSummary.Events) >= 1 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for populated KV job4c.4321 summary")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if job4cSummary.JobID != 4321 || job4cSummary.Steps["s4c-e2e"].StepKey != wantStepKey ||
+		job4cSummary.Steps["s4c-e2e"].LastMetrics["decision"] == nil ||
+		job4cSummary.Steps["s4c-e2e"].LastMetrics["decision"].(string) != "noop" {
+		t.Fatalf("unexpected job4c.4321 summary fields: %+v", job4cSummary)
+	}
+	for _, ev := range job4cSummary.Events {
+		if ev.Event == "incomplete_tail" {
+			t.Fatalf("incomplete trailing IPC line leaked into KV events: %+v", ev)
+		}
+	}
+	if job4cSummary.Events[0].Event != "systemui_restarted" || job4cSummary.Events[0].Detail != "100->200" {
+		t.Fatalf("expected systemui_restarted event from IPC file: %+v", job4cSummary.Events)
+	}
+
+	if _, err := cpClient.PublishEventEnvelope(cpCtx, natsclient.HostCommandSubject("host-u1-e2e", "abort"), "abort-e2e-4321", &agentv2.Envelope{
+		SchemaVersion: 2,
+		Payload: &agentv2.Envelope_AbortCommand{
+			AbortCommand: &agentv2.AbortCommand{
+				JobId: 4321, DeviceSerial: "SER-U1-E2E-1", ExecutionEpoch: 1, LeaseFencingToken: 555,
+				Force: true, Reason: "e2e_done",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("publish abort: %v", err)
+	}
+	msg, err := compCons.Next(jetstream.FetchMaxWait(6 * time.Second))
+	if err != nil {
+		t.Fatalf("timed out waiting for JobCompletionReport: %v", err)
+	}
+	_ = msg.Ack()
+	var compEnv agentv2.Envelope
+	if err := proto.Unmarshal(msg.Data(), &compEnv); err != nil || compEnv.GetJobCompletionReport() == nil {
+		t.Fatalf("invalid completion envelope: %v", err)
+	}
+	rep := compEnv.GetJobCompletionReport()
+	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_ABORTED {
+		t.Fatalf("unexpected terminal status: %v", rep.GetTerminalStatus())
+	}
+
+	var metricsTop map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rep.GetMetricsJson()), &metricsTop); err != nil {
+		t.Fatalf("metrics_json invalid: %v", err)
+	}
+	raw4C, ok := metricsTop["custom_4c"]
+	if !ok {
+		t.Fatalf("JobCompletionReport.metrics_json missing custom_4c: %s", rep.GetMetricsJson())
+	}
+	var finalSummary engine.Custom4CJobSummary
+	if err := json.Unmarshal(raw4C, &finalSummary); err != nil || finalSummary.Ticks < 1 || finalSummary.UploadOK < 1 {
+		t.Fatalf("metrics_json.custom_4c invalid or empty: %s err=%v", string(raw4C), err)
+	}
+	if _, hasTicksCompat := metricsTop["custom_4c_ticks"]; !hasTicksCompat {
+		t.Fatal("custom_4c_ticks compatibility key missing")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(putBodies) != 1 || len(presignReqs) != 1 || len(completeReqs) != 1 {
+		t.Fatalf("expected exactly 1 uploaded file (sflist.txt only; .tmp and IPC excluded): puts=%d presign=%d complete=%d", len(putBodies), len(presignReqs), len(completeReqs))
+	}
+	if string(putBodies[wantKey]) != "layer-entries-ok\n" || putContentTypes[wantKey] != "text/plain; charset=utf-8" {
+		t.Fatalf("uploaded content/MIME mismatch: body=%q ct=%q", string(putBodies[wantKey]), putContentTypes[wantKey])
+	}
+	pr := presignReqs[0]
+	if pr.Role != objstore.RoleCustomArtifact || pr.PlanRunID == nil || *pr.PlanRunID != 321 || pr.ExpectedSizeBytes != int64(len("layer-entries-ok\n")) {
+		t.Fatalf("presign request fields wrong: %+v", pr)
+	}
+	cr := completeReqs[0]
+	if cr.Role != objstore.RoleCustomArtifact || cr.ZstdVerified || cr.PlanRunID == nil || *cr.PlanRunID != 321 || cr.JobID == nil || *cr.JobID != 4321 {
+		t.Fatalf("complete request fields wrong: %+v", cr)
+	}
+	if s3SawSecret {
+		t.Fatal("X-Agent-Secret leaked to S3 PUT")
+	}
+
+	if jobEntry, getErr := kv.Get(cpCtx, natsclient.JobProgressKey(4321)); getErr == nil {
+		var pe agentv2.StageProgressEvent
+		if err := proto.Unmarshal(jobEntry.Value(), &pe); err == nil && pe.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+			t.Fatalf("KV job.4321 contains 4C stage progress: %+v", &pe)
+		}
+	}
+
+	cancelDaemon()
+	select {
+	case <-daemonDone:
+	case <-time.After(6 * time.Second):
+		t.Fatal("daemon did not exit within shutdown grace")
 	}
 }

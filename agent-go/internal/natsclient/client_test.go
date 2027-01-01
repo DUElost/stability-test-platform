@@ -781,3 +781,124 @@ func TestConsumeHostCommandsSurvivesNATSBrokerRestart(t *testing.T) {
 		t.Fatalf("consumer did not exit after permanent client.Close()")
 	}
 }
+
+func TestJobCustom4CKeyAndPutJobCustom4CIsolatedFromJobWildcard(t *testing.T) {
+	if got := JobCustom4CKey(101); got != "job4c.101" {
+		t.Fatalf("JobCustom4CKey(101) = %q, want job4c.101", got)
+	}
+	if JobCustom4CKey(7) == JobProgressKey(7) {
+		t.Fatalf("JobCustom4CKey collides with JobProgressKey: %q", JobCustom4CKey(7))
+	}
+
+	ns := startEmbeddedNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, Config{URL: ns.ClientURL(), HostID: "host-job4c-kv"})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+	if err := client.EnsureTopology(ctx, TopologyConfig{StreamMaxBytes: 32 * 1024 * 1024}); err != nil {
+		t.Fatalf("EnsureTopology: %v", err)
+	}
+
+	if _, err := client.PutJobCustom4C(ctx, 0, []byte("{}")); err == nil {
+		t.Fatal("PutJobCustom4C must reject job_id=0")
+	}
+	if _, err := client.PutJobCustom4C(ctx, -5, []byte("{}")); err == nil {
+		t.Fatal("PutJobCustom4C must reject negative job_id")
+	}
+	if _, err := client.PutJobCustom4C(ctx, 101, nil); err == nil {
+		t.Fatal("PutJobCustom4C must reject empty payload")
+	}
+
+	kv, err := client.kvBucket(ctx, KVJobProgress)
+	if err != nil {
+		t.Fatalf("kvBucket: %v", err)
+	}
+	watcher, err := kv.Watch(ctx, "job.*")
+	if err != nil {
+		t.Fatalf("kv.Watch(job.*): %v", err)
+	}
+	defer watcher.Stop()
+	// Drain initial sync sentinel so subsequent reads are strictly live events.
+	for {
+		select {
+		case entry, ok := <-watcher.Updates():
+			if !ok {
+				t.Fatal("job.* watcher closed during initial sync")
+			}
+			if entry == nil {
+				goto initialDone
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for job.* initial sync sentinel")
+		}
+	}
+
+initialDone:
+	jsonV1 := []byte(`{"job_id":101,"execution_epoch":1,"ticks":1,"errors":0}`)
+	rev1, err := client.PutJobCustom4C(ctx, 101, jsonV1)
+	if err != nil || rev1 == 0 {
+		t.Fatalf("PutJobCustom4C v1: rev=%d err=%v", rev1, err)
+	}
+	jsonV2 := []byte(`{"job_id":101,"execution_epoch":1,"ticks":2,"errors":0}`)
+	rev2, err := client.PutJobCustom4C(ctx, 101, jsonV2)
+	if err != nil || rev2 <= rev1 {
+		t.Fatalf("PutJobCustom4C v2 must return higher monotonic revision: rev1=%d rev2=%d err=%v", rev1, rev2, err)
+	}
+
+	// Write a real protobuf job.101 AFTER job4c.101 on the SAME connection.
+	// JetStream KV preserves per-connection order to watchers, so observing job.101
+	// on a job.* watcher proves job4c.101 was never matched by job.*.
+	progEv := &agentv2.StageProgressEvent{
+		JobId: 101, Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,
+		Outcome: agentv2.StageExecutionOutcome_STAGE_OUTCOME_SUCCEEDED, EmittedAtUnixMs: 1767225600000,
+	}
+	if _, err := client.PutJobProgress(ctx, progEv); err != nil {
+		t.Fatalf("PutJobProgress: %v", err)
+	}
+
+	sawJobProgress := false
+	for !sawJobProgress {
+		select {
+		case entry, ok := <-watcher.Updates():
+			if !ok || entry == nil {
+				continue
+			}
+			if entry.Key() == JobCustom4CKey(101) {
+				t.Fatalf("job4c key %q was delivered to job.* watcher", entry.Key())
+			}
+			if entry.Key() == JobProgressKey(101) {
+				sawJobProgress = true
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for job.101 on job.* watcher")
+		}
+	}
+
+	// Direct Get verifies raw JSON round-trip and monotonic latest value.
+	entry, err := kv.Get(ctx, JobCustom4CKey(101))
+	if err != nil {
+		t.Fatalf("kv.Get(job4c.101): %v", err)
+	}
+	if string(entry.Value()) != string(jsonV2) || entry.Revision() != rev2 {
+		t.Fatalf("job4c.101 stored = %s rev=%d, want %s rev=%d", string(entry.Value()), entry.Revision(), string(jsonV2), rev2)
+	}
+
+	jobEntry, err := kv.Get(ctx, JobProgressKey(101))
+	if err != nil {
+		t.Fatalf("kv.Get(job.101): %v", err)
+	}
+	var gotProg agentv2.StageProgressEvent
+	if err := proto.Unmarshal(jobEntry.Value(), &gotProg); err != nil || gotProg.GetStage() != agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR {
+		t.Fatalf("job.101 protobuf snapshot corrupted: %+v err=%v", &gotProg, err)
+	}
+
+	// Closed client surfaces KV error cleanly rather than panicking.
+	client.Close()
+	if _, err := client.PutJobCustom4C(context.Background(), 102, jsonV1); err == nil {
+		t.Fatal("PutJobCustom4C on closed NATS client must return error")
+	}
+}

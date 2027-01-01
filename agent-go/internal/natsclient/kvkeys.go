@@ -92,6 +92,13 @@ func JobProgressKey(jobID int64) string {
 	return fmt.Sprintf("job.%d", jobID)
 }
 
+// JobCustom4CKey returns the isolated `job_progress` KV key for a Stage 4C custom
+// loop JSON summary. Its `job4c` prefix is disjoint from `job.*` watchers
+// (JobProgressBridge and V2LeaseRenewer never observe it).
+func JobCustom4CKey(jobID int64) string {
+	return fmt.Sprintf("job4c.%d", jobID)
+}
+
 // HostCommandSubject returns the JetStream `STP_COMMANDS` subject for a host action
 // (e.g. "dispatch", "abort", "sync_packages", "release").
 func HostCommandSubject(hostID, action string) string {

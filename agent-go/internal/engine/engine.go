@@ -109,6 +109,24 @@ type ManagerConfig struct {
 	BootCompletedRestartBudget time.Duration
 	Clock                      func() time.Time
 	OnError                    func(jobID int64, stage string, err error)
+
+	// Custom4CKLaneLimit bounds concurrent Stage 4C child scripts on this host
+	// (independent of FlashKLaneLimit). <= 0 uses DefaultCustom4CKLaneLimit (2).
+	Custom4CKLaneLimit int
+	// JobLogsRoot overrides the root for 4C artifact/IPC directory resolution.
+	// Empty falls back to DefaultStepExecutor.JobLogsRoot (then TempDir/stp-agent-job-logs).
+	JobLogsRoot string
+	// Custom4CDrainTimeout bounds the Stage 5B custom-artifact drain window.
+	// <= 0 uses DefaultCustom4CDrainTimeout (90s); always derived from collectCtx.
+	Custom4CDrainTimeout time.Duration
+	// Custom4CUploadTimeout bounds one raw 4C file upload. <= 0 uses 30s.
+	Custom4CUploadTimeout time.Duration
+	// CustomArtifactUploader optionally enables direct raw 4C artifact uploads
+	// (satisfied by *objstore.Client). Nil degrades safely to upload no-op.
+	CustomArtifactUploader CustomArtifactUploader
+	// Custom4CProgressSink optionally overrides the KV writer for job4c.<job_id>
+	// JSON summaries. Nil falls back to m.sink when it implements Custom4CProgressSink.
+	Custom4CProgressSink Custom4CProgressSink
 }
 
 // Manager orchestrates concurrent per-device six-stage executions on a single host.
@@ -140,6 +158,13 @@ type Manager struct {
 
 	// newTicker is injectable for deterministic Stage 4A timing tests.
 	newTicker func(time.Duration) (<-chan time.Time, func())
+
+	custom4Lanes     *custom4CLanePool
+	custom4CUploader CustomArtifactUploader
+	custom4CKVSink   Custom4CProgressSink
+	// custom4CHook is an optional unexported test seam for deterministic
+	// interleaving choreography (nil in production).
+	custom4CHook func(phase string, jobID int64, stepID string)
 }
 
 // NewManager constructs a V2 Six-Stage Execution Engine Manager.
@@ -193,8 +218,23 @@ func NewManager(
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	if cfg.Custom4CKLaneLimit <= 0 {
+		cfg.Custom4CKLaneLimit = DefaultCustom4CKLaneLimit
+	}
+	if cfg.Custom4CDrainTimeout <= 0 {
+		cfg.Custom4CDrainTimeout = DefaultCustom4CDrainTimeout
+	}
+	if cfg.Custom4CUploadTimeout <= 0 {
+		cfg.Custom4CUploadTimeout = DefaultCustom4CUploadTimeout
+	}
 	if collectorFactory == nil {
 		collectorFactory = NewNoopCollectorFactory()
+	}
+	custom4CKVSink := cfg.Custom4CProgressSink
+	if custom4CKVSink == nil && sink != nil {
+		if ks, ok := sink.(Custom4CProgressSink); ok {
+			custom4CKVSink = ks
+		}
 	}
 
 	mainRootCtx, mainRootCancel := context.WithCancel(context.Background())
@@ -218,6 +258,9 @@ func NewManager(
 		bySerial:         make(map[string]int64),
 		highWaterEpochs:  make(map[int64]uint64),
 		latestProgress:   make(map[int64]*agentv2.StageProgressEvent),
+		custom4Lanes:     newCustom4CLanePool(cfg.Custom4CKLaneLimit),
+		custom4CUploader: cfg.CustomArtifactUploader,
+		custom4CKVSink:   custom4CKVSink,
 		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
 			t := time.NewTicker(d)
 			return t.C, t.Stop
@@ -561,6 +604,10 @@ func (m *Manager) runJob(
 	}
 
 	parts := partitionSteps(cmd.GetSteps())
+	var custom4CJob *custom4CJobState
+	if len(parts.custom4C) > 0 {
+		custom4CJob = newCustom4CJobState(parts.custom4C)
+	}
 
 	// Lease keepalive is deliberately bound to its own context (never mainCtx):
 	// a force=false graceful abort cancels mainCtx while flashCtx/disarmCtx/
@@ -881,6 +928,23 @@ func (m *Manager) runJob(
 			loopWG sync.WaitGroup
 		)
 
+		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
+		enforceBootGate := m.cfg.RequireBootCompleted4A && !offlineExpected && !hasBootCompletedStep(parts.monitor4A)
+		if duration > 0 && len(parts.monitor4A) == 0 && !enforceBootGate {
+			// Pure-wait Stage 4 with only isolated loops (e.g. 4C-only ops/flash
+			// declarative jobs): seed one fenced LOOP_4A_MONITOR snapshot into
+			// latestProgress + KV job.<id> so runLeaseKeepalive keeps renewing the
+			// lease via V2LeaseRenewer. Uses writeProgressSnapshotKVOnly (KV only,
+			// zero STP_EVENTS envelopes). 4C ticks themselves never write it.
+			m.writeProgressSnapshotKVOnly(
+				keepaliveCtx, info, handle,
+				agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,
+				"stage-4-loop",
+				agentv2.StageExecutionOutcome_STAGE_OUTCOME_RUNNING,
+				nil, "stage 4 loop active", "",
+			)
+		}
+
 		// Track 4B: isolated real-time log funnel collector goroutine.
 		if collector != nil && collectorFrozen {
 			loopWG.Add(1)
@@ -906,19 +970,19 @@ func (m *Manager) runJob(
 			}()
 		}
 
-		// Track 4C: each custom script loop runs in its own isolated non-fatal goroutine.
+		// Track 4C: each custom script loop runs in its own isolated non-fatal goroutine
+		// with per-job 4C lock -> host Custom4C K-Lane lock order and job4c KV summaries.
 		// ADR-0073 D4.1: 4C failures NEVER touch 4A failure_streak or kill the main job.
 		for _, st := range parts.custom4C {
 			step := st
 			loopWG.Add(1)
 			go func() {
 				defer loopWG.Done()
-				m.runIsolatedPeriodicStep(loopCtx, info, handle, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM, step, m.cfg.DefaultCustomInterval, &custom4CTicks, &custom4CErrors)
+				m.runCustom4CStepLoop(loopCtx, info, handle, custom4CJob, step, m.cfg.DefaultCustomInterval, &custom4CTicks, &custom4CErrors)
 			}()
 		}
 
 		// Track 4A: process monitor + sys.boot_completed=1 gate with private failure_streak.
-		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
 		loopWG.Add(1)
 		go func() {
 			defer loopWG.Done()
@@ -1151,6 +1215,12 @@ func (m *Manager) runJob(
 			collectDegraded = true
 			logStreamComplete = false
 		}
+		// 4C artifact drain runs strictly after loopWG.Wait() and only when !skip5B.
+		// It is a pure bounded upload of already-on-disk files and NEVER mutates
+		// collectDegraded, logStreamComplete, finalSeq, or any 5A footprint.
+		if custom4CJob != nil {
+			m.drainCustom4CArtifacts(collectCtx, info, handle, custom4CJob)
+		}
 	}
 
 	// ── STAGE 5C: AGENT CLEANUP (Bounded, Local Resource Drain) ────────────────────
@@ -1176,6 +1246,14 @@ func (m *Manager) runJob(
 	teardownStatus := computeTeardownStatus(skippedByOperator, disarmDegraded, collectDegraded, cleanupDegraded)
 	launchMetrics["custom_4c_ticks"] = custom4CTicks.Load()
 	launchMetrics["custom_4c_errors"] = custom4CErrors.Load()
+	if custom4CJob != nil {
+		// Uncontended: all 4C loops exited at loopWG.Wait() and 5B drain returned.
+		_ = custom4CJob.acquire(context.Background())
+		if raw4C := m.marshalCustom4CStateLocked(info, handle.currentEpoch(), custom4CJob); len(raw4C) > 0 {
+			launchMetrics["custom_4c"] = json.RawMessage(raw4C)
+		}
+		custom4CJob.release()
+	}
 	metricsBytes, _ := json.Marshal(launchMetrics)
 
 	finalEpoch := handle.currentEpoch()
@@ -1607,7 +1685,8 @@ func (m *Manager) publishLeaseKeepalive(ctx context.Context, info JobInfo, handl
 	if snapshot == nil {
 		return
 	}
-	if snapshot.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_UNSPECIFIED {
+	if snapshot.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_UNSPECIFIED ||
+		snapshot.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
 		return
 	}
 	ev := proto.Clone(snapshot).(*agentv2.StageProgressEvent)
@@ -1686,12 +1765,20 @@ func (m *Manager) emitProgress(
 		MetricsJson:       metricsJSON,
 		EmittedAtUnixMs:   nowMs,
 	}
-	m.setLatestProgress(info.JobID, ev)
+	// Stage 4C custom steps never write latestProgress or KV job.<id> (isolated
+	// from main stage progress and lease keepalive snapshots). JetStream
+	// STP_EVENTS progress audit envelopes are still emitted; Stage 4B is untouched.
+	isCustom4C := stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM
+	if !isCustom4C {
+		m.setLatestProgress(info.JobID, ev)
+	}
 	pubCtx, cancel := m.eventPublishContext()
 	defer cancel()
 
-	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
-		m.reportErr(info.JobID, "put_job_progress", err)
+	if !isCustom4C {
+		if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
+			m.reportErr(info.JobID, "put_job_progress", err)
+		}
 	}
 	env := &agentv2.Envelope{
 		SchemaVersion:   2,
