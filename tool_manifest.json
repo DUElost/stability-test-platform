@@ -439,6 +439,45 @@
         }
       ]
     },
+    "custom_freeze_recovery": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/custom_freeze_recovery/1.0.0.tar.gz",
+          "package_sha256": "e26aa1ae15e9f30ff29a5e103a2a2fba975e49bf82a1328a6e6f183b2e1390ea",
+          "python": null,
+          "retired": false,
+          "script": "custom_freeze_recovery.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
+    "custom_layer_leak_monitor": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/custom_layer_leak_monitor/1.0.0.tar.gz",
+          "package_sha256": "b6b8c7f99d56ee5ea010aa7974423abcb2c2aeefcf1d1ec144145392eac40335",
+          "python": null,
+          "retired": false,
+          "script": "custom_layer_leak_monitor.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
+    "custom_memleak_monitor": {
+      "kind": "script",
+      "versions": [
+        {
+          "artifact": "packages/custom_memleak_monitor/1.0.0.tar.gz",
+          "package_sha256": "dba16ca8ef02f4158437384733081006bc3c85741df6229f2fbabdfca4642252",
+          "python": null,
+          "retired": false,
+          "script": "custom_memleak_monitor.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
     "device_silence": {
       "kind": "script",
       "versions": [
