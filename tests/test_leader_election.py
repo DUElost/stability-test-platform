@@ -224,13 +224,14 @@ def _pg_async_env(monkeypatch, url='postgresql+asyncpg://u:p@db:5432/stp'):
 class _FakeAsyncConn:
     """假 ``AsyncConnection``：execute / commit / close / invalidate 全部为 async 方法。"""
 
-    def __init__(self, *, acquired=True, dialect='postgresql', fail_on=None, cancel_on=None, cancel_on_invalidate=False):
+    def __init__(self, *, acquired=True, dialect='postgresql', fail_on=None, cancel_on=None, cancel_on_invalidate=False, cancel_on_close=False):
         self.calls: list[tuple[str, str]] = []
         self._acquired = acquired
         self.dialect = SimpleNamespace(name=dialect)
         self._fail_on = fail_on
         self._cancel_on = cancel_on
         self._cancel_on_invalidate = cancel_on_invalidate
+        self._cancel_on_close = cancel_on_close
 
     async def execute(self, statement, params=None):
         sql = ' '.join(str(statement).split())
@@ -246,6 +247,8 @@ class _FakeAsyncConn:
 
     async def close(self):
         self.calls.append(('close', ''))
+        if self._cancel_on_close:
+            raise asyncio.CancelledError()
 
     async def invalidate(self):
         self.calls.append(('invalidate', ''))
@@ -540,6 +543,54 @@ class TestAsyncElectionCancellationCleanup:
                     raise asyncio.CancelledError()
 
         asyncio.run(_run())
+        assert conn.stages == [
+            'lock', 'commit', 'unlock', 'commit', 'close',
+        ], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_not_leader_close_cancel_propagates_not_returns_normally(self, monkeypatch):
+        """R2-B2：未获锁（yield False）退出无原取消时，close 首次收到 CancelledError 必须传播。"""
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=False, cancel_on_close=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+        outcome = {}
+
+        async def _direct():
+            try:
+                async with hold_scheduler_leadership_async('cron_check') as leader:
+                    raise AssertionError(f'非 leader 不应进入 job 体，leader={leader}')
+                outcome['ret'] = 'continued-after-cancellation'
+            except asyncio.CancelledError as exc:
+                outcome['exc'] = exc
+                raise
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(_direct())
+        assert 'ret' not in outcome, 'close 收到取消后上下文竟正常返回'
+        assert isinstance(outcome.get('exc'), asyncio.CancelledError)
+        assert conn.stages == ['lock', 'close'], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_normal_exit_close_cancel_propagates_not_returns_normally(self, monkeypatch):
+        """R2-B2：正常获锁退出无原取消时，close 抛 CancelledError 也必须原样向上传播。"""
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=True, cancel_on_close=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+        outcome = {}
+
+        async def _direct():
+            try:
+                async with hold_scheduler_leadership_async('cron_check') as leader:
+                    assert leader is True
+                outcome['ret'] = 'continued-after-cancellation'
+            except asyncio.CancelledError as exc:
+                outcome['exc'] = exc
+                raise
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(_direct())
+        assert 'ret' not in outcome, 'close 收到取消后上下文竟正常返回'
+        assert isinstance(outcome.get('exc'), asyncio.CancelledError)
         assert conn.stages == [
             'lock', 'commit', 'unlock', 'commit', 'close',
         ], conn.stages

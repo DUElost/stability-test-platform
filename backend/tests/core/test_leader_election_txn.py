@@ -353,3 +353,109 @@ async def test_async_pg_cancel_during_unlock_io_closes_and_propagates(monkeypatc
         assert local_engine.pool.checkedout() == 0
     finally:
         await local_engine.dispose()
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_async_pg_not_leader_close_cancel_propagates(monkeypatch):
+    """R2-B2（默认 asyncpg 驱动路径，不改 SQL / 不注入 pool reset）：
+
+    另一 AsyncConnection 持同一 advisory key 并 commit → 被测上下文取锁失败 yield False
+    （连接上留有未提交 SELECT 事务）→ close() 回滚该事务的 I/O 期间收到 task.cancel()。
+    断言取消原样向上传播（task.cancelled() is True，绝不返回 continued-after-cancellation），
+    且收尾后 pg_locks 无残留、独立池连接干净释放。
+    """
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setenv("TESTING", "0")
+    monkeypatch.delenv("STP_SCHEDULER_LEADER_ELECTION", raising=False)
+
+    local_engine = create_async_engine(db_mod.async_engine.url, pool_size=4, max_overflow=0)
+    monkeypatch.setattr(db_mod, 'async_engine', local_engine)
+    monkeypatch.setattr(db_mod, 'DATABASE_URL', str(local_engine.url))
+
+    job_name = 'test_leader_election_txn_r2b2_close_cancel'
+    key = advisory_lock_key(job_name)
+    real_close = AsyncConnection.close
+    captured_close: list[AsyncConnection] = []
+    holder = None
+
+    async def _cleanup_conns():
+        monkeypatch.setattr(AsyncConnection, 'close', real_close)
+        nonlocal holder
+        if holder is not None:
+            h, holder = holder, None
+            try:
+                await h.execute(text('SELECT pg_advisory_unlock_all()'))
+                await h.commit()
+            except BaseException:
+                pass
+            try:
+                await h.close()
+            except BaseException:
+                pass
+        for c in list(captured_close):
+            try:
+                if not c.closed:
+                    try:
+                        await c.invalidate()
+                    except BaseException:
+                        pass
+                    try:
+                        await c.close()
+                    except BaseException:
+                        pass
+            except BaseException:
+                pass
+
+    try:
+        # 先建外部持锁连接（在打补丁 close 之前，避免混入被测 close 观察）
+        holder = await local_engine.connect()
+        got_holder_lock = bool(
+            (await holder.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key})).scalar()
+        )
+        assert got_holder_lock is True
+        await holder.commit()  # session 级锁跨 commit 保留
+
+        close_entered = asyncio.Event()
+        outcome: dict = {}
+
+        async def _observing_close(self_):
+            captured_close.append(self_)
+            # set() 是同步操作不抢占当前 task：被测 task 继续进入原 close() 直到 ROLLBACK
+            # I/O 挂起让出事件循环，main 从 close_entered.wait() 醒来恰在回滚在途期间 cancel。
+            close_entered.set()
+            return await real_close(self_)
+
+        monkeypatch.setattr(AsyncConnection, 'close', _observing_close)
+
+        async def _worker():
+            async with hold_scheduler_leadership_async(job_name) as leader:
+                outcome['yielded_leader'] = leader
+                # leader=False（未获锁），不跑 job 体直接退出上下文进入 close()
+            outcome['ret'] = 'continued-after-cancellation'
+            return outcome['ret']
+
+        task = asyncio.create_task(_worker())
+        try:
+            await asyncio.wait_for(close_entered.wait(), timeout=10.0)
+            assert not task.done(), 'close 尚未进入 I/O 挂起就已完成，未命中回滚窗口'
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled() is True, 'close 首次收到的 CancelledError 被吞掉'
+            assert 'ret' not in outcome, f'上下文竟正常返回: {outcome}'
+            assert outcome.get('yielded_leader') is False
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        # 收尾后（释放外部持锁与被测清理后）验证 pg_locks 空且独立池无滞留连接
+        await _cleanup_conns()
+        async with local_engine.connect() as probe:
+            assert await _holders_async(probe, job_name) == [], 'pg_locks 上仍有残留 advisory 锁'
+        assert local_engine.pool.checkedout() == 0, '独立池仍有未归还连接'
+    finally:
+        await _cleanup_conns()
+        await local_engine.dispose()
+    assert local_engine.pool.checkedout() == 0
