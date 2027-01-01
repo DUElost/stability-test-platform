@@ -440,6 +440,9 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 			HostID:                 cfg.HostID,
 			FlashKLaneLimit:        cfg.FlashKLaneLimit,
 			RequireBootCompleted4A: true,
+			JobLogsRoot:            filepath.Join(cfg.StateDir, "job_logs"),
+			CustomArtifactUploader: objClient,
+			Custom4CProgressSink:   nc,
 			OnError: func(jobID int64, stage string, err error) {
 				logf("engine job=%d stage=%s err=%v", jobID, stage, err)
 			},

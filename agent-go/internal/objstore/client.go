@@ -51,6 +51,10 @@ const (
 // are not rejected by the new client-side cap.
 const DefaultMaxDownloadBytes int64 = 4 * 1024 * 1024 * 1024
 
+// DefaultMaxUploadBytes caps UploadFileRaw source files by default. It aligns
+// with control-plane stp_v2_object_store_max_upload_bytes (4 GiB = 4294967296 bytes).
+const DefaultMaxUploadBytes int64 = 4 * 1024 * 1024 * 1024
+
 var (
 	// ErrInvalidObjectKey indicates a malformed or path-traversal S3 object key.
 	ErrInvalidObjectKey = errors.New("objstore: invalid object key")
@@ -63,6 +67,17 @@ var (
 
 	// ErrObjectTooLarge indicates a download or decompression exceeded its byte limit.
 	ErrObjectTooLarge = errors.New("objstore: payload exceeds maximum allowed size")
+
+	// ErrInvalidRawUpload indicates a non-regular, symlink, empty, dot-prefixed or
+	// staging-suffix (.tmp/.part/.new) file rejected by UploadFileRaw.
+	ErrInvalidRawUpload = errors.New("objstore: invalid raw upload file")
+
+	// ErrUploadSizeMismatch indicates the bytes actually read while uploading a raw
+	// file differ from its declared size.
+	ErrUploadSizeMismatch = errors.New("objstore: raw upload byte count mismatch")
+
+	// ErrUploadNotVerified indicates complete-upload did not confirm Verified=true.
+	ErrUploadNotVerified = errors.New("objstore: raw upload completion not verified")
 
 	// Mirrors backend/core/object_store.py::_SAFE_KEY_SEGMENT_RE byte-for-byte.
 	safeSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._:@+=-]+$`)
@@ -119,6 +134,10 @@ type Config struct {
 	// Values <= 0 use DefaultMaxDownloadBytes (4 GiB). Set a smaller positive
 	// value to enforce a tighter cap for constrained callers.
 	MaxDownloadBytes int64
+	// MaxUploadBytes caps UploadFileRaw local file sizes in bytes before presign.
+	// Values <= 0 use DefaultMaxUploadBytes (4 GiB). Presign grant max_bytes is
+	// always enforced as well.
+	MaxUploadBytes int64
 }
 
 // Client coordinates presigned API calls with the control plane and direct
@@ -132,6 +151,7 @@ type Client struct {
 	dataClient  *http.Client
 
 	maxDownloadBytes int64
+	maxUploadBytes   int64
 }
 
 // NewClient constructs a Client with isolated HTTP clients for control-plane
@@ -195,6 +215,10 @@ func NewClient(cfg Config) (*Client, error) {
 	if maxDownloadBytes <= 0 {
 		maxDownloadBytes = DefaultMaxDownloadBytes
 	}
+	maxUploadBytes := cfg.MaxUploadBytes
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = DefaultMaxUploadBytes
+	}
 
 	return &Client{
 		baseURL:          base,
@@ -204,6 +228,7 @@ func NewClient(cfg Config) (*Client, error) {
 		cpClient:         cpClient,
 		dataClient:       dataClient,
 		maxDownloadBytes: maxDownloadBytes,
+		maxUploadBytes:   maxUploadBytes,
 	}, nil
 }
 
@@ -882,4 +907,212 @@ func (cr *ctxReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return cr.r.Read(p)
+}
+
+// UploadRawResult summarizes an uncompressed raw upload and its completion receipt.
+type UploadRawResult struct {
+	Raw        TransferResult
+	ETag       string
+	Completion CompleteUploadResponse
+}
+
+// IsRawUploadCandidateName reports whether a file basename is eligible for raw
+// upload (rejects dot-files and .tmp/.part/.new staging artifacts).
+func IsRawUploadCandidateName(base string) bool {
+	if base == "" || base == "." || strings.HasPrefix(base, ".") {
+		return false
+	}
+	lower := strings.ToLower(base)
+	for _, suffix := range []string{".tmp", ".part", ".new"} {
+		if strings.HasSuffix(lower, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+func rawUploadContentType(localPath string) string {
+	switch strings.ToLower(filepath.Ext(localPath)) {
+	case ".hprof":
+		return "application/octet-stream"
+	case ".txt", ".jsonl":
+		return "text/plain; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+type rawCountingReader struct {
+	ctx  context.Context
+	r    io.Reader
+	want int64
+	n    int64
+}
+
+func (r *rawCountingReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.n >= r.want {
+		return 0, io.EOF
+	}
+	if rem := r.want - r.n; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := r.r.Read(p)
+	r.n += int64(n)
+	if n > 0 {
+		return n, nil
+	}
+	if errors.Is(err, io.EOF) {
+		return 0, fmt.Errorf("%w: read %d of %d declared bytes", ErrUploadSizeMismatch, r.n, r.want)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+// UploadFileRaw uploads an already-complete local artifact uncompressed (ADR-0076
+// D1.1 exemption for 4C custom artifacts, Owner ruling issuecomment-8251615848):
+// Lstat regular-file guard -> 64 KiB streaming SHA-256 (zero local temp copy) ->
+// POST presign-upload -> direct S3 PUT with an exact byte-counting reader ->
+// POST complete-upload with ZstdVerified=false. Watermark advancement is left to
+// callers and MUST only happen when err == nil and Completion.Verified == true.
+func (c *Client) UploadFileRaw(ctx context.Context, localPath string, meta UploadMetadata) (UploadRawResult, error) {
+	if err := ctx.Err(); err != nil {
+		return UploadRawResult{}, err
+	}
+	safeKey, err := ValidateObjectKey(meta.ObjectKey)
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+
+	linfo, err := os.Lstat(localPath)
+	if err != nil {
+		return UploadRawResult{}, fmt.Errorf("objstore: lstat raw upload %q: %w", localPath, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return UploadRawResult{}, fmt.Errorf("%w: %q must be a regular file (mode=%s)", ErrInvalidRawUpload, localPath, linfo.Mode())
+	}
+	if !IsRawUploadCandidateName(filepath.Base(localPath)) {
+		return UploadRawResult{}, fmt.Errorf("%w: disallowed file name %q", ErrInvalidRawUpload, filepath.Base(localPath))
+	}
+
+	maxBytes := c.maxUploadBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxUploadBytes
+	}
+	if linfo.Size() < 1 {
+		return UploadRawResult{}, fmt.Errorf("%w: empty file %q", ErrInvalidRawUpload, localPath)
+	}
+	if linfo.Size() > maxBytes {
+		return UploadRawResult{}, fmt.Errorf("%w: raw file size %d exceeds max upload bytes %d", ErrObjectTooLarge, linfo.Size(), maxBytes)
+	}
+
+	f, err := os.Open(localPath)
+	if err != nil {
+		return UploadRawResult{}, fmt.Errorf("objstore: open raw upload %q: %w", localPath, err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return UploadRawResult{}, fmt.Errorf("%w: %q changed identity or is not regular after open", ErrInvalidRawUpload, localPath)
+	}
+	size := finfo.Size()
+	if size < 1 {
+		return UploadRawResult{}, fmt.Errorf("%w: empty file %q", ErrInvalidRawUpload, localPath)
+	}
+	if size > maxBytes {
+		return UploadRawResult{}, fmt.Errorf("%w: raw file size %d exceeds max upload bytes %d", ErrObjectTooLarge, size, maxBytes)
+	}
+
+	hasher := sha256.New()
+	buf := make([]byte, streamBufSize)
+	hashed, err := io.CopyBuffer(hasher, io.LimitReader(&ctxReader{ctx: ctx, r: f}, size), buf)
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+	if hashed != size {
+		return UploadRawResult{}, fmt.Errorf("%w: hashed %d of %d declared bytes", ErrUploadSizeMismatch, hashed, size)
+	}
+	stAfterHash, statErr := f.Stat()
+	if statErr != nil {
+		return UploadRawResult{}, statErr
+	}
+	if stAfterHash.Size() != size {
+		return UploadRawResult{}, fmt.Errorf("%w: file size changed during sha256 pass (%d -> %d)", ErrUploadSizeMismatch, size, stAfterHash.Size())
+	}
+	shaHex := hex.EncodeToString(hasher.Sum(nil))
+
+	hostID := strings.TrimSpace(meta.HostID)
+	if hostID == "" {
+		hostID = c.hostID
+	}
+	grant, err := c.PresignUpload(ctx, PresignUploadRequest{
+		Role:              meta.Role,
+		ObjectKey:         safeKey,
+		ExpectedSHA256:    shaHex,
+		ExpectedSizeBytes: size,
+		HostID:            hostID,
+		PlanRunID:         meta.PlanRunID,
+		JobID:             meta.JobID,
+		ExecutionEpoch:    meta.ExecutionEpoch,
+		LeaseFencingToken: meta.LeaseFencingToken,
+		TTLSeconds:        meta.TTLSeconds,
+	})
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+	if grant.Method != "" && !strings.EqualFold(grant.Method, http.MethodPut) {
+		return UploadRawResult{}, fmt.Errorf("objstore: unexpected presign upload method %q", grant.Method)
+	}
+	if grant.MaxBytes > 0 && size > grant.MaxBytes {
+		return UploadRawResult{}, fmt.Errorf("%w: raw size %d exceeds grant max_bytes %d", ErrObjectTooLarge, size, grant.MaxBytes)
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return UploadRawResult{}, err
+	}
+	counter := &rawCountingReader{ctx: ctx, r: f, want: size}
+	etag, err := c.PutStream(ctx, grant.UploadURL, counter, size, rawUploadContentType(localPath))
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+	if counter.n != size {
+		return UploadRawResult{}, fmt.Errorf("%w: transport read %d bytes, declared %d", ErrUploadSizeMismatch, counter.n, size)
+	}
+	var extra [1]byte
+	if m, _ := io.ReadFull(f, extra[:]); m > 0 {
+		return UploadRawResult{}, fmt.Errorf("%w: file grew beyond declared %d bytes during PUT", ErrUploadSizeMismatch, size)
+	}
+
+	comp, err := c.CompleteUpload(ctx, CompleteUploadRequest{
+		Role:              meta.Role,
+		ObjectKey:         safeKey,
+		ExpectedSHA256:    shaHex,
+		ExpectedSizeBytes: size,
+		HostID:            hostID,
+		PlanRunID:         meta.PlanRunID,
+		JobID:             meta.JobID,
+		ExecutionEpoch:    meta.ExecutionEpoch,
+		LeaseFencingToken: meta.LeaseFencingToken,
+		ZstdVerified:      false,
+	})
+	if err != nil {
+		return UploadRawResult{}, err
+	}
+	res := UploadRawResult{
+		Raw:        TransferResult{Bytes: size, SHA256Hex: shaHex},
+		ETag:       etag,
+		Completion: comp,
+	}
+	if !comp.Verified {
+		return res, fmt.Errorf("%w: object %q", ErrUploadNotVerified, safeKey)
+	}
+	return res, nil
 }

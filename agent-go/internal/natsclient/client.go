@@ -568,6 +568,24 @@ func (c *Client) PutJobProgress(ctx context.Context, ev *agentv2.StageProgressEv
 	return kv.Put(ctx, JobProgressKey(ev.GetJobId()), raw)
 }
 
+// PutJobCustom4C stores raw JSON summary bytes at job_progress/job4c.<job_id>.
+// Unlike PutJobProgress, payload is JSON (not protobuf StageProgressEvent) and the
+// key lives outside the `job.*` namespace consumed by JobProgressBridge and
+// lease renewal.
+func (c *Client) PutJobCustom4C(ctx context.Context, jobID int64, payload []byte) (uint64, error) {
+	if jobID <= 0 {
+		return 0, errors.New("natsclient: PutJobCustom4C requires positive job_id")
+	}
+	if len(payload) == 0 {
+		return 0, errors.New("natsclient: PutJobCustom4C requires non-empty payload")
+	}
+	kv, err := c.kvBucket(ctx, KVJobProgress)
+	if err != nil {
+		return 0, err
+	}
+	return kv.Put(ctx, JobCustom4CKey(jobID), payload)
+}
+
 // PublishEventEnvelope publishes a V2 Protobuf Envelope to JetStream (e.g. STP_EVENTS)
 // with optional Nats-Msg-Id deduplication.
 func (c *Client) PublishEventEnvelope(
