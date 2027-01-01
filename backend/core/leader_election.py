@@ -29,6 +29,10 @@ Behaviour:
   the lock is taken the transaction is committed, so a singleton job body
   (minutes long) does not park its connection in ``idle in transaction``.
   A session-level advisory lock survives that ``commit()``.
+- ``hold_scheduler_leadership_async`` (#4745) mirrors the exact exemption and
+  fail-closed contract on ``db_mod.async_engine`` (asyncpg ``AsyncConnection``):
+  used by async scheduler ticks so leadership acquisition neither blocks the
+  event loop nor consumes the small sync transition pool.
 """
 
 from __future__ import annotations
@@ -36,8 +40,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from contextlib import contextmanager
-from typing import Iterator
+from contextlib import asynccontextmanager, contextmanager
+from typing import AsyncIterator, Iterator
 
 from sqlalchemy import text
 
@@ -166,3 +170,109 @@ def hold_scheduler_leadership(job_name: str) -> Iterator[bool]:
             conn.close()
         except Exception:
             pass
+
+
+@asynccontextmanager
+async def hold_scheduler_leadership_async(job_name: str) -> AsyncIterator[bool]:
+    """Async counterpart of ``hold_scheduler_leadership`` on ``async_engine`` (#4745).
+
+    与同步版本 100% 对齐的豁免与 fail-closed 契约：
+    - ``STP_SCHEDULER_LEADER_ELECTION=0`` / ``TESTING=1`` / SQLite / 非 Postgres → ``yield True``；
+    - Postgres 连接或取锁异常 → 记录 ``scheduler_leadership_fail_closed`` warning 并 ``yield False``。
+
+    事务与连接归属继承 #703 三项不变量（Connection 而非 Session，避免 commit 归还连接）：
+    1. 取锁成功后立即 ``await conn.commit()``，持锁连接不停在 idle in transaction；
+    2. ``yield True`` 整个期间独占该 ``AsyncConnection``；
+    3. unlock 失败先 ``await conn.invalidate()`` 再 ``await conn.close()``，绝不带锁回池。
+    """
+    if not leader_election_enabled():
+        yield True
+        return
+
+    if os.getenv("TESTING") == "1":
+        yield True
+        return
+
+    from backend.core import database as db_mod
+
+    async_url = db_mod.normalize_async_database_url(db_mod.DATABASE_URL)
+    if db_mod.is_sqlite_url(async_url):
+        yield True
+        return
+    if not async_url.startswith("postgresql"):
+        yield True
+        return
+
+    key = advisory_lock_key(job_name)
+    try:
+        conn = await db_mod.async_engine.connect()
+    except Exception:
+        logger.warning(
+            "scheduler_leadership_fail_closed job=%s reason=connect "
+            "(skipping tick)",
+            job_name,
+            exc_info=True,
+        )
+        yield False
+        return
+
+    acquired = False
+    try:
+        try:
+            if conn.dialect.name != "postgresql":
+                yield True
+                return
+            result = await conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"),
+                {"k": key},
+            )
+            acquired = bool(result.scalar())
+        except Exception:
+            logger.warning(
+                "scheduler_leadership_fail_closed job=%s reason=lock_acquire "
+                "(skipping tick)",
+                job_name,
+                exc_info=True,
+            )
+            yield False
+            return
+
+        if not acquired:
+            logger.debug("scheduler_leadership_skipped job=%s", job_name)
+            yield False
+            return
+
+        await conn.commit()
+        yield True
+    finally:
+        # #4745 B2：嵌套 try/finally——外层 finally 保证 close() 执行。
+        # 若 unlock 在途被取消抛 CancelledError（BaseException），仅写普通 try/except 的同一
+        # finally 体后续语句会被跳过；嵌套 finally 保证先 invalidate（必要时）再 close。
+        # 原取消由 `raise` 传播；close() 若首次收到新取消（BaseException）也不得吞掉，
+        # 因此 close() 只捕获 Exception（R2-B2）。
+        try:
+            if acquired:
+                try:
+                    await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                    await conn.commit()
+                except Exception:
+                    logger.warning(
+                        "scheduler_leadership_unlock_failed job=%s (invalidating connection)",
+                        job_name,
+                        exc_info=True,
+                    )
+                    try:
+                        await conn.invalidate()
+                    except Exception:
+                        pass
+                except BaseException:
+                    try:
+                        await conn.invalidate()
+                    except BaseException:
+                        pass
+                    raise
+        finally:
+            try:
+                await conn.close()
+            except Exception:
+                pass

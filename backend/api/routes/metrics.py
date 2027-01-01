@@ -9,17 +9,19 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import threading
 from datetime import timezone
-from typing import Optional
+from typing import Callable, Optional, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError, TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.orm import Query, Session
 
 from backend.agent.contracts.kernel_usb_faults import KERNEL_ERROR_COUNTER_KEYS
 from backend.core.agent_secret import AgentSecretNotConfiguredError, require_agent_secret
 from backend.core.database import get_db
+from backend.core.exception_log import is_db_overload
 from backend.core.metrics import (
     chain_coverage_devices,
     device_online,
@@ -681,8 +683,72 @@ def verify_metrics_access(
     )
 
 
+#: #4745：单飞并发防堆积——上一轮 /metrics DB 刷新尚未返回时，后续并发抓取直接渲染当前
+#: 内存态指标，不排队抢 worker 线程或 sync 连接池（客户端超时断开不会取消线程内同步 DB I/O）。
+_METRICS_REFRESH_LOCK = threading.Lock()
+
+
+def _is_metrics_failfast_exc(exc: BaseException | None) -> bool:
+    return exc is not None and (
+        isinstance(exc, SQLAlchemyTimeoutError) or is_db_overload(exc)
+    )
+
+
+class _MetricsFailfastState:
+    __slots__ = ("exc",)
+
+    def __init__(self) -> None:
+        self.exc: Optional[BaseException] = None
+
+
+class _MetricsDbCallProxy:
+    """包裹传入刷新函数的 Session 与链式 Query 的极薄透明代理（#4745 B1）。
+
+    在每次 DB 方法调用边界直接观测异常：命中池 TimeoutError / is_db_overload 时记录到
+    state.exc，并原样重抛给刷新函数内部既有的 except SQLAlchemyError / Exception 处理（含 rollback）。
+    首错熔断因此完全不依赖日志级别、logger 名称或传播链（STP_LOG_LEVEL=CRITICAL 下同样生效）。
+    Query 链式调用返回的新 Query 继续用本代理包裹，使 .all()/.scalar() 等终点执行也被覆盖。
+    """
+
+    __slots__ = ("_target", "_state")
+
+    def __init__(self, target: object, state: _MetricsFailfastState) -> None:
+        self._target = target
+        self._state = state
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def _call(*args, **kwargs):
+            try:
+                result = attr(*args, **kwargs)
+            except Exception as exc:
+                if self._state.exc is None and _is_metrics_failfast_exc(exc):
+                    self._state.exc = exc
+                raise
+            if isinstance(result, Query):
+                return _MetricsDbCallProxy(result, self._state)
+            return result
+
+        return _call
+
+    def __iter__(self):
+        it = iter(self._target)
+        while True:
+            try:
+                yield next(it)
+            except StopIteration:
+                return
+            except Exception as exc:
+                if self._state.exc is None and _is_metrics_failfast_exc(exc):
+                    self._state.exc = exc
+                raise
+
+
 @router.get("/metrics")
-async def metrics(
+def metrics(
     db: Session = Depends(get_db),
     _auth: None = Depends(verify_metrics_access),
 ):
@@ -691,19 +757,60 @@ async def metrics(
 
     Returns metrics in Prometheus exposition format.
     """
-    _refresh_fleet_gauges(db)
-    _refresh_host_device_adb_gauges(db)
-    _refresh_host_device_intent_gauges(db)
-    _refresh_host_health_gauges(db)
-    _refresh_host_health_probe_strike_gauges(db)
-    _refresh_script_presence_gauges(db)
-    _refresh_script_packages_mode_gauge(db)
-    _refresh_lock_wait_gauges(db)
-    _refresh_chain_coverage_gauges(db)
-    refresh_agent_heartbeat_timing_gauges(db)
-    refresh_db_growth_gauges(db)
-    refresh_device_return_debt_gauges(db)
-    _sweep_push_host_gauge_children(db)
+    # docstring 保持原字面量不变（FastAPI 将 docstring 导出为 OpenAPI description，
+    # 改动会触发 ADR-0078 openapi-drift / lint 门禁）。
+    # #4745：同步 def 由 Starlette 放入 worker 线程池执行；单飞未抢到锁直接渲染内存态；
+    # 任一刷新组命中池 TimeoutError / is_db_overload 立即中止剩余组并渲染 200。
+    if not _METRICS_REFRESH_LOCK.acquire(blocking=False):
+        logger.info("metrics_refresh_skipped_inflight")
+        data, content_type = get_metrics_response()
+        return Response(content=data, media_type=content_type)
+
+    # 13 组有序刷新列表；lambda 内保留对刷新函数的直接调用（运行时解析模块全局，
+    # 既支持既有 monkeypatch，也让 AST 生产者守卫直接看见调用点）。
+    refreshers: tuple[tuple[str, Callable[[Session], None]], ...] = (
+        ("_refresh_fleet_gauges", lambda d: _refresh_fleet_gauges(d)),
+        ("_refresh_host_device_adb_gauges", lambda d: _refresh_host_device_adb_gauges(d)),
+        ("_refresh_host_device_intent_gauges", lambda d: _refresh_host_device_intent_gauges(d)),
+        ("_refresh_host_health_gauges", lambda d: _refresh_host_health_gauges(d)),
+        ("_refresh_host_health_probe_strike_gauges", lambda d: _refresh_host_health_probe_strike_gauges(d)),
+        ("_refresh_script_presence_gauges", lambda d: _refresh_script_presence_gauges(d)),
+        ("_refresh_script_packages_mode_gauge", lambda d: _refresh_script_packages_mode_gauge(d)),
+        ("_refresh_lock_wait_gauges", lambda d: _refresh_lock_wait_gauges(d)),
+        ("_refresh_chain_coverage_gauges", lambda d: _refresh_chain_coverage_gauges(d)),
+        ("refresh_agent_heartbeat_timing_gauges", lambda d: refresh_agent_heartbeat_timing_gauges(d)),
+        ("refresh_db_growth_gauges", lambda d: refresh_db_growth_gauges(d)),
+        ("refresh_device_return_debt_gauges", lambda d: refresh_device_return_debt_gauges(d)),
+        ("_sweep_push_host_gauge_children", lambda d: _sweep_push_host_gauge_children(d)),
+    )
+    total = len(refreshers)
+    state = _MetricsFailfastState()
+    proxy_db = cast(Session, _MetricsDbCallProxy(db, state))
+    try:
+        for idx, (group_name, fn) in enumerate(refreshers):
+            try:
+                fn(proxy_db)
+            except Exception as exc:
+                # 兜底未被代理边界拦截而直接由刷新函数抛出的路径（如注入 fn 抛异常）。
+                if _is_metrics_failfast_exc(exc):
+                    if state.exc is None:
+                        state.exc = exc
+                else:
+                    logger.warning(
+                        "metrics_refresh_group_failed failed_group=%s",
+                        group_name,
+                        exc_info=True,
+                    )
+            if state.exc is not None:
+                logger.warning(
+                    "metrics_refresh_short_circuited failed_group=%s skipped_groups=%d",
+                    group_name,
+                    total - idx - 1,
+                )
+                break
+    finally:
+        _METRICS_REFRESH_LOCK.release()
+
     data, content_type = get_metrics_response()
     return Response(content=data, media_type=content_type)
 
