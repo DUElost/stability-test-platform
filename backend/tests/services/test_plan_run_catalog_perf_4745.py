@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
@@ -652,6 +653,105 @@ def test_mixed_running_and_terminal_list_page_batch_prefetch_and_projection(engi
     for it in union_page.items:
         assert it.plan_snapshot is None
         assert it.ui_status == expected_proj[it.id]["ui_status"]
+
+    # 显式 finishing + RUNNING + SUCCESS 三值并集正向断言（R1）：
+    # RUNNING 成员正常投影，非 RUNNING 的 SUCCESS 成员仅由持久化并集保留且 ui_status=None。
+    union3 = build_plan_run_list_page(
+        db_session,
+        skip=0,
+        limit=200,
+        plan_id=plan.id,
+        statuses=['finishing', PlanRunStatus.RUNNING, PlanRunStatus.SUCCESS],
+        project_key=None,
+        q=None,
+    )
+    expected_union3_ids = {r.id for r in running_runs} | success_ids
+    assert union3.total == len(union3.items) == len(expected_union3_ids)
+    assert {it.id for it in union3.items} == expected_union3_ids
+    for it in union3.items:
+        assert it.ui_status == expected_proj[it.id]['ui_status']
+        assert it.finishing_kind_counts == expected_proj[it.id]['finishing_kind_counts']
+        assert it.finishing_deadline_at == expected_proj[it.id]['finishing_deadline_at']
+        if it.status == PlanRunStatus.SUCCESS.value:
+            assert it.ui_status is None
+            assert it.finishing_kind_counts is None
+            assert it.finishing_deadline_at is None
+        assert it.plan_snapshot is None
+
+
+@pytest.mark.parametrize("residual_unknown", [False, True], ids=["pure-terminal", "residual-unknown"])
+def test_want_finishing_union_all_terminal_runs_zero_queries_and_none_ui_status(
+    engine, db_session, residual_unknown,
+):
+    # 200 条 FAILED/SUCCESS 终态候选走 finishing+FAILED+SUCCESS 并集时零详情查询且 ui_status=None。
+    base_now = datetime.now(timezone.utc)
+    suffix = uuid4().hex[:6]
+    host = _seed_host(
+        db_session, suffix, 0, base_now,
+        boot_id=f'boot-{suffix}', agent_inst=f'agent-{suffix}',
+    )
+    plan = Plan(name=f'Plan-4745-union-{suffix}')
+    db_session.add(plan)
+    db_session.flush()
+
+    for i in range(200):
+        st = PlanRunStatus.FAILED.value if i % 2 else PlanRunStatus.SUCCESS.value
+        run = _seed_run(
+            db_session, plan, st, base_now - timedelta(seconds=i),
+            snapshot=_large_snapshot(plan.id, f'{suffix}-u{i}'),
+            run_context=_big_run_context(base_now, f'u{i}'),
+        )
+        # 每 Run 固定 2 个不同 device_id（UNKNOWN 活跃部分唯一索引约束下可安全共存）
+        dev1 = _seed_device(db_session, f'SER4745-U-{suffix}-{i}-1', host.id, DeviceStatus.OFFLINE.value)
+        dev2 = _seed_device(db_session, f'SER4745-U-{suffix}-{i}-2', host.id, DeviceStatus.OFFLINE.value)
+        job_status = JobStatus.UNKNOWN.value if residual_unknown else JobStatus.COMPLETED.value
+        j1 = _seed_job(
+            db_session, run, device=dev1, host_id=host.id, status=job_status,
+            execution_state='EXECUTING_STEP',
+        )
+        _seed_job(
+            db_session, run, device=dev2, host_id=host.id,
+            status=JobStatus.COMPLETED.value, execution_state='EXECUTING_STEP',
+        )
+        _seed_trace(
+            db_session, j1.id, 'pc_disarm', 'teardown', base_now - timedelta(seconds=30),
+            f'utd-{i}',
+        )
+        _seed_trace(
+            db_session, j1.id, 'pc_check', 'patrol', base_now - timedelta(seconds=60),
+            f'upt-{i}',
+        )
+
+    db_session.commit()
+    db_session.expunge_all()
+
+    with _SqlCounter(engine) as counter:
+        page = build_plan_run_list_page(
+            db_session,
+            skip=0,
+            limit=200,
+            plan_id=plan.id,
+            statuses=['finishing', 'FAILED', 'SUCCESS'],
+            project_key=None,
+            q=None,
+        )
+
+    assert page.total == len(page.items) == 200
+    counts = (
+        len(_job_detail_sqls(counter)),
+        _host_from_count(counter),
+        _step_trace_count(counter),
+    )
+    assert counts == (0, 0, 0), (counts, counter.statements)
+    for item in page.items:
+        assert item.status in {PlanRunStatus.FAILED.value, PlanRunStatus.SUCCESS.value}
+        assert item.ui_status is None
+        assert item.finishing_kind_counts is None
+        assert item.finishing_deadline_at is None
+        assert item.device_count == 2
+        assert item.plan_snapshot is None
+        assert 'v2_dispatch_outbox' not in (item.run_context or {})
+    assert all('plan_snapshot' not in _norm(s) for s in counter.statements)
 
 
 def test_project_run_context_shallow_copy_never_mutates_orm_or_db(engine, db_session):

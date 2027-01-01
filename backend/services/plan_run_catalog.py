@@ -429,11 +429,17 @@ def build_plan_run_list_page(
         # 投影筛选需按 Job 级谓词精确求值，保证 total 与 items 同口径（D1.15）。
         # B3：与持久化 status 多选时按并集保留（不得丢普通 RUNNING / FAILED）。
         candidates = db.execute(base).scalars().unique().all()
-        agg_by_id = _batch_finishing_aggregates(db, candidates, now=now)
+        # 仅对持久化 RUNNING 候选做 finishing 查库与投影（#4745 R1）；
+        # 非 RUNNING 候选直接取空投影 {}（is_finishing=False、ui_status=None），
+        # 仅由下方持久化状态多选并集保留逻辑决定是否入选。
+        running_candidates = [
+            pr for pr in candidates if pr.status == PlanRunStatus.RUNNING.value
+        ]
+        agg_by_id = _batch_finishing_aggregates(db, running_candidates, now=now)
         matched: list[tuple[PlanRun, dict[str, Any]]] = []
         persisted_values = {s.value for s in persisted_statuses}
         for pr in candidates:
-            agg = agg_by_id[pr.id]
+            agg = agg_by_id.get(pr.id) or {}
             is_finishing = agg.get("ui_status") == PLAN_RUN_UI_STATUS_FINISHING
             keep = bool(want_finishing and is_finishing)
             if persisted_values and pr.status in persisted_values:
