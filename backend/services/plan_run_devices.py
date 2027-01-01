@@ -778,30 +778,46 @@ def aggregate_plan_run_finishing(
     now: datetime,
     db: Optional[Session] = None,
     run_context: object = None,
+    hosts_by_id: Optional[dict[str, Host]] = None,
 ) -> dict[str, Any]:
-    """PlanRun 级 ui_status / 分组计数 / 最近 deadline（ADR-0065 D1.9–D1.12）。"""
+    """PlanRun 级 ui_status / 分组计数 / 最近 deadline（ADR-0065 D1.9–D1.12）。
+
+    #4745：先剔除终态 Job 再查 Host / StepTrace；全终态（或空）直接短路返回空投影，
+    历史 Run 不再触发 host 与 step_trace 窗口查询。hosts_by_id 供上层批量预取复用
+    （非 None 时不再重复查询 host）。
+    """
     terminal = {
         JobStatus.COMPLETED.value,
         JobStatus.FAILED.value,
         JobStatus.ABORTED.value,
     }
+    active_jobs = [
+        j for j in jobs if getattr(j, "status", None) not in terminal
+    ]
+    if not active_jobs:
+        return {
+            "ui_status": None,
+            "finishing_kind_counts": None,
+            "finishing_deadline_at": None,
+            "finishing_job_count": 0,
+            "other_active_count": 0,
+        }
     host_by_id: dict[str, Host] = {}
-    if db is not None:
+    if hosts_by_id is not None:
+        host_by_id = hosts_by_id
+    elif db is not None:
         host_ids = {
-            hid for hid in (getattr(j, "host_id", None) for j in jobs) if hid
+            hid for hid in (getattr(j, "host_id", None) for j in active_jobs) if hid
         }
         if host_ids:
             for host in db.execute(
                 select(Host).where(Host.id.in_(host_ids))
             ).scalars().all():
                 host_by_id[host.id] = host
-    attach_finishing_trace_hints(db, jobs)
+    attach_finishing_trace_hints(db, active_jobs)
     finishing_jobs: list[JobFinishingProjection] = []
     other_active = 0
-    for job in jobs:
-        status = getattr(job, "status", None)
-        if status in terminal:
-            continue
+    for job in active_jobs:
         host = host_by_id.get(getattr(job, "host_id", None) or "")
         proj = project_job_finishing(
             job,
@@ -844,7 +860,7 @@ def aggregate_plan_run_finishing(
         getattr(j, "status", None) == JobStatus.RUNNING.value
         or getattr(j, "status", None) == JobStatus.PENDING.value
         or getattr(j, "status", None) == JobStatus.UNKNOWN.value
-        for j in jobs
+        for j in active_jobs
     ):
         ui_status = "running"
     else:
