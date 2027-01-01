@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tools.dev.source_anchor import SourceGuard
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_ROOT = REPO_ROOT / "backend" / "agent" / "scripts"
 FREEZE_SCRIPT = SCRIPTS_ROOT / "custom_freeze_recovery" / "custom_freeze_recovery.py"
@@ -1454,15 +1456,20 @@ class TestCommonRedlines:
         ]
         forbidden_word_re = re.compile("|".join(word_parts), re.IGNORECASE)
         for name, script in self.SCRIPTS:
-            text = script.read_text(encoding="utf-8")
-            assert "__file__" not in text, name
-            assert "shell=True" not in text, name
-            assert not re.search(r"\bawk\b", text), name
-            assert "backend." not in text and "from backend" not in text, name
-            assert not forbidden_word_re.search(text), name
-            assert "stdin=subprocess.DEVNULL" in text, name
-            assert "capture_output=True" in text, name
-            tree = ast.parse(text)
+            guard = (
+                SourceGuard.of_repo_path(script.relative_to(REPO_ROOT).as_posix())
+                .anchored("def _emit_result(")
+                .anchored("def _run(")
+            )
+            guard.assert_absent("__file__", why="4C 脚本不得依赖 __file__ 定位本机资源")
+            guard.assert_absent("shell=True", why="外部调用必须传 argv list，禁止本地 shell")
+            guard.assert_absent("from backend", why="脚本包自包含，生产插桩不得 import 控制面包")
+            guard.assert_absent("import backend", why="脚本包自包含，不依赖仓库源码路径")
+            assert re.search(r"\bawk\b", guard.text) is None, name
+            assert forbidden_word_re.search(guard.text) is None, name
+            guard.assert_present("stdin=subprocess.DEVNULL", why="所有子进程关闭 stdin")
+            guard.assert_present("capture_output=True", why="所有子进程捕获输出")
+            tree = ast.parse(guard.text)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -1500,15 +1507,21 @@ class TestCommonRedlines:
             "custom_layer_leak_monitor_s4c-freeze_4cc7f758.json"
         )
         for _name, script in self.SCRIPTS:
-            text = script.read_text(encoding="utf-8")
-            assert ".custom_4c_state" in text
-            assert "SafeCustom4CStepKey" in text
+            guard = SourceGuard.of_repo_path(
+                script.relative_to(REPO_ROOT).as_posix()
+            ).anchored("def _resolve_paths(")
+            guard.assert_present(".custom_4c_state", why="状态目录固定在 STP_LOG_DIR 下")
+            guard.assert_present("SafeCustom4CStepKey", why="step_key 与 Go 同算法需可追溯")
 
     def test_state_dir_never_written_into_artifact_dir(self):
         for _name, script in self.SCRIPTS:
-            text = script.read_text(encoding="utf-8")
-            assert 'Path(log_dir) / ".custom_4c_state"' in text
-            assert 'art_dir / ".custom_4c_state"' not in text
+            guard = SourceGuard.of_repo_path(
+                script.relative_to(REPO_ROOT).as_posix()
+            ).anchored('Path(log_dir) / ".custom_4c_state"')
+            guard.assert_absent(
+                'art_dir / ".custom_4c_state"',
+                why="状态文件绝不写入产物目录（产物会被 4C 同步上传对象存储）",
+            )
 
     def test_memleak_default_constants_match_v13_spec(self):
         tree = ast.parse(MEMLEAK_SCRIPT.read_text(encoding="utf-8"))
