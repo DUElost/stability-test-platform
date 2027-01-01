@@ -177,6 +177,7 @@ fi
 	writeCompatScript(t, scriptsRoot, "env_probe", "", `echo "PYTHONPATH=$PYTHONPATH"
 echo "STP_ADB_PATH=$STP_ADB_PATH"
 echo "STP_LOG_DIR=$STP_LOG_DIR"
+echo "STP_CUSTOM_ARTIFACT_DIR=$STP_CUSTOM_ARTIFACT_DIR"
 echo "STP_STEP_PARAMS=$STP_STEP_PARAMS"
 echo "STP_NATS_URL=${STP_NATS_URL-<unset>}"
 echo "STP_NATS_PASSWORD=${STP_NATS_PASSWORD-<unset>}"
@@ -206,6 +207,16 @@ echo "STP_PARAMS_FILE_MODE=$(stat -c '%a' "$STP_PARAMS_FILE")"
 	}
 	if got, _ := envLine(stdout, "STP_LOG_DIR"); got != logDir {
 		t.Fatalf("STP_LOG_DIR = %q, want %q", got, logDir)
+	}
+	wantArtDir, artErr := ResolveCustom4CDir(jobLogsRoot, jobID, epoch, "env_probe")
+	if artErr != nil {
+		t.Fatalf("ResolveCustom4CDir: %v", artErr)
+	}
+	if got, _ := envLine(stdout, "STP_CUSTOM_ARTIFACT_DIR"); got != wantArtDir {
+		t.Fatalf("STP_CUSTOM_ARTIFACT_DIR = %q, want %q", got, wantArtDir)
+	}
+	if artInfo, statErr := os.Stat(wantArtDir); statErr != nil || !artInfo.IsDir() || artInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("STP_CUSTOM_ARTIFACT_DIR must be 0700 dir: info=%v err=%v", artInfo, statErr)
 	}
 	stepParamsRaw, _ := envLine(stdout, "STP_STEP_PARAMS")
 	var stepParams map[string]any
@@ -446,5 +457,73 @@ echo '{"success": true, "active_pid": 999, "disarm_result": "confirmed"}'
 			res, err := runCompatScript(t, exec, 1, 1, tc.stage, tc.name, "", nil)
 			tc.check(t, res, err)
 		})
+	}
+}
+
+func TestScriptCompatCustomArtifactDirFallbackAndSingleSource(t *testing.T) {
+	scriptsRoot := t.TempDir()
+	writeCompatScript(t, scriptsRoot, "art_probe", "", "printf '%s\n' \"$STP_CUSTOM_ARTIFACT_DIR\"")
+	stepID := "4C/Step v1"
+	runArtProbeWith := func(ex *DefaultStepExecutor, jobID int64, epoch uint64) (StepResult, error) {
+		return ex.Execute(context.Background(), StepContext{
+			JobInfo: JobInfo{JobID: jobID, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-compat", DeviceSerial: "S-COMPAT", ExecutionEpoch: epoch, LeaseFencingToken: 7},
+			Stage:   agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM,
+			Step:    &agentv2.StageStepSpec{StepId: stepID, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "art_probe"},
+		})
+	}
+
+	// 1. Explicit JobLogsRoot: executor and Manager helper resolve identically.
+	jobLogsRoot := filepath.Join(t.TempDir(), "job_logs")
+	runner := &execrunner.Runner{BaseEnv: []string{"PATH=/usr/bin:/bin", "STP_CUSTOM_ARTIFACT_DIR=/stale/ambient"}}
+	exec := NewDefaultStepExecutor(nil, runner, scriptsRoot)
+	exec.JobLogsRoot = jobLogsRoot
+	res, err := runArtProbeWith(exec, 42, 7)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("art_probe failed: res=%+v err=%v", res, err)
+	}
+	got := strings.TrimSpace(res.Stdout)
+	want, err := ResolveCustom4CDir(jobLogsRoot, 42, 7, stepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("executor STP_CUSTOM_ARTIFACT_DIR = %q, want %q", got, want)
+	}
+	wantSuffix := filepath.Join("job_logs", "job-42-epoch-7", "custom_artifacts", SafeCustom4CStepKey(stepID))
+	if !strings.HasSuffix(want, wantSuffix) {
+		t.Fatalf("custom dir %q does not end with %q", want, wantSuffix)
+	}
+	if st, err := os.Stat(want); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("custom dir mode = %v err=%v, want 0700", st, err)
+	}
+
+	// 2. Empty JobLogsRoot and uncreatable JobLogsRoot both fall back to TempDir/stp-agent-job-logs.
+	for _, rootOverride := range []string{"", filepath.Join(t.TempDir(), "regular_file")} {
+		if rootOverride != "" {
+			if err := os.WriteFile(rootOverride, []byte("not a dir"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rootOverride = filepath.Join(rootOverride, "child") // ENOTDIR on MkdirAll
+		}
+		fakeTmp := t.TempDir()
+		t.Setenv("TMPDIR", fakeTmp)
+
+		execFallback := NewDefaultStepExecutor(nil, &execrunner.Runner{BaseEnv: []string{"PATH=/usr/bin:/bin"}}, scriptsRoot)
+		execFallback.JobLogsRoot = rootOverride
+		resF, errF := runArtProbeWith(execFallback, 99, 3)
+		if errF != nil || resF.ExitCode != 0 {
+			t.Fatalf("fallback art_probe failed: %+v err=%v", resF, errF)
+		}
+		wantFallback, dirErr := ResolveCustom4CDir(rootOverride, 99, 3, stepID)
+		if dirErr != nil {
+			t.Fatalf("ResolveCustom4CDir fallback: %v", dirErr)
+		}
+		expectedPrefix := filepath.Join(fakeTmp, "stp-agent-job-logs") + string(filepath.Separator)
+		if !strings.HasPrefix(wantFallback, expectedPrefix) {
+			t.Fatalf("fallback dir %q must live under %q", wantFallback, expectedPrefix)
+		}
+		if strings.TrimSpace(resF.Stdout) != wantFallback {
+			t.Fatalf("executor fallback dir = %q, Manager helper = %q (must be identical)", strings.TrimSpace(resF.Stdout), wantFallback)
+		}
 	}
 }

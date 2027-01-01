@@ -609,3 +609,474 @@ func TestU1DecompressZstdBoundedAndSignatureCompatible(t *testing.T) {
 		t.Fatalf("DecompressZstdLimited default limit on small payload failed: %v", err)
 	}
 }
+
+type rawRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f rawRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type rawUploadMock struct {
+	mu            sync.Mutex
+	presignCount  int
+	completeCount int
+	putCount      int
+	putTypes      map[string]string
+	putData       map[string][]byte
+	completeReqs  []CompleteUploadRequest
+	presignReqs   []PresignUploadRequest
+	s3SawSecret   bool
+	verified      bool
+	grantMaxBytes int64
+}
+
+func newRawUploadMock(t *testing.T) (*rawUploadMock, *httptest.Server) {
+	t.Helper()
+	m := &rawUploadMock{
+		putTypes: make(map[string]string),
+		putData:  make(map[string][]byte),
+		verified: true,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/bucket/"):
+			m.mu.Lock()
+			m.putCount++
+			if r.Header.Get("X-Agent-Secret") != "" {
+				m.s3SawSecret = true
+			}
+			m.mu.Unlock()
+			if r.Method != http.MethodPut {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read error", http.StatusInternalServerError)
+				return
+			}
+			key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+			m.mu.Lock()
+			m.putData[key] = body
+			m.putTypes[key] = r.Header.Get("Content-Type")
+			m.mu.Unlock()
+			sum := sha256.Sum256(body)
+			w.Header().Set("ETag", "\""+hex.EncodeToString(sum[:8])+"\"")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/v2/artifacts/presign-upload":
+			if r.Header.Get("X-Agent-Secret") != "raw-test-secret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req PresignUploadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			m.mu.Lock()
+			m.presignCount++
+			m.presignReqs = append(m.presignReqs, req)
+			grantMax := m.grantMaxBytes
+			m.mu.Unlock()
+			if grantMax <= 0 {
+				grantMax = 64 * 1024 * 1024
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": PresignUploadResponse{
+					UploadURL:  "http://" + r.Host + "/bucket/" + req.ObjectKey,
+					Method:     http.MethodPut,
+					Bucket:     "stp-custom-artifacts",
+					ObjectKey:  req.ObjectKey,
+					ExpiresAt:  time.Now().Add(10 * time.Minute).UTC(),
+					TTLSeconds: 900,
+					MaxBytes:   grantMax,
+				},
+				"error": nil,
+			})
+		case r.URL.Path == "/api/v2/artifacts/complete-upload":
+			if r.Header.Get("X-Agent-Secret") != "raw-test-secret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req CompleteUploadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			m.mu.Lock()
+			m.completeCount++
+			m.completeReqs = append(m.completeReqs, req)
+			verified := m.verified
+			data, ok := m.putData[req.ObjectKey]
+			m.mu.Unlock()
+			if !ok || int64(len(data)) != req.ExpectedSizeBytes {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": nil,
+					"error": map[string]string{
+						"code":    "OBJECT_SIZE_MISMATCH",
+						"message": "stored size mismatch",
+					},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": CompleteUploadResponse{
+					Verified:       verified,
+					Bucket:         "stp-custom-artifacts",
+					ObjectKey:      req.ObjectKey,
+					SizeBytes:      int64(len(data)),
+					ETag:           "raw-etag",
+					ExpectedSHA256: req.ExpectedSHA256,
+					ZstdVerified:   req.ZstdVerified,
+					VerifiedAt:     time.Now().UTC(),
+				},
+				"error": nil,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return m, srv
+}
+
+func (m *rawUploadMock) counts() (int, int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.presignCount, m.putCount, m.completeCount
+}
+
+func TestUploadFileRawMIMEStreamingSHAAndNoTempCopy(t *testing.T) {
+	m, srv := newRawUploadMock(t)
+	tmpDir := t.TempDir()
+	cfgTemp := filepath.Join(tmpDir, "objstore-staging")
+	if err := os.MkdirAll(cfgTemp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(Config{
+		ControlPlaneBaseURL: srv.URL,
+		AgentSecret:         "raw-test-secret",
+		HostID:              "host-raw-01",
+		TempDir:             cfgTemp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build >64 KiB patterned payload to exercise 64 KiB streaming SHA-256 across chunks.
+	payload := make([]byte, 180*1024+37)
+	for i := range payload {
+		payload[i] = byte((i*31 + i/1024) % 251)
+	}
+
+	cases := []struct {
+		name     string
+		fileName string
+		wantMIME string
+		content  []byte
+	}{
+		{"hprof", "leak_systemui_01.hprof", "application/octet-stream", payload},
+		{"txt", "meminfo_heap.txt", "text/plain; charset=utf-8", payload[:65536+11]},
+		{"jsonl", "freeze_recovery_events.jsonl", "text/plain; charset=utf-8", payload[:70001]},
+	}
+	planRunID := int64(808)
+	jobID := int64(101)
+	epoch := uint64(3)
+	lease := uint64(99)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmpDir, tc.fileName)
+			content := tc.content
+			if err := os.WriteFile(p, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			key := "custom-artifacts/808/jobs/101/steps/s4c-mem_12345678/" + tc.fileName
+			res, err := c.UploadFileRaw(context.Background(), p, UploadMetadata{
+				Role:              RoleCustomArtifact,
+				ObjectKey:         key,
+				PlanRunID:         &planRunID,
+				JobID:             &jobID,
+				ExecutionEpoch:    &epoch,
+				LeaseFencingToken: &lease,
+			})
+			if err != nil {
+				t.Fatalf("UploadFileRaw: %v", err)
+			}
+			sum := sha256.Sum256(content)
+			wantSHA := hex.EncodeToString(sum[:])
+			if res.Raw.Bytes != int64(len(content)) || res.Raw.SHA256Hex != wantSHA || !res.Completion.Verified || res.Completion.ZstdVerified {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if got := m.putTypes[key]; got != tc.wantMIME {
+				t.Fatalf("PUT Content-Type = %q, want %q", got, tc.wantMIME)
+			}
+			if got := m.putData[key]; !bytes.Equal(got, content) {
+				t.Fatalf("S3 stored bytes mismatch: got %d want %d", len(got), len(content))
+			}
+			lastComplete := m.completeReqs[len(m.completeReqs)-1]
+			if lastComplete.ZstdVerified || lastComplete.ExpectedSHA256 != wantSHA ||
+				lastComplete.ExpectedSizeBytes != int64(len(content)) || lastComplete.Role != RoleCustomArtifact ||
+				lastComplete.PlanRunID == nil || *lastComplete.PlanRunID != planRunID ||
+				lastComplete.JobID == nil || *lastComplete.JobID != jobID {
+				t.Fatalf("unexpected CompleteUploadRequest: %+v", lastComplete)
+			}
+			if m.s3SawSecret {
+				t.Fatal("X-Agent-Secret leaked to S3 presigned PUT")
+			}
+		})
+	}
+
+	entries, err := os.ReadDir(cfgTemp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("UploadFileRaw must not create local temp copies in TempDir, found %d entries", len(entries))
+	}
+}
+
+func TestUploadFileRawRejectsNonRegularZeroAndTempNames(t *testing.T) {
+	m, srv := newRawUploadMock(t)
+	c, err := NewClient(Config{
+		ControlPlaneBaseURL: srv.URL,
+		AgentSecret:         "raw-test-secret",
+		HostID:              "host-raw-02",
+		MaxUploadBytes:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeFile := func(name string, size int) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("a"), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	goodTarget := writeFile("real.txt", 32)
+	symFile := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(goodTarget, symFile); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(dir, "dirlink")
+	if err := os.Symlink(subDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	upperTmp := writeFile("upper_case", 10) + ".TMP"
+	if err := os.WriteFile(upperTmp, []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		sent error
+	}{
+		{"symlink_file", symFile, ErrInvalidRawUpload},
+		{"symlink_dir", symDir, ErrInvalidRawUpload},
+		{"directory", subDir, ErrInvalidRawUpload},
+		{"char_device", "/dev/null", ErrInvalidRawUpload},
+		{"zero_byte", writeFile("empty.txt", 0), ErrInvalidRawUpload},
+		{"dot_file", writeFile(".custom_state.json", 10), ErrInvalidRawUpload},
+		{"dot_hprof", writeFile(".leak.hprof", 10), ErrInvalidRawUpload},
+		{"tmp_suffix", writeFile("leak.hprof.tmp", 10), ErrInvalidRawUpload},
+		{"part_suffix", writeFile("snap.part", 10), ErrInvalidRawUpload},
+		{"new_suffix", writeFile("curve.new", 10), ErrInvalidRawUpload},
+		{"upper_tmp_suffix", upperTmp, ErrInvalidRawUpload},
+		{"over_max_upload_bytes", writeFile("big.hprof", 1025), ErrObjectTooLarge},
+		{"missing_file", filepath.Join(dir, "missing.txt"), os.ErrNotExist},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pBefore, _, cBefore := m.counts()
+			_, err := c.UploadFileRaw(context.Background(), tc.path, UploadMetadata{
+				Role:      RoleCustomArtifact,
+				ObjectKey: "custom-artifacts/1/jobs/1/steps/k_12345678/out.txt",
+			})
+			if err == nil {
+				t.Fatalf("expected rejection for %s (%s)", tc.name, tc.path)
+			}
+			if tc.sent != nil && !errors.Is(err, tc.sent) {
+				t.Fatalf("err = %v, want errors.Is %v", err, tc.sent)
+			}
+			pAfter, _, cAfter := m.counts()
+			if pAfter != pBefore || cAfter != cBefore {
+				t.Fatalf("rejected upload reached control plane: presign %d->%d complete %d->%d", pBefore, pAfter, cBefore, cAfter)
+			}
+		})
+	}
+}
+
+func TestUploadFileRawByteMismatchGrantCapAndVerifiedGate(t *testing.T) {
+	ctx := context.Background()
+	planRunID := int64(9)
+	meta := UploadMetadata{
+		Role:      RoleCustomArtifact,
+		ObjectKey: "custom-artifacts/9/jobs/3/steps/s_12345678/data.txt",
+		PlanRunID: &planRunID,
+	}
+
+	t.Run("transport_reads_fewer_bytes_than_declared", func(t *testing.T) {
+		m, srv := newRawUploadMock(t)
+		dir := t.TempDir()
+		p := filepath.Join(dir, "data.txt")
+		if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 500), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := rawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			buf := make([]byte, 16)
+			_, _ = req.Body.Read(buf) // read only 16 bytes and pretend PUT succeeded
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"ETag": []string{"\"short\""}},
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				Request:    req,
+			}, nil
+		})
+		c, err := NewClient(Config{
+			ControlPlaneBaseURL: srv.URL,
+			AgentSecret:         "raw-test-secret",
+			StorageClient:       &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.UploadFileRaw(ctx, p, meta)
+		if !errors.Is(err, ErrUploadSizeMismatch) {
+			t.Fatalf("err = %v, want ErrUploadSizeMismatch", err)
+		}
+		if _, _, cCount := m.counts(); cCount != 0 {
+			t.Fatalf("CompleteUpload must NOT run on byte mismatch, ran %d times", cCount)
+		}
+	})
+
+	t.Run("file_truncated_while_putting", func(t *testing.T) {
+		m, srv := newRawUploadMock(t)
+		dir := t.TempDir()
+		p := filepath.Join(dir, "data.txt")
+		if err := os.WriteFile(p, bytes.Repeat([]byte("y"), 400), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := rawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := os.Truncate(p, 20); err != nil {
+				return nil, err
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				Request:    req,
+			}, nil
+		})
+		c, err := NewClient(Config{
+			ControlPlaneBaseURL: srv.URL,
+			AgentSecret:         "raw-test-secret",
+			StorageClient:       &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.UploadFileRaw(ctx, p, meta)
+		if !errors.Is(err, ErrUploadSizeMismatch) {
+			t.Fatalf("err = %v, want ErrUploadSizeMismatch on truncated file", err)
+		}
+		if _, _, cCount := m.counts(); cCount != 0 {
+			t.Fatalf("CompleteUpload must NOT run on truncated PUT, ran %d", cCount)
+		}
+	})
+
+	t.Run("file_grown_during_put_rejected_by_probe", func(t *testing.T) {
+		m, srv := newRawUploadMock(t)
+		dir := t.TempDir()
+		p := filepath.Join(dir, "data.txt")
+		if err := os.WriteFile(p, []byte("0123456789abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := rawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, req.Body)
+			af, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+			_, _ = af.Write([]byte("MORE"))
+			_ = af.Close()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				Request:    req,
+			}, nil
+		})
+		c, err := NewClient(Config{
+			ControlPlaneBaseURL: srv.URL,
+			AgentSecret:         "raw-test-secret",
+			StorageClient:       &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.UploadFileRaw(ctx, p, meta)
+		if !errors.Is(err, ErrUploadSizeMismatch) {
+			t.Fatalf("err = %v, want ErrUploadSizeMismatch on grown file", err)
+		}
+		if _, _, cCount := m.counts(); cCount != 0 {
+			t.Fatalf("CompleteUpload must NOT run on grown file, ran %d", cCount)
+		}
+	})
+
+	t.Run("grant_max_bytes_enforced", func(t *testing.T) {
+		m, srv := newRawUploadMock(t)
+		m.grantMaxBytes = 64
+		dir := t.TempDir()
+		p := filepath.Join(dir, "data.txt")
+		if err := os.WriteFile(p, bytes.Repeat([]byte("z"), 100), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewClient(Config{ControlPlaneBaseURL: srv.URL, AgentSecret: "raw-test-secret"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.UploadFileRaw(ctx, p, meta)
+		if !errors.Is(err, ErrObjectTooLarge) {
+			t.Fatalf("err = %v, want ErrObjectTooLarge", err)
+		}
+		if _, putC, cCount := m.counts(); putC != 0 || cCount != 0 {
+			t.Fatalf("oversize vs grant must not PUT or Complete: put=%d complete=%d", putC, cCount)
+		}
+	})
+
+	t.Run("complete_verified_false_returns_error_and_unverified", func(t *testing.T) {
+		m, srv := newRawUploadMock(t)
+		m.verified = false
+		dir := t.TempDir()
+		p := filepath.Join(dir, "data.txt")
+		content := []byte("heap-profile-payload")
+		if err := os.WriteFile(p, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewClient(Config{ControlPlaneBaseURL: srv.URL, AgentSecret: "raw-test-secret"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.UploadFileRaw(ctx, p, meta)
+		if !errors.Is(err, ErrUploadNotVerified) || res.Completion.Verified {
+			t.Fatalf("verified=false must yield ErrUploadNotVerified, got res=%+v err=%v", res.Completion, err)
+		}
+		m.mu.Lock()
+		m.verified = true
+		m.mu.Unlock()
+		res2, err := c.UploadFileRaw(ctx, p, meta)
+		if err != nil || !res2.Completion.Verified {
+			t.Fatalf("idempotent retry with same key failed: %+v err=%v", res2, err)
+		}
+	})
+}

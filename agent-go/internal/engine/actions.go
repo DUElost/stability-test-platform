@@ -565,6 +565,9 @@ func (e *DefaultStepExecutor) executeScript(ctx context.Context, sctx StepContex
 	if logDir := e.ensureJobLogDir(sctx.JobID, sctx.ExecutionEpoch); logDir != "" {
 		env["STP_LOG_DIR"] = logDir
 	}
+	if artDir, artErr := ResolveCustom4CDir(e.JobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, sctx.Step.GetStepId()); artErr == nil && artDir != "" {
+		env["STP_CUSTOM_ARTIFACT_DIR"] = artDir
+	}
 
 	// Enforce credential isolation: strip daemon NATS/control-plane/object-store
 	// secrets from BaseEnv so external script:* and 4C custom scripts cannot read them.
