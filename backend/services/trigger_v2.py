@@ -166,6 +166,10 @@ _V2_HOST_CAPABILITY_TOKENS = frozenset(
 )
 _FINGERPRINT_RE = re.compile(r"^stp-v2-trigger-v1:[0-9a-f]{64}$")
 _IDEMPOTENCY_WINDOW_HOURS = 24
+_CUSTOM_4C_STAGE = "WORKFLOW_STAGE_LOOP_4C_CUSTOM"
+_CUSTOM_4C_MAX_STEPS = 8
+_CUSTOM_4C_DEFAULT_INTERVAL_SECONDS = 60
+_CUSTOM_4C_DEFAULT_TIMEOUT_SECONDS = 120
 _DEFAULT_SYNC_DEVICE_TIME_VERSION = "1.0.1"
 _DEFAULT_SYNC_DEVICE_TIME_TIMEZONE = "Asia/Shanghai"
 _MONITOR_URL_TEMPLATE = "/execution/plan-runs/{plan_run_id}?section=monitoring"
@@ -1097,7 +1101,9 @@ def _steps_from_declarative(
         kind, name, version = _normalize_action_fields(
             raw_action,
             step_id=step_id,
-            allow_default_sync_version=allow_sync_default,
+            allow_default_sync_version=(
+                allow_sync_default and stage != _CUSTOM_4C_STAGE
+            ),
         )
         if (
             kind == "script"
@@ -1167,7 +1173,11 @@ async def _steps_from_plan(
         _check_forbidden_params(params, step_id=step_id)
         version = str(plan_step.script_version or "").strip()
         if not version:
-            if allow_sync_default and script_name == "sync_device_time":
+            if (
+                allow_sync_default
+                and script_name == "sync_device_time"
+                and stage != _CUSTOM_4C_STAGE
+            ):
                 version = _DEFAULT_SYNC_DEVICE_TIME_VERSION
             else:
                 raise TriggerV2Error(
@@ -1200,6 +1210,79 @@ async def _steps_from_plan(
         )
         entries.append((order, step))
     return entries, used_ids
+
+
+def _enforce_custom_4c_gates(
+    entries: list[tuple[tuple[int, int, int], dict[str, Any]]],
+) -> None:
+    """WORKFLOW_STAGE_LOOP_4C_CUSTOM 4C 红/绿门禁与规范默认值固化（#4767 §2.4）。"""
+    custom_steps = [
+        step
+        for _order, step in entries
+        if step.get("stage") == _CUSTOM_4C_STAGE
+    ]
+    if not custom_steps:
+        return
+    if len(custom_steps) > _CUSTOM_4C_MAX_STEPS:
+        raise TriggerV2Error(
+            422,
+            "CUSTOM_4C_STEP_LIMIT_EXCEEDED",
+            f"at most {_CUSTOM_4C_MAX_STEPS} custom 4C steps are allowed per trigger",
+            {"step_count": len(custom_steps), "max_steps": _CUSTOM_4C_MAX_STEPS},
+        )
+    for step in custom_steps:
+        step_id = str(step.get("step_id") or "")
+        if (
+            step.get("action_kind") == _ACTION_KIND_SCRIPT
+            and not str(step.get("action_version") or "").strip()
+        ):
+            raise TriggerV2Error(
+                422,
+                "SCRIPT_VERSION_REQUIRED",
+                f"custom 4C step {step_id} script action requires explicit action_version",
+                {"step_id": step_id, "action_name": step.get("action_name")},
+            )
+
+        raw_non_fatal = step.get("non_fatal")
+        if raw_non_fatal is None:
+            step["non_fatal"] = True
+        elif raw_non_fatal is not True:
+            raise TriggerV2Error(
+                422,
+                "CUSTOM_4C_MUST_BE_NON_FATAL",
+                f"custom 4C step {step_id} must be non_fatal=true",
+                {"step_id": step_id},
+            )
+
+        raw_interval = step.get("interval_seconds")
+        if raw_interval is None:
+            step["interval_seconds"] = _CUSTOM_4C_DEFAULT_INTERVAL_SECONDS
+        elif (
+            isinstance(raw_interval, bool)
+            or not isinstance(raw_interval, int)
+            or not (10 <= raw_interval <= 86400)
+        ):
+            raise TriggerV2Error(
+                422,
+                "INVALID_CUSTOM_4C_INTERVAL",
+                f"custom 4C step {step_id} interval_seconds must be within 10..86400",
+                {"step_id": step_id, "min": 10, "max": 86400},
+            )
+
+        raw_timeout = step.get("timeout_seconds")
+        if raw_timeout is None:
+            step["timeout_seconds"] = _CUSTOM_4C_DEFAULT_TIMEOUT_SECONDS
+        elif (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, int)
+            or not (5 <= raw_timeout <= 1800)
+        ):
+            raise TriggerV2Error(
+                422,
+                "INVALID_CUSTOM_4C_TIMEOUT",
+                f"custom 4C step {step_id} timeout_seconds must be within 5..1800",
+                {"step_id": step_id, "min": 5, "max": 1800},
+            )
 
 
 def _inject_stability_default_step(
@@ -1987,6 +2070,26 @@ def _build_confirmation_items(
             severity="info",
         )
     )
+    custom_4c_steps = [
+        step for step in steps if step.get("stage") == _CUSTOM_4C_STAGE
+    ]
+    if custom_4c_steps:
+        summary_parts = [
+            (
+                f"{step.get('step_id')}={step.get('action')}@{step.get('action_version')} "
+                f"interval={step.get('interval_seconds')}s "
+                f"timeout={step.get('timeout_seconds')}s non_fatal=true"
+            )
+            for step in custom_4c_steps
+        ]
+        items.append(
+            TriggerConfirmationItemOut(
+                code="custom_4c",
+                title="4C 自定义脚本循环",
+                detail=f"{len(custom_4c_steps)} 个 4C 步骤：" + "; ".join(summary_parts),
+                severity="info",
+            )
+        )
     if timeout_seconds > 0:
         items.append(
             TriggerConfirmationItemOut(
@@ -2416,6 +2519,7 @@ async def build_trigger_preview_async(
     await _enforce_network_pairing(
         db, entries, pool=network_pool, used_ids=used_ids
     )
+    _enforce_custom_4c_gates(entries)
 
     # 排序并先做脚本/套件校验（在 compile 前确定 script_meta 与套件门禁）
     ordered = sorted(entries, key=lambda item: item[0])

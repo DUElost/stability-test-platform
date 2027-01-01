@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -82,6 +83,67 @@ class CollectorHealthOut(BaseModel):
     last_poll_ok_at: Optional[str] = None
 
 
+class Custom4CEventOut(BaseModel):
+    ts_unix_ms: int = 0
+    step_id: str = ""
+    event: str = ""
+    detail: str = ""
+
+
+class Custom4CStepSummaryOut(BaseModel):
+    step_key: str = ""
+    action_name: str = ""
+    action_version: str = ""
+    ticks: int = 0
+    errors: int = 0
+    last_outcome: str = ""
+    last_message: str = ""
+    last_tick_unix_ms: int = 0
+    last_metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class Custom4CJobSummaryOut(BaseModel):
+    job_id: int
+    execution_epoch: int = 0
+    updated_at_unix_ms: int = 0
+    ticks: int = 0
+    errors: int = 0
+    upload_ok: int = 0
+    upload_errors: int = 0
+    steps: dict[str, Custom4CStepSummaryOut] = Field(default_factory=dict)
+    events: list[Custom4CEventOut] = Field(default_factory=list)
+
+
+class CustomArtifactItemOut(BaseModel):
+    object_key: str
+    filename: str
+    job_id: Optional[int] = None
+    step_key: Optional[str] = None
+    rel_path: str = ""
+    size_bytes: int = 0
+    last_modified: Optional[datetime] = None
+    etag: Optional[str] = None
+
+
+class CustomArtifactListOut(BaseModel):
+    v2_enabled: bool = True
+    plan_run_id: int
+    items: list[CustomArtifactItemOut] = Field(default_factory=list)
+    truncated: bool = False
+    next_cursor: Optional[str] = None
+    degraded: bool = False
+    degraded_code: Optional[str] = None
+
+
+class CustomArtifactDownloadUrlOut(BaseModel):
+    download_url: str
+    object_key: str
+    filename: str
+    size_bytes: int
+    expires_at: datetime
+    ttl_seconds: int
+
+
 class JobLiveStateOut(BaseModel):
     job_id: int
     host_id: str = ""
@@ -95,6 +157,7 @@ class JobLiveStateOut(BaseModel):
     effective_timing_start: Optional[str] = None
     collector_health: CollectorHealthOut = Field(default_factory=CollectorHealthOut)
     stream_state: dict[str, Any] = Field(default_factory=dict)
+    custom_4c: Optional[Custom4CJobSummaryOut] = None
 
 
 class PlanRunLiveStateOut(BaseModel):

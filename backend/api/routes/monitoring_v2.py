@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.response import ApiResponse, ok
 from backend.api.routes.auth import User, get_current_active_user_async
 from backend.api.schemas.monitoring_v2 import (
+    CustomArtifactDownloadUrlOut,
+    CustomArtifactListOut,
     FleetLiveTelemetryOut,
     PlanRunLiveStateOut,
     PlanRunLogMonitorOut,
@@ -33,6 +35,8 @@ from backend.services.monitoring_v2 import (
     build_system_health,
     fleet_degraded_payload,
     is_monitoring_v2_enabled,
+    issue_plan_run_custom_artifact_download_url,
+    list_plan_run_custom_artifacts,
 )
 
 router = APIRouter(prefix="/api/v2", tags=["monitoring-v2"])
@@ -141,3 +145,53 @@ async def get_v2_plan_run_log_monitor(
     except MonitoringV2Error as exc:
         _raise_http(exc)
     return ok(PlanRunLogMonitorOut.model_validate(result))
+
+
+@router.get(
+    "/plan-runs/{plan_run_id}/custom-artifacts",
+    response_model=ApiResponse[CustomArtifactListOut],
+)
+async def get_v2_plan_run_custom_artifacts(
+    plan_run_id: int,
+    job_id: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=200, ge=1, le=500),
+    cursor: Optional[str] = Query(default=None, max_length=512),
+    db: AsyncSession = Depends(get_async_db),
+    _user: User = Depends(get_current_active_user_async),
+) -> ApiResponse[CustomArtifactListOut]:
+    """登录态（含非 admin）只读列举 4C 自定义产物；S3 异常 200 降级脱敏，V2 关 200 v2_enabled=false。"""
+    try:
+        result = await list_plan_run_custom_artifacts(
+            db,
+            plan_run_id,
+            job_id=job_id,
+            limit=limit,
+            cursor=cursor,
+        )
+    except MonitoringV2Error as exc:
+        _raise_http(exc)
+    return ok(CustomArtifactListOut.model_validate(result))
+
+
+@router.get(
+    "/plan-runs/{plan_run_id}/custom-artifacts/download-url",
+    response_model=ApiResponse[CustomArtifactDownloadUrlOut],
+)
+async def get_v2_plan_run_custom_artifact_download_url(
+    plan_run_id: int,
+    object_key: str = Query(..., max_length=512),
+    ttl_seconds: int = Query(default=300, ge=60, le=900),
+    db: AsyncSession = Depends(get_async_db),
+    _user: User = Depends(get_current_active_user_async),
+) -> ApiResponse[CustomArtifactDownloadUrlOut]:
+    """登录态（含非 admin）签发 4C 产物短时效下载 URL（plan_run_id 围栏 + 服务端脱敏）。"""
+    try:
+        result = await issue_plan_run_custom_artifact_download_url(
+            db,
+            plan_run_id,
+            object_key=object_key,
+            ttl_seconds=ttl_seconds,
+        )
+    except MonitoringV2Error as exc:
+        _raise_http(exc)
+    return ok(CustomArtifactDownloadUrlOut.model_validate(result))

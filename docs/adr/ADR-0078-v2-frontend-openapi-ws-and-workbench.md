@@ -1,12 +1,13 @@
 # ADR-0078：V2 前端 OpenAPI 自动类型生成、原生 WS/SSE 增量推流与高频实时掌控面
 
-- 状态：**Accepted** v1.1（2026-12-09 Owner 定型保留现代 React 底座与 OpenAPI/原生 WS 架构，2026-12-10 初版定稿；2026-12-21 v1.1 修订：依 `#4541` / `#4523` / `#4576` Owner 裁定，保留 ADR-0073 六阶段编排模型，摒弃重型前端编排/执行 UI 构建并明确前端高频实时掌控面，将 V1 物理退役后移至生产切量后，确立现网 V1 零影响与 `15.201` 预演边界及 `FileServerPage` 窄只读插槽授权）
+- 状态：**Accepted** v1.2（2026-12-09 Owner 定型保留现代 React 底座与 OpenAPI/原生 WS 架构，2026-12-10 初版定稿；2026-12-21 v1.1 修订：依 `#4541` / `#4523` / `#4576` Owner 裁定，保留 ADR-0073 六阶段编排模型，摒弃重型前端编排/执行 UI 构建并明确前端高频实时掌控面，将 V1 物理退役后移至生产切量后，确立现网 V1 零影响与 `15.201` 预演边界及 `FileServerPage` 窄只读插槽授权；2027-01-01 v1.2 增补：依 Owner `8251615848` 裁定登记 D3.3 定向例外——非 admin 用户可经带 `plan_run_id` 围栏与脱敏降级的用户态 4C 产物 API 在 `V2RunMonitoringPanel` 只读查看与下载）
 - 优先级：P1
 - 目标里程碑：M8
 - 日期：2026-12-10
 - 版本记录：
   - v1.0（2026-12-10）：初版定稿，确立 FastAPI OpenAPI 3.1 自动生成前端 TypeScript 类型与客户端、FastAPI 原生 WebSocket/SSE 增量推送替代 `python-socketio` 与全量轮询，以及六阶段积木式工作台交互契约。
   - v1.1（2026-12-21）：依 Owner 2026-12-21 裁定（`#4541#issuecomment-7903519608`、`#4523#issuecomment-7903520320`、批次 `V2-S4` `#4576`）修订 D3、D1.4、D2.4 与 §5——保留 `ADR-0073` 六阶段编排模型于后端/协议/Agent/过程排障，明确摒弃高成本、低回报的重型六阶段前端编排与执行 UI 构建（原生六阶段写面触发交由 `V2-S5` 无前端 Agent API + Skill，4C 保留为 V2 独立一等切片），明确前端聚焦测试运行/分级强停/日志盲态、主机/设备/控制平面实时健康与测试结束零挂载双段交付三大高频实时掌控面；将 `python-socketio`、`socket.io-client`、`socketio.ASGIApp` 与存量手写 `types.ts` 物理退役从 `V2-S4` 后移至「整套 V2 完成并完成生产 V1→V2 切换后」的独立退役里程碑；明确现网 V1 零影响、`15.201`（原 `8.31`）预演边界及 `FileServerPage` 对 UI 治理契约 §5.2 的窄只读挂载授权。
+  - v1.2（2027-01-01）：依 Owner `8251615848` 裁定（批次 `#4767` v1.2 / 子单 `#4769`），在 D3 增补第 6–11 条作为 D3.3 定向例外：允许登录态非 admin 通过带 `plan_run_id` 围栏与脱敏降级的用户态 4C 产物只读 API 获取 4C 自定义产物，并在 `V2RunMonitoringPanel` 承载 4C 只读子面板（零新增前端路由/菜单、零改 `types.ts`、非 V2 Run 零请求）。
 - 决策者：Owner（2026-12-09 裁决拍板、2026-12-21 `#4541`/`#4523`/`#4576` v1.1 修订裁决）；起草：Antigravity（本地工作面）；v1.1 修订：Claude Code（批次 `V2-S4` U0）
 - 标签：前端架构, OpenAPI, WebSocket, 高频实时掌控面, V2宪章
 - 归属域：semantic-ownership frontend-feature-expansion
@@ -58,6 +59,13 @@
    - **测试结束零挂载双段交付**：前端必须在既有专项任务详情交付区与结果导出入口（`/issue-tracker?tab=handoff`）挂载独立 V2 子组件，展示根任务树 `执行态 × 日志收敛态 × 交付态` 三维投影与主机日志缺口，并按后端强门禁联动 A 段只读冻结预览（`PENDING_EXPORT`）与 B 段 `stp-exporter` 受控导出至 `15.4`（`EXPORTED`）。
 4. 实施者必须将上述 V2 能力以独立子组件挂载至既有入口壳，不得新增路由、页面、侧栏菜单或数据库业务表，也不得向既有大文件页面内联堆叠 V2 逻辑。
 5. 针对前端 UI 治理契约（`docs/design/2026-11-23-frontend-ui-governance-contract.md` §5.2）冻结清单中的 `FileServerPage`，实施者在 `V2-S4` 阶段仅可以在其「控制平面」页签顶部插槽挂载独立只读 V2 健康子组件，不得修改该页面既有的 V1 存储、NFS 与进程管理逻辑。
+6. **D3.3 定向例外（4C 自定义产物只读子面板，Owner `8251615848` 裁定）**：前端可以在既有 `V2RunMonitoringPanel`（专项任务详情 `?section=monitoring`）内挂载独立的 4C 只读子组件（如 `V2Custom4CPanel`），承载 4C 摘要、自定义产物列表与下载入口。
+7. 实施者在落地上述 4C 只读子组件时不得新增前端路由、页面或侧栏菜单。
+8. 控制面必须向登录态用户（含非 admin 角色）开放带 `plan_run_id` 键前缀围栏与脱敏降级保护的 `GET /api/v2/plan-runs/{plan_run_id}/custom-artifacts` 与 `GET /api/v2/plan-runs/{plan_run_id}/custom-artifacts/download-url`。
+   - 第 8 条为 D3.3 的定向例外，仅开放 4C 业务指标与产物元数据/下载给非 admin 登录用户；控制面在 `system/health` 等其他健康接口对非 admin 剔除敏感拓扑地址与原始内部错误的义务保持不变。
+9. 前端读取 4C 自定义产物列表与获取下载地址时，必须使用第 8 条的用户态端点，不得复用 `v2Api.artifacts.presignDownload`；前端触发浏览器下载时建议以 `<a href>` 直链方式触发（由服务端 `Content-Disposition` 约束附件文件名），避免跨域脚本读取预签名 URL 内容。
+10. 前端在专项任务执行引擎不是 `v2` 或 `mixed`、或后端返回 `v2_enabled=false` 时，不得发起 4C 产物列表请求；4C 子面板的接口类型必须直接引用 D1 的 OpenAPI 自动生成类型，实施者不得修改 `frontend/src/utils/api/types.ts`。
+11. 实施者必须将批次 `V2-S6` U1–U3 的产物标识为「底座就绪（用户诉求未交付）」，不得将仅含 U1–U3 的状态汇报为用户 4C 诉求闭环；闭环判定必须满足 `V2-S6` U1–U4 全部生效与 `15.201` 独立 L4 验收通过。
 
 ### D4 保留既有现代技术栈与浏览器验收红线
 

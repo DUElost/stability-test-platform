@@ -1908,3 +1908,308 @@ async def test_devices_enabled_reads_host_capabilities_from_isolated_nats(
     finally:
         await close_nats_bus()
         reset_nats_bus_for_tests()
+
+
+
+# ── 4C 自定义脚本触发门禁（#4767 v1.2 §2.4 / #4769 U2）────────────────────────────
+
+
+def _c4c_step(step_id: str = "c4c-freeze", **overrides) -> dict:
+    step = {
+        "step_id": step_id,
+        "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+        "action": "script:custom_freeze_recovery",
+        "action_version": "1.0.0",
+        "params": {},
+    }
+    step.update(overrides)
+    return step
+
+
+def _c4c_body(device_ids: list[int], steps: list[dict], specialty_key: str = "ops") -> dict:
+    return {
+        "mode": "declarative",
+        "specialty_key": specialty_key,
+        "device_ids": device_ids,
+        "steps": steps,
+    }
+
+
+async def _seed_c4c_scripts(factory) -> None:
+    await _seed_script(factory, name="custom_freeze_recovery", version="1.0.0")
+    await _seed_script(factory, name="custom_memleak_monitor", version="1.0.0")
+    await _seed_script(factory, name="custom_layer_leak_monitor", version="1.0.0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "step_override",
+    [
+        {"interval_seconds": -1},
+        {"interval_seconds": 7_776_001},
+        {"timeout_seconds": -5},
+        {"timeout_seconds": 7_776_001},
+        {"non_fatal": "definitely-not-a-bool"},
+        {"stage": "LOOP_4C_DOES_NOT_EXIST"},
+    ],
+)
+async def test_custom_4c_schema_level_422(monkeypatch, async_db_factory, step_override):
+    _set_v2_env(monkeypatch, enabled=True)
+    app = _build_app(async_db_factory)
+    body = _c4c_body([1], [_c4c_step(**step_override)])
+    async with _client(app) as client:
+        resp = await client.post("/api/v2/triggers/preview", json=body)
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_non_fatal_false_rejected_with_exact_code(monkeypatch, async_db_factory):
+    _set_v2_env(monkeypatch, enabled=True)
+    app = _build_app(async_db_factory)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([1], [_c4c_step(non_fatal=False)]),
+        )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "CUSTOM_4C_MUST_BE_NON_FATAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_interval", [0, 9, 86401])
+async def test_custom_4c_invalid_interval_rejected_with_exact_code(
+    monkeypatch, async_db_factory, bad_interval
+):
+    _set_v2_env(monkeypatch, enabled=True)
+    app = _build_app(async_db_factory)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([1], [_c4c_step(interval_seconds=bad_interval)]),
+        )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "INVALID_CUSTOM_4C_INTERVAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_timeout", [0, 4, 1801])
+async def test_custom_4c_invalid_timeout_rejected_with_exact_code(
+    monkeypatch, async_db_factory, bad_timeout
+):
+    _set_v2_env(monkeypatch, enabled=True)
+    app = _build_app(async_db_factory)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([1], [_c4c_step(timeout_seconds=bad_timeout)]),
+        )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "INVALID_CUSTOM_4C_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_step_limit_boundary_8_ok_9_rejected(monkeypatch, async_db_factory):
+    _set_v2_env(monkeypatch, enabled=True)
+    await _seed_c4c_scripts(async_db_factory)
+    _host_id, device_id = await _seed_host_device(async_db_factory)
+    app = _build_app(async_db_factory)
+
+    nine_steps = [_c4c_step(f"c4c-{i}", non_fatal=None) for i in range(9)]
+    async with _client(app) as client:
+        too_many = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], nine_steps),
+        )
+    assert too_many.status_code == 422, too_many.text
+    assert too_many.json()["detail"]["code"] == "CUSTOM_4C_STEP_LIMIT_EXCEEDED"
+
+    eight_steps = [_c4c_step(f"c4c-{i}") for i in range(8)]
+    async with _client(app) as client:
+        ok_eight = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], eight_steps),
+        )
+    assert ok_eight.status_code == 200, ok_eight.text
+    data = ok_eight.json()["data"]
+    c4c_out = [
+        s for s in data["v2_steps"] if s["stage"] == "WORKFLOW_STAGE_LOOP_4C_CUSTOM"
+    ]
+    assert len(c4c_out) == 8
+    assert all(s["non_fatal"] is True for s in c4c_out)
+    assert all(s["interval_seconds"] == 60 for s in c4c_out)
+    assert all(s["timeout_seconds"] == 120 for s in c4c_out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "step_kwargs,specialty",
+    [
+        ({"action_version": None}, "ops"),
+        ({"action": "script:custom_freeze_recovery", "action_version": None}, "ops"),
+        # sync_device_time 在其他阶段的默认版本回退对 4C 不得生效，必须显式声明版本
+        (
+            {
+                "action": "script:sync_device_time",
+                "action_version": None,
+            },
+            "monkey",
+        ),
+    ],
+)
+async def test_custom_4c_missing_explicit_version_rejected(
+    monkeypatch, async_db_factory, step_kwargs, specialty
+):
+    _set_v2_env(monkeypatch, enabled=True)
+    await _seed_c4c_scripts(async_db_factory)
+    app = _build_app(async_db_factory)
+    kwargs = {"action": "script:custom_freeze_recovery", "action_version": "1.0.0"}
+    kwargs.update(step_kwargs)
+    body = _c4c_body([1], [_c4c_step(**kwargs)], specialty_key=specialty)
+    async with _client(app) as client:
+        resp = await client.post("/api/v2/triggers/preview", json=body)
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "SCRIPT_VERSION_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_green_defaults_bounds_preview_item_and_fingerprint(
+    monkeypatch, async_db_factory
+):
+    _set_v2_env(monkeypatch, enabled=True)
+    await _seed_c4c_scripts(async_db_factory)
+    await _seed_core_scripts(async_db_factory)
+    _host_id, device_id = await _seed_host_device(async_db_factory)
+    app = _build_app(async_db_factory)
+
+    steps = [
+        _c4c_step("c4c-defaults"),
+        _c4c_step(
+            "c4c-bounds-min",
+            action="script:custom_memleak_monitor",
+            interval_seconds=10,
+            timeout_seconds=5,
+            non_fatal=True,
+        ),
+        _c4c_step(
+            "c4c-bounds-max",
+            action="script:custom_layer_leak_monitor",
+            interval_seconds=86400,
+            timeout_seconds=1800,
+        ),
+    ]
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], steps),
+        )
+    assert resp.status_code == 200, resp.text
+    _assert_no_sensitive_text(resp.text)
+    data = resp.json()["data"]
+    assert data["fatal_blockers"] == []
+    assert _FINGERPRINT_RE.fullmatch(data["confirmation_fingerprint"] or "")
+
+    by_id = {s["step_id"]: s for s in data["v2_steps"] if s["stage"] == "WORKFLOW_STAGE_LOOP_4C_CUSTOM"}
+    assert len(by_id) == 3
+    assert by_id["c4c-defaults"]["non_fatal"] is True
+    assert by_id["c4c-defaults"]["interval_seconds"] == 60
+    assert by_id["c4c-defaults"]["timeout_seconds"] == 120
+    assert by_id["c4c-bounds-min"]["interval_seconds"] == 10
+    assert by_id["c4c-bounds-min"]["timeout_seconds"] == 5
+    assert by_id["c4c-bounds-max"]["interval_seconds"] == 86400
+    assert by_id["c4c-bounds-max"]["timeout_seconds"] == 1800
+
+    snap_c4c = [
+        s for s in data["plan_snapshot"]["v2_steps"] if s["stage"] == "WORKFLOW_STAGE_LOOP_4C_CUSTOM"
+    ]
+    assert len(snap_c4c) == 3
+    assert all(s["non_fatal"] is True for s in snap_c4c)
+    assert compile_v2_steps(data["plan_snapshot"]) == data["plan_snapshot"]["v2_steps"]
+
+    custom_items = [item for item in data["confirmation_items"] if item["code"] == "custom_4c"]
+    assert len(custom_items) == 1
+    assert "c4c-defaults" in custom_items[0]["detail"]
+    assert custom_items[0]["severity"] == "info"
+
+    # 显式默认值与省略默认值产生完全相同的规范 v2_steps 与不可变确认指纹
+    explicit_steps = [
+        _c4c_step("c4c-defaults", non_fatal=True, interval_seconds=60, timeout_seconds=120),
+        _c4c_step(
+            "c4c-bounds-min",
+            action="script:custom_memleak_monitor",
+            interval_seconds=10,
+            timeout_seconds=5,
+            non_fatal=True,
+        ),
+        _c4c_step(
+            "c4c-bounds-max",
+            action="script:custom_layer_leak_monitor",
+            interval_seconds=86400,
+            timeout_seconds=1800,
+            non_fatal=True,
+        ),
+    ]
+    async with _client(app) as client:
+        resp_explicit = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], explicit_steps),
+        )
+    assert resp_explicit.status_code == 200, resp_explicit.text
+    assert (
+        resp_explicit.json()["data"]["confirmation_fingerprint"]
+        == data["confirmation_fingerprint"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_gates_do_not_leak_into_non_4c_stages(monkeypatch, async_db_factory):
+    _set_v2_env(monkeypatch, enabled=True)
+    await _seed_c4c_scripts(async_db_factory)
+    _host_id, device_id = await _seed_host_device(async_db_factory)
+    app = _build_app(async_db_factory)
+
+    steps = [
+        _c4c_step("c4c-ok"),
+        {
+            "step_id": "mon-4a-nonfatal-false",
+            "stage": "WORKFLOW_STAGE_LOOP_4A_MONITOR",
+            "action": "script:custom_freeze_recovery",
+            "action_version": "1.0.0",
+            "non_fatal": False,
+            "interval_seconds": 3,
+            "timeout_seconds": 2,
+        },
+    ]
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], steps),
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    by_id = {s["step_id"]: s for s in data["v2_steps"]}
+    assert by_id["mon-4a-nonfatal-false"]["non_fatal"] is False
+    assert by_id["mon-4a-nonfatal-false"]["interval_seconds"] == 3
+    assert by_id["mon-4a-nonfatal-false"]["timeout_seconds"] == 2
+    custom_items = [i for i in data["confirmation_items"] if i["code"] == "custom_4c"]
+    assert len(custom_items) == 1
+    assert "mon-4a-nonfatal-false" not in custom_items[0]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_no_confirmation_item_when_no_4c_steps(monkeypatch, async_db_factory):
+    _set_v2_env(monkeypatch, enabled=True)
+    _host_id, device_id = await _seed_host_device(async_db_factory)
+    app = _build_app(async_db_factory)
+    async with _client(app) as client:
+        resp = await client.post(
+            "/api/v2/triggers/preview",
+            json=_c4c_body([device_id], [{
+                "step_id": "noop-only",
+                "stage": "WORKFLOW_STAGE_TEST_LAUNCH",
+                "action": "builtin:noop",
+                "params": {},
+            }]),
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert all(item["code"] != "custom_4c" for item in data["confirmation_items"])

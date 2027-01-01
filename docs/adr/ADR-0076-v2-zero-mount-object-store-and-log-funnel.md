@@ -1,12 +1,13 @@
 # ADR-0076：V2 全网 Agent 零挂载、15.4 单节点对象存储与单轨实时日志漏斗
 
-- 状态：**Accepted** v1.1（2026-12-09 Owner 定型「15.4 存储机本机单节点 S3 对象存储 + 全网 Agent 零挂载 + 单轨实时日志漏斗」，2026-12-10 v1.1 修订：因 MinIO 社区版下架 `dl.min.io`（HTTP 410 Gone）与公开容器镜像，经 `8.31` 同口径 HDD 实测与 `kill -9` 混沌验证后，D1 首选服务端定为 Apache-2.0 单二进制 **SeaweedFS `4.57+`（`weed mini`）**，RustFS `1.0.7` 保留为备选，协议层严格标准 S3 SigV4，并记录 `8.31` 预演先行路径与运行调优/扩展边界）
+- 状态：**Accepted** v1.2（2026-12-09 Owner 定型「15.4 存储机本机单节点 S3 对象存储 + 全网 Agent 零挂载 + 单轨实时日志漏斗」，2026-12-10 v1.1 修订：因 MinIO 社区版下架 `dl.min.io`（HTTP 410 Gone）与公开容器镜像，经 `8.31` 同口径 HDD 实测与 `kill -9` 混沌验证后，D1 首选服务端定为 Apache-2.0 单二进制 **SeaweedFS `4.57+`（`weed mini`）**，RustFS `1.0.7` 保留为备选，协议层严格标准 S3 SigV4，并记录 `8.31` 预演先行路径与运行调优/扩展边界；2027-01-01 v1.2 增补：依 Owner 8251615848 裁定登记 4C 自定义产物原始字节直传豁免与用户态只读列举/预签名下载契约（D6））
 - 优先级：P0
 - 目标里程碑：M8
 - 日期：2026-12-10
 - 版本记录：
   - v1.0（2026-12-10）：初版定稿，确立全网 Agent 取消 NFS/CIFS 挂载、15.4 存储机本地物理盘部署单节点对象存储、端侧单 Reconciler 基线冻结与 `collector_health`、PG 原生去重 + 预签名 HTTP PUT 代表直传、15.4 同机本盘 B 段导出至 SMB 共享，以及物理淘汰 `CURRENT`/`extract_task`/Watcher 文件拉取。
   - v1.1（2026-12-10）：2026-12-10 实测确认 MinIO 社区版 `dl.min.io` 返回 `410 Gone` 且 Docker Hub / Quay 公开镜像已下架、仓库已归档只读；经 `8.31` 机械硬盘同口径跨机对照实测（SeaweedFS `4.57` `weed mini` vs RustFS `1.0.7`：8 路并发 PUT `110.3 MiB/s` vs `34.4 MiB/s` 快 3.2×，2 GiB 单流 PUT `102.7 MiB/s` vs `55.1 MiB/s` 快 1.86×，双方均通过 `kill -9` 写中强杀 3/3 锚点完整且零脏对象门槛），结合 SeaweedFS 上游 `Discussion #9259`（`weed mini` 单节点 S3 生产适用性与内置 maintenance worker）与 `PR #11384`（`-s3.readerCacheSizeMB` 默认保持 `0` 无界规避 4.47 读放大回归），将 D1 首选服务端修订为 **SeaweedFS `4.57+`（`weed mini`，CVE-2026-58372 已于 `4.34+` 修复）**，RustFS 保留为备选，并登记 Owner 2026-12-10 裁定的「先在独立空载宿主机 8.31 预演，验收后再切 15.4」实施路径；四桶语义、零挂载、本地原件保护与 B 段导出不变量保持不变。
+  - v1.2（2027-01-01）：依 Owner `8251615848` 裁定（批次 `#4767` v1.2 / 子单 `#4769`），新增 D6：登记 `stp-custom-artifacts` 4C 自定义产物原始文件直传豁免（`UploadFileRaw`，`zstd_verified=false`）、IPC 与产物目录隔离、以及登录态（含非 admin）用户态只读列举与预签名下载契约（`plan_run_id` 键前缀围栏、200/503 脱敏降级与 `attachment` 响应头）。ADR-0059 规则句约定继续适用于本版新增条款。
 - 决策者：Owner（2026-12-09 架构裁决、2026-12-10 8.31 预演与双候选实测拍板）；起草：Antigravity（本地工作面）
 - 标签：对象存储, S3, SeaweedFS, 零挂载, 日志漏斗, 去重, V2宪章
 - 归属域：semantic-ownership center-storage-model
@@ -77,6 +78,33 @@ Owner 于 2026-12-09 拍板在 **15.4 存储机本机部署单节点 MinIO** 并
 2. `DeviceLogWatcher` 文件拉取代码与双口径计数兼容分支；
 3. 控制面全局单 `flock` 调用外部合并 CLI 生成中间 `.xls` 的旧路径；
 4. 全部 Agent Host 上的中心存储 NFS / CIFS 挂载配置。
+
+### D6 4C 自定义产物原始直传豁免与用户态只读访问（v1.2 增补，Owner 8251615848 裁定）
+
+> 本节规则句遵循 ADR-0059 写作约定。
+
+1. Agent 对存储桶 `stp-custom-artifacts` 中键位于 `custom-artifacts/{plan_run_id}/jobs/{job_id}/steps/{step_key}/{rel_path}` 下的阶段 4C 自定义产物，可以不经 `zstd` 压缩而以原始文件字节流直传（`UploadFileRaw`）。
+2. Agent 经 `UploadFileRaw` 上传 4C 自定义产物时，提交上传确认（`CompleteUpload`）的 `zstd_verified` 必须为 `false`。
+3. 第 1 条豁免仅适用于 `stp-custom-artifacts` 桶内上述前缀下的阶段 4C 自定义产物；D1 第 1 条与 D3 第 4 条对其他对象与代表证据归档的 `zstd` 压缩要求保持不变。
+4. Agent 经 `UploadFileRaw` 上传时，必须仅上传普通文件（拒绝符号链接与目录，拒绝点文件及 `.tmp`/`.part`/`.new` 结尾文件）。
+5. Agent 经 `UploadFileRaw` 上传的文件大小必须在 `1B..max_upload_bytes` 范围内，并必须按 64 KiB 流式计算 `SHA-256`、校验实际读取字节数等于声明大小（`.hprof` 内容类型使用 `application/octet-stream`，文本使用 `text/plain; charset=utf-8`）。
+6. Agent 必须在 `CompleteUpload` 返回 `verified=true` 后，才把对应对象的 `(rel_path, size, mtime_ns)` 记入已核验上传状态。
+7. Agent 必须将 `$STP_LOG_DIR/custom_4c_events.jsonl` 仅作为同一 `(job_id, epoch)` 内的进程间通信文件使用，不得将其上传至对象存储。
+8. 4C 自愈脚本必须把自愈事件产物写入 `$STP_CUSTOM_ARTIFACT_DIR/freeze_recovery_events.jsonl` 并按 4C 产物上传；`STP_CUSTOM_ARTIFACT_DIR` 只能注入 `WORKFLOW_STAGE_LOOP_4C_CUSTOM` 步骤。
+9. 实施者必须将 `STP_CUSTOM_ARTIFACT_DIR` 保持在脚本包 `capabilities.json` 的保留环境键集合（`RESERVED_ENV_KEYS`）内，脚本包声明不得覆写该键。
+10. 控制面必须向登录用户（含非 admin 角色）提供 `GET /api/v2/plan-runs/{plan_run_id}/custom-artifacts` 与 `GET /api/v2/plan-runs/{plan_run_id}/custom-artifacts/download-url` 两个只读端点。
+11. 控制面在上述两个端点中必须仅使用异步数据库会话，并必须经 `asyncio.to_thread` 卸载同步对象存储 SDK 调用；不得引入同步数据库会话。
+12. 控制面在列举 4C 自定义产物时必须将 S3 前缀固定为 `custom-artifacts/{plan_run_id}/`（指定合法 `job_id` 时固定为 `custom-artifacts/{plan_run_id}/jobs/{job_id}/`）。
+13. 控制面在列举端点收到不属于该 `plan_run_id` 的 `job_id` 时必须返回 HTTP 404（错误码 `V2_JOB_NOT_FOUND`），收到越界分页参数时必须返回 HTTP 422。
+14. 控制面在签发 4C 自定义产物下载 URL 时必须强制校验 `plan_run_id` 键前缀围栏：非法键返回 `400 INVALID_OBJECT_KEY`，非 `custom-artifacts/` 前缀返回 `403 OBJECT_KEY_PREFIX_FORBIDDEN`，跨 `plan_run_id` 键返回 `403 OBJECT_KEY_RUN_SCOPE_MISMATCH`。
+15. 控制面在签发 4C 自定义产物下载 URL 时必须先调用 `stat_object` 确认对象存在（不存在返回 HTTP 404），并必须在 `response-content-disposition` 响应头参数中传入经防 CR/LF/引号注入清洗的 `attachment; filename="<safe>"`，文件名清洗不得改变下载对象内容字节。
+16. 控制面在 V2 或对象存储开关关闭时，必须让列举端点返回 HTTP 200 且 `v2_enabled=false`（零 S3 访问），并必须让 `download-url` 端点返回 HTTP 503 脱敏错误。
+17. 控制面在 S3 异常时，必须让列举端点返回 HTTP 200 且 `degraded=true`、`degraded_code="V2_OBJECT_STORE_UNAVAILABLE"`，并必须让 `download-url` 端点返回 HTTP 503 且错误码为 `V2_OBJECT_STORE_UNAVAILABLE`。
+18. 上述两个端点的降级响应与错误响应均不得包含底层异常字符串、对象存储 endpoint、桶名或内网 IP；列举响应的每个条目必须仅包含 `object_key`、`filename`、`job_id`、`step_key`、`rel_path`、`size_bytes`、`last_modified`、`etag`。
+19. 前端与用户态调用方获取 4C 产物列表或下载地址时，不得复用仅 `X-Agent-Secret` 鉴权且缺少 `plan_run_id` 围栏的 `/api/v2/artifacts/presign-download`。
+20. 监控聚合读取阶段 4C 状态时必须将 KV `job4c.<job_id>` 与 `v2_job_stream_state.metrics_json["custom_4c"]` 合并为强类型模型（仅 `last_metrics` 字段可以承载开放键值字典，其余字段必须为强类型标量或强类型列表/映射）。
+21. 监控聚合在作业运行中且 KV 与 PG 同为当前 `execution_epoch` 时必须取 `updated_at_unix_ms` 较新者；在作业终态、KV 跨 `execution_epoch`、KV 缺失或 KV 读取异常时必须回退同 `execution_epoch` 的 PG `custom_4c`，且不得因 KV 异常返回 HTTP 5xx。
+22. 控制面在 `verify_completed_upload` 成功核验 `CUSTOM_ARTIFACT` 角色对象且 WS V2 开关开启时，可以向房间 `plan_run:{plan_run_id}` 推送 `v2.custom_artifact.uploaded` 事件；载荷必须严格包含 `plan_run_id`、`job_id`、`object_key`、`size_bytes`、`uploaded_at_unix_ms`，推送失败只能记录告警日志，不得使上传确认失败。
 
 ---
 

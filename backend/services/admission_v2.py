@@ -276,6 +276,20 @@ def _normalize_v2_step_enabled(raw: Any, *, step_id: str) -> bool:
     raise V2CompileError("invalid_v2_step", {"step_id": step_id, "reason": "enabled_not_bool"})
 
 
+_CUSTOM_4C_STAGE_CANONICAL = "WORKFLOW_STAGE_LOOP_4C_CUSTOM"
+
+
+def _normalize_custom_4c_int(
+    raw: Any, *, minimum: int, maximum: int, default: int,
+) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return default
+    value = int(raw)
+    if value < minimum or value > maximum:
+        return default
+    return value
+
+
 def _normalize_v2_step_sort_order(raw: Any, *, step_id: str, default: int) -> int:
     if raw is None:
         return default
@@ -354,6 +368,20 @@ def compile_v2_steps(plan_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         ):
             if optional_key in raw_step:
                 canonical[optional_key] = deepcopy(raw_step[optional_key])
+        if stage_name == _CUSTOM_4C_STAGE_CANONICAL:
+            canonical["non_fatal"] = True
+            canonical["interval_seconds"] = _normalize_custom_4c_int(
+                canonical.get("interval_seconds"),
+                minimum=10,
+                maximum=86400,
+                default=60,
+            )
+            canonical["timeout_seconds"] = _normalize_custom_4c_int(
+                canonical.get("timeout_seconds"),
+                minimum=5,
+                maximum=1800,
+                default=120,
+            )
         indexed.append((int(sort_order), idx, canonical))
     indexed.sort(key=lambda item: (item[0], item[1]))
     return [step for _sort, _idx, step in indexed]
@@ -1216,6 +1244,27 @@ def _build_wire_step_specs(
             if "non_fatal" in step_def
             else (snap_step.get("non_fatal") if snap_step else False)
         )
+        is_custom_4c = int(stage_enum) == int(agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM)
+        if not is_custom_4c:
+            stage_token = str(
+                step_def.get("stage")
+                or (snap_step or {}).get("stage")
+                or (snap_step or {}).get("v2_stage")
+                or (snap_step or {}).get("workflow_stage")
+                or ""
+            ).strip().upper()
+            is_custom_4c = stage_token in (
+                "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+                "LOOP_4C_CUSTOM",
+            )
+        if is_custom_4c:
+            non_fatal = True
+            timeout_val = _normalize_custom_4c_int(
+                timeout_val, minimum=5, maximum=1800, default=120,
+            )
+            interval_val = _normalize_custom_4c_int(
+                interval_val, minimum=10, maximum=86400, default=60,
+            )
         req_pkgs: list[dict[str, str]] = []
         if action_kind == agent_v2_pb2.ACTION_KIND_SCRIPT and action_name and action_version:
             req_pkgs.append(
@@ -1295,6 +1344,14 @@ def _build_v2_wire_step_specs(
         timeout_val = max(0, int(step.get("timeout_seconds") or 0))
         interval_val = max(0, int(step.get("interval_seconds") or 0))
         non_fatal = bool(step.get("non_fatal", False))
+        if int(stage_enum) == int(agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM):
+            non_fatal = True
+            timeout_val = _normalize_custom_4c_int(
+                timeout_val, minimum=5, maximum=1800, default=120,
+            )
+            interval_val = _normalize_custom_4c_int(
+                interval_val, minimum=10, maximum=86400, default=60,
+            )
         req_pkgs: list[dict[str, str]] = []
         if (
             action_kind_int == int(agent_v2_pb2.ACTION_KIND_SCRIPT)

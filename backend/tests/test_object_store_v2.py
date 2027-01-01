@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 import hashlib
 import os
 import shlex
+from types import SimpleNamespace
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from minio.error import S3Error
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
+
+import backend.core.object_store as object_store_mod
 
 import httpx
 import pytest
@@ -252,3 +260,174 @@ def test_dev_compose_v2_object_store_pins_ports_matching_systemd():
 
     assert not any(str(tok).startswith("-s3.readerCacheSizeMB") for tok in cmd)
     assert svc["environment"]["GOMEMLIMIT"] == "1GiB"
+
+
+def _offline_object_store_client() -> ObjectStoreClient:
+    settings = ObjectStoreSettings(
+        stp_v2_object_store_enabled=True,
+        stp_v2_object_store_endpoint="internal-s3.invalid:9000",
+        stp_v2_object_store_public_endpoint="public-s3.invalid:9000",
+        stp_v2_object_store_access_key="test-access",
+        stp_v2_object_store_secret_key="test-secret",
+        stp_v2_object_store_secure=False,
+        stp_v2_object_store_region="us-east-1",
+    )
+    return ObjectStoreClient(settings)
+
+
+def test_presign_get_response_headers_optional_and_offline():
+    client = _offline_object_store_client()
+    key = "custom-artifacts/8/jobs/101/steps/s4c-freeze_4cc7f758/meminfo_heap.txt"
+    plain = client.presign_get(role=ObjectRole.CUSTOM_ARTIFACT, object_key=key, ttl_seconds=300)
+    plain_q = parse_qs(urlsplit(plain.url).query)
+    assert "response-content-disposition" not in plain_q
+    assert "X-Amz-Signature" in plain_q
+    assert plain.bucket == client.bucket_for_role(ObjectRole.CUSTOM_ARTIFACT)
+
+    disp = "attachment; filename=\"meminfo_heap.txt\""
+    custom = client.presign_get(
+        role=ObjectRole.CUSTOM_ARTIFACT,
+        object_key=key,
+        ttl_seconds=300,
+        response_headers={"response-content-disposition": disp},
+    )
+    custom_q = parse_qs(urlsplit(custom.url).query)
+    assert custom_q["response-content-disposition"] == [disp]
+    assert "X-Amz-Signature" in custom_q
+    assert urlsplit(custom.url).netloc == "public-s3.invalid:9000"
+
+
+def _fake_s3_object(name: str, size: int = 1024, last_mod=None):
+    return SimpleNamespace(
+        object_name=name,
+        size=size,
+        etag=f'"{hashlib.sha256(name.encode()).hexdigest()[:32]}"',
+        content_type="text/plain",
+        last_modified=last_mod,
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_objects_bounded_truncated_cursor_and_to_thread(monkeypatch):
+    client = _offline_object_store_client()
+    mod_time = datetime(2027, 1, 1, 8, 0, tzinfo=timezone.utc)
+    prefix = "custom-artifacts/8/jobs/101/steps/s4c-freeze_4cc7f758/"
+    all_keys = [f"{prefix}part-{i}.txt" for i in range(6)]
+    call_log = []
+
+    def fake_list(bucket, prefix="", recursive=False, start_after=None, **_kw):
+        assert bucket == client.bucket_for_role(ObjectRole.CUSTOM_ARTIFACT)
+        assert recursive is True
+        emitted = 0
+
+        def _gen():
+            nonlocal emitted
+            # 目录占位对象必须被跳过，不占 limit 配额
+            yield _fake_s3_object(f"{prefix}/", 0, mod_time)
+            for k in all_keys:
+                if start_after is not None and k <= start_after:
+                    continue
+                emitted += 1
+                yield _fake_s3_object(k, 100 + emitted, mod_time)
+
+        gen = _gen()
+        call_log.append({"start_after": start_after, "counter": lambda: emitted})
+        return gen
+
+    client._admin_client = SimpleNamespace(list_objects=fake_list)
+    orig_to_thread = asyncio.to_thread
+    offload_names = []
+
+    async def _spy_to_thread(fn, *args, **kwargs):
+        offload_names.append(getattr(fn, "__name__", str(fn)))
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(object_store_mod.asyncio, "to_thread", _spy_to_thread)
+
+    page1 = await client.list_objects(
+        role=ObjectRole.CUSTOM_ARTIFACT,
+        prefix="custom-artifacts/8/",
+        limit=2,
+    )
+    assert "_list_objects_sync" in offload_names
+    assert [m.object_key for m in page1.items] == all_keys[:2]
+    assert page1.truncated is True
+    assert page1.next_cursor == all_keys[1]
+    # 目录占位被跳过，仅产出 3 个文件条目（limit+1）
+    assert call_log[0]["counter"]() == 3
+    assert page1.items[0].etag and '"' not in page1.items[0].etag
+    assert page1.items[0].size_bytes == 101
+    assert page1.items[0].last_modified == mod_time
+
+    page2 = await client.list_objects(
+        role=ObjectRole.CUSTOM_ARTIFACT,
+        prefix="custom-artifacts/8/",
+        limit=4,
+        start_after=page1.next_cursor,
+    )
+    assert [m.object_key for m in page2.items] == all_keys[2:]
+    assert page2.truncated is False
+    assert page2.next_cursor is None
+    assert call_log[1]["start_after"] == page1.next_cursor
+    assert call_log[1]["counter"]() == 4
+
+    # 恰好等于 limit 时不得误报 truncated
+    page_exact = await client.list_objects(
+        role=ObjectRole.CUSTOM_ARTIFACT,
+        prefix=prefix,
+        limit=6,
+    )
+    assert len(page_exact.items) == 6
+    assert page_exact.truncated is False
+    assert page_exact.next_cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["s3_lazy", "urllib3_lazy", "oserror_immediate"])
+async def test_list_objects_wraps_storage_failures_without_leaking_endpoint(kind):
+    client = _offline_object_store_client()
+    boom_msg = "connect http://10.99.99.99:9000 failed bucket=stp-custom-artifacts secret-message-payload"
+
+    def fake_list(bucket, prefix="", recursive=False, start_after=None):
+        def _gen():
+            if kind == "s3_lazy":
+                yield _fake_s3_object("custom-artifacts/8/a.txt")
+                raise S3Error(None, "AccessDenied", boom_msg, "/bucket", "req", "host", "stp-custom-artifacts")
+            if kind == "urllib3_lazy":
+                yield _fake_s3_object("custom-artifacts/8/a.txt")
+                raise Urllib3HTTPError(boom_msg)
+            raise OSError(boom_msg)
+            yield  # pragma: no cover
+        return _gen()
+
+    client._admin_client = SimpleNamespace(list_objects=fake_list)
+    with pytest.raises(ObjectStoreError) as exc_info:
+        await client.list_objects(
+            role=ObjectRole.CUSTOM_ARTIFACT,
+            prefix="custom-artifacts/8/",
+            limit=10,
+        )
+    text = str(exc_info.value)
+    assert "10.99.99.99" not in text
+    assert "9000" not in text
+    assert "secret-message-payload" not in text
+    assert "stp-custom-artifacts" not in text
+    assert "stp-custom-artifacts" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_prefix",
+    ["", "/custom-artifacts/8/", "custom-artifacts/../secret/", r"custom-artifacts\8"],
+)
+async def test_list_objects_rejects_unsafe_prefix(bad_prefix):
+    client = _offline_object_store_client()
+    called = []
+    client._admin_client = SimpleNamespace(list_objects=lambda *a, **k: called.append(1))
+    with pytest.raises(InvalidObjectKeyError):
+        await client.list_objects(
+            role=ObjectRole.CUSTOM_ARTIFACT,
+            prefix=bad_prefix,
+            limit=10,
+        )
+    assert called == []
