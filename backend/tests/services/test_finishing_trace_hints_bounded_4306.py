@@ -563,3 +563,206 @@ def test_4306_pg_historical_teardown_vs_real_teardown_list_pagination_and_minima
     assert detail_patrol.finishing_kind is None
     assert detail_teardown.ui_status == "finishing"
     assert detail_teardown.finishing_kind == FINISHING_KIND_TEARDOWN_DISARM
+
+
+_EXPECTED_EMPTY_AGG = {
+    "ui_status": None,
+    "finishing_kind_counts": None,
+    "finishing_deadline_at": None,
+    "finishing_job_count": 0,
+    "other_active_count": 0,
+}
+
+
+def _capture_sql(engine):
+    from sqlalchemy import event
+
+    statements: list[str] = []
+    params: list = []
+
+    def _on_exec(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+        params.append(parameters)
+
+    class _Ctx:
+        def __enter__(self):
+            event.listen(engine, "before_cursor_execute", _on_exec)
+            return statements, params
+
+        def __exit__(self, *exc):
+            event.remove(engine, "before_cursor_execute", _on_exec)
+            return False
+
+    return _Ctx()
+
+
+def _flatten_params(value) -> list:
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_flatten_params(item))
+        return out
+    if isinstance(value, dict):
+        out = []
+        for item in value.values():
+            out.extend(_flatten_params(item))
+        return out
+    return [value]
+
+
+def test_4745_aggregate_all_terminal_jobs_zero_db_queries(engine, db_session):
+    """全终态 Job 列表（或空列表）传入 aggregate_plan_run_finishing 时 0 次 DB 查询。"""
+    from sqlalchemy import select
+
+    base_now = datetime.now(timezone.utc)
+    suffix = uuid4().hex[:6]
+    host, plan, run, _boot, _inst = _seed_host_plan_run(db_session, base_now, suffix)
+    run.status = PlanRunStatus.SUCCESS.value
+
+    jobs = []
+    traces = []
+    for idx, st in enumerate(
+        (JobStatus.COMPLETED.value, JobStatus.FAILED.value, JobStatus.ABORTED.value)
+    ):
+        dev = Device(
+            serial=f"SER4745-T-{suffix}-{idx}",
+            model="m4745",
+            status=DeviceStatus.OFFLINE.value,
+            host_id=host.id,
+        )
+        db_session.add(dev)
+        db_session.flush()
+        job = JobInstance(
+            plan_run_id=run.id,
+            plan_id=plan.id,
+            device_id=dev.id,
+            host_id=host.id,
+            status=st,
+            execution_state="EXECUTING_STEP",
+            pipeline_def=_powercycle_pipeline(),
+        )
+        db_session.add(job)
+        db_session.flush()
+        jobs.append(job)
+        traces.append(StepTrace(
+            job_id=job.id,
+            step_id="pc_disarm",
+            stage="teardown",
+            status="COMPLETED",
+            event_type="STARTED",
+            trace_event_id=f"4745-td-{suffix}-{idx}",
+            original_ts=base_now - timedelta(seconds=10),
+        ))
+    db_session.add_all(traces)
+    db_session.commit()
+    db_session.expunge_all()
+
+    fresh_jobs = list(
+        db_session.execute(
+            select(JobInstance).where(JobInstance.id.in_([j.id for j in jobs]))
+        ).scalars().all()
+    )
+    assert all("_finishing_trace_hints_ready" not in j.__dict__ for j in fresh_jobs)
+
+    run_context = {
+        "abort_requested": {
+            "at": base_now.isoformat(),
+            "requested_job_ids": [j.id for j in fresh_jobs],
+        }
+    }
+    with _capture_sql(engine) as (statements, _params):
+        agg = aggregate_plan_run_finishing(
+            fresh_jobs, now=base_now, db=db_session, run_context=run_context,
+        )
+        agg_empty = aggregate_plan_run_finishing(
+            [], now=base_now, db=db_session, run_context=run_context,
+        )
+
+    assert statements == [], f"全终态聚合不应产生任何 SQL，实际执行: {statements}"
+    assert agg == _EXPECTED_EMPTY_AGG
+    assert agg_empty == _EXPECTED_EMPTY_AGG
+    assert set(agg.keys()) == set(_EXPECTED_EMPTY_AGG.keys())
+    assert all("_finishing_trace_hints_ready" not in j.__dict__ for j in fresh_jobs)
+
+
+def test_4745_aggregate_mixed_jobs_queries_only_active_hosts_and_jobs(engine, db_session):
+    """混合 Job 列表只按 active_jobs 查 Host 与 StepTrace，终态 Job 的 host/trace 不被查询。"""
+    from sqlalchemy import select
+
+    base_now = datetime.now(timezone.utc)
+    suffix = uuid4().hex[:6]
+    host_t, plan, run, _boot, _inst = _seed_host_plan_run(db_session, base_now, suffix)
+    host_a = Host(
+        id=f"h4745-act-{suffix}",
+        hostname=f"h4745-act-{suffix}",
+        name=f"H4745-ACT-{suffix}",
+        ip="10.74.0.2",
+        ip_address="10.74.0.2",
+        status=HostStatus.ONLINE.value,
+        last_heartbeat=base_now,
+    )
+    dev_t = Device(
+        serial=f"SER4745-CT-{suffix}", model="m4745", status=DeviceStatus.ONLINE.value, host_id=host_t.id,
+    )
+    dev_a = Device(
+        serial=f"SER4745-CA-{suffix}", model="m4745", status=DeviceStatus.BUSY.value, host_id=host_a.id,
+    )
+    db_session.add_all([host_a, dev_t, dev_a])
+    db_session.flush()
+    term_job = JobInstance(
+        plan_run_id=run.id,
+        plan_id=plan.id,
+        device_id=dev_t.id,
+        host_id=host_t.id,
+        status=JobStatus.COMPLETED.value,
+        pipeline_def=_powercycle_pipeline(),
+    )
+    active_job = JobInstance(
+        plan_run_id=run.id,
+        plan_id=plan.id,
+        device_id=dev_a.id,
+        host_id=host_a.id,
+        status=JobStatus.RUNNING.value,
+        execution_state="PATROL_SLEEP",
+        pipeline_def=_powercycle_pipeline(),
+    )
+    db_session.add_all([term_job, active_job])
+    db_session.flush()
+    db_session.add_all([
+        StepTrace(
+            job_id=term_job.id, step_id="pc_disarm", stage="teardown", status="COMPLETED",
+            event_type="STARTED", trace_event_id=f"4745-mt-t-{suffix}",
+            original_ts=base_now - timedelta(seconds=5),
+        ),
+        StepTrace(
+            job_id=active_job.id, step_id="pc_setup", stage="init", status="RUNNING",
+            event_type="STARTED", trace_event_id=f"4745-mt-a-{suffix}",
+            original_ts=base_now - timedelta(seconds=30),
+        ),
+    ])
+    db_session.commit()
+    db_session.expunge_all()
+
+    fresh_jobs = list(
+        db_session.execute(
+            select(JobInstance).where(JobInstance.id.in_([term_job.id, active_job.id]))
+        ).scalars().all()
+    )
+    with _capture_sql(engine) as (statements, params):
+        agg = aggregate_plan_run_finishing(
+            fresh_jobs, now=base_now, db=db_session, run_context=run.run_context,
+        )
+
+    host_sqls = [
+        i for i, s in enumerate(statements)
+        if " from host" in " ".join(s.lower().split())
+    ]
+    trace_sqls = [s for s in statements if "step_trace" in s.lower()]
+    assert len(host_sqls) == 1, statements
+    assert len(trace_sqls) == 1, statements
+    flat_host_params = _flatten_params(params[host_sqls[0]])
+    assert host_a.id in flat_host_params
+    assert host_t.id not in flat_host_params
+    assert agg["other_active_count"] == 1
+    assert agg["finishing_job_count"] == 0
+    assert agg["ui_status"] == "running"
