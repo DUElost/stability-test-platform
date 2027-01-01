@@ -50,6 +50,17 @@ export type V2FleetLiveTelemetryQuery = NonNullable<
 >;
 export type V2PlanRunLiveStateOut = V2SchemaComponents['PlanRunLiveStateOut'];
 export type V2PlanRunLogMonitorOut = V2SchemaComponents['PlanRunLogMonitorOut'];
+export type V2Custom4CEventOut = V2SchemaComponents['Custom4CEventOut'];
+export type V2Custom4CStepSummaryOut = V2SchemaComponents['Custom4CStepSummaryOut'];
+export type V2Custom4CJobSummaryOut = V2SchemaComponents['Custom4CJobSummaryOut'];
+export type V2CustomArtifactItemOut = V2SchemaComponents['CustomArtifactItemOut'];
+export type V2CustomArtifactListOut = V2SchemaComponents['CustomArtifactListOut'];
+export type V2CustomArtifactDownloadUrlOut =
+  V2SchemaComponents['CustomArtifactDownloadUrlOut'];
+export type V2PlanRunCustomArtifactsQuery =
+  paths['/api/v2/plan-runs/{plan_run_id}/custom-artifacts']['get']['parameters']['query'];
+export type V2PlanRunCustomArtifactDownloadUrlQuery =
+  paths['/api/v2/plan-runs/{plan_run_id}/custom-artifacts/download-url']['get']['parameters']['query'];
 
 // U2 分级 force 中止
 export type V2AbortRequest = V2SchemaComponents['V2AbortRequest'];
@@ -290,6 +301,32 @@ export const v2Api = {
         ...config,
         method: 'GET',
         url: `/api/v2/plan-runs/${planRunId}/log-monitor`,
+      }),
+
+    /** 4C 自定义产物用户态只读列举（登录态含非 admin，plan_run_id 围栏 + 脱敏降级）。 */
+    planRunCustomArtifacts: (
+      planRunId: number,
+      query?: V2PlanRunCustomArtifactsQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2CustomArtifactListOut> =>
+      v2Request<V2CustomArtifactListOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/plan-runs/${planRunId}/custom-artifacts`,
+        params: query,
+      }),
+
+    /** 4C 自定义产物用户态下载 URL 签发（登录态含非 admin，禁止复用 agent-secret 端点）。 */
+    planRunCustomArtifactDownloadUrl: (
+      planRunId: number,
+      query: V2PlanRunCustomArtifactDownloadUrlQuery,
+      config?: AxiosRequestConfig,
+    ): Promise<V2CustomArtifactDownloadUrlOut> =>
+      v2Request<V2CustomArtifactDownloadUrlOut>({
+        ...config,
+        method: 'GET',
+        url: `/api/v2/plan-runs/${planRunId}/custom-artifacts/download-url`,
+        params: query,
       }),
   },
 
