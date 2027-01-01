@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,19 @@ const (
 	// terminalOutboxInitialBackoff is the initial delay between terminal outbox
 	// enqueue retries; it doubles after each failed retry.
 	terminalOutboxInitialBackoff = 100 * time.Millisecond
+
+	// DefaultResumeMaxAttempts bounds the per-job JobResumeRequest attempts in
+	// one resume cycle.
+	DefaultResumeMaxAttempts = 3
+	// DefaultResumeAttemptTimeout bounds each JobResumeRequest publish+wait.
+	DefaultResumeAttemptTimeout = 10 * time.Second
+	// DefaultResumeInitialBackoff is the initial delay between resume attempts;
+	// it doubles after each transient failure/timeout.
+	DefaultResumeInitialBackoff = 2 * time.Second
+
+	// resumeRejectedDisarmTimeoutSeconds is the bounded Stage 5A disarm ceiling
+	// used when a fencing-matched JobResumeResponse rejects a resume.
+	resumeRejectedDisarmTimeoutSeconds = 30
 )
 
 var (
@@ -61,6 +75,10 @@ var (
 	// completion report could not be written to the durable outbox after
 	// bounded retries and was surfaced through OnError.
 	ErrTerminalReportNotPersisted = errors.New("engine: terminal completion report not persisted to durable outbox")
+
+	// ErrResumeInFlight indicates a resume handshake for the same active job is
+	// already running; callers must not stack additional JobResumeRequests.
+	ErrResumeInFlight = errors.New("engine: resume handshake already in flight")
 )
 
 // EventSink is the narrow JetStream/KV publish surface needed by Manager
@@ -151,6 +169,7 @@ type Manager struct {
 	activeJobs      map[int64]*activeJobHandle
 	bySerial        map[string]int64
 	highWaterEpochs map[int64]uint64
+	resumeInFlight  map[int64]bool
 	wg              sync.WaitGroup
 
 	progressMu     sync.RWMutex
@@ -257,6 +276,7 @@ func NewManager(
 		activeJobs:       make(map[int64]*activeJobHandle),
 		bySerial:         make(map[string]int64),
 		highWaterEpochs:  make(map[int64]uint64),
+		resumeInFlight:   make(map[int64]bool),
 		latestProgress:   make(map[int64]*agentv2.StageProgressEvent),
 		custom4Lanes:     newCustom4CLanePool(cfg.Custom4CKLaneLimit),
 		custom4CUploader: cfg.CustomArtifactUploader,
@@ -285,6 +305,45 @@ func (m *Manager) ActiveJobCount() uint32 {
 		return math.MaxUint32
 	}
 	return uint32(n)
+}
+
+// ActiveJobIDs returns the IDs of all jobs currently executing on this host in
+// ascending order.
+func (m *Manager) ActiveJobIDs() []int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]int64, 0, len(m.activeJobs))
+	for id := range m.activeJobs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// RefreshJobProgressKV immediately rewrites the latest job_progress KV snapshot
+// for an active job with the handle's current execution_epoch and a fresh
+// timestamp. Used after NATS reconnect or a granted JobResumeResponse epoch
+// advance so V2LeaseRenewer observes the new epoch without waiting for the next
+// keepalive tick. Only PutJobProgress is called (never STP_EVENTS).
+func (m *Manager) RefreshJobProgressKV(ctx context.Context, jobID int64) {
+	m.mu.Lock()
+	handle, ok := m.activeJobs[jobID]
+	m.mu.Unlock()
+	if !ok || handle == nil {
+		return
+	}
+	m.putLatestProgressKV(ctx, jobID, handle.deviceSerial, handle.leaseFencingToken, handle)
+}
+
+// RefreshAllProgressKV immediately refreshes job_progress KV for every active
+// job on this host. Canceled contexts abort the pass promptly.
+func (m *Manager) RefreshAllProgressKV(ctx context.Context) {
+	for _, id := range m.ActiveJobIDs() {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		m.RefreshJobProgressKV(ctx, id)
+	}
 }
 
 // Shutdown signals active jobs to stop Stages 2..4 and skip Stage 5B while
@@ -486,24 +545,41 @@ func (m *Manager) RequestResume(ctx context.Context, jobID int64, requestID stri
 		return nil, fmt.Errorf("engine: publish JobResumeRequest: %w", err)
 	}
 
-	select {
-	case out := <-ch:
-		return &agentv2.JobResumeResponse{
-			RequestId:             requestID,
-			JobId:                 jobID,
-			Granted:               out.granted,
-			GrantedExecutionEpoch: out.grantedEpoch,
-			LeaseFencingToken:     handle.leaseFencingToken,
-			RejectReason:          out.rejectReason,
-			RespondedAtUnixMs:     m.cfg.Clock().UnixMilli(),
-		}, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case out := <-ch:
+			return &agentv2.JobResumeResponse{
+				RequestId:             requestID,
+				JobId:                 jobID,
+				Granted:               out.granted,
+				GrantedExecutionEpoch: out.grantedEpoch,
+				LeaseFencingToken:     handle.leaseFencingToken,
+				RejectReason:          out.rejectReason,
+				RespondedAtUnixMs:     m.cfg.Clock().UnixMilli(),
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			m.mu.Lock()
+			_, stillActive := m.activeJobs[jobID]
+			m.mu.Unlock()
+			if !stillActive {
+				return nil, ErrJobNotActive
+			}
+		}
 	}
 }
 
 // HandleResumeResponse delivers a control-plane JobResumeResponse to a pending
 // RequestResume waiter and advances the job's execution_epoch when granted.
+//
+// A fencing-matched granted=false response is the control plane's deterministic
+// verdict that the job is terminal or has lost its lease, so it applies a
+// bounded Stage 5A disarm (force=true, skip 5B) to prevent device-side orphan
+// processes (#4746). Zero or mismatched lease tokens are rejected as
+// ErrStaleFencing BEFORE any epoch advance or abort.
 func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 	if resp == nil || resp.GetJobId() <= 0 || strings.TrimSpace(resp.GetRequestId()) == "" {
 		return errors.New("engine: invalid JobResumeResponse")
@@ -522,6 +598,7 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 		m.mu.Lock()
 		m.recordHighWaterLocked(resp.GetJobId(), resp.GetGrantedExecutionEpoch())
 		m.mu.Unlock()
+		m.triggerAsyncProgressRefresh(resp.GetJobId())
 	}
 	handle.resumeMu.Lock()
 	ch, waiting := handle.resumeWait[resp.GetRequestId()]
@@ -536,7 +613,197 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 		default:
 		}
 	}
+	if !resp.GetGranted() {
+		applyResumeRejectedAbort(handle, resp.GetRejectReason())
+	}
 	return nil
+}
+
+// applyResumeRejectedAbort applies the bounded Stage 5A disarm escalation used
+// when the control plane deterministically rejects a resume handshake. It skips
+// Stage 5B (force=true) while keeping Stage 5A bounded (<=30s).
+func applyResumeRejectedAbort(handle *activeJobHandle, rejectReason string) {
+	if handle == nil {
+		return
+	}
+	handle.applyAbort(abortSignal{
+		force:                true,
+		skipDisarm:           false,
+		disarmTimeoutSeconds: resumeRejectedDisarmTimeoutSeconds,
+		operator:             "system:resume_rejected",
+		reason:               "resume_rejected:" + strings.TrimSpace(rejectReason),
+	})
+}
+
+// triggerAsyncProgressRefresh schedules one non-blocking job_progress KV
+// refresh bound to mainRootCtx so Shutdown cancels it promptly.
+func (m *Manager) triggerAsyncProgressRefresh(jobID int64) {
+	if jobID <= 0 || m.mainRootCtx == nil || m.mainRootCtx.Err() != nil || m.shuttingDown.Load() {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.RefreshJobProgressKV(m.mainRootCtx, jobID)
+	}()
+}
+
+// ResumeActiveJob performs a bounded, single-flight JobResumeRequest/Response
+// handshake for an active job (07-execution-protocol §1).
+//
+//   - Concurrent calls for the same job return ErrResumeInFlight immediately;
+//     only one handshake may be in flight per job.
+//   - Each attempt uses a fresh request_id and is bounded by attemptTimeout;
+//     transient publish failures or timeouts NEVER disarm a healthy running
+//     job (the control plane may merely be restarting).
+//   - A fencing-matched granted=true advances the epoch (HandleResumeResponse)
+//     and returns the response.
+//   - A fencing-matched granted=false triggers a bounded Stage 5A disarm
+//     (force=true, skip 5B) to prevent device-side orphan processes (#4746).
+func (m *Manager) ResumeActiveJob(
+	ctx context.Context,
+	jobID int64,
+	maxAttempts int,
+	attemptTimeout time.Duration,
+	initialBackoff time.Duration,
+) (*agentv2.JobResumeResponse, error) {
+	if jobID <= 0 {
+		return nil, fmt.Errorf("%w: invalid job_id %d", ErrJobNotActive, jobID)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultResumeMaxAttempts
+	}
+	if attemptTimeout <= 0 {
+		attemptTimeout = DefaultResumeAttemptTimeout
+	}
+	if initialBackoff <= 0 {
+		initialBackoff = DefaultResumeInitialBackoff
+	}
+
+	m.mu.Lock()
+	handle, ok := m.activeJobs[jobID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, ErrJobNotActive
+	}
+	if m.resumeInFlight == nil {
+		m.resumeInFlight = make(map[int64]bool)
+	}
+	if m.resumeInFlight[jobID] {
+		m.mu.Unlock()
+		return nil, ErrResumeInFlight
+	}
+	m.resumeInFlight[jobID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.resumeInFlight, jobID)
+		m.mu.Unlock()
+	}()
+
+	backoff := initialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		m.mu.Lock()
+		curHandle, active := m.activeJobs[jobID]
+		m.mu.Unlock()
+		if !active || curHandle == nil || curHandle != handle {
+			return nil, ErrJobNotActive
+		}
+		if handle.snapshotAbort() != nil {
+			// The job is already terminating (operator abort, shutdown, or a
+			// previous resume rejection); a resume handshake is moot.
+			return nil, ErrJobNotActive
+		}
+		requestID := generateResumeRequestID(jobID, handle.currentEpoch(), attempt)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
+		resp, err := m.RequestResume(attemptCtx, jobID, requestID, uint32(attempt))
+		cancelAttempt()
+		if err == nil && resp != nil {
+			if resp.GetGranted() {
+				return resp, nil
+			}
+			applyResumeRejectedAbort(handle, resp.GetRejectReason())
+			return resp, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, ErrJobNotActive) {
+			return nil, ErrJobNotActive
+		}
+		// Transient publish failure or attempt timeout: never disarm a healthy
+		// running job; retry within the bounded budget.
+		lastErr = err
+		if attempt >= maxAttempts {
+			break
+		}
+		if !waitResumeBackoff(ctx, backoff) {
+			return nil, ctx.Err()
+		}
+		backoff *= 2
+	}
+	if lastErr == nil {
+		lastErr = errors.New("engine: resume handshake exhausted attempts")
+	}
+	m.reportErr(jobID, "resume_active_job", lastErr)
+	return nil, lastErr
+}
+
+// ResumeActiveJobs fans out ResumeActiveJob across all currently active jobs
+// with bounded parallelism and waits for the bounded rounds to finish (or ctx
+// to cancel). Transient failures are logged by ResumeActiveJob and never
+// disarm healthy jobs.
+func (m *Manager) ResumeActiveJobs(
+	ctx context.Context,
+	maxAttempts int,
+	attemptTimeout time.Duration,
+	initialBackoff time.Duration,
+) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ids := m.ActiveJobIDs()
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(jobID int64) {
+			defer wg.Done()
+			_, _ = m.ResumeActiveJob(ctx, jobID, maxAttempts, attemptTimeout, initialBackoff)
+		}(id)
+	}
+	wg.Wait()
+}
+
+func generateResumeRequestID(jobID int64, epoch uint64, attempt int) string {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Sprintf("res-%d-e%d-a%d-%x", jobID, epoch, attempt, uint64(time.Now().UnixNano()))
+	}
+	return fmt.Sprintf("res-%d-e%d-a%d-%x", jobID, epoch, attempt, nonce[:])
+}
+
+func waitResumeBackoff(ctx context.Context, backoff time.Duration) bool {
+	if backoff <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 type partitionedSteps struct {
@@ -1681,7 +1948,17 @@ func (m *Manager) runLeaseKeepalive(ctx context.Context, info JobInfo, handle *a
 // job_progress KV bucket with a fresh EmittedAtUnixMs. Only PutJobProgress is
 // called — PublishEventEnvelope / STP_EVENTS is intentionally untouched.
 func (m *Manager) publishLeaseKeepalive(ctx context.Context, info JobInfo, handle *activeJobHandle) {
-	snapshot := m.latestProgressSnapshot(info.JobID)
+	m.putLatestProgressKV(ctx, info.JobID, info.DeviceSerial, info.LeaseFencingToken, handle)
+}
+
+// putLatestProgressKV is the shared KV-only snapshot writer for keepalive and
+// explicit resume/reconnect refreshes. It never publishes to STP_EVENTS and
+// skips UNSPECIFIED / isolated 4C snapshots.
+func (m *Manager) putLatestProgressKV(ctx context.Context, jobID int64, deviceSerial string, leaseToken uint64, handle *activeJobHandle) {
+	if handle == nil {
+		return
+	}
+	snapshot := m.latestProgressSnapshot(jobID)
 	if snapshot == nil {
 		return
 	}
@@ -1690,15 +1967,21 @@ func (m *Manager) publishLeaseKeepalive(ctx context.Context, info JobInfo, handl
 		return
 	}
 	ev := proto.Clone(snapshot).(*agentv2.StageProgressEvent)
-	ev.JobId = info.JobID
-	ev.DeviceSerial = info.DeviceSerial
+	ev.JobId = jobID
+	ev.DeviceSerial = deviceSerial
 	ev.ExecutionEpoch = handle.currentEpoch()
-	ev.LeaseFencingToken = info.LeaseFencingToken
+	ev.LeaseFencingToken = leaseToken
 	ev.EmittedAtUnixMs = m.cfg.Clock().UnixMilli()
+	if ctx == nil {
+		ctx = m.mainRootCtx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pubCtx, cancel := context.WithTimeout(ctx, eventPublishTimeout)
 	defer cancel()
 	if _, err := m.sink.PutJobProgress(pubCtx, ev); err != nil {
-		m.reportErr(info.JobID, "put_job_progress", err)
+		m.reportErr(jobID, "put_job_progress", err)
 	}
 }
 

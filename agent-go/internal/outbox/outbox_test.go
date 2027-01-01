@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/protobuf/proto"
 )
 
 func sampleCompletion(id string, jobID int64) *agentv2.JobCompletionReport {
@@ -352,5 +355,303 @@ func TestDispatcherRetriesBypassJetStreamDedupAfterRetryableAck(t *testing.T) {
 		AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED,
 	}); !settled || err != nil || store.Len() != 0 {
 		t.Fatalf("final ApplyAck failed: settled=%v err=%v len=%d", settled, err, store.Len())
+	}
+}
+
+func TestAckRequiresResumeHandshakeDetails(t *testing.T) {
+	cases := []struct {
+		name string
+		ack  *agentv2.JobCompletionAck
+		want bool
+	}{
+		{"nil", nil, false},
+		{
+			"unknown_job_requires_resume_handshake",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "unknown_job_requires_resume_handshake",
+			},
+			true,
+		},
+		{
+			"lease_expired",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "lease_expired",
+			},
+			true,
+		},
+		{
+			"lease_expired_trimmed",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "  lease_expired\n",
+			},
+			true,
+		},
+		{
+			"empty_detail",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "",
+			},
+			false,
+		},
+		{
+			"job_already_terminal_detail",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "job_already_terminal:FAILED",
+			},
+			false,
+		},
+		{
+			"accepted_same_detail",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED,
+				Detail:    "unknown_job_requires_resume_handshake",
+			},
+			false,
+		},
+		{
+			"idempotent_duplicate_same_detail",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_IDEMPOTENT_DUPLICATE,
+				Detail:    "lease_expired",
+			},
+			false,
+		},
+		{
+			"retryable_error",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_RETRYABLE_ERROR,
+				Detail:    "unknown_job_requires_resume_handshake",
+			},
+			false,
+		},
+		{
+			"partial_detail_prefix",
+			&agentv2.JobCompletionAck{
+				AckStatus: agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:    "unknown_job_requires_resume",
+			},
+			false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AckRequiresResumeHandshake(tc.ack); got != tc.want {
+				t.Fatalf("AckRequiresResumeHandshake(%+v) = %v, want %v", tc.ack, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreGetReturnsDeepCopy(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	rep := sampleCompletion("comp-7001-e2-l42", 7001)
+	saved, err := store.Enqueue(rep)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	got, ok := store.Get("comp-7001-e2-l42")
+	if !ok || got == nil {
+		t.Fatalf("Get returned ok=%v rep=%v", ok, got)
+	}
+	if got.GetTerminalPayloadDigest() != saved.GetTerminalPayloadDigest() ||
+		got.GetExecutionEpoch() != 2 ||
+		got.GetJobId() != 7001 {
+		t.Fatalf("unexpected Get result: %+v", got)
+	}
+	// Mutating the returned clone must not affect the stored entry.
+	got.TerminationReason = "mutated"
+	got.TerminalStatus = agentv2.JobTerminalStatus_JOB_TERMINAL_FAILED
+	again, ok := store.Get("comp-7001-e2-l42")
+	if !ok {
+		t.Fatalf("Get after mutation failed")
+	}
+	if again.GetTerminationReason() != "completed" ||
+		again.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED {
+		t.Fatalf("Get did not return a deep copy: %+v", again)
+	}
+	if missing, ok := store.Get("comp-missing"); ok || missing != nil {
+		t.Fatalf("Get(missing) = (%v, %v), want (nil, false)", missing, ok)
+	}
+}
+
+func TestStorePromoteEpochAtomicCrashSafeAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	oldID := "comp-7101-e1-l42"
+	rep := sampleCompletion(oldID, 7101)
+	rep.ExecutionEpoch = 1
+	saved, err := store.Enqueue(rep)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	oldDigest := saved.GetTerminalPayloadDigest()
+	oldPath := filepath.Join(dir, oldID+".pb")
+
+	// Missing completion_id is a no-op.
+	if got, changed, err := store.PromoteEpoch("comp-missing", 7101, 42, 2); got != nil || changed || err != nil {
+		t.Fatalf("PromoteEpoch(missing) = (%v, %v, %v), want (nil, false, nil)", got, changed, err)
+	}
+
+	// Fencing mismatch must fail closed and leave disk untouched.
+	if got, changed, err := store.PromoteEpoch(oldID, 7102, 42, 2); !errors.Is(err, ErrAckFencingMismatch) || got != nil || changed {
+		t.Fatalf("PromoteEpoch(job mismatch) = (%v, %v, %v), want ErrAckFencingMismatch", got, changed, err)
+	}
+	if got, changed, err := store.PromoteEpoch(oldID, 7101, 43, 2); !errors.Is(err, ErrAckFencingMismatch) || got != nil || changed {
+		t.Fatalf("PromoteEpoch(lease mismatch) = (%v, %v, %v), want ErrAckFencingMismatch", got, changed, err)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("fencing mismatch must not change store length, got %d", store.Len())
+	}
+
+	// newEpoch <= stored epoch returns a clone without touching disk.
+	for _, sameEpoch := range []uint64{1, 0} {
+		same, changed, err := store.PromoteEpoch(oldID, 7101, 42, sameEpoch)
+		if err != nil || changed {
+			t.Fatalf("PromoteEpoch(epoch %d) = (changed=%v, err=%v), want (false, nil)", sameEpoch, changed, err)
+		}
+		if same.GetCompletionId() != oldID || same.GetExecutionEpoch() != 1 ||
+			same.GetTerminalPayloadDigest() != oldDigest {
+			t.Fatalf("PromoteEpoch(epoch %d) unexpectedly mutated entry: %+v", sameEpoch, same)
+		}
+		if _, err := os.Stat(oldPath); err != nil {
+			t.Fatalf("PromoteEpoch(epoch %d) removed old file: %v", sameEpoch, err)
+		}
+	}
+
+	// e1 -> e2 persists new .pb, deletes old .pb, recomputes digest atomically.
+	promoted, changed, err := store.PromoteEpoch(oldID, 7101, 42, 2)
+	if err != nil {
+		t.Fatalf("PromoteEpoch(e2): %v", err)
+	}
+	if !changed {
+		t.Fatalf("PromoteEpoch(e2) changed=false, want true")
+	}
+	newID := "comp-7101-e2-l42"
+	if promoted.GetCompletionId() != newID ||
+		promoted.GetExecutionEpoch() != 2 ||
+		promoted.GetJobId() != 7101 ||
+		promoted.GetLeaseFencingToken() != 42 ||
+		promoted.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED {
+		t.Fatalf("unexpected promoted report: %+v", promoted)
+	}
+	if len(promoted.GetDisarmResults()) != 1 ||
+		promoted.GetDisarmResults()[0].GetObligationFamily() != "monkey" {
+		t.Fatalf("promoted report lost disarm results: %+v", promoted.GetDisarmResults())
+	}
+	wantDigest, err := ComputeTerminalPayloadDigest(promoted)
+	if err != nil {
+		t.Fatalf("ComputeTerminalPayloadDigest: %v", err)
+	}
+	if promoted.GetTerminalPayloadDigest() != wantDigest || promoted.GetTerminalPayloadDigest() == oldDigest {
+		t.Fatalf("digest not recomputed: got=%q want=%q old=%q",
+			promoted.GetTerminalPayloadDigest(), wantDigest, oldDigest)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("store.Len = %d, want 1", store.Len())
+	}
+	if _, ok := store.Get(oldID); ok {
+		t.Fatalf("old completion_id still present after promotion")
+	}
+	if got, ok := store.Get(newID); !ok || got.GetExecutionEpoch() != 2 || got.GetTerminalPayloadDigest() != wantDigest {
+		t.Fatalf("new completion_id missing/wrong after promotion: ok=%v rep=%+v", ok, got)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("old .pb file still exists after promotion: stat err=%v", err)
+	}
+	newPath := filepath.Join(dir, newID+".pb")
+	raw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatalf("read promoted .pb: %v", err)
+	}
+	var onDisk agentv2.JobCompletionReport
+	if err := proto.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatalf("unmarshal promoted .pb: %v", err)
+	}
+	if onDisk.GetCompletionId() != newID || onDisk.GetExecutionEpoch() != 2 ||
+		onDisk.GetTerminalPayloadDigest() != wantDigest {
+		t.Fatalf("promoted .pb content mismatch: %+v", &onDisk)
+	}
+
+	// Simulated restart reloads the exact e2 entry.
+	reloaded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(reloaded): %v", err)
+	}
+	if reloaded.Len() != 1 {
+		t.Fatalf("reloaded.Len = %d, want 1", reloaded.Len())
+	}
+	entry := reloaded.Pending()[0]
+	if entry.GetCompletionId() != newID ||
+		entry.GetExecutionEpoch() != 2 ||
+		entry.GetTerminalPayloadDigest() != wantDigest ||
+		entry.GetJobId() != 7101 ||
+		entry.GetLeaseFencingToken() != 42 {
+		t.Fatalf("reloaded promoted entry mismatch: %+v", entry)
+	}
+	// Promoting the same entry to a lower/equal epoch is a no-op after reload.
+	lower, changed, err := reloaded.PromoteEpoch(newID, 7101, 42, 1)
+	if err != nil || changed || lower.GetCompletionId() != newID || lower.GetExecutionEpoch() != 2 {
+		t.Fatalf("PromoteEpoch(equal/lower after reload) = (%+v, %v, %v)", lower, changed, err)
+	}
+}
+
+func TestStorePromoteEpochHandlesCrashLeftoverHighEpochEntry(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	oldID := "comp-7201-e1-l55"
+	oldRep := sampleCompletion(oldID, 7201)
+	oldRep.ExecutionEpoch = 1
+	oldRep.LeaseFencingToken = 55
+	if _, err := store.Enqueue(oldRep); err != nil {
+		t.Fatalf("Enqueue(old): %v", err)
+	}
+
+	// Simulate a crash that left BOTH the promoted e2 report and the old e1
+	// report on disk (reload path loads both entries).
+	newID := "comp-7201-e2-l55"
+	newRep := sampleCompletion(newID, 7201)
+	newRep.ExecutionEpoch = 2
+	newRep.LeaseFencingToken = 55
+	if _, err := store.Enqueue(newRep); err != nil {
+		t.Fatalf("Enqueue(new): %v", err)
+	}
+	if store.Len() != 2 {
+		t.Fatalf("precondition store.Len = %d, want 2", store.Len())
+	}
+
+	promoted, changed, err := store.PromoteEpoch(oldID, 7201, 55, 2)
+	if err != nil {
+		t.Fatalf("PromoteEpoch with crash leftover: %v", err)
+	}
+	if !changed || promoted.GetCompletionId() != newID || promoted.GetExecutionEpoch() != 2 {
+		t.Fatalf("unexpected promote result with leftover: changed=%v rep=%+v", changed, promoted)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("store.Len = %d, want 1 after deleting superseded old entry", store.Len())
+	}
+	if _, ok := store.Get(oldID); ok {
+		t.Fatalf("old entry still present after crash-leftover promote")
+	}
+	pbFiles, err := filepath.Glob(filepath.Join(dir, "*.pb"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(pbFiles) != 1 || filepath.Base(pbFiles[0]) != newID+".pb" {
+		t.Fatalf("disk .pb files = %v, want only %s.pb", pbFiles, newID)
 	}
 }

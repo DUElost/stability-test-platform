@@ -41,6 +41,16 @@ var (
 	safeCompletionIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 )
 
+const (
+	// AckDetailUnknownJobRequiresResumeHandshake is the control-plane ACK detail
+	// signalling that a completion report for an UNKNOWN job must first be
+	// resolved through a JobResumeRequest/Response epoch handshake.
+	AckDetailUnknownJobRequiresResumeHandshake = "unknown_job_requires_resume_handshake"
+	// AckDetailLeaseExpired is the control-plane ACK detail signalling that the
+	// job's lease expired and must be renewed through a resume handshake.
+	AckDetailLeaseExpired = "lease_expired"
+)
+
 // ComputeTerminalPayloadDigest computes a deterministic SHA-256 hex digest over
 // the authoritative settlement fields of JobCompletionReport (excluding mutable
 // digest/timestamp fields) for idempotency & PAYLOAD_CONFLICT detection.
@@ -75,6 +85,22 @@ func IsTerminalAckStatus(status agentv2.TerminalAckStatus) bool {
 		agentv2.TerminalAckStatus_TERMINAL_ACK_IDEMPOTENT_DUPLICATE,
 		agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
 		agentv2.TerminalAckStatus_TERMINAL_ACK_PAYLOAD_CONFLICT:
+		return true
+	default:
+		return false
+	}
+}
+
+// AckRequiresResumeHandshake reports whether a JobCompletionAck is the control
+// plane's explicit stale-epoch/lease signal that the persisted completion
+// report must be retained and resolved through a JobResumeRequest/Response
+// handshake instead of being deleted by ApplyAck.
+func AckRequiresResumeHandshake(ack *agentv2.JobCompletionAck) bool {
+	if ack == nil || ack.GetAckStatus() != agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE {
+		return false
+	}
+	switch strings.TrimSpace(ack.GetDetail()) {
+	case AckDetailUnknownJobRequiresResumeHandshake, AckDetailLeaseExpired:
 		return true
 	default:
 		return false
@@ -209,6 +235,117 @@ func (s *Store) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.entries)
+}
+
+// Get returns a deep-copied persisted completion report for completionID.
+func (s *Store) Get(completionID string) (*agentv2.JobCompletionReport, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	stored, ok := s.entries[completionID]
+	if !ok || stored == nil {
+		return nil, false
+	}
+	return proto.Clone(stored).(*agentv2.JobCompletionReport), true
+}
+
+// PromoteEpoch atomically advances a persisted completion report to newEpoch
+// after a granted resume handshake.
+//
+// Fencing (job_id, lease_fencing_token) is validated against the stored entry.
+// When newEpoch <= stored.execution_epoch the entry is returned unchanged with
+// promoted=false (e.g. a renewed lease at the same epoch is replayed as-is).
+// Otherwise a new completion_id / execution_epoch / digest is computed, the new
+// .pb file is written and synced BEFORE the old file is removed and synced, and
+// s.entries is updated atomically. A crash between the two disk steps can only
+// leave both reports on disk; the higher-epoch entry wins on reload/ack.
+func (s *Store) PromoteEpoch(
+	oldCompletionID string,
+	expectedJobID int64,
+	expectedLeaseToken uint64,
+	newEpoch uint64,
+) (*agentv2.JobCompletionReport, bool, error) {
+	cleanID := strings.TrimSpace(oldCompletionID)
+	if cleanID == "" {
+		return nil, false, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, ok := s.entries[cleanID]
+	if !ok || stored == nil {
+		return nil, false, nil
+	}
+	if stored.GetJobId() != expectedJobID || stored.GetLeaseFencingToken() != expectedLeaseToken {
+		return nil, false, fmt.Errorf(
+			"%w: completion_id=%s expected=(job=%d,lease=%d) stored=(job=%d,epoch=%d,lease=%d)",
+			ErrAckFencingMismatch,
+			cleanID,
+			expectedJobID, expectedLeaseToken,
+			stored.GetJobId(), stored.GetExecutionEpoch(), stored.GetLeaseFencingToken(),
+		)
+	}
+	if newEpoch <= stored.GetExecutionEpoch() {
+		return proto.Clone(stored).(*agentv2.JobCompletionReport), false, nil
+	}
+
+	promoted := proto.Clone(stored).(*agentv2.JobCompletionReport)
+	promoted.ExecutionEpoch = newEpoch
+	promoted.CompletionId = fmt.Sprintf("comp-%d-e%d-l%d", expectedJobID, newEpoch, expectedLeaseToken)
+	if err := validateReport(promoted); err != nil {
+		return nil, false, err
+	}
+	digest, err := ComputeTerminalPayloadDigest(promoted)
+	if err != nil {
+		return nil, false, err
+	}
+	promoted.TerminalPayloadDigest = digest
+
+	// Crash recovery may have left both the old and the promoted entry on disk
+	// (write-new happened, remove-old did not). A matching higher-epoch entry
+	// already wins; just drop the superseded one.
+	if existing, exists := s.entries[promoted.CompletionId]; exists && promoted.CompletionId != cleanID {
+		if existing.GetTerminalPayloadDigest() != digest {
+			return nil, false, fmt.Errorf(
+				"%w: completion_id=%s existing=%s promoted=%s",
+				ErrPayloadConflict, promoted.CompletionId, existing.GetTerminalPayloadDigest(), digest,
+			)
+		}
+		oldPath := s.entryPath(cleanID)
+		if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("outbox: remove superseded file %q: %w", oldPath, err)
+		}
+		_ = syncDir(s.dir)
+		delete(s.entries, cleanID)
+		return proto.Clone(existing).(*agentv2.JobCompletionReport), true, nil
+	}
+
+	newPath := s.entryPath(promoted.CompletionId)
+	oldPath := s.entryPath(cleanID)
+	raw, err := proto.Marshal(promoted)
+	if err != nil {
+		return nil, false, fmt.Errorf("outbox: marshal promoted completion report: %w", err)
+	}
+	// Crash-safe ordering: persist + sync the new report first, then delete the
+	// superseded file. At worst both files survive a crash and the higher epoch
+	// wins; the terminal report is never lost.
+	if err := writeAtomicFile(s.dir, newPath, raw); err != nil {
+		return nil, false, err
+	}
+	if err := syncDir(s.dir); err != nil {
+		return nil, false, fmt.Errorf("outbox: sync dir after promoted write: %w", err)
+	}
+	if oldPath != newPath {
+		if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("outbox: remove superseded file %q: %w", oldPath, err)
+		}
+		if err := syncDir(s.dir); err != nil {
+			return nil, false, fmt.Errorf("outbox: sync dir after superseded remove: %w", err)
+		}
+	}
+	delete(s.entries, cleanID)
+	s.entries[promoted.CompletionId] = promoted
+	return proto.Clone(promoted).(*agentv2.JobCompletionReport), true, nil
 }
 
 // HasJobEpoch reports whether an unacknowledged completion report for jobID

@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	agentv2 "github.com/DUElost/stability-test-platform/agent-go/internal/proto/v2"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/telemetry"
 	"github.com/DUElost/stability-test-platform/agent-go/internal/updater"
+	"google.golang.org/protobuf/proto"
 )
 
 // DefaultCapabilities lists the built-in capabilities always advertised by stp-agent V2.
@@ -318,6 +320,9 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	}
 
 	// 2. Connect NATS JetStream client & verify (or ensure) V2 topology.
+	// reconnectCh is buffered size 1 so OnReconnect never blocks the NATS client
+	// callback goroutine and bursts of reconnect events coalesce.
+	reconnectCh := make(chan struct{}, 1)
 	nc, err := natsclient.Connect(ctx, natsclient.Config{
 		URL:    cfg.NATSURL,
 		HostID: cfg.HostID,
@@ -325,9 +330,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		OnDisconnect: func(err error) {
 			logf("nats disconnected: %v", err)
 		},
-		OnReconnect: func(redactedURL string) {
-			logf("nats reconnected: %s", redactedURL)
-		},
+		OnReconnect: makeReconnectCallback(logf, reconnectCh),
 	})
 	if err != nil {
 		rollbackPendingOnStartupError("nats_connect", err)
@@ -588,12 +591,27 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	errCh := make(chan error, 4)
 	restartCh := make(chan struct{}, 1)
 
+	resumeCoord := newOutboxResumeCoordinator(runCtx, nc, obStore, obDisp, cfg.HostID, &wg, logf)
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		if err := obDisp.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
 			errCh <- fmt.Errorf("outbox dispatcher: %w", err)
 		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runReconnectRecoveryLoop(
+			runCtx,
+			reconnectCh,
+			engMgr.RefreshAllProgressKV,
+			obDisp.Notify,
+			func(c context.Context) { engMgr.ResumeActiveJobs(c, 0, 0, 0) },
+			logf,
+		)
 	}()
 
 	wg.Add(1)
@@ -640,6 +658,7 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 			}
 		},
 		logf,
+		withOutboxResumeCoordinator(resumeCoord),
 	)
 	wg.Add(1)
 	go func() {
@@ -776,6 +795,397 @@ func (g *releaseDispatchGate) dispatch(fn func() error) error {
 	return fn()
 }
 
+const (
+	defaultOutboxResumeMaxAttempts    = 3
+	defaultOutboxResumeAttemptTimeout = 10 * time.Second
+	defaultOutboxResumeInitialBackoff = 2 * time.Second
+)
+
+// outboxResumeCoordinator resolves durable outbox entries whose terminal
+// JobCompletionAck reported unknown_job_requires_resume_handshake or
+// lease_expired. It runs at most one bounded JobResumeRequest/Response
+// handshake per (job_id, completion_id), promotes the outbox entry to the
+// granted epoch (or clears it on a fencing-matched rejection), and never
+// deletes a report on transient publish/timeout failures.
+type outboxResumeCoordinator struct {
+	ctx    context.Context
+	pub    outbox.EnvelopePublisher
+	store  *outbox.Store
+	disp   *outbox.Dispatcher
+	hostID string
+	wg     *sync.WaitGroup
+	logf   func(string, ...any)
+
+	maxAttempts    int
+	attemptTimeout time.Duration
+	initialBackoff time.Duration
+
+	mu      sync.Mutex
+	active  map[string]struct{}
+	pending map[string]chan *agentv2.JobResumeResponse
+}
+
+func newOutboxResumeCoordinator(
+	ctx context.Context,
+	pub outbox.EnvelopePublisher,
+	store *outbox.Store,
+	disp *outbox.Dispatcher,
+	hostID string,
+	wg *sync.WaitGroup,
+	logf func(string, ...any),
+) *outboxResumeCoordinator {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	return &outboxResumeCoordinator{
+		ctx:            ctx,
+		pub:            pub,
+		store:          store,
+		disp:           disp,
+		hostID:         hostID,
+		wg:             wg,
+		logf:           logf,
+		maxAttempts:    defaultOutboxResumeMaxAttempts,
+		attemptTimeout: defaultOutboxResumeAttemptTimeout,
+		initialBackoff: defaultOutboxResumeInitialBackoff,
+		active:         make(map[string]struct{}),
+		pending:        make(map[string]chan *agentv2.JobResumeResponse),
+	}
+}
+
+// Trigger starts a single-flight outbox resume handshake for rep. Repeated
+// triggers for the same (job_id, completion_id) while one is running are
+// ignored.
+func (c *outboxResumeCoordinator) Trigger(rep *agentv2.JobCompletionReport) {
+	if c == nil || rep == nil || rep.GetJobId() <= 0 || strings.TrimSpace(rep.GetCompletionId()) == "" {
+		return
+	}
+	if c.ctx == nil || c.ctx.Err() != nil {
+		return
+	}
+	key := fmt.Sprintf("%d|%s", rep.GetJobId(), rep.GetCompletionId())
+	c.mu.Lock()
+	if c.active == nil {
+		c.active = make(map[string]struct{})
+	}
+	if _, busy := c.active[key]; busy {
+		c.mu.Unlock()
+		return
+	}
+	c.active[key] = struct{}{}
+	c.mu.Unlock()
+
+	cloned := proto.Clone(rep).(*agentv2.JobCompletionReport)
+	run := func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.active, key)
+			c.mu.Unlock()
+		}()
+		c.run(cloned)
+	}
+	if c.wg != nil {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			run()
+		}()
+		return
+	}
+	go run()
+}
+
+// HandleResponse routes a JobResumeResponse delivered while the job is no
+// longer active in the engine to the pending outbox resume attempt.
+func (c *outboxResumeCoordinator) HandleResponse(resp *agentv2.JobResumeResponse) {
+	if c == nil || resp == nil {
+		return
+	}
+	requestID := strings.TrimSpace(resp.GetRequestId())
+	if requestID == "" {
+		return
+	}
+	c.mu.Lock()
+	ch := c.pending[requestID]
+	c.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- proto.Clone(resp).(*agentv2.JobResumeResponse):
+	default:
+	}
+}
+
+func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
+	maxAttempts := c.maxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultOutboxResumeMaxAttempts
+	}
+	attemptTimeout := c.attemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultOutboxResumeAttemptTimeout
+	}
+	backoff := c.initialBackoff
+	if backoff <= 0 {
+		backoff = defaultOutboxResumeInitialBackoff
+	}
+	if c.store == nil {
+		c.logf("outbox resume skipped cid=%s job=%d: nil outbox store", rep.GetCompletionId(), rep.GetJobId())
+		return
+	}
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if c.ctx == nil || c.ctx.Err() != nil {
+			return
+		}
+		cur, ok := c.store.Get(rep.GetCompletionId())
+		if !ok {
+			return
+		}
+		if cur.GetJobId() != rep.GetJobId() ||
+			cur.GetExecutionEpoch() != rep.GetExecutionEpoch() ||
+			cur.GetLeaseFencingToken() != rep.GetLeaseFencingToken() {
+			return
+		}
+		requestID := generateOutboxResumeRequestID(rep, attempt)
+		ch := make(chan *agentv2.JobResumeResponse, 1)
+		c.registerPending(requestID, ch)
+		resp, err := c.publishAndAwait(rep, requestID, attempt, attemptTimeout, ch)
+		c.unregisterPending(requestID, ch)
+		if err != nil {
+			if c.ctx == nil || c.ctx.Err() != nil {
+				c.logf("outbox resume interrupted by shutdown cid=%s job=%d", rep.GetCompletionId(), rep.GetJobId())
+				return
+			}
+			c.logf("outbox resume attempt %d/%d cid=%s job=%d failed: %v",
+				attempt, maxAttempts, rep.GetCompletionId(), rep.GetJobId(), err)
+			if attempt >= maxAttempts {
+				break
+			}
+			if !c.waitBackoff(backoff) {
+				return
+			}
+			backoff *= 2
+			continue
+		}
+		if resp == nil {
+			continue
+		}
+		if resp.GetJobId() != rep.GetJobId() ||
+			resp.GetLeaseFencingToken() != rep.GetLeaseFencingToken() ||
+			strings.TrimSpace(resp.GetRequestId()) != requestID {
+			c.logf("outbox resume response fencing mismatch cid=%s job=%d request_id=%s resp_job=%d resp_token=%d",
+				rep.GetCompletionId(), rep.GetJobId(), requestID, resp.GetJobId(), resp.GetLeaseFencingToken())
+			if attempt >= maxAttempts {
+				break
+			}
+			if !c.waitBackoff(backoff) {
+				return
+			}
+			backoff *= 2
+			continue
+		}
+		if resp.GetGranted() {
+			promoted, changed, promoteErr := c.store.PromoteEpoch(
+				rep.GetCompletionId(),
+				rep.GetJobId(),
+				rep.GetLeaseFencingToken(),
+				resp.GetGrantedExecutionEpoch(),
+			)
+			if promoteErr != nil {
+				c.logf("outbox resume promote failed cid=%s job=%d err=%v", rep.GetCompletionId(), rep.GetJobId(), promoteErr)
+				return
+			}
+			c.logf("outbox resume granted cid=%s job=%d epoch=%d->%d completion_id=%s changed=%t",
+				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), changed)
+			if c.disp != nil {
+				c.disp.Notify()
+			}
+			return
+		}
+		// Fencing-matched explicit rejection: the job is terminal or lost its
+		// lease. Safely settle the dead outbox entry to prevent an endless
+		// resend loop; transient failures never reach this branch.
+		settled, ackErr := c.store.ApplyAck(&agentv2.JobCompletionAck{
+			CompletionId:      rep.GetCompletionId(),
+			JobId:             rep.GetJobId(),
+			ExecutionEpoch:    rep.GetExecutionEpoch(),
+			LeaseFencingToken: rep.GetLeaseFencingToken(),
+			AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+			Detail:            "resume_rejected:" + strings.TrimSpace(resp.GetRejectReason()),
+			AckedAtUnixMs:     time.Now().UnixMilli(),
+		})
+		c.logf("outbox resume rejected cid=%s job=%d reason=%q settled=%t err=%v",
+			rep.GetCompletionId(), rep.GetJobId(), resp.GetRejectReason(), settled, ackErr)
+		return
+	}
+	c.logf("outbox resume exhausted cid=%s job=%d attempts=%d; keeping durable outbox entry",
+		rep.GetCompletionId(), rep.GetJobId(), maxAttempts)
+}
+
+func (c *outboxResumeCoordinator) publishAndAwait(
+	rep *agentv2.JobCompletionReport,
+	requestID string,
+	attempt int,
+	attemptTimeout time.Duration,
+	ch <-chan *agentv2.JobResumeResponse,
+) (*agentv2.JobResumeResponse, error) {
+	if c.pub == nil {
+		return nil, errors.New("outbox resume publisher is nil")
+	}
+	nowMs := time.Now().UnixMilli()
+	hostID := strings.TrimSpace(c.hostID)
+	if hostID == "" {
+		hostID = rep.GetHostId()
+	}
+	req := &agentv2.JobResumeRequest{
+		RequestId:             requestID,
+		JobId:                 rep.GetJobId(),
+		HostId:                hostID,
+		DeviceSerial:          rep.GetDeviceSerial(),
+		CurrentExecutionEpoch: rep.GetExecutionEpoch(),
+		LeaseFencingToken:     rep.GetLeaseFencingToken(),
+		ResumeAttempt:         uint32(attempt),
+		RequestedAtUnixMs:     nowMs,
+	}
+	env := &agentv2.Envelope{
+		SchemaVersion:   2,
+		TraceId:         fmt.Sprintf("outbox-resume:%d:%s", rep.GetJobId(), requestID),
+		EmittedAtUnixMs: nowMs,
+		Payload: &agentv2.Envelope_JobResumeRequest{
+			JobResumeRequest: req,
+		},
+	}
+	baseCtx := c.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	attemptCtx, cancel := context.WithTimeout(baseCtx, attemptTimeout)
+	defer cancel()
+	if _, err := c.pub.PublishEventEnvelope(
+		attemptCtx,
+		natsclient.JobEventSubject(rep.GetJobId(), "resume_request"),
+		"resume:"+requestID,
+		env,
+	); err != nil {
+		return nil, fmt.Errorf("publish JobResumeRequest: %w", err)
+	}
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-attemptCtx.Done():
+		return nil, attemptCtx.Err()
+	}
+}
+
+func (c *outboxResumeCoordinator) registerPending(requestID string, ch chan *agentv2.JobResumeResponse) {
+	c.mu.Lock()
+	if c.pending == nil {
+		c.pending = make(map[string]chan *agentv2.JobResumeResponse)
+	}
+	c.pending[requestID] = ch
+	c.mu.Unlock()
+}
+
+func (c *outboxResumeCoordinator) unregisterPending(requestID string, ch chan *agentv2.JobResumeResponse) {
+	c.mu.Lock()
+	if cur := c.pending[requestID]; cur == ch {
+		delete(c.pending, requestID)
+	}
+	c.mu.Unlock()
+}
+
+func (c *outboxResumeCoordinator) waitBackoff(d time.Duration) bool {
+	if c.ctx == nil {
+		return false
+	}
+	if d <= 0 {
+		return c.ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-c.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func generateOutboxResumeRequestID(rep *agentv2.JobCompletionReport, attempt int) string {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Sprintf("outres-%d-e%d-a%d-%x", rep.GetJobId(), rep.GetExecutionEpoch(), attempt, uint64(time.Now().UnixNano()))
+	}
+	return fmt.Sprintf("outres-%d-e%d-a%d-%x", rep.GetJobId(), rep.GetExecutionEpoch(), attempt, nonce[:])
+}
+
+// signalReconnect performs a non-blocking send so the NATS OnReconnect
+// callback goroutine can never block on reconnect recovery.
+func signalReconnect(reconnectCh chan<- struct{}) {
+	select {
+	case reconnectCh <- struct{}{}:
+	default:
+	}
+}
+
+// makeReconnectCallback builds the non-blocking NATS OnReconnect callback:
+// it logs the redacted URL and coalesces signals into the buffered reconnect
+// channel without ever blocking the NATS client callback goroutine.
+func makeReconnectCallback(logf func(string, ...any), reconnectCh chan<- struct{}) func(string) {
+	return func(redactedURL string) {
+		if logf != nil {
+			logf("nats reconnected: %s", redactedURL)
+		}
+		signalReconnect(reconnectCh)
+	}
+}
+
+// runReconnectRecoveryLoop drains coalesced reconnect signals until ctx is
+// canceled: refresh active job_progress KV immediately, wake the outbox
+// dispatcher, then run the bounded single-flight active-job resume handshake.
+func runReconnectRecoveryLoop(
+	ctx context.Context,
+	reconnectCh <-chan struct{},
+	refresh func(context.Context),
+	notifyOutbox func(),
+	resume func(context.Context),
+	logf func(string, ...any),
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-reconnectCh:
+			if logf != nil {
+				logf("nats reconnect recovery: refreshing job_progress KV, outbox, and active job resume handshakes")
+			}
+			if refresh != nil {
+				refresh(ctx)
+			}
+			if notifyOutbox != nil {
+				notifyOutbox()
+			}
+			if resume != nil {
+				resume(ctx)
+			}
+		}
+	}
+}
+
+type commandHandlerOptions struct {
+	resumeCoordinator *outboxResumeCoordinator
+}
+
+type commandHandlerOption func(*commandHandlerOptions)
+
+func withOutboxResumeCoordinator(c *outboxResumeCoordinator) commandHandlerOption {
+	return func(opts *commandHandlerOptions) {
+		opts.resumeCoordinator = c
+	}
+}
+
 func buildCommandHandler(
 	engMgr *engine.Manager,
 	obStore *outbox.Store,
@@ -786,7 +1196,15 @@ func buildCommandHandler(
 	refreshCapabilities func(),
 	requestRestart func(),
 	logf func(string, ...any),
+	opts ...commandHandlerOption,
 ) natsclient.CommandHandler {
+	var handlerOpts commandHandlerOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&handlerOpts)
+		}
+	}
+	resumeCoord := handlerOpts.resumeCoordinator
 	releaseGate := newReleaseDispatchGate(engMgr)
 	if updMgr != nil {
 		updMgr.SetCommitGuard(releaseGate.acquireCommit)
@@ -859,17 +1277,49 @@ func buildCommandHandler(
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 
 		case *agentv2.Envelope_JobCompletionAck:
-			settled, err := obStore.ApplyAck(p.JobCompletionAck)
+			ack := p.JobCompletionAck
+			if outbox.AckRequiresResumeHandshake(ack) {
+				// Retain the durable completion report: the control plane will
+				// only accept it after a JobResumeRequest/Response handshake.
+				logf("completion ack cid=%s status=%v requires resume handshake (detail=%s); retaining outbox entry",
+					ack.GetCompletionId(), ack.GetAckStatus(), ack.GetDetail())
+				if rep, ok := obStore.Get(ack.GetCompletionId()); ok {
+					if rep.GetJobId() == ack.GetJobId() &&
+						rep.GetExecutionEpoch() == ack.GetExecutionEpoch() &&
+						rep.GetLeaseFencingToken() == ack.GetLeaseFencingToken() {
+						if resumeCoord != nil {
+							resumeCoord.Trigger(rep)
+						}
+					} else {
+						logf("completion ack cid=%s requires resume but fencing mismatch (ack job=%d epoch=%d token=%d stored job=%d epoch=%d token=%d)",
+							ack.GetCompletionId(),
+							ack.GetJobId(), ack.GetExecutionEpoch(), ack.GetLeaseFencingToken(),
+							rep.GetJobId(), rep.GetExecutionEpoch(), rep.GetLeaseFencingToken())
+					}
+				} else {
+					logf("completion ack cid=%s requires resume but outbox entry not found", ack.GetCompletionId())
+				}
+				return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
+			}
+			settled, err := obStore.ApplyAck(ack)
 			if err != nil {
-				logf("completion ack cid=%s status=%v err=%v", p.JobCompletionAck.GetCompletionId(), p.JobCompletionAck.GetAckStatus(), err)
+				logf("completion ack cid=%s status=%v err=%v", ack.GetCompletionId(), ack.GetAckStatus(), err)
 			} else if settled {
-				logf("completion settled cid=%s status=%v disposition=%s", p.JobCompletionAck.GetCompletionId(), p.JobCompletionAck.GetAckStatus(), p.JobCompletionAck.GetLeaseDisposition())
+				logf("completion settled cid=%s status=%v disposition=%s", ack.GetCompletionId(), ack.GetAckStatus(), ack.GetLeaseDisposition())
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 
 		case *agentv2.Envelope_JobResumeResponse:
 			if err := engMgr.HandleResumeResponse(p.JobResumeResponse); err != nil {
-				logf("resume response job=%d ignored: %v", p.JobResumeResponse.GetJobId(), err)
+				if errors.Is(err, engine.ErrJobNotActive) {
+					// The job already completed Stage 5C and its terminal report
+					// lives in the outbox; route the response there.
+					if resumeCoord != nil {
+						resumeCoord.HandleResponse(p.JobResumeResponse)
+					}
+				} else {
+					logf("resume response job=%d ignored: %v", p.JobResumeResponse.GetJobId(), err)
+				}
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}
 
