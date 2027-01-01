@@ -169,7 +169,7 @@
 | `dle-record` | concept | 设备日志事件终态台账 | `docs/adr/ADR-0028-device-log-event-and-continuous-upload.md :: 唯一权威记录` | 改唯一记录主张 |
 | `log-signal-stream` | concept | 异常事件权威流 | `docs/adr/ADR-0018-infrastructure-layer-framework-adoption.md :: \`log_signal\` 是异常事件权威流` | 旁路上报 |
 | `dedup-pipeline-behavior` | concept | 并列 dedup/merge 行为与分区 | `docs/adr/ADR-0032-unisoc-mtk-parallel-dedup-pipelines.md :: ### D1：两条并列流水线，禁止交叉混用` | 混流水线 |
-| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（V1 归 ADR-0062 v2.2；V2 全网零挂载、单节点 S3 对象存储（首选 SeaweedFS `weed mini`，RustFS 备选，8.31 预演先行后切 15.4）与单轨实时日志漏斗归 ADR-0076 v1.1） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）`；V2 零挂载对象存储与日志漏斗 `docs/adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel.md :: ## 2. 决策` | 修改上送选择、代表证据或留存边界；竖切 3 退役 `CURRENT` 与全网挂载后撤除 ADR-0062 过渡锚 |
+| `center-storage-model` | concept | 中心存储上送选择、问题 / 发生 / 代表身份、交付登记与留存回收边界（V1 归 ADR-0062 v2.2；V2 全网零挂载、单节点 S3 对象存储与单轨实时日志漏斗归 ADR-0076；v1.2 起含 4C 原始产物直传豁免 `zstd_verified=false` 与用户态带 `plan_run_id` 围栏只读列举/下载） | `docs/adr/ADR-0062-device-log-dedup-before-upload.md :: ## 5. 决策（按流转环节 S1–S11）`；V2 零挂载对象存储与日志漏斗 `docs/adr/ADR-0076-v2-zero-mount-object-store-and-log-funnel.md :: ## 2. 决策` | 修改上送选择、代表证据或留存边界；竖切 3 退役 `CURRENT` 与全网挂载后撤除 ADR-0062 过渡锚 |
 | `log-chain-map` | concept | 日志域全链**地图/路由入口**（Ownership Authority only；**非**第五内容权威） | `docs/design/2026-device-log-chain-contract.md :: ## 3. 阶段 owner 表（四层 + 后半段）` | 把 Contract 升格为内容宪法；与四层 ADR 抢定义权 |
 | `R-merge-locus` | relation | `Merge ─executed_at→ 控制面实例` | `docs/adr/ADR-0027-control-plane-horizontal-scaling.md :: 7. **merge（\`run_merge_sync\`）为实例绑定操作**` | B1/B2/多实例互斥 |
 | `R-merge-consumes-log` | relation | `Merge ─consumes→ scan/日志产物` | `docs/design/2026-scan-upload-merge-contract.md :: ## 控制面 merge` | 改输入集 |
@@ -193,7 +193,7 @@
 | `schema-alembic-only` | concept | Schema 迁移唯一路径 | `docs/adr/ADR-0008-schema-migration-governance-alembic-only.md :: ## 决策` | 旁路迁移 |
 | `audit-log` | concept | 审计日志数据模型 | `docs/adr/ADR-0015-audit-log-system.md :: ### 数据模型` | 与 Y2 词表冲突时复核 |
 | `site-delivery` | concept | 独立站点交付与隔离边界 | `docs/adr/ADR-0041-independent-site-delivery-and-management.md :: ### D1. 以独立站点作为运行与故障隔离边界` | 多站倒逼工具入仓 |
-| `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流、高频实时掌控面及零挂载双段交付（ADR-0078 v1.1：摒弃重型六阶段前端编排/执行 UI，写面交由 V2-S5 无前端 Agent 触发，V1 物理退役后移至生产切量后） | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架、绕过 ADR-0024 鉴权、回流重型前端编排 UI 或提前破坏现网 V1 实时/类型路径 |
+| `frontend-feature-expansion` | concept | 前端功能模块扩展与 V2 OpenAPI 自动生成类型、原生 WS/SSE 增量推流、高频实时掌控面及零挂载双段交付（ADR-0078 v1.2：摒弃重型六阶段前端编排/执行 UI，写面交由 V2-S5 无前端 Agent 触发，V1 物理退役后移至生产切量后；v1.2 D3.3 定向例外：非 admin 可经围栏/脱敏 4C 产物 API 在 `V2RunMonitoringPanel` 只读查看与下载） | `docs/adr/ADR-0078-v2-frontend-openapi-ws-and-workbench.md :: ## 2. 决策` | 恢复手写大文件 `types.ts` 漂移、引入并行前端框架、绕过 ADR-0024 鉴权、回流重型前端编排 UI 或提前破坏现网 V1 实时/类型路径 |
 | `frontend-specialty-views` | concept | 前端专项结果展示架构（统一平台底座 + 按 `specialty_key` 装配的 3 个标准插槽 + 4 类数据形态原语复用；ADR-0079 v1.1 对齐 ADR-0078 v1.1 高频实时掌控面复用既有 `PlanRunDetailPage` 入口与独立子组件挂载；契约驱动、不以标签替代安全门禁） | `docs/adr/ADR-0079-frontend-specialty-view-slots.md :: ## 2. 决策` | 为单专项复制整套 `PlanRun` 页面壳子、在前端正则解析自由日志替代结构化 Schema，或四类原语无法覆盖新专项度量 |
 
 ---
@@ -340,3 +340,4 @@
 | 2026-12-02 | ADR-0058 v1.8（D13 双轨规划、Gate-0 入口首审、L4 真实用户入口验收与 #3950–#3953 收口，Owner 2026-12-02 裁决）：`batch-delivery` 行锚点（D8）与分层不变，不新增 Registry 字段或队列门禁，仅登记版本变化与验收主体独立边界 |
 | 2026-12-25 | ADR-0058 v1.9（D6 实证复发收口：#4622 / PR #4648 落地 FIFO 极窄双轴机械复核闸门，Owner 2026-12-24 选项 A 裁决）：`batch-delivery` 行锚点（D8）与分层不变，不新增 Registry 字段或 required checks，仅登记版本变化、同步 `batch-delivery` 复议触发器至 §6 v1.9 轴 3 棘轮与高危/自证 PR 的队列前置机械拦截边界 |
 | 2026-12-31 | ADR-0051 v1.10（Owner 2026-12-31 裁决，#4757）：D8 过渡登记簿门禁（`tools/dev/check_transitions.py`）取消 `due` 到期红灯阻断、改为仅输出提醒，并移除 4 条历史 V1 过渡项（保留期问题转出至 #4757）；`script-version-immutability` 行锚点（D1）与包不可变契约范围不变，仅登记版本变化 |
+| 2027-01-01 | **ADR-0076 v1.2 与 ADR-0078 v1.2（4C 自定义产物直传豁免与用户态只读面，批次 `V2-S6` U2 `#4769` / 载体 `#4767` v1.2，Owner `8251615848` 裁定）**：`ADR-0076` 新增 D6 登记 `stp-custom-artifacts` 原始字节流直传豁免（`UploadFileRaw` `zstd_verified=false`）与登录态只读列举/预签名下载契约（`plan_run_id` 围栏、200/503 脱敏降级、`attachment` 响应头、KV `job4c.<id>` 与同 epoch PG 合并规则、`v2.custom_artifact.uploaded` 事件）；`ADR-0078` D3 新增第 6–11 条登记 D3.3 定向例外（非 admin 可经上述用户态端点在 `V2RunMonitoringPanel` 读取 4C 子面板，零新前端路由/菜单、零改 `types.ts`）；`center-storage-model` 与 `frontend-feature-expansion` 两行锚点（`## 2. 决策`）与归属 key 不变，仅同步摘要与版本 |

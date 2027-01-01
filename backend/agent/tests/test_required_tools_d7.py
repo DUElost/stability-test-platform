@@ -18,6 +18,7 @@ import pytest
 from backend.agent.pipeline_engine import PipelineEngine
 from backend.agent.script_packages import inject_required_tools, verify_package
 from backend.agent.tool_requirements import (
+    RESERVED_ENV_KEYS,
     RequirementError,
     ToolRequirement,
     load_requirements,
@@ -62,12 +63,21 @@ def test_valid_declaration_sorted_by_family():
     ({"flashtool": {"version": "1.0", "env": "stp_flash_tool_dir"}}, "_DIR"),
     ({"flashtool": {"version": "1.0", "env": "STP_LOG_DIR"}}, "引擎自有"),
     ({"flashtool": {"version": "1.0", "env": "STP_AGENT_INSTALL_DIR"}}, "引擎自有"),
+    ({"flashtool": {"version": "1.0", "env": "STP_CUSTOM_ARTIFACT_DIR"}}, "引擎自有"),
     ({"../evil": _FLASH}, "族名"),
     ({"a": _FLASH, "b": _FLASH}, "占用"),
 ])
 def test_invalid_declarations_rejected(requires, fragment):
     with pytest.raises(RequirementError, match=fragment):
         parse_requirements({"requires_tools": requires})
+
+
+def test_custom_artifact_dir_env_is_reserved_engine_key():
+    assert "STP_CUSTOM_ARTIFACT_DIR" in RESERVED_ENV_KEYS
+    with pytest.raises(RequirementError, match="引擎自有"):
+        parse_requirements({
+            "requires_tools": {"fake4c": {"version": "1.0.0", "env": "STP_CUSTOM_ARTIFACT_DIR"}}
+        })
 
 
 def test_load_missing_file_is_empty_but_corrupt_file_raises(tmp_path):

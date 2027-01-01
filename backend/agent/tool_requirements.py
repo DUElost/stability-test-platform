@@ -40,7 +40,7 @@ _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 #: 注入键只允许 ``*_DIR`` 形态——语义就是「一个目录」，也把可写面收窄到不会撞 PATH/LD_* 之类。
 _ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_DIR$")
 #: 引擎自有的 ``*_DIR`` 步骤键（``pipeline_engine`` 先写入）——包内声明不得覆写引擎语义。
-RESERVED_ENV_KEYS = frozenset({"STP_LOG_DIR", "STP_AGENT_INSTALL_DIR"})
+RESERVED_ENV_KEYS = frozenset({"STP_LOG_DIR", "STP_AGENT_INSTALL_DIR", "STP_CUSTOM_ARTIFACT_DIR"})
 
 
 class RequirementError(ValueError):

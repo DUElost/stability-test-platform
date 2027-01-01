@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
+import json
 import logging
+import re
 import time
 from typing import Any, Callable, Optional, Sequence
 
@@ -21,6 +23,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.schemas.artifacts_v2 import V2InfraHealthOut
+from backend.api.schemas.monitoring_v2 import Custom4CJobSummaryOut
 from backend.core.database import AsyncSessionLocal
 from backend.core.nats_bus import (
     KV_JOB_PROGRESS,
@@ -29,6 +32,13 @@ from backend.core.nats_bus import (
     get_nats_bus,
     is_nats_enabled,
     is_nats_ready,
+)
+from backend.core.object_store import (
+    ObjectRole,
+    ObjectStoreClient,
+    ObjectStoreError,
+    get_object_store,
+    is_object_store_enabled,
 )
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import (
@@ -47,8 +57,17 @@ from backend.models.plan_run import PlanRun, PlanRunHost
 from backend.realtime import event_hub as event_hub_mod
 from backend.realtime.event_hub import is_ws_v2_enabled, publish_ui_event
 from backend.services.admission_v2 import classify_plan_run_engine
-from backend.services.artifact_store_v2 import collect_v2_infra_health
-from backend.services.errors import ServiceUnavailable
+from backend.services.artifact_store_v2 import (
+    _validate_role_scoped_key,
+    collect_v2_infra_health,
+    issue_presigned_download_detail,
+)
+from backend.services.errors import (
+    BadRequest,
+    Forbidden,
+    NotFound,
+    ServiceUnavailable,
+)
 from backend.services.log_funnel_v2 import get_log_funnel_consumer_status
 from backend.services.telemetry_kv import (
     get_presence_watcher_status,
@@ -730,6 +749,68 @@ async def _read_job_progress_events(
     return {jid: ev for jid, ev in results if ev is not None}
 
 
+_CUSTOM_4C_KV_KEY_PREFIX = "job4c."
+
+
+def _coerce_int_or_none(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_custom_4c_summary(
+    raw: Any,
+    *,
+    expected_job_id: int,
+    expected_epoch: Optional[int],
+) -> Optional[dict[str, Any]]:
+    """强类型校验 KV / PG 的 custom_4c JSON；代次或 job_id 不符、结构非法返回 None。"""
+    if not isinstance(raw, dict):
+        return None
+    raw_job_id = _coerce_int_or_none(raw.get("job_id"))
+    if raw_job_id is None or raw_job_id != int(expected_job_id):
+        return None
+    raw_epoch = _coerce_int_or_none(raw.get("execution_epoch"))
+    if expected_epoch is not None and raw_epoch is not None and raw_epoch != int(expected_epoch):
+        return None
+    try:
+        model = Custom4CJobSummaryOut.model_validate(raw)
+    except Exception:
+        return None
+    dumped = model.model_dump()
+    dumped["job_id"] = int(expected_job_id)
+    return dumped
+
+
+async def _read_custom_4c_kv_summaries(
+    bus: NatsBus,
+    job_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """从 job_progress KV 桶有界读取 job4c.<job_id> JSON；单键异常/坏 JSON 只降级不抛错。"""
+
+    async def _read_one(job_id: int) -> tuple[int, Optional[dict[str, Any]]]:
+        try:
+            raw = await bus.kv_get(KV_JOB_PROGRESS, f"{_CUSTOM_4C_KV_KEY_PREFIX}{job_id}")
+        except Exception:
+            return job_id, None
+        if not raw:
+            return job_id, None
+        try:
+            text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+            parsed = json.loads(text)
+        except Exception:
+            return job_id, None
+        if not isinstance(parsed, dict):
+            return job_id, None
+        return job_id, parsed
+
+    results = await asyncio.gather(*(_read_one(int(jid)) for jid in job_ids))
+    return {jid: data for jid, data in results if isinstance(data, dict)}
+
+
 async def build_plan_run_live_state(
     session: AsyncSession,
     plan_run_id: int,
@@ -787,6 +868,19 @@ async def build_plan_run_live_state(
     if active_bus is not None and job_ids:
         progress_by_job = await _read_job_progress_events(active_bus, job_ids)
 
+    non_terminal_job_ids = [
+        int(row["id"])
+        for row in job_rows
+        if str(row["status"] or "") not in _TERMINAL_JOB_STATUSES
+        and not (
+            states_by_job.get(int(row["id"])) is not None
+            and states_by_job[int(row["id"])].terminal_status is not None
+        )
+    ]
+    kv_4c_by_job: dict[int, dict[str, Any]] = {}
+    if active_bus is not None and non_terminal_job_ids:
+        kv_4c_by_job = await _read_custom_4c_kv_summaries(active_bus, non_terminal_job_ids)
+
     jobs_out: list[dict[str, Any]] = []
     blind_job_count = 0
     launch_receipt_count = 0
@@ -835,6 +929,32 @@ async def build_plan_run_live_state(
             if st is not None
             else int(ev.lease_fencing_token or 0) if ev is not None else 0
         )
+
+        ref_epoch: Optional[int] = None
+        if st is not None and st.execution_epoch is not None:
+            ref_epoch = int(st.execution_epoch)
+        elif ev is not None and ev.execution_epoch is not None:
+            ref_epoch = int(ev.execution_epoch)
+
+        pg_4c: Optional[dict[str, Any]] = None
+        if st is not None and isinstance(st.metrics_json, dict):
+            pg_4c = _validate_custom_4c_summary(
+                st.metrics_json.get("custom_4c"),
+                expected_job_id=jid,
+                expected_epoch=ref_epoch,
+            )
+        custom_4c: Optional[dict[str, Any]] = pg_4c
+        if not terminal and jid in kv_4c_by_job:
+            kv_4c = _validate_custom_4c_summary(
+                kv_4c_by_job[jid],
+                expected_job_id=jid,
+                expected_epoch=ref_epoch,
+            )
+            if kv_4c is not None:
+                if pg_4c is None or int(kv_4c["updated_at_unix_ms"]) >= int(
+                    pg_4c["updated_at_unix_ms"]
+                ):
+                    custom_4c = kv_4c
 
         six_stage_progress: list[dict[str, Any]] = []
         for idx, stage_key in enumerate(SIX_STAGE_KEYS, start=1):
@@ -943,6 +1063,7 @@ async def build_plan_run_live_state(
                         _iso(st.last_poll_ok_at) if st is not None else None
                     ),
                 },
+                "custom_4c": custom_4c,
                 "stream_state": {
                     "has_state": st is not None,
                     "collector_health_status": health_status,
@@ -1317,4 +1438,216 @@ async def build_plan_run_log_monitor(
         "device_count": len(all_devices),
         "risk_counts": dict(risk_counts),
         "representative_upload_counts": dict(upload_counts),
+    }
+
+
+# ── I5：4C 自定义产物用户态只读列举与预签名下载（#4769 / ADR-0076 v1.2 D6）──────────
+
+_CUSTOM_ARTIFACT_RUN_PREFIX_FMT = "custom-artifacts/{plan_run_id}/"
+_CUSTOM_4C_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _custom_artifacts_disabled_list_payload(plan_run_id: int) -> dict[str, Any]:
+    return {
+        "v2_enabled": False,
+        "plan_run_id": int(plan_run_id),
+        "items": [],
+        "truncated": False,
+        "next_cursor": None,
+        "degraded": False,
+        "degraded_code": None,
+    }
+
+
+def _custom_artifacts_degraded_list_payload(plan_run_id: int) -> dict[str, Any]:
+    return {
+        "v2_enabled": True,
+        "plan_run_id": int(plan_run_id),
+        "items": [],
+        "truncated": False,
+        "next_cursor": None,
+        "degraded": True,
+        "degraded_code": "V2_OBJECT_STORE_UNAVAILABLE",
+    }
+
+
+def _build_custom_artifact_item(raw_key: str, meta: Any, *, plan_run_id: int) -> dict[str, Any]:
+    run_prefix = _CUSTOM_ARTIFACT_RUN_PREFIX_FMT.format(plan_run_id=int(plan_run_id))
+    rel_to_run = raw_key[len(run_prefix):] if raw_key.startswith(run_prefix) else raw_key
+    item_job_id: Optional[int] = None
+    item_step_key: Optional[str] = None
+    rel_path = rel_to_run
+    parts = rel_to_run.split("/")
+    if len(parts) >= 2 and parts[0] == "jobs":
+        item_job_id = _coerce_int_or_none(parts[1])
+        if len(parts) >= 4 and parts[2] == "steps":
+            item_step_key = parts[3] or None
+            rel_path = "/".join(parts[4:])
+    etag = str(getattr(meta, "etag", "") or "").strip('"') or None
+    last_modified = _as_utc(getattr(meta, "last_modified", None))
+    return {
+        "object_key": raw_key,
+        "filename": raw_key.rsplit("/", 1)[-1],
+        "job_id": item_job_id,
+        "step_key": item_step_key,
+        "rel_path": rel_path,
+        "size_bytes": int(getattr(meta, "size_bytes", 0) or 0),
+        "last_modified": last_modified,
+        "etag": etag,
+    }
+
+
+async def list_plan_run_custom_artifacts(
+    session: AsyncSession,
+    plan_run_id: int,
+    *,
+    job_id: Optional[int] = None,
+    limit: int = 200,
+    cursor: Optional[str] = None,
+    store: Optional[ObjectStoreClient] = None,
+) -> dict[str, Any]:
+    """只读列举 custom-artifacts/{plan_run_id}/ 下对象；S3 异常返回 200 脱敏降级结构。"""
+    pid = int(plan_run_id)
+    if not is_monitoring_v2_enabled() or not is_object_store_enabled():
+        return _custom_artifacts_disabled_list_payload(pid)
+
+    run = await session.get(PlanRun, pid)
+    if run is None:
+        raise MonitoringV2Error(404, "V2_PLAN_RUN_NOT_FOUND", f"PlanRun {pid} not found")
+
+    if job_id is not None:
+        job_pk = (
+            await session.execute(
+                select(JobInstance.id).where(
+                    JobInstance.id == int(job_id),
+                    JobInstance.plan_run_id == pid,
+                )
+            )
+        ).scalar_one_or_none()
+        if job_pk is None:
+            raise MonitoringV2Error(
+                404,
+                "V2_JOB_NOT_FOUND",
+                f"Job {int(job_id)} not found in PlanRun {pid}",
+            )
+
+    prefix = _CUSTOM_ARTIFACT_RUN_PREFIX_FMT.format(plan_run_id=pid)
+    if job_id is not None:
+        prefix = f"{prefix}jobs/{int(job_id)}/"
+
+    client: Optional[ObjectStoreClient] = store
+    if client is None:
+        try:
+            client = get_object_store()
+        except ObjectStoreError:
+            client = None
+    if client is None:
+        logger.warning("v2_custom_artifacts_store_unavailable run=%s", pid)
+        return _custom_artifacts_degraded_list_payload(pid)
+
+    try:
+        page = await client.list_objects(
+            role=ObjectRole.CUSTOM_ARTIFACT,
+            prefix=prefix,
+            limit=int(limit),
+            start_after=cursor,
+        )
+        run_prefix = _CUSTOM_ARTIFACT_RUN_PREFIX_FMT.format(plan_run_id=pid)
+        items = [
+            _build_custom_artifact_item(str(meta.object_key), meta, plan_run_id=pid)
+            for meta in page.items
+            if meta is not None
+            and str(getattr(meta, "object_key", "") or "")
+            and not str(meta.object_key).endswith("/")
+            and str(meta.object_key).startswith(run_prefix)
+        ]
+        return {
+            "v2_enabled": True,
+            "plan_run_id": pid,
+            "items": items,
+            "truncated": bool(page.truncated),
+            "next_cursor": page.next_cursor,
+            "degraded": False,
+            "degraded_code": None,
+        }
+    except Exception:
+        logger.warning("v2_custom_artifacts_list_degraded run=%s", pid, exc_info=True)
+        return _custom_artifacts_degraded_list_payload(pid)
+
+
+async def issue_plan_run_custom_artifact_download_url(
+    session: AsyncSession,
+    plan_run_id: int,
+    *,
+    object_key: str,
+    ttl_seconds: int = 300,
+    store: Optional[ObjectStoreClient] = None,
+) -> dict[str, Any]:
+    """签发带 plan_run_id 围栏与 attachment 响应头的 4C 产物下载 URL（错误脱敏）。"""
+    pid = int(plan_run_id)
+    if not is_monitoring_v2_enabled() or not is_object_store_enabled():
+        raise MonitoringV2Error(
+            503, "V2_OBJECT_STORE_UNAVAILABLE", "object store is disabled or unavailable",
+        )
+
+    run = await session.get(PlanRun, pid)
+    if run is None:
+        raise MonitoringV2Error(404, "V2_PLAN_RUN_NOT_FOUND", f"PlanRun {pid} not found")
+
+    try:
+        safe_key = _validate_role_scoped_key(
+            ObjectRole.CUSTOM_ARTIFACT,
+            str(object_key or ""),
+            plan_run_id=pid,
+        )
+    except BadRequest as exc:
+        raise MonitoringV2Error(400, "INVALID_OBJECT_KEY", "object_key is invalid") from exc
+    except Forbidden as exc:
+        code = (
+            str(exc.detail.get("code"))
+            if isinstance(exc.detail, dict) and exc.detail.get("code")
+            else "OBJECT_KEY_PREFIX_FORBIDDEN"
+        )
+        raise MonitoringV2Error(403, code, "object_key is outside allowed 4C scope") from exc
+
+    raw_filename = safe_key.rsplit("/", 1)[-1]
+    safe_filename = _CUSTOM_4C_FILENAME_SAFE_RE.sub("_", raw_filename).lstrip(".")[:200]
+    if not safe_filename:
+        safe_filename = "artifact"
+    content_disposition = f'attachment; filename="{safe_filename}"'
+
+    client: Optional[ObjectStoreClient] = store
+    if client is None:
+        try:
+            client = get_object_store()
+        except ObjectStoreError as exc:
+            raise MonitoringV2Error(
+                503, "V2_OBJECT_STORE_UNAVAILABLE", "object store is temporarily unavailable",
+            ) from exc
+
+    try:
+        detail = await issue_presigned_download_detail(
+            role=ObjectRole.CUSTOM_ARTIFACT,
+            object_key=safe_key,
+            ttl_seconds=int(ttl_seconds),
+            require_exists=True,
+            plan_run_id=pid,
+            response_content_disposition=content_disposition,
+            store=client,
+        )
+    except NotFound as exc:
+        raise MonitoringV2Error(404, "OBJECT_NOT_FOUND", "object not found") from exc
+    except Exception as exc:
+        logger.warning("v2_custom_artifact_presign_download_failed run=%s", pid)
+        raise MonitoringV2Error(
+            503, "V2_OBJECT_STORE_UNAVAILABLE", "object store is temporarily unavailable",
+        ) from exc
+
+    return {
+        "download_url": detail.download_url,
+        "object_key": detail.object_key,
+        "filename": safe_filename,
+        "size_bytes": int(detail.size_bytes),
+        "expires_at": detail.expires_at,
+        "ttl_seconds": int(detail.ttl_seconds),
     }

@@ -1237,3 +1237,186 @@ async def test_pure_v1_run_live_state_and_log_monitor_do_not_mark_blind(
     assert alert["blind"] is False
     assert alert["reasons"] == []
     assert alert["state"] == "HEALTHY"
+
+
+
+# ── 9. live-state custom_4c 合并规则（#4767 v1.2 §2.3 / #4769 U2）─────────────────
+
+
+def _c4c_vector(job_id: int, *, epoch: int = 1, updated: int = 1767225600000, ticks: int = 3, message: str = "ok") -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "execution_epoch": epoch,
+        "updated_at_unix_ms": updated,
+        "ticks": ticks,
+        "errors": 0,
+        "upload_ok": 2,
+        "upload_errors": 0,
+        "steps": {
+            "s4c-freeze": {
+                "step_key": "s4c-freeze_4cc7f758",
+                "action_name": "custom_freeze_recovery",
+                "action_version": "1.0.0",
+                "ticks": ticks,
+                "errors": 0,
+                "last_outcome": "SUCCEEDED",
+                "last_message": message,
+                "last_tick_unix_ms": updated,
+                "last_metrics": {"recovery_count": 1},
+            }
+        },
+        "events": [
+            {
+                "ts_unix_ms": 1767225590000,
+                "step_id": "s4c-freeze",
+                "event": "systemui_restarted",
+                "detail": "1760->4032",
+            }
+        ],
+    }
+
+
+class _Custom4CKvBus(_FakeKvBus):
+    def __init__(self, kv=None, *, raise_on_keys: set[str] | None = None) -> None:
+        super().__init__(kv=kv)
+        self.raise_on_keys = set(raise_on_keys or ())
+        self.requested_keys: list[str] = []
+
+    async def kv_get(self, bucket: str, key: str) -> Optional[bytes]:
+        self.requested_keys.append(key)
+        if key in self.raise_on_keys:
+            raise RuntimeError("simulated NATS KV outage for job4c")
+        return await super().kv_get(bucket, key)
+
+
+@pytest.mark.asyncio
+async def test_live_state_custom_4c_merge_kv_pg_epoch_terminal_and_kv_errors(
+    monkeypatch, async_db_factory,
+):
+    plan_id, run_id = await _seed_plan_run(
+        async_db_factory,
+        run_context={"execution_engine": "v2"},
+        status=PlanRunStatus.RUNNING.value,
+    )
+
+    async def _mk_job(tag: str, *, job_status: str = JobStatus.RUNNING.value):
+        jid = await _seed_job(
+            async_db_factory, plan_id=plan_id, plan_run_id=run_id,
+            host_id=f"host-{tag}", serial=f"SER-{tag}",
+            job_status=job_status,
+        )
+        return jid
+
+    j_kv_newer = await _mk_job("kv-newer")
+    j_pg_newer = await _mk_job("pg-newer")
+    j_terminal = await _mk_job("terminal", job_status=JobStatus.COMPLETED.value)
+    j_cross_epoch = await _mk_job("cross-epoch")
+    j_kv_err = await _mk_job("kv-err")
+    j_bad_json = await _mk_job("bad-json")
+    j_no_4c = await _mk_job("no-4c")
+
+    pg_payloads = {
+        j_kv_newer: _c4c_vector(j_kv_newer, updated=1767225600000, ticks=1, message="pg-old"),
+        j_pg_newer: _c4c_vector(j_pg_newer, updated=1767225609000, ticks=7, message="pg-newer"),
+        j_terminal: _c4c_vector(j_terminal, updated=1767225600000, ticks=4, message="pg-terminal"),
+        j_cross_epoch: _c4c_vector(j_cross_epoch, epoch=2, updated=1767225603000, ticks=6, message="pg-epoch2"),
+        j_kv_err: _c4c_vector(j_kv_err, updated=1767225601000, ticks=3, message="pg-fallback"),
+        j_bad_json: _c4c_vector(j_bad_json, updated=1767225601000, ticks=8, message="pg-badjson"),
+        j_no_4c: None,
+    }
+
+    async with async_db_factory() as session:
+        for jid, pg_sum in pg_payloads.items():
+            row = V2JobStreamState(
+                job_id=jid, plan_run_id=run_id, root_plan_run_id=run_id,
+                host_id=f"h-{jid}", device_serial=f"s-{jid}", platform="MTK",
+                execution_epoch=2 if jid == j_cross_epoch else 1,
+                lease_fencing_token=1,
+                collector_health_status="OK", health_alert_active=False,
+                metrics_json={"custom_4c": pg_sum} if pg_sum is not None else {},
+                terminal_status="COMPLETED" if jid == j_terminal else None,
+            )
+            session.add(row)
+        await session.commit()
+
+    kv4c: dict[str, bytes] = {
+        f"job4c.{j_kv_newer}": json.dumps(
+            _c4c_vector(j_kv_newer, updated=1767225608000, ticks=5, message="kv-newer")
+        ).encode("utf-8"),
+        f"job4c.{j_pg_newer}": json.dumps(
+            _c4c_vector(j_pg_newer, updated=1767225602000, ticks=2, message="kv-older")
+        ).encode("utf-8"),
+        f"job4c.{j_terminal}": json.dumps(
+            _c4c_vector(j_terminal, updated=1767225699999, ticks=99, message="kv-should-not-win")
+        ).encode("utf-8"),
+        f"job4c.{j_cross_epoch}": json.dumps(
+            _c4c_vector(j_cross_epoch, epoch=1, updated=1767225699999, ticks=88, message="kv-old-epoch")
+        ).encode("utf-8"),
+        f"job4c.{j_bad_json}": b"{this-is-not-valid-json",
+    }
+
+    fake_bus = _Custom4CKvBus(
+        kv={KV_JOB_PROGRESS: kv4c},
+        raise_on_keys={f"job4c.{j_kv_err}"},
+    )
+    monkeypatch.setattr(nats_bus_mod, "_nats_bus", fake_bus)
+    await _set_v2_env(monkeypatch, STP_V2_NATS_ENABLED="1", STP_V2_WS_ENABLED="1")
+
+    app = _build_app(async_db_factory, role="user")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        resp = await client.get(f"/api/v2/plan-runs/{run_id}/live-state")
+    assert resp.status_code == 200, resp.text
+
+    jobs = {j["job_id"]: j for j in resp.json()["data"]["jobs"]}
+
+    got_kv = jobs[j_kv_newer]["custom_4c"]
+    assert got_kv is not None
+    assert got_kv["ticks"] == 5
+    assert got_kv["updated_at_unix_ms"] == 1767225608000
+    assert got_kv["steps"]["s4c-freeze"]["last_message"] == "kv-newer"
+    # 共享向量逐字段解析（强类型 schema 校验）
+    assert set(got_kv.keys()) == {
+        "job_id", "execution_epoch", "updated_at_unix_ms", "ticks", "errors",
+        "upload_ok", "upload_errors", "steps", "events",
+    }
+    step_sum = got_kv["steps"]["s4c-freeze"]
+    assert step_sum["step_key"] == "s4c-freeze_4cc7f758"
+    assert step_sum["action_name"] == "custom_freeze_recovery"
+    assert step_sum["action_version"] == "1.0.0"
+    assert step_sum["last_metrics"] == {"recovery_count": 1}
+    assert got_kv["events"] == [{
+        "ts_unix_ms": 1767225590000,
+        "step_id": "s4c-freeze",
+        "event": "systemui_restarted",
+        "detail": "1760->4032",
+    }]
+
+    assert jobs[j_pg_newer]["custom_4c"]["ticks"] == 7
+    assert jobs[j_terminal]["custom_4c"]["ticks"] == 4
+    assert jobs[j_terminal]["custom_4c"]["steps"]["s4c-freeze"]["last_message"] == "pg-terminal"
+    assert f"job4c.{j_terminal}" not in fake_bus.requested_keys
+
+    assert jobs[j_cross_epoch]["custom_4c"]["execution_epoch"] == 2
+    assert jobs[j_cross_epoch]["custom_4c"]["ticks"] == 6
+
+    assert jobs[j_kv_err]["custom_4c"]["ticks"] == 3
+    assert jobs[j_kv_err]["custom_4c"]["steps"]["s4c-freeze"]["last_message"] == "pg-fallback"
+    assert jobs[j_bad_json]["custom_4c"]["ticks"] == 8
+    assert jobs[j_no_4c]["custom_4c"] is None
+
+    # KV 整桶抛错降级（bus 存在但所有 kv_get 均抛异常）同样返回 200 + PG 兜底
+    class _AllKvFailBus(_Custom4CKvBus):
+        async def kv_get(self, bucket: str, key: str):
+            raise RuntimeError("all kv unavailable")
+
+    monkeypatch.setattr(nats_bus_mod, "_nats_bus", _AllKvFailBus())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        r2 = await client.get(f"/api/v2/plan-runs/{run_id}/live-state")
+    assert r2.status_code == 200, r2.text
+    j2 = {j["job_id"]: j for j in r2.json()["data"]["jobs"]}
+    assert j2[j_kv_newer]["custom_4c"]["ticks"] == 1
+    assert j2[j_kv_newer]["custom_4c"]["steps"]["s4c-freeze"]["last_message"] == "pg-old"

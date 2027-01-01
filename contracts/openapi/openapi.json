@@ -1616,6 +1616,58 @@
         "title": "ApiResponse[CompleteUploadOut]",
         "type": "object"
       },
+      "ApiResponse_CustomArtifactDownloadUrlOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomArtifactDownloadUrlOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[CustomArtifactDownloadUrlOut]",
+        "type": "object"
+      },
+      "ApiResponse_CustomArtifactListOut_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomArtifactListOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiResponse[CustomArtifactListOut]",
+        "type": "object"
+      },
       "ApiResponse_DedupAgentConfigReloadOut_": {
         "properties": {
           "data": {
@@ -6722,6 +6774,309 @@
           "processes"
         ],
         "title": "ControlPlanePanel",
+        "type": "object"
+      },
+      "Custom4CEventOut": {
+        "properties": {
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "event": {
+            "default": "",
+            "title": "Event",
+            "type": "string"
+          },
+          "step_id": {
+            "default": "",
+            "title": "Step Id",
+            "type": "string"
+          },
+          "ts_unix_ms": {
+            "default": 0,
+            "title": "Ts Unix Ms",
+            "type": "integer"
+          }
+        },
+        "title": "Custom4CEventOut",
+        "type": "object"
+      },
+      "Custom4CJobSummaryOut": {
+        "properties": {
+          "errors": {
+            "default": 0,
+            "title": "Errors",
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/Custom4CEventOut"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "execution_epoch": {
+            "default": 0,
+            "title": "Execution Epoch",
+            "type": "integer"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer"
+          },
+          "steps": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Custom4CStepSummaryOut"
+            },
+            "title": "Steps",
+            "type": "object"
+          },
+          "ticks": {
+            "default": 0,
+            "title": "Ticks",
+            "type": "integer"
+          },
+          "updated_at_unix_ms": {
+            "default": 0,
+            "title": "Updated At Unix Ms",
+            "type": "integer"
+          },
+          "upload_errors": {
+            "default": 0,
+            "title": "Upload Errors",
+            "type": "integer"
+          },
+          "upload_ok": {
+            "default": 0,
+            "title": "Upload Ok",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "Custom4CJobSummaryOut",
+        "type": "object"
+      },
+      "Custom4CStepSummaryOut": {
+        "properties": {
+          "action_name": {
+            "default": "",
+            "title": "Action Name",
+            "type": "string"
+          },
+          "action_version": {
+            "default": "",
+            "title": "Action Version",
+            "type": "string"
+          },
+          "errors": {
+            "default": 0,
+            "title": "Errors",
+            "type": "integer"
+          },
+          "last_message": {
+            "default": "",
+            "title": "Last Message",
+            "type": "string"
+          },
+          "last_metrics": {
+            "additionalProperties": true,
+            "title": "Last Metrics",
+            "type": "object"
+          },
+          "last_outcome": {
+            "default": "",
+            "title": "Last Outcome",
+            "type": "string"
+          },
+          "last_tick_unix_ms": {
+            "default": 0,
+            "title": "Last Tick Unix Ms",
+            "type": "integer"
+          },
+          "step_key": {
+            "default": "",
+            "title": "Step Key",
+            "type": "string"
+          },
+          "ticks": {
+            "default": 0,
+            "title": "Ticks",
+            "type": "integer"
+          }
+        },
+        "title": "Custom4CStepSummaryOut",
+        "type": "object"
+      },
+      "CustomArtifactDownloadUrlOut": {
+        "properties": {
+          "download_url": {
+            "title": "Download Url",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "object_key": {
+            "title": "Object Key",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "ttl_seconds": {
+            "title": "Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "download_url",
+          "object_key",
+          "filename",
+          "size_bytes",
+          "expires_at",
+          "ttl_seconds"
+        ],
+        "title": "CustomArtifactDownloadUrlOut",
+        "type": "object"
+      },
+      "CustomArtifactItemOut": {
+        "properties": {
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "last_modified": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Modified"
+          },
+          "object_key": {
+            "title": "Object Key",
+            "type": "string"
+          },
+          "rel_path": {
+            "default": "",
+            "title": "Rel Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "step_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Key"
+          }
+        },
+        "required": [
+          "object_key",
+          "filename"
+        ],
+        "title": "CustomArtifactItemOut",
+        "type": "object"
+      },
+      "CustomArtifactListOut": {
+        "properties": {
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "degraded_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Code"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CustomArtifactItemOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "plan_run_id": {
+            "title": "Plan Run Id",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "v2_enabled": {
+            "default": true,
+            "title": "V2 Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plan_run_id"
+        ],
+        "title": "CustomArtifactListOut",
         "type": "object"
       },
       "DailyCompletionPoint": {
@@ -15978,6 +16333,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/StageProgressOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "custom_4c": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Custom4CJobSummaryOut"
               },
               {
                 "type": "null"
@@ -48638,6 +49003,170 @@
         "summary": "Post Abort Plan Run V2",
         "tags": [
           "abort-v2"
+        ]
+      }
+    },
+    "/api/v2/plan-runs/{plan_run_id}/custom-artifacts": {
+      "get": {
+        "description": "登录态（含非 admin）只读列举 4C 自定义产物；S3 异常 200 降级脱敏，V2 关 200 v2_enabled=false。",
+        "operationId": "get_v2_plan_run_custom_artifacts_api_v2_plan_runs__plan_run_id__custom_artifacts_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "job_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Job Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_CustomArtifactListOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 Plan Run Custom Artifacts",
+        "tags": [
+          "monitoring-v2"
+        ]
+      }
+    },
+    "/api/v2/plan-runs/{plan_run_id}/custom-artifacts/download-url": {
+      "get": {
+        "description": "登录态（含非 admin）签发 4C 产物短时效下载 URL（plan_run_id 围栏 + 服务端脱敏）。",
+        "operationId": "get_v2_plan_run_custom_artifact_download_url_api_v2_plan_runs__plan_run_id__custom_artifacts_download_url_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_run_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Run Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "object_key",
+            "required": true,
+            "schema": {
+              "maxLength": 512,
+              "title": "Object Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ttl_seconds",
+            "required": false,
+            "schema": {
+              "default": 300,
+              "maximum": 900,
+              "minimum": 60,
+              "title": "Ttl Seconds",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_CustomArtifactDownloadUrlOut_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get V2 Plan Run Custom Artifact Download Url",
+        "tags": [
+          "monitoring-v2"
         ]
       }
     },

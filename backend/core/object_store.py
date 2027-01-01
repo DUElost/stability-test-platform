@@ -108,6 +108,13 @@ class StoredObjectMeta:
     metadata: dict[str, str]
 
 
+@dataclass(frozen=True)
+class ObjectListPage:
+    items: list[StoredObjectMeta]
+    truncated: bool
+    next_cursor: Optional[str]
+
+
 class ObjectStoreClient:
     """MinIO / S3 异步端口，分离内部管理端点与对外预签名端点防止 SigV4 Host 漂移。"""
 
@@ -213,8 +220,9 @@ class ObjectStoreClient:
         role: ObjectRole,
         object_key: str,
         ttl_seconds: Optional[int] = None,
+        response_headers: Optional[dict[str, str]] = None,
     ) -> PresignedUrlGrant:
-        """离线签发短时效 HTTP GET 预签名下载 URL。"""
+        """离线签发短时效 HTTP GET 预签名下载 URL（可透传 response-* 覆盖响应头）。"""
         safe_key = validate_object_key(object_key)
         bucket = self.bucket_for_role(role)
         ttl = int(ttl_seconds or self._settings.stp_v2_object_store_presign_ttl_seconds)
@@ -223,6 +231,7 @@ class ObjectStoreClient:
             bucket,
             safe_key,
             expires=timedelta(seconds=ttl),
+            response_headers=response_headers,
         )
         return PresignedUrlGrant(
             url=url,
@@ -258,6 +267,91 @@ class ObjectStoreClient:
         safe_key = validate_object_key(object_key)
         bucket = self.bucket_for_role(role)
         return await asyncio.to_thread(self._stat_object_sync, bucket, safe_key)
+
+    def _list_objects_sync(
+        self,
+        bucket: str,
+        prefix: str,
+        limit: int,
+        start_after: Optional[str],
+    ) -> ObjectListPage:
+        bounded_limit = max(1, int(limit))
+        collected: list[StoredObjectMeta] = []
+        iterator = None
+        try:
+            iterator = self._admin_client.list_objects(
+                bucket,
+                prefix=prefix,
+                recursive=True,
+                start_after=start_after,
+            )
+            for obj in iterator:
+                obj_name = str(getattr(obj, "object_name", "") or "")
+                if not obj_name or obj_name.endswith("/"):
+                    continue
+                collected.append(
+                    StoredObjectMeta(
+                        bucket=bucket,
+                        object_key=obj_name,
+                        size_bytes=int(getattr(obj, "size", 0) or 0),
+                        etag=str(getattr(obj, "etag", "") or "").strip('"'),
+                        content_type=str(getattr(obj, "content_type", "") or ""),
+                        last_modified=getattr(obj, "last_modified", None),
+                        metadata={},
+                    )
+                )
+                if len(collected) >= bounded_limit + 1:
+                    break
+        except S3Error as exc:
+            raise ObjectStoreError(
+                f"ObjectStore list_objects failed ({exc.code})"
+            ) from exc
+        except (MinioException, Urllib3HTTPError, OSError) as exc:
+            raise ObjectStoreError("ObjectStore list_objects transport failed") from exc
+        finally:
+            close_fn = getattr(iterator, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        truncated = len(collected) > bounded_limit
+        page_items = collected[:bounded_limit]
+        next_cursor = page_items[-1].object_key if truncated and page_items else None
+        return ObjectListPage(
+            items=page_items,
+            truncated=truncated,
+            next_cursor=next_cursor,
+        )
+
+    async def list_objects(
+        self,
+        *,
+        role: ObjectRole,
+        prefix: str,
+        limit: int = 200,
+        start_after: Optional[str] = None,
+    ) -> ObjectListPage:
+        """Bounded S3 listing offloaded via asyncio.to_thread (reads at most limit+1)."""
+        if (
+            not isinstance(prefix, str)
+            or not prefix
+            or len(prefix) > _MAX_OBJECT_KEY_LEN
+            or prefix.startswith("/")
+            or chr(92) in prefix
+            or ".." in prefix.split("/")
+        ):
+            raise InvalidObjectKeyError("prefix must be a safe relative object prefix")
+        if start_after is not None and not isinstance(start_after, str):
+            raise InvalidObjectKeyError("start_after must be a string when provided")
+        bucket = self.bucket_for_role(role)
+        return await asyncio.to_thread(
+            self._list_objects_sync,
+            bucket,
+            prefix,
+            max(1, int(limit)),
+            start_after,
+        )
 
     def _put_bytes_sync(
         self,

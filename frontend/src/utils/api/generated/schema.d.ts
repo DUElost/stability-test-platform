@@ -5712,6 +5712,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/plan-runs/{plan_run_id}/custom-artifacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 Plan Run Custom Artifacts
+         * @description 登录态（含非 admin）只读列举 4C 自定义产物；S3 异常 200 降级脱敏，V2 关 200 v2_enabled=false。
+         */
+        get: operations["get_v2_plan_run_custom_artifacts_api_v2_plan_runs__plan_run_id__custom_artifacts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/plan-runs/{plan_run_id}/custom-artifacts/download-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get V2 Plan Run Custom Artifact Download Url
+         * @description 登录态（含非 admin）签发 4C 产物短时效下载 URL（plan_run_id 围栏 + 服务端脱敏）。
+         */
+        get: operations["get_v2_plan_run_custom_artifact_download_url_api_v2_plan_runs__plan_run_id__custom_artifacts_download_url_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/plan-runs/{plan_run_id}/live-state": {
         parameters: {
             query?: never;
@@ -6760,6 +6800,16 @@ export interface components {
         /** ApiResponse[CompleteUploadOut] */
         ApiResponse_CompleteUploadOut_: {
             data?: components["schemas"]["CompleteUploadOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[CustomArtifactDownloadUrlOut] */
+        ApiResponse_CustomArtifactDownloadUrlOut_: {
+            data?: components["schemas"]["CustomArtifactDownloadUrlOut"] | null;
+            error?: components["schemas"]["ErrorDetail"] | null;
+        };
+        /** ApiResponse[CustomArtifactListOut] */
+        ApiResponse_CustomArtifactListOut_: {
+            data?: components["schemas"]["CustomArtifactListOut"] | null;
             error?: components["schemas"]["ErrorDetail"] | null;
         };
         /** ApiResponse[DedupAgentConfigReloadOut] */
@@ -8193,6 +8243,186 @@ export interface components {
             node: components["schemas"]["NodeIdentity"];
             processes: components["schemas"]["HostProcessMemoryPanel"];
             system: components["schemas"]["NodeSystem"];
+        };
+        /** Custom4CEventOut */
+        Custom4CEventOut: {
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /**
+             * Event
+             * @default
+             */
+            event: string;
+            /**
+             * Step Id
+             * @default
+             */
+            step_id: string;
+            /**
+             * Ts Unix Ms
+             * @default 0
+             */
+            ts_unix_ms: number;
+        };
+        /** Custom4CJobSummaryOut */
+        Custom4CJobSummaryOut: {
+            /**
+             * Errors
+             * @default 0
+             */
+            errors: number;
+            /** Events */
+            events?: components["schemas"]["Custom4CEventOut"][];
+            /**
+             * Execution Epoch
+             * @default 0
+             */
+            execution_epoch: number;
+            /** Job Id */
+            job_id: number;
+            /** Steps */
+            steps?: {
+                [key: string]: components["schemas"]["Custom4CStepSummaryOut"];
+            };
+            /**
+             * Ticks
+             * @default 0
+             */
+            ticks: number;
+            /**
+             * Updated At Unix Ms
+             * @default 0
+             */
+            updated_at_unix_ms: number;
+            /**
+             * Upload Errors
+             * @default 0
+             */
+            upload_errors: number;
+            /**
+             * Upload Ok
+             * @default 0
+             */
+            upload_ok: number;
+        };
+        /** Custom4CStepSummaryOut */
+        Custom4CStepSummaryOut: {
+            /**
+             * Action Name
+             * @default
+             */
+            action_name: string;
+            /**
+             * Action Version
+             * @default
+             */
+            action_version: string;
+            /**
+             * Errors
+             * @default 0
+             */
+            errors: number;
+            /**
+             * Last Message
+             * @default
+             */
+            last_message: string;
+            /** Last Metrics */
+            last_metrics?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Last Outcome
+             * @default
+             */
+            last_outcome: string;
+            /**
+             * Last Tick Unix Ms
+             * @default 0
+             */
+            last_tick_unix_ms: number;
+            /**
+             * Step Key
+             * @default
+             */
+            step_key: string;
+            /**
+             * Ticks
+             * @default 0
+             */
+            ticks: number;
+        };
+        /** CustomArtifactDownloadUrlOut */
+        CustomArtifactDownloadUrlOut: {
+            /** Download Url */
+            download_url: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Filename */
+            filename: string;
+            /** Object Key */
+            object_key: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Ttl Seconds */
+            ttl_seconds: number;
+        };
+        /** CustomArtifactItemOut */
+        CustomArtifactItemOut: {
+            /** Etag */
+            etag?: string | null;
+            /** Filename */
+            filename: string;
+            /** Job Id */
+            job_id?: number | null;
+            /** Last Modified */
+            last_modified?: string | null;
+            /** Object Key */
+            object_key: string;
+            /**
+             * Rel Path
+             * @default
+             */
+            rel_path: string;
+            /**
+             * Size Bytes
+             * @default 0
+             */
+            size_bytes: number;
+            /** Step Key */
+            step_key?: string | null;
+        };
+        /** CustomArtifactListOut */
+        CustomArtifactListOut: {
+            /**
+             * Degraded
+             * @default false
+             */
+            degraded: boolean;
+            /** Degraded Code */
+            degraded_code?: string | null;
+            /** Items */
+            items?: components["schemas"]["CustomArtifactItemOut"][];
+            /** Next Cursor */
+            next_cursor?: string | null;
+            /** Plan Run Id */
+            plan_run_id: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /**
+             * V2 Enabled
+             * @default true
+             */
+            v2_enabled: boolean;
         };
         /** DailyCompletionPoint */
         DailyCompletionPoint: {
@@ -12034,6 +12264,7 @@ export interface components {
         JobLiveStateOut: {
             collector_health?: components["schemas"]["CollectorHealthOut"];
             current_stage?: components["schemas"]["StageProgressOut"] | null;
+            custom_4c?: components["schemas"]["Custom4CJobSummaryOut"] | null;
             /**
              * Device Serial
              * @default
@@ -27898,6 +28129,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_V2AbortPlanRunOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_plan_run_custom_artifacts_api_v2_plan_runs__plan_run_id__custom_artifacts_get: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+                job_id?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_CustomArtifactListOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v2_plan_run_custom_artifact_download_url_api_v2_plan_runs__plan_run_id__custom_artifacts_download_url_get: {
+        parameters: {
+            query: {
+                object_key: string;
+                ttl_seconds?: number;
+            };
+            header?: never;
+            path: {
+                plan_run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_CustomArtifactDownloadUrlOut_"];
                 };
             };
             /** @description Validation Error */

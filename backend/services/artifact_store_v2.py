@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
-import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
+import re
 from typing import Optional
 
 from backend.api.schemas.artifacts_v2 import (
@@ -25,12 +27,14 @@ from backend.core.object_store import (
     ObjectRole,
     ObjectStoreClient,
     ObjectStoreError,
+    StoredObjectMeta,
     get_object_store,
     is_object_store_enabled,
     is_object_store_ready,
     validate_object_key,
     validate_sha256,
 )
+from backend.realtime.event_hub import is_ws_v2_enabled, publish_ui_event
 from backend.core.proto_v2 import agent_v2_pb2
 from backend.services.errors import (
     BadRequest,
@@ -49,6 +53,19 @@ _ROLE_REQUIRED_PREFIX: dict[ObjectRole, str] = {
     ObjectRole.FIRMWARE: "firmware/",
     ObjectRole.TOOL: "tools/",
 }
+
+_CUSTOM_ARTIFACT_KEY_RE = re.compile(r"^custom-artifacts/(\d+)/jobs/(\d+)/")
+
+
+@dataclass(frozen=True)
+class PresignedDownloadDetail:
+    download_url: str
+    method: str
+    bucket: str
+    object_key: str
+    size_bytes: int
+    expires_at: datetime
+    ttl_seconds: int
 
 
 def _require_store(store: Optional[ObjectStoreClient]) -> ObjectStoreClient:
@@ -219,6 +236,34 @@ async def verify_completed_upload(
                 exc_info=True,
             )
 
+    if req.role == ObjectRole.CUSTOM_ARTIFACT and is_ws_v2_enabled():
+        try:
+            plan_run_id = req.plan_run_id
+            job_id = req.job_id
+            key_match = _CUSTOM_ARTIFACT_KEY_RE.match(safe_key)
+            if plan_run_id is None and key_match is not None:
+                plan_run_id = int(key_match.group(1))
+            if job_id is None and key_match is not None:
+                job_id = int(key_match.group(2))
+            if plan_run_id is not None and job_id is not None:
+                await publish_ui_event(
+                    f"plan_run:{int(plan_run_id)}",
+                    "v2.custom_artifact.uploaded",
+                    {
+                        "plan_run_id": int(plan_run_id),
+                        "job_id": int(job_id),
+                        "object_key": meta.object_key,
+                        "size_bytes": int(meta.size_bytes),
+                        "uploaded_at_unix_ms": int(now.timestamp() * 1000),
+                    },
+                )
+        except Exception:
+            logger.warning(
+                "v2_custom_artifact_uploaded_ws_publish_failed key=%s",
+                safe_key,
+                exc_info=True,
+            )
+
     return CompleteUploadOut(
         verified=True,
         bucket=meta.bucket,
@@ -231,18 +276,21 @@ async def verify_completed_upload(
     )
 
 
-async def issue_presigned_download(
+async def issue_presigned_download_detail(
     *,
     role: ObjectRole,
     object_key: str,
     ttl_seconds: Optional[int] = None,
     require_exists: bool = True,
+    plan_run_id: Optional[int] = None,
+    response_content_disposition: Optional[str] = None,
     store: Optional[ObjectStoreClient] = None,
-) -> PresignDownloadOut:
-    """校验对象存在性（默认开启）并签发短时效 HTTP GET 预签名下载 URL。"""
+) -> PresignedDownloadDetail:
+    """单次 stat_object 核验并签发预签名 GET，额外携带 size_bytes（不改公共 Schema）。"""
     client = _require_store(store)
-    safe_key = _validate_role_scoped_key(role, object_key)
+    safe_key = _validate_role_scoped_key(role, object_key, plan_run_id=plan_run_id)
 
+    meta: Optional[StoredObjectMeta] = None
     if require_exists:
         try:
             meta = await client.stat_object(role=role, object_key=safe_key)
@@ -258,14 +306,57 @@ async def issue_presigned_download(
                 }
             )
 
-    grant = client.presign_get(role=role, object_key=safe_key, ttl_seconds=ttl_seconds)
-    return PresignDownloadOut(
+    if response_content_disposition:
+        grant = client.presign_get(
+            role=role,
+            object_key=safe_key,
+            ttl_seconds=ttl_seconds,
+            response_headers={"response-content-disposition": response_content_disposition},
+        )
+    else:
+        grant = client.presign_get(
+            role=role,
+            object_key=safe_key,
+            ttl_seconds=ttl_seconds,
+        )
+    return PresignedDownloadDetail(
         download_url=grant.url,
         method=grant.method,
         bucket=grant.bucket,
         object_key=grant.object_key,
+        size_bytes=int(meta.size_bytes) if meta is not None else 0,
         expires_at=grant.expires_at,
         ttl_seconds=grant.ttl_seconds,
+    )
+
+
+async def issue_presigned_download(
+    *,
+    role: ObjectRole,
+    object_key: str,
+    ttl_seconds: Optional[int] = None,
+    require_exists: bool = True,
+    plan_run_id: Optional[int] = None,
+    response_content_disposition: Optional[str] = None,
+    store: Optional[ObjectStoreClient] = None,
+) -> PresignDownloadOut:
+    """校验对象存在性（默认开启）并签发短时效 HTTP GET 预签名下载 URL。"""
+    detail = await issue_presigned_download_detail(
+        role=role,
+        object_key=object_key,
+        ttl_seconds=ttl_seconds,
+        require_exists=require_exists,
+        plan_run_id=plan_run_id,
+        response_content_disposition=response_content_disposition,
+        store=store,
+    )
+    return PresignDownloadOut(
+        download_url=detail.download_url,
+        method=detail.method,
+        bucket=detail.bucket,
+        object_key=detail.object_key,
+        expires_at=detail.expires_at,
+        ttl_seconds=detail.ttl_seconds,
     )
 
 

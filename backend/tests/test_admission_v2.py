@@ -35,8 +35,11 @@ from backend.models.plan_run import PlanRun, PlanRunHost, PlanRunTargetDevice
 from backend.models.script import Script
 import backend.services.admission_v2 as admission_v2_mod
 from backend.services.admission_v2 import (
+    _build_v2_wire_step_specs,
+    _build_wire_step_specs,
     admit_plan_run_v2,
     classify_plan_run_engine,
+    compile_v2_steps,
     evaluate_hosts_from_kv,
     evaluate_plan_run_readiness_v2,
     flush_pending_dispatches_v2,
@@ -1181,3 +1184,200 @@ async def test_admission_v2_plan_run_lock_does_not_block_child_fk_key_share(
         assert holder_result is True
     else:
         assert holder_result == "admitted"
+
+
+
+# ── 4C 编译固化与双路径 wire spec 兜底（#4767 v1.2 §2.4 / #4769 U2）────────────────
+
+
+def test_compile_v2_steps_custom_4c_canonical_defaults():
+    snapshot = {
+        "workflow_version": 2,
+        "plan": {"specialty_key": "ops"},
+        "v2_steps": [
+            {
+                "step_id": "c4c-default",
+                "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+                "action": "script:custom_freeze_recovery",
+                "action_version": "1.0.0",
+                "params": {},
+            },
+            {
+                "step_id": "c4c-explicit",
+                "stage": "loop_4c_custom",
+                "sort_order": 1,
+                "action": "script:custom_memleak_monitor@1.0.0",
+                "params": {},
+                "non_fatal": False,
+                "interval_seconds": 30,
+                "timeout_seconds": 600,
+            },
+            {
+                "step_id": "c4c-bad-wire-values",
+                "stage": 6,
+                "sort_order": 2,
+                "action": "script:custom_layer_leak_monitor",
+                "action_version": "1.0.0",
+                "params": {},
+                "non_fatal": False,
+                "interval_seconds": 0,
+                "timeout_seconds": 0,
+            },
+        ],
+    }
+    canonical = compile_v2_steps(snapshot)
+    assert len(canonical) == 3
+    for step in canonical:
+        assert step["stage"] == "WORKFLOW_STAGE_LOOP_4C_CUSTOM"
+        assert step["non_fatal"] is True
+        assert step["interval_seconds"] >= 10
+        assert step["timeout_seconds"] >= 5
+    assert canonical[0]["interval_seconds"] == 60
+    assert canonical[0]["timeout_seconds"] == 120
+    assert canonical[1]["interval_seconds"] == 30
+    assert canonical[1]["timeout_seconds"] == 600
+    assert canonical[2]["interval_seconds"] == 60
+    assert canonical[2]["timeout_seconds"] == 120
+    # 非 4C 步骤的可选时序字段原样保留
+    non_4c = compile_v2_steps({
+        "workflow_version": 2,
+        "plan": {"specialty_key": "ops"},
+        "v2_steps": [{
+            "step_id": "pre-1",
+            "stage": "WORKFLOW_STAGE_PRE_TEST",
+            "action": "script:sync_device_time",
+            "action_version": "1.0.1",
+            "non_fatal": False,
+        }],
+    })[0]
+    assert non_4c["non_fatal"] is False
+    assert "interval_seconds" not in non_4c
+
+
+def test_build_v2_wire_step_specs_custom_4c_dual_fallback_no_false_or_zero():
+    canonical_steps = [
+        {
+            "step_id": "c4c-wire-1",
+            "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+            "action_kind": "ACTION_KIND_SCRIPT",
+            "action_name": "custom_freeze_recovery",
+            "action_version": "1.0.0",
+            "params": {},
+            "non_fatal": False,
+            "timeout_seconds": 0,
+            "interval_seconds": 0,
+            "enabled": True,
+        },
+        {
+            "step_id": "c4c-wire-2",
+            "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+            "action_kind": "ACTION_KIND_SCRIPT",
+            "action_name": "custom_memleak_monitor",
+            "action_version": "1.0.0",
+            "params": {},
+            "non_fatal": False,
+            "timeout_seconds": -3,
+            "interval_seconds": -1,
+            "enabled": True,
+        },
+        {
+            "step_id": "non-4c-wire",
+            "stage": "WORKFLOW_STAGE_PRE_TEST",
+            "action_kind": "ACTION_KIND_SCRIPT",
+            "action_name": "sync_device_time",
+            "action_version": "1.0.1",
+            "params": {},
+            "non_fatal": False,
+            "timeout_seconds": 0,
+            "interval_seconds": 0,
+            "enabled": True,
+        },
+    ]
+    wire = _build_v2_wire_step_specs(canonical_steps, {("custom_freeze_recovery", "1.0.0"): "a" * 64})
+    assert len(wire) == 3
+    for s in wire[:2]:
+        assert s["stage"] == int(agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM)
+        assert s["non_fatal"] is True
+        assert s["timeout_seconds"] > 0
+        assert s["interval_seconds"] > 0
+    assert wire[0]["timeout_seconds"] == 120
+    assert wire[0]["interval_seconds"] == 60
+    # 非 4C 不受影响
+    assert wire[2]["non_fatal"] is False
+    assert wire[2]["timeout_seconds"] == 0
+
+
+def test_build_wire_step_specs_custom_4c_v1_mixed_path_fallback():
+    pipeline_def = {
+        "init": [
+            {
+                "step_id": "c4c-init-v2stage",
+                "action": "script:custom_freeze_recovery",
+                "version": "1.0.0",
+                "params": {},
+                "non_fatal": False,
+                "timeout_seconds": 0,
+            },
+            {
+                "step_id": "c4c-init-raw-stage",
+                "action": "script:custom_layer_leak_monitor",
+                "version": "1.0.0",
+                "params": {},
+                "stage": "loop_4c_custom",
+                "non_fatal": False,
+                "timeout_seconds": 0,
+                "interval_seconds": 0,
+            },
+            {
+                "step_id": "plain-init",
+                "action": "script:sync_device_time",
+                "version": "1.0.1",
+                "params": {},
+                "non_fatal": False,
+                "timeout_seconds": 0,
+            },
+        ],
+        "patrol": {
+            "interval_seconds": 0,
+            "steps": [
+                {
+                    "step_id": "c4c-patrol-wf",
+                    "action": "script:custom_memleak_monitor",
+                    "version": "1.0.0",
+                    "params": {},
+                    "non_fatal": False,
+                    "timeout_seconds": 0,
+                },
+            ],
+        },
+        "teardown": [],
+    }
+    plan_snapshot = {
+        "steps": [
+            {"step_key": "c4c-init-v2stage", "stage": "init", "v2_stage": "loop_4c_custom"},
+            {"step_key": "c4c-patrol-wf", "stage": "patrol", "workflow_stage": "loop_4c_custom"},
+        ]
+    }
+    wire = _build_wire_step_specs(pipeline_def, plan_snapshot, {})
+    by_id = {s["step_id"]: s for s in wire}
+
+    s1 = by_id["c4c-init-v2stage"]
+    assert s1["stage"] == int(agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM)
+    assert s1["non_fatal"] is True
+    assert s1["timeout_seconds"] == 120
+    assert s1["interval_seconds"] == 60
+
+    s2 = by_id["c4c-init-raw-stage"]
+    assert s2["non_fatal"] is True
+    assert s2["timeout_seconds"] > 0
+    assert s2["interval_seconds"] > 0
+
+    s3 = by_id["c4c-patrol-wf"]
+    assert s3["stage"] == int(agent_v2_pb2.WORKFLOW_STAGE_LOOP_4C_CUSTOM)
+    assert s3["non_fatal"] is True
+    assert s3["timeout_seconds"] == 120
+    assert s3["interval_seconds"] == 60
+
+    plain = by_id["plain-init"]
+    assert plain["non_fatal"] is False
+    assert plain["timeout_seconds"] == 0
