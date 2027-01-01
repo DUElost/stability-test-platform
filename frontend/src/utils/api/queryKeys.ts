@@ -265,6 +265,8 @@ export const v2Keys = {
     ['v2', 'plan-run-live-state', planRunId] as const,
   planRunLogMonitor: (planRunId: number) =>
     ['v2', 'plan-run-log-monitor', planRunId] as const,
+  planRunCustomArtifactsAll: (planRunId: number) => ['v2', 'plan-run-custom-artifacts', planRunId] as const,
+  planRunCustomArtifacts: (planRunId: number, params: Record<string, unknown> = {}) => ['v2', 'plan-run-custom-artifacts', planRunId, params] as const,
   deliveryProjection: (planRunId: number) =>
     ['v2', 'delivery-projection', planRunId] as const,
   deliveryProjectionAll: () => ['v2', 'delivery-projection'] as const,
