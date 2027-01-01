@@ -177,7 +177,7 @@ fi
 	writeCompatScript(t, scriptsRoot, "env_probe", "", `echo "PYTHONPATH=$PYTHONPATH"
 echo "STP_ADB_PATH=$STP_ADB_PATH"
 echo "STP_LOG_DIR=$STP_LOG_DIR"
-echo "STP_CUSTOM_ARTIFACT_DIR=$STP_CUSTOM_ARTIFACT_DIR"
+echo "STP_CUSTOM_ARTIFACT_DIR=${STP_CUSTOM_ARTIFACT_DIR-<unset>}"
 echo "STP_STEP_PARAMS=$STP_STEP_PARAMS"
 echo "STP_NATS_URL=${STP_NATS_URL-<unset>}"
 echo "STP_NATS_PASSWORD=${STP_NATS_PASSWORD-<unset>}"
@@ -208,15 +208,27 @@ echo "STP_PARAMS_FILE_MODE=$(stat -c '%a' "$STP_PARAMS_FILE")"
 	if got, _ := envLine(stdout, "STP_LOG_DIR"); got != logDir {
 		t.Fatalf("STP_LOG_DIR = %q, want %q", got, logDir)
 	}
+	// Non-4C stages must neither receive STP_CUSTOM_ARTIFACT_DIR nor create custom_artifacts/.
+	if got, _ := envLine(stdout, "STP_CUSTOM_ARTIFACT_DIR"); got != "<unset>" {
+		t.Fatalf("non-4C PRE_TEST STP_CUSTOM_ARTIFACT_DIR = %q, want <unset>", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(logDir, "custom_artifacts")); !os.IsNotExist(statErr) {
+		t.Fatalf("non-4C PRE_TEST must not create custom_artifacts dir: stat err=%v", statErr)
+	}
+	// The same script in Stage 4C must receive the 0700 single-source artifact dir.
+	art4CRes, err4C := runCompatScript(t, exec, jobID, epoch, agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM, "env_probe", "", nil)
+	if err4C != nil || art4CRes.ExitCode != 0 {
+		t.Fatalf("4C env_probe failed: res=%+v err=%v", art4CRes, err4C)
+	}
 	wantArtDir, artErr := ResolveCustom4CDir(jobLogsRoot, jobID, epoch, "env_probe")
 	if artErr != nil {
 		t.Fatalf("ResolveCustom4CDir: %v", artErr)
 	}
-	if got, _ := envLine(stdout, "STP_CUSTOM_ARTIFACT_DIR"); got != wantArtDir {
-		t.Fatalf("STP_CUSTOM_ARTIFACT_DIR = %q, want %q", got, wantArtDir)
+	if got, _ := envLine(art4CRes.Stdout, "STP_CUSTOM_ARTIFACT_DIR"); got != wantArtDir {
+		t.Fatalf("4C STP_CUSTOM_ARTIFACT_DIR = %q, want %q", got, wantArtDir)
 	}
 	if artInfo, statErr := os.Stat(wantArtDir); statErr != nil || !artInfo.IsDir() || artInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("STP_CUSTOM_ARTIFACT_DIR must be 0700 dir: info=%v err=%v", artInfo, statErr)
+		t.Fatalf("4C STP_CUSTOM_ARTIFACT_DIR must be 0700 dir: info=%v err=%v", artInfo, statErr)
 	}
 	stepParamsRaw, _ := envLine(stdout, "STP_STEP_PARAMS")
 	var stepParams map[string]any
@@ -525,5 +537,74 @@ func TestScriptCompatCustomArtifactDirFallbackAndSingleSource(t *testing.T) {
 		if strings.TrimSpace(resF.Stdout) != wantFallback {
 			t.Fatalf("executor fallback dir = %q, Manager helper = %q (must be identical)", strings.TrimSpace(resF.Stdout), wantFallback)
 		}
+	}
+}
+
+func TestScriptCompatCustomArtifactDir4COnlyAcrossStages(t *testing.T) {
+	scriptsRoot := t.TempDir()
+	writeCompatScript(t, scriptsRoot, "art_stage_probe", "", "printf \"%s\\n\" \"${STP_CUSTOM_ARTIFACT_DIR-<unset>}\"")
+	jobLogsRoot := t.TempDir()
+	runner := &execrunner.Runner{BaseEnv: []string{"PATH=/usr/bin:/bin", "STP_CUSTOM_ARTIFACT_DIR=/stale/ambient"}}
+	exec := NewDefaultStepExecutor(nil, runner, scriptsRoot)
+	exec.JobLogsRoot = jobLogsRoot
+
+	const jobID int64 = 321
+	const epoch uint64 = 5
+	non4CStages := []agentv2.WorkflowStage{
+		agentv2.WorkflowStage_WORKFLOW_STAGE_PRE_TEST,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_FLASH,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4B_LOG_FUNNEL,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5B_COLLECT,
+		agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5C_CLEANUP,
+	}
+	jobLogDir := filepath.Join(jobLogsRoot, "job-321-epoch-5")
+	for _, stg := range non4CStages {
+		res, err := exec.Execute(context.Background(), StepContext{
+			JobInfo: JobInfo{JobID: jobID, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-compat", DeviceSerial: "S-4CONLY", ExecutionEpoch: epoch, LeaseFencingToken: 7},
+			Stage:   stg,
+			Step: &agentv2.StageStepSpec{
+				StepId:     "non4c-" + stg.String(),
+				ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT,
+				ActionName: "art_stage_probe",
+			},
+		})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("stage %v script failed: %+v err=%v", stg, res, err)
+		}
+		if got := strings.TrimSpace(res.Stdout); got != "<unset>" {
+			t.Fatalf("stage %v STP_CUSTOM_ARTIFACT_DIR = %q, want <unset> (even ambient BaseEnv value must not leak)", stg, got)
+		}
+		if _, statErr := os.Stat(filepath.Join(jobLogDir, "custom_artifacts")); !os.IsNotExist(statErr) {
+			t.Fatalf("stage %v created custom_artifacts directory: err=%v", stg, statErr)
+		}
+	}
+
+	res4C, err4C := exec.Execute(context.Background(), StepContext{
+		JobInfo: JobInfo{JobID: jobID, PlanRunID: 1, RootPlanRunID: 1, HostID: "h-compat", DeviceSerial: "S-4CONLY", ExecutionEpoch: epoch, LeaseFencingToken: 7},
+		Stage:   agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM,
+		Step:    &agentv2.StageStepSpec{StepId: "only-4c-step", ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "art_stage_probe"},
+	})
+	if err4C != nil || res4C.ExitCode != 0 {
+		t.Fatalf("4C probe failed: %+v err=%v", res4C, err4C)
+	}
+	wantDir, dirErr := ResolveCustom4CDir(jobLogsRoot, jobID, epoch, "only-4c-step")
+	if dirErr != nil {
+		t.Fatal(dirErr)
+	}
+	if got := strings.TrimSpace(res4C.Stdout); got != wantDir {
+		t.Fatalf("4C stdout dir = %q, want %q", got, wantDir)
+	}
+	subDirs, err := os.ReadDir(filepath.Join(jobLogDir, "custom_artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subDirs) != 1 || subDirs[0].Name() != SafeCustom4CStepKey("only-4c-step") {
+		t.Fatalf("only the single 4C step dir may exist, got %v", subDirs)
+	}
+	if info, err := os.Stat(wantDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("4C dir mode want 0700: info=%v err=%v", info, err)
 	}
 }

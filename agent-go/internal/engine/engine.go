@@ -928,6 +928,23 @@ func (m *Manager) runJob(
 			loopWG sync.WaitGroup
 		)
 
+		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
+		enforceBootGate := m.cfg.RequireBootCompleted4A && !offlineExpected && !hasBootCompletedStep(parts.monitor4A)
+		if duration > 0 && len(parts.monitor4A) == 0 && !enforceBootGate {
+			// Pure-wait Stage 4 with only isolated loops (e.g. 4C-only ops/flash
+			// declarative jobs): seed one fenced LOOP_4A_MONITOR snapshot into
+			// latestProgress + KV job.<id> so runLeaseKeepalive keeps renewing the
+			// lease via V2LeaseRenewer. Uses writeProgressSnapshotKVOnly (KV only,
+			// zero STP_EVENTS envelopes). 4C ticks themselves never write it.
+			m.writeProgressSnapshotKVOnly(
+				keepaliveCtx, info, handle,
+				agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR,
+				"stage-4-loop",
+				agentv2.StageExecutionOutcome_STAGE_OUTCOME_RUNNING,
+				nil, "stage 4 loop active", "",
+			)
+		}
+
 		// Track 4B: isolated real-time log funnel collector goroutine.
 		if collector != nil && collectorFrozen {
 			loopWG.Add(1)
@@ -966,7 +983,6 @@ func (m *Manager) runJob(
 		}
 
 		// Track 4A: process monitor + sys.boot_completed=1 gate with private failure_streak.
-		offlineExpected := IsOfflineExpected(info.SpecialtyKey, cmd.GetSteps())
 		loopWG.Add(1)
 		go func() {
 			defer loopWG.Done()

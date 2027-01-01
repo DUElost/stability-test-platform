@@ -235,13 +235,14 @@ type custom4CFileWatermark struct {
 type custom4CJobState struct {
 	lockCh chan struct{} // pre-filled token mutex (cap 1)
 
-	steps      map[string]Custom4CStepSummary
-	stepOrder  []string
-	watermarks map[string]custom4CFileWatermark
-	uploadOK   uint64
-	uploadErr  uint64
-	events     []Custom4CEvent
-	ipcOffset  int64
+	steps       map[string]Custom4CStepSummary
+	stepOrder   []string
+	watermarks  map[string]custom4CFileWatermark
+	uploadOK    uint64
+	uploadErr   uint64
+	events      []Custom4CEvent
+	ipcOffset   int64
+	ipcFileInfo os.FileInfo
 }
 
 func newCustom4CJobState(steps []*agentv2.StageStepSpec) *custom4CJobState {
@@ -673,23 +674,26 @@ func (m *Manager) collectCustom4CEventsLocked(jobLogsRoot string, info JobInfo, 
 		return
 	}
 	offset := st.ipcOffset
-	if fi.Size() < offset {
-		// File rotated or truncated since previous read: restart from beginning.
+	if st.ipcFileInfo != nil && !os.SameFile(st.ipcFileInfo, fi) {
+		// Rename rotation replaced the file with a new inode: read from byte 0
+		// even when the new file is already larger than the previous offset.
 		offset = 0
 	}
-	if offset > fi.Size() {
-		return
+	if fi.Size() < offset {
+		// File truncated since previous read: restart from beginning.
+		offset = 0
 	}
+	st.ipcFileInfo = fi
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return
 	}
 	buf, err := io.ReadAll(io.LimitReader(f, custom4CIPCReadChunkBytes))
-	if err != nil || len(buf) == 0 {
+	if err != nil {
 		return
 	}
 	lastNL := bytes.LastIndexByte(buf, '\n')
 	if lastNL < 0 {
-		// Only an incomplete trailing line is available: do not advance offset.
+		// Empty or only an incomplete trailing line is available: do not consume.
 		st.ipcOffset = offset
 		return
 	}

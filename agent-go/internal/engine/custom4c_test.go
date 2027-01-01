@@ -50,6 +50,7 @@ type custom4CRecordingSink struct {
 	kvJob     map[int64]*agentv2.StageProgressEvent
 	envelopes []*agentv2.Envelope
 	putHook   func(ev *agentv2.StageProgressEvent)
+	putNotify chan struct{}
 }
 
 func newCustom4CRecordingSink() *custom4CRecordingSink {
@@ -69,6 +70,12 @@ func (s *custom4CRecordingSink) PutJobProgress(ctx context.Context, ev *agentv2.
 	s.kvJob[cp.GetJobId()] = proto.Clone(cp).(*agentv2.StageProgressEvent)
 	n := len(s.progress)
 	s.mu.Unlock()
+	if s.putNotify != nil {
+		select {
+		case s.putNotify <- struct{}{}:
+		default:
+		}
+	}
 	return uint64(n), nil
 }
 
@@ -337,7 +344,7 @@ func TestCustom4CSafeStepKeyAndResolveDir(t *testing.T) {
 }
 
 func TestCustom4CSharedVectorFieldAlignment(t *testing.T) {
-	vectorJSON := `{"job_id":101,"execution_epoch":1,"updated_at_unix_ms":1767225600000,"ticks":3,"errors":0,"upload_ok":2,"upload_errors":0,"steps":{"s4c-freeze":{"step_key":"s4c-freeze_9f1a2b3c","action_name":"custom_freeze_recovery","action_version":"1.0.0","ticks":3,"errors":0,"last_outcome":"SUCCEEDED","last_message":"ok","last_tick_unix_ms":1767225600000,"last_metrics":{"recovery_count":1}}},"events":[{"ts_unix_ms":1767225590000,"step_id":"s4c-freeze","event":"systemui_restarted","detail":"1760->4032"}]}`
+	vectorJSON := `{"job_id":101,"execution_epoch":1,"updated_at_unix_ms":1767225600000,"ticks":3,"errors":0,"upload_ok":2,"upload_errors":0,"steps":{"s4c-freeze":{"step_key":"s4c-freeze_4cc7f758","action_name":"custom_freeze_recovery","action_version":"1.0.0","ticks":3,"errors":0,"last_outcome":"SUCCEEDED","last_message":"ok","last_tick_unix_ms":1767225600000,"last_metrics":{"recovery_count":1}}},"events":[{"ts_unix_ms":1767225590000,"step_id":"s4c-freeze","event":"systemui_restarted","detail":"1760->4032"}]}`
 	decAny := func(b []byte) any {
 		dec := json.NewDecoder(bytes.NewReader(b))
 		dec.UseNumber()
@@ -350,6 +357,11 @@ func TestCustom4CSharedVectorFieldAlignment(t *testing.T) {
 	var summary Custom4CJobSummary
 	if err := json.Unmarshal([]byte(vectorJSON), &summary); err != nil {
 		t.Fatalf("vector unmarshal into Custom4CJobSummary: %v", err)
+	}
+	if SafeCustom4CStepKey("s4c-freeze") != "s4c-freeze_4cc7f758" ||
+		summary.Steps["s4c-freeze"].StepKey != SafeCustom4CStepKey("s4c-freeze") {
+		t.Fatalf("shared vector step_key must equal SafeCustom4CStepKey output: got %s func=%s",
+			summary.Steps["s4c-freeze"].StepKey, SafeCustom4CStepKey("s4c-freeze"))
 	}
 	gotBytes, err := marshalCustom4CSummaryBounded(summary)
 	if err != nil {
@@ -1935,4 +1947,492 @@ func TestCustom4CDoesNotBlockShutdownGrace(t *testing.T) {
 			t.Fatal("no terminal report from 902 after Shutdown")
 		}
 	})
+}
+
+// TestCustom4OnlyStage4LeaseKeepalive locks the #4767 v1.2 §2.2 4C-only lease
+// freshness contract: pure-wait Stage 4 seeds one LOOP_4A_MONITOR/stage-4-loop
+// snapshot via writeProgressSnapshotKVOnly and runLeaseKeepalive refreshes it
+// periodically, while 4C ticks (even failing/timing out) never touch it.
+func TestCustom4OnlyStage4LeaseKeepalive(t *testing.T) {
+	cases := []struct {
+		name                   string
+		specialtyKey           string
+		requireBootCompleted4A bool
+		mode                   string
+	}{
+		{name: "ops_fail_ticks", specialtyKey: "ops", requireBootCompleted4A: false, mode: "fail"},
+		{name: "ops_timeout_ticks", specialtyKey: "ops", requireBootCompleted4A: false, mode: "timeout"},
+		{name: "powercycle_offline_expected_fail_ticks", specialtyKey: "powercycle", requireBootCompleted4A: true, mode: "fail"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const jobID int64 = 9601
+			const leaseToken uint64 = 987654
+			const epoch uint64 = 7
+			const planRunID int64 = 6001
+			sink := newCustom4CRecordingSink()
+			sink.putNotify = make(chan struct{}, 256)
+			var scriptExecs atomic.Int64
+			exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+				if sctx.Stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+					scriptExecs.Add(1)
+					if tc.mode == "timeout" {
+						return StepResult{ExitCode: -1, TimedOut: true, Message: "4c timeout tick"}, context.DeadlineExceeded
+					}
+					return StepResult{ExitCode: 3, Message: "4c error tick"}, nil
+				}
+				<-ctx.Done()
+				return StepResult{ExitCode: -1}, ctx.Err()
+			}}
+			ob := newMemOutbox()
+			mgr, err := NewManager(ManagerConfig{
+				HostID:                 "host-u1",
+				RequireBootCompleted4A: tc.requireBootCompleted4A,
+				LeaseKeepaliveInterval: 10 * time.Millisecond,
+				DefaultCustomInterval:  25 * time.Millisecond,
+			}, exec, sink, ob, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupManager(mgr)
+
+			step4C := custom4CStepSpec("s4c-only-step", "custom_ops_guard", 1)
+			cmd := custom4CDispatch(jobID, "SER-U1-9601", planRunID, step4C)
+			cmd.ExecutionEpoch = epoch
+			cmd.LeaseFencingToken = leaseToken
+			cmd.SpecialtyKey = tc.specialtyKey
+			cmd.EffectiveDurationSeconds = 30
+
+			start := time.Now()
+			if err := mgr.Dispatch(cmd); err != nil {
+				t.Fatal(err)
+			}
+			// Event-count barrier: >=20 PutJobProgress calls from a 10ms keepalive ticker
+			// guarantee >100ms real runtime and >=19 keepalive refreshes after seed.
+			deadline := time.NewTimer(6 * time.Second)
+			defer deadline.Stop()
+			for {
+				sink.mu.Lock()
+				nPuts := len(sink.progress)
+				sink.mu.Unlock()
+				if nPuts >= 20 {
+					break
+				}
+				select {
+				case <-sink.putNotify:
+				case <-deadline.C:
+					t.Fatalf("timed out waiting for >=20 PutJobProgress calls (got %d, lease keepalive seed missing?)", nPuts)
+				}
+			}
+
+			elapsed := time.Since(start)
+			if elapsed <= 100*time.Millisecond {
+				t.Fatalf("job ran %v, want > 100ms before assertion", elapsed)
+			}
+
+			lpDuring := mgr.latestProgressSnapshot(jobID)
+			if lpDuring == nil || lpDuring.GetStage() != agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR || lpDuring.GetStepId() != "stage-4-loop" {
+				t.Fatalf("live latestProgress not seeded with stage-4-loop snapshot: %+v", lpDuring)
+			}
+
+			if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: jobID, DeviceSerial: "SER-U1-9601", ExecutionEpoch: epoch, LeaseFencingToken: leaseToken, Force: false, Reason: "keepalive_regression_done"}); err != nil {
+				t.Fatal(err)
+			}
+			rep := waitCustom4CReport(t, ob, jobID, 5*time.Second)
+			mgr.Wait()
+
+			sink.mu.Lock()
+			progress := append([]*agentv2.StageProgressEvent(nil), sink.progress...)
+			var seedLoop4AEnvelopes, c4Envelopes int
+			for _, env := range sink.envelopes {
+				sp := env.GetStageProgress()
+				if sp == nil {
+					continue
+				}
+				if sp.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR {
+					seedLoop4AEnvelopes++
+				}
+				if sp.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+					c4Envelopes++
+				}
+			}
+			sink.mu.Unlock()
+
+			if len(progress) <= 1 {
+				t.Fatalf("expected >1 PutJobProgress calls (seed + keepalive refreshes), got %d", len(progress))
+			}
+			for i, ev := range progress {
+				if ev.GetStage() == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+					t.Fatalf("PutJobProgress[%d] has forbidden 4C stage: %+v", i, ev)
+				}
+				if ev.GetStage() != agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR ||
+					ev.GetStepId() != "stage-4-loop" ||
+					ev.GetOutcome() != agentv2.StageExecutionOutcome_STAGE_OUTCOME_RUNNING ||
+					ev.GetExecutionEpoch() != epoch ||
+					ev.GetLeaseFencingToken() != leaseToken ||
+					ev.GetJobId() != jobID ||
+					ev.GetMessage() != "stage 4 loop active" {
+					t.Fatalf("PutJobProgress[%d] unexpected fields: %+v", i, ev)
+				}
+				if i > 0 && ev.GetEmittedAtUnixMs() <= progress[i-1].GetEmittedAtUnixMs() {
+					t.Fatalf("PutJobProgress timestamps not advancing: [%d]=%d after [%d]=%d", i, ev.GetEmittedAtUnixMs(), i-1, progress[i-1].GetEmittedAtUnixMs())
+				}
+			}
+			if seedLoop4AEnvelopes != 0 {
+				t.Fatalf("seed/keepalive emitted LOOP_4A_MONITOR STP_EVENTS envelopes (must be 0, got %d)", seedLoop4AEnvelopes)
+			}
+			if gotExecs := scriptExecs.Load(); gotExecs == 0 || int64(c4Envelopes) != 2*gotExecs {
+				t.Fatalf("STP_EVENTS 4C envelope count mismatch: got %d, want exactly 2 per tick (2*%d)", c4Envelopes, gotExecs)
+			}
+			if kv := sink.jobKVSnapshot(jobID); kv == nil || kv.GetStage() != agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR || kv.GetStepId() != "stage-4-loop" {
+				t.Fatalf("final KV job.<id> snapshot polluted: %+v", kv)
+			}
+			_, summary := parseCompletionCustom4C(t, rep)
+			if summary.Ticks == 0 || summary.Errors == 0 {
+				t.Fatalf("4C failures must be tracked in isolated custom_4c summary, not job.<id>: %+v", summary)
+			}
+		})
+	}
+
+	t.Run("explicit_4a_step_does_not_write_stage4_loop_seed", func(t *testing.T) {
+		sink := newCustom4CRecordingSink()
+		var mon4ARan atomic.Int32
+		fourATwoTicks := make(chan struct{})
+		var twice sync.Once
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			if sctx.Stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR {
+				if mon4ARan.Add(1) >= 2 {
+					twice.Do(func() { close(fourATwoTicks) })
+				}
+			}
+			return StepResult{ExitCode: 0, Message: "ok"}, nil
+		}}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{
+			HostID: "host-u1", RequireBootCompleted4A: true, DefaultMonitorInterval: 20 * time.Millisecond,
+			LeaseKeepaliveInterval: 5 * time.Millisecond,
+		}, exec, sink, ob, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupManager(mgr)
+		monStep := &agentv2.StageStepSpec{StepId: "s4a-explicit", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "custom_4a_step", IntervalSeconds: 1}
+		cmd := custom4CDispatch(9610, "SER-U1-9610", 6001, monStep, custom4CStepSpec("s4c-x", "custom_x", 1))
+		cmd.SpecialtyKey = "ops"
+		cmd.EffectiveDurationSeconds = 30
+		if err := mgr.Dispatch(cmd); err != nil {
+			t.Fatal(err)
+		}
+		mustWaitChan(t, fourATwoTicks, 3*time.Second, "explicit 4A step to run >=2 ticks")
+		if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: 9610, ExecutionEpoch: 1, LeaseFencingToken: 100 + 9610, Force: true, Reason: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		waitCustom4CReport(t, ob, 9610, 5*time.Second)
+		mgr.Wait()
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		if len(sink.progress) == 0 {
+			t.Fatal("expected 4A step PutJobProgress writes")
+		}
+		for _, ev := range sink.progress {
+			if ev.GetStepId() == "stage-4-loop" {
+				t.Fatalf("seed stage-4-loop must NOT be written when explicit monitor4A steps exist: %+v", ev)
+			}
+		}
+	})
+	t.Run("enforce_boot_gate_true_does_not_write_stage4_loop_seed", func(t *testing.T) {
+		sink := newCustom4CRecordingSink()
+		bootStepWrites := make(chan struct{}, 64)
+		var bootWrites atomic.Int32
+		sink.putHook = func(ev *agentv2.StageProgressEvent) {
+			if ev.GetStepId() == "builtin-boot-completed-4a" && bootWrites.Add(1) == 6 {
+				close(bootStepWrites)
+			}
+		}
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			return StepResult{ExitCode: 0, Message: "ok"}, nil
+		}}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{
+			HostID: "host-u1", RequireBootCompleted4A: true, DefaultMonitorInterval: 10 * time.Millisecond,
+			DefaultCustomInterval: 50 * time.Millisecond,
+		}, exec, sink, ob, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupManager(mgr)
+		cmd := custom4CDispatch(9611, "SER-U1-9611", 6001, custom4CStepSpec("s4c-y", "custom_y", 1))
+		cmd.SpecialtyKey = "ops"
+		cmd.EffectiveDurationSeconds = 30
+		if err := mgr.Dispatch(cmd); err != nil {
+			t.Fatal(err)
+		}
+		mustWaitChan(t, bootStepWrites, 5*time.Second, "6 implicit boot gate step progress writes")
+		if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: 9611, ExecutionEpoch: 1, LeaseFencingToken: 100 + 9611, Force: true, Reason: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		waitCustom4CReport(t, ob, 9611, 5*time.Second)
+		mgr.Wait()
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		for _, ev := range sink.progress {
+			if ev.GetStepId() == "stage-4-loop" {
+				t.Fatalf("seed stage-4-loop must NOT be written when enforceBootGate is true: %+v", ev)
+			}
+		}
+	})
+}
+
+// TestCustom4C5BDrainSkipVsNoSkipDiscrimination closes review observation M4:
+// (a) natural completion (!skip5B) with live collectCtx uploads leftover 5B files;
+// (b) skip5B == true even while collectCtx is NOT cancelled never triggers 4C drain.
+func TestCustom4C5BDrainSkipVsNoSkipDiscrimination(t *testing.T) {
+	t.Run("normal_completion_not_skip5B_uploads_unsynced_files_in_5b", func(t *testing.T) {
+		t.Parallel()
+		jobLogsRoot := t.TempDir()
+		const jobID int64 = 9701
+		const stepID = "s4c-drain-pos"
+		var inDrain atomic.Bool
+		drainKeys := make([]string, 0, 4)
+		var drainKeysMu sync.Mutex
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			dir, _ := ResolveCustom4CDir(jobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, stepID)
+			_ = os.WriteFile(filepath.Join(dir, "drain_target.txt"), []byte("for-5b-drain"), 0o600)
+			return StepResult{ExitCode: 0}, nil
+		}}
+		uploader := &custom4CFakeUploader{}
+		uploader.fn = func(_ context.Context, _ int, _ string, meta objstore.UploadMetadata) (objstore.UploadRawResult, error) {
+			if !inDrain.Load() {
+				return objstore.UploadRawResult{}, errors.New("tick upload fails so file remains for 5B")
+			}
+			drainKeysMu.Lock()
+			drainKeys = append(drainKeys, meta.ObjectKey)
+			drainKeysMu.Unlock()
+			return objstore.UploadRawResult{Completion: objstore.CompleteUploadResponse{Verified: true, ObjectKey: meta.ObjectKey}}, nil
+		}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{
+			HostID: "host-u1", JobLogsRoot: jobLogsRoot, DefaultCustomInterval: 10 * time.Second,
+			CustomArtifactUploader: uploader, Custom4CProgressSink: &custom4CKVRecorder{},
+		}, exec, newCustom4CRecordingSink(), ob, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupManager(mgr)
+		mgr.custom4CHook = func(phase string, _ int64, _ string) {
+			if phase == "drain_started" {
+				inDrain.Store(true)
+			}
+		}
+		cmd := custom4CDispatch(jobID, "SER-U1-9701", 88, custom4CStepSpec(stepID, "custom_pos", 10))
+		cmd.EffectiveDurationSeconds = 1 // natural duration completion (no abort) -> !skip5B
+		if err := mgr.Dispatch(cmd); err != nil {
+			t.Fatal(err)
+		}
+		rep := waitCustom4CReport(t, ob, jobID, 8*time.Second)
+		mgr.Wait()
+		if !inDrain.Load() {
+			t.Fatal("normal !skip5B completion must run 4C 5B drain")
+		}
+		wantKey := "custom-artifacts/88/jobs/" + "9701" + "/steps/" + SafeCustom4CStepKey(stepID) + "/drain_target.txt"
+		found := false
+		drainKeysMu.Lock()
+		for _, k := range drainKeys {
+			if k == wantKey {
+				found = true
+			}
+		}
+		drainKeysMu.Unlock()
+		if !found {
+			t.Fatalf("expected %s to be uploaded during 5B drain, got %v", wantKey, drainKeys)
+		}
+		_, summary := parseCompletionCustom4C(t, rep)
+		if summary.UploadOK != 1 || summary.UploadErrors != 1 {
+			t.Fatalf("expected upload_ok=1 (5B) and upload_errors=1 (tick), got %+v", summary)
+		}
+		if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED || rep.GetTeardownStatus() != "clean" || !rep.GetLogStreamComplete() {
+			t.Fatalf("unexpected report on normal completion: %+v", rep)
+		}
+	})
+
+	t.Run("skip5B_true_even_with_live_collectCtx_never_uploads", func(t *testing.T) {
+		t.Parallel()
+		jobLogsRoot := t.TempDir()
+		const jobID int64 = 9702
+		const stepID = "s4c-drain-neg"
+		var inDrain atomic.Bool
+		var drainUploadCalls atomic.Int32
+		var rootCtxAliveAt5A atomic.Bool
+
+		var mgrRef *Manager
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			if sctx.Stage == agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM {
+				// Set shuttingDown without calling Shutdown() or collectCancel(): this makes
+				// skip5B=true while collectCtx and mainRootCtx remain completely UNcancelled.
+				mgrRef.shuttingDown.Store(true)
+				rootCtxAliveAt5A.Store(mgrRef.mainRootCtx.Err() == nil)
+				return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "flag_set"}, nil
+			}
+			if sctx.Stage == agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4C_CUSTOM {
+				dir, _ := ResolveCustom4CDir(jobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, stepID)
+				_ = os.WriteFile(filepath.Join(dir, "never_drain.txt"), []byte("must-not-upload-in-skip5b"), 0o600)
+				return StepResult{ExitCode: 1, Message: "4c failed"}, nil
+			}
+			return StepResult{ExitCode: 0}, nil
+		}}
+		uploader := &custom4CFakeUploader{}
+		uploader.fn = func(ctx context.Context, _ int, _ string, meta objstore.UploadMetadata) (objstore.UploadRawResult, error) {
+			if inDrain.Load() {
+				drainUploadCalls.Add(1)
+				return objstore.UploadRawResult{Completion: objstore.CompleteUploadResponse{Verified: true, ObjectKey: meta.ObjectKey}}, nil
+			}
+			return objstore.UploadRawResult{}, errors.New("tick upload error")
+		}
+		ob := newMemOutbox()
+		mgr, err := NewManager(ManagerConfig{
+			HostID: "host-u1", JobLogsRoot: jobLogsRoot, DefaultCustomInterval: 10 * time.Second,
+			CustomArtifactUploader: uploader, Custom4CProgressSink: &custom4CKVRecorder{},
+		}, exec, newCustom4CRecordingSink(), ob, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupManager(mgr)
+		mgrRef = mgr
+		mgr.custom4CHook = func(phase string, _ int64, _ string) {
+			if phase == "drain_started" {
+				inDrain.Store(true)
+			}
+		}
+		step5A := &agentv2.StageStepSpec{StepId: "s5a-set-flag", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "noop"}
+		cmd := custom4CDispatch(jobID, "SER-U1-9702", 88, custom4CStepSpec(stepID, "custom_neg", 10), step5A)
+		cmd.EffectiveDurationSeconds = 1
+		if err := mgr.Dispatch(cmd); err != nil {
+			t.Fatal(err)
+		}
+		rep := waitCustom4CReport(t, ob, jobID, 8*time.Second)
+		mgr.Wait()
+
+		if !rootCtxAliveAt5A.Load() || mgr.mainRootCtx.Err() != nil {
+			t.Fatal("precondition failed: mainRootCtx/collectCtx must remain uncancelled in this skip5B scenario")
+		}
+		if !mgr.shuttingDown.Load() {
+			t.Fatal("precondition failed: shuttingDown flag must be true at Stage 5B")
+		}
+		if inDrain.Load() || drainUploadCalls.Load() != 0 {
+			t.Fatalf("skip5B=true must NOT run 4C drain even with live collectCtx: inDrain=%v drainCalls=%d", inDrain.Load(), drainUploadCalls.Load())
+		}
+		if rep.GetTeardownStatus() != "clean" || rep.GetLogStreamComplete() {
+			t.Fatalf("unexpected skip5B teardown/logStream: teardown=%s logComplete=%v", rep.GetTeardownStatus(), rep.GetLogStreamComplete())
+		}
+		_, summary := parseCompletionCustom4C(t, rep)
+		if summary.UploadOK != 0 || summary.UploadErrors != 1 || summary.Errors != 1 {
+			t.Fatalf("unexpected summary on skip5B (only tick failure counted): %+v", summary)
+		}
+	})
+}
+
+// TestCustom4CIPCRenameRotationSameFileDetection covers review item B-3:
+// rename old file away + create new inode whose size exceeds previous offset.
+func TestCustom4CIPCRenameRotationSameFileDetection(t *testing.T) {
+	jobLogsRoot := t.TempDir()
+	jobID := int64(8801)
+	epoch := uint64(1)
+	info := JobInfo{JobID: jobID, PlanRunID: 88, HostID: "host-u1", ExecutionEpoch: epoch}
+	mgr, err := NewManager(ManagerConfig{HostID: "host-u1", JobLogsRoot: jobLogsRoot},
+		&funcExecutor{fn: func(context.Context, StepContext) (StepResult, error) { return StepResult{}, nil }},
+		newCustom4CRecordingSink(), newMemOutbox(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupManager(mgr)
+
+	logDir := custom4CJobLogDir(jobLogsRoot, jobID, epoch)
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ipcPath := filepath.Join(logDir, custom4CIPEventsFileName)
+	makeLine := func(ts int64, event, detail string) []byte {
+		b, mErr := json.Marshal(map[string]any{"ts_unix_ms": ts, "step_id": "s4c-rename", "event": event, "detail": detail})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		return append(b, byte(10))
+	}
+
+	// 1. Initial file read advances offset to off1.
+	var initBuf []byte
+	for i := 0; i < 3; i++ {
+		initBuf = append(initBuf, makeLine(int64(1767225600000+i), "initial_event", strings.Repeat("x", 120))...)
+	}
+	if err := os.WriteFile(ipcPath, initBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newCustom4CJobState(nil)
+	ctx := context.Background()
+	if err := st.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mgr.collectCustom4CEventsLocked(jobLogsRoot, info, epoch, st)
+	off1 := st.ipcOffset
+	if len(st.events) != 3 || off1 != int64(len(initBuf)) || off1 < 200 {
+		st.release()
+		t.Fatalf("initial IPC read unexpected: len=%d off1=%d want %d", len(st.events), off1, len(initBuf))
+	}
+	st.release()
+
+	// 2. Rename old file aside and create a brand-new inode LARGER than old offset.
+	if err := os.Rename(ipcPath, ipcPath+".rotated"); err != nil {
+		t.Fatal(err)
+	}
+	var newBuf []byte
+	newBuf = append(newBuf, makeLine(1767225699000, "rename_first_event", "FIRST_LINE_OF_NEW_INODE")...)
+	for i := 0; i < 5; i++ {
+		newBuf = append(newBuf, makeLine(int64(1767225699001+i), "rename_pad_event", strings.Repeat("y", 140))...)
+	}
+	if len(newBuf) <= int(off1) {
+		t.Fatalf("test precondition: new file size %d must exceed old offset %d", len(newBuf), off1)
+	}
+	if err := os.WriteFile(ipcPath, newBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mgr.collectCustom4CEventsLocked(jobLogsRoot, info, epoch, st)
+	if len(st.events) != 9 {
+		st.release()
+		t.Fatalf("expected 3 old + 6 new events = 9, got %d", len(st.events))
+	}
+	if st.events[3].Event != "rename_first_event" || st.events[3].Detail != "FIRST_LINE_OF_NEW_INODE" {
+		st.release()
+		t.Fatalf("first line of larger renamed-in new file was missed: got events[3]=%+v all=%+v", st.events[3], st.events)
+	}
+	if st.ipcOffset != int64(len(newBuf)) {
+		st.release()
+		t.Fatalf("offset after reading new inode = %d, want %d", st.ipcOffset, len(newBuf))
+	}
+
+	// 3. Subsequent append on the SAME inode must NOT reset offset to 0 (only append delta read).
+	appendLine := makeLine(1767225699999, "same_inode_append", "only_delta")
+	af, err := os.OpenFile(ipcPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		st.release()
+		t.Fatal(err)
+	}
+	if _, err := af.Write(appendLine); err != nil {
+		_ = af.Close()
+		st.release()
+		t.Fatal(err)
+	}
+	_ = af.Close()
+	mgr.collectCustom4CEventsLocked(jobLogsRoot, info, epoch, st)
+	if len(st.events) != 10 || st.events[9].Event != "same_inode_append" ||
+		st.ipcOffset != int64(len(newBuf))+int64(len(appendLine)) {
+		saveLen := len(st.events)
+		st.release()
+		t.Fatalf("same-inode append offset handling wrong: len=%d want 10, offset=%d want %d", saveLen, st.ipcOffset, int64(len(newBuf))+int64(len(appendLine)))
+	}
+	st.release()
 }
