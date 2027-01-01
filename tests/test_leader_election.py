@@ -224,15 +224,19 @@ def _pg_async_env(monkeypatch, url='postgresql+asyncpg://u:p@db:5432/stp'):
 class _FakeAsyncConn:
     """假 ``AsyncConnection``：execute / commit / close / invalidate 全部为 async 方法。"""
 
-    def __init__(self, *, acquired=True, dialect='postgresql', fail_on=None):
+    def __init__(self, *, acquired=True, dialect='postgresql', fail_on=None, cancel_on=None, cancel_on_invalidate=False):
         self.calls: list[tuple[str, str]] = []
         self._acquired = acquired
         self.dialect = SimpleNamespace(name=dialect)
         self._fail_on = fail_on
+        self._cancel_on = cancel_on
+        self._cancel_on_invalidate = cancel_on_invalidate
 
     async def execute(self, statement, params=None):
         sql = ' '.join(str(statement).split())
         self.calls.append(('execute', sql))
+        if self._cancel_on and self._cancel_on in sql:
+            raise asyncio.CancelledError()
         if self._fail_on and self._fail_on in sql:
             raise RuntimeError('connection reset')
         return SimpleNamespace(scalar=lambda: self._acquired)
@@ -245,6 +249,8 @@ class _FakeAsyncConn:
 
     async def invalidate(self):
         self.calls.append(('invalidate', ''))
+        if self._cancel_on_invalidate:
+            raise asyncio.CancelledError()
 
     @property
     def stages(self) -> list[str]:
@@ -486,3 +492,55 @@ class TestWithLeadershipWiring:
         assert not asyncio.iscoroutinefunction(wrapped)
         assert wrapped() == {'ok': 1}
         assert events == ['sync-enter:recycler', 'sync-exit:recycler']
+
+class TestAsyncElectionCancellationCleanup:
+    """#4745 B2：unlock 或 job 体遇到 CancelledError 时必须完成 invalidate/close 并原样传播取消。"""
+
+    def test_unlock_cancelled_invalidates_and_closes_and_propagates(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(cancel_on='pg_advisory_unlock')
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            with pytest.raises(asyncio.CancelledError):
+                async with hold_scheduler_leadership_async('cron_check') as leader:
+                    assert leader is True
+
+        asyncio.run(_run())
+        assert conn.stages == [
+            'lock', 'commit', 'unlock', 'invalidate', 'close',
+        ], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_unlock_and_invalidate_both_cancelled_still_closes_and_propagates(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(cancel_on='pg_advisory_unlock', cancel_on_invalidate=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            with pytest.raises(asyncio.CancelledError):
+                async with hold_scheduler_leadership_async('device_lease_reconciler') as leader:
+                    assert leader is True
+
+        asyncio.run(_run())
+        assert conn.stages == [
+            'lock', 'commit', 'unlock', 'invalidate', 'close',
+        ], conn.stages
+        assert conn.stages.count('close') == 1
+
+    def test_body_cancelled_still_unlocks_and_closes_and_propagates(self, monkeypatch):
+        _pg_async_env(monkeypatch)
+        conn = _FakeAsyncConn(acquired=True)
+        monkeypatch.setattr(db_mod, 'async_engine', _fake_async_engine(conn))
+
+        async def _run():
+            with pytest.raises(asyncio.CancelledError):
+                async with hold_scheduler_leadership_async('cron_check') as leader:
+                    assert leader is True
+                    raise asyncio.CancelledError()
+
+        asyncio.run(_run())
+        assert conn.stages == [
+            'lock', 'commit', 'unlock', 'commit', 'close',
+        ], conn.stages
+        assert conn.stages.count('close') == 1

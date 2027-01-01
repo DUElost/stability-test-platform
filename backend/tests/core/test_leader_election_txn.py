@@ -277,3 +277,79 @@ async def test_with_leadership_coroutine_uses_asyncpg_advisory_lock_end_to_end(m
     executed = await wrapped()
     assert executed == {'ok': True}
     assert ran == [1]
+
+@_PG_ONLY
+@pytest.mark.asyncio
+async def test_async_pg_cancel_during_unlock_io_closes_and_propagates(monkeypatch):
+    """#4745 B2：unlock SQL 在途 I/O（pg_sleep）被 task.cancel() 打断时：
+    1. 取消原样传播（task.cancelled() 为 True）；
+    2. 持锁 AsyncConnection 显式 closed=True；
+    3. pg_locks 无残留锁、同 key 可被其它会话立即取到；
+    4. async 池 checkedout()==0（无连接滞留池外）。
+    """
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setenv("TESTING", "0")
+    monkeypatch.delenv("STP_SCHEDULER_LEADER_ELECTION", raising=False)
+
+    # 使用独立 AsyncEngine 隔离本用例池与事件循环，避免与其它用例连接池复用耦合。
+    local_engine = create_async_engine(db_mod.async_engine.url, pool_size=4, max_overflow=0)
+    monkeypatch.setattr(db_mod, 'async_engine', local_engine)
+    monkeypatch.setattr(db_mod, 'DATABASE_URL', str(local_engine.url))
+
+    job_name = 'test_leader_election_txn_4745_cancel_unlock'
+    key = advisory_lock_key(job_name)
+    real_execute = AsyncConnection.execute
+    captured: list[AsyncConnection] = []
+
+    try:
+        started_event = asyncio.Event()
+
+        async def _slow_unlock(self_, statement, *args, **kwargs):
+            if 'SELECT pg_advisory_unlock' in str(statement):
+                captured.append(self_)
+                statement = text('SELECT pg_sleep(5), pg_advisory_unlock(:k)')
+                started_event.set()
+            return await real_execute(self_, statement, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncConnection, 'execute', _slow_unlock)
+
+        async def _worker():
+            async with hold_scheduler_leadership_async(job_name) as leader:
+                assert leader is True
+
+        task = asyncio.create_task(_worker())
+        try:
+            await asyncio.wait_for(started_event.wait(), timeout=10.0)
+            # 让 unlock 确实进入 asyncpg 在途 I/O 等待
+            await asyncio.sleep(0.1)
+            assert not task.done(), 'unlock 尚未阻塞就结束，取消未命中目标窗口'
+            assert task.cancel() is True
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled() is True, 'CancelledError 被取消路径吞掉'
+        finally:
+            monkeypatch.setattr(AsyncConnection, 'execute', real_execute)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert captured, 'unlock SQL 未执行，取消前提未成立'
+        conn = captured[0]
+        assert conn.closed is True, '取消路径未完成显式 close()，conn.closed 仍为 False'
+        assert conn._proxied.closed is True
+        assert local_engine.pool.checkedout() == 0, '池外仍挂着未归还连接'
+
+        async with local_engine.connect() as probe:
+            held = await _holders_async(probe, job_name)
+            assert held == [], f'pg_locks 上仍有残留 advisory 锁: {held}'
+            acquired = bool(
+                (await probe.execute(text('SELECT pg_try_advisory_lock(:k)'), {'k': key})).scalar()
+            )
+            if acquired:
+                await probe.execute(text('SELECT pg_advisory_unlock(:k)'), {'k': key})
+                await probe.commit()
+            assert acquired is True, '同 key 被残留持锁后端占用'
+        assert local_engine.pool.checkedout() == 0
+    finally:
+        await local_engine.dispose()

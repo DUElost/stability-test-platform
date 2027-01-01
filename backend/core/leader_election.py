@@ -245,21 +245,33 @@ async def hold_scheduler_leadership_async(job_name: str) -> AsyncIterator[bool]:
         await conn.commit()
         yield True
     finally:
-        if acquired:
-            try:
-                await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
-                await conn.commit()
-            except Exception:
-                logger.warning(
-                    "scheduler_leadership_unlock_failed job=%s (invalidating connection)",
-                    job_name,
-                    exc_info=True,
-                )
-                try:
-                    await conn.invalidate()
-                except Exception:
-                    pass
+        # #4745 B2：嵌套 try/finally——外层 finally 保证 close() 必然执行。
+        # 若 unlock 在途被取消抛 CancelledError（BaseException），仅写普通 try/except 的同一
+        # finally 体后续语句会被跳过；嵌套 finally 保证先 invalidate（必要时）再 close，
+        # 且绝不吞掉 CancelledError（内层 raise 在收尾完成后原样传播取消）。
         try:
-            await conn.close()
-        except Exception:
-            pass
+            if acquired:
+                try:
+                    await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                    await conn.commit()
+                except Exception:
+                    logger.warning(
+                        "scheduler_leadership_unlock_failed job=%s (invalidating connection)",
+                        job_name,
+                        exc_info=True,
+                    )
+                    try:
+                        await conn.invalidate()
+                    except Exception:
+                        pass
+                except BaseException:
+                    try:
+                        await conn.invalidate()
+                    except BaseException:
+                        pass
+                    raise
+        finally:
+            try:
+                await conn.close()
+            except BaseException:
+                pass

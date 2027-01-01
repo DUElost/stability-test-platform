@@ -1,7 +1,8 @@
 """#4745 Unit P0-A：/metrics 移出事件循环、单飞防堆积与首错过载 fail-fast 熔断。
-13 组同步刷新中每一组内部都 except SQLAlchemyError（或 Exception）吞掉池超时/过载异常
-并只记 exc_info=True 的 warning。因此本文件既覆盖直接抛出 TimeoutError，也覆盖真实
-_refresh_fleet_gauges 内部吞异常的路径，钉住「单轮 DB 等待不超过 1×pool_timeout + 极小开销、
+13 组同步刷新中每一组内部都 except SQLAlchemyError（或 Exception）吞掉池超时/过载异常。
+metrics.py 通过透明 DB 代理在调用边界直接记录超时/过载（不依赖日志级别或传播链）。
+本文件既覆盖直接抛出 TimeoutError、组内吞异常路径，也覆盖 STP_LOG_LEVEL=CRITICAL 与
+logger 显式设为 CRITICAL 的边界，钉住「单轮 DB 等待不超过 1×pool_timeout + 极小开销、
 剩余组跳过、仍返回 200 Prometheus 文本」。
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError as SQLAlche
 from backend.api.routes import metrics as metrics_route
 from backend.core.database import get_db
 from backend.main import fastapi_app as app
+from backend.services import db_growth_metrics as db_growth_module
 _REFRESH_ATTR_NAMES = (
     "_refresh_fleet_gauges",
     "_refresh_host_device_adb_gauges",
@@ -37,16 +39,17 @@ _REFRESH_ATTR_NAMES = (
 def _metrics_harness(monkeypatch):
     monkeypatch.setenv("STP_METRICS_AUTH_REQUIRED", "0")
     monkeypatch.setattr(metrics_route.logger, "propagate", True)
+    # 归一化日志级别，保证断言日志的用例不受环境变量 STP_LOG_LEVEL 干扰；
+    # 专门验证 CRITICAL 边界的用例在测试体内显式改回 CRITICAL。
+    monkeypatch.setattr(logging.getLogger("backend"), "level", logging.INFO)
+    monkeypatch.setattr(metrics_route.logger, "level", logging.NOTSET)
     yield
-    # 失败兜底：绝不把单飞锁或捕获 handler 泄漏给后续用例。
+    # 失败兜底：绝不把单飞锁泄漏给后续用例。
     while metrics_route._METRICS_REFRESH_LOCK.locked():
         try:
             metrics_route._METRICS_REFRESH_LOCK.release()
         except RuntimeError:
             break
-    backend_logger = logging.getLogger("backend")
-    if metrics_route._METRICS_FAILFAST_LOG_HANDLER in backend_logger.handlers:
-        backend_logger.removeHandler(metrics_route._METRICS_FAILFAST_LOG_HANDLER)
 
 def _patch_refresh_spies(monkeypatch, on_call=None):
     """用有序 spy 替换 13 组模块级刷新函数，返回记录调用名与顺序的列表。"""
@@ -220,28 +223,34 @@ def test_first_group_timeout_raises_short_circuits_remaining_groups(client, monk
     assert "skipped_groups=12" in msgs[0]
 
 def test_swallowed_pool_timeout_inside_refresh_still_short_circuits_within_one_pool_timeout(
-    client, monkeypatch, caplog
+    client, db_session, monkeypatch, caplog
 ):
-    """真实形态：组内 except SQLAlchemyError 吞掉 TimeoutError 并打 warning 后返回。"""
+    """真实形态：组内 DB 调用抛 TimeoutError，被组内 except SQLAlchemyError 吞掉并返回。"""
     simulated_pool_timeout_s = 0.25
 
-    def _on_call(_idx, _attr, _db):
-        # 模拟每个组首个查询都在 sync 池排队 pool_timeout 后失败
+    def _on_call(_idx, _attr, db):
+        # 通过传入的 db（代理）真实发起查询并在组内吞异常（与 13 个真实刷新函数同构）。
         time.sleep(simulated_pool_timeout_s)
         try:
-            raise SQLAlchemyTimeoutError(
-                "QueuePool limit of size 5 overflow 5 reached, connection timed out, timeout 2.00"
-            )
+            db.query("simulated_select_1")
         except SQLAlchemyError:
             logging.getLogger("backend.services.fake_refresh").warning(
                 "simulated_group_refresh_failed", exc_info=True
             )
 
     calls = _patch_refresh_spies(monkeypatch, on_call=_on_call)
-    with caplog.at_level(logging.WARNING, logger="backend"):
-        t0 = time.monotonic()
-        resp = client.get("/metrics")
-        elapsed = time.monotonic() - t0
+    prev = _override_db_for_client(
+        client, _DbFaultInjector(db_session, lambda: _make_failfast_exc("pool_timeout"))
+    )
+    backend_logger = logging.getLogger("backend")
+    before_handlers = list(backend_logger.handlers)
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend"):
+            t0 = time.monotonic()
+            resp = client.get("/metrics")
+            elapsed = time.monotonic() - t0
+    finally:
+        _restore_db_override(prev)
 
     assert resp.status_code == 200
     assert calls == [_REFRESH_ATTR_NAMES[0]], calls
@@ -251,10 +260,8 @@ def test_swallowed_pool_timeout_inside_refresh_still_short_circuits_within_one_p
     msgs = _short_circuit_messages(caplog)
     assert len(msgs) == 1
     assert "skipped_groups=12" in msgs[0]
-    assert (
-        metrics_route._METRICS_FAILFAST_LOG_HANDLER
-        not in logging.getLogger("backend").handlers
-    )
+    # B1：熔断机制不挂载/摘除任何 logger handler，与日志基础设施零耦合。
+    assert backend_logger.handlers == before_handlers
 
 def test_real_fleet_gauge_swallowing_timeout_does_not_run_remaining_real_groups(
     client, monkeypatch, caplog
@@ -293,24 +300,25 @@ def test_real_fleet_gauge_swallowing_timeout_does_not_run_remaining_real_groups(
     msgs = _short_circuit_messages(caplog)
     assert len(msgs) == 1 and "skipped_groups=12" in msgs[0]
 
-def test_db_overload_53300_in_external_group_short_circuits(client, monkeypatch, caplog):
-    def _on_call(idx, _attr, _db):
-        if idx == 10:  # refresh_db_growth_gauges（外部刷新函数，组内吞异常）
-            orig = asyncpg.exceptions.TooManyConnectionsError(
-                "remaining connection slots are reserved"
-            )
-            err = DBAPIError("SELECT 1", {}, orig)
-            err.__cause__ = orig
+def test_db_overload_53300_in_external_group_short_circuits(client, db_session, monkeypatch, caplog):
+    def _on_call(idx, _attr, db):
+        if idx == 10:  # refresh_db_growth_gauges 位置：经 db 执行触发 53300 过载并在组内吞掉
             try:
-                raise err
+                db.execute("SELECT 1")
             except SQLAlchemyError:
                 logging.getLogger("backend.services.db_growth_metrics").warning(
                     "db_growth_metrics_refresh_failed", exc_info=True
                 )
 
     calls = _patch_refresh_spies(monkeypatch, on_call=_on_call)
-    with caplog.at_level(logging.WARNING, logger="backend"):
-        resp = client.get("/metrics")
+    prev = _override_db_for_client(
+        client, _DbFaultInjector(db_session, lambda: _make_failfast_exc("overload_53300"))
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend"):
+            resp = client.get("/metrics")
+    finally:
+        _restore_db_override(prev)
 
     assert resp.status_code == 200
     assert len(calls) == 11, calls
@@ -336,3 +344,140 @@ def test_non_overload_sqlalchemy_error_keeps_running_remaining_groups(client, mo
     assert resp.status_code == 200
     assert len(calls) == 13, calls
     assert _short_circuit_messages(caplog) == []
+
+
+class _DbFaultInjector:
+    """包在真实 session 外的故障注入器：query / execute 抛指定异常，其余方法（如 rollback）委托真库。"""
+
+    def __init__(self, real_db, exc_factory):
+        self._real_db = real_db
+        self._exc_factory = exc_factory
+
+    def query(self, *args, **kwargs):
+        raise self._exc_factory()
+
+    def execute(self, *args, **kwargs):
+        raise self._exc_factory()
+
+    def __getattr__(self, name):
+        return getattr(self._real_db, name)
+
+
+def _make_failfast_exc(kind: str) -> SQLAlchemyError:
+    if kind == "pool_timeout":
+        return SQLAlchemyTimeoutError(
+            "QueuePool limit of size 5 overflow 5 reached, connection timed out, timeout 2.00"
+        )
+    orig = asyncpg.exceptions.TooManyConnectionsError(
+        "remaining connection slots are reserved"
+    )
+    err = DBAPIError("SELECT 1", {}, orig)
+    err.__cause__ = orig
+    return err
+
+
+def _override_db_for_client(client, db):
+    prev = app.dependency_overrides.get(get_db)
+
+    def _override():
+        yield db
+
+    app.dependency_overrides[get_db] = _override
+    return prev
+
+
+def _restore_db_override(prev):
+    if prev is None:
+        app.dependency_overrides.pop(get_db, None)
+    else:
+        app.dependency_overrides[get_db] = prev
+
+
+@pytest.mark.parametrize("exc_kind", ["pool_timeout", "overload_53300"])
+def test_critical_log_level_real_fleet_gauge_still_short_circuits_remaining_12(
+    client, db_session, monkeypatch, caplog, exc_kind
+):
+    """B1 回归：STP_LOG_LEVEL=CRITICAL + 真实 _refresh_fleet_gauges 内部吞 TimeoutError。
+    warning 日志在 CRITICAL 下被过滤（连 LogRecord 都不产生），但后 12 组调用计数必须严格为 0。
+    """
+    monkeypatch.setenv("STP_LOG_LEVEL", "CRITICAL")
+    monkeypatch.setattr(logging.getLogger("backend"), "level", logging.CRITICAL)
+    monkeypatch.setattr(metrics_route.logger, "level", logging.CRITICAL)
+
+    remaining_calls: list[str] = []
+    # 第 1 组 _refresh_fleet_gauges 保持真实不动，第 2..13 组全部替换为计数 spy。
+    for attr in _REFRESH_ATTR_NAMES[1:]:
+        monkeypatch.setattr(
+            metrics_route, attr, lambda db, _a=attr: remaining_calls.append(_a)
+        )
+
+    prev = _override_db_for_client(
+        client, _DbFaultInjector(db_session, lambda: _make_failfast_exc(exc_kind))
+    )
+    try:
+        with caplog.at_level(logging.CRITICAL, logger="backend"):
+            resp = client.get("/metrics")
+    finally:
+        _restore_db_override(prev)
+
+    assert logging.getLogger("backend").level == logging.CRITICAL
+    assert resp.status_code == 200
+    assert "text/plain" in resp.headers["content-type"]
+    assert resp.text.strip() != ""
+    assert remaining_calls == [], f"CRITICAL 下首错后仍执行了剩余组: {remaining_calls}"
+    assert "metrics_fleet_gauge_refresh_failed" not in caplog.text
+    assert "metrics_refresh_short_circuited" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("external_attr", "exc_kind"),
+    [
+        ("refresh_agent_heartbeat_timing_gauges", "pool_timeout"),
+        ("refresh_db_growth_gauges", "overload_53300"),
+        ("refresh_device_return_debt_gauges", "overload_53300"),
+    ],
+)
+def test_critical_log_level_real_external_refresh_still_short_circuits(
+    client, db_session, monkeypatch, caplog, external_attr, exc_kind
+):
+    """B1 回归：外部真实刷新函数（不改外部文件）在 CRITICAL 下同样触发首错熔断。"""
+    monkeypatch.setenv("STP_LOG_LEVEL", "CRITICAL")
+    monkeypatch.setattr(logging.getLogger("backend"), "level", logging.CRITICAL)
+    monkeypatch.setattr(metrics_route.logger, "level", logging.CRITICAL)
+
+    real_fn = getattr(metrics_route, external_attr)
+    external_logger = logging.getLogger(real_fn.__module__)
+    monkeypatch.setattr(external_logger, "level", logging.CRITICAL)
+
+    if external_attr == "refresh_db_growth_gauges":
+        # 解除 5 分钟采样节流，确保真实 DB 查询每轮必跑。
+        monkeypatch.setattr(db_growth_module, "_LAST_SAMPLE_MONOTONIC", None)
+
+    idx = _REFRESH_ATTR_NAMES.index(external_attr)
+    # 前置组替换为成功 no-op（不触发真实 DB 查询），目标外部组保持真实，后置组计数。
+    for attr in _REFRESH_ATTR_NAMES[:idx]:
+        monkeypatch.setattr(metrics_route, attr, lambda db: None)
+    remaining_calls: list[str] = []
+    for attr in _REFRESH_ATTR_NAMES[idx + 1:]:
+        monkeypatch.setattr(
+            metrics_route, attr, lambda db, _a=attr: remaining_calls.append(_a)
+        )
+
+    prev = _override_db_for_client(
+        client, _DbFaultInjector(db_session, lambda: _make_failfast_exc(exc_kind))
+    )
+    try:
+        with caplog.at_level(logging.CRITICAL, logger="backend"):
+            resp = client.get("/metrics")
+    finally:
+        _restore_db_override(prev)
+
+    assert external_logger.level == logging.CRITICAL
+    assert resp.status_code == 200
+    assert "text/plain" in resp.headers["content-type"]
+    assert resp.text.strip() != ""
+    expected_remaining = 12 - idx
+    assert len(remaining_calls) == 0, (
+        f"{external_attr} 首错后仍有 {len(remaining_calls)}/{expected_remaining} 个后续组执行: {remaining_calls}"
+    )
+    assert "metrics_refresh_short_circuited" not in caplog.text

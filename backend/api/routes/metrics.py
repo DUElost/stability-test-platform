@@ -11,12 +11,12 @@ import os
 import secrets
 import threading
 from datetime import timezone
-from typing import Callable, Optional
+from typing import Callable, Optional, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as SQLAlchemyTimeoutError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from backend.agent.contracts.kernel_usb_faults import KERNEL_ERROR_COUNTER_KEYS
 from backend.core.agent_secret import AgentSecretNotConfiguredError, require_agent_secret
@@ -687,13 +687,6 @@ def verify_metrics_access(
 #: 内存态指标，不排队抢 worker 线程或 sync 连接池（客户端超时断开不会取消线程内同步 DB I/O）。
 _METRICS_REFRESH_LOCK = threading.Lock()
 
-#: #4745：各刷新函数内部 except SQLAlchemyError / except Exception 会吞掉池超时或过载异常
-#: 并只记一条 exc_info=True 的 warning；外层仅靠 try/except 捕获不到它们，会逐组继续排队
-#: 干等 12 × pool_timeout。下面用线程局部状态 + 挂在 "backend" logger 上的捕获 handler
-#: 同步截获本线程刷新期日志里的过载异常（不依赖 propagate，因为 logging_setup 将
-#: "backend".propagate 设为 False，子 logger 记录不会上传到 root logger）。
-_metrics_failfast_local = threading.local()
-
 
 def _is_metrics_failfast_exc(exc: BaseException | None) -> bool:
     return exc is not None and (
@@ -708,19 +701,50 @@ class _MetricsFailfastState:
         self.exc: Optional[BaseException] = None
 
 
-class _MetricsFailfastLogHandler(logging.Handler):
-    def emit(self, record: logging.LogRecord) -> None:
-        states = getattr(_metrics_failfast_local, "states", None)
-        if not states or not record.exc_info:
-            return
-        exc = record.exc_info[1]
-        if _is_metrics_failfast_exc(exc):
-            for state in states:
-                if state.exc is None:
-                    state.exc = exc
+class _MetricsDbCallProxy:
+    """包裹传入刷新函数的 Session 与链式 Query 的极薄透明代理（#4745 B1）。
 
+    在每次 DB 方法调用边界直接观测异常：命中池 TimeoutError / is_db_overload 时记录到
+    state.exc，并原样重抛给刷新函数内部既有的 except SQLAlchemyError / Exception 处理（含 rollback）。
+    首错熔断因此完全不依赖日志级别、logger 名称或传播链（STP_LOG_LEVEL=CRITICAL 下同样生效）。
+    Query 链式调用返回的新 Query 继续用本代理包裹，使 .all()/.scalar() 等终点执行也被覆盖。
+    """
 
-_METRICS_FAILFAST_LOG_HANDLER = _MetricsFailfastLogHandler(level=logging.DEBUG)
+    __slots__ = ("_target", "_state")
+
+    def __init__(self, target: object, state: _MetricsFailfastState) -> None:
+        self._target = target
+        self._state = state
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def _call(*args, **kwargs):
+            try:
+                result = attr(*args, **kwargs)
+            except Exception as exc:
+                if self._state.exc is None and _is_metrics_failfast_exc(exc):
+                    self._state.exc = exc
+                raise
+            if isinstance(result, Query):
+                return _MetricsDbCallProxy(result, self._state)
+            return result
+
+        return _call
+
+    def __iter__(self):
+        it = iter(self._target)
+        while True:
+            try:
+                yield next(it)
+            except StopIteration:
+                return
+            except Exception as exc:
+                if self._state.exc is None and _is_metrics_failfast_exc(exc):
+                    self._state.exc = exc
+                raise
 
 
 @router.get("/metrics")
@@ -761,20 +785,16 @@ def metrics(
     )
     total = len(refreshers)
     state = _MetricsFailfastState()
-    states = getattr(_metrics_failfast_local, "states", None)
-    if states is None:
-        states = []
-        _metrics_failfast_local.states = states
-    states.append(state)
-    capture_logger = logging.getLogger("backend")
-    capture_logger.addHandler(_METRICS_FAILFAST_LOG_HANDLER)
+    proxy_db = cast(Session, _MetricsDbCallProxy(db, state))
     try:
         for idx, (group_name, fn) in enumerate(refreshers):
             try:
-                fn(db)
+                fn(proxy_db)
             except Exception as exc:
+                # 兜底未被代理边界拦截而直接由刷新函数抛出的路径（如注入 fn 抛异常）。
                 if _is_metrics_failfast_exc(exc):
-                    state.exc = exc
+                    if state.exc is None:
+                        state.exc = exc
                 else:
                     logger.warning(
                         "metrics_refresh_group_failed failed_group=%s",
@@ -789,8 +809,6 @@ def metrics(
                 )
                 break
     finally:
-        capture_logger.removeHandler(_METRICS_FAILFAST_LOG_HANDLER)
-        states.remove(state)
         _METRICS_REFRESH_LOCK.release()
 
     data, content_type = get_metrics_response()
