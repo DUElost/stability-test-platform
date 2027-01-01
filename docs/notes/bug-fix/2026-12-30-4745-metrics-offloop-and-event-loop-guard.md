@@ -5,7 +5,7 @@ Class: bug-fix
 
 ## Decision
 
-针对 `#4745` 根因 1（`async def metrics()` 在唯一事件循环上串行执行 13 组同步 DB 刷新，sync 池触顶时单轮冻结事件循环约 24–25s）与根因 3 附带的调度器选主阻塞，落地四件事，全部限定在 Unit P0-A 9 文件白名单内，不修改 `database.py` 连接池配额或外部刷新模块。
+针对 `#4745` 根因 1（`async def metrics()` 在唯一事件循环上串行执行 13 组同步 DB 刷新，sync 池触顶时单轮冻结事件循环约 24–25s）与根因 3 附带的调度器选主阻塞，落地四件事。初始白名单 9 文件；2027-01-01 Owner「方案 A」裁决正式增补 `backend/tests/realtime/test_p3_3_multi_instance.py` 为第 10 个白名单文件（仅适配 `test_with_leadership_skips_async_when_not_leader` 的异步 mock 目标），不修改 `database.py` 连接池配额或外部刷新模块。
 
 1. `/metrics` 移出事件循环 + 单飞防堆积（`backend/api/routes/metrics.py`）：
    - `metrics` 改为同步 `def`（`verify_metrics_access` 保持 `def` 不变），Starlette/FastAPI 将其放进 worker 线程池执行，同步 DB I/O 不再占用 asyncio 事件循环。
@@ -44,10 +44,13 @@ Class: bug-fix
   2. 去掉首错熔断短路（`if state.exc is not None` 置假）：4 个首错/过载熔断用例全红、非过载 SQL 错误继续跑 13 组的用例保持绿（证明熔断选择性与判别力）；恢复后全绿。
   3. 单飞 `acquire(blocking=False)` 改为 `acquire(blocking=True)`：`test_single_flight_second_concurrent_scrape_returns_immediately` 红；恢复后绿。
   4. `hold_scheduler_leadership_async` 去掉取锁后 `await conn.commit()`：离线序 3 红 + 真 PG `test_async_pg_commit_before_body_keeps_lock_and_exclusive_conn` 红（抓住 `idle in transaction`）；恢复后离线 25 passed、真 PG 6 passed。
+- 第二轮增补验证（2027-01-01 Owner「方案 A」白名单增补第 10 文件 `backend/tests/realtime/test_p3_3_multi_instance.py` 后实跑）：
+  - `./scripts/project_python.sh scripts/run_pytest.py backend/tests/realtime/test_p3_3_multi_instance.py tests/test_leader_election.py tests/test_sync_db_ratchet.py -q` → **48 passed**（其中 `test_p3_3_multi_instance.py` 实际 15/15 全绿、`tests/test_leader_election.py` 25 passed、`tests/test_sync_db_ratchet.py` 8 passed）；`test_p3_3_multi_instance.py` 单独复跑 **15 passed**。仅改该文件的 `test_with_leadership_skips_async_when_not_leader`（`@asynccontextmanager` mock `backend.scheduler.app_scheduler.hold_scheduler_leadership_async`）及必要 import，同文件其余 14 条用例与 `app_scheduler.py` 未动。
+  - `./scripts/project_python.sh scripts/run_gates.py check:quick` → **`[OK] check:quick (19 gates)`，rc=0**。
 - 门禁：`./scripts/project_python.sh scripts/run_gates.py check:quick` 全绿（`[OK] check:quick (19 gates)`，含 `openapi-drift` live-backend+ts-codegen 286 路径 / 613 Schemas 零漂移、`sync-db-ratchet` 19/19 + 调度器 0、`inner-imports` 602/602）；`export_openapi.py --check --require-live` 亦单独通过（286 路径 / 613 Schemas，无需改白名单外契约文件）。
 
 ## Revisit
 
 - 存量 19 处 `LEGACY_ASYNC_ROUTE_SYNC_DB_ALLOWLIST` 路由迁到 `get_async_db`（或同步 `def`）后必须在同 PR 下调基线直至清零；严禁为图省事将新路由补进基线。
-- `backend/tests/realtime/test_p3_3_multi_instance.py::test_with_leadership_skips_async_when_not_leader`（白名单外、非 PR required 门禁）仍 mock 同步 `hold_scheduler_leadership` 作用于异步 job，需将 mock 目标改为 `hold_scheduler_leadership_async`（已在 PR「观察」提请 Owner/规划者处置）。
+- `backend/tests/realtime/test_p3_3_multi_instance.py::test_with_leadership_skips_async_when_not_leader` 的 mock 失配已由 Owner「方案 A」裁决闭环（白名单增补第 10 文件）：`_never` 改为 `@asynccontextmanager async def` 并 patch `backend.scheduler.app_scheduler.hold_scheduler_leadership_async`，该文件 14/14 全绿（已在 PR 第二轮 commit 落地）。
 - 与 Unit P0-B 联合上线验收后，按 `#4745` 过渡止血评论的终态出口把 Prometheus `scrape_interval` 回滚为 `15s` 并移除现场备份文件（属部署操作，不在本单元执行）。

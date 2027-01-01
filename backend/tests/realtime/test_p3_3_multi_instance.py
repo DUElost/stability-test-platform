@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -118,12 +118,12 @@ async def test_with_leadership_skips_async_when_not_leader(monkeypatch):
         calls.append(1)
         return {"ok": 1}
 
-    @contextmanager
-    def _never(_name):
+    @asynccontextmanager
+    async def _never(_name):
         yield False
 
     monkeypatch.setattr(
-        "backend.core.leader_election.hold_scheduler_leadership",
+        "backend.scheduler.app_scheduler.hold_scheduler_leadership_async",
         _never,
     )
     wrapped = _with_leadership("session_watchdog", job)
