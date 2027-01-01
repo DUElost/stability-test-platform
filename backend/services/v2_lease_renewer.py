@@ -16,8 +16,10 @@
 4. **I5 锁序**：Step 3 写事务严格按 ``JobInstance (ORDER BY id) → Device
    (ORDER BY id) → DeviceLease (ORDER BY id)`` 加锁，且绝不对
    ``V2JobStreamState`` 加 ``FOR UPDATE``；``populate_existing=True`` 锁内二次复核
-   作业仍为 ``PENDING/RUNNING``（绝不续期 ``UNKNOWN``）、租约仍 ACTIVE 且未过期、
-   代次未变后才续期 300s。单候选异常回滚隔离、不中断整轮。
+   作业仍为 ``PENDING/RUNNING``（绝不续期 ``UNKNOWN``）、租约仍 ACTIVE 且代次未变
+   后续期 300s。若租约已过 ``expires_at``（如控制面停机/冻结超过 TTL），只要 Step 2
+   KV 进度新鲜、流状态非终态且全部围栏匹配，允许**受控续租复活**（#4749）并单独
+   计数 ``revived``。单候选异常回滚隔离、不中断整轮。
 """
 
 from __future__ import annotations
@@ -73,6 +75,81 @@ class RenewalStats:
     renewed: int = 0
     rejected: int = 0
     errors: int = 0
+    revived: int = 0
+
+
+async def check_v2_job_progress_fresh(
+    bus: NatsBus,
+    *,
+    job_id: int,
+    expected_epoch: int,
+    expected_lease_token: int,
+    now_dt: datetime,
+    progress_max_age_seconds: float = DEFAULT_PROGRESS_MAX_AGE_SECONDS,
+    emitted_at_skew_ms: int = DEFAULT_EMITTED_AT_SKEW_MS,
+    timeout_seconds: float = 2.0,
+) -> bool:
+    """校验 NATS KV ``job_progress/job.<id>`` 服务端新鲜度与四重围栏（零 DB 访问）。
+
+    单次 ``get_msg`` 经 ``asyncio.wait_for`` 有界超时，防止 NATS 抖动无限挂起；
+    超时/NotFound/解析失败/围栏不符均 fail-closed 返回 ``False``，唯
+    ``asyncio.CancelledError`` 向上透传。
+    """
+    now_utc = _as_utc(now_dt)
+    if now_utc is None:
+        return False
+    subject = f"$KV.{KV_JOB_PROGRESS}.job.{job_id}"
+    try:
+        raw_msg = await asyncio.wait_for(
+            bus.jetstream.get_msg(f"KV_{KV_JOB_PROGRESS}", subject=subject),
+            timeout=timeout_seconds,
+        )
+    except asyncio.CancelledError:
+        raise
+    except NotFoundError:
+        return False
+    except Exception:
+        logger.debug(
+            "v2_lease_renewer_progress_read_failed job=%s",
+            job_id,
+            exc_info=True,
+        )
+        return False
+
+    headers = getattr(raw_msg, "headers", None) or {}
+    for key, value in headers.items():
+        if str(key).lower() == _KV_OP_HEADER.lower():
+            op = str(value).strip().upper()
+            if op in _KV_OP_REJECT:
+                return False
+            break
+
+    server_ts = _as_utc(getattr(raw_msg, "time", None))
+    if server_ts is None:
+        return False
+    age = (now_utc - server_ts).total_seconds()
+    if not (0.0 <= age <= progress_max_age_seconds):
+        return False
+
+    data = getattr(raw_msg, "data", None) or b""
+    ev = agent_v2_pb2.StageProgressEvent()
+    try:
+        ev.ParseFromString(data)
+    except Exception:
+        return False
+
+    if int(ev.job_id) != int(job_id):
+        return False
+    if int(ev.execution_epoch) != int(expected_epoch):
+        return False
+    if int(ev.lease_fencing_token) != int(expected_lease_token):
+        return False
+    if int(ev.outcome) == agent_v2_pb2.STAGE_OUTCOME_ABORTED:
+        return False
+    now_ms = int(now_utc.timestamp() * 1000)
+    if now_ms - int(ev.emitted_at_unix_ms) < -int(emitted_at_skew_ms):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -188,56 +265,15 @@ class V2LeaseRenewer:
         now_dt: datetime,
     ) -> bool:
         """Step 2: 零 DB 事务/行锁状态下校验 KV 进度快照的新鲜度与四重围栏。"""
-        subject = f"$KV.{KV_JOB_PROGRESS}.job.{candidate.job_id}"
-        try:
-            raw_msg = await bus.jetstream.get_msg(
-                f"KV_{KV_JOB_PROGRESS}",
-                subject=subject,
-            )
-        except NotFoundError:
-            return False
-        except Exception:
-            logger.debug(
-                "v2_lease_renewer_progress_read_failed job=%s",
-                candidate.job_id,
-                exc_info=True,
-            )
-            return False
-
-        headers = getattr(raw_msg, "headers", None) or {}
-        for key, value in headers.items():
-            if str(key).lower() == _KV_OP_HEADER.lower():
-                op = str(value).strip().upper()
-                if op in _KV_OP_REJECT:
-                    return False
-                break
-
-        server_ts = _as_utc(getattr(raw_msg, "time", None))
-        if server_ts is None:
-            return False
-        age = (now_dt - server_ts).total_seconds()
-        if not (0.0 <= age <= self.progress_max_age_seconds):
-            return False
-
-        data = getattr(raw_msg, "data", None) or b""
-        ev = agent_v2_pb2.StageProgressEvent()
-        try:
-            ev.ParseFromString(data)
-        except Exception:
-            return False
-
-        if int(ev.job_id) != candidate.job_id:
-            return False
-        if int(ev.execution_epoch) != candidate.state_epoch:
-            return False
-        if int(ev.lease_fencing_token) != candidate.lease_generation:
-            return False
-        if int(ev.outcome) == agent_v2_pb2.STAGE_OUTCOME_ABORTED:
-            return False
-        now_ms = int(now_dt.timestamp() * 1000)
-        if now_ms - int(ev.emitted_at_unix_ms) < -self.emitted_at_skew_ms:
-            return False
-        return True
+        return await check_v2_job_progress_fresh(
+            bus,
+            job_id=candidate.job_id,
+            expected_epoch=candidate.state_epoch,
+            expected_lease_token=candidate.lease_generation,
+            now_dt=now_dt,
+            progress_max_age_seconds=self.progress_max_age_seconds,
+            emitted_at_skew_ms=self.emitted_at_skew_ms,
+        )
 
     async def _renew_candidate(
         self,
@@ -245,7 +281,7 @@ class V2LeaseRenewer:
         *,
         now_dt: datetime,
     ) -> str:
-        """Step 3: 单候选写事务。返回 ``renewed`` / ``skipped`` / ``error``。"""
+        """Step 3: 单候选写事务。返回 ``renewed`` / ``revived`` / ``skipped`` / ``error``。"""
         async with self._session_factory() as session:
             try:
                 # I5 锁序：JobInstance ORDER BY id → Device ORDER BY id → DeviceLease ORDER BY id
@@ -299,9 +335,10 @@ class V2LeaseRenewer:
                     return "skipped"
 
                 expires_at = _as_utc(lease.expires_at)
-                if expires_at is None or expires_at <= now_dt:
+                if expires_at is None:
                     await session.rollback()
                     return "skipped"
+                expired = expires_at <= now_dt
                 if int(lease.lease_generation or 0) != candidate.lease_generation:
                     await session.rollback()
                     return "skipped"
@@ -318,6 +355,7 @@ class V2LeaseRenewer:
                     state is None
                     or int(state.execution_epoch or 0) != candidate.state_epoch
                     or int(state.lease_fencing_token or 0) != candidate.state_token
+                    or (expired and state.terminal_status is not None)
                 ):
                     await session.rollback()
                     return "skipped"
@@ -325,6 +363,16 @@ class V2LeaseRenewer:
                 lease.renewed_at = now_dt
                 lease.expires_at = now_dt + timedelta(seconds=self.lease_ttl_seconds)
                 await session.commit()
+                if expired:
+                    # 受控复活（#4749）：仅在 Step 2 KV 新鲜且上述锁内复核全过后到达。
+                    logger.info(
+                        "v2_lease_renewer_revived_expired_lease "
+                        "job=%s lease=%s expired_by_s=%.1f",
+                        candidate.job_id,
+                        candidate.lease_id,
+                        (now_dt - expires_at).total_seconds(),
+                    )
+                    return "revived"
                 return "renewed"
             except Exception:
                 await session.rollback()
@@ -353,6 +401,7 @@ class V2LeaseRenewer:
             return RenewalStats(scanned=len(candidates))
 
         renewed = 0
+        revived = 0
         rejected = 0
         errors = 0
         for candidate in candidates:
@@ -360,6 +409,8 @@ class V2LeaseRenewer:
                 fresh = await self._progress_is_fresh(
                     bus, candidate, now_dt=now_dt,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.warning(
                     "v2_lease_renewer_progress_check_failed job=%s",
@@ -374,6 +425,9 @@ class V2LeaseRenewer:
             outcome = await self._renew_candidate(candidate, now_dt=now_dt)
             if outcome == "renewed":
                 renewed += 1
+            elif outcome == "revived":
+                renewed += 1
+                revived += 1
             elif outcome == "error":
                 errors += 1
             else:
@@ -383,6 +437,7 @@ class V2LeaseRenewer:
             renewed=renewed,
             rejected=rejected,
             errors=errors,
+            revived=revived,
         )
 
 
