@@ -12,12 +12,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
-import re
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,11 +53,18 @@ from backend.realtime.event_hub import ROOM_FLEET_DEVICES, is_ws_v2_enabled, pub
 from backend.services.agent_host_heartbeat import _suggested_heartbeat_interval
 from backend.services.device_return import is_debt_lease
 from backend.services.errors import ServiceUnavailable
+from backend.services.telemetry_kv_presence import (
+    _PROTO_TO_PLATFORM as _PROTO_TO_PLATFORM,
+    DeviceStructuralState,
+    HostStructuralState,
+    _derive_device_business_status,
+    _proto_to_platform_str,
+    device_presence_key,
+    encode_kv_segment,
+    reconcile_device_presence_put as _reconcile_device_presence_put_impl,
+)
 
 logger = logging.getLogger(__name__)
-
-_SAFE_KV_CHAR_RE = re.compile(r"^[A-Za-z0-9_-]$")
-_KV_HEX_ESCAPE_RE = re.compile(r"=([0-9A-Fa-f]{2})")
 
 _PLATFORM_TO_PROTO: dict[str, int] = {
     "MTK": agent_v2_pb2.DEVICE_PLATFORM_MTK,
@@ -68,40 +73,6 @@ _PLATFORM_TO_PROTO: dict[str, int] = {
     "OTHER": agent_v2_pb2.DEVICE_PLATFORM_OTHER,
     "QCOM": agent_v2_pb2.DEVICE_PLATFORM_OTHER,
 }
-_PROTO_TO_PLATFORM: dict[int, str] = {
-    agent_v2_pb2.DEVICE_PLATFORM_UNSPECIFIED: "",
-    agent_v2_pb2.DEVICE_PLATFORM_MTK: "MTK",
-    agent_v2_pb2.DEVICE_PLATFORM_UNISOC: "UNISOC",
-    agent_v2_pb2.DEVICE_PLATFORM_OTHER: "OTHER",
-}
-
-
-async def _emit_fleet_ui_event_best_effort(
-    room: str,
-    event_type: str,
-    payload: dict[str, Any],
-) -> None:
-    """轻量 EventHub 推送机队边沿事件（best-effort，绝不拖垮心跳/离线状态机）。"""
-    if not is_ws_v2_enabled():
-        return
-    try:
-        await publish_ui_event(room, event_type, payload)
-    except Exception:
-        logger.debug(
-            "v2_fleet_ui_emit_failed room=%s type=%s", room, event_type, exc_info=True,
-        )
-
-
-def encode_kv_segment(raw: str) -> str:
-    """将 host_id / serial 无损编码为单段合法 NATS KV 键（允许 Wi-Fi ADB 冒号与点号）。"""
-    out: list[str] = []
-    for ch in raw:
-        if _SAFE_KV_CHAR_RE.match(ch):
-            out.append(ch)
-        else:
-            for b in ch.encode("utf-8"):
-                out.append(f"={b:02X}")
-    return "".join(out) or "_"
 
 
 def decode_kv_segment(encoded: str) -> str:
@@ -128,10 +99,6 @@ def host_presence_key(host_id: str) -> str:
     return f"host.{encode_kv_segment(host_id)}"
 
 
-def device_presence_key(serial: str) -> str:
-    return f"dev.{encode_kv_segment(serial)}"
-
-
 def host_capabilities_key(host_id: str) -> str:
     return f"host.{encode_kv_segment(host_id)}"
 
@@ -139,6 +106,22 @@ def host_capabilities_key(host_id: str) -> str:
 def host_pg_sync_key(host_id: str) -> str:
     """PG 已提交确认的结构性检查点键（存放于无 TTL 的 ``host_capabilities`` 桶，仅在 PG commit 后写入）。"""
     return f"pgsync.{encode_kv_segment(host_id)}"
+
+
+async def _emit_fleet_ui_event_best_effort(
+    room: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """轻量 EventHub 推送机队边沿事件（best-effort，绝不拖垮心跳/离线状态机）。"""
+    if not is_ws_v2_enabled():
+        return
+    try:
+        await publish_ui_event(room, event_type, payload)
+    except Exception:
+        logger.debug(
+            "v2_fleet_ui_emit_failed room=%s type=%s", room, event_type, exc_info=True,
+        )
 
 
 def is_telemetry_kv_enabled() -> bool:
@@ -166,10 +149,6 @@ def _require_nats_bus(bus: Optional[NatsBus]) -> NatsBus:
 def _platform_str_to_proto(raw: str) -> int:
     normalized = (raw or "").strip().upper()
     return _PLATFORM_TO_PROTO.get(normalized, agent_v2_pb2.DEVICE_PLATFORM_UNSPECIFIED)
-
-
-def _proto_to_platform_str(val: int) -> str:
-    return _PROTO_TO_PLATFORM.get(val, "")
 
 
 def _build_device_proto(
@@ -234,31 +213,6 @@ def _build_capabilities_proto(
     )
 
 
-@dataclass(frozen=True)
-class DeviceStructuralState:
-    """决定是否触发 PG 写事务的设备结构性指纹（不含高频电量/温度/磁盘波动）。"""
-
-    host_id: str
-    adb_state: str
-    adb_connected: bool
-    model: str
-    product: str
-    platform: str
-    build_version: str
-    usb_path: str
-
-
-@dataclass(frozen=True)
-class HostStructuralState:
-    """决定是否触发 PG 写事务的主机结构性指纹。"""
-
-    host_id: str
-    status: str
-    agent_instance_id: str
-    devices: dict[str, DeviceStructuralState]
-    last_pg_sync_unix_ms: int
-
-
 class TelemetryEdgeCache:
     """进程内结构性态缓存（缓存未命中时从 NATS KV 重建，避免滚动重启写库风暴）。"""
 
@@ -281,11 +235,8 @@ class TelemetryEdgeCache:
         updated = dict(st.devices)
         updated.pop(serial, None)
         self._hosts[host_id] = HostStructuralState(
-            host_id=st.host_id,
-            status=st.status,
-            agent_instance_id=st.agent_instance_id,
-            devices=updated,
-            last_pg_sync_unix_ms=st.last_pg_sync_unix_ms,
+            host_id=st.host_id, status=st.status, agent_instance_id=st.agent_instance_id,
+            devices=updated, last_pg_sync_unix_ms=st.last_pg_sync_unix_ms,
         )
 
     def mark_device_offline(self, serial: str) -> None:
@@ -294,21 +245,13 @@ class TelemetryEdgeCache:
             if dev is not None and (dev.adb_connected or dev.adb_state != "offline"):
                 updated = dict(st.devices)
                 updated[serial] = DeviceStructuralState(
-                    host_id=dev.host_id,
-                    adb_state="offline",
-                    adb_connected=False,
-                    model=dev.model,
-                    product=dev.product,
-                    platform=dev.platform,
-                    build_version=dev.build_version,
-                    usb_path=dev.usb_path,
+                    host_id=dev.host_id, adb_state="offline", adb_connected=False,
+                    model=dev.model, product=dev.product, platform=dev.platform,
+                    build_version=dev.build_version, usb_path=dev.usb_path,
                 )
                 self._hosts[host_id] = HostStructuralState(
-                    host_id=st.host_id,
-                    status=st.status,
-                    agent_instance_id=st.agent_instance_id,
-                    devices=updated,
-                    last_pg_sync_unix_ms=st.last_pg_sync_unix_ms,
+                    host_id=st.host_id, status=st.status, agent_instance_id=st.agent_instance_id,
+                    devices=updated, last_pg_sync_unix_ms=st.last_pg_sync_unix_ms,
                 )
 
     def clear(self) -> None:
@@ -355,14 +298,10 @@ def _serialize_structural_state(state: HostStructuralState) -> bytes:
         "last_pg_sync_unix_ms": state.last_pg_sync_unix_ms,
         "devices": {
             serial: {
-                "host_id": dev.host_id,
-                "adb_state": dev.adb_state,
-                "adb_connected": dev.adb_connected,
-                "model": dev.model,
-                "product": dev.product,
-                "platform": dev.platform,
-                "build_version": dev.build_version,
-                "usb_path": dev.usb_path,
+                "host_id": dev.host_id, "adb_state": dev.adb_state,
+                "adb_connected": dev.adb_connected, "model": dev.model,
+                "product": dev.product, "platform": dev.platform,
+                "build_version": dev.build_version, "usb_path": dev.usb_path,
             }
             for serial, dev in state.devices.items()
         },
@@ -379,12 +318,10 @@ def _deserialize_structural_state(raw: bytes) -> Optional[HostStructuralState]:
         devices_raw = data.get("devices") or {}
         if not isinstance(devices_raw, dict):
             return None
-        devices: dict[str, DeviceStructuralState] = {}
-        for serial, item in devices_raw.items():
-            if not isinstance(item, dict):
-                continue
-            devices[str(serial)] = DeviceStructuralState(
-                host_id=str(item.get("host_id") or data.get("host_id") or ""),
+        host_default = str(data.get("host_id") or "")
+        devices = {
+            str(serial): DeviceStructuralState(
+                host_id=str(item.get("host_id") or host_default),
                 adb_state=str(item.get("adb_state") or ""),
                 adb_connected=bool(item.get("adb_connected", False)),
                 model=str(item.get("model") or ""),
@@ -393,6 +330,9 @@ def _deserialize_structural_state(raw: bytes) -> Optional[HostStructuralState]:
                 build_version=str(item.get("build_version") or ""),
                 usb_path=str(item.get("usb_path") or ""),
             )
+            for serial, item in devices_raw.items()
+            if isinstance(item, dict)
+        }
         return HostStructuralState(
             host_id=str(data["host_id"]),
             status=str(data.get("status") or "ONLINE"),
@@ -649,21 +589,6 @@ async def _persist_edges_to_pg(
     return blocked_serials, migrated_from_hosts
 
 
-def _derive_device_business_status(
-    *,
-    adb_state: str,
-    adb_connected: bool,
-    has_active_lease: bool,
-) -> str:
-    if adb_state not in ("device", "offline", "unknown", "", None) and not adb_connected:
-        return "ERROR"
-    if not adb_connected:
-        return "OFFLINE"
-    if has_active_lease:
-        return "BUSY"
-    return "ONLINE"
-
-
 async def publish_host_capabilities(
     caps: HostCapabilitiesIn,
     *,
@@ -750,26 +675,42 @@ async def read_host_capabilities(
     )
 
 
-async def _load_pg_confirmed_state(
-    bus: NatsBus,
-    host_id: str,
-) -> Optional[HostStructuralState]:
+async def _load_pg_confirmed_state(bus: NatsBus, host_id: str) -> Optional[HostStructuralState]:
     """从 NATS KV ``host_capabilities/pgsync.<host>`` 加载 PG 已确认提交的结构态检查点。"""
     raw = await bus.kv_get(KV_HOST_CAPABILITIES, host_pg_sync_key(host_id))
-    if not raw:
-        return None
-    return _deserialize_structural_state(raw)
+    return _deserialize_structural_state(raw) if raw else None
 
 
-async def _save_pg_confirmed_state(
-    bus: NatsBus,
-    state: HostStructuralState,
-) -> None:
+async def _save_pg_confirmed_state(bus: NatsBus, state: HostStructuralState) -> None:
     """将 PG 已确认提交的结构态检查点写入 NATS KV（仅在 PG commit 成功后调用）。"""
-    await bus.kv_put(
-        KV_HOST_CAPABILITIES,
-        host_pg_sync_key(state.host_id),
-        _serialize_structural_state(state),
+    await bus.kv_put(KV_HOST_CAPABILITIES, host_pg_sync_key(state.host_id), _serialize_structural_state(state))
+
+
+async def reconcile_device_presence_put(
+    serial: str,
+    raw_value: bytes,
+    *,
+    bus: Optional[NatsBus],
+    session_factory: Callable[[], Any] = AsyncSessionLocal,
+    cache: Optional[TelemetryEdgeCache] = None,
+    bucket: str = KV_DEVICE_PRESENCE,
+    put_revision: Optional[int] = None,
+    now: Optional[datetime] = None,
+    emit_ui_event: Optional[Callable[[str, str, dict[str, Any]], Awaitable[None]]] = None,
+) -> bool:
+    """薄接入包装：向 ``telemetry_kv_presence.reconcile_device_presence_put`` 注入本模块缓存与回调。"""
+    return await _reconcile_device_presence_put_impl(
+        serial,
+        raw_value,
+        bus=bus,
+        session_factory=session_factory,
+        cache=cache if cache is not None else _edge_cache,
+        bucket=bucket,
+        put_revision=put_revision,
+        now=now,
+        emit_ui_event=emit_ui_event or _emit_fleet_ui_event_best_effort,
+        load_pg_confirmed_state=_load_pg_confirmed_state,
+        save_pg_confirmed_state=_save_pg_confirmed_state,
     )
 
 
@@ -1328,6 +1269,7 @@ class DevicePresenceWatcher:
                 watcher = await kv.watch("dev.*")
                 initial_sync_done = False
                 live_serials_at_snapshot: set[str] = set()
+                live_entries_at_snapshot: dict[str, tuple[bytes, int]] = {}
                 try:
                     async for entry in watcher:
                         if self._stop_event.is_set():
@@ -1343,12 +1285,31 @@ class DevicePresenceWatcher:
                                         session_factory=self._session_factory,
                                         cache=self._cache,
                                     )
+                                    for snap_serial, (snap_raw, snap_rev) in sorted(
+                                        live_entries_at_snapshot.items()
+                                    ):
+                                        if self._stop_event.is_set():
+                                            break
+                                        await reconcile_device_presence_put(
+                                            snap_serial,
+                                            snap_raw,
+                                            bus=bus,
+                                            session_factory=self._session_factory,
+                                            cache=self._cache,
+                                            bucket=self._bucket,
+                                            put_revision=snap_rev,
+                                            emit_ui_event=_emit_fleet_ui_event_best_effort,
+                                        )
+                                live_serials_at_snapshot.clear()
+                                live_entries_at_snapshot.clear()
                                 self._ready_event.set()
                             continue
                         if not entry.key.startswith("dev."):
                             continue
                         serial = decode_kv_segment(entry.key[4:])
                         if entry.operation in ("DEL", "PURGE"):
+                            live_serials_at_snapshot.discard(serial)
+                            live_entries_at_snapshot.pop(serial, None)
                             await mark_device_offline_on_kv_expiry(
                                 serial,
                                 session_factory=self._session_factory,
@@ -1359,6 +1320,21 @@ class DevicePresenceWatcher:
                             )
                         elif not initial_sync_done:
                             live_serials_at_snapshot.add(serial)
+                            live_entries_at_snapshot[serial] = (
+                                bytes(entry.value or b""),
+                                int(entry.revision),
+                            )
+                        else:
+                            await reconcile_device_presence_put(
+                                serial,
+                                bytes(entry.value or b""),
+                                bus=bus,
+                                session_factory=self._session_factory,
+                                cache=self._cache,
+                                bucket=self._bucket,
+                                put_revision=int(entry.revision),
+                                emit_ui_event=_emit_fleet_ui_event_best_effort,
+                            )
                 finally:
                     await watcher.stop()
             except asyncio.CancelledError:
