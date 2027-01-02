@@ -14,11 +14,14 @@
    ``cooldown_seconds``（默认 300）后：确认 root（非 root 仅在
    ``allow_root_fallback=true`` 时尝试 ``adb root``，否则 ``root_unavailable``），
    按精确 PID 执行 ``kill -TERM <pid>``，等待新 PID 重起；
-4. 重启后核验零崩溃/AEE：MTK 看 ``/data/aee_exp/db_history``、
-   ``/data/vendor/aee_exp/db_history``、``/data/aee_exp``；UNISOC 看
-   ``/data/ylog/uniview_exception`` 与 ``/data/ylog/uniview_event``；DropBox 仅统计
-   crash/ANR/tombstone 类标签（``system_app_strictmode`` 等非崩溃标签忽略）；
-   目录不可读时置 ``aee_verify_status="unverified"``；
+4. 重启后核验零崩溃/AEE：MTK 的 ``/data/aee_exp/db_history`` 与
+   ``/data/vendor/aee_exp/db_history`` 按普通文本文件直接 ``cat`` 读取（不前置
+   ``[ -e ]`` 判断），比较行序列/行数/长度/SHA-256 增量；``/data/aee_exp`` 按目录
+   成员比较；UNISOC 看 ``/data/ylog/uniview_exception`` 与 ``/data/ylog/uniview_event``
+   目录成员；DropBox 仅统计 crash/ANR/tombstone 类标签（``system_app_strictmode``
+   等非崩溃标签忽略）；文件/目录 Permission denied 或其他非零错误时置
+   ``aee_verify_status="unverified"``（db_history 的 ``No such file or directory``
+   视为空内容）；
 5. 自愈成功/尝试后写 IPC 事件 ``$STP_LOG_DIR/custom_4c_events.jsonl``（O_APPEND、
    超 2MiB 轮转）与归档产物 ``$STP_CUSTOM_ARTIFACT_DIR/freeze_recovery_events.jsonl``；
    仅当两份事件均落盘成功才推进冷却与 ``recovery_count``。
@@ -53,11 +56,11 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._]+$")
 _SAFE_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _QS_EXPANDED_RE = re.compile(r"\bmQsExpanded\s*=\s*true\b")
 _DROPBOX_TAG_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+(\S+)")
-_MTK_CRASH_DIRS = (
+_MTK_HISTORY_FILES = (
     "/data/aee_exp/db_history",
     "/data/vendor/aee_exp/db_history",
-    "/data/aee_exp",
 )
+_MTK_CRASH_DIRS = ("/data/aee_exp",)
 _UNISOC_CRASH_DIRS = (
     "/data/ylog/uniview_exception",
     "/data/ylog/uniview_event",
@@ -502,21 +505,85 @@ def _dropbox_crash_count(adb: list[str]) -> int | None:
     return count
 
 
+def _unreadable_history_snapshot() -> dict:
+    return {
+        "status": "unreadable",
+        "lines": [],
+        "line_count": 0,
+        "length": 0,
+        "sha256": "",
+    }
+
+
+def _read_history_file(adb: list[str], path: str) -> dict:
+    """直接 ``cat`` 普通文本文件；不前置 ``[ -e ]`` 判断（父目录拒绝不得误判为缺失）。"""
+    rc, out, err, timed_out = _adb_shell(adb, f"cat {path}", timeout=15.0)
+    if timed_out:
+        return _unreadable_history_snapshot()
+    if rc == 0:
+        text = out
+        status = "present"
+    else:
+        message = f"{out} {err}".lower()
+        if any(
+            marker in message
+            for marker in ("no such file", "not found", "does not exist")
+        ):
+            text = ""
+            status = "absent"
+        else:
+            return _unreadable_history_snapshot()
+    lines = text.splitlines()
+    return {
+        "status": status,
+        "lines": lines,
+        "line_count": len(lines),
+        "length": len(text),
+        "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+    }
+
+
+def _history_delta(before: dict, after: dict) -> int:
+    if (
+        before.get("sha256") == after.get("sha256")
+        and before.get("length") == after.get("length")
+        and before.get("line_count") == after.get("line_count")
+    ):
+        return 0
+    before_lines = before.get("lines") or []
+    after_lines = after.get("lines") or []
+    common = 0
+    limit = min(len(before_lines), len(after_lines))
+    while common < limit and before_lines[common] == after_lines[common]:
+        common += 1
+    added = [line for line in after_lines[common:] if line.strip()]
+    if added:
+        return len(added)
+    return 1
+
+
 def _take_crash_snapshot(adb: list[str]) -> dict:
     platform = _detect_platform(adb)
     if platform == "mtk":
+        history_paths = _MTK_HISTORY_FILES
         dirs = _MTK_CRASH_DIRS
     elif platform == "unisoc":
+        history_paths = ()
         dirs = _UNISOC_CRASH_DIRS
     else:
+        history_paths = _MTK_HISTORY_FILES
         dirs = _MTK_CRASH_DIRS + _UNISOC_CRASH_DIRS
-    entries: dict[str, set[str]] = {}
+    history: dict[str, dict] = {}
     any_unreadable = False
-    any_present = False
+    for path in history_paths:
+        snapshot = _read_history_file(adb, path)
+        if snapshot["status"] == "unreadable":
+            any_unreadable = True
+        history[path] = snapshot
+    entries: dict[str, set[str]] = {}
     for directory in dirs:
         status, names = _list_dir(adb, directory)
         if status == "present":
-            any_present = True
             entries[directory] = names
         elif status == "unreadable":
             any_unreadable = True
@@ -525,7 +592,8 @@ def _take_crash_snapshot(adb: list[str]) -> dict:
         any_unreadable = True
     return {
         "platform": platform,
-        "readable": (not any_unreadable) and any_present,
+        "readable": not any_unreadable,
+        "history": history,
         "entries": entries,
         "dropbox_crash_count": dropbox_count if dropbox_count is not None else 0,
     }
@@ -535,6 +603,12 @@ def _compare_crash_snapshots(before: dict, after: dict) -> tuple[str, int | None
     if not before["readable"] or not after["readable"]:
         return "unverified", None
     delta = 0
+    for path in sorted(set(before["history"]) | set(after["history"])):
+        before_snapshot = before["history"].get(path)
+        after_snapshot = after["history"].get(path)
+        if before_snapshot is None or after_snapshot is None:
+            continue
+        delta += _history_delta(before_snapshot, after_snapshot)
     for directory, names_after in after["entries"].items():
         names_before = before["entries"].get(directory, set())
         delta += len(names_after - names_before)

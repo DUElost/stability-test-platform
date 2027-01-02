@@ -444,7 +444,7 @@
       "versions": [
         {
           "artifact": "packages/custom_freeze_recovery/1.0.0.tar.gz",
-          "package_sha256": "e26aa1ae15e9f30ff29a5e103a2a2fba975e49bf82a1328a6e6f183b2e1390ea",
+          "package_sha256": "daee3aa8e18f6d69acf4fe948d584578ed2d940231298f8719e5b733ddb55a5a",
           "python": null,
           "retired": false,
           "script": "custom_freeze_recovery.py",

@@ -115,6 +115,7 @@ head = parts[0]
 props = device.setdefault("props", {})
 pids = device.setdefault("pids", {})
 dirs = device.setdefault("dirs", {})
+history_files = device.setdefault("history_files", {})
 remote_files = device.setdefault("remote_files", {})
 legacy_files = device.setdefault("legacy_files", {})
 tmp_files = device.setdefault("tmp_files", [])
@@ -149,6 +150,8 @@ if head == "kill":
             pids[target_pkg] = []
         for directory, entry in effect.get("dirs_add", {}).items():
             dirs.setdefault(directory, []).append(entry)
+        for path, text in effect.get("history_append", {}).items():
+            history_files[path] = history_files.get(path, "") + text
         if effect.get("dropbox_add"):
             device["dropbox"] = device.get("dropbox", "") + effect["dropbox_add"]
         save()
@@ -253,6 +256,8 @@ if head == "ls":
         finish("ls: %s: No such file or directory\n" % target, 1)
     if target == "/data/local/tmp":
         finish("\n".join(tmp_files) + ("\n" if tmp_files else ""), 0)
+    if target in history_files:
+        finish(target.rsplit("/", 1)[-1] + "\n", 0)
     if target in dirs:
         entries = dirs[target]
         finish("\n".join(entries) + ("\n" if entries else ""), 0)
@@ -262,7 +267,15 @@ if head == "date":
     finish(str(device.get("device_now", int(time.time()))) + "\n", 0)
 
 if head == "cat":
-    finish(device.get("proc_meminfo", "MemTotal: 4096 kB\n"), 0)
+    target = parts[-1]
+    if target == "/proc/meminfo":
+        finish(device.get("proc_meminfo", "MemTotal: 4096 kB\n"), 0)
+    cat_errors = device.get("cat_errors", {})
+    if target in cat_errors:
+        finish("cat: %s: %s\n" % (target, cat_errors[target]), 1)
+    if target in history_files:
+        finish(history_files[target], 0)
+    finish("cat: %s: No such file or directory\n" % target, 1)
 
 if head == "df":
     finish(device.get("df_data", ""), 0)
@@ -385,9 +398,15 @@ def _base_device() -> dict:
             "com.android.systemui": _meminfo_proc(2345, "com.android.systemui", 65536, 65536),
             "com.android.settings": _meminfo_proc(4567, "com.android.settings", 65536, 65536),
         },
+        "history_files": {
+            "/data/aee_exp/db_history": (
+                "/data/aee_exp/db.legacy.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-01 00:00:00\n"
+            ),
+            "/data/vendor/aee_exp/db_history": "",
+        },
+        "cat_errors": {},
         "dirs": {
-            "/data/aee_exp/db_history": ["legacy_dump_1"],
-            "/data/vendor/aee_exp/db_history": [],
             "/data/aee_exp": ["db_history", "legacy_dump_1"],
             "/data/ylog/uniview_exception": ["old_exc"],
             "/data/ylog/uniview_event": ["old_evt"],
@@ -744,13 +763,14 @@ class TestFreezeRecovery:
         assert any("/data/ylog/uniview_event" in cmd for cmd in commands)
         assert not any("/data/ylog/ap" in cmd for cmd in commands)
         assert not any("/data/aee_exp" in cmd for cmd in commands)
+        assert not any("db_history" in cmd for cmd in commands)
 
     def test_mtk_crash_delta_detected_and_unreadable_marks_unverified(self, tmp_path):
         fake = FakeAdb(tmp_path)
         device = _stuck_device()
         device["on_kill"] = {
             "new_pid": "5100",
-            "dirs_add": {"/data/aee_exp/db_history": "new_crash_dump_2"},
+            "dirs_add": {"/data/aee_exp": "db.new_crash.JE"},
         }
         fake.set_device(device)
         ws = Workspace(tmp_path, fake, "freeze_mtk_crash")
@@ -759,12 +779,125 @@ class TestFreezeRecovery:
         assert p1["metrics"]["aee_verify_status"] == "crash_detected"
         assert p1["metrics"]["crash_delta"] == 1
 
-        fake.patch_device(ls_errors={"/data/aee_exp/db_history": "denied"})
-        fake.patch_props(**{"sys.boot_completed": "1"})
+        fake.patch_device(ls_errors={"/data/aee_exp": "denied"})
         env2 = ws.env(params={"confirm_count": 1, "cooldown_seconds": 0})
         _, p2 = _run_script(FREEZE_SCRIPT, env2)
         assert p2["metrics"]["aee_verify_status"] == "unverified"
         assert p2["metrics"]["crash_delta"] is None
+
+    @pytest.mark.parametrize(
+        "history_path",
+        ["/data/aee_exp/db_history", "/data/vendor/aee_exp/db_history"],
+    )
+    def test_mtk_db_history_file_append_detected_after_kill(
+        self, tmp_path, history_path
+    ):
+        fake = FakeAdb(tmp_path)
+        device = _stuck_device()
+        new_line = (
+            "/data/aee_exp/db.new.JE,Java (JE),0,0,0,0,0,0,"
+            "com.android.systemui,2027-01-02 00:00:01\n"
+        )
+        device["on_kill"] = {
+            "new_pid": "5200",
+            "history_append": {history_path: new_line},
+        }
+        dirs_before = {key: list(value) for key, value in device["dirs"].items()}
+        dropbox_before = device["dropbox"]
+        fake.set_device(device)
+        ws = Workspace(tmp_path, fake, "freeze_history_append")
+        env = ws.env(params={"confirm_count": 1})
+
+        rc, payload = _run_script(FREEZE_SCRIPT, env)
+        assert rc == 0 and payload["metrics"]["decision"] == "recovered"
+        assert payload["metrics"]["aee_verify_status"] == "crash_detected"
+        assert payload["metrics"]["crash_delta"] == 1
+        device_after = fake.get_device()
+        assert device_after["dirs"] == dirs_before
+        assert device_after["dropbox"] == dropbox_before
+        commands = fake.shell_commands()
+        assert f"cat {history_path}" in commands
+        assert not any("[ -e" in cmd for cmd in commands)
+
+    def test_mtk_db_history_cat_permission_denied_marks_unverified(self, tmp_path):
+        fake = FakeAdb(tmp_path)
+        device = _stuck_device()
+        device["cat_errors"] = {"/data/aee_exp/db_history": "Permission denied"}
+        fake.set_device(device)
+        ws = Workspace(tmp_path, fake, "freeze_history_denied")
+        env = ws.env(params={"confirm_count": 1})
+
+        rc, payload = _run_script(FREEZE_SCRIPT, env)
+        assert rc == 0 and payload["metrics"]["decision"] == "recovered"
+        assert payload["metrics"]["aee_verify_status"] == "unverified"
+        assert payload["metrics"]["crash_delta"] is None
+        commands = fake.shell_commands()
+        assert "cat /data/aee_exp/db_history" in commands
+        assert not any("[ -e" in cmd for cmd in commands)
+
+    def test_mtk_db_history_missing_is_empty_and_verified(self, tmp_path):
+        fake = FakeAdb(tmp_path)
+        device = _stuck_device()
+        device["history_files"] = {}
+        device["on_kill"] = {"new_pid": "5300"}
+        fake.set_device(device)
+        ws = Workspace(tmp_path, fake, "freeze_history_missing")
+        env = ws.env(params={"confirm_count": 1})
+
+        rc, payload = _run_script(FREEZE_SCRIPT, env)
+        assert rc == 0 and payload["metrics"]["decision"] == "recovered"
+        assert payload["metrics"]["aee_verify_status"] == "verified"
+        assert payload["metrics"]["crash_delta"] == 0
+        commands = fake.shell_commands()
+        assert "cat /data/aee_exp/db_history" in commands
+        assert "cat /data/vendor/aee_exp/db_history" in commands
+        assert not any("[ -e" in cmd for cmd in commands)
+
+    @pytest.mark.parametrize(
+        "base_content, appended, expected_delta",
+        [
+            (
+                "/data/aee_exp/db.old.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-01 00:00:00\n",
+                "/data/aee_exp/db.old.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-01 00:00:00\n",
+                1,
+            ),
+            (
+                "/data/aee_exp/db.old.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-01 00:00:00\n",
+                "/data/aee_exp/db.a.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-02 00:00:01\n"
+                "/data/aee_exp/db.b.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-02 00:00:02\n",
+                2,
+            ),
+            (
+                "/data/aee_exp/db.old.JE,Java (JE),0,0,0,0,0,0,"
+                "com.android.systemui,2027-01-01 00:00:00",
+                "\n",
+                1,
+            ),
+        ],
+    )
+    def test_mtk_db_history_repeated_line_and_trailing_newline(
+        self, tmp_path, base_content, appended, expected_delta
+    ):
+        fake = FakeAdb(tmp_path)
+        device = _stuck_device()
+        device["history_files"]["/data/aee_exp/db_history"] = base_content
+        device["on_kill"] = {
+            "new_pid": "5400",
+            "history_append": {"/data/aee_exp/db_history": appended},
+        }
+        fake.set_device(device)
+        ws = Workspace(tmp_path, fake, "freeze_history_edge")
+        env = ws.env(params={"confirm_count": 1})
+
+        rc, payload = _run_script(FREEZE_SCRIPT, env)
+        assert rc == 0 and payload["metrics"]["decision"] == "recovered"
+        assert payload["metrics"]["aee_verify_status"] == "crash_detected"
+        assert payload["metrics"]["crash_delta"] == expected_delta
 
     def test_params_file_priority_adb_addr_and_input_injection(self, tmp_path):
         fake = FakeAdb(tmp_path)
