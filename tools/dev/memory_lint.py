@@ -113,10 +113,16 @@ _LOCATION_SUFFIX_RE = re.compile(
 )
 
 
+#: Python / pytest 符号后缀（如 `path.py::func`、`path.py::Class.method`、
+#: `test_x.py::TestA::test_b`）——只剥合法标识符段，保留缺失文件的存在性校验。
+_SYMBOL_SUFFIX_RE = re.compile(r"(?:::[A-Za-z_][A-Za-z0-9_.]*)+$")
+
+
 def _strip_location_suffix(candidate: str) -> str:
-    """剥掉位置后缀（`:行号`/`:行号-行号`/`#L行号` 及其 `,`/`/` 列表），
-    返回仍可用于存在性判定的路径（#2065）。"""
-    return _LOCATION_SUFFIX_RE.sub("", candidate)
+    """剥掉位置后缀（`:行号`/`:行号-行号`/`#L行号` 及其 `,`/`/` 列表）与
+    `::符号` 后缀，返回仍可用于存在性判定的路径（#2065）。"""
+    stripped = _LOCATION_SUFFIX_RE.sub("", candidate)
+    return _SYMBOL_SUFFIX_RE.sub("", stripped)
 
 # 候选路径：含 "/" 且形似路径，或带已知仓库前缀
 _REPO_PREFIXES = (

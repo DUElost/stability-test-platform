@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ from typing import Any, Optional
 import uuid
 
 import pytest
+from nats.js.errors import NotFoundError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm.attributes import flag_modified
@@ -46,6 +48,7 @@ from backend.services.log_funnel_v2 import ingest_job_completion
 from backend.services.v2_lease_renewer import (
     RenewalStats,
     V2LeaseRenewer,
+    check_v2_job_progress_fresh,
     reset_v2_lease_renewer_for_tests,
 )
 
@@ -553,9 +556,11 @@ async def test_v2_lease_renewer_rejects_deleted_and_purged_progress(
         assert _utc(after_b["expires_at"]) == _utc(before_b["expires_at"])
 
 
+# 注：#4749 后「租约过期 + KV 新鲜且围栏匹配」进入受控复活而非拒续，
+# 过期场景见下方 revival / expired_lease_still_rejects_bad_kv 用例。
 @pytest.mark.parametrize(
     "case",
-    ["unknown_job", "expired_lease", "old_epoch", "old_token", "aborted", "future_skew"],
+    ["unknown_job", "old_epoch", "old_token", "aborted", "future_skew"],
 )
 @pytest.mark.asyncio
 async def test_v2_lease_renewer_rejects_fenced_or_aborted_progress(
@@ -577,8 +582,6 @@ async def test_v2_lease_renewer_rejects_fenced_or_aborted_progress(
     }
     if case == "unknown_job":
         seed_kwargs["status"] = JobStatus.UNKNOWN.value
-    elif case == "expired_lease":
-        seed_kwargs["lease_expires_delta"] = -5
     elif case == "old_epoch":
         progress_kwargs["epoch"] = 2
     elif case == "old_token":
@@ -751,6 +754,483 @@ def _seed_recycler_job(
         }
     finally:
         db.close()
+
+
+# ── 1b. 过期租约受控复活与公共 KV 新鲜度校验器（#4749 U1）───────────────────────
+
+
+@pytest.mark.parametrize("status", [JobStatus.RUNNING.value, JobStatus.PENDING.value])
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_revives_expired_lease_after_300s_pause(
+    async_db_factory, live_nats_url, caplog, status,
+):
+    """控制面暂停 > 300s（租约已过期 120s）回放：KV 新鲜且围栏匹配 → 复活至 now+300s。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=status,
+        lease_generation=5,
+        lease_expires_delta=-120,
+        lease_renewed_age=420,  # 距上次续租 420s（控制面暂停 > 300s TTL）
+        execution_epoch=2,
+        stream_fencing_token=5,
+    )
+    payload = _progress_bytes(
+        job_id=seed["job_id"],
+        epoch=2,
+        token=5,
+        outcome=agent_v2_pb2.STAGE_OUTCOME_RUNNING,
+        emitted_at_ms=int(time.time() * 1000),
+    )
+    async with _live_bus(live_nats_url) as bus:
+        await bus.kv_put(KV_JOB_PROGRESS, f"job.{seed['job_id']}", payload)
+        renewer = V2LeaseRenewer(
+            session_factory=async_db_factory, bus=bus, lease_ttl_seconds=300,
+        )
+        with caplog.at_level(
+            logging.INFO, logger="backend.services.v2_lease_renewer",
+        ):
+            stats = await renewer.renew_once()
+
+        assert stats == RenewalStats(
+            scanned=1, renewed=1, rejected=0, errors=0, revived=1,
+        )
+        assert stats.revived == 1
+        assert any(
+            "v2_lease_renewer_revived_expired_lease" in r.getMessage()
+            and f"job={seed['job_id']}" in r.getMessage()
+            and "expired_by_s=" in r.getMessage()
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
+
+        after = await _load_lease(async_db_factory, seed["lease_id"])
+        assert after["status"] == LeaseStatus.ACTIVE.value
+        assert _utc(after["renewed_at"]) is not None
+        ttl_left = (
+            _utc(after["expires_at"]) - datetime.now(timezone.utc)
+        ).total_seconds()
+        assert 290 <= ttl_left <= 301
+
+        # 复活后再次续租属于普通未过期续租：revived 必须为 0，兼容既有等值断言。
+        second = await renewer.renew_once()
+        assert second == RenewalStats(
+            scanned=1, renewed=1, rejected=0, errors=0,
+        )
+        assert second.revived == 0
+
+
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_expired_unknown_job_never_revived(
+    async_db_factory, live_nats_url,
+):
+    """租约过期 + job 已是 UNKNOWN：Step 3 锁内严格 skipped（即便 Step 2 KV 新鲜）。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=4,
+        lease_expires_delta=-60,
+        execution_epoch=1,
+        stream_fencing_token=4,
+    )
+    async with _live_bus(live_nats_url) as bus:
+        await bus.kv_put(
+            KV_JOB_PROGRESS, f"job.{seed['job_id']}",
+            _progress_bytes(job_id=seed["job_id"], epoch=1, token=4),
+        )
+        renewer = V2LeaseRenewer(session_factory=async_db_factory, bus=bus)
+        candidates = await renewer._scan_candidates()
+        assert len(candidates) == 1
+        assert await renewer._progress_is_fresh(
+            bus, candidates[0], now_dt=datetime.now(timezone.utc),
+        ) is True
+
+        async with async_db_factory() as session:
+            job = await session.get(JobInstance, seed["job_id"])
+            assert job is not None
+            job.status = JobStatus.UNKNOWN.value
+            await session.commit()
+
+        before = await _load_lease(async_db_factory, seed["lease_id"])
+        outcome = await renewer._renew_candidate(
+            candidates[0], now_dt=datetime.now(timezone.utc),
+        )
+        assert outcome == "skipped"
+        after = await _load_lease(async_db_factory, seed["lease_id"])
+        assert _utc(after["expires_at"]) == _utc(before["expires_at"])
+        assert _utc(after["renewed_at"]) == _utc(before["renewed_at"])
+
+        stats = await renewer.renew_once()
+        assert stats.scanned == 0 and stats.renewed == 0 and stats.revived == 0
+
+
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_expired_terminal_stream_state_never_revived(
+    async_db_factory, live_nats_url,
+):
+    """租约过期 + V2JobStreamState.terminal_status 非空 → skipped（统计入 rejected）。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=4,
+        lease_expires_delta=-60,
+        execution_epoch=1,
+        stream_fencing_token=4,
+    )
+    async with async_db_factory() as session:
+        state = (await session.execute(
+            select(V2JobStreamState).where(
+                V2JobStreamState.job_id == seed["job_id"]
+            )
+        )).scalar_one()
+        state.terminal_status = JobStatus.COMPLETED.value
+        await session.commit()
+
+    async with _live_bus(live_nats_url) as bus:
+        await bus.kv_put(
+            KV_JOB_PROGRESS, f"job.{seed['job_id']}",
+            _progress_bytes(job_id=seed["job_id"], epoch=1, token=4),
+        )
+        renewer = V2LeaseRenewer(session_factory=async_db_factory, bus=bus)
+        before = await _load_lease(async_db_factory, seed["lease_id"])
+        stats = await renewer.renew_once()
+        assert stats.scanned == 1
+        assert stats.renewed == 0 and stats.revived == 0
+        assert stats.rejected == 1
+        after = await _load_lease(async_db_factory, seed["lease_id"])
+        assert _utc(after["expires_at"]) == _utc(before["expires_at"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["stale_kv", "epoch_mismatch", "token_mismatch", "aborted", "del_tombstone"],
+)
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_expired_lease_still_rejects_bad_kv(
+    async_db_factory, live_nats_url, case,
+):
+    """租约已过期，但 KV 过期 / epoch 不符 / token 不符 / ABORTED / DEL 墓碑 → rejected。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=7,
+        lease_expires_delta=-120,
+        execution_epoch=2,
+        stream_fencing_token=7,
+    )
+    progress_kwargs: dict[str, Any] = {
+        "job_id": seed["job_id"],
+        "epoch": 2,
+        "token": 7,
+        "emitted_at_ms": int(time.time() * 1000),
+    }
+    if case == "epoch_mismatch":
+        progress_kwargs["epoch"] = 1
+    elif case == "token_mismatch":
+        progress_kwargs["token"] = 6
+    elif case == "aborted":
+        progress_kwargs["outcome"] = agent_v2_pb2.STAGE_OUTCOME_ABORTED
+
+    async with _live_bus(live_nats_url) as bus:
+        await bus.kv_put(
+            KV_JOB_PROGRESS,
+            f"job.{seed['job_id']}",
+            _progress_bytes(**progress_kwargs),
+        )
+        if case == "del_tombstone":
+            await bus.kv_delete(KV_JOB_PROGRESS, f"job.{seed['job_id']}")
+
+        renewer = V2LeaseRenewer(session_factory=async_db_factory, bus=bus)
+        before = await _load_lease(async_db_factory, seed["lease_id"])
+        if case == "stale_kv":
+            stats = await renewer.renew_once(
+                now=datetime.now(timezone.utc) + timedelta(seconds=200),
+            )
+        else:
+            stats = await renewer.renew_once()
+
+        assert stats.scanned == 1
+        assert stats.renewed == 0 and stats.revived == 0 and stats.rejected == 1
+        after = await _load_lease(async_db_factory, seed["lease_id"])
+        assert _utc(after["expires_at"]) == _utc(before["expires_at"])
+
+
+@pytest.mark.parametrize("mutation", ["released", "rebound_other_job"])
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_expired_lease_released_or_rebound_skipped(
+    async_db_factory, live_nats_url, mutation,
+):
+    """预扫描后租约已 RELEASED 或 job_id 换绑他人 → Step 3 锁内 skipped。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=4,
+        lease_expires_delta=-60,
+        execution_epoch=1,
+        stream_fencing_token=4,
+    )
+    other_seed = None
+    if mutation == "rebound_other_job":
+        other_seed = await _seed_v2_job(
+            async_db_factory,
+            status=JobStatus.RUNNING.value,
+            lease_generation=4,
+            lease_expires_delta=300,
+            with_lease=False,
+            execution_epoch=1,
+            stream_fencing_token=4,
+        )
+
+    async with _live_bus(live_nats_url) as bus:
+        await bus.kv_put(
+            KV_JOB_PROGRESS, f"job.{seed['job_id']}",
+            _progress_bytes(job_id=seed["job_id"], epoch=1, token=4),
+        )
+        renewer = V2LeaseRenewer(session_factory=async_db_factory, bus=bus)
+        candidates = [
+            c for c in await renewer._scan_candidates()
+            if c.job_id == seed["job_id"]
+        ]
+        assert len(candidates) == 1
+
+        async with async_db_factory() as session:
+            lease = await session.get(DeviceLease, seed["lease_id"])
+            assert lease is not None
+            if mutation == "released":
+                lease.status = LeaseStatus.RELEASED.value
+            else:
+                assert other_seed is not None
+                lease.job_id = int(other_seed["job_id"])
+            await session.commit()
+
+        outcome = await renewer._renew_candidate(
+            candidates[0], now_dt=datetime.now(timezone.utc),
+        )
+        assert outcome == "skipped"
+        async with async_db_factory() as session:
+            lease = await session.get(DeviceLease, seed["lease_id"])
+            assert lease is not None
+            assert _utc(lease.expires_at) <= datetime.now(timezone.utc)
+
+
+class _FakeRawMsg:
+    def __init__(self, *, data: bytes, time_dt: Optional[datetime], headers=None):
+        self.data = data
+        self.time = time_dt
+        self.headers = headers or {}
+
+
+def _fake_bus_for_msg(msg):
+    class _JS:
+        async def get_msg(self, bucket, *, subject):
+            assert bucket == f"KV_{KV_JOB_PROGRESS}"
+            assert subject.startswith(f"$KV.{KV_JOB_PROGRESS}.job.")
+            if isinstance(msg, BaseException):
+                raise msg
+            return msg
+
+    return type("_FakeBus", (), {"jetstream": _JS()})()
+
+
+@pytest.mark.asyncio
+async def test_check_v2_job_progress_fresh_fences_and_tombstones():
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    base = dict(job_id=11, epoch=2, token=9, emitted_at_ms=now_ms)
+
+    async def _check(msg, **overrides):
+        kw = dict(job_id=11, expected_epoch=2, expected_lease_token=9, now_dt=now)
+        kw.update(overrides)
+        return await check_v2_job_progress_fresh(_fake_bus_for_msg(msg), **kw)
+
+    ok_msg = _FakeRawMsg(data=_progress_bytes(**base), time_dt=now)
+    assert await _check(ok_msg) is True
+    # 客户端时钟未来偏斜在阈值内允许。
+    skew_ok = _FakeRawMsg(
+        data=_progress_bytes(**{**base, "emitted_at_ms": now_ms + 20_000}),
+        time_dt=now,
+    )
+    assert await _check(skew_ok) is True
+
+    assert await _check(_FakeRawMsg(data=ok_msg.data, time_dt=now, headers={"KV-Operation": "DEL"})) is False
+    assert await _check(_FakeRawMsg(data=ok_msg.data, time_dt=now, headers={"kv-operation": "purge"})) is False
+    assert await _check(_FakeRawMsg(data=ok_msg.data, time_dt=None)) is False
+    assert await _check(_FakeRawMsg(data=ok_msg.data, time_dt=now - timedelta(seconds=151))) is False
+    assert await _check(_FakeRawMsg(data=ok_msg.data, time_dt=now + timedelta(seconds=1))) is False
+    assert await _check(_FakeRawMsg(data=b"not-a-proto", time_dt=now)) is False
+    assert await _check(_FakeRawMsg(data=_progress_bytes(**{**base, "job_id": 12}), time_dt=now)) is False
+    assert await _check(_FakeRawMsg(data=_progress_bytes(**{**base, "emitted_at_ms": now_ms + 31_000}), time_dt=now)) is False
+    assert await _check(_fake_not_found_bus()) is False
+
+
+def _fake_not_found_bus():
+    return _fake_bus_for_msg(NotFoundError())
+
+
+@pytest.mark.asyncio
+async def test_check_v2_job_progress_fresh_timeout_and_cancellation():
+    now = datetime.now(timezone.utc)
+
+    class _HangJS:
+        async def get_msg(self, *args, **kwargs):
+            await asyncio.sleep(60)
+
+    hang_bus = type("_B", (), {"jetstream": _HangJS()})()
+    t0 = time.monotonic()
+    assert await check_v2_job_progress_fresh(
+        hang_bus, job_id=1, expected_epoch=1, expected_lease_token=1,
+        now_dt=now, timeout_seconds=0.05,
+    ) is False
+    assert time.monotonic() - t0 < 2.0
+
+    # 外部取消等待中的 task：CancelledError 必须透传，不得吞成 False。
+    task = asyncio.create_task(check_v2_job_progress_fresh(
+        hang_bus, job_id=1, expected_epoch=1, expected_lease_token=1,
+        now_dt=now, timeout_seconds=30.0,
+    ))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # get_msg 内部直接抛 CancelledError 同样透传。
+    with pytest.raises(asyncio.CancelledError):
+        await check_v2_job_progress_fresh(
+            _fake_bus_for_msg(asyncio.CancelledError()),
+            job_id=1, expected_epoch=1, expected_lease_token=1, now_dt=now,
+        )
+
+
+# ── 1c. #4777 R1：观测时间在 get_msg 返回后采样，拒绝真正未来时间戳 ─────────────
+
+
+@pytest.mark.parametrize("status", [JobStatus.RUNNING.value, JobStatus.PENDING.value])
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_samples_obs_now_after_get_msg_returns(
+    async_db_factory, status,
+):
+    """R1：renew_once(now=None) 在 get_msg 期间推进时钟，读取期间写入的新鲜 KV 必须复活。"""
+    t0 = datetime.now(timezone.utc)
+    clock = {"t": t0}
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=status,
+        lease_generation=5,
+        lease_expires_delta=-60,
+        lease_renewed_age=420,
+        execution_epoch=2,
+        stream_fencing_token=5,
+    )
+    server_ts = t0 + timedelta(milliseconds=80)  # 晚于轮次起点 80ms
+
+    class _JS:
+        async def get_msg(self, bucket, *, subject):
+            assert bucket == f"KV_{KV_JOB_PROGRESS}"
+            # 模拟网络/排队耗时：get_msg 返回时服务端已写入 server_ts 且本地时钟推进
+            clock["t"] = server_ts + timedelta(milliseconds=10)
+            return _FakeRawMsg(
+                data=_progress_bytes(
+                    job_id=seed["job_id"],
+                    epoch=2,
+                    token=5,
+                    emitted_at_ms=int(server_ts.timestamp() * 1000),
+                ),
+                time_dt=server_ts,
+            )
+
+    bus = type("_FakeBus", (), {"jetstream": _JS()})()
+    renewer = V2LeaseRenewer(
+        session_factory=async_db_factory,
+        bus=bus,
+        lease_ttl_seconds=300,
+        now_provider=lambda: clock["t"],
+    )
+    stats = await renewer.renew_once()  # 不传固定 now（生产路径）
+    assert stats == RenewalStats(
+        scanned=1, renewed=1, rejected=0, errors=0, revived=1,
+    )
+    after = await _load_lease(async_db_factory, seed["lease_id"])
+    expires_at = _utc(after["expires_at"])
+    assert expires_at is not None
+    expected_expiry = clock["t"] + timedelta(seconds=300)
+    assert abs((expires_at - expected_expiry).total_seconds()) < 2.0
+
+
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_live_nats_written_during_get_msg_is_revived(
+    async_db_factory, live_nats_url, monkeypatch,
+):
+    """R1 真实 NATS：get_msg 执行期间才 kv_put 新鲜进度，server_ts 晚于轮次开始仍复活。"""
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=5,
+        lease_expires_delta=-30,
+        lease_renewed_age=400,
+        execution_epoch=1,
+        stream_fencing_token=5,
+    )
+    async with _live_bus(live_nats_url) as bus:
+        original_get = bus.jetstream.get_msg
+        written = {"done": False}
+
+        async def write_then_get(*args, **kwargs):
+            if not written["done"]:
+                written["done"] = True
+                now = datetime.now(timezone.utc)
+                await bus.kv_put(
+                    KV_JOB_PROGRESS,
+                    f"job.{seed['job_id']}",
+                    _progress_bytes(
+                        job_id=seed["job_id"],
+                        epoch=1,
+                        token=5,
+                        emitted_at_ms=int(now.timestamp() * 1000),
+                    ),
+                )
+            return await original_get(*args, **kwargs)
+
+        monkeypatch.setattr(bus.jetstream, "get_msg", write_then_get)
+        renewer = V2LeaseRenewer(session_factory=async_db_factory, bus=bus)
+        stats = await renewer.renew_once()  # 不传固定 now
+
+    assert written["done"] is True
+    assert stats.renewed == 1 and stats.revived == 1 and stats.rejected == 0
+
+
+@pytest.mark.parametrize("future_kind", ["server_ts", "emitted_at"])
+@pytest.mark.asyncio
+async def test_v2_lease_renewer_rejects_true_future_timestamps_dynamic_obs_now(
+    async_db_factory, future_kind,
+):
+    """R1 护栏：now_dt=None 动态观测模式下，真正未来 server_ts / 超 30s emitted_at 仍拒绝。"""
+    fixed_now = datetime.now(timezone.utc)
+    seed = await _seed_v2_job(
+        async_db_factory,
+        status=JobStatus.RUNNING.value,
+        lease_generation=5,
+        lease_expires_delta=200,
+        execution_epoch=1,
+        stream_fencing_token=5,
+    )
+    if future_kind == "server_ts":
+        server_ts = fixed_now + timedelta(seconds=10)
+        emitted_ms = int(server_ts.timestamp() * 1000)
+    else:
+        server_ts = fixed_now - timedelta(seconds=1)
+        emitted_ms = int((fixed_now + timedelta(seconds=31)).timestamp() * 1000)
+    msg = _FakeRawMsg(
+        data=_progress_bytes(
+            job_id=seed["job_id"], epoch=1, token=5, emitted_at_ms=emitted_ms,
+        ),
+        time_dt=server_ts,
+    )
+    renewer = V2LeaseRenewer(
+        session_factory=async_db_factory,
+        bus=_fake_bus_for_msg(msg),
+        now_provider=lambda: fixed_now,
+    )
+    stats = await renewer.renew_once()
+    assert stats.scanned == 1
+    assert stats.renewed == 0 and stats.revived == 0 and stats.rejected == 1
 
 
 def test_recycle_once_skips_v2_but_reclaims_same_age_v1(

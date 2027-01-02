@@ -67,34 +67,38 @@ def test_conftest_does_not_clobber_caller_supplied_secret():
 
 
 def test_ci_runs_agent_tests_with_ambient_env_stripped():
-    """CI 的 agent 真跑必须 `env -i`，否则它替套件把缺口遮掉。"""
+    """CI 的 agent 真跑必须 `env -i`，且受 required `pr-agent-tests` 聚合门禁管控。"""
     text = CI_YML.read_text(encoding="utf-8")
-    # 只锚 PR 路径的 pr-agent-tests（夜间 backend-test 另有同名 step，带 cov、不剥环境）
+    # 锚 PR 路径的 pr-agent-python-tests（夜间 backend-test 另有同名 step，不剥环境）
     job_match = re.search(
-        r"(?ms)^  pr-agent-tests:.*?(?=^  [a-z0-9-]+:|\Z)",
+        r"(?ms)^  pr-agent-python-tests:.*?(?=^  [a-z0-9-]+:|\Z)",
         text,
     )
-    assert job_match, "未找到 ci.yml 的 pr-agent-tests job"
+    assert job_match, "未找到 ci.yml 的 pr-agent-python-tests job"
     job_text = job_match.group(0)
     match = re.search(
         r"- name: Run agent tests\n((?:[ \t]+.+\n)+)",
         job_text,
     )
-    assert match, "未找到 pr-agent-tests 的「Run agent tests」step（改了名字请同步本判据）"
+    assert match, "未找到 pr-agent-python-tests 的「Run agent tests」step（改了名字请同步本判据）"
     body = match.group(1)
     assert "env -i" in body and "backend/agent/tests" in body, (
         "CI 的 agent 真跑没有剥环境：job 级 JWT_SECRET_KEY 会再次遮蔽"
         "套件自身的 env 缺口（#2428 的成因机制）。"
         f" step body 摘录：\n{body[:400]}"
     )
-    # env -i 必须落在实际调用 agent 套件的那一行（并行脚本里 repo 子集故意不剥）
-    agent_lines = [
-        ln for ln in body.splitlines()
-        if "backend/agent/tests" in ln and "pytest" in ln
-    ]
-    assert agent_lines, "step 内找不到 pytest backend/agent/tests 调用"
-    assert any("env -i" in ln for ln in agent_lines), (
-        f"agent pytest 行未带 env -i：{agent_lines}"
+    # env -i 必须落在实际调用 agent 套件的命令块里
+    assert re.search(r"env -i\b.*backend/agent/tests", body, re.S), (
+        f"agent pytest 调用未带 env -i：{body[:400]}"
+    )
+    # 确认 pr-agent-python-tests 挂在 required 聚合 job pr-agent-tests 的 needs 下
+    agg_match = re.search(
+        r"(?ms)^  pr-agent-tests:.*?(?=^  [a-z0-9-]+:|\Z)",
+        text,
+    )
+    assert agg_match, "未找到 required 聚合 job pr-agent-tests"
+    assert "pr-agent-python-tests" in agg_match.group(0), (
+        "pr-agent-python-tests 未接入 required 聚合 job pr-agent-tests 的 needs"
     )
 
 

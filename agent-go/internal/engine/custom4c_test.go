@@ -1014,8 +1014,6 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 		const jobID int64 = 603
 		const stepID = "s4c-force"
 		var inDrain atomic.Bool
-		tickUploadFailed := make(chan struct{})
-		var failOnce sync.Once
 		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
 			dir, _ := ResolveCustom4CDir(jobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, stepID)
 			_ = os.WriteFile(filepath.Join(dir, "pending.txt"), []byte("left-behind"), 0o600)
@@ -1027,13 +1025,13 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 				t.Error("uploader called during skip5B drain")
 				return objstore.UploadRawResult{Completion: objstore.CompleteUploadResponse{Verified: true}}, nil
 			}
-			failOnce.Do(func() { close(tickUploadFailed) })
 			return objstore.UploadRawResult{}, errors.New("tick s3 error")
 		}
+		kvRec := &custom4CKVRecorder{notify: make(chan int64, 16)}
 		ob := newMemOutbox()
 		mgr, err := NewManager(ManagerConfig{
 			HostID: "host-u1", JobLogsRoot: jobLogsRoot,
-			CustomArtifactUploader: uploader, Custom4CProgressSink: &custom4CKVRecorder{},
+			CustomArtifactUploader: uploader, Custom4CProgressSink: kvRec,
 		}, exec, newCustom4CRecordingSink(), ob, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1047,7 +1045,9 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 		if err := mgr.Dispatch(custom4CDispatch(jobID, "SER-U1-603", 4244, custom4CStepSpec(stepID, "custom_x", 60))); err != nil {
 			t.Fatal(err)
 		}
-		mustWaitChan(t, tickUploadFailed, 3*time.Second, "tick upload failure")
+		// Wait until tick-1 summary (including upload_errors=1) is persisted to job4c KV before force-aborting;
+		// signalling inside uploader.fn races ctx cancellation ahead of st.uploadErr++ in syncCustom4CStep.
+		mustRecv(t, kvRec.notify, 3*time.Second, "first tick job4c KV publish")
 		if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: jobID, DeviceSerial: "SER-U1-603", ExecutionEpoch: 1, LeaseFencingToken: 100 + uint64(jobID), Force: true, SkipDisarm: false, Reason: "force_stop"}); err != nil {
 			t.Fatal(err)
 		}
@@ -1082,8 +1082,6 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 		const jobID int64 = 604
 		const stepID = "s4c-slow-drain"
 		var inDrain atomic.Bool
-		tickDone := make(chan struct{})
-		var tickOnce sync.Once
 		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
 			dir, _ := ResolveCustom4CDir(jobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, stepID)
 			_ = os.WriteFile(filepath.Join(dir, "big.hprof"), bytes.Repeat([]byte("h"), 2048), 0o600)
@@ -1092,17 +1090,17 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 		uploader := &custom4CFakeUploader{}
 		uploader.fn = func(ctx context.Context, _ int, _ string, _ objstore.UploadMetadata) (objstore.UploadRawResult, error) {
 			if !inDrain.Load() {
-				tickOnce.Do(func() { close(tickDone) })
 				return objstore.UploadRawResult{}, errors.New("tick upload offline")
 			}
 			// Hang ignoring nothing: respect ctx deadline (drain budget must bound this).
 			<-ctx.Done()
 			return objstore.UploadRawResult{}, ctx.Err()
 		}
+		kvRec := &custom4CKVRecorder{notify: make(chan int64, 16)}
 		ob := newMemOutbox()
 		mgr, err := NewManager(ManagerConfig{
 			HostID: "host-u1", JobLogsRoot: jobLogsRoot,
-			CustomArtifactUploader: uploader, Custom4CProgressSink: &custom4CKVRecorder{},
+			CustomArtifactUploader: uploader, Custom4CProgressSink: kvRec,
 			Custom4CDrainTimeout: 60 * time.Millisecond, Custom4CUploadTimeout: 30 * time.Second,
 		}, exec, newCustom4CRecordingSink(), ob, nil, nil)
 		if err != nil {
@@ -1117,7 +1115,7 @@ func TestCustom4CInterleave4CTickAnd5BDrain(t *testing.T) {
 		if err := mgr.Dispatch(custom4CDispatch(jobID, "SER-U1-604", 4245, custom4CStepSpec(stepID, "custom_y", 60))); err != nil {
 			t.Fatal(err)
 		}
-		mustWaitChan(t, tickDone, 3*time.Second, "tick upload failed")
+		mustRecv(t, kvRec.notify, 3*time.Second, "first tick job4c KV publish")
 		if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: jobID, DeviceSerial: "SER-U1-604", ExecutionEpoch: 1, LeaseFencingToken: 100 + uint64(jobID), Force: false, Reason: "drain_timeout_test"}); err != nil {
 			t.Fatal(err)
 		}
@@ -1885,8 +1883,7 @@ func TestCustom4CDoesNotBlockShutdownGrace(t *testing.T) {
 		jobLogsRoot := t.TempDir()
 		var inDrain atomic.Bool
 		drainUploadStarted := make(chan struct{})
-		tickUploadFailedCh := make(chan struct{})
-		var drainOnce, tickFailOnce sync.Once
+		var drainOnce sync.Once
 		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
 			dir, _ := ResolveCustom4CDir(jobLogsRoot, sctx.JobID, sctx.ExecutionEpoch, sctx.Step.GetStepId())
 			_ = os.WriteFile(filepath.Join(dir, "left.txt"), []byte("left-on-disk"), 0o600)
@@ -1895,17 +1892,17 @@ func TestCustom4CDoesNotBlockShutdownGrace(t *testing.T) {
 		uploader := &custom4CFakeUploader{}
 		uploader.fn = func(ctx context.Context, _ int, _ string, _ objstore.UploadMetadata) (objstore.UploadRawResult, error) {
 			if !inDrain.Load() {
-				tickFailOnce.Do(func() { close(tickUploadFailedCh) })
 				return objstore.UploadRawResult{}, errors.New("tick upload failed so file stays for drain")
 			}
 			drainOnce.Do(func() { close(drainUploadStarted) })
 			<-ctx.Done()
 			return objstore.UploadRawResult{}, ctx.Err()
 		}
+		kvRec := &custom4CKVRecorder{notify: make(chan int64, 16)}
 		ob := newMemOutbox()
 		mgr, err := NewManager(ManagerConfig{
 			HostID: "host-u1", JobLogsRoot: jobLogsRoot,
-			CustomArtifactUploader: uploader, Custom4CProgressSink: &custom4CKVRecorder{},
+			CustomArtifactUploader: uploader, Custom4CProgressSink: kvRec,
 			DefaultCustomInterval: 10 * time.Second,
 		}, exec, newCustom4CRecordingSink(), ob, nil, nil)
 		if err != nil {
@@ -1920,8 +1917,8 @@ func TestCustom4CDoesNotBlockShutdownGrace(t *testing.T) {
 		if err := mgr.Dispatch(custom4CDispatch(902, "SER-U1-902", 1, custom4CStepSpec("s4c-shd", "custom_shd", 60))); err != nil {
 			t.Fatal(err)
 		}
-		// Let tick 1 upload fail and tick loop block in timer before triggering graceful abort.
-		mustWaitChan(t, tickUploadFailedCh, 3*time.Second, "first tick upload attempt failed")
+		// Let tick 1 upload fail and publish its job4c KV summary before triggering graceful abort.
+		mustRecv(t, kvRec.notify, 3*time.Second, "first tick job4c KV publish")
 		if err := mgr.HandleAbort(&agentv2.AbortCommand{JobId: 902, ExecutionEpoch: 1, LeaseFencingToken: 100 + 902, Force: false, Reason: "enter_5b_drain"}); err != nil {
 			t.Fatal(err)
 		}

@@ -261,6 +261,38 @@ class TestPathReferences:
         r = _lint(mem, tmp_path)
         assert any("断链" in e and "docs/nope/missing.py" in e for e in r.errors)
 
+    def test_path_with_symbol_suffix_is_not_broken(self, tmp_path):
+        """`path.py::func` / `::Class.method` / `::TestA::test_b` / `::func:12` 均剥离符号后缀。"""
+        _touch_repo(tmp_path, "backend/agent/aee/scan_scope.py", "tests/test_foo.py")
+        mem = _build(tmp_path, extra_files={
+            "feedback_a.md": FM.format(name="A", type="feedback")
+            + "见 `backend/agent/aee/scan_scope.py::report_mapping`、"
+              "`backend/agent/aee/scan_scope.py::Site.run`、"
+              "`tests/test_foo.py::TestA::test_b`、"
+              "`backend/agent/aee/scan_scope.py::report_mapping:370`。\n",
+        })
+        r = _lint(mem, tmp_path)
+        assert not any("断链" in e for e in r.errors), r.errors
+
+    def test_path_with_symbol_suffix_still_reports_missing_file(self, tmp_path):
+        """剥离 `::symbol` 后仍判文件存在性——真缺失文件必须继续报。"""
+        mem = _build(tmp_path, extra_files={
+            "feedback_a.md": FM.format(name="A", type="feedback")
+            + "见 `docs/nope/missing.py::report_mapping`。\n",
+        })
+        r = _lint(mem, tmp_path)
+        assert any("断链" in e and "docs/nope/missing.py" in e for e in r.errors)
+
+    def test_empty_symbol_suffix_still_reports_error(self, tmp_path):
+        """尾部裸 `::` 不得被静默吞掉。"""
+        _touch_repo(tmp_path, "backend/agent/main.py")
+        mem = _build(tmp_path, extra_files={
+            "feedback_a.md": FM.format(name="A", type="feedback")
+            + "见 `backend/agent/main.py::`。\n",
+        })
+        r = _lint(mem, tmp_path)
+        assert any("断链" in e and "backend/agent/main.py::" in e for e in r.errors)
+
     def test_missing_absolute_path_is_warn_only(self, tmp_path):
         mem = _build(tmp_path, extra_files={
             "feedback_a.md": FM.format(name="A", type="feedback")

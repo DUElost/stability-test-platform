@@ -1,6 +1,6 @@
 # 批次规划指引（规划者）
 
-- **状态**：Living v1.8（2026-12-28，补齐关联域在途 OPEN 批次核对、无 DB 纯逻辑反例单测优先落 `tests/` / `backend/agent/tests/` 与多单元批次激活前横向合拢扫读；v1.7 同步 ADR-0058 v1.9 D6/D9/D13 第 8 条 `合入前复核：必须`）
+- **状态**：Living v1.9（2027-01-02，细化 ADR-0058 D6「合入前复核」按门型默认标否与高危升格对照表，同步 `pr-agent-tests` 分片后 3–4 分钟墙钟，并将多单元激活前横向合拢扫读升级为真实中间件集成冒烟；v1.8 2026-12-28 补齐关联域在途 OPEN 批次核对、无 DB 纯逻辑反例单测前移与横向合拢扫读；v1.7 同步 ADR-0058 v1.9 D6/D9/D13 第 8 条 `合入前复核：必须`）
 - **读者**：批次交付流程中的规划者；实施者只需读「派单提示词模板」产出的提示词与批次方案本身
 - **权威**：职责、闸门与判据以 ADR-0058 为准；本文只给做法与模板。复核做法见 [`batch-review.md`](batch-review.md)
 - **来源**：批次 B1（[#3463](https://github.com/DUElost/stability-test-platform/issues/3463)）实际使用的方案 v1.2 与派单提示词
@@ -67,12 +67,14 @@
 要点：
 
 - **同族扫描按来源追溯，不按关键字**：做法见 [`methods/family-scan-by-source.md`](methods/family-scan-by-source.md)。
-- **合入前复核**列：数据丢失、安全（参数进 shell）、激活后难回退的单元标「必须」；其余标「否」。
+- **合入前复核**列（按 ADR-0058 D6 严格按风险分档，**默认标「否」**，仅命中高危判据时升格「必须」并注明触发原因，避免把普通双向门 PR 全量拖入重型单审）：
+  - **标「必须」（走深度复核 + draft + `#4622` 机械闸门）**：命中以下任一条件——① 命中 `scripts/ci/pr_review_gate.py` 轴 1 静态高危路径（CSRF/提权边界/`tool_manifest.json`/Alembic 迁移/`wizard_` 运维切流/租约与归还状态机/队列与闸门脚本）；② 属于**单向门**变更（不可逆发布单元、协议破坏、刷机或外部状态不可逆写入）；③ 涉及数据丢失语义、安全边界（含参数进 shell）、跨端并发状态机、锁序或崩溃/租约恢复；
+  - **默认标「否」（走 ~3.5 分钟确定性 CI + 实施者自检直接进 FIFO）**：明确可逆的双向门单元，包括只读前端展示/子组件、文档/SOP/台账整理、纯测试/脚手架补齐、单模块低风险常规修复。规划者不得仅因「属于同一批次」把这类单元顺手标为「必须」；确需抽查时改走合入后或激活前轻量复核，不阻塞单 PR 合入。
 - **守卫类单元**（checker、门禁、静态分析工具）的方案必须写明 ADR-0058 D11 第 1 条的四项，做法见 [`methods/guard-unit-acceptance.md`](methods/guard-unit-acceptance.md)。
 - **实施档位**列记录模型档位（如「高阶」「flash」）；不要求实施者把模型写进 Registry `--harness`。
 - **验收命令**至少包含：`python tools/dev/check_script_packages.py`、`python tools/dev/check_tool_manifest.py --base origin/main`
   （涉及脚本族时）、受影响范围的单元测试、`python scripts/run_gates.py check:quick`、`python -m pytest tests/ -q`。
-- **无 DB 纯逻辑反例单测前移**：不依赖 PostgreSQL 的纯逻辑反例单测，建议优先落在根目录 `tests/` 或 `backend/agent/tests/`（借现有 PR required 的 `pr-agent-tests` 在约 2 分钟内事前拦截，无需改动全量 `backend-test` 的非阻塞边界）。
+- **无 DB 纯逻辑反例单测前移**：不依赖 PostgreSQL 的纯逻辑反例单测，建议优先落在根目录 `tests/` 或 `backend/agent/tests/`（借现有 PR required 的 `pr-agent-tests` 经并行分片在约 3–4 分钟内事前拦截，无需改动全量 `backend-test` 的非阻塞边界）。
 - 凡出现在 `backend/schemas/pipeline_templates/*.json` 中的脚本族，升版本时同 PR 追模板 pin。
 - 分组之间的族目录互不重叠，才能并行。
 - **方案粒度（ADR-0058 D12）**：§3「修复内容」只写判据、不变量、跨单元接口契约（如锁序、共享契约字段、合入顺序）与验收清单；
@@ -144,7 +146,7 @@
 
 - 激活前逐项确认所有「必须复核」单元结论为「通过」；任一未通过不进入激活。
 - **模式切换前操作 SOP / skill 同步核对（#4529）**：涉及运行模式切换（如金丝雀转全量）或替换既有执行链路的批次，规划者必须在提请 Owner 签署全量激活授权前逐项核对受影响的操作 SOP 与 `.claude/skills/*/SKILL.md` 已同步新链流程，并核对对应 skill 首段已写明适用模式前检与旧模式分流条件。未完成同步时，规划者不得提请 Owner 签署全量激活授权（详见 [`repository-workflow.md`](../repository-workflow.md)「批次交付流程」）。
-- **多单元批次激活前横向合拢扫读**：含 ≥3 个核心实施单元的批次，在全部单元 PR 合入 `main` 后、进入部署或 L2 激活前，建议由独立复核工作面执行一次约 15 分钟的跨单元横向合拢扫读（聚焦合并后的跨单元接口拼缝、全局中间件边界与跨端契约一致性，不重审单 PR 细节；详见 [`methods/batch-activation-acceptance.md`](methods/batch-activation-acceptance.md)）。
+- **多单元批次激活前横向合拢与真实中间件集成冒烟**：含 ≥3 个核心实施单元（或跨控制面/Agent/前端联调）的批次，在全部单元 PR 合入 `main` 后、进入部署或 L2 激活前，将从低风险单 PR 省出的审查预算集中投入一次合拢态横向核查与真实中间件冒烟——逐项核对生产入口可达性（防未接线死代码）、跨单元契约口径对齐、真实中间件栈端到端冒烟（含 CSRF / PG / NATS / Virtual ADB）及 V1↔V2 共存锁序/双源一致性，不重审单 PR 内部细节（四项清单见 [`methods/batch-activation-acceptance.md`](methods/batch-activation-acceptance.md)）。
 - **Owner 授权载体留痕（ADR-0058 D13 第 7 条，#3952）**：凡涉及生产写入、激活窗口、重指 `plan_step`、扩面或安全停止续行的 Owner 授权，必须留痕在批次 issue 评论中（Owner 直接评论或确认规划者的授权摘要）；仅存在于会话聊天中的授权不得作为跨工作面执行依据。
 - **验收主体独立与 L4 真实用户入口验收（ADR-0058 D13 第 6 条，#3951）**：L2 金丝雀等生产写入类验收必须由 Owner 指定的执行工作面（如运维或对拍工作面）执行，规划者不得执行生产写入类验收；判定者不得是该次执行的执行者；规划者仍可以执行 L0 与 L1 的只读核验，但不得编写仓外脚本执行生产写入验收并自判通过。分层验收与 L4 真实入口验收的做法见 [`methods/batch-activation-acceptance.md`](methods/batch-activation-acceptance.md)。
 - 进度与关单评论必须分开报告「代码合入 / 线上部署 / 技术验收 L0–L3 / 用户入口验收 L4」四态，并记录交付清单、退回次数与根因归类、复核前合入次数、激活到关单时长。
