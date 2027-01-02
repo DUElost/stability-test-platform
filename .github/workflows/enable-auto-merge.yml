@@ -34,7 +34,11 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
           github.event.pull_request.draft == false ||
-          github.event.action == 'closed'
+          github.event.action == 'closed' ||
+          (
+            github.event.action == 'synchronize' &&
+            contains(github.event.pull_request.labels.*.name, 'review/verified')
+          )
         )
       ) ||
       (
@@ -69,7 +73,7 @@ jobs:
       - name: Revoke stale review/verified label on real code push
         if: >-
           github.event_name == 'pull_request' &&
-          github.event.action == 'synchronize' &&
+          (github.event.action == 'synchronize' || github.event.action == 'ready_for_review') &&
           contains(github.event.pull_request.labels.*.name, 'review/verified')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -77,6 +81,12 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python3 scripts/ci/pr_review_gate.py --revoke-verified-if-code-push "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
       - name: Reconcile queue and update head if behind
+        if: >-
+          !(
+            github.event_name == 'pull_request' &&
+            github.event.pull_request.draft == true &&
+            github.event.action == 'synchronize'
+          )
         env:
           # #1101：auto-merge 的「最后启用者身份」决定 GitHub 执行合入时的
           # mergedBy——GITHUB_TOKEN（bot）身份启用会导致 a) linked-issue 原生

@@ -399,14 +399,12 @@ def evaluate_pr_review_status(pr: dict[str, Any]) -> dict[str, Any]:
             "review_comment_count": len(review_events),
         }
 
-    code_commit = gate.find_latest_code_commit(commits)
+    code_commit, trailing_updates = gate.find_latest_code_commit_and_trailing_updates(commits)
     evidence = gate.evaluate_review_evidence(
-        number=number,
-        triggers=triggers or ["batch-observation"],
-        code_commit=code_commit,
-        force_push_times=force_push_times,
-        comments=comments,
+        number=number, triggers=triggers or ["batch-observation"],
+        code_commit=code_commit, force_push_times=force_push_times, comments=comments,
         fallback_head_sha=pr.get("headRefOid") or "",
+        trailing_update_shas=trailing_updates if pr_state != "MERGED" else (),
     )
     decision = evidence["decision"]
     reason = evidence["reason"]

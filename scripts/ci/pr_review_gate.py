@@ -54,8 +54,9 @@ HIGH_RISK_EXACT_PATHS: frozenset[str] = frozenset(
         "backend/agent/stp_agent_priv.py",
         # 核心数据库引擎与超时配置
         "backend/core/database.py",
-        # 不可逆发布单向门
+        # 不可逆发布单向门与过渡治理台账
         "tool_manifest.json",
+        "docs/governance/transitions.json",
         # 核心租约、归还欠账与 V2 主状态机
         "backend/services/device_return.py",
         "backend/services/lease_manager.py",
@@ -164,7 +165,14 @@ _PR_HEAD_COMMIT_QUERY = f"""
 query($owner:String!, $repo:String!, $number:Int!) {{
   repository(owner:$owner, name:$repo) {{
     pullRequest(number:$number) {{
-      commits(last:1) {{ nodes {{ commit {{ {_COMMIT_GQL_FIELDS} }} }} }}
+      commits(last:{COMMITS_PAGE_SIZE}) {{ nodes {{ commit {{ {_COMMIT_GQL_FIELDS} }} }} }}
+      timelineItems(last:50, itemTypes:[LABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        nodes {{
+          __typename
+          ... on LabeledEvent {{ createdAt label {{ name }} }}
+          ... on HeadRefForcePushedEvent {{ createdAt }}
+        }}
+      }}
     }}
   }}
 }}
@@ -806,9 +814,9 @@ def fetch_pr_evidence_graphql(
 
 
 def should_revoke_verified_on_head_commit(head_commit: dict[str, Any] | None) -> bool:
-    """synchronize 事件时判定是否应摘除 review/verified：仅 GitHub 签名 update-branch 保留。"""
+    """判定是否应摘除 review/verified（fail-closed：仅确认为 GitHub 签名 update-branch 才保留）。"""
     if not isinstance(head_commit, dict):
-        return False
+        return True
     return not is_github_update_branch_commit(head_commit)
 
 
@@ -818,7 +826,7 @@ def revoke_verified_if_code_push(
     *,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
-    """若 PR 顶部为真实代码推送（非自动 update-branch），自动摘除 review/verified 防永久旁路。"""
+    """核验 review/verified 新鲜度；非自动同步且标签早于真实代码活动时摘除，异常/空提交均 fail-closed 抛 ApiError。"""
     owner, name = repo.split("/", 1)
     data = run_gh_json(
         [
@@ -829,20 +837,38 @@ def revoke_verified_if_code_push(
         runner=runner,
     )
     pr_node = extract_graphql_pull_request(data, number)
-    nodes = (pr_node.get("commits") or {}).get("nodes") or []
-    head_commit = (
-        nodes[-1].get("commit")
-        if nodes and isinstance(nodes[-1], dict)
-        else None
-    )
-    if not should_revoke_verified_on_head_commit(head_commit):
+    raw_nodes = (pr_node.get("commits") or {}).get("nodes")
+    commits = [
+        n["commit"] for n in (raw_nodes if isinstance(raw_nodes, list) else [])
+        if isinstance(n, dict) and isinstance(n.get("commit"), dict)
+    ]
+    if not commits:
+        raise ApiError(f"PR #{number} commits missing or empty (fail-closed)")
+    head_commit = commits[-1]
+    code_commit = find_latest_code_commit(commits)
+    timeline_nodes = (pr_node.get("timelineItems") or {}).get("nodes") or []
+    labeled_times = [
+        dt for n in timeline_nodes
+        if isinstance(n, dict) and n.get("__typename") == "LabeledEvent"
+        and isinstance(n.get("label"), dict) and n["label"].get("name") == REVIEW_VERIFIED_LABEL
+        and (dt := parse_iso8601(n.get("createdAt"))) is not None
+    ]
+    force_times = [
+        dt for n in timeline_nodes
+        if isinstance(n, dict) and n.get("__typename") == "HeadRefForcePushedEvent"
+        and (dt := parse_iso8601(n.get("createdAt"))) is not None
+    ]
+    if labeled_times and code_commit is not None:
+        code_times = [
+            dt for raw_ts in (code_commit.get("committedDate"), code_commit.get("pushedDate"))
+            if (dt := parse_iso8601(raw_ts)) is not None
+        ] + force_times
+        if code_times and max(labeled_times) >= max(code_times):
+            return "kept-fresh-verified"
+    elif not labeled_times and not should_revoke_verified_on_head_commit(head_commit):
         return "kept-update-branch"
-    exec_fn = runner or (
-        lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False)
-    )
-    proc = exec_fn(
-        ["gh", "pr", "edit", str(number), "--repo", repo, "--remove-label", REVIEW_VERIFIED_LABEL]
-    )
+    exec_fn = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False))
+    proc = exec_fn(["gh", "pr", "edit", str(number), "--repo", repo, "--remove-label", REVIEW_VERIFIED_LABEL])
     if proc.returncode != 0:
         raise ApiError(f"failed to remove {REVIEW_VERIFIED_LABEL} on PR #{number}: {proc.stderr.strip()}")
     return "revoked"
@@ -853,9 +879,7 @@ def evaluate_single_pr(
     repo: str,
     *,
     fetch_files_fn: Callable[[str, int], list[str]] = fetch_pr_files_rest,
-    fetch_evidence_fn: Callable[
-        [str, int], tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str]
-    ] = fetch_pr_evidence_graphql,
+    fetch_evidence_fn: Callable[[str, int], tuple[Any, ...]] = fetch_pr_evidence_graphql,
 ) -> dict[str, Any]:
     """评估单条 PR 记录，返回结构化决策字典。"""
     number = int(row["number"])
@@ -867,15 +891,10 @@ def evaluate_single_pr(
     labels = extract_label_names(row.get("labels"))
 
     base_out = {
-        "number": number,
-        "url": url,
-        "headRefName": head_ref,
-        "has_auto": has_auto,
-        "code_sha": head_oid,
-        "existing_notice_id": None,
-        "existing_notice_body": None,
-        "notice_fingerprint": None,
-        "notice_body": None,
+        "number": number, "url": url, "headRefName": head_ref,
+        "has_auto": has_auto, "code_sha": head_oid,
+        "existing_notice_id": None, "existing_notice_body": None,
+        "notice_fingerprint": None, "notice_body": None,
     }
 
     # 1. 轴 1 文件获取（快路径 / REST 分页 fallback）
@@ -886,12 +905,7 @@ def evaluate_single_pr(
         try:
             file_paths = fetch_files_fn(repo, number)
         except ApiError as exc:
-            return {
-                **base_out,
-                "decision": "api_error",
-                "reason": "api-error-fail-closed",
-                "triggers": [f"api-files-error:{exc}"],
-            }
+            return {**base_out, "decision": "api_error", "reason": "api-error-fail-closed", "triggers": [f"api-files-error:{exc}"]}
 
     path_hits = match_high_risk_paths(file_paths)
     axis1_triggers = [f"path:{p}" for p in path_hits]
@@ -899,32 +913,17 @@ def evaluate_single_pr(
     triggers = [*axis1_triggers, *axis2_triggers]
 
     if not triggers:
-        return {
-            **base_out,
-            "decision": "allow",
-            "reason": "not-high-risk",
-            "triggers": [],
-        }
+        return {**base_out, "decision": "allow", "reason": "not-high-risk", "triggers": []}
 
     # 2. Owner 显式放行标签（零额外 API 调用）
     if REVIEW_VERIFIED_LABEL in labels:
-        return {
-            **base_out,
-            "decision": "allow",
-            "reason": "label-review-verified",
-            "triggers": triggers,
-        }
+        return {**base_out, "decision": "allow", "reason": "label-review-verified", "triggers": triggers}
 
     # 3. GraphQL 拉取提交、强推事件与评论证据（兼容 4 元组与 5 元组测试桩）
     try:
         ev_tuple = fetch_evidence_fn(repo, number)
     except ApiError as exc:
-        return {
-            **base_out,
-            "decision": "api_error",
-            "reason": "api-error-fail-closed",
-            "triggers": [*triggers, f"api-evidence-error:{exc}"],
-        }
+        return {**base_out, "decision": "api_error", "reason": "api-error-fail-closed", "triggers": [*triggers, f"api-evidence-error:{exc}"]}
 
     code_commit, force_push_times, comments, gql_head_oid = ev_tuple[:4]
     trailing_update_shas = ev_tuple[4] if len(ev_tuple) >= 5 else ()
@@ -950,9 +949,7 @@ def evaluate_batch(
     repo: str,
     *,
     fetch_files_fn: Callable[[str, int], list[str]] = fetch_pr_files_rest,
-    fetch_evidence_fn: Callable[
-        [str, int], tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str]
-    ] = fetch_pr_evidence_graphql,
+    fetch_evidence_fn: Callable[[str, int], tuple[Any, ...]] = fetch_pr_evidence_graphql,
 ) -> dict[str, Any]:
     """批处理全部 eligible PR 行；任一已挂 autoMergeRequest 的 PR 遇 api_error 时触发保序退出。"""
     results: list[dict[str, Any]] = []
@@ -1006,12 +1003,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             outcome = revoke_verified_if_code_push(args.repo, args.revoke_verified_if_code_push)
             print(f"review/verified check on PR #{args.revoke_verified_if_code_push}: {outcome}")
+            return 0
         except ApiError as exc:
             print(
-                f"pr_review_gate.py: revoke-verified transient error on PR #{args.revoke_verified_if_code_push}: {exc}",
+                f"pr_review_gate.py: revoke-verified fail-closed error on PR #{args.revoke_verified_if_code_push}: {exc}",
                 file=sys.stderr,
             )
-        return 0
+            return 1
 
     try:
         raw_input = sys.stdin.read()
