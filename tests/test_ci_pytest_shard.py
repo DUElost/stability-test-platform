@@ -25,6 +25,14 @@ EXPECTED_WORKER_JOBS = (
 )
 EXPECTED_SHARDED_JOBS = ("pr-agent-python-tests", "pr-repo-tests")
 
+EXPECTED_NIGHTLY_WORKER_JOBS = (
+    "nightly-backend-tests",
+    "nightly-agent-tests",
+    "nightly-repo-tests",
+    "nightly-go-tests",
+)
+EXPECTED_NIGHTLY_SHARDED_JOBS = ("nightly-backend-tests", "nightly-repo-tests")
+
 
 def _fake_items(spec: dict[str, int]) -> list[SimpleNamespace]:
     items: list[SimpleNamespace] = []
@@ -182,8 +190,58 @@ def _assert_parallel_pr_agent_tests_wiring(jobs: dict[str, Any]) -> None:
         assert "--shard-id=${{ matrix.shard }}" in code, f"{worker} 未传递 matrix.shard 给 --shard-id"
 
 
+def _assert_parallel_nightly_backend_test_wiring(jobs: dict[str, Any]) -> None:
+    """Assert `backend-test` fail-closed aggregates all 4 parallel nightly workers and
+    every sharded nightly worker's matrix exactly matches its `--num-shards` flag.
+    """
+    assert "backend-test" in jobs, "ci.yml 缺少夜间聚合 job backend-test"
+    agg = jobs["backend-test"]
+    assert not probe.is_pr_reachable(agg), "backend-test 不得在 pull_request 上可达"
+    agg_if = str(agg.get("if") or "")
+    assert "!cancelled()" in agg_if, (
+        "backend-test 的 if 必须含 `!cancelled()`，否则上游 shard 失败时聚合 job "
+        "会变 SKIPPED 而导致 docker-build/backstop 误判"
+    )
+    needs = agg.get("needs") or []
+    if isinstance(needs, str):
+        needs = [needs]
+    assert set(needs) == set(EXPECTED_NIGHTLY_WORKER_JOBS), (
+        f"backend-test.needs 漂移：实为 {sorted(needs)}，期望 {sorted(EXPECTED_NIGHTLY_WORKER_JOBS)}"
+    )
+    agg_code = "\n".join(probe.code_text(s) for s in (agg.get("steps") or []))
+    for worker in EXPECTED_NIGHTLY_WORKER_JOBS:
+        assert worker in jobs, f"ci.yml 缺少夜间并行子作业 {worker}"
+        assert not probe.is_pr_reachable(jobs[worker]), f"{worker} 不得在 pull_request 上可达"
+        assert "continue-on-error" not in jobs[worker], f"{worker} 不得设 continue-on-error"
+        assert f"needs.{worker}.result" in agg_code, (
+            f"backend-test 聚合脚本未校验 needs.{worker}.result"
+        )
+
+    for worker in EXPECTED_NIGHTLY_SHARDED_JOBS:
+        job = jobs[worker]
+        strategy = job.get("strategy") or {}
+        assert strategy.get("fail-fast") is False, f"{worker} 应设 fail-fast: false 避免截断其他分片诊断"
+        shards = ((strategy.get("matrix") or {}).get("shard")) or []
+        assert isinstance(shards, list) and len(shards) >= 2, f"{worker} 缺少有效 matrix.shard"
+        assert shards == list(range(len(shards))), (
+            f"{worker} 的 matrix.shard 必须为 0..N-1 连续整数，实为 {shards!r}"
+        )
+        code = "\n".join(probe.code_text(s) for s in (job.get("steps") or []))
+        assert "scripts.ci.pytest_shard" in code, f"{worker} 未启用 scripts.ci.pytest_shard"
+        m = re.search(r"--num-shards=(\d+)", code)
+        assert m, f"{worker} 缺少 --num-shards=<N>"
+        assert int(m.group(1)) == len(shards), (
+            f"{worker} 的 --num-shards={m.group(1)} 与 matrix.shard 长度 {len(shards)} 不一致（会漏跑用例）"
+        )
+        assert "--shard-id=${{ matrix.shard }}" in code, f"{worker} 未传递 matrix.shard 给 --shard-id"
+
+
 def test_ci_parallel_pr_agent_tests_wiring():
     _assert_parallel_pr_agent_tests_wiring(probe.load_jobs(CI_YML))
+
+
+def test_ci_parallel_nightly_backend_test_wiring():
+    _assert_parallel_nightly_backend_test_wiring(probe.load_jobs(CI_YML))
 
 
 class TestCiShardingGuardSelfTest:
@@ -212,3 +270,23 @@ class TestCiShardingGuardSelfTest:
         jobs["pr-repo-tests"]["strategy"]["matrix"]["shard"] = [0, 1]
         with pytest.raises(AssertionError, match="--num-shards"):
             _assert_parallel_pr_agent_tests_wiring(jobs)
+
+    def test_nightly_missing_not_cancelled_fails(self):
+        jobs = self._base_jobs()
+        jobs["backend-test"]["if"] = "github.event_name != 'pull_request'"
+        with pytest.raises(AssertionError, match="!cancelled"):
+            _assert_parallel_nightly_backend_test_wiring(jobs)
+
+    def test_nightly_dropping_worker_from_needs_fails(self):
+        jobs = self._base_jobs()
+        jobs["backend-test"]["needs"] = [
+            w for w in jobs["backend-test"]["needs"] if w != "nightly-go-tests"
+        ]
+        with pytest.raises(AssertionError, match="needs 漂移"):
+            _assert_parallel_nightly_backend_test_wiring(jobs)
+
+    def test_nightly_matrix_num_shards_mismatch_fails(self):
+        jobs = self._base_jobs()
+        jobs["nightly-backend-tests"]["strategy"]["matrix"]["shard"] = [0, 1, 2]
+        with pytest.raises(AssertionError, match="--num-shards"):
+            _assert_parallel_nightly_backend_test_wiring(jobs)
