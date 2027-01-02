@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 import time
 from typing import Any, Optional
@@ -19,7 +20,7 @@ import uuid
 
 import pytest
 from nats.js.errors import NotFoundError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -829,3 +830,243 @@ async def test_overload_after_stale_scan_defers_unknown_grace_keeps_claim_unconf
     st_c, reason_c = await _job_state(factory, s_claim["job_id"])
     assert st_c == JobStatus.FAILED.value
     assert reason_c == "claim_unconfirmed"
+
+
+# ── 4. #4749 契约 v1.2（R3）：零打开 PG 事务、候选过滤与总预算 ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_precheck_no_idle_in_transaction_under_pg_idle_timeout(
+    async_db_factory, monkeypatch,
+):
+    """真实 PG GUC idle_in_transaction_session_timeout=500ms：NATS 慢读 1.0s 不掐连接。
+
+    若预检未先 rollback 关闭只读事务，PG 会在 500ms 后掐断空闲事务后端，后续
+    SAVEPOINT/查询抛 InterfaceError/PendingRollbackError，commit 与孤儿/D5 清理全部失败。
+    """
+    factory = async_db_factory
+    s_run = await _seed_job(factory, status=JobStatus.RUNNING.value)
+    s_orphan = await _seed_job(factory, orphan_lease=True, is_v2=False)
+    s_d5 = await _seed_job(factory, status=JobStatus.COMPLETED.value)
+
+    # 使用带 QueuePool 的独立引擎 + server_settings：每条物理连接从出生即带 500ms
+    # GUC（不依赖 SET 所在事务是否提交/回滚），rollback 后连接归还池仍可复用。
+    async_url = normalize_async_database_url(os.environ["TEST_DATABASE_URL"])
+    engine = create_async_engine(
+        async_url,
+        connect_args={"server_settings": {"idle_in_transaction_session_timeout": "500"}},
+    )
+    test_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False,
+    )
+
+    bus = _FakeBus()
+    observed_idle_in_tx: list[tuple] = []
+
+    async with test_factory() as db:
+        # 会话内显式 SET 钉住测试意图（与 server_settings 一致），commit 后连接仍在池中复用。
+        await db.execute(text("SET idle_in_transaction_session_timeout = '500ms'"))
+        await db.commit()
+
+        async def slow_get_msg(bucket, *, subject):
+            assert bucket == f"KV_{KV_JOB_PROGRESS}"
+            # 用独立连接查询 pg_stat_activity：预检慢 NATS 等待期间本库其它会话
+            # 不应有任何处于 'idle in transaction' 的连接。
+            async with test_factory() as probe_db:
+                rows = (await probe_db.execute(
+                    text(
+                        "SELECT pid, state, left(query, 80) FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND pid <> pg_backend_pid() "
+                        "AND state = 'idle in transaction'"
+                    )
+                )).all()
+                observed_idle_in_tx.extend(rows)
+            await asyncio.sleep(1.0)  # 1.0s > 500ms GUC，但 < 2.0s 单次 KV 超时
+            raise NotFoundError()
+
+        monkeypatch.setattr(bus.jetstream, "get_msg", slow_get_msg)
+        try:
+            result = await reconciler_mod._reconcile_expired_leases(db, nats_bus=bus)
+            await db.commit()
+        finally:
+            try:
+                await db.rollback()
+                await db.execute(
+                    text("RESET idle_in_transaction_session_timeout")
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+    await engine.dispose()
+
+    assert observed_idle_in_tx == [], (
+        f"NATS 等待期间仍存在打开的 PG 只读事务：{observed_idle_in_tx}"
+    )
+    assert result == (1, 0, 2)
+    assert (await _job_state(factory, s_run["job_id"])) == (
+        JobStatus.UNKNOWN.value, "lease_expired",
+    )
+    assert await _lease_status(factory, s_orphan["lease_id"]) == LeaseStatus.RELEASED.value
+    assert await _lease_status(factory, s_d5["lease_id"]) == LeaseStatus.RELEASED.value
+
+
+@pytest.mark.asyncio
+async def test_unknown_and_terminal_v2_jobs_make_zero_precheck_calls(
+    async_db_factory, monkeypatch,
+):
+    """UNKNOWN（过宽限）与 COMPLETED（D5）的过期 V2 作业：0 次 KV 新鲜度预检调用。"""
+    factory = async_db_factory
+    s_unk = await _seed_job(
+        factory,
+        status=JobStatus.UNKNOWN.value,
+        ended_age=1000,
+        status_reason="unknown_grace_timeout",
+        lease_generation=3,
+        execution_epoch=1,
+    )
+    s_done = await _seed_job(
+        factory,
+        status=JobStatus.COMPLETED.value,
+        lease_generation=3,
+        execution_epoch=1,
+    )
+    bus = _FakeBus()
+    # 即使 KV 里有新鲜进度，UNKNOWN 与终态也绝不应进入预检。
+    _put_progress(bus, s_unk["job_id"], epoch=1, token=3)
+    _put_progress(bus, s_done["job_id"], epoch=1, token=3)
+
+    real_check = reconciler_mod.check_v2_job_progress_fresh
+    calls: list[int] = []
+
+    async def _counting_check(*args, **kwargs):
+        calls.append(int(kwargs["job_id"]))
+        return await real_check(*args, **kwargs)
+
+    monkeypatch.setattr(reconciler_mod, "check_v2_job_progress_fresh", _counting_check)
+    async with factory() as db:
+        result = await reconciler_mod._reconcile_expired_leases(db, nats_bus=bus)
+        await db.commit()
+
+    assert calls == []
+    assert bus.jetstream.calls == []
+    assert result == (0, 1, 1)
+    assert (await _job_state(factory, s_unk["job_id"])) == (
+        JobStatus.FAILED.value, "unknown_grace_timeout",
+    )
+    assert await _lease_status(factory, s_unk["lease_id"]) == LeaseStatus.RELEASED.value
+    assert await _lease_status(factory, s_done["lease_id"]) == LeaseStatus.RELEASED.value
+
+
+@pytest.mark.asyncio
+async def test_precheck_budget_retains_done_and_cancels_pending(
+    async_db_factory, caplog,
+):
+    """总墙钟预算 0.15s：保留已完成健康候选豁免，取消挂起项 fail-closed 且无残留子任务。"""
+    factory = async_db_factory
+    s_fast = await _seed_job(factory, status=JobStatus.RUNNING.value, lease_generation=3)
+    s_slows = [
+        await _seed_job(factory, status=JobStatus.RUNNING.value, lease_generation=3)
+        for _ in range(4)
+    ]
+    fast_subject = f"$KV.{KV_JOB_PROGRESS}.job.{s_fast['job_id']}"
+    slow_subjects = {
+        f"$KV.{KV_JOB_PROGRESS}.job.{s['job_id']}" for s in s_slows
+    }
+
+    bus = _FakeBus()
+    cancelled_slow: set[str] = set()
+
+    async def _get_msg(bucket, *, subject):
+        if subject == fast_subject:
+            now = datetime.now(timezone.utc)
+            ev = agent_v2_pb2.StageProgressEvent(
+                job_id=s_fast["job_id"],
+                device_serial="SER-4749",
+                execution_epoch=1,
+                lease_fencing_token=3,
+                stage=agent_v2_pb2.WORKFLOW_STAGE_PRE_TEST,
+                step_id="step-1",
+                outcome=agent_v2_pb2.STAGE_OUTCOME_RUNNING,
+                emitted_at_unix_ms=int(now.timestamp() * 1000),
+            )
+            return _FakeRawMsg(data=ev.SerializeToString(), time_dt=now)
+        assert subject in slow_subjects
+        try:
+            # 1.2s > 0.8s 上限且 < 2.0s 单次超时：既能在预算触发时被取消，
+            # 又能在「去掉预算」变异下让用例在 <2s 内快速变红而非干等。
+            await asyncio.sleep(1.2)
+        except asyncio.CancelledError:
+            cancelled_slow.add(subject)
+            raise
+        raise NotFoundError()
+
+    bus.jetstream.get_msg = _get_msg
+    with caplog.at_level(logging.WARNING, logger="backend.scheduler.device_lease_reconciler"):
+        t0 = time.monotonic()
+        async with factory() as db:
+            result = await reconciler_mod._reconcile_expired_leases(
+                db, nats_bus=bus, precheck_budget_seconds=0.15,
+            )
+            await db.commit()
+        elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.8, f"预检总预算未生效：耗时 {elapsed:.3f}s"
+    assert result == (4, 0, 0)
+    assert (await _job_state(factory, s_fast["job_id"]))[0] == JobStatus.RUNNING.value
+    assert await _lease_status(factory, s_fast["lease_id"]) == LeaseStatus.ACTIVE.value
+    for s in s_slows:
+        st, reason = await _job_state(factory, s["job_id"])
+        assert st == JobStatus.UNKNOWN.value
+        assert reason == "lease_expired"
+    assert cancelled_slow == slow_subjects, "未完成子任务未被全部取消并清理"
+
+    budget_logs = [
+        r.getMessage() for r in caplog.records
+        if "reconciler_v2_nats_precheck_budget_exhausted" in r.getMessage()
+    ]
+    assert len(budget_logs) == 1, budget_logs
+    assert "total=5" in budget_logs[0] and "checked=1" in budget_logs[0] and "skipped=4" in budget_logs[0]
+
+
+@pytest.mark.asyncio
+async def test_precheck_outer_cancellation_propagates_and_reaps_children(
+    async_db_factory, monkeypatch,
+):
+    """外层 task.cancel()：清理全部预检子任务后严格向上抛 CancelledError，无悬空任务。"""
+    factory = async_db_factory
+    await _seed_job(factory, status=JobStatus.RUNNING.value, lease_generation=3)
+    bus = _FakeBus()
+    entered = asyncio.Event()
+    child_cancelled = {"flag": False}
+
+    async def _hang_get_msg(bucket, *, subject):
+        entered.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            child_cancelled["flag"] = True
+            raise
+        raise NotFoundError()
+
+    monkeypatch.setattr(bus.jetstream, "get_msg", _hang_get_msg)
+    db = factory()
+    task = asyncio.create_task(
+        reconciler_mod._reconcile_expired_leases(
+            db, nats_bus=bus, precheck_budget_seconds=30.0,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await db.rollback()
+        await db.close()
+
+    assert task.cancelled() is True
+    assert child_cancelled["flag"] is True, "取消向上抛时子任务未收到取消并完成清理"

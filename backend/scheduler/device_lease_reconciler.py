@@ -28,6 +28,7 @@ from __future__ import annotations
 from backend.services.device_return import job_guard_deadline
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -97,6 +98,9 @@ _FINAL_STATUSES = TERMINAL_JOB_STATUSES
 # #4749：控制面启动 / DB 过载后的存活判定冷静期（对齐 recycler #4253 机制）。
 _LIVENESS_DISRUPTION_GRACE_SECONDS = 120.0
 
+# #4749 契约 v1.2（R3-B）：单轮 V2 NATS KV 预检总墙钟预算（远小于 15s tick 与 30s PG 超时）。
+_V2_PRECHECK_BUDGET_SECONDS = 5.0
+
 
 async def _reset_busy_device_if_no_active_lease(db, device) -> None:
     """非欠账释租后，在没有残留 ACTIVE 租约时按心跳三态复位 BUSY 设备。
@@ -124,22 +128,34 @@ async def _reset_busy_device_if_no_active_lease(db, device) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _ExpiredLeaseCandidate:
+    """过期 ACTIVE 租约的不可变纯值快照（rollback 后不依赖 ORM 状态）。"""
+
+    id: int
+    device_id: int
+    job_id: Optional[int]
+    lease_generation: int
+
+
 async def _precheck_v2_fresh_fences(
     db,
-    expired: list[DeviceLease],
+    candidates: list[_ExpiredLeaseCandidate],
     *,
     nats_bus: Optional[NatsBus],
+    precheck_budget_seconds: float = _V2_PRECHECK_BUDGET_SECONDS,
 ) -> dict[int, tuple[int, int]]:
-    """判死前 NATS-First 预检：为存活疑似 V2 候选核验 KV 进度新鲜度与围栏。
+    """判死前 NATS-First 预检（契约 v1.2）：零打开 PG 事务、仅 PENDING/RUNNING、总预算有界。
 
-    必须在任何 ``begin_nested()`` / ``FOR UPDATE`` 行锁之前调用；只读批量查询
-    ``V2JobStreamState``（不加行锁），随后以有界并发（16）与单次有界超时读取 KV。
-    每条候选的观测时间 ``now_dt=None`` 在各自 ``get_msg`` 返回后采样（#4777 R1），
-    不沿用轮次起点 ``now``，避免把预检期间新写入的真实新鲜 KV 判为未来消息。
-    纯 V1 候选零 NATS 网络调用；异常 fail-closed 返回空集，``CancelledError`` 透传。
+    只读 ``JOIN JobInstance`` 过滤（不加 ``FOR UPDATE``）并提取纯值 ``targets`` 后，在任何 NATS
+    I/O 之前显式 ``await db.rollback()`` 关闭只读 PG 事务（与 ``V2LeaseRenewer._scan_candidates``
+    同纪律），确保 NATS 等待期间 ``pg_stat_activity`` 绝不为 ``idle in transaction``（#4777 R3）。
+    观测时间 ``now_dt=None`` 在每条候选各自 ``get_msg`` 返回后采样（R1）。
+    总预算 ``precheck_budget_seconds`` 耗尽时取消未完成子任务并保留 ``done`` 中已通过结果；
+    外层 ``CancelledError`` 取消并等待全部子任务清理后严格向上透传。
     """
     fresh: dict[int, tuple[int, int]] = {}
-    job_ids = sorted({int(lease.job_id) for lease in expired if lease.job_id is not None})
+    job_ids = sorted({c.job_id for c in candidates if c.job_id is not None})
     if not job_ids:
         return fresh
 
@@ -152,42 +168,47 @@ async def _precheck_v2_fresh_fences(
         except NatsBusError:
             return fresh
 
+    generation_by_job: dict[int, set[int]] = {}
+    for c in candidates:
+        if c.job_id is not None:
+            generation_by_job.setdefault(c.job_id, set()).add(c.lease_generation)
+
     states = (await db.execute(
-        select(V2JobStreamState).where(
+        select(V2JobStreamState)
+        .join(JobInstance, JobInstance.id == V2JobStreamState.job_id)
+        .where(
             V2JobStreamState.job_id.in_(job_ids),
             V2JobStreamState.terminal_status.is_(None),
-            V2JobStreamState.execution_epoch > 0,
-            V2JobStreamState.lease_fencing_token > 0,
+            JobInstance.status.in_((JobStatus.PENDING.value, JobStatus.RUNNING.value)),
         )
     )).scalars().all()
-    if not states:
-        return fresh
 
-    generation_by_job: dict[int, set[int]] = {}
-    for lease in expired:
-        if lease.job_id is not None:
-            generation_by_job.setdefault(int(lease.job_id), set()).add(
-                int(lease.lease_generation or 0)
-            )
-
-    targets = [
-        state for state in states
-        if int(state.lease_fencing_token or 0)
-        in generation_by_job.get(int(state.job_id), set())
-    ]
+    # rollback 前提取纯值目标元组，杜绝 rollback 后访问 ORM 触发 MissingGreenlet。
+    targets: list[tuple[int, int, int]] = []
+    for state in states:
+        job_id = int(state.job_id)
+        epoch = int(state.execution_epoch or 0)
+        token = int(state.lease_fencing_token or 0)
+        if (
+            epoch > 0
+            and token > 0
+            and token in generation_by_job.get(job_id, set())
+        ):
+            targets.append((job_id, epoch, token))
+    targets.sort(key=lambda item: item[0])
     if not targets:
+        # 纯 V1 或无合格目标场景：不发起 NATS 请求，也不改变调用方原事务路径。
         return fresh
-    targets.sort(key=lambda s: int(s.job_id))
+
+    # 关键事务边界（v1.2 R3-A）：发起任何 NATS 网络 I/O 之前关闭只读 PG 事务。
+    await db.rollback()
 
     semaphore = asyncio.Semaphore(16)
 
-    async def _check_one(state) -> tuple[int, int, int, bool]:
-        job_id = int(state.job_id)
-        epoch = int(state.execution_epoch)
-        token = int(state.lease_fencing_token)
+    async def _check_one(job_id: int, epoch: int, token: int) -> bool:
         async with semaphore:
             try:
-                ok = await check_v2_job_progress_fresh(
+                return await check_v2_job_progress_fresh(
                     bus,
                     job_id=job_id,
                     expected_epoch=epoch,
@@ -200,13 +221,53 @@ async def _precheck_v2_fresh_fences(
                 logger.debug(
                     "reconciler_v2_progress_precheck_failed job=%s", job_id, exc_info=True,
                 )
-                ok = False
-        return job_id, epoch, token, ok
+                return False
 
-    results = await asyncio.gather(*(_check_one(s) for s in targets))
-    for job_id, epoch, token, ok in results:
-        if ok:
+    task_meta: dict[asyncio.Task[bool], tuple[int, int, int]] = {}
+    for job_id, epoch, token in targets:
+        t = asyncio.create_task(_check_one(job_id, epoch, token))
+        task_meta[t] = (job_id, epoch, token)
+
+    try:
+        done, pending = await asyncio.wait(
+            set(task_meta.keys()),
+            timeout=max(0.0, float(precheck_budget_seconds)),
+        )
+    except asyncio.CancelledError:
+        for t in task_meta:
+            t.cancel()
+        await asyncio.gather(*task_meta.keys(), return_exceptions=True)
+        raise
+
+    # 区分两类取消：done 中已取消的任务发生在预算超时清理之前（KV 层内部抛
+    # CancelledError 或外部单独取消子任务），必须清理其余子任务并向上传播，绝不
+    # 静默吞成 fail-closed；只有下方预算超时后由本函数主动取消的 pending 才 fail-closed。
+    if any(t.cancelled() for t in done):
+        for t in task_meta:
+            t.cancel()
+        await asyncio.gather(*task_meta.keys(), return_exceptions=True)
+        raise asyncio.CancelledError()
+
+    # 先收割 done（保留已完成的新鲜结果），再取消并等待 pending 干净收尾。
+    for t in done:
+        job_id, epoch, token = task_meta[t]
+        if t.exception() is not None:
+            continue
+        if t.result():
             fresh[job_id] = (epoch, token)
+
+    if pending:
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        logger.warning(
+            "reconciler_v2_nats_precheck_budget_exhausted "
+            "total=%d checked=%d skipped=%d budget_s=%.2f",
+            len(targets),
+            len(done),
+            len(pending),
+            float(precheck_budget_seconds),
+        )
     return fresh
 
 
@@ -246,7 +307,10 @@ async def _recheck_fresh_v2_fence_locked(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def _reconcile_expired_leases(
-    db, *, nats_bus: Optional[NatsBus] = None,
+    db,
+    *,
+    nats_bus: Optional[NatsBus] = None,
+    precheck_budget_seconds: float = _V2_PRECHECK_BUDGET_SECONDS,
 ) -> tuple[int, int, int]:
     """Process all expired ACTIVE JOB leases.
 
@@ -261,19 +325,32 @@ async def _reconcile_expired_leases(
         _LIVENESS_DISRUPTION_GRACE_SECONDS
     )
 
-    expired = (await db.execute(
+    expired_rows = (await db.execute(
         select(DeviceLease).where(
             DeviceLease.status == LeaseStatus.ACTIVE.value,
             DeviceLease.lease_type == LeaseType.JOB.value,
             DeviceLease.expires_at < now,
         )
     )).scalars().all()
+    # 立即提取不可变纯值快照：预检内部 rollback 关闭读事务后不触发 ORM 惰性重载。
+    candidates = [
+        _ExpiredLeaseCandidate(
+            id=int(lease.id),
+            device_id=int(lease.device_id),
+            job_id=int(lease.job_id) if lease.job_id is not None else None,
+            lease_generation=int(lease.lease_generation or 0),
+        )
+        for lease in expired_rows
+    ]
 
-    # #4749: 判死前 NATS-First 预检必须在任何 begin_nested()/FOR UPDATE 行锁之外。
+    # #4749: 判死前 NATS-First 预检在任何 begin_nested()/FOR UPDATE 行锁之外，且零打开 PG 事务。
     fresh_v2_fences: dict[int, tuple[int, int]] = {}
-    if not defer_liveness and any(lease.job_id is not None for lease in expired):
+    if not defer_liveness and any(c.job_id is not None for c in candidates):
         fresh_v2_fences = await _precheck_v2_fresh_fences(
-            db, expired, nats_bus=nats_bus,
+            db,
+            candidates,
+            nats_bus=nats_bus,
+            precheck_budget_seconds=precheck_budget_seconds,
         )
 
     # #1959 / #992: 全局一致锁序 —— 先 Job 再 Lease；#3723 §3.4.4 I5 再在其间插入 Device。
@@ -285,8 +362,8 @@ async def _reconcile_expired_leases(
     # 的 ``WHERE id IN (...) ORDER BY id FOR UPDATE``（``agent_api.py:1562`` 起）
     # 处于同一全序，避免跨候选再引入逆序；``job_id`` 为 NULL 的孤儿租约没有
     # Job 可取锁，排在最后。
-    ordered = sorted(expired, key=lambda lease: (
-        lease.job_id is None, lease.job_id or 0, lease.id,
+    ordered = sorted(candidates, key=lambda c: (
+        c.job_id is None, c.job_id or 0, c.id,
     ))
 
     unknown_count = 0

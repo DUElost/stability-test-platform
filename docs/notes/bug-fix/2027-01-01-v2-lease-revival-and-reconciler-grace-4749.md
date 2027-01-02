@@ -25,7 +25,9 @@ Class: bug-fix
 4. **V2 判死前 NATS-First 新鲜度豁免（仅 RUNNING / V2 PENDING，绝不豁免 UNKNOWN 与终态）**：
    - `_reconcile_expired_leases(db, *, nats_bus: Optional[NatsBus] = None)` 新增可选关键字参数，全部既有位置调用方签名兼容。
    - 在任何 `begin_nested()` / `FOR UPDATE` 行锁之前：仅当 `not defer_liveness`、存在带 `job_id` 的候选且（传入 `nats_bus` 或 `is_nats_enabled() and is_nats_ready()` 解析到全局 bus）时，一次性只读批量查询 `V2JobStreamState`（`job_id IN (...)`、`terminal_status IS NULL`、`execution_epoch > 0`、`lease_fencing_token > 0`，无 `FOR UPDATE`）。无 V2 流状态或无代次匹配租约（纯 V1 场景）直接返回空字典，**零 NATS 网络调用**。
-   - `_precheck_v2_fresh_fences` 对匹配 `lease.lease_generation == state.lease_fencing_token` 的候选，以 `asyncio.Semaphore(16)` 有界并发调用 `check_v2_job_progress_fresh(..., now_dt=None)`（每条候选在各自 `get_msg` 返回后采样观测时间），收集 `fresh_v2_fences[job_id] = (epoch, token)`。预检阶段不持有任何 `FOR UPDATE` 行锁（纯 `SELECT`）。
+   - **候选纯值快照与合格面过滤（#4749 契约修订 v1.2，R3-A）**：只读扫描 `DeviceLease` 后立即提取不可变纯值快照 `_ExpiredLeaseCandidate(id, device_id, job_id, lease_generation)`（`@dataclass(frozen=True)`）并排序为 `ordered`，杜绝后续 `rollback` 后访问 ORM 触发 `MissingGreenlet` 惰性重载。`_precheck_v2_fresh_fences` 在只读查询中直接 `JOIN JobInstance` 过滤 `V2JobStreamState.job_id.in_(...)`、`terminal_status IS NULL` 且 `JobInstance.status IN ('PENDING', 'RUNNING')`（无 `FOR UPDATE`）；在内存中过滤 `epoch > 0 and token > 0 and lease_generation == state_token` 提取纯值元组 `targets: list[tuple[int, int, int]]`。`UNKNOWN` 与终态 V2 作业产生 **0 次** `check_v2_job_progress_fresh` / NATS KV 调用。
+   - **零打开 PG 事务边界（v1.2 R3-A）**：仅当 `targets` 非空时，在发起任何 NATS I/O 之前显式 `await db.rollback()` 关闭只读 PG 事务（与 `V2LeaseRenewer._scan_candidates()` 同纪律），确保整个 NATS 预检期间 `pg_stat_activity.state != 'idle in transaction'`，不受控制面默认 `idle_in_transaction_session_timeout=30s`（#4259）掐断。纯 V1 / 无 `targets` 场景不调用 `rollback()`，保持原有 SQL 与事务路径不变。
+   - **有界并发与总墙钟预算（v1.2 R3-B）**：模块常量 `_V2_PRECHECK_BUDGET_SECONDS = 5.0`（支持 `_precheck_v2_fresh_fences` 与 `_reconcile_expired_leases` 的同名 keyword-only 参数 `precheck_budget_seconds` 注入，默认参数对全部既有调用方 100% 兼容）。以 `Semaphore(16)` 限并发、`asyncio.create_task` 逐目标建任务、`asyncio.wait(tasks, timeout=precheck_budget_seconds)` 控总预算；每条候选调用 `check_v2_job_progress_fresh(..., now_dt=None)`（`get_msg` 返回后采样观测时间），收集 `fresh_v2_fences[job_id] = (epoch, token)`。
    - 锁内对 `RUNNING` 分支与 V2 `PENDING` 分支（已确认存在 `V2JobStreamState` 后）检查 `fresh_v2_fences`：命中则只读二次复核 `lease.lease_generation == verified_token` 与 `V2JobStreamState` 仍满足 `terminal_status is None`、`execution_epoch == verified_epoch`、`lease_fencing_token == verified_token`（`populate_existing=True` 防 identity map 旧值遮蔽）。复核通过则跳过判死、保留 ACTIVE 租约交 `V2LeaseRenewer` 复活，打 INFO `reconciler_v2_skipped_fresh_nats_progress device=%s job=%s epoch=%s`；复核失败则照常走原判死分支。
 
 涉及文件（严格限于 Unit 1 白名单）：
@@ -39,6 +41,8 @@ Class: bug-fix
 
 - **过期复活时对 `UNKNOWN` 也允许凭 KV 复活**：放弃。违反 ADR-0074 D5.2 与 #4749 跨单元契约：已进入 `UNKNOWN` 的作业必须经 Unit 2 的 `JobResumeRequest/Response` 握手原子升代次恢复，或由 grace 超时收敛；否则控制面无法区分「从未失联的健康作业」与「已判 UNKNOWN 待交接的作业」，可能产生双 worker 并发（#4253 同型风险）。故 `V2LeaseRenewer` 与 reconciler KV 豁免均严格排除 `UNKNOWN`。
 - **在 `begin_nested()` 内逐个候选查询 NATS KV 再判死**：放弃。NATS 网络 I/O 进入行锁事务会拉长 `JobInstance → Device → DeviceLease` 行锁窗口，NATS 抖动时直接放大为锁竞争与死锁风险。改为锁外只读批量查 `V2JobStreamState` + 有界并发 KV 预检 + 锁内纯 DB 只读二次复核。
+- **NATS 预检期间保留调用方未结束的只读 PG 事务（初版做法，第 2 轮复核 R3 否决）**：放弃。普通 `SELECT` 虽不取 `FOR UPDATE` 行锁，但仍保持 `idle in transaction` 会话状态；NATS 挂死且候选达 `ceil(N/16)*2s > 30s`（N ≥ 241）时触发 `idle_in_transaction_session_timeout` 掐断后端，导致整轮 `expired_leases` 每拍 `PendingRollbackError`、连带停摆孤儿/D5 清理（#4259 同型）。改为纯值快照 + 预检前 `await db.rollback()` + 5s 总墙钟预算。
+- **用 `asyncio.wait_for(asyncio.gather(...), timeout=budget)` 实现总预算**：放弃。外层 `wait_for` 超时会取消整个 `gather`，难以无损区分「预算前已完成且已验证为 True 的 done 结果」与「超时未完成项」，且 `CancelledError` 在内外层混用易误吞。改用 `asyncio.wait` 显式分离 `done`/`pending`：仅对预算到期时仍在 `pending` 的任务主动取消并 `gather(..., return_exceptions=True)` 收尾（fail-closed），而 `done` 中已处取消态的任务（预检内部在预算前自行抛出 `CancelledError`）清理后仍向上抛 `CancelledError`，与 R1 取消契约一致。
 - **`device_lease_reconciler` 自行重写一份 KV 新鲜度解析**：放弃。与 `V2LeaseRenewer` 形成双份实现易漂移，故抽取 `check_v2_job_progress_fresh` 共用（reconciler 顶层导入，无循环依赖：`v2_lease_renewer` 仅依赖 core/models，不反向依赖 scheduler）。
 - **冷静期内一并暂缓孤儿清理、D5 清理、人工 abort 与 `claim_unconfirmed`**：放弃。孤儿与已终态租约清理不会误杀在跑作业，反而能释放锁死的设备；显式人工 abort 是运维明确意图；`claim_unconfirmed` 针对从未被 Agent 确认的认领。误伤这些路径只会延长设备不可用时间。
 - **在 reconciler 预检 KV 时以 `candidate.lease_generation` 作为 `expected_lease_token` 而不校验 `state.lease_fencing_token`**：放弃。预检先要求 `lease.lease_generation == state.lease_fencing_token` 再以 `state.lease_fencing_token` 核验 `ev.lease_fencing_token`，锁内同时复核 `lease.lease_generation` 与 `state.lease_fencing_token`，两侧代次任一漂移都无法通过豁免。
@@ -51,7 +55,7 @@ Class: bug-fix
 - **基线（改动前）**：派单要求的既有测试子集（不含尚未创建的新测试文件）→ **86 passed**（69.44s）。
 - **改动后完整隔离测试集（派单原命令 9 个文件）**：
   - `backend/tests/test_v2_lease_renewal_and_status.py`（含更新后的 `test_v2_lease_renewer_rejects_fenced_or_aborted_progress`：移除 `expired_lease` 旧拒续参数，新增复活与安全负例、公共函数超时/取消/墓碑测试）
-  - `backend/tests/scheduler/test_reconciler_v2_revival_and_grace_4749.py`（新建 14 条测试函数 / 含参数化共 19 个用例）
+  - `backend/tests/scheduler/test_reconciler_v2_revival_and_grace_4749.py`（初版新建 10 个 test_ 函数 / 14 个收集用例；累计 R1/R2 与 v1.2 R3 新增后最终为 **17 个 test_ 函数 / 22 个收集用例**，pytest --collect-only 实测）
   - `backend/tests/scheduler/test_device_lease_reconciler.py`
   - `backend/tests/scheduler/test_reconciler_drain_lock_order_2635.py`
   - `backend/tests/scheduler/test_reconciler_renew_lock_order.py`
@@ -94,8 +98,29 @@ Class: bug-fix
   - `.venv/bin/python tools/dev/check_sync_db_ratchet.py` 与 `.venv/bin/python tools/dev/check_inner_imports.py` → **均退出码 0**（77/77、602/602）。
   - SourceGuard `handle_job_lease_release(` 字面量保持 **6 处**；白名单仍为原 5 个文件。
 
+### 第 2 轮独立复核返修验证（契约修订 v1.2，#4777 R3）
+
+针对第 2 轮复核评论 `issuecomment-8299548857` 证实的 R3（预检持有打开的只读 PG 事务等待 NATS I/O 触发 #4259 `idle_in_transaction_session_timeout`）与规划者契约修订 v1.2（#4749 评论 `c10`）实施修复。`v2_lease_renewer.py` 本轮无需改动（R1 修复已满足其契约）。
+
+- **新增回归用例（4 个 `test_` 函数 / 4 个用例，均在 `test_reconciler_v2_revival_and_grace_4749.py`）**：
+  1. `test_precheck_no_idle_in_transaction_under_pg_idle_timeout`：独立 `QueuePool` 引擎 + `connect_args={"server_settings": {"idle_in_transaction_session_timeout": "500"}}` 并显式 `SET`/测后 `RESET`，注入 1.0s 慢 NATS `get_msg`（期间用独立连接查 `pg_stat_activity`）+ 1 条过期 V2 RUNNING + 1 条孤儿租约 + 1 条 D5 租约 → `observed_idle_in_tx == []`、无 `PendingRollbackError`、`commit()` 成功、返回 `(1, 0, 2)`（RUNNING 按过期收敛 UNKNOWN/lease_expired，孤儿与 D5 租约 RELEASED）。
+  2. `test_unknown_and_terminal_v2_jobs_make_zero_precheck_calls`：过期 V2 UNKNOWN（过宽限）与 V2 COMPLETED（D5）候选即使 KV 有新鲜进度，`check_v2_job_progress_fresh` 调用次数与 `get_msg` 次数均精确为 **0**，同时原 Phase 2 / D5 清理正常（`(0, 1, 1)`）。
+  3. `test_precheck_budget_retains_done_and_cancels_pending`：1 条快路径健康 V2 + 4 条挂起慢候选（sleep 1.2s），`precheck_budget_seconds=0.15` → 总耗时 < 0.8s、快路径候选保留豁免仍 RUNNING/ACTIVE、4 条慢候选 fail-closed 收敛 UNKNOWN（`(4,0,0)`）、4 个慢子任务全部被取消清理、单条 `reconciler_v2_nats_precheck_budget_exhausted` WARNING（`total=5 checked=1 skipped=4`）。
+  4. `test_precheck_outer_cancellation_propagates_and_reaps_children`：外层 `task.cancel()` 打断 `asyncio.wait` → 子任务收到取消并清理（`child_cancelled=True`），外层严格抛 `CancelledError`（`task.cancelled() is True`），无悬空子任务。
+  - 本文件最终精确规模：**17 个 `test_` 函数 / 22 个收集用例**（初版 10/14 + R1/R2 3/4 + R3 4/4）。
+- **实现期两处真实测试拦截与校准记录（如实留痕）**：
+  - 初版 `asyncio.wait` 代码对 `done` 中 `t.cancelled()` 直接跳过，既有测试 `test_reconciler_propagates_cancellation_from_kv_read` 立即转红（KV 层抛 `CancelledError` 被吞成 fail-closed）→ 修正为区分「预算前已取消（传播）」与「预算到期后取消 pending（fail-closed）」，复跑全绿。
+  - 首版 GUC 测试用 `async_db_factory`（`NullPool`）+ `SET` 后 `commit()`，做 M1（注释 `rollback`）变异自证时发现**假绿（未转红）**：根因是 `NullPool` 在 `commit()` 时直接关闭物理连接导致会话 GUC 随之丢失。改为独立 `QueuePool` 引擎 + `server_settings` 出生即带 GUC 后，正常代码绿（1 passed）且 M1 变异立即红（1 failed，真实抛出 `PendingRollbackError`）。
+- **最终实跑结果**：
+  - 派单 9 文件经 `./scripts/project_python.sh scripts/run_pytest.py -q`：**125 passed, 0 failed**（99.63s；较 R1/R2 轮的 121 净增 4 例）。
+  - 可逆变异（清 `__pycache__`，恢复后核对 `device_lease_reconciler.py` SHA256 与变异前一致）：
+    1. **M1 注释 `await db.rollback()`**：`test_precheck_no_idle_in_transaction_under_pg_idle_timeout` **1 failed**（`sqlalchemy.exc.PendingRollbackError`）；恢复后通过。
+    2. **M2 去掉 `JobInstance.status.in_(('PENDING','RUNNING'))` 过滤**：`test_unknown_and_terminal_v2_jobs_make_zero_precheck_calls` **1 failed**；恢复后通过。
+    3. **M3 去掉总预算 `timeout=None`**：`test_precheck_budget_retains_done_and_cancels_pending` **1 failed**（耗时 ~1.2s 超 0.8s 且 `cancelled_slow` 为空）；恢复后通过。
+  - 门禁：`env -u DATABASE_URL -u TEST_DATABASE_URL ./scripts/project_python.sh scripts/run_gates.py check:quick` → **`[OK] check:quick (19 gates)`，rc=0**（Agent Note 更新后再复跑确认）；`check_sync_db_ratchet.py` 与 `check_inner_imports.py` 均 **rc=0**（77/77、602/602）；SourceGuard `handle_job_lease_release(` 保持 **6 处**；白名单仍为原 5 文件（本轮实际改 3 个文件）。
+
 ## Revisit
 
 - **终态出口（过渡项边界）**：120s 冷静期与 NATS-First 豁免是控制面恢复窗口的数据面保护，不是永久豁免。健康作业在冷静期结束后必须由 `V2LeaseRenewer` 正常续租（过期租约走受控复活），无新鲜 KV 的作业在冷静期后第一轮正常收敛；若未来 `JobResumeRequest/Response` 握手与混沌回放（#4740 / #4525 Phase 2 SIGSTOP 6 分钟）上线，应复核「KV 新鲜但长时间无终态上报」的作业是否需要额外的最大无终态水线上限。
-- **默认 `timeout_seconds=2.0` 的容量包线**：单轮 `Semaphore(16)` 下 16 倍并发、单次 2s 上限，对 350 台级候选理论最坏耗时约 `ceil(N/16) * 2s`（NATS 全部挂死时约 44s，超过 reconciler 15s 间隔但有 `_reconcile_lock` 防并发重入）。若未来 V2 在跑规模超过千台且 NATS 集群多次整体无响应，应重议预检总墙钟预算或批量 KV 读取接口。
+- **NATS 挂死下的预检容量包线（v1.2 后已收敛）**：预检已排除 `UNKNOWN` 与终态候选、在 NATS I/O 前关闭只读 PG 事务，并受 `_V2_PRECHECK_BUDGET_SECONDS = 5.0` 总预算硬顶（远小于 `reconciler_interval_seconds = 15s` 与 30s PG idle-in-tx 超时）；预算耗尽后未完成候选本轮 fail-closed（其中 RUNNING 若无锁内豁免则按过期收敛 UNKNOWN），下一轮有 5s 预算重试。非阻塞观察（第 2 轮复核项 3，未扩面）：`V2LeaseRenewer.renew_once` 存量串行循环在 N 台候选全部 KV 超时时最坏约 `N × 2s`（因其 `_scan_candidates` 已关闭事务，不触发 PG idle-in-tx 超时），如未来规模显著扩大可在容量治理另单评估并发/预算。
 - **复活与 Unit 2/Unit 3 联调**：本单元合入后须与 Unit 2（后端 `JobResumeRequest` 处理）和 Unit 3（Go Agent 恢复触发）联合验证端到端闭环，尤其核对升代次后 KV 立即刷新与本续租器 `state.execution_epoch == candidate.state_epoch` 的时序配合。
