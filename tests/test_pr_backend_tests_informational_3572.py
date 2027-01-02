@@ -1,17 +1,21 @@
-"""#3572：`backend-test` 的信息性 PR 侧 job 的接线契约。
+"""#3572 观察期收口：PR 侧信息性全量后端测试退役与防回潮守卫。
 
-背景：#1525 的前移触发规则（同类夜间红灯 ≥2 次 → 评估前移）已响 4 次且全部经重跑
-判定为确定性缺陷（#2628/#2970/#3060/#3247）。2026-10-01 评估结论是**信息性前移**、
-**不转 required**——决定性理由是 #2333 事实 3（backend-test 类红灯混有 flake）与其
-边界第三条（flake 占比至今无法断言）：让 flake 率未知的检查阻塞合入＝把 flakiness
-引进合入路径。
+背景：
+- 2026-10-01（#3572）为采集 PR 路径上的 flake 率，在 `ci.yml` 新增了非阻塞的
+  `pr-backend-tests-informational`（`backend-test` 的 PR 侧副本）；
+- 2026-12-02 Owner 关闭 #3572，裁定全量后端测试不转 required（见
+  `docs/governance/out-of-scope.md`）；
+- 2027-01-02 复盘近 60 个已合入 PR（#4670–#4780）：该 job 中位耗时 39.0m（p90 53.1m、
+  最长 68.3m），20%（12/60）因已知 flake 失败，且 93.3%（56/60）在 PR 已合入后才跑完，
+  同时延迟并误阻 `workflow_run` 链的 `pr-update-branch.yml`；
+- 遂从 PR 路径退役 `pr-backend-tests-informational`，全量 `backend/tests/` 统一留在夜间
+  `main-ci-backstop` 与手工 `workflow_dispatch` 的 `backend-test` job 中。
 
-本 job 的存在意义是**采集 PR 路径上的 flake 率**（转 required 的必要输入，现在没有）。
-故除了「它在」，更要钉住「它没被误升格为阻塞」「它没把红吞掉」「它不会静默无结论」。
-
-这些是**接线契约**断言——真跑起来要几十分钟，CI 不适合验证；但「形态被改坏」是
-随时可能发生且后果安静的（信息性变阻塞＝PR 路径随机红；continue-on-error 加上去
-＝核心指标永久失真），故用静态断言钉住。
+本守卫钉住三件事（防回潮）：
+1. `pr-backend-tests-informational` 不得重新出现在 `ci.yml`；
+2. 任何 PR 可达 job 都不得执行全量 `python -m pytest backend/tests/`（PR 侧只允许在
+   `pr-migrate-empty-db` 中跑定点并发回归与静态守卫）；
+3. 全量 `backend-test` 仍在非 PR 路径（`workflow_dispatch`）运行，且不在 PR required 基线内。
 """
 from __future__ import annotations
 
@@ -20,12 +24,13 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests import ci_workflow_probe as probe
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CI = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
-_JOB = "pr-backend-tests-informational"
+_RETIRED_JOB = "pr-backend-tests-informational"
 
 # main 分支保护的 required 集合（`gh api .../branches/main/protection` 实测）。
-# 本 job **不得**进入这个集合——那是 #3572 评估的核心结论。
 _REQUIRED_BASELINE = {
     "lint", "CodeQL", "pr-typecheck", "pr-compileall",
     "pr-agent-tests", "pr-migrate-empty-db",
@@ -37,67 +42,44 @@ def ci() -> dict:
     return yaml.safe_load(_CI.read_text(encoding="utf-8"))
 
 
-@pytest.fixture(scope="module")
-def job(ci: dict) -> dict:
-    assert _JOB in ci["jobs"], f"ci.yml 缺信息性 job {_JOB}"
-    return ci["jobs"][_JOB]
+def test_informational_job_is_retired_from_ci(ci: dict):
+    """观察期已结束：pr-backend-tests-informational 不得再存在于 ci.yml。"""
+    assert _RETIRED_JOB not in ci["jobs"], (
+        f"{_RETIRED_JOB} 已于 2027-01-02 退役（见 docs/notes/process/"
+        "2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md），"
+        "请勿在 PR 路径重加全量后端测试副本"
+    )
 
 
-def test_job_exists_and_is_pr_only(job: dict):
-    """只跑 PR 路径；夜间全量已有 backend-test，不重复。"""
-    assert job.get("if") == "github.event_name == 'pull_request'"
-
-
-def test_job_runs_the_same_suite_as_backend_test(ci: dict, job: dict):
-    """跑的命令必须与全量 backend-test 的 backend 步骤同形，否则采到的不是同一个数据。"""
-    full = [
-        s for s in ci["jobs"]["backend-test"]["steps"]
-        if s.get("name") == "Run backend tests"
+def test_no_pr_reachable_job_runs_full_backend_tests(ci: dict):
+    """任何 pull_request 可达 job 不得执行全量 `pytest backend/tests/`。"""
+    offenders = [
+        (job_name, step.get("name"))
+        for job_name, _idx, step in probe.steps_running(
+            "backend/tests/", only_pr=True, jobs=ci["jobs"]
+        )
+        # `backend/tests/foo.py` 是定向回归/静态守卫；目录根 `backend/tests/`（后接空白或行尾）才是全量。
+        if any(
+            tok.rstrip("/") == "backend/tests"
+            for tok in probe.code_text(step).split()
+        )
     ]
-    info = [s for s in job["steps"] if s.get("name") == "Run backend tests"]
-    assert full and info, "两侧都必须有 Run backend tests 步骤"
-    assert full[0]["run"].strip() == info[0]["run"].strip(), (
-        f"信息性 job 与全量跑的集合不一致：{info[0]['run']!r} vs {full[0]['run']!r}"
+    assert offenders == [], (
+        f"PR 路径出现全量 backend/tests/ 调用：{offenders}——全量后端测试归夜间 "
+        "main-ci-backstop 与手工 workflow_dispatch（docs/governance/out-of-scope.md）"
     )
 
 
-def test_job_is_not_required(job: dict):
-    """**不设** continue-on-error：信息性体现在它不在 required 集合里，不体现为把红吞掉。
-
-    吞掉会让「PR 路径上到底红过几次」这个核心指标永久失真——而它正是本 job 存在的理由。
-    """
-    assert "continue-on-error" not in job, "信息性 job 不得吞掉红灯"
-    for step in job["steps"]:
-        assert "continue-on-error" not in step, "信息性 job 的步骤不得吞掉红灯"
-
-
-def test_job_is_not_in_required_baseline():
-    """required 基线是分支保护的事实；本 job 不在其中（静态对照，防误升格）。"""
-    assert _JOB not in _REQUIRED_BASELINE
-    assert not (_REQUIRED_BASELINE & {_JOB})
+def test_nightly_backend_test_still_runs_full_suite(ci: dict):
+    """退役 PR 副本不得影响夜间全量 `backend-test`。"""
+    job = ci["jobs"]["backend-test"]
+    assert job.get("if") == "github.event_name != 'pull_request'"
+    run_steps = [s for s in job["steps"] if s.get("name") == "Run backend tests"]
+    assert run_steps, "backend-test 缺少 Run backend tests 步骤"
+    assert "python -m pytest backend/tests/" in probe.code_text(run_steps[0])
 
 
-def test_timeout_has_headroom_for_observed_jitter(job: dict):
-    """超时取 90min 而非 60min：#3576 实测存在 3.2 倍环境抖动。
-
-    09-26 backend tests 50m32s vs 常态 16m00s（测试数基本相同），60 会把 job 顶穿并
-    让后续步骤静默不跑。锁 60 会在抖动复现时重新踩坑。
-    """
-    assert job.get("timeout-minutes") == 90, (
-        f"信息性 job 超时应为 90（#3576 实测 3.2 倍抖动），实为 {job.get('timeout-minutes')}"
-    )
-
-
-def test_database_url_not_at_job_level(job: dict):
-    """job 级**不得**设 DATABASE_URL（#1547 的 db_url_guard 会在导入期拒绝同库配置）。"""
-    env = job.get("env", {})
-    assert "DATABASE_URL" not in env, "DATABASE_URL 必须步骤级注入，见 backend-test 同款注释"
-    assert "TEST_DATABASE_URL" in env
-
-
-def test_migration_step_injects_database_url(job: dict):
-    """迁移步骤必须显式注入 DATABASE_URL，否则 alembic 无库可迁。"""
-    steps = {s.get("name"): s for s in job["steps"]}
-    migrate = steps.get("Migrate empty PostgreSQL database")
-    assert migrate is not None, "缺迁移步骤"
-    assert migrate.get("env", {}).get("DATABASE_URL"), "迁移步骤未注入 DATABASE_URL"
+def test_full_backend_tests_are_not_in_required_baseline():
+    """required 基线不得包含全量后端测试或已退役的信息性 job。"""
+    assert _RETIRED_JOB not in _REQUIRED_BASELINE
+    assert "backend-test" not in _REQUIRED_BASELINE
