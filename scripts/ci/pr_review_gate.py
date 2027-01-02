@@ -47,15 +47,25 @@ from typing import Any, Callable, Iterable
 # ── 轴 1：静态高危路径常量表（按 #855 棘轮单调增补）────────────────────────────
 HIGH_RISK_EXACT_PATHS: frozenset[str] = frozenset(
     {
-        # 安全中间件与提权边界
+        # 安全中间件、鉴权与提权边界
         "backend/api/middleware/csrf.py",
+        "backend/api/routes/auth.py",
+        "backend/core/security.py",
         "backend/agent/stp_agent_priv.py",
-        # 不可逆发布单向门
+        # 核心数据库引擎与超时配置
+        "backend/core/database.py",
+        # 不可逆发布单向门与过渡治理台账
         "tool_manifest.json",
-        # 核心租约与归还欠账状态机
+        "docs/governance/transitions.json",
+        # 核心租约、归还欠账与 V2 主状态机
         "backend/services/device_return.py",
         "backend/services/lease_manager.py",
-        # 自动合入队列与本闸门自身
+        "backend/services/admission_v2.py",
+        "backend/services/trigger_v2.py",
+        "backend/services/abort_v2.py",
+        # Required CI、本地门禁清单、自动合入队列与本闸门自身
+        ".github/workflows/ci.yml",
+        "scripts/run_gates.py",
         "scripts/ci/pr-automerge-queue.sh",
         "scripts/ci/pr_review_gate.py",
         ".github/workflows/enable-auto-merge.yml",
@@ -90,6 +100,7 @@ API_RETRY_ATTEMPTS = 3
 
 # ── 正则定义 ───────────────────────────────────────────────────────────────────
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
 _QUOTE_RE = re.compile(r"^\s*>")
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+)?")
 _DOOR_TYPE_LINE_RE = re.compile(r"^门型\s*[：:]\s*(.+)$")
@@ -110,88 +121,61 @@ _CONCLUSION_REJECT_RE = re.compile(
 )
 _UPDATE_BRANCH_HEADLINE_PREFIX = "Merge branch 'main' into "
 
-_PR_EVIDENCE_QUERY = """
-query($owner:String!, $repo:String!, $number:Int!, $commitsLast:Int!, $commentsLast:Int!, $forcePushLast:Int!) {
-  repository(owner:$owner, name:$repo) {
-    pullRequest(number:$number) {
+_COMMIT_GQL_FIELDS = (
+    "oid committedDate pushedDate messageHeadline "
+    "parents { totalCount } committer { email } "
+    "signature { isValid wasSignedByGitHub signer { login } }"
+)
+
+_PR_EVIDENCE_QUERY = f"""
+query($owner:String!, $repo:String!, $number:Int!, $commitsLast:Int!, $commentsLast:Int!, $forcePushLast:Int!) {{
+  repository(owner:$owner, name:$repo) {{
+    pullRequest(number:$number) {{
       headRefOid
-      commits(last:$commitsLast) {
-        pageInfo {
-          hasPreviousPage
-          startCursor
-        }
-        nodes {
-          commit {
-            oid
-            committedDate
-            pushedDate
-            messageHeadline
-            parents { totalCount }
-            committer { email }
-            signature {
-              isValid
-              wasSignedByGitHub
-              signer { login }
-            }
-          }
-        }
-      }
-      timelineItems(last:$forcePushLast, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
-        nodes {
-          __typename
-          ... on HeadRefForcePushedEvent {
-            createdAt
-          }
-        }
-      }
-      comments(last:$commentsLast) {
-        pageInfo {
-          hasPreviousPage
-        }
-        nodes {
-          databaseId
-          createdAt
-          authorAssociation
-          author {
-            __typename
-            login
-          }
-          body
-        }
-      }
-    }
-  }
-}
+      commits(last:$commitsLast) {{
+        pageInfo {{ hasPreviousPage startCursor }}
+        nodes {{ commit {{ {_COMMIT_GQL_FIELDS} }} }}
+      }}
+      timelineItems(last:$forcePushLast, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        nodes {{ __typename ... on HeadRefForcePushedEvent {{ createdAt }} }}
+      }}
+      comments(last:$commentsLast) {{
+        pageInfo {{ hasPreviousPage }}
+        nodes {{ databaseId createdAt authorAssociation author {{ __typename login }} body }}
+      }}
+    }}
+  }}
+}}
 """
 
-_PR_COMMITS_BEFORE_QUERY = """
-query($owner:String!, $repo:String!, $number:Int!, $commitsLast:Int!, $before:String!) {
-  repository(owner:$owner, name:$repo) {
-    pullRequest(number:$number) {
-      commits(last:$commitsLast, before:$before) {
-        pageInfo {
-          hasPreviousPage
-          startCursor
-        }
-        nodes {
-          commit {
-            oid
-            committedDate
-            pushedDate
-            messageHeadline
-            parents { totalCount }
-            committer { email }
-            signature {
-              isValid
-              wasSignedByGitHub
-              signer { login }
-            }
-          }
-        }
-      }
-    }
-  }
-}
+_PR_COMMITS_BEFORE_QUERY = f"""
+query($owner:String!, $repo:String!, $number:Int!, $commitsLast:Int!, $before:String!) {{
+  repository(owner:$owner, name:$repo) {{
+    pullRequest(number:$number) {{
+      commits(last:$commitsLast, before:$before) {{
+        pageInfo {{ hasPreviousPage startCursor }}
+        nodes {{ commit {{ {_COMMIT_GQL_FIELDS} }} }}
+      }}
+    }}
+  }}
+}}
+"""
+
+_PR_HEAD_COMMIT_QUERY = f"""
+query($owner:String!, $repo:String!, $number:Int!) {{
+  repository(owner:$owner, name:$repo) {{
+    pullRequest(number:$number) {{
+      commits(last:{COMMITS_PAGE_SIZE}) {{ nodes {{ commit {{ {_COMMIT_GQL_FIELDS} }} }} }}
+      timelineItems(last:50, itemTypes:[LABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        nodes {{
+          __typename
+          ... on LabeledEvent {{ createdAt label {{ name }} }}
+          ... on HeadRefForcePushedEvent {{ createdAt }}
+        }}
+      }}
+    }}
+  }}
+}}
 """
 
 
@@ -232,9 +216,23 @@ def strip_markdown_fences_and_quotes(text: str) -> list[str]:
     return result
 
 
+def _strip_inline_code_spans(text: str) -> str:
+    """移除全部行内反引号代码片段（用于 HTML 标记提取，防引用示例误触发）。"""
+    return _INLINE_CODE_SPAN_RE.sub("", text)
+
+
+def _strip_quoted_code_spans(text: str) -> str:
+    """移除包含冒号或 HTML 标记的行内反引号片段（防 `` `结论：通过` `` 误判，保留 `` `结论`：通过 ``）。"""
+    return _INLINE_CODE_SPAN_RE.sub(
+        lambda m: "" if any(ch in m.group(2) for ch in (":", "：", "<")) else m.group(2),
+        text,
+    )
+
+
 def _strip_inline_emphasis(text: str) -> str:
     """移除行内成对或装饰性 Markdown 强调符（** / __ / * / `）并去首尾空白。"""
-    cleaned = text.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = _strip_quoted_code_spans(text)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
     cleaned = cleaned.replace("*", "")
     return cleaned.strip()
 
@@ -289,7 +287,7 @@ def evaluate_axis2_triggers(body: str, label_names: Iterable[str]) -> list[str]:
     has_require_marker = False
 
     for line in lines:
-        if _REQUIRE_REVIEW_MARKER_RE.search(line):
+        if _REQUIRE_REVIEW_MARKER_RE.search(_strip_inline_code_spans(line)):
             has_require_marker = True
         normalized = _strip_inline_emphasis(_LIST_PREFIX_RE.sub("", line))
         door_m = _DOOR_TYPE_LINE_RE.match(normalized)
@@ -411,7 +409,7 @@ def classify_review_comment(comment: dict[str, Any]) -> tuple[str | None, str | 
     bound_sha: str | None = None
 
     for line in lines:
-        for marker_m in _REVIEW_PASS_MARKER_RE.finditer(line):
+        for marker_m in _REVIEW_PASS_MARKER_RE.finditer(_strip_inline_code_spans(line)):
             raw_sha = marker_m.group(1)
             if raw_sha is None:
                 has_pass = True
@@ -435,12 +433,25 @@ def classify_review_comment(comment: dict[str, Any]) -> tuple[str | None, str | 
     return None, None
 
 
+def find_latest_code_commit_and_trailing_updates(
+    commits_chronological: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """从末尾向前跳过自动 update-branch 提交，返回 ``(最后真实代码提交, 其后尾随的自动同步 SHA 列表)``。"""
+    trailing_updates: list[str] = []
+    for commit in reversed(commits_chronological):
+        if is_github_update_branch_commit(commit):
+            oid = commit.get("oid")
+            if isinstance(oid, str) and oid:
+                trailing_updates.append(oid)
+            continue
+        return commit, trailing_updates
+    return None, trailing_updates
+
+
 def find_latest_code_commit(commits_chronological: list[dict[str, Any]]) -> dict[str, Any] | None:
     """从按时间升序排列的提交列表中，从末尾向前跳过自动 update-branch 提交，返回最后一条真实代码提交。"""
-    for commit in reversed(commits_chronological):
-        if not is_github_update_branch_commit(commit):
-            return commit
-    return None
+    commit, _ = find_latest_code_commit_and_trailing_updates(commits_chronological)
+    return commit
 
 
 def find_existing_notice(comments: list[dict[str, Any]]) -> tuple[int | None, str | None]:
@@ -507,27 +518,38 @@ def evaluate_review_evidence(
     force_push_times: list[str],
     comments: list[dict[str, Any]],
     fallback_head_sha: str,
+    trailing_update_shas: Iterable[str] = (),
 ) -> dict[str, Any]:
     """纯函数核心：依据代码提交、强推时间线与评论证据输出 allow/block 决策。"""
     existing_notice_id, existing_notice_body = find_existing_notice(comments)
 
-    if code_commit is None or not isinstance(code_commit.get("oid"), str):
-        code_sha = fallback_head_sha or ""
+    def _block(reason: str, sha: str) -> dict[str, Any]:
         fp, body = build_notice_body(
-            number=number,
-            reason="code-commit-not-found",
-            triggers=triggers,
-            code_sha=code_sha,
+            number=number, reason=reason, triggers=triggers, code_sha=sha
         )
         return {
             "decision": "block",
-            "reason": "code-commit-not-found",
-            "code_sha": code_sha,
+            "reason": reason,
+            "code_sha": sha,
             "existing_notice_id": existing_notice_id,
             "existing_notice_body": existing_notice_body,
             "notice_fingerprint": fp,
             "notice_body": body,
         }
+
+    def _allow(reason: str, sha: str) -> dict[str, Any]:
+        return {
+            "decision": "allow",
+            "reason": reason,
+            "code_sha": sha,
+            "existing_notice_id": existing_notice_id,
+            "existing_notice_body": existing_notice_body,
+            "notice_fingerprint": None,
+            "notice_body": None,
+        }
+
+    if code_commit is None or not isinstance(code_commit.get("oid"), str):
+        return _block("code-commit-not-found", fallback_head_sha or "")
 
     code_sha = code_commit["oid"]
     activity_times: list[datetime] = []
@@ -541,21 +563,7 @@ def evaluate_review_evidence(
             activity_times.append(dt)
 
     if not activity_times:
-        fp, body = build_notice_body(
-            number=number,
-            reason="missing-commit-timestamp",
-            triggers=triggers,
-            code_sha=code_sha,
-        )
-        return {
-            "decision": "block",
-            "reason": "missing-commit-timestamp",
-            "code_sha": code_sha,
-            "existing_notice_id": existing_notice_id,
-            "existing_notice_body": existing_notice_body,
-            "notice_fingerprint": fp,
-            "notice_body": body,
-        }
+        return _block("missing-commit-timestamp", code_sha)
 
     last_code_activity_at = max(activity_times)
 
@@ -579,19 +587,7 @@ def evaluate_review_evidence(
     reject_records.sort(key=lambda item: (item[0], item[1]))
 
     if not pass_records:
-        reason = "missing-review"
-        fp, body = build_notice_body(
-            number=number, reason=reason, triggers=triggers, code_sha=code_sha
-        )
-        return {
-            "decision": "block",
-            "reason": reason,
-            "code_sha": code_sha,
-            "existing_notice_id": existing_notice_id,
-            "existing_notice_body": existing_notice_body,
-            "notice_fingerprint": fp,
-            "notice_body": body,
-        }
+        return _block("missing-review", code_sha)
 
     latest_pass_dt, latest_pass_id, bound_sha = pass_records[-1]
 
@@ -600,70 +596,22 @@ def evaluate_review_evidence(
         (rej_dt, rej_id) > (latest_pass_dt, latest_pass_id)
         for rej_dt, rej_id in reject_records
     ):
-        reason = "review-rejected"
-        fp, body = build_notice_body(
-            number=number, reason=reason, triggers=triggers, code_sha=code_sha
-        )
-        return {
-            "decision": "block",
-            "reason": reason,
-            "code_sha": code_sha,
-            "existing_notice_id": existing_notice_id,
-            "existing_notice_body": existing_notice_body,
-            "notice_fingerprint": fp,
-            "notice_body": body,
-        }
+        return _block("review-rejected", code_sha)
 
-    # 新鲜度检查：显式合法 sha= 绑定优先于时间戳比对
+    # 新鲜度检查：显式合法 sha= 绑定优先于时间戳比对（同时接受 code_sha 及其后尾随的 GitHub update-branch SHA）
     if bound_sha is not None:
-        if code_sha.lower().startswith(bound_sha.lower()):
-            return {
-                "decision": "allow",
-                "reason": "review-pass-sha",
-                "code_sha": code_sha,
-                "existing_notice_id": existing_notice_id,
-                "existing_notice_body": existing_notice_body,
-                "notice_fingerprint": None,
-                "notice_body": None,
-            }
-        reason = "stale-review-sha"
-        fp, body = build_notice_body(
-            number=number, reason=reason, triggers=triggers, code_sha=code_sha
-        )
-        return {
-            "decision": "block",
-            "reason": reason,
-            "code_sha": code_sha,
-            "existing_notice_id": existing_notice_id,
-            "existing_notice_body": existing_notice_body,
-            "notice_fingerprint": fp,
-            "notice_body": body,
-        }
+        acceptable_shas = [code_sha] + [
+            s for s in trailing_update_shas if isinstance(s, str) and s
+        ]
+        bound_low = bound_sha.lower()
+        if any(sha.lower().startswith(bound_low) for sha in acceptable_shas):
+            return _allow("review-pass-sha", code_sha)
+        return _block("stale-review-sha", code_sha)
 
     if latest_pass_dt >= last_code_activity_at:
-        return {
-            "decision": "allow",
-            "reason": "review-pass-timestamp",
-            "code_sha": code_sha,
-            "existing_notice_id": existing_notice_id,
-            "existing_notice_body": existing_notice_body,
-            "notice_fingerprint": None,
-            "notice_body": None,
-        }
+        return _allow("review-pass-timestamp", code_sha)
 
-    reason = "stale-review"
-    fp, body = build_notice_body(
-        number=number, reason=reason, triggers=triggers, code_sha=code_sha
-    )
-    return {
-        "decision": "block",
-        "reason": reason,
-        "code_sha": code_sha,
-        "existing_notice_id": existing_notice_id,
-        "existing_notice_body": existing_notice_body,
-        "notice_fingerprint": fp,
-        "notice_body": body,
-    }
+    return _block("stale-review", code_sha)
 
 
 def can_use_files_fast_path(row_files: Any) -> bool:
@@ -786,27 +734,18 @@ def fetch_pr_files_rest(repo: str, number: int) -> list[str]:
     return extract_paths_from_rest_files(payload)
 
 
-def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str]:
-    """拉取 PR 最新代码提交（必要时向前翻页最多 5 页）、强推事件与最近 50 条评论。"""
+def fetch_pr_evidence_graphql(
+    repo: str, number: int
+) -> tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str, list[str]]:
+    """拉取 PR 最新代码提交（含尾随自动 update-branch SHA）、强推事件与最近 50 条评论。"""
     owner, name = repo.split("/", 1)
     data = run_gh_json(
         [
-            "api",
-            "graphql",
-            "-f",
-            f"query={_PR_EVIDENCE_QUERY}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"repo={name}",
-            "-F",
-            f"number={number}",
-            "-F",
-            f"commitsLast={COMMITS_PAGE_SIZE}",
-            "-F",
-            f"commentsLast={COMMENTS_LAST_N}",
-            "-F",
-            f"forcePushLast={FORCE_PUSH_LAST_N}",
+            "api", "graphql", "-f", f"query={_PR_EVIDENCE_QUERY}",
+            "-F", f"owner={owner}", "-F", f"repo={name}", "-F", f"number={number}",
+            "-F", f"commitsLast={COMMITS_PAGE_SIZE}",
+            "-F", f"commentsLast={COMMENTS_LAST_N}",
+            "-F", f"forcePushLast={FORCE_PUSH_LAST_N}",
         ],
         check_graphql_errors=True,
     )
@@ -832,8 +771,9 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
         raise ApiError(f"PR #{number} comments missing from GraphQL response")
     comments = [c for c in comments_conn["nodes"] if isinstance(c, dict)]
 
-    # 定位最后一条真实代码提交；末尾全为自动 update-branch 时向前翻页（上限 COMMITS_MAX_PAGES）
+    # 定位最后一条真实代码提交；末尾全为自动 update-branch 时向前翻页并收集尾随同步 SHA
     code_commit: dict[str, Any] | None = None
+    trailing_update_shas: list[str] = []
     cur_conn = commits_conn
     for page_idx in range(COMMITS_MAX_PAGES):
         nodes = cur_conn.get("nodes")
@@ -844,7 +784,8 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
             for n in nodes
             if isinstance(n, dict) and isinstance(n.get("commit"), dict)
         ]
-        code_commit = find_latest_code_commit(page_commits)
+        code_commit, page_trailing = find_latest_code_commit_and_trailing_updates(page_commits)
+        trailing_update_shas.extend(page_trailing)
         if code_commit is not None:
             break
         page_info = cur_conn.get("pageInfo")
@@ -858,20 +799,9 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
             break
         next_data = run_gh_json(
             [
-                "api",
-                "graphql",
-                "-f",
-                f"query={_PR_COMMITS_BEFORE_QUERY}",
-                "-F",
-                f"owner={owner}",
-                "-F",
-                f"repo={name}",
-                "-F",
-                f"number={number}",
-                "-F",
-                f"commitsLast={COMMITS_PAGE_SIZE}",
-                "-F",
-                f"before={cursor}",
+                "api", "graphql", "-f", f"query={_PR_COMMITS_BEFORE_QUERY}",
+                "-F", f"owner={owner}", "-F", f"repo={name}", "-F", f"number={number}",
+                "-F", f"commitsLast={COMMITS_PAGE_SIZE}", "-F", f"before={cursor}",
             ],
             check_graphql_errors=True,
         )
@@ -880,7 +810,68 @@ def fetch_pr_evidence_graphql(repo: str, number: int) -> tuple[dict[str, Any] | 
             raise ApiError(f"PR #{number} paginated commits missing")
         cur_conn = next_pr["commits"]
 
-    return code_commit, force_push_times, comments, head_ref_oid
+    return code_commit, force_push_times, comments, head_ref_oid, trailing_update_shas
+
+
+def should_revoke_verified_on_head_commit(head_commit: dict[str, Any] | None) -> bool:
+    """判定是否应摘除 review/verified（fail-closed：仅确认为 GitHub 签名 update-branch 才保留）。"""
+    if not isinstance(head_commit, dict):
+        return True
+    return not is_github_update_branch_commit(head_commit)
+
+
+def revoke_verified_if_code_push(
+    repo: str,
+    number: int,
+    *,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """核验 review/verified 新鲜度；非自动同步且标签早于真实代码活动时摘除，异常/空提交均 fail-closed 抛 ApiError。"""
+    owner, name = repo.split("/", 1)
+    data = run_gh_json(
+        [
+            "api", "graphql", "-f", f"query={_PR_HEAD_COMMIT_QUERY}",
+            "-F", f"owner={owner}", "-F", f"repo={name}", "-F", f"number={number}",
+        ],
+        check_graphql_errors=True,
+        runner=runner,
+    )
+    pr_node = extract_graphql_pull_request(data, number)
+    raw_nodes = (pr_node.get("commits") or {}).get("nodes")
+    commits = [
+        n["commit"] for n in (raw_nodes if isinstance(raw_nodes, list) else [])
+        if isinstance(n, dict) and isinstance(n.get("commit"), dict)
+    ]
+    if not commits:
+        raise ApiError(f"PR #{number} commits missing or empty (fail-closed)")
+    head_commit = commits[-1]
+    code_commit = find_latest_code_commit(commits)
+    timeline_nodes = (pr_node.get("timelineItems") or {}).get("nodes") or []
+    labeled_times = [
+        dt for n in timeline_nodes
+        if isinstance(n, dict) and n.get("__typename") == "LabeledEvent"
+        and isinstance(n.get("label"), dict) and n["label"].get("name") == REVIEW_VERIFIED_LABEL
+        and (dt := parse_iso8601(n.get("createdAt"))) is not None
+    ]
+    force_times = [
+        dt for n in timeline_nodes
+        if isinstance(n, dict) and n.get("__typename") == "HeadRefForcePushedEvent"
+        and (dt := parse_iso8601(n.get("createdAt"))) is not None
+    ]
+    if labeled_times and code_commit is not None:
+        code_times = [
+            dt for raw_ts in (code_commit.get("committedDate"), code_commit.get("pushedDate"))
+            if (dt := parse_iso8601(raw_ts)) is not None
+        ] + force_times
+        if code_times and max(labeled_times) >= max(code_times):
+            return "kept-fresh-verified"
+    elif not labeled_times and not should_revoke_verified_on_head_commit(head_commit):
+        return "kept-update-branch"
+    exec_fn = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False))
+    proc = exec_fn(["gh", "pr", "edit", str(number), "--repo", repo, "--remove-label", REVIEW_VERIFIED_LABEL])
+    if proc.returncode != 0:
+        raise ApiError(f"failed to remove {REVIEW_VERIFIED_LABEL} on PR #{number}: {proc.stderr.strip()}")
+    return "revoked"
 
 
 def evaluate_single_pr(
@@ -888,9 +879,7 @@ def evaluate_single_pr(
     repo: str,
     *,
     fetch_files_fn: Callable[[str, int], list[str]] = fetch_pr_files_rest,
-    fetch_evidence_fn: Callable[
-        [str, int], tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str]
-    ] = fetch_pr_evidence_graphql,
+    fetch_evidence_fn: Callable[[str, int], tuple[Any, ...]] = fetch_pr_evidence_graphql,
 ) -> dict[str, Any]:
     """评估单条 PR 记录，返回结构化决策字典。"""
     number = int(row["number"])
@@ -902,15 +891,10 @@ def evaluate_single_pr(
     labels = extract_label_names(row.get("labels"))
 
     base_out = {
-        "number": number,
-        "url": url,
-        "headRefName": head_ref,
-        "has_auto": has_auto,
-        "code_sha": head_oid,
-        "existing_notice_id": None,
-        "existing_notice_body": None,
-        "notice_fingerprint": None,
-        "notice_body": None,
+        "number": number, "url": url, "headRefName": head_ref,
+        "has_auto": has_auto, "code_sha": head_oid,
+        "existing_notice_id": None, "existing_notice_body": None,
+        "notice_fingerprint": None, "notice_body": None,
     }
 
     # 1. 轴 1 文件获取（快路径 / REST 分页 fallback）
@@ -921,12 +905,7 @@ def evaluate_single_pr(
         try:
             file_paths = fetch_files_fn(repo, number)
         except ApiError as exc:
-            return {
-                **base_out,
-                "decision": "api_error",
-                "reason": "api-error-fail-closed",
-                "triggers": [f"api-files-error:{exc}"],
-            }
+            return {**base_out, "decision": "api_error", "reason": "api-error-fail-closed", "triggers": [f"api-files-error:{exc}"]}
 
     path_hits = match_high_risk_paths(file_paths)
     axis1_triggers = [f"path:{p}" for p in path_hits]
@@ -934,34 +913,20 @@ def evaluate_single_pr(
     triggers = [*axis1_triggers, *axis2_triggers]
 
     if not triggers:
-        return {
-            **base_out,
-            "decision": "allow",
-            "reason": "not-high-risk",
-            "triggers": [],
-        }
+        return {**base_out, "decision": "allow", "reason": "not-high-risk", "triggers": []}
 
     # 2. Owner 显式放行标签（零额外 API 调用）
     if REVIEW_VERIFIED_LABEL in labels:
-        return {
-            **base_out,
-            "decision": "allow",
-            "reason": "label-review-verified",
-            "triggers": triggers,
-        }
+        return {**base_out, "decision": "allow", "reason": "label-review-verified", "triggers": triggers}
 
-    # 3. GraphQL 拉取提交、强推事件与评论证据
+    # 3. GraphQL 拉取提交、强推事件与评论证据（兼容 4 元组与 5 元组测试桩）
     try:
-        code_commit, force_push_times, comments, gql_head_oid = fetch_evidence_fn(
-            repo, number
-        )
+        ev_tuple = fetch_evidence_fn(repo, number)
     except ApiError as exc:
-        return {
-            **base_out,
-            "decision": "api_error",
-            "reason": "api-error-fail-closed",
-            "triggers": [*triggers, f"api-evidence-error:{exc}"],
-        }
+        return {**base_out, "decision": "api_error", "reason": "api-error-fail-closed", "triggers": [*triggers, f"api-evidence-error:{exc}"]}
+
+    code_commit, force_push_times, comments, gql_head_oid = ev_tuple[:4]
+    trailing_update_shas = ev_tuple[4] if len(ev_tuple) >= 5 else ()
 
     ev = evaluate_review_evidence(
         number=number,
@@ -970,6 +935,7 @@ def evaluate_single_pr(
         force_push_times=force_push_times,
         comments=comments,
         fallback_head_sha=gql_head_oid or head_oid,
+        trailing_update_shas=trailing_update_shas,
     )
     return {
         **base_out,
@@ -983,9 +949,7 @@ def evaluate_batch(
     repo: str,
     *,
     fetch_files_fn: Callable[[str, int], list[str]] = fetch_pr_files_rest,
-    fetch_evidence_fn: Callable[
-        [str, int], tuple[dict[str, Any] | None, list[str], list[dict[str, Any]], str]
-    ] = fetch_pr_evidence_graphql,
+    fetch_evidence_fn: Callable[[str, int], tuple[Any, ...]] = fetch_pr_evidence_graphql,
 ) -> dict[str, Any]:
     """批处理全部 eligible PR 行；任一已挂 autoMergeRequest 的 PR 遇 api_error 时触发保序退出。"""
     results: list[dict[str, Any]] = []
@@ -1023,10 +987,29 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("GITHUB_REPOSITORY", ""),
         help="Target owner/repo (default: GITHUB_REPOSITORY)",
     )
+    parser.add_argument(
+        "--revoke-verified-if-code-push",
+        type=int,
+        default=None,
+        metavar="PR_NUMBER",
+        help="On synchronize: remove review/verified label if head commit is not a GitHub update-branch merge",
+    )
     args = parser.parse_args(argv)
     if not args.repo or "/" not in args.repo:
         print("pr_review_gate.py: valid --repo or GITHUB_REPOSITORY is required.", file=sys.stderr)
         return 2
+
+    if args.revoke_verified_if_code_push is not None:
+        try:
+            outcome = revoke_verified_if_code_push(args.repo, args.revoke_verified_if_code_push)
+            print(f"review/verified check on PR #{args.revoke_verified_if_code_push}: {outcome}")
+            return 0
+        except ApiError as exc:
+            print(
+                f"pr_review_gate.py: revoke-verified fail-closed error on PR #{args.revoke_verified_if_code_push}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     try:
         raw_input = sys.stdin.read()

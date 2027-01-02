@@ -568,6 +568,26 @@ class TestBatchAlertsAndRendering:
         assert rep["unit_prs"][0]["review_state"] == "CHANGES_REQUESTED"
         assert rep["unit_prs"][0]["alerts"] == ["MERGED_WITH_REJECTION"]
 
+        # 5. OPEN PR 经 GitHub update-branch 后绑定尾随 web-flow SHA → 与 pr_review_gate 一致判 PASSED
+        pr_open_wf = _make_pr(
+            4711,
+            title="fix(#5000 U5): open PR with trailing update-branch SHA",
+            state="OPEN",
+            is_draft=False,
+            body="Refs #5000\n合入前复核：必须",
+            commits=web_flow_commits,
+            comments=[
+                _comment(
+                    "结论：通过\n<!-- stp-review-pass: sha=be85b7d1dc -->",
+                    created_at="2026-12-28T07:50:00Z",
+                    db_id=1,
+                )
+            ],
+        )
+        res_open = batch_status.evaluate_pr_review_status(pr_open_wf)
+        assert res_open["review_state"] == "PASSED"
+        assert res_open["reason"] == "review-pass-sha"
+
     def test_self_test_cli_succeeds_offline(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "dev" / "batch_status.py"), "--self-test"],
