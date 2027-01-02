@@ -1942,6 +1942,69 @@ async def ingest_job_completion(
     )
 
 
+_LAST_RESUME_METRICS_KEY = "_last_resume"
+
+
+def _parse_last_resume_ledger(metrics: Any) -> Optional[dict[str, Any]]:
+    """解析 ``V2JobStreamState.metrics_json`` 中的 ``_last_resume`` 幂等账本。"""
+    if not isinstance(metrics, dict):
+        return None
+    raw = metrics.get(_LAST_RESUME_METRICS_KEY)
+    if not isinstance(raw, dict):
+        return None
+    request_id = raw.get("request_id")
+    from_epoch = raw.get("from_epoch")
+    granted_epoch = raw.get("granted_epoch")
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    if (
+        isinstance(from_epoch, bool)
+        or isinstance(granted_epoch, bool)
+        or not isinstance(from_epoch, int)
+        or not isinstance(granted_epoch, int)
+    ):
+        return None
+    return {
+        "request_id": request_id,
+        "from_epoch": int(from_epoch),
+        "granted_epoch": int(granted_epoch),
+    }
+
+
+def _last_resume_matches(
+    ledger: Optional[dict[str, Any]],
+    *,
+    request_id: str,
+    current_epoch: int,
+    state_epoch: int,
+) -> bool:
+    """``_last_resume`` 精确匹配 ``(request_id, from_epoch=current_epoch, granted_epoch=state_epoch)``。"""
+    if ledger is None:
+        return False
+    return (
+        ledger.get("request_id") == request_id
+        and int(ledger.get("from_epoch", 0)) == int(current_epoch)
+        and int(ledger.get("granted_epoch", 0)) == int(state_epoch)
+    )
+
+
+def _with_last_resume_ledger(
+    metrics: Any,
+    *,
+    request_id: str,
+    from_epoch: int,
+    granted_epoch: int,
+) -> dict[str, Any]:
+    """构造携带最新 ``_last_resume`` 的新 dict 副本（保证 SQLAlchemy JSONB 脏检测落库）。"""
+    metrics_copy = dict(metrics) if isinstance(metrics, dict) else {}
+    metrics_copy[_LAST_RESUME_METRICS_KEY] = {
+        "request_id": request_id,
+        "from_epoch": int(from_epoch),
+        "granted_epoch": int(granted_epoch),
+    }
+    return metrics_copy
+
+
 async def _publish_job_resume_response(
     bus: Optional[NatsBus],
     *,
@@ -1993,9 +2056,15 @@ async def ingest_job_resume_request(
     单一短异步事务内按 ``V2JobStreamState → JobInstance → DeviceLease``（与
     ``ingest_job_completion`` 一致的全局锁序）校验并原子完成：
 
-    - ``UNKNOWN → RUNNING``：递增 ``execution_epoch``、清 ``ended_at``、续租并写入
-      ``v2_resume_granted:<request_id>:e<old>-><new>`` 恢复标记；
-    - 同 ``request_id`` 的 JetStream 重投命中恢复标记：幂等续租，不二次升代次；
+    - ``UNKNOWN → RUNNING``：递增 ``execution_epoch``、清 ``ended_at``、续租，写入
+      ``v2_resume_granted:<request_id>:e<old>-><new>`` 恢复标记，并持久化
+      ``metrics_json._last_resume`` 幂等账本（``{"request_id","from_epoch","granted_epoch"}``，
+      终态结算时由 ``ingest_job_completion`` 覆盖）；
+    - 同 ``request_id`` 丢回包幂等重放（恢复标记或持久账本任一匹配）：幂等续租，
+      不二次升代次；
+    - 极端双重超时同一 ``request_id`` 重试（``UNKNOWN`` + 持久账本匹配）：严格单调
+      递增代次恢复（A2，ADR-0074 D5.2）；不同 ``request_id`` 携带不匹配代次仍严格
+      拒绝 ``stale_execution_epoch``（防脑裂围栏零放宽）；
     - ``RUNNING`` / ``PENDING`` 健康探活：仅续租，不改状态与代次；
     - 其余按确定性 ``reject_reason`` 拒绝且 DB 零变更。
 
@@ -2100,13 +2169,32 @@ async def ingest_job_resume_request(
                     resume_marker = (
                         f"v2_resume_granted:{request_id}:e{current_epoch}->{state_epoch}"
                     )
+                    last_resume_ledger = _parse_last_resume_ledger(state.metrics_json)
+                    status_reason_matches = (
+                        str(job.status_reason or "") == resume_marker
+                    )
+                    ledger_matches = _last_resume_matches(
+                        last_resume_ledger,
+                        request_id=request_id,
+                        current_epoch=current_epoch,
+                        state_epoch=state_epoch,
+                    )
                     lease_expiry = ts + timedelta(seconds=DEFAULT_LEASE_TTL_SECONDS)
                     if (
                         job.status == JobStatus.RUNNING.value
-                        and state_epoch == current_epoch + 1
-                        and str(job.status_reason or "") == resume_marker
+                        and state_epoch > current_epoch
+                        and (status_reason_matches or ledger_matches)
                     ):
-                        # A) 同 request_id 重投幂等：上次提交成功但响应未送达，绝不二次升代次
+                        # A) 同 request_id 丢回包幂等重放：绝不二次升代次。
+                        #    若仅 marker 命中（升级前已恢复的在途作业尚无账本），顺手回填
+                        #    账本以覆盖二次超时后 marker 被 reconciler 覆写的场景。
+                        if not ledger_matches:
+                            state.metrics_json = _with_last_resume_ledger(
+                                state.metrics_json,
+                                request_id=request_id,
+                                from_epoch=current_epoch,
+                                granted_epoch=state_epoch,
+                            )
                         active_lease.renewed_at = ts
                         current_expiry = _as_utc(active_lease.expires_at) or ts
                         active_lease.expires_at = max(current_expiry, lease_expiry)
@@ -2114,8 +2202,39 @@ async def ingest_job_resume_request(
                         granted = True
                         granted_epoch = state_epoch
                         idempotent_replay = True
+                    elif (
+                        job.status == JobStatus.UNKNOWN.value
+                        and state_epoch > current_epoch
+                        and ledger_matches
+                    ):
+                        # A2) 极端双重超时：首次授权回包丢失超过 300s，reconciler 将
+                        #     RUNNING(e2) 再次翻回 UNKNOWN(e2) 并覆写 status_reason；
+                        #     同一合法 worker 复用同一 (request_id, current_epoch) 重试，
+                        #     凭持久账本严格单调递增代次恢复（ADR-0074 D5.2）。
+                        new_epoch = state_epoch + 1
+                        state.execution_epoch = new_epoch
+                        state.collector_health_seq = 0
+                        state.updated_at = ts
+                        state.metrics_json = _with_last_resume_ledger(
+                            state.metrics_json,
+                            request_id=request_id,
+                            from_epoch=current_epoch,
+                            granted_epoch=new_epoch,
+                        )
+                        JobStateMachine.transition(
+                            job,
+                            JobStatus.RUNNING,
+                            f"v2_resume_granted:{request_id}:e{current_epoch}->{new_epoch}",
+                        )
+                        job.ended_at = None
+                        active_lease.renewed_at = ts
+                        active_lease.expires_at = lease_expiry
+                        await session.commit()
+                        granted = True
+                        granted_epoch = new_epoch
                     elif current_epoch != state_epoch:
-                        # B) 代次不匹配防脑裂（#4253）
+                        # B) 代次不匹配防脑裂（#4253）：不同 request_id 携带不匹配代次
+                        #    （无论 RUNNING 还是 UNKNOWN）一律严格拒绝，零放宽。
                         reject_reason = "stale_execution_epoch"
                         await session.rollback()
                     elif job.status == JobStatus.UNKNOWN.value:
@@ -2126,6 +2245,12 @@ async def ingest_job_resume_request(
                         # 避免 ingest_collector_health 按旧代次 seq 误拒新代次事件。
                         state.collector_health_seq = 0
                         state.updated_at = ts
+                        state.metrics_json = _with_last_resume_ledger(
+                            state.metrics_json,
+                            request_id=request_id,
+                            from_epoch=current_epoch,
+                            granted_epoch=new_epoch,
+                        )
                         JobStateMachine.transition(
                             job,
                             JobStatus.RUNNING,

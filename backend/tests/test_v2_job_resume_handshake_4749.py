@@ -6,7 +6,9 @@
   stream_state_missing、job_not_found）与 DB 零变更；
 - 健康 ``RUNNING`` / ``PENDING`` 重连探活仅续租；
 - 毒丸载荷 与 ``dispatch_funnel_envelope_bytes`` 路由；
-- 存量 durable consumer ``filter_subjects`` 原地热升级（含 ``_consume_loop`` 接线）。
+- 存量 durable consumer ``filter_subjects`` 原地热升级（含 ``_consume_loop`` 接线）；
+- 契约 v1.1：丢回包同 ``request_id`` 重放（``_last_resume`` 账本）、极端双重超时 A2
+  单调升代次、不同 ``request_id`` 旧代次零放宽拒绝、终态结算清理 ``_last_resume``。
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from backend.services.log_funnel_v2 import (
     _ensure_durable_consumer_filter_subjects,
     dispatch_funnel_envelope_bytes,
     host_command_subject,
+    ingest_job_completion,
     ingest_job_resume_request,
 )
 from backend.services.v2_lease_renewer import DEFAULT_LEASE_TTL_SECONDS
@@ -276,6 +279,9 @@ async def _snapshot(
             "state_terminal_status": (
                 state.terminal_status if state is not None else None
             ),
+            "state_metrics_json": (
+                state.metrics_json if state is not None else None
+            ),
             "leases": [
                 (
                     int(lease.id),
@@ -301,6 +307,7 @@ async def _send_resume(
     device_serial: str = "",
     epoch: int = 1,
     token: int = 5,
+    attempt: int = 1,
     now: Optional[datetime] = None,
 ) -> JobResumeResult:
     ts = now or datetime.now(timezone.utc)
@@ -312,7 +319,7 @@ async def _send_resume(
             device_serial=device_serial,
             current_execution_epoch=epoch,
             lease_fencing_token=token,
-            resume_attempt=1,
+            resume_attempt=attempt,
             requested_at_unix_ms=int(ts.timestamp() * 1000),
         ),
         session_factory=factory,
@@ -354,6 +361,48 @@ async def _load_lease(
         lease = await session.get(DeviceLease, lease_id)
         assert lease is not None
         return lease
+
+
+async def _force_job_state(
+    factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    *,
+    status: str,
+    status_reason: str,
+    ended_at: Optional[datetime] = None,
+) -> None:
+    """模拟 reconciler 将作业翻转为 UNKNOWN 并覆写 ``status_reason``。"""
+    async with factory() as session:
+        job = await session.get(JobInstance, job_id)
+        assert job is not None
+        job.status = status
+        job.status_reason = status_reason
+        job.ended_at = ended_at
+        await session.commit()
+
+
+async def _set_lease_expiry(
+    factory: async_sessionmaker[AsyncSession],
+    lease_id: int,
+    expires_at: datetime,
+) -> None:
+    async with factory() as session:
+        lease = await session.get(DeviceLease, lease_id)
+        assert lease is not None
+        lease.expires_at = expires_at
+        await session.commit()
+
+
+async def _load_state(
+    factory: async_sessionmaker[AsyncSession], job_id: int,
+) -> V2JobStreamState:
+    async with factory() as session:
+        state = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+            )
+        ).scalar_one()
+        return state
 
 
 # ── 1. 崩溃/发布失败后同 request_id 重投幂等 ──────────────────────────────────
@@ -1260,3 +1309,374 @@ async def test_consume_loop_hot_upgrades_filter_subjects_before_pull_subscribe()
     assert updated.replay_policy == ReplayPolicy.ORIGINAL
     assert fake_js.pull_config is not None
     assert fake_js.pull_config.filter_subjects == list(FUNNEL_FILTER_SUBJECTS)
+
+
+# ── 7. #4749 契约 v1.1：丢回包重放、A2 双重超时、防脑裂零放宽与账本清理 ────────
+
+
+@pytest.mark.asyncio
+async def test_resume_lost_response_same_request_id_retry_replays_via_ledger(
+    async_db_factory,
+):
+    bus = _FakeNatsBus()
+    host = f"h-lost-{uuid.uuid4().hex[:6]}"
+    serial = f"SER-LS-{uuid.uuid4().hex[:6]}"
+    seed = await _seed_graph(async_db_factory, host_id=host, serial=serial)
+    job_id = seed["job_id"]
+    lease_id = seed["lease_id"]
+    t0 = datetime.now(timezone.utc)
+
+    first = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-stable", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=1, now=t0,
+    )
+    assert first.granted is True
+    assert first.granted_execution_epoch == 2
+    assert first.idempotent_replay is False
+    assert len(bus.published) == 1
+    first_msg_id = bus.published[0][2]
+    assert first_msg_id is not None
+
+    state = await _load_state(async_db_factory, job_id)
+    assert state.metrics_json is not None
+    assert state.metrics_json["_last_resume"] == {
+        "request_id": "req-stable",
+        "from_epoch": 1,
+        "granted_epoch": 2,
+    }
+
+    # 模拟首次响应丢失且 status_reason marker 被覆写 → 只靠持久账本命中分支 A
+    await _force_job_state(
+        async_db_factory, job_id,
+        status=JobStatus.RUNNING.value,
+        status_reason="status_reason_overwritten",
+        ended_at=None,
+    )
+
+    t1 = t0 + timedelta(seconds=15)
+    retry = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-stable", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=2, now=t1,
+    )
+    assert retry.granted is True
+    assert retry.granted_execution_epoch == 2
+    assert retry.idempotent_replay is True
+    assert retry.reject_reason == ""
+
+    async with async_db_factory() as session:
+        state_after = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+            )
+        ).scalar_one()
+        job_after = await session.get(JobInstance, job_id)
+        assert job_after is not None
+        assert state_after.execution_epoch == 2  # 绝不升到 e3
+        assert job_after.status == JobStatus.RUNNING.value
+        assert state_after.metrics_json["_last_resume"] == {
+            "request_id": "req-stable",
+            "from_epoch": 1,
+            "granted_epoch": 2,
+        }
+    lease_after = await _load_lease(async_db_factory, lease_id)
+    assert lease_after.renewed_at == t1
+    assert lease_after.expires_at == t1 + timedelta(seconds=DEFAULT_LEASE_TTL_SECONDS)
+
+    published = _decode_published(bus)
+    assert len(published) == 2
+    assert bus.published[1][2] is not None
+    assert bus.published[1][2] != first_msg_id  # 每次发布使用新 msg_id
+    subject, env = published[1]
+    assert subject == host_command_subject(host, "resume_response")
+    resp = env.job_resume_response
+    assert resp.request_id == "req-stable"
+    assert resp.granted is True
+    assert resp.granted_execution_epoch == 2
+    assert resp.lease_fencing_token == 5
+    assert resp.reject_reason == ""
+    assert resp.responded_at_unix_ms == int(t1.timestamp() * 1000)
+
+
+@pytest.mark.asyncio
+async def test_resume_double_timeout_same_request_id_restores_next_epoch_a2(
+    async_db_factory,
+):
+    bus = _FakeNatsBus()
+    host = f"h-a2-{uuid.uuid4().hex[:6]}"
+    serial = f"SER-A2-{uuid.uuid4().hex[:6]}"
+    t0 = datetime.now(timezone.utc)
+    seed = await _seed_graph(
+        async_db_factory,
+        host_id=host,
+        serial=serial,
+        job_ended_at=t0 - timedelta(seconds=100),
+    )
+    job_id = seed["job_id"]
+    lease_id = seed["lease_id"]
+
+    # 首次授权：提交 RUNNING(e2) 成功但响应发布失败（回包丢失）
+    bus.fail_next_publish = True
+    with pytest.raises(RuntimeError, match="simulated transient NATS publish failure"):
+        await _send_resume(
+            async_db_factory, bus,
+            request_id="req-1", job_id=job_id, host_id=host,
+            device_serial=serial, epoch=1, token=5, attempt=1, now=t0,
+        )
+    assert bus.published == []
+    state_e2 = await _load_state(async_db_factory, job_id)
+    assert state_e2.execution_epoch == 2
+    assert state_e2.metrics_json["_last_resume"] == {
+        "request_id": "req-1",
+        "from_epoch": 1,
+        "granted_epoch": 2,
+    }
+
+    # 模拟超过 300s 后 reconciler 将 RUNNING(e2) 再次翻回 UNKNOWN(e2) 并覆写 marker
+    t1 = t0 + timedelta(seconds=360)
+    await _set_lease_expiry(async_db_factory, lease_id, t1 - timedelta(seconds=5))
+    await _force_job_state(
+        async_db_factory, job_id,
+        status=JobStatus.UNKNOWN.value,
+        status_reason="lease_expired",
+        ended_at=t1 - timedelta(seconds=10),
+    )
+
+    # 同一合法 worker 复用同一 (request_id, current_epoch=1) 重试 → A2 单调升 e3
+    restored = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-1", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=2, now=t1,
+    )
+    assert restored.granted is True
+    assert restored.granted_execution_epoch == 3
+    assert restored.idempotent_replay is False
+    assert restored.reject_reason == ""
+
+    async with async_db_factory() as session:
+        state_e3 = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+            )
+        ).scalar_one()
+        job_e3 = await session.get(JobInstance, job_id)
+        assert job_e3 is not None
+        assert job_e3.status == JobStatus.RUNNING.value
+        assert job_e3.ended_at is None
+        assert job_e3.status_reason == "v2_resume_granted:req-1:e1->3"
+        assert state_e3.execution_epoch == 3
+        assert state_e3.collector_health_seq == 0
+        assert state_e3.updated_at == t1
+        assert state_e3.metrics_json["_last_resume"] == {
+            "request_id": "req-1",
+            "from_epoch": 1,
+            "granted_epoch": 3,
+        }
+    lease_e3 = await _load_lease(async_db_factory, lease_id)
+    assert lease_e3.renewed_at == t1
+    assert lease_e3.expires_at == t1 + timedelta(seconds=DEFAULT_LEASE_TTL_SECONDS)
+    assert len(bus.published) == 1
+    env_a2 = _decode_published(bus)[0][1]
+    assert env_a2.job_resume_response.granted is True
+    assert env_a2.job_resume_response.granted_execution_epoch == 3
+
+    # e3 回包再次丢失（覆写 marker，仅靠账本命中分支 A）：继续用 req-1(current_epoch=1)
+    # 重投仍幂等返回 granted=True, granted_execution_epoch=3（绝不升 e4）
+    await _force_job_state(
+        async_db_factory, job_id,
+        status=JobStatus.RUNNING.value,
+        status_reason="lease_expired",
+        ended_at=None,
+    )
+    t2 = t1 + timedelta(seconds=20)
+    replay = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-1", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=3, now=t2,
+    )
+    assert replay.granted is True
+    assert replay.granted_execution_epoch == 3
+    assert replay.idempotent_replay is True
+    state_after = await _load_state(async_db_factory, job_id)
+    assert state_after.execution_epoch == 3
+    assert state_after.metrics_json["_last_resume"] == {
+        "request_id": "req-1",
+        "from_epoch": 1,
+        "granted_epoch": 3,
+    }
+    lease_after = await _load_lease(async_db_factory, lease_id)
+    assert lease_after.renewed_at == t2
+    assert lease_after.expires_at == t2 + timedelta(seconds=DEFAULT_LEASE_TTL_SECONDS)
+    published = _decode_published(bus)
+    assert len(published) == 2
+    assert published[1][1].job_resume_response.granted is True
+    assert published[1][1].job_resume_response.granted_execution_epoch == 3
+
+
+@pytest.mark.asyncio
+async def test_resume_different_request_id_old_epoch_strictly_rejected_after_recovery_and_unknown(
+    async_db_factory,
+):
+    bus = _FakeNatsBus()
+    host = f"h-rogue-{uuid.uuid4().hex[:6]}"
+    serial = f"SER-RG-{uuid.uuid4().hex[:6]}"
+    seed = await _seed_graph(async_db_factory, host_id=host, serial=serial)
+    job_id = seed["job_id"]
+    lease_id = seed["lease_id"]
+    t0 = datetime.now(timezone.utc)
+
+    ok = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-1", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=1, now=t0,
+    )
+    assert ok.granted is True
+    assert ok.granted_execution_epoch == 2
+    published_before = len(bus.published)
+
+    # (1) RUNNING(e2) 下不同 request_id 携带旧代次 e1（相同 fencing token）→ 严格拒绝
+    before_running = await _snapshot(async_db_factory, job_id)
+    rogue_running = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-rogue", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=1,
+        now=t0 + timedelta(seconds=5),
+    )
+    assert rogue_running.granted is False
+    assert rogue_running.reject_reason == "stale_execution_epoch"
+    assert rogue_running.granted_execution_epoch == 0
+    assert await _snapshot(async_db_factory, job_id) == before_running
+
+    # (2) reconciler 再翻回 UNKNOWN(e2) 后，不同 request_id 仍不得命中 A2 → 严格拒绝
+    t1 = t0 + timedelta(seconds=360)
+    await _set_lease_expiry(async_db_factory, lease_id, t1 - timedelta(seconds=5))
+    await _force_job_state(
+        async_db_factory, job_id,
+        status=JobStatus.UNKNOWN.value,
+        status_reason="lease_expired",
+        ended_at=t1 - timedelta(seconds=10),
+    )
+    before_unknown = await _snapshot(async_db_factory, job_id)
+    rogue_unknown = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-rogue", job_id=job_id, host_id=host,
+        device_serial=serial, epoch=1, token=5, attempt=2, now=t1,
+    )
+    assert rogue_unknown.granted is False
+    assert rogue_unknown.reject_reason == "stale_execution_epoch"
+    assert rogue_unknown.granted_execution_epoch == 0
+    assert await _snapshot(async_db_factory, job_id) == before_unknown
+
+    responses = [
+        env.job_resume_response
+        for _s, env in _decode_published(bus)[published_before:]
+    ]
+    assert [(r.request_id, r.granted, r.reject_reason) for r in responses] == [
+        ("req-rogue", False, "stale_execution_epoch"),
+        ("req-rogue", False, "stale_execution_epoch"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_terminal_completion_clears_last_resume_ledger(async_db_factory):
+    bus = _FakeNatsBus()
+
+    # (1) e2 恢复后以空 metrics_json 结算 → metrics_json 无 _last_resume
+    host_e2 = f"h-fin-e2-{uuid.uuid4().hex[:6]}"
+    serial_e2 = f"SER-F2-{uuid.uuid4().hex[:6]}"
+    seed_e2 = await _seed_graph(async_db_factory, host_id=host_e2, serial=serial_e2)
+    t0 = datetime.now(timezone.utc)
+    resume_e2 = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-fin-e2", job_id=seed_e2["job_id"], host_id=host_e2,
+        device_serial=serial_e2, epoch=1, token=5, attempt=1, now=t0,
+    )
+    assert resume_e2.granted is True
+    assert resume_e2.granted_execution_epoch == 2
+    state_before_done = await _load_state(async_db_factory, seed_e2["job_id"])
+    assert "_last_resume" in (state_before_done.metrics_json or {})
+
+    done_e2 = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-fin-e2",
+            plan_run_id=seed_e2["plan_run_id"],
+            root_plan_run_id=seed_e2["plan_run_id"],
+            job_id=seed_e2["job_id"],
+            host_id=host_e2,
+            device_serial=serial_e2,
+            execution_epoch=2,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="c" * 64,
+            log_stream_final_seq=1,
+            log_occurrence_count=0,
+            log_stream_complete=True,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        now=t0 + timedelta(seconds=1),
+    )
+    assert done_e2.ack_status == agent_v2_pb2.TERMINAL_ACK_ACCEPTED
+    state_done = await _load_state(async_db_factory, seed_e2["job_id"])
+    assert state_done.terminal_status == JobStatus.COMPLETED.value
+    assert state_done.metrics_json is None
+    assert "_last_resume" not in (state_done.metrics_json or {})
+
+    # (2) A2 恢复至 e3 后以非空 metrics_json 结算 → 仅保留报表指标、无 _last_resume
+    host_e3 = f"h-fin-e3-{uuid.uuid4().hex[:6]}"
+    serial_e3 = f"SER-F3-{uuid.uuid4().hex[:6]}"
+    seed_e3 = await _seed_graph(async_db_factory, host_id=host_e3, serial=serial_e3)
+    resume_e3_first = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-fin-e3", job_id=seed_e3["job_id"], host_id=host_e3,
+        device_serial=serial_e3, epoch=1, token=5, attempt=1, now=t0,
+    )
+    assert resume_e3_first.granted is True
+    assert resume_e3_first.granted_execution_epoch == 2
+    t1 = t0 + timedelta(seconds=360)
+    await _set_lease_expiry(
+        async_db_factory, seed_e3["lease_id"], t1 - timedelta(seconds=5),
+    )
+    await _force_job_state(
+        async_db_factory, seed_e3["job_id"],
+        status=JobStatus.UNKNOWN.value,
+        status_reason="lease_expired",
+        ended_at=t1 - timedelta(seconds=10),
+    )
+    resume_e3 = await _send_resume(
+        async_db_factory, bus,
+        request_id="req-fin-e3", job_id=seed_e3["job_id"], host_id=host_e3,
+        device_serial=serial_e3, epoch=1, token=5, attempt=2, now=t1,
+    )
+    assert resume_e3.granted is True
+    assert resume_e3.granted_execution_epoch == 3
+    state_e3 = await _load_state(async_db_factory, seed_e3["job_id"])
+    assert state_e3.metrics_json["_last_resume"]["granted_epoch"] == 3
+
+    done_e3 = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-fin-e3",
+            plan_run_id=seed_e3["plan_run_id"],
+            root_plan_run_id=seed_e3["plan_run_id"],
+            job_id=seed_e3["job_id"],
+            host_id=host_e3,
+            device_serial=serial_e3,
+            execution_epoch=3,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="d" * 64,
+            metrics_json='{"duration_ms": 1234, "note": "ok"}',
+            log_stream_final_seq=2,
+            log_occurrence_count=1,
+            log_stream_complete=True,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        now=t1 + timedelta(seconds=1),
+    )
+    assert done_e3.ack_status == agent_v2_pb2.TERMINAL_ACK_ACCEPTED
+    state_e3_done = await _load_state(async_db_factory, seed_e3["job_id"])
+    assert state_e3_done.terminal_status == JobStatus.COMPLETED.value
+    assert state_e3_done.metrics_json == {"duration_ms": 1234, "note": "ok"}
+    assert "_last_resume" not in state_e3_done.metrics_json
