@@ -139,11 +139,6 @@ def fetch_pending_jobs(api_url: str, host_id: str, agent_instance_id: str = "",
     return payload
 
 
-def fetch_pending_runs(api_url: str, host_id: str) -> List[Dict[str, Any]]:
-    """Backward-compatible alias for callers not yet migrated to job naming."""
-    return fetch_pending_jobs(api_url, host_id)
-
-
 def sync_recovery(
     api_url: str,
     host_id: str,
@@ -274,11 +269,6 @@ def update_job(api_url: str, job_id: int, payload: Dict[str, Any]) -> None:
         payload,
         context=f"job_heartbeat:{job_id}",
     )
-
-
-def update_run(api_url: str, run_id: int, payload: Dict[str, Any]) -> None:
-    """Backward-compatible alias for job heartbeat updates."""
-    update_job(api_url, run_id, payload)
 
 
 def _build_complete_payload(payload: Dict[str, Any], fencing_token: str) -> Dict[str, Any]:
