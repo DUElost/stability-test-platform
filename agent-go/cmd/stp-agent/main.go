@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -805,16 +806,19 @@ const (
 // JobCompletionAck reported unknown_job_requires_resume_handshake or
 // lease_expired. It runs at most one bounded JobResumeRequest/Response
 // handshake per (job_id, completion_id), promotes the outbox entry to the
-// granted epoch (or clears it on a fencing-matched rejection), and never
-// deletes a report on transient publish/timeout failures.
+// granted epoch, deletes it only on a definitive Class 1 rejection, and never
+// deletes a report on transient failures, ambiguous stale-epoch rejections, or
+// timeouts.
 type outboxResumeCoordinator struct {
-	ctx    context.Context
-	pub    outbox.EnvelopePublisher
-	store  *outbox.Store
-	disp   *outbox.Dispatcher
-	hostID string
-	wg     *sync.WaitGroup
-	logf   func(string, ...any)
+	ctx       context.Context
+	pub       outbox.EnvelopePublisher
+	store     *outbox.Store
+	disp      *outbox.Dispatcher
+	hostID    string
+	wg        *sync.WaitGroup
+	logf      func(string, ...any)
+	bootNonce string
+	pubSeq    atomic.Uint64
 
 	maxAttempts    int
 	attemptTimeout time.Duration
@@ -845,6 +849,7 @@ func newOutboxResumeCoordinator(
 		hostID:         hostID,
 		wg:             wg,
 		logf:           logf,
+		bootNonce:      generateOutboxResumeBootNonce(),
 		maxAttempts:    defaultOutboxResumeMaxAttempts,
 		attemptTimeout: defaultOutboxResumeAttemptTimeout,
 		initialBackoff: defaultOutboxResumeInitialBackoff,
@@ -934,6 +939,9 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 		c.logf("outbox resume skipped cid=%s job=%d: nil outbox store", rep.GetCompletionId(), rep.GetJobId())
 		return
 	}
+	// Stable business idempotency key across attempts, trigger waves and process
+	// restarts (Unit 2 branch A/A2 replay); Nats-Msg-Id stays unique per publish.
+	requestID := outboxResumeRequestID(rep)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if c.ctx == nil || c.ctx.Err() != nil {
@@ -948,7 +956,6 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 			cur.GetLeaseFencingToken() != rep.GetLeaseFencingToken() {
 			return
 		}
-		requestID := generateOutboxResumeRequestID(rep, attempt)
 		ch := make(chan *agentv2.JobResumeResponse, 1)
 		c.registerPending(requestID, ch)
 		resp, err := c.publishAndAwait(rep, requestID, attempt, attemptTimeout, ch)
@@ -1004,20 +1011,39 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 			}
 			return
 		}
-		// Fencing-matched explicit rejection: the job is terminal or lost its
-		// lease. Safely settle the dead outbox entry to prevent an endless
-		// resend loop; transient failures never reach this branch.
+		// Rejection binding (R1/R2): only reject the still-persisted epoch that
+		// sent the request. Re-check the outbox entry before any deletion.
+		cur, ok = c.store.Get(rep.GetCompletionId())
+		if !ok {
+			return
+		}
+		if cur.GetJobId() != rep.GetJobId() ||
+			cur.GetExecutionEpoch() != rep.GetExecutionEpoch() ||
+			cur.GetLeaseFencingToken() != rep.GetLeaseFencingToken() {
+			return
+		}
+		reason := strings.TrimSpace(resp.GetRejectReason())
+		if !isDefinitiveOutboxRejectReason(reason) {
+			// Class 2 (stale_execution_epoch) / unknown reason: never delete a
+			// durable report from the resume coordinator (one-way disk gate).
+			// Keep it and let the normal completion-report/ACK chain converge.
+			c.logf("WARN outbox resume non-definitive rejection cid=%s job=%d epoch=%d reason=%q; retaining durable outbox entry",
+				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), reason)
+			return
+		}
+		// Class 1 definitive rejection: the job is terminal or lost its lease.
+		// Safely settle the dead outbox entry to prevent an endless resend loop.
 		settled, ackErr := c.store.ApplyAck(&agentv2.JobCompletionAck{
 			CompletionId:      rep.GetCompletionId(),
 			JobId:             rep.GetJobId(),
 			ExecutionEpoch:    rep.GetExecutionEpoch(),
 			LeaseFencingToken: rep.GetLeaseFencingToken(),
 			AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
-			Detail:            "resume_rejected:" + strings.TrimSpace(resp.GetRejectReason()),
+			Detail:            "resume_rejected:" + reason,
 			AckedAtUnixMs:     time.Now().UnixMilli(),
 		})
 		c.logf("outbox resume rejected cid=%s job=%d reason=%q settled=%t err=%v",
-			rep.GetCompletionId(), rep.GetJobId(), resp.GetRejectReason(), settled, ackErr)
+			rep.GetCompletionId(), rep.GetJobId(), reason, settled, ackErr)
 		return
 	}
 	c.logf("outbox resume exhausted cid=%s job=%d attempts=%d; keeping durable outbox entry",
@@ -1063,10 +1089,17 @@ func (c *outboxResumeCoordinator) publishAndAwait(
 	}
 	attemptCtx, cancel := context.WithTimeout(baseCtx, attemptTimeout)
 	defer cancel()
+	// requestID is stable per outbox entry; Nats-Msg-Id must be unique per
+	// publish so JetStream's 2-minute dedupe window never swallows retries.
+	bootNonce := c.bootNonce
+	if bootNonce == "" {
+		bootNonce = "outbox"
+	}
+	msgID := fmt.Sprintf("resume:%s:a%d:%s:%d", requestID, attempt, bootNonce, c.pubSeq.Add(1))
 	if _, err := c.pub.PublishEventEnvelope(
 		attemptCtx,
 		natsclient.JobEventSubject(rep.GetJobId(), "resume_request"),
-		"resume:"+requestID,
+		msgID,
 		env,
 	); err != nil {
 		return nil, fmt.Errorf("publish JobResumeRequest: %w", err)
@@ -1113,12 +1146,44 @@ func (c *outboxResumeCoordinator) waitBackoff(d time.Duration) bool {
 	}
 }
 
-func generateOutboxResumeRequestID(rep *agentv2.JobCompletionReport, attempt int) string {
-	var nonce [8]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return fmt.Sprintf("outres-%d-e%d-a%d-%x", rep.GetJobId(), rep.GetExecutionEpoch(), attempt, uint64(time.Now().UnixNano()))
+// outboxResumeRequestID returns the deterministic stable request_id for a
+// persisted outbox entry. It is identical across retries, trigger waves, and
+// process restarts so Unit 2 branch A/A2 idempotent replay recognizes it.
+func outboxResumeRequestID(rep *agentv2.JobCompletionReport) string {
+	return fmt.Sprintf("outbox-resume-%s-e%d-l%d",
+		rep.GetCompletionId(), rep.GetExecutionEpoch(), rep.GetLeaseFencingToken())
+}
+
+// isDefinitiveOutboxRejectReason classifies Class 1 reject_reasons that are
+// definitively unrecoverable (terminal job / lost lease / identity mismatch).
+// Class 2 stale_execution_epoch and unknown reasons return false so the outbox
+// coordinator never deletes a durable report on an ambiguous rejection.
+func isDefinitiveOutboxRejectReason(reason string) bool {
+	r := strings.TrimSpace(reason)
+	if strings.HasPrefix(r, "job_already_terminal:") {
+		return true
 	}
-	return fmt.Sprintf("outres-%d-e%d-a%d-%x", rep.GetJobId(), rep.GetExecutionEpoch(), attempt, nonce[:])
+	switch r {
+	case "job_not_found",
+		"stream_state_missing",
+		"lease_missing",
+		"lease_owned_by_other",
+		"lease_fencing_token_mismatch",
+		"stream_lease_token_mismatch",
+		"host_mismatch",
+		"device_serial_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
+func generateOutboxResumeBootNonce() string {
+	var nonce [4]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Sprintf("%x", uint32(time.Now().UnixNano()))
+	}
+	return fmt.Sprintf("%x", nonce[:])
 }
 
 // signalReconnect performs a non-blocking send so the NATS OnReconnect

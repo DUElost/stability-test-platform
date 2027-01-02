@@ -699,3 +699,340 @@ func waitGroupWait(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc
 		t.Fatalf("timed out waiting for %s (possible goroutine leak)", desc)
 	}
 }
+
+type resumeTestEventSink struct{}
+
+func (resumeTestEventSink) PutJobProgress(context.Context, *agentv2.StageProgressEvent) (uint64, error) {
+	return 0, nil
+}
+
+func (resumeTestEventSink) PublishEventEnvelope(context.Context, string, string, *agentv2.Envelope) (*jetstream.PubAck, error) {
+	return &jetstream.PubAck{}, nil
+}
+
+// outboxIdempotentPeerPublisher models Unit 2 ingest_job_resume_request branch
+// A/B: the first request commits UNKNOWN(e1)->RUNNING(e2) but its grant
+// response is lost; only a retry with the SAME request_id replays granted e2,
+// while a different request_id is rejected as stale_execution_epoch.
+type outboxIdempotentPeerPublisher struct {
+	mu       sync.Mutex
+	coord    *outboxResumeCoordinator
+	requests []*agentv2.JobResumeRequest
+	msgIDs   []string
+}
+
+func (p *outboxIdempotentPeerPublisher) PublishEventEnvelope(_ context.Context, _ string, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	req := env.GetJobResumeRequest()
+	if req == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	p.mu.Lock()
+	p.msgIDs = append(p.msgIDs, msgID)
+	p.requests = append(p.requests, proto.Clone(req).(*agentv2.JobResumeRequest))
+	n := len(p.requests)
+	firstID := p.requests[0].GetRequestId()
+	coord := p.coord
+	p.mu.Unlock()
+	if n == 1 || coord == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	if req.GetRequestId() == firstID {
+		coord.HandleResponse(&agentv2.JobResumeResponse{
+			RequestId:             req.GetRequestId(),
+			JobId:                 req.GetJobId(),
+			Granted:               true,
+			GrantedExecutionEpoch: 2,
+			LeaseFencingToken:     req.GetLeaseFencingToken(),
+		})
+	} else {
+		coord.HandleResponse(&agentv2.JobResumeResponse{
+			RequestId:         req.GetRequestId(),
+			JobId:             req.GetJobId(),
+			Granted:           false,
+			RejectReason:      "stale_execution_epoch",
+			LeaseFencingToken: req.GetLeaseFencingToken(),
+		})
+	}
+	return &jetstream.PubAck{}, nil
+}
+
+func (p *outboxIdempotentPeerPublisher) snapshot() ([]*agentv2.JobResumeRequest, []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	reqs := make([]*agentv2.JobResumeRequest, len(p.requests))
+	for i, r := range p.requests {
+		reqs[i] = proto.Clone(r).(*agentv2.JobResumeRequest)
+	}
+	ids := append([]string(nil), p.msgIDs...)
+	return reqs, ids
+}
+
+type outboxRejectingPeerPublisher struct {
+	mu           sync.Mutex
+	coord        *outboxResumeCoordinator
+	rejectReason string
+	requests     []*agentv2.JobResumeRequest
+	msgIDs       []string
+}
+
+func (p *outboxRejectingPeerPublisher) PublishEventEnvelope(_ context.Context, _ string, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	req := env.GetJobResumeRequest()
+	if req == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	p.mu.Lock()
+	p.msgIDs = append(p.msgIDs, msgID)
+	p.requests = append(p.requests, proto.Clone(req).(*agentv2.JobResumeRequest))
+	coord := p.coord
+	reason := p.rejectReason
+	p.mu.Unlock()
+	if coord != nil {
+		coord.HandleResponse(&agentv2.JobResumeResponse{
+			RequestId:         req.GetRequestId(),
+			JobId:             req.GetJobId(),
+			Granted:           false,
+			RejectReason:      reason,
+			LeaseFencingToken: req.GetLeaseFencingToken(),
+		})
+	}
+	return &jetstream.PubAck{}, nil
+}
+
+func (p *outboxRejectingPeerPublisher) requestCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.requests)
+}
+
+func TestOutboxResumeLostGrantResponsePromotesEpochAndAcceptedClears(t *testing.T) {
+	const (
+		hostID     = "host-outbox-lost"
+		jobID      = int64(94778)
+		leaseToken = uint64(77)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	oldID := fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken)
+	saved, err := store.Enqueue(sampleOutboxResumeReport(jobID, 1, leaseToken, hostID))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	oldDigest := saved.GetTerminalPayloadDigest()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	peer := &outboxIdempotentPeerPublisher{}
+	obDisp, err := outbox.NewDispatcher(store, peer, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	engMgr, err := engine.NewManager(engine.ManagerConfig{HostID: hostID}, daemonTestExecutor{}, resumeTestEventSink{}, obDisp, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(ctx, peer, store, obDisp, hostID, &wg, t.Logf)
+	peer.coord = coord
+	coord.maxAttempts = 2
+	coord.attemptTimeout = 30 * time.Millisecond
+	coord.initialBackoff = 1 * time.Millisecond
+	handler := buildCommandHandler(engMgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+
+	rep, ok := store.Get(oldID)
+	if !ok {
+		t.Fatalf("Get(%s) failed", oldID)
+	}
+	coord.Trigger(rep)
+	waitGroupWait(t, &wg, 2*time.Second, "lost-grant resume attempts")
+
+	reqs, msgIDs := peer.snapshot()
+	if len(reqs) != 2 {
+		t.Fatalf("published resume requests = %d, want 2", len(reqs))
+	}
+	wantRequestID := fmt.Sprintf("outbox-resume-%s-e1-l%d", oldID, leaseToken)
+	for i, req := range reqs {
+		if req.GetRequestId() != wantRequestID {
+			t.Fatalf("request[%d] request_id = %q, want stable deterministic %q", i, req.GetRequestId(), wantRequestID)
+		}
+		if req.GetCurrentExecutionEpoch() != 1 || req.GetLeaseFencingToken() != leaseToken {
+			t.Fatalf("request[%d] epoch/token mismatch: %+v", i, req)
+		}
+	}
+	if reqs[0].GetResumeAttempt() != 1 || reqs[1].GetResumeAttempt() != 2 {
+		t.Fatalf("attempts = %d/%d, want 1/2", reqs[0].GetResumeAttempt(), reqs[1].GetResumeAttempt())
+	}
+	if len(msgIDs) != 2 || msgIDs[0] == "" || msgIDs[1] == "" || msgIDs[0] == msgIDs[1] {
+		t.Fatalf("Nats-Msg-Id must be unique per publish: %v", msgIDs)
+	}
+
+	newID := fmt.Sprintf("comp-%d-e2-l%d", jobID, leaseToken)
+	if store.Len() != 1 {
+		t.Fatalf("store.Len = %d, want 1 after promote", store.Len())
+	}
+	if _, ok := store.Get(oldID); ok {
+		t.Fatalf("old completion_id still present after promote")
+	}
+	promoted, ok := store.Get(newID)
+	if !ok || promoted.GetExecutionEpoch() != 2 {
+		t.Fatalf("promoted entry missing/wrong: ok=%v rep=%+v", ok, promoted)
+	}
+	wantDigest, err := outbox.ComputeTerminalPayloadDigest(promoted)
+	if err != nil {
+		t.Fatalf("ComputeTerminalPayloadDigest: %v", err)
+	}
+	if promoted.GetTerminalPayloadDigest() != wantDigest || promoted.GetTerminalPayloadDigest() == oldDigest {
+		t.Fatalf("promoted digest not recomputed: got=%q want=%q old=%q",
+			promoted.GetTerminalPayloadDigest(), wantDigest, oldDigest)
+	}
+
+	// TERMINAL_ACK_ACCEPTED(e2) through the real command handler clears the outbox.
+	out := handler(ctx, natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobCompletionAck{
+			JobCompletionAck: &agentv2.JobCompletionAck{
+				CompletionId:      newID,
+				JobId:             jobID,
+				ExecutionEpoch:    2,
+				LeaseFencingToken: leaseToken,
+				AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED,
+				LeaseDisposition:  "released",
+			},
+		}},
+	})
+	if out.Disposition != natsclient.CommandAck {
+		t.Fatalf("accepted ack disposition = %v, want CommandAck", out.Disposition)
+	}
+	if got := store.Len(); got != 0 {
+		t.Fatalf("outbox.Len = %d, want 0 after TERMINAL_ACK_ACCEPTED(e2)", got)
+	}
+}
+
+func TestIsDefinitiveOutboxRejectReason(t *testing.T) {
+	cases := []struct {
+		reason string
+		want   bool
+	}{
+		{"", false},
+		{"stale_execution_epoch", false},
+		{"unknown_new_reason", false},
+		{"job_already_terminal", false},
+		{"job_already_terminal:FAILED", true},
+		{"job_already_terminal:COMPLETED", true},
+		{"job_already_terminal:ABORTED", true},
+		{" job_already_terminal:FAILED ", true},
+		{"job_not_found", true},
+		{"stream_state_missing", true},
+		{"lease_missing", true},
+		{"lease_owned_by_other", true},
+		{"lease_fencing_token_mismatch", true},
+		{"stream_lease_token_mismatch", true},
+		{"host_mismatch", true},
+		{"device_serial_mismatch", true},
+		{" lease_missing ", true},
+	}
+	for _, tc := range cases {
+		if got := isDefinitiveOutboxRejectReason(tc.reason); got != tc.want {
+			t.Fatalf("isDefinitiveOutboxRejectReason(%q) = %v, want %v", tc.reason, got, tc.want)
+		}
+	}
+}
+
+func TestOutboxResumeNonDefinitiveRejectionRetainsEntry(t *testing.T) {
+	for _, reason := range []string{"stale_execution_epoch", "some_unknown_reason"} {
+		t.Run(reason, func(t *testing.T) {
+			const (
+				hostID     = "host-outbox-nodelete"
+				jobID      = int64(94779)
+				leaseToken = uint64(78)
+			)
+			store, err := outbox.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("outbox.Open: %v", err)
+			}
+			oldID := fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken)
+			if _, err := store.Enqueue(sampleOutboxResumeReport(jobID, 1, leaseToken, hostID)); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			rep, _ := store.Get(oldID)
+			var wg sync.WaitGroup
+			peer := &outboxRejectingPeerPublisher{rejectReason: reason}
+			coord := newOutboxResumeCoordinator(context.Background(), peer, store, nil, hostID, &wg, t.Logf)
+			peer.coord = coord
+			coord.maxAttempts = 3
+			coord.attemptTimeout = 30 * time.Millisecond
+			coord.initialBackoff = 1 * time.Millisecond
+
+			coord.Trigger(rep)
+			waitGroupWait(t, &wg, 2*time.Second, "non-definitive rejection")
+
+			if got := store.Len(); got != 1 {
+				t.Fatalf("outbox.Len = %d, want 1 (non-definitive rejection must not delete disk report)", got)
+			}
+			kept, ok := store.Get(oldID)
+			if !ok || kept.GetExecutionEpoch() != 1 {
+				t.Fatalf("original outbox report missing/mutated after %q: ok=%v rep=%+v", reason, ok, kept)
+			}
+			if n := peer.requestCount(); n < 1 || n > 3 {
+				t.Fatalf("resume requests = %d, want bounded 1..3", n)
+			}
+			coord.mu.Lock()
+			activeLen := len(coord.active)
+			pendingLen := len(coord.pending)
+			coord.mu.Unlock()
+			if activeLen != 0 || pendingLen != 0 {
+				t.Fatalf("coordinator leaked state: active=%d pending=%d", activeLen, pendingLen)
+			}
+		})
+	}
+}
+
+func TestOutboxResumeDefinitiveRejectionCleansDeadEntry(t *testing.T) {
+	reasons := []string{
+		"job_already_terminal:FAILED",
+		"job_not_found",
+		"stream_state_missing",
+		"lease_missing",
+		"lease_owned_by_other",
+		"lease_fencing_token_mismatch",
+		"stream_lease_token_mismatch",
+		"host_mismatch",
+		"device_serial_mismatch",
+	}
+	for _, reason := range reasons {
+		t.Run(reason, func(t *testing.T) {
+			const (
+				hostID     = "host-outbox-definitive"
+				jobID      = int64(94780)
+				leaseToken = uint64(79)
+			)
+			store, err := outbox.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("outbox.Open: %v", err)
+			}
+			oldID := fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken)
+			if _, err := store.Enqueue(sampleOutboxResumeReport(jobID, 1, leaseToken, hostID)); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			rep, _ := store.Get(oldID)
+			var wg sync.WaitGroup
+			peer := &outboxRejectingPeerPublisher{rejectReason: reason}
+			coord := newOutboxResumeCoordinator(context.Background(), peer, store, nil, hostID, &wg, t.Logf)
+			peer.coord = coord
+			coord.maxAttempts = 2
+			coord.attemptTimeout = 30 * time.Millisecond
+			coord.initialBackoff = 1 * time.Millisecond
+
+			coord.Trigger(rep)
+			waitGroupWait(t, &wg, 2*time.Second, "definitive rejection cleanup")
+
+			if got := store.Len(); got != 0 {
+				t.Fatalf("outbox.Len = %d, want 0 after definitive rejection %q", got, reason)
+			}
+			if n := peer.requestCount(); n != 1 {
+				t.Fatalf("resume requests = %d, want 1 (cleanup terminates coordinator)", n)
+			}
+		})
+	}
+}

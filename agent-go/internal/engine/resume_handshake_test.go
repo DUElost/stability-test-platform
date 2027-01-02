@@ -409,15 +409,30 @@ func TestResumeRejectedTriggersBounded5ADisarmAndSkips5B(t *testing.T) {
 			t.Fatalf("Stage 4 loop never started")
 		}
 
+		respCh := make(chan *agentv2.JobResumeResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, resumeErr := mgr.ResumeActiveJob(context.Background(), jobID, 2, 2*time.Second, 5*time.Millisecond)
+			respCh <- resp
+			errCh <- resumeErr
+		}()
+		waitUntil(t, 2*time.Second, "JobResumeRequest publish", func() bool {
+			return len(resumeSinkResumes(sink)) == 1
+		})
+		req := resumeSinkResumes(sink)[0]
 		start := time.Now()
 		if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
-			RequestId:         "unsolicited-reject-bound",
+			RequestId:         req.GetRequestId(),
 			JobId:             jobID,
 			Granted:           false,
 			RejectReason:      "lease_missing",
 			LeaseFencingToken: 78,
 		}); err != nil {
 			t.Fatalf("HandleResumeResponse: %v", err)
+		}
+		_ = <-respCh
+		if resumeErr := <-errCh; resumeErr != nil {
+			t.Fatalf("ResumeActiveJob err = %v", resumeErr)
 		}
 		rep := ob.waitReport(t, 2*time.Second)
 		elapsed := time.Since(start)
@@ -761,4 +776,527 @@ func TestResumeActiveJobSingleFlightAndZeroTokenFence(t *testing.T) {
 				rep.GetExecutionEpoch(), rep.GetTerminationReason())
 		}
 	})
+}
+
+type resumeMsgSink struct {
+	*memSink
+	msgMu  sync.Mutex
+	msgIDs []string
+}
+
+func newResumeMsgSink() *resumeMsgSink {
+	return &resumeMsgSink{memSink: &memSink{}}
+}
+
+func (s *resumeMsgSink) PublishEventEnvelope(ctx context.Context, subject, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	if env != nil {
+		if _, ok := env.Payload.(*agentv2.Envelope_JobResumeRequest); ok {
+			s.msgMu.Lock()
+			s.msgIDs = append(s.msgIDs, msgID)
+			s.msgMu.Unlock()
+		}
+	}
+	return s.memSink.PublishEventEnvelope(ctx, subject, msgID, env)
+}
+
+func (s *resumeMsgSink) msgIDSnapshot() []string {
+	s.msgMu.Lock()
+	defer s.msgMu.Unlock()
+	out := make([]string, len(s.msgIDs))
+	copy(out, s.msgIDs)
+	return out
+}
+
+type idempotentResumePeerSink struct {
+	*memSink
+	msgMu  sync.Mutex
+	msgIDs []string
+	peerMu sync.Mutex
+	peer   *Manager
+}
+
+func newIdempotentResumePeerSink() *idempotentResumePeerSink {
+	return &idempotentResumePeerSink{memSink: &memSink{}}
+}
+
+func (s *idempotentResumePeerSink) setPeer(m *Manager) {
+	s.peerMu.Lock()
+	s.peer = m
+	s.peerMu.Unlock()
+}
+
+func (s *idempotentResumePeerSink) PublishEventEnvelope(ctx context.Context, subject, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	var req *agentv2.JobResumeRequest
+	if env != nil {
+		if p, ok := env.Payload.(*agentv2.Envelope_JobResumeRequest); ok {
+			req = p.JobResumeRequest
+		}
+	}
+	if req == nil {
+		return s.memSink.PublishEventEnvelope(ctx, subject, msgID, env)
+	}
+	ack, err := s.memSink.PublishEventEnvelope(ctx, subject, msgID, env)
+	if err != nil {
+		return ack, err
+	}
+	s.msgMu.Lock()
+	s.msgIDs = append(s.msgIDs, msgID)
+	publishOrdinal := len(s.msgIDs)
+	s.msgMu.Unlock()
+
+	reqs := resumeSinkResumes(s.memSink)
+	if len(reqs) == 0 {
+		return ack, nil
+	}
+	firstID := reqs[0].GetRequestId()
+	s.peerMu.Lock()
+	peer := s.peer
+	s.peerMu.Unlock()
+	if peer == nil {
+		return ack, nil
+	}
+	if publishOrdinal == 1 {
+		// Unit 2 committed UNKNOWN(e1)->RUNNING(e2), but the grant response is
+		// lost in transit. Only a retry with the SAME request_id is idempotent.
+		return ack, nil
+	}
+	if req.GetRequestId() == firstID {
+		_ = peer.HandleResumeResponse(&agentv2.JobResumeResponse{
+			RequestId:             req.GetRequestId(),
+			JobId:                 req.GetJobId(),
+			Granted:               true,
+			GrantedExecutionEpoch: 2,
+			LeaseFencingToken:     req.GetLeaseFencingToken(),
+		})
+	} else {
+		_ = peer.HandleResumeResponse(&agentv2.JobResumeResponse{
+			RequestId:         req.GetRequestId(),
+			JobId:             req.GetJobId(),
+			Granted:           false,
+			RejectReason:      "stale_execution_epoch",
+			LeaseFencingToken: req.GetLeaseFencingToken(),
+		})
+	}
+	return ack, nil
+}
+
+func (s *idempotentResumePeerSink) msgIDSnapshot() []string {
+	s.msgMu.Lock()
+	defer s.msgMu.Unlock()
+	out := make([]string, len(s.msgIDs))
+	copy(out, s.msgIDs)
+	return out
+}
+
+func resumeWaitersCount(mgr *Manager, jobID int64) int {
+	mgr.mu.Lock()
+	handle := mgr.activeJobs[jobID]
+	mgr.mu.Unlock()
+	if handle == nil {
+		return 0
+	}
+	handle.resumeMu.Lock()
+	defer handle.resumeMu.Unlock()
+	return len(handle.resumeWait)
+}
+
+func assertAllUnique(t *testing.T, label string, values []string) {
+	t.Helper()
+	seen := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		if v == "" {
+			t.Fatalf("%s contains empty value: %v", label, values)
+		}
+		if _, dup := seen[v]; dup {
+			t.Fatalf("%s contains duplicate %q: %v", label, v, values)
+		}
+		seen[v] = struct{}{}
+	}
+}
+
+// R1: a late rejection for an old e1 request must never disarm a job that was
+// already resumed to healthy epoch 2; the resumed job must complete normally.
+func TestLateOldEpochRejectionDoesNotAbortResumedE2Job(t *testing.T) {
+	sink := &memSink{}
+	ob := newMemOutbox()
+	monitorStarted := make(chan struct{})
+	releaseMonitor := make(chan struct{})
+	var monitorOnce sync.Once
+	exec := &funcExecutor{fn: func(ctx context.Context, sctx StepContext) (StepResult, error) {
+		switch sctx.Step.GetStepId() {
+		case "launch":
+			return StepResult{ExitCode: 0, ActivePID: 42, LaunchVerified: true}, nil
+		case "monitor":
+			monitorOnce.Do(func() { close(monitorStarted) })
+			select {
+			case <-ctx.Done():
+				return StepResult{ExitCode: -1, KilledByCancel: true}, ctx.Err()
+			case <-releaseMonitor:
+				return StepResult{ExitCode: 0}, nil
+			}
+		case "disarm":
+			return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+		default:
+			return StepResult{ExitCode: 0}, nil
+		}
+	}}
+	mgr, err := NewManager(ManagerConfig{HostID: "h-r1-late"}, exec, sink, ob, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	const jobID int64 = 9410
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r1-late", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: "h-r1-late", DeviceSerial: "S-R1-LATE", ExecutionEpoch: 1, LeaseFencingToken: 79,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "monitor", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_LOOP_4A_MONITOR, ActionKind: agentv2.ActionKind_ACTION_KIND_BUILTIN, ActionName: "probe_process"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-monitorStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("monitor never started")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, e := mgr.ResumeActiveJob(context.Background(), jobID, 2, 80*time.Millisecond, 5*time.Millisecond)
+		done <- e
+	}()
+	waitUntil(t, 2*time.Second, "two resume attempts", func() bool {
+		return len(resumeSinkResumes(sink)) == 2
+	})
+	reqs := resumeSinkResumes(sink)
+	if reqs[0].GetRequestId() != reqs[1].GetRequestId() {
+		t.Fatalf("stable request_id changed between attempts: %q vs %q",
+			reqs[0].GetRequestId(), reqs[1].GetRequestId())
+	}
+	if reqs[0].GetCurrentExecutionEpoch() != 1 || reqs[1].GetCurrentExecutionEpoch() != 1 {
+		t.Fatalf("precondition: both requests must carry epoch 1")
+	}
+	if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+		RequestId:             reqs[1].GetRequestId(),
+		JobId:                 jobID,
+		Granted:               true,
+		GrantedExecutionEpoch: 2,
+		LeaseFencingToken:     79,
+	}); err != nil {
+		t.Fatalf("HandleResumeResponse(grant): %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ResumeActiveJob err = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("grant did not finish handshake")
+	}
+	if epoch, active := resumeActiveEpoch(mgr, jobID); !active || epoch != 2 {
+		t.Fatalf("precondition: job must be active at e2, got epoch=%d active=%v", epoch, active)
+	}
+
+	// Late rejection for the old e1 request arrives with the same lease token.
+	if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+		RequestId:         reqs[0].GetRequestId(),
+		JobId:             jobID,
+		Granted:           false,
+		RejectReason:      "stale_execution_epoch",
+		LeaseFencingToken: 79,
+	}); err != nil {
+		t.Fatalf("HandleResumeResponse(late reject): %v", err)
+	}
+	if resumeActiveAbort(mgr, jobID) {
+		t.Fatalf("late old-epoch rejection must NOT abort the healthy e2 job")
+	}
+	if epoch, active := resumeActiveEpoch(mgr, jobID); !active || epoch != 2 {
+		t.Fatalf("healthy e2 job state changed after late rejection: epoch=%d active=%v", epoch, active)
+	}
+
+	close(releaseMonitor)
+	rep := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED ||
+		rep.GetTerminationReason() != "completed" {
+		t.Fatalf("resumed e2 job did not complete normally: status=%v reason=%q",
+			rep.GetTerminalStatus(), rep.GetTerminationReason())
+	}
+	if rep.GetExecutionEpoch() != 2 {
+		t.Fatalf("terminal report epoch = %d, want 2", rep.GetExecutionEpoch())
+	}
+}
+
+// R2 (engine): stable request_id across attempts/waves + unique Nats-Msg-Id.
+func TestResumeActiveJobStableRequestIDAndUniqueMsgID(t *testing.T) {
+	sink := newResumeMsgSink()
+	ob := newMemOutbox()
+	launchStarted := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	var once sync.Once
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		if sctx.Step.GetStepId() == "s3-launch" {
+			once.Do(func() { close(launchStarted) })
+			<-releaseLaunch
+			return StepResult{ExitCode: 0, ActivePID: 1001, LaunchVerified: true}, nil
+		}
+		return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+	}}
+	mgr, err := NewManager(ManagerConfig{HostID: "h-stable-id", LeaseKeepaliveInterval: 10 * time.Second}, exec, sink, ob, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	const jobID int64 = 9411
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "stable-id", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: "h-stable-id", DeviceSerial: "S-STABLE", ExecutionEpoch: 1, LeaseFencingToken: 80,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "s3-launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-launchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+
+	// Two attempts in one bounded round, then a second reconnect wave at e1.
+	if _, err := mgr.ResumeActiveJob(context.Background(), jobID, 2, 15*time.Millisecond, 2*time.Millisecond); err == nil {
+		t.Fatalf("expected timeout error on first round")
+	}
+	if _, err := mgr.ResumeActiveJob(context.Background(), jobID, 1, 15*time.Millisecond, 2*time.Millisecond); err == nil {
+		t.Fatalf("expected timeout error on second wave")
+	}
+	reqs := resumeSinkResumes(sink.memSink)
+	if len(reqs) != 3 {
+		t.Fatalf("published JobResumeRequests = %d, want 3", len(reqs))
+	}
+	firstID := reqs[0].GetRequestId()
+	for i, req := range reqs {
+		if req.GetCurrentExecutionEpoch() != 1 || req.GetLeaseFencingToken() != 80 {
+			t.Fatalf("request[%d] epoch/token mismatch: %+v", i, req)
+		}
+		if req.GetRequestId() != firstID {
+			t.Fatalf("request[%d] request_id = %q, want stable %q", i, req.GetRequestId(), firstID)
+		}
+	}
+	if firstID == "" {
+		t.Fatalf("stable request_id must not be empty")
+	}
+	msgIDs := sink.msgIDSnapshot()
+	if len(msgIDs) != 3 {
+		t.Fatalf("published msgIDs = %d, want 3", len(msgIDs))
+	}
+	assertAllUnique(t, "Nats-Msg-Id", msgIDs)
+
+	// A late granted=true advances the epoch outside any waiter; next epoch gets
+	// a new request_id when triggered again.
+	if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+		RequestId: firstID, JobId: jobID, Granted: true, GrantedExecutionEpoch: 2, LeaseFencingToken: 80,
+	}); err != nil {
+		t.Fatalf("HandleResumeResponse: %v", err)
+	}
+	if epoch, active := resumeActiveEpoch(mgr, jobID); !active || epoch != 2 {
+		t.Fatalf("epoch after grant = (%d, %v), want (2, true)", epoch, active)
+	}
+	if _, err := mgr.ResumeActiveJob(context.Background(), jobID, 1, 15*time.Millisecond, 2*time.Millisecond); err == nil {
+		t.Fatalf("expected timeout on e2 request")
+	}
+	reqs = resumeSinkResumes(sink.memSink)
+	if len(reqs) != 4 {
+		t.Fatalf("published requests = %d, want 4", len(reqs))
+	}
+	if reqs[3].GetCurrentExecutionEpoch() != 2 || reqs[3].GetRequestId() == firstID {
+		t.Fatalf("e2 resume must allocate new request_id: %+v", reqs[3])
+	}
+	msgIDs = sink.msgIDSnapshot()
+	assertAllUnique(t, "Nats-Msg-Id", msgIDs)
+
+	close(releaseLaunch)
+	rep := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED || rep.GetExecutionEpoch() != 2 {
+		t.Fatalf("unexpected completion: status=%v epoch=%d", rep.GetTerminalStatus(), rep.GetExecutionEpoch())
+	}
+}
+
+// R2 (engine): attempt 1 commits at the peer but drops the grant response;
+// attempt 2 must reuse the same request_id (with a unique Nats-Msg-Id) to hit
+// Unit 2 branch A idempotent replay and advance to e2 without aborting.
+func TestResumeActiveJobLostGrantResponseIdempotentReplay(t *testing.T) {
+	sink := newIdempotentResumePeerSink()
+	ob := newMemOutbox()
+	launchStarted := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	var once sync.Once
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		if sctx.Step.GetStepId() == "s3-launch" {
+			once.Do(func() { close(launchStarted) })
+			<-releaseLaunch
+			return StepResult{ExitCode: 0, ActivePID: 2002, LaunchVerified: true}, nil
+		}
+		return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+	}}
+	mgr, err := NewManager(ManagerConfig{HostID: "h-lost-grant", LeaseKeepaliveInterval: 10 * time.Second}, exec, sink, ob, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sink.setPeer(mgr)
+	const jobID int64 = 9412
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "lost-grant", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: "h-lost-grant", DeviceSerial: "S-LOST-GRANT", ExecutionEpoch: 1, LeaseFencingToken: 81,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "s3-launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-launchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+
+	resp, err := mgr.ResumeActiveJob(context.Background(), jobID, 2, 40*time.Millisecond, 2*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ResumeActiveJob err = %v", err)
+	}
+	if resp == nil || !resp.GetGranted() || resp.GetGrantedExecutionEpoch() != 2 {
+		t.Fatalf("ResumeActiveJob resp = %+v, want granted e2", resp)
+	}
+	if epoch, active := resumeActiveEpoch(mgr, jobID); !active || epoch != 2 {
+		t.Fatalf("job not at healthy e2: epoch=%d active=%v", epoch, active)
+	}
+	if resumeActiveAbort(mgr, jobID) {
+		t.Fatalf("lost-grant replay must not abort the healthy job")
+	}
+	reqs := resumeSinkResumes(sink.memSink)
+	if len(reqs) != 2 {
+		t.Fatalf("published requests = %d, want 2", len(reqs))
+	}
+	if reqs[0].GetRequestId() == "" || reqs[0].GetRequestId() != reqs[1].GetRequestId() {
+		t.Fatalf("lost-grant retry must reuse request_id: %q vs %q",
+			reqs[0].GetRequestId(), reqs[1].GetRequestId())
+	}
+	if reqs[0].GetResumeAttempt() != 1 || reqs[1].GetResumeAttempt() != 2 {
+		t.Fatalf("attempts = %d/%d, want 1/2", reqs[0].GetResumeAttempt(), reqs[1].GetResumeAttempt())
+	}
+	msgIDs := sink.msgIDSnapshot()
+	if len(msgIDs) != 2 {
+		t.Fatalf("msgIDs = %d, want 2", len(msgIDs))
+	}
+	assertAllUnique(t, "Nats-Msg-Id", msgIDs)
+
+	close(releaseLaunch)
+	rep := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED ||
+		rep.GetExecutionEpoch() != 2 {
+		t.Fatalf("unexpected completion after lost-grant replay: status=%v epoch=%d",
+			rep.GetTerminalStatus(), rep.GetExecutionEpoch())
+	}
+}
+
+// R1: a late granted=true arriving during the retry backoff advances the epoch;
+// ResumeActiveJob must stop after the backoff without publishing extra requests.
+func TestResumeActiveJobLateGrantDuringBackoffStopsRetries(t *testing.T) {
+	sink := &memSink{}
+	ob := newMemOutbox()
+	launchStarted := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	var once sync.Once
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		if sctx.Step.GetStepId() == "s3-launch" {
+			once.Do(func() { close(launchStarted) })
+			<-releaseLaunch
+			return StepResult{ExitCode: 0, ActivePID: 3003, LaunchVerified: true}, nil
+		}
+		return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+	}}
+	mgr, err := NewManager(ManagerConfig{HostID: "h-late-backoff", LeaseKeepaliveInterval: 10 * time.Second}, exec, sink, ob, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	const jobID int64 = 9413
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "late-backoff", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: "h-late-backoff", DeviceSerial: "S-LATE-BACKOFF", ExecutionEpoch: 1, LeaseFencingToken: 82,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "s3-launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-launchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+
+	type result struct {
+		resp *agentv2.JobResumeResponse
+		err  error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		resp, e := mgr.ResumeActiveJob(context.Background(), jobID, 3, 30*time.Millisecond, 200*time.Millisecond)
+		resultCh <- result{resp: resp, err: e}
+	}()
+	waitUntil(t, 2*time.Second, "first resume request", func() bool {
+		return len(resumeSinkResumes(sink)) == 1
+	})
+	req := resumeSinkResumes(sink)[0]
+	// Wait until attempt 1 timed out and its waiter was removed (backoff window).
+	waitUntil(t, 2*time.Second, "attempt 1 waiter removed", func() bool {
+		return resumeWaitersCount(mgr, jobID) == 0
+	})
+	if err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+		RequestId:             req.GetRequestId(),
+		JobId:                 jobID,
+		Granted:               true,
+		GrantedExecutionEpoch: 2,
+		LeaseFencingToken:     82,
+	}); err != nil {
+		t.Fatalf("HandleResumeResponse(late grant): %v", err)
+	}
+	select {
+	case res := <-resultCh:
+		if res.err != nil {
+			t.Fatalf("ResumeActiveJob err = %v", res.err)
+		}
+		if res.resp == nil || !res.resp.GetGranted() || res.resp.GetGrantedExecutionEpoch() != 2 {
+			t.Fatalf("ResumeActiveJob resp = %+v, want synthetic granted e2", res.resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ResumeActiveJob did not exit")
+	}
+	if got := len(resumeSinkResumes(sink)); got != 1 {
+		t.Fatalf("extra resume requests published after late grant: %d, want 1", got)
+	}
+	if epoch, active := resumeActiveEpoch(mgr, jobID); !active || epoch != 2 {
+		t.Fatalf("job epoch = (%d, %v), want (2, true)", epoch, active)
+	}
+	if resumeActiveAbort(mgr, jobID) {
+		t.Fatalf("late grant path must not abort")
+	}
+
+	close(releaseLaunch)
+	rep := ob.waitReport(t, 3*time.Second)
+	mgr.Wait()
+	if rep.GetTerminalStatus() != agentv2.JobTerminalStatus_JOB_TERMINAL_COMPLETED ||
+		rep.GetExecutionEpoch() != 2 {
+		t.Fatalf("unexpected completion: status=%v epoch=%d", rep.GetTerminalStatus(), rep.GetExecutionEpoch())
+	}
 }

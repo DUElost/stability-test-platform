@@ -157,7 +157,57 @@ func Open(dir string) (*Store, error) {
 		}
 		s.entries[rep.GetCompletionId()] = &rep
 	}
+	if err := s.dedupeSupersededCrashLeftovers(); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// dedupeSupersededCrashLeftovers resolves a crash between "write promoted .pb"
+// and "remove superseded .pb" inside PromoteEpoch. For each
+// (job_id, lease_fencing_token) group only the highest execution_epoch entry is
+// retained; strictly lower-epoch leftover files are removed from disk and
+// dropped from s.entries so Pending() never replays a superseded report.
+func (s *Store) dedupeSupersededCrashLeftovers() error {
+	if len(s.entries) <= 1 {
+		return nil
+	}
+	type epochGroup struct {
+		jobID      int64
+		leaseToken uint64
+	}
+	maxEpoch := make(map[epochGroup]uint64, len(s.entries))
+	for _, rep := range s.entries {
+		if rep.GetJobId() <= 0 {
+			continue
+		}
+		key := epochGroup{jobID: rep.GetJobId(), leaseToken: rep.GetLeaseFencingToken()}
+		if ep := rep.GetExecutionEpoch(); ep > maxEpoch[key] {
+			maxEpoch[key] = ep
+		}
+	}
+	removed := false
+	for completionID, rep := range s.entries {
+		if rep.GetJobId() <= 0 {
+			continue
+		}
+		key := epochGroup{jobID: rep.GetJobId(), leaseToken: rep.GetLeaseFencingToken()}
+		if rep.GetExecutionEpoch() >= maxEpoch[key] {
+			continue
+		}
+		path := s.entryPath(completionID)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("outbox: remove superseded crash-leftover file %q: %w", path, err)
+		}
+		delete(s.entries, completionID)
+		removed = true
+	}
+	if removed {
+		if err := syncDir(s.dir); err != nil {
+			return fmt.Errorf("outbox: sync dir after crash-leftover dedupe: %w", err)
+		}
+	}
+	return nil
 }
 
 // Enqueue validates, computes TerminalPayloadDigest (if unset), and atomically
@@ -257,7 +307,8 @@ func (s *Store) Get(completionID string) (*agentv2.JobCompletionReport, bool) {
 // Otherwise a new completion_id / execution_epoch / digest is computed, the new
 // .pb file is written and synced BEFORE the old file is removed and synced, and
 // s.entries is updated atomically. A crash between the two disk steps can only
-// leave both reports on disk; the higher-epoch entry wins on reload/ack.
+// leave both reports on disk; Open() deduplicates them immediately on startup
+// (highest epoch wins) so Pending() never replays a superseded report.
 func (s *Store) PromoteEpoch(
 	oldCompletionID string,
 	expectedJobID int64,

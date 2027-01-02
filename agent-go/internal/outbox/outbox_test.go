@@ -655,3 +655,127 @@ func TestStorePromoteEpochHandlesCrashLeftoverHighEpochEntry(t *testing.T) {
 		t.Fatalf("disk .pb files = %v, want only %s.pb", pbFiles, newID)
 	}
 }
+
+// R3: a crash between PromoteEpoch's "write promoted .pb + sync" and
+// "remove superseded .pb" leaves both files on disk. Open(dir) must deduplicate
+// immediately on startup (highest execution_epoch wins) so Pending() never
+// replays the superseded low-epoch report.
+func TestStoreOpenDeduplicatesCrashLeftoverHighEpoch(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	oldID := "comp-94776-e1-l42"
+	rep := sampleCompletion(oldID, 94776)
+	rep.ExecutionEpoch = 1
+	if _, err := store.Enqueue(rep); err != nil {
+		t.Fatalf("Enqueue(old): %v", err)
+	}
+	oldPath := filepath.Join(dir, oldID+".pb")
+	oldBytes, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatalf("ReadFile(old): %v", err)
+	}
+	newID := "comp-94776-e2-l42"
+	if _, changed, err := store.PromoteEpoch(oldID, 94776, 42, 2); err != nil || !changed {
+		t.Fatalf("PromoteEpoch: changed=%v err=%v", changed, err)
+	}
+	// Simulate crash before old deletion: restore only the durable old .pb file.
+	if err := os.WriteFile(oldPath, oldBytes, 0o600); err != nil {
+		t.Fatalf("restore old .pb: %v", err)
+	}
+	if err := syncDir(dir); err != nil {
+		t.Fatalf("syncDir: %v", err)
+	}
+	crashFiles, err := filepath.Glob(filepath.Join(dir, "*.pb"))
+	if err != nil {
+		t.Fatalf("Glob(crash): %v", err)
+	}
+	if len(crashFiles) != 2 {
+		t.Fatalf("precondition: crash disk image has %d .pb files, want 2", len(crashFiles))
+	}
+
+	reloaded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(reloaded): %v", err)
+	}
+	if reloaded.Len() != 1 {
+		t.Fatalf("reloaded.Len = %d, want 1", reloaded.Len())
+	}
+	pending := reloaded.Pending()
+	if len(pending) != 1 ||
+		pending[0].GetCompletionId() != newID ||
+		pending[0].GetExecutionEpoch() != 2 ||
+		pending[0].GetJobId() != 94776 ||
+		pending[0].GetLeaseFencingToken() != 42 {
+		t.Fatalf("Pending after crash reload = %+v, want only promoted %s e2", pending, newID)
+	}
+	if _, ok := reloaded.Get(oldID); ok {
+		t.Fatalf("superseded %s still present after Open dedupe", oldID)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*.pb"))
+	if err != nil {
+		t.Fatalf("Glob(reloaded): %v", err)
+	}
+	if len(files) != 1 || filepath.Base(files[0]) != newID+".pb" {
+		t.Fatalf("disk .pb after Open dedupe = %v, want only %s.pb", files, newID)
+	}
+}
+
+func TestStoreOpenDedupePreservesDifferentJobsAndLeaseTokens(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	oldID := "comp-94801-e1-l42"
+	oldRep := sampleCompletion(oldID, 94801)
+	oldRep.ExecutionEpoch = 1
+	if _, err := store.Enqueue(oldRep); err != nil {
+		t.Fatalf("Enqueue(old): %v", err)
+	}
+	oldBytes, err := os.ReadFile(filepath.Join(dir, oldID+".pb"))
+	if err != nil {
+		t.Fatalf("ReadFile(old): %v", err)
+	}
+	if _, _, err := store.PromoteEpoch(oldID, 94801, 42, 2); err != nil {
+		t.Fatalf("PromoteEpoch: %v", err)
+	}
+	// Restore superseded old file.
+	if err := os.WriteFile(filepath.Join(dir, oldID+".pb"), oldBytes, 0o600); err != nil {
+		t.Fatalf("restore old: %v", err)
+	}
+	// Other job (same lease token) and same job with a different lease token must
+	// not be deduped away by the crash-leftover pass.
+	otherJob := sampleCompletion("comp-94802-e1-l42", 94802)
+	otherJob.ExecutionEpoch = 1
+	if _, err := store.Enqueue(otherJob); err != nil {
+		t.Fatalf("Enqueue(otherJob): %v", err)
+	}
+	otherLease := sampleCompletion("comp-94801-e1-l43", 94801)
+	otherLease.ExecutionEpoch = 1
+	otherLease.LeaseFencingToken = 43
+	if _, err := store.Enqueue(otherLease); err != nil {
+		t.Fatalf("Enqueue(otherLease): %v", err)
+	}
+	if err := syncDir(dir); err != nil {
+		t.Fatalf("syncDir: %v", err)
+	}
+
+	reloaded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(reloaded): %v", err)
+	}
+	if reloaded.Len() != 3 {
+		t.Fatalf("reloaded.Len = %d, want 3 (e2 promoted + other job + other lease token)", reloaded.Len())
+	}
+	if _, ok := reloaded.Get(oldID); ok {
+		t.Fatalf("superseded %s still present after Open dedupe", oldID)
+	}
+	for _, wantID := range []string{"comp-94801-e2-l42", "comp-94802-e1-l42", "comp-94801-e1-l43"} {
+		if _, ok := reloaded.Get(wantID); !ok {
+			t.Fatalf("Open dedupe dropped unrelated entry %s", wantID)
+		}
+	}
+}
