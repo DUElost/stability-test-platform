@@ -85,6 +85,88 @@ Agent 必须通过环境变量提供控制面地址与鉴权材料。脚本调�
 
 如果步骤包含 `setup_network` 或 `teardown_network`，操作员必须确保目标主机的 `STP_PYTHON_BIN` 具备 Agent Python 依赖（例如 `pydantic`）。
 
+### Stage 4C 自定义脚本并行挂接规范与声明式范例
+
+适用条件：操作员在同一 `mode="declarative"` 请求中并行挂接 Stage 4C 自定义脚本循环（阶段名 `WORKFLOW_STAGE_LOOP_4C_CUSTOM`）时使用本范例，例如卡态自愈、内存泄漏监测与 SurfaceFlinger 图层泄漏监测。
+
+以下各条均为要求：
+
+- Agent 必须在每个 4C 步骤中显式声明 `action_version`（三项业务脚本当前均为 `"1.0.0"`）；缺版本返回 HTTP 422 `SCRIPT_VERSION_REQUIRED`，且 4C 步骤不适用其他阶段的默认版本回退。
+- Agent 必须为每个 4C 步骤设置 `non_fatal: true`（省略时控制面按 `true` 规范化）；显式传 `false` 返回 HTTP 422 `CUSTOM_4C_MUST_BE_NON_FATAL`。
+- Agent 必须把每个 4C 步骤的 `interval_seconds` 控制在 `10..86400`（省略按 `60`），并把 `timeout_seconds` 控制在 `5..1800`（省略按 `120`）；越界返回 HTTP 422 `INVALID_CUSTOM_4C_INTERVAL` / `INVALID_CUSTOM_4C_TIMEOUT`。
+- Agent 不得在同一请求中挂接超过 8 个 4C 步骤（超过返回 HTTP 422 `CUSTOM_4C_STEP_LIMIT_EXCEEDED`）。
+- Agent 不得在 4C 步骤 `params` 中写入凭据键或嵌套 `params_json`（沿用第三节门禁，任意大小写返回 HTTP 422 `PARAMS_JSON_FORBIDDEN`）。
+- Agent 必须在第四节一屏人工确认中一并呈现 `preview` 返回的 `code="custom_4c"` 摘要项（步骤数、脚本@版本、间隔与超时）。
+- 建议操作员在 `custom_memleak_monitor` 的 hprof 抓取链上设置 `timeout_seconds: 600`；`custom_freeze_recovery` 与 `custom_layer_leak_monitor` 可以使用默认 `120`。
+
+三项业务脚本 `1.0.0` 的关键参数（均可省略，省略取默认值）：
+
+| 脚本 | 关键参数（默认值） |
+|---|---|
+| `custom_freeze_recovery` | `confirm_count=3`（1..20）、`cooldown_seconds=300`、`allow_root_fallback=false`、`target_package="com.android.systemui"` |
+| `custom_memleak_monitor` | `tier1_pct=85`、`tier2_pct=95`、`reset_pct=35`、`app_cooldown_seconds=1800`、`ss_early_cooldown_seconds=600`、`ss_rss_cooldown_seconds=7200` |
+| `custom_layer_leak_monitor` | `layer_threshold=3500`、`cooldown_seconds=300`、`layer_growth_delta=200` |
+
+> 警告：下面示例仅示范 `step_id` 与参数键位。Agent 不得把示例中的参数当作所有专项的统一取值；派发前操作员必须在 `preview` 一屏确认中核对 `custom_4c` 摘要项、目标设备与 `confirmation_fingerprint`。
+
+声明式并行挂接示例（`mode="declarative"`，含三个 4C 步骤）：
+
+```json
+{
+  "mode": "declarative",
+  "specialty_key": "monkey",
+  "project_id": 1,
+  "serials": ["dev-demo-01"],
+  "steps": [
+    {
+      "step_id": "c4c-freeze",
+      "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+      "action": "script:custom_freeze_recovery",
+      "action_version": "1.0.0",
+      "non_fatal": true,
+      "interval_seconds": 20,
+      "timeout_seconds": 120,
+      "params": {
+        "confirm_count": 2,
+        "cooldown_seconds": 300,
+        "allow_root_fallback": false
+      }
+    },
+    {
+      "step_id": "c4c-memleak",
+      "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+      "action": "script:custom_memleak_monitor",
+      "action_version": "1.0.0",
+      "non_fatal": true,
+      "interval_seconds": 30,
+      "timeout_seconds": 600,
+      "params": {
+        "tier1_pct": 85,
+        "tier2_pct": 95,
+        "reset_pct": 35,
+        "app_cooldown_seconds": 1800
+      }
+    },
+    {
+      "step_id": "c4c-layers",
+      "stage": "WORKFLOW_STAGE_LOOP_4C_CUSTOM",
+      "action": "script:custom_layer_leak_monitor",
+      "action_version": "1.0.0",
+      "non_fatal": true,
+      "interval_seconds": 20,
+      "timeout_seconds": 120,
+      "params": {
+        "layer_threshold": 3500,
+        "cooldown_seconds": 300,
+        "layer_growth_delta": 200
+      }
+    }
+  ]
+}
+```
+
+上述示例未启用网络池。如果操作员同时启用活跃 `wifi` 网络池并传入顶层 `network_pool_id`，仍按本节前述规则同步配置网络消费步骤。
+
 ## 四、干跑预览与一屏人工确认
 
 按顺序执行以下步骤：
