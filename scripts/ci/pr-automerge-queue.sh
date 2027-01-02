@@ -286,6 +286,37 @@ resolve_queue_blocked() {
   return 0
 }
 
+# 硬故障告警（#4763 P1-17）：闸门缺失/崩溃/双队首保护失败导致队列中止时，
+# 尽力创建或更新去重 ci/queue-blocked issue（队列恢复时由 resolve_queue_blocked 自动关闭）。
+alert_gate_hard_fault() {
+  local reason_code="$1" detail="$2"
+  local fingerprint existing existing_body body
+  fingerprint="gate-fault reason=${reason_code}"
+  body="$(printf '%s\n' \
+    "## FIFO 自动合入队列硬故障（ci/queue-blocked 自动告警）" \
+    "" \
+    "- **原因码**：\`${reason_code}\`" \
+    "- **故障详情**：${detail}" \
+    "- **队列影响**：本轮 reconcile 已 fail-closed 中止，未放行任何新 PR，需人工排查" \
+    "" \
+    "<!-- queue-blocked-fingerprint: ${fingerprint} -->")"
+  issue_gh label create "$QUEUE_BLOCKED_LABEL" --repo "$REPO" --color d73a4a \
+    --description "FIFO 队首停摆自动告警（#1246）" >/dev/null 2>&1 || true
+  existing="$(find_open_queue_blocked_issue)"
+  if [ -z "$existing" ]; then
+    issue_gh issue create --repo "$REPO" \
+      --title "FIFO 自动合入队列硬故障：${reason_code}" \
+      --label "$QUEUE_BLOCKED_LABEL" --body "$body" >/dev/null 2>&1 || true
+    return 0
+  fi
+  existing_body="$(issue_gh issue view "$existing" --repo "$REPO" --json body --jq .body 2>/dev/null || true)"
+  if printf '%s' "$existing_body" | grep -qF "queue-blocked-fingerprint: ${fingerprint} -->"; then
+    return 0
+  fi
+  issue_gh issue edit "$existing" --repo "$REPO" --body "$body" >/dev/null 2>&1 || true
+  return 0
+}
+
 # ── #4622：高危与声明自证 PR 机械复核闸门（零队头阻塞 + fail-closed）────────
 # 幂等提示评论：同指纹零写入；指纹变化按 databaseId 原地 PATCH（严禁 --edit-last，
 # 防误覆盖 github-actions[bot] 的其他评论）；评论失败容错，不中断 reconcile。
@@ -350,16 +381,18 @@ filtered=()
 if [ "${#candidates[@]}" -gt 0 ]; then
   REVIEW_GATE_SCRIPT="${REVIEW_GATE_SCRIPT:-${SCRIPT_DIR}/pr_review_gate.py}"
   if [ ! -f "$REVIEW_GATE_SCRIPT" ]; then
-    echo "Review gate script missing (${REVIEW_GATE_SCRIPT}); aborting reconcile to fail closed and preserve FIFO order." >&2
-    exit 0
+    echo "Review gate script missing (${REVIEW_GATE_SCRIPT}); aborting reconcile fail-closed." >&2
+    alert_gate_hard_fault "review-gate-missing" "Review gate script missing (${REVIEW_GATE_SCRIPT})"
+    exit 1
   fi
 
   gate_input="$(printf '%s\n' "${candidates[@]}" | jq -s '.')"
   gate_rc=0
   gate_out="$(printf '%s' "$gate_input" | run_review_gate "$REVIEW_GATE_SCRIPT")" || gate_rc=$?
   if [ "$gate_rc" -ne 0 ] || ! jq -e '.results | type == "array"' <<<"$gate_out" >/dev/null 2>&1; then
-    echo "Review gate evaluator failed (rc=${gate_rc}); aborting reconcile to fail closed and preserve FIFO order." >&2
-    exit 0
+    echo "Review gate evaluator failed (rc=${gate_rc}); aborting reconcile fail-closed." >&2
+    alert_gate_hard_fault "review-gate-error" "Review gate evaluator failed (rc=${gate_rc})"
+    exit 1
   fi
 
   if [ "$(jq -r '.abort_preserve_order // false' <<<"$gate_out")" = "true" ]; then
@@ -369,8 +402,9 @@ if [ "${#candidates[@]}" -gt 0 ]; then
 
   result_count="$(jq -r '.results | length' <<<"$gate_out")"
   if [ "$result_count" -ne "${#candidates[@]}" ]; then
-    echo "Review gate result count mismatch (${result_count} != ${#candidates[@]}); aborting reconcile to preserve FIFO order." >&2
-    exit 0
+    echo "Review gate result count mismatch (${result_count} != ${#candidates[@]}); aborting reconcile fail-closed." >&2
+    alert_gate_hard_fault "review-gate-count-mismatch" "Review gate result count mismatch (${result_count} != ${#candidates[@]})"
+    exit 1
   fi
 
   for ((i = 0; i < result_count; i++)); do
@@ -399,7 +433,9 @@ if [ "${#candidates[@]}" -gt 0 ]; then
         if gh pr merge "$url" --disable-auto; then
           echo "Disabled auto-merge on #${num} (blocked by review gate: ${reason})"
         else
-          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); continuing." >&2
+          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); aborting reconcile to prevent dual queue heads." >&2
+          alert_gate_hard_fault "disable-auto-failed" "Failed to disable auto-merge on blocked PR #${num} (${reason})"
+          exit 1
         fi
       fi
       notice_fp="$(jq -r ".results[$i].notice_fingerprint // \"\"" <<<"$gate_out")"
@@ -410,8 +446,9 @@ if [ "${#candidates[@]}" -gt 0 ]; then
         upsert_review_gate_notice "$num" "$notice_fp" "$notice_body" "$existing_id" "$existing_body"
       fi
     else
-      echo "Review gate returned unexpected decision '${decision}' on PR #${num}; aborting reconcile to preserve FIFO order." >&2
-      exit 0
+      echo "Review gate returned unexpected decision '${decision}' on PR #${num}; aborting reconcile fail-closed." >&2
+      alert_gate_hard_fault "review-gate-unexpected-decision" "Unexpected decision '${decision}' on PR #${num}"
+      exit 1
     fi
   done
 fi
@@ -464,12 +501,27 @@ head_merge_method() {
 # #2646：队首因「凭据缺 workflow scope」而挂不上 auto-merge 时置位——循环后据此告警。
 # 该状态**无法用既有 `failed=` 指纹表达**（队首 required checks 全绿、无失败项），
 # 若不单列，运维只会看到「一切正常却没合入」。
-head_enable_blocked=""
+# 两段式单队首不变量：先确保全部非队首等待 PR 的 auto-merge 撤销成功，再给队首挂 auto-merge；
+# 任一非队首撤销失败立即 fail-closed 告警退出，杜绝双队首并发。
 for row in "${filtered[@]}"; do
   num="$(jq -r '.number' <<<"$row")"
   url="$(jq -r '.url' <<<"$row")"
   has_auto="$(jq -r 'if .autoMergeRequest then "yes" else "no" end' <<<"$row")"
+  if [ "$num" != "$head_number" ] && [ "$has_auto" = "yes" ]; then
+    if gh pr merge "$url" --disable-auto; then
+      echo "Disabled auto-merge on #${num} (waiting in queue)"
+    else
+      echo "Failed to disable auto-merge on waiting PR #${num}; aborting reconcile to prevent dual queue heads." >&2
+      alert_gate_hard_fault "disable-auto-failed" "Failed to disable auto-merge on waiting PR #${num}"
+      exit 1
+    fi
+  fi
+done
 
+head_enable_blocked=""
+for row in "${filtered[@]}"; do
+  num="$(jq -r '.number' <<<"$row")"
+  url="$(jq -r '.url' <<<"$row")"
   if [ "$num" = "$head_number" ]; then
     method="$(head_merge_method "$num" || true)"
     if [ "$method" = "MERGE" ]; then
@@ -486,9 +538,6 @@ for row in "${filtered[@]}"; do
         exit "$enable_rc"
       fi
     fi
-  elif [ "$has_auto" = "yes" ]; then
-    gh pr merge "$url" --disable-auto || true
-    echo "Disabled auto-merge on #${num} (waiting in queue)"
   fi
 done
 
