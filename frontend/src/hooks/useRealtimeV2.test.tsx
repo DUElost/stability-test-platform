@@ -395,7 +395,7 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     }
   });
 
-  it('handles all 10 v2.* JSON events with precise invalidation / partial patch', () => {
+  it('handles all 11 v2.* JSON events with precise invalidation / partial patch', () => {
     const qc = new QueryClient();
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
     const patch = (type: string, room: string, payload: Record<string, unknown>) =>
@@ -647,6 +647,9 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.planRunLogMonitor(42),
     });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunCustomArtifactsAll(42),
+    });
 
     // 7) delivery.package_frozen invalidates projection / package / list keys
     invalidateSpy.mockClear();
@@ -777,5 +780,85 @@ describe('useRealtimeV2 (ADR-0078 D2)', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: v2Keys.fleetLiveTelemetryAll(),
     });
+  });
+
+  it('v2.custom_artifact.uploaded 共享向量仅定向失效目标 run 的 4C 产物与 live-state（不误伤其他 run）', () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const k8Page = v2Keys.planRunCustomArtifacts(8, { limit: 200 });
+    const k8Filtered = v2Keys.planRunCustomArtifacts(8, { limit: 200, job_id: 101 });
+    const k8Live = v2Keys.planRunLiveState(8);
+    const k9Page = v2Keys.planRunCustomArtifacts(9, { limit: 200 });
+    const k9Live = v2Keys.planRunLiveState(9);
+    for (const key of [k8Page, k8Filtered, k8Live, k9Page, k9Live]) {
+      qc.setQueryData(key, { seeded: true });
+    }
+
+    const sharedVector = {
+      plan_run_id: 8,
+      job_id: 101,
+      object_key: 'custom-artifacts/8/jobs/101/steps/s4c-freeze_4cc7f758/meminfo_heap.txt',
+      size_bytes: 2048,
+      uploaded_at_unix_ms: 1767225600000,
+    };
+    expect(Object.keys(sharedVector).sort()).toEqual([
+      'job_id',
+      'object_key',
+      'plan_run_id',
+      'size_bytes',
+      'uploaded_at_unix_ms',
+    ]);
+
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+    expect(
+      applyRealtimeDeltaPatch(qc, {
+        type: 'v2.custom_artifact.uploaded',
+        room: 'plan_run:8',
+        payload: sharedVector,
+        timestamp: '2027-01-01T00:00:00Z',
+      }),
+    ).toBe(true);
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunCustomArtifactsAll(8),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: v2Keys.planRunLiveState(8),
+    });
+    expect(qc.getQueryState(k8Page)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(k8Filtered)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(k8Live)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(k9Page)?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(k9Live)?.isInvalidated).toBe(false);
+
+    // 回退房间名解析 plan_run_id（payload 无 plan_run_id 时按 room plan_run:9 定向失效）
+    expect(
+      applyRealtimeDeltaPatch(qc, {
+        type: 'v2.custom_artifact.uploaded',
+        room: 'plan_run:9',
+        payload: {
+          job_id: 102,
+          object_key: 'custom-artifacts/9/jobs/102/steps/s4c-freeze_4cc7f758/dump.txt',
+          size_bytes: 128,
+          uploaded_at_unix_ms: 1767225601000,
+        },
+        timestamp: '2027-01-01T00:00:01Z',
+      }),
+    ).toBe(true);
+    expect(qc.getQueryState(k9Page)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(k9Live)?.isInvalidated).toBe(true);
+
+    // v2.job.completed 同步失效 5B 排空产物列表
+    qc.getQueryCache().find({ queryKey: k8Page })?.setState({ isInvalidated: false });
+    expect(
+      applyRealtimeDeltaPatch(qc, {
+        type: 'v2.job.completed',
+        room: 'plan_run:8',
+        payload: { plan_run_id: 8, job_id: 101, terminal_status: 'COMPLETED' },
+        timestamp: '2027-01-01T00:05:00Z',
+      }),
+    ).toBe(true);
+    expect(qc.getQueryState(k8Page)?.isInvalidated).toBe(true);
   });
 });

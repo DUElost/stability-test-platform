@@ -308,7 +308,7 @@ export function applyRealtimeDeltaPatch(
       return true;
     }
 
-    // ── V2 房间 10 种 v2.* JSON 事件（I1，#4576 / #4573）──────────────────
+    // ── V2 房间 v2.* JSON 事件（I1，#4576 / #4573；4C 产物事件 #4767）──────────
     case 'v2.job.launch_receipt': {
       const runId =
         parsePositiveInt(payload.plan_run_id ?? payload.run_id) ?? planRunIdFromMessage(message);
@@ -450,6 +450,21 @@ export function applyRealtimeDeltaPatch(
           };
         });
         queryClient.invalidateQueries({ queryKey: v2Keys.planRunLogMonitor(runId) });
+        // 5B 排空与终态收尾会补齐 custom-artifacts 直传，同步失效 4C 产物列表（#4767 §3 U3）
+        queryClient.invalidateQueries({
+          queryKey: v2Keys.planRunCustomArtifactsAll(runId),
+        });
+      }
+      return true;
+    }
+
+    case 'v2.custom_artifact.uploaded': {
+      const runId = parsePositiveInt(payload.plan_run_id) ?? planRunIdFromMessage(message);
+      if (runId !== null) {
+        queryClient.invalidateQueries({
+          queryKey: v2Keys.planRunCustomArtifactsAll(runId),
+        });
+        queryClient.invalidateQueries({ queryKey: v2Keys.planRunLiveState(runId) });
       }
       return true;
     }

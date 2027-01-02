@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-JOBS = ("backend-test", "pr-backend-tests-informational")
+JOBS = ("backend-test",)
 
 
 def _start(job: str, probe: Path, *extra: str, **variables: str) -> subprocess.Popen:

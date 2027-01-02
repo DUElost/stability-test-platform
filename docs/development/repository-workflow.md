@@ -299,22 +299,21 @@ Docker build 由手工 full workflow 或 `main-ci-backstop.yml` 夜间兜底，�
 
 - **PR 侧 required**：`lint`、`CodeQL`、`pr-typecheck`、`pr-compileall`、
   `pr-agent-tests`、`pr-migrate-empty-db`；
-- **PR 侧信息性（已落地，非 required）**：`pr-backend-tests-informational`（`backend-test`
-  的信息性副本）—— 2026-10-01 评估（#3572）结论，已在 `.github/workflows/ci.yml` 的 PR 路径运行；
-  全量 `backend-test` job 仍只在非 PR 路径运行。该 job 不在 required 集合内，也不设
-  `continue-on-error`，红灯如实保留供 flake 率采集。触发条件已响 4 次且全部经重跑判定为
-  **确定性缺陷**（#2628/#2970/#3060/#3247），但**不转 required**：#2333 事实 3 明确 `backend-test` 类
-  红灯混有 flake，其边界第三条同时写明 flake 占比**至今无法断言**；让 flake 率未知的
-  检查阻塞合入＝把 flakiness 引进合入路径，正是本节当初驳回全量前移的同一条理由。
-  另实测 job 合计 **33~39 min**（step 级：`Run backend tests` **16~23 min**、`Run agent
-  tests` ~4.5 min、`Run repo-level tests` 10~15 min），会成为 PR 关键路径上唯一超过 30min
-  的检查（现有 required 均 ≤30min）；信息性 job 的 `timeout-minutes` 为 90。
-  （口径更正：初稿记作「16~60 min」是 job 级口径——60min 来自 job `timeout-minutes`
-  被撞而非测试跑满；step 级复测见 #3576 与评估 note。）
-  `#3572` 已于 2026-12-02 关闭，Owner 裁定保持非阻塞、不转 required（复议条件见
-  [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）。依据与实测数据见
-  [`2026-10-01-backend-test-promotion-eval-3572.md`](../notes/process/2026-10-01-backend-test-promotion-eval-3572.md)。
-- **PR 排除**（main push / 手工 dispatch / 夜间兜底跑）：`frontend-check`、
+  - `pr-agent-tests` 为分支保护聚合门禁（`!cancelled()` fail-closed），并行聚合 4 组子作业：
+    `pr-agent-preflight`（Python 3.10 下限校验、clean-env 收集、实时 OpenAPI 3.1 校验）、
+    `pr-agent-python-tests`（`backend/agent/tests/` 2 路按文件分片）、`pr-repo-tests`
+    （`tests/` 离线子集 3 路按文件分片）与 `pr-agent-go-tests`（`agent-go` `go vet` + `go test -race`），
+    经 [`scripts/ci/pytest_shard.py`](../../scripts/ci/pytest_shard.py) 确定性分片，把单 runner
+    9.4–11.8 min 关键路径压回约 3 分钟。
+- **PR 侧全量后端副本（已退役，2027-01-02）**：原 `#3572` 信息性副本 `pr-backend-tests-informational`
+  已完成观察期并从 `.github/workflows/ci.yml` 退役——近 60 个已合入 PR（`#4670`–`#4780`）实测
+  中位 39.0 min / 最长 68.3 min、20%（12/60）因已知 flake 失败、93.3%（56/60）在 PR 合入后才结束，
+  且拖慢并误阻 `workflow_run` 链的 `pr-update-branch.yml`。`#3572` 已于 2026-12-02 关闭，Owner
+  裁定全量后端不转 required（复议条件见 [`docs/governance/out-of-scope.md`](../governance/out-of-scope.md)）；
+  全量 `backend-test` 统一留在夜间 `main-ci-backstop` 与手工 `workflow_dispatch`。
+  评估与退役记录见 [`2026-10-01-backend-test-promotion-eval-3572.md`](../notes/process/2026-10-01-backend-test-promotion-eval-3572.md)
+  与 [`2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md`](../notes/process/2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md)。
+- **PR 排除**（夜间兜底 / 手工 dispatch 跑）：`backend-test`、`frontend-check`、
   `docker-build`；
   - `frontend-check` 类曾两次红灯（#1935、#2441）但**均未取得 flake 分类**——#2441
     单内自述「重跑未在预算内完成……不得作为前移评估的样本」。根因（脚本轮询 run 级
@@ -343,9 +342,10 @@ Owner 批准批次与 Appetite → 规划者出方案（批次 issue 正文）�
 独立复核 → 激活 → 分层验收。职责与闸门以 ADR-0058 为准；做法与模板见
 [`batch-planning.md`](ai/batch-planning.md)、[`batch-review.md`](ai/batch-review.md)。
 
+- **按门型与风险分档复核（ADR-0058 D6 落盘）**：合入前复核**默认标「否」**，仅对命中 `#4622` 轴 1 高危路径、单向门变更（DB 迁移/不可变发布单元/刷机或外部不可逆写入）、数据丢失/安全边界及跨端并发状态机的单元标「必须」并执行深度复核（隔离 worktree + 可逆变异/交错复现）；双向门普通功能、只读前端子组件、文档/SOP/台账整理与纯测试补齐走确定性 CI 直接入队，确需过目时仅走轻量复核且不得因双向门模板字面措辞缺失单独打回返修（详见 [`batch-planning.md`](ai/batch-planning.md) §3 与 [`batch-review.md`](ai/batch-review.md) §1/§3）；
 - **待复核单元保持 draft**：需复核的单元（含 D13 第 8 条批外单点），实施者必须在 PR 正文写入独立行 `合入前复核：必须` 并以 draft 打开；FIFO 队列跳过 draft。复核者在 PR 下评论「通过」后由 Owner 转 ready；
   实施者修完 CI 也保持 draft。高危路径与 PR 声明自证必复核项同时受「PR 与 Merge Queue」节的极窄双轴 FIFO 机械复核闸门保护（ADR-0058 D6 v1.9、D9，#4622 / PR #4648，零队头阻塞）；对于闸门范围之外的单元，复核前合入仍属可恢复的流程违规，复核改到激活前补做。批外单点如果下游链声明需要独立复核，同样适用本条（ADR-0058 D13 第 8 条，#3953）；
-- **激活闸门**：部署、`--publish`、scan、重指 plan_step 之前，所有「必须复核」单元已通过；
+- **激活闸门与合拢集成冒烟**：部署、`--publish`、scan、重指 plan_step 之前，所有「必须复核」单元已通过；多单元或跨端联调批次在全部单元 PR 合入 `main` 后、进入部署或 L2 激活前，将省出的审查预算集中用于横向合拢与真实中间件栈集成冒烟（入口可达性、跨单元契约对齐、CSRF/PG/NATS/Virtual ADB 端到端冒烟与 V1↔V2 锁序/双源核对，见 [`methods/batch-activation-acceptance.md`](ai/methods/batch-activation-acceptance.md)）；
   重指单独请 Owner 确认。涉及生产写入、激活窗口、重指 `plan_step`、扩面或安全停止续行的 Owner 授权，必须留痕在对应载体 issue 评论中，仅存在于会话聊天中的授权不得作为跨工作面执行依据（ADR-0058 D13 第 7 条，#3952）；
 - **模式切换激活前操作文档同步闸门（#4529）**：当批次或变更将运行模式开关从金丝雀推向全量（例如 `DEDUP_FIRST` 切量）或替换既有执行链路时，除完成代码消费方适配（如 ADR-0062 D16）外，规划者与实施者必须在 Owner 签署激活授权前核对并同步受影响的操作 SOP 与 `.claude/skills/*/SKILL.md`。同步后的对应 skill 必须在首段写明适用模式前检与旧模式分流条件。未完成操作文档同步时，Owner 不得签署全量激活授权；
 - **有界验收与复核收敛**：守卫类单元按方案的有限红 / 绿清单验收；复核发现分三类（清单内失败与本轮回归判需修改，清单外且现有门禁拦不住的现实缺口退回规划者，其余非阻塞）；同一单元连续两轮出现同类非回归新发现即退回规划者；
