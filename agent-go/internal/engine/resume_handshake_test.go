@@ -1380,20 +1380,28 @@ func TestTerminalResumeHandoffHooksLifecycle(t *testing.T) {
 	t.Run("prepare_before_enqueue_and_finalize_after_release", func(t *testing.T) {
 		sink := &memSink{}
 		var (
-			mu              sync.Mutex
-			events          []string
-			preparedReqID   string
-			finalizedReqID  string
-			finalizedEpoch  uint64
-			activeAtFinish  uint32
-			finalizeCalled  = make(chan struct{})
-			finalizeOnce    sync.Once
-			preparedReportI string
+			mu                  sync.Mutex
+			events              []string
+			preparedReqID       string
+			finalizedReqID      string
+			finalizedEpoch      uint64
+			activeAtFinish      uint32
+			gateClosedAtPrepare bool
+			ledgerReqAtPrepare  string
+			finalizeCalled      = make(chan struct{})
+			finalizeOnce        sync.Once
+			preparedReportI     string
 		)
 		var mgr *Manager
 		cfg := ManagerConfig{
 			HostID: "h-hook-normal",
 			OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+				if mgr != nil {
+					mgr.mu.Lock()
+					gateClosedAtPrepare = mgr.terminalHandoff[rep.GetJobId()]
+					ledgerReqAtPrepare = mgr.activeResumeRequestIDLocked(rep.GetJobId(), rep.GetExecutionEpoch())
+					mgr.mu.Unlock()
+				}
 				mu.Lock()
 				events = append(events, "prepare")
 				preparedReqID = activeResumeRequestID
@@ -1457,8 +1465,19 @@ func TestTerminalResumeHandoffHooksLifecycle(t *testing.T) {
 		if activeAtFinish != 0 {
 			t.Fatalf("activeJobs still non-empty at finalize: %d", activeAtFinish)
 		}
+		if !gateClosedAtPrepare || ledgerReqAtPrepare != reqID {
+			t.Fatalf("prepare must run with terminalHandoff closed and R_active ledger present: gate=%v ledgerReq=%q want=%q",
+				gateClosedAtPrepare, ledgerReqAtPrepare, reqID)
+		}
 		if len(gotEvents) != 3 || gotEvents[0] != "prepare" || gotEvents[1] != "enqueue" || gotEvents[2] != "finalize" {
 			t.Fatalf("hook ordering = %v, want [prepare enqueue finalize]", gotEvents)
+		}
+		m.mu.Lock()
+		_, thLeft := m.terminalHandoff[jobID]
+		_, rrLeft := m.resumeRequests[jobID]
+		m.mu.Unlock()
+		if thLeft || rrLeft {
+			t.Fatalf("terminalHandoff/resumeRequests leaked after completion: terminalHandoff=%v resumeRequests=%v", thLeft, rrLeft)
 		}
 	})
 
@@ -1529,6 +1548,15 @@ func TestTerminalResumeHandoffHooksLifecycle(t *testing.T) {
 		}
 		if len(gotEvents) != 2 || gotEvents[0] != "prepare" || gotEvents[1] != "cancel" {
 			t.Fatalf("hook events = %v, want [prepare cancel]", gotEvents)
+		}
+		m.mu.Lock()
+		_, thLeft := m.terminalHandoff[jobID]
+		_, rrLeft := m.resumeRequests[jobID]
+		_, activeLeft := m.activeJobs[jobID]
+		m.mu.Unlock()
+		if thLeft || rrLeft || activeLeft {
+			t.Fatalf("enqueue exhaustion leaked ledger state: terminalHandoff=%v resumeRequests=%v active=%v",
+				thLeft, rrLeft, activeLeft)
 		}
 	})
 
@@ -1637,4 +1665,153 @@ func TestTerminalResumeHandoffHooksLifecycle(t *testing.T) {
 		}
 		_ = rejectEpoch
 	})
+}
+
+type blockingTerminalOutbox struct {
+	*memOutbox
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (o *blockingTerminalOutbox) EnqueueAndNotify(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error) {
+	o.once.Do(func() {
+		close(o.entered)
+		<-o.release
+	})
+	return o.memOutbox.EnqueueAndNotify(rep)
+}
+
+// R4-C: once runJob enters the terminal handoff/enqueue section, a concurrent
+// ResumeActiveJob (e.g. OnReconnect during disk fsync) must be rejected by the
+// terminalHandoff admission gate without allocating R_active or publishing any
+// JobResumeRequest. The report must settle with the correct epoch afterwards.
+func TestR4CResumeBlockedDuringTerminalEnqueueAdmissionGate(t *testing.T) {
+	sink := &memSink{}
+	blocking := &blockingTerminalOutbox{
+		memOutbox: newMemOutbox(),
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(blocking.release) }) }
+	defer releaseAll()
+
+	var (
+		hooksMu sync.Mutex
+		events  []string
+	)
+	cfg := ManagerConfig{
+		HostID: "h-r4c-gate",
+		OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+			hooksMu.Lock()
+			events = append(events, "prepare:"+activeResumeRequestID)
+			hooksMu.Unlock()
+		},
+		OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+			hooksMu.Lock()
+			events = append(events, fmt.Sprintf("finalize:%s:e%d", activeResumeRequestID, promotedEpoch))
+			hooksMu.Unlock()
+		},
+	}
+	exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+		return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+	}}
+	mgr, err := NewManager(cfg, exec, sink, blocking, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	const (
+		jobID      int64  = 9415
+		leaseToken uint64 = 84
+	)
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r4c-gate", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: "h-r4c-gate", DeviceSerial: "S-R4C-GATE", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "s3-launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runJob never entered terminal enqueue")
+	}
+
+	// Precondition: terminal gate is closed before enqueue while activeJobs is
+	// still registered and no R_active exists yet.
+	mgr.mu.Lock()
+	gateSet := mgr.terminalHandoff[jobID]
+	_, stillActive := mgr.activeJobs[jobID]
+	ledgerLen := len(mgr.resumeRequests)
+	mgr.mu.Unlock()
+	if !gateSet || !stillActive || ledgerLen != 0 {
+		t.Fatalf("precondition failed: gate=%v active=%v resumeRequests=%d", gateSet, stillActive, ledgerLen)
+	}
+
+	type resumeResult struct {
+		resp *agentv2.JobResumeResponse
+		err  error
+	}
+	resumeCh := make(chan resumeResult, 1)
+	go func() {
+		resp, e := mgr.ResumeActiveJob(context.Background(), jobID, 1, 100*time.Millisecond, time.Millisecond)
+		resumeCh <- resumeResult{resp: resp, err: e}
+	}()
+	var res resumeResult
+	select {
+	case res = <-resumeCh:
+	case <-time.After(time.Second):
+		releaseAll()
+		t.Fatalf("ResumeActiveJob was not rejected promptly by terminalHandoff gate")
+	}
+	if res.err != nil && !errors.Is(res.err, ErrJobNotActive) {
+		releaseAll()
+		t.Fatalf("ResumeActiveJob during terminal enqueue err = %v, want ErrJobNotActive", res.err)
+	}
+	if res.err == nil || res.resp != nil {
+		releaseAll()
+		t.Fatalf("ResumeActiveJob during terminal enqueue = (%+v, %v), want (nil, ErrJobNotActive)", res.resp, res.err)
+	}
+	if got := len(resumeSinkResumes(sink)); got != 0 {
+		releaseAll()
+		t.Fatalf("JobResumeRequests published during terminal enqueue: %d", got)
+	}
+	mgr.mu.Lock()
+	gateStillSet := mgr.terminalHandoff[jobID]
+	ledgerLen = len(mgr.resumeRequests)
+	mgr.mu.Unlock()
+	if !gateStillSet || ledgerLen != 0 {
+		releaseAll()
+		t.Fatalf("R4-C gate leaked/allowed allocation during enqueue: gate=%v resumeRequests=%d",
+			gateStillSet, ledgerLen)
+	}
+
+	releaseAll()
+	rep := blocking.waitReport(t, 2*time.Second)
+	mgr.Wait()
+	if rep.GetExecutionEpoch() != 1 {
+		t.Fatalf("terminal report epoch = %d, want 1", rep.GetExecutionEpoch())
+	}
+	mgr.mu.Lock()
+	_, thLeft := mgr.terminalHandoff[jobID]
+	_, rrLeft := mgr.resumeRequests[jobID]
+	_, activeLeft := mgr.activeJobs[jobID]
+	mgr.mu.Unlock()
+	if thLeft || rrLeft || activeLeft {
+		t.Fatalf("ledger leak after terminal completion: terminalHandoff=%v resumeRequests=%v active=%v",
+			thLeft, rrLeft, activeLeft)
+	}
+	hooksMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	hooksMu.Unlock()
+	// OnPrepare must not fire without R_active; only the unconditional finalize
+	// callback is invoked with an empty request id and the unchanged epoch.
+	if len(gotEvents) != 1 || gotEvents[0] != "finalize::e1" {
+		t.Fatalf("unexpected handoff hooks without R_active: %v", gotEvents)
+	}
 }

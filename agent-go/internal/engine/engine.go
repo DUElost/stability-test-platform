@@ -177,18 +177,20 @@ type Manager struct {
 	bySerial        map[string]int64
 	highWaterEpochs map[int64]uint64
 	resumeInFlight  map[int64]bool
-	wg              sync.WaitGroup
-
-	// resumeReqMu guards the per-job stable recovery request_id ledger. Each
-	// (jobID, from_epoch) pair keeps one stable business idempotency
-	// request_id across all retries and reconnect waves; a new epoch allocates
-	// a fresh random request_id.
-	resumeReqMu    sync.Mutex
+	// terminalHandoff closes new active-resume admission once runJob enters
+	// the terminal handoff/enqueue section (#4776 R4-C). Guarded by mu.
+	terminalHandoff map[int64]bool
+	// resumeRequests is the per-job stable recovery request_id ledger. Each
+	// (jobID, from_epoch) pair keeps one stable idempotency request_id across
+	// retries and reconnect waves; a new epoch allocates a fresh random ID.
+	// Guarded by mu together with terminalHandoff so the terminal handoff
+	// snapshot and resume admission share one atomic critical section.
 	resumeRequests map[int64]*resumeRequestState
 	// resumePubNonce + resumePubSeq make every JobResumeRequest publish carry a
 	// unique Nats-Msg-Id so JetStream's duplicate window never swallows retries.
 	resumePubNonce string
 	resumePubSeq   atomic.Uint64
+	wg             sync.WaitGroup
 
 	progressMu     sync.RWMutex
 	latestProgress map[int64]*agentv2.StageProgressEvent
@@ -295,6 +297,7 @@ func NewManager(
 		bySerial:         make(map[string]int64),
 		highWaterEpochs:  make(map[int64]uint64),
 		resumeInFlight:   make(map[int64]bool),
+		terminalHandoff:  make(map[int64]bool),
 		resumeRequests:   make(map[int64]*resumeRequestState),
 		resumePubNonce:   generateResumePubNonce(),
 		latestProgress:   make(map[int64]*agentv2.StageProgressEvent),
@@ -533,11 +536,12 @@ func (m *Manager) RequestResume(ctx context.Context, jobID int64, requestID stri
 	}
 	m.mu.Lock()
 	handle, ok := m.activeJobs[jobID]
+	inHandoff := m.terminalHandoff[jobID]
 	m.mu.Unlock()
-	if !ok {
+	if !ok || inHandoff {
 		return nil, ErrJobNotActive
 	}
-	return m.requestResumeAtEpoch(ctx, handle, jobID, requestID, attempt, handle.currentEpoch())
+	return m.requestResumeAtEpoch(ctx, handle, jobID, requestID, attempt, handle.currentEpoch(), true)
 }
 
 func (m *Manager) requestResumeAtEpoch(
@@ -547,6 +551,7 @@ func (m *Manager) requestResumeAtEpoch(
 	requestID string,
 	attempt uint32,
 	epoch uint64,
+	checkHandoff bool,
 ) (*agentv2.JobResumeResponse, error) {
 	ch := make(chan resumeOutcome, 1)
 	handle.resumeMu.Lock()
@@ -575,6 +580,17 @@ func (m *Manager) requestResumeAtEpoch(
 		Payload: &agentv2.Envelope_JobResumeRequest{
 			JobResumeRequest: req,
 		},
+	}
+	if checkHandoff {
+		// Public RequestResume must not publish once the job entered terminal
+		// handoff / active removal (#4776 R4-C).
+		m.mu.Lock()
+		_, active := m.activeJobs[jobID]
+		inHandoff := m.terminalHandoff[jobID]
+		m.mu.Unlock()
+		if !active || inHandoff {
+			return nil, ErrJobNotActive
+		}
 	}
 	// request_id is the stable business idempotency key; Nats-Msg-Id must be
 	// unique per publish so JetStream's duplicate window never swallows retries.
@@ -670,15 +686,12 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 	return nil
 }
 
-// activeResumeRequestID returns the stable request_id allocated for jobID's
-// recovery from epoch, if any. Used at terminal completion to carry an
-// unresolved active recovery handshake into the outbox handoff (#4776 R4-B).
-func (m *Manager) activeResumeRequestID(jobID int64, epoch uint64) string {
+// activeResumeRequestIDLocked returns the stable request_id allocated for
+// jobID's recovery from epoch, if any. Caller must hold m.mu.
+func (m *Manager) activeResumeRequestIDLocked(jobID int64, epoch uint64) string {
 	if jobID <= 0 || epoch == 0 {
 		return ""
 	}
-	m.resumeReqMu.Lock()
-	defer m.resumeReqMu.Unlock()
 	st := m.resumeRequests[jobID]
 	if st == nil || st.epoch != epoch || st.requestID == "" {
 		return ""
@@ -686,13 +699,11 @@ func (m *Manager) activeResumeRequestID(jobID int64, epoch uint64) string {
 	return st.requestID
 }
 
-// stableResumeRequestID returns the stable business idempotency request_id for
-// jobID's recovery from forEpoch. Every retry and reconnect wave while the job
-// remains at forEpoch reuses the same request_id (Unit 2 branch A/A2 replay);
-// only an actual epoch advance allocates a fresh random request_id.
-func (m *Manager) stableResumeRequestID(jobID int64, forEpoch uint64) string {
-	m.resumeReqMu.Lock()
-	defer m.resumeReqMu.Unlock()
+// stableResumeRequestIDLocked returns the stable business idempotency
+// request_id for jobID's recovery from forEpoch. Caller must hold m.mu so that
+// admission (terminalHandoff check), allocation and the terminal handoff
+// snapshot are one atomic critical section (#4776 R4-C).
+func (m *Manager) stableResumeRequestIDLocked(jobID int64, forEpoch uint64) string {
 	if m.resumeRequests == nil {
 		m.resumeRequests = make(map[int64]*resumeRequestState)
 	}
@@ -774,7 +785,7 @@ func (m *Manager) ResumeActiveJob(
 
 	m.mu.Lock()
 	handle, ok := m.activeJobs[jobID]
-	if !ok {
+	if !ok || m.terminalHandoff[jobID] {
 		m.mu.Unlock()
 		return nil, ErrJobNotActive
 	}
@@ -799,21 +810,23 @@ func (m *Manager) ResumeActiveJob(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// R4-C admission gate: activeJobs membership, terminalHandoff, abort
+		// state, epoch snapshot and stable request_id allocation all happen in
+		// ONE m.mu critical section. If runJob entered terminal handoff first,
+		// we exit without allocating or publishing; if we got m.mu first, our
+		// R_active is guaranteed visible to runJob's handoff snapshot.
 		m.mu.Lock()
 		curHandle, active := m.activeJobs[jobID]
-		m.mu.Unlock()
-		if !active || curHandle == nil || curHandle != handle {
-			return nil, ErrJobNotActive
-		}
-		if handle.snapshotAbort() != nil {
-			// The job is already terminating (operator abort, shutdown, or a
-			// previous resume rejection); a resume handshake is moot.
+		if !active || curHandle == nil || curHandle != handle ||
+			m.terminalHandoff[jobID] || handle.snapshotAbort() != nil {
+			m.mu.Unlock()
 			return nil, ErrJobNotActive
 		}
 		sentEpoch := handle.currentEpoch()
-		requestID := m.stableResumeRequestID(jobID, sentEpoch)
+		requestID := m.stableResumeRequestIDLocked(jobID, sentEpoch)
+		m.mu.Unlock()
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
-		resp, err := m.requestResumeAtEpoch(attemptCtx, handle, jobID, requestID, uint32(attempt), sentEpoch)
+		resp, err := m.requestResumeAtEpoch(attemptCtx, handle, jobID, requestID, uint32(attempt), sentEpoch, false)
 		cancelAttempt()
 		if err == nil && resp != nil {
 			if resp.GetGranted() {
@@ -1648,7 +1661,21 @@ func (m *Manager) runJob(
 	}
 	metricsBytes, _ := json.Marshal(launchMetrics)
 
+	// R4-C terminal handoff admission gate: one m.mu critical section closes
+	// new active-resume admission (terminalHandoff[jobID]=true), snapshots the
+	// final epoch and captures any already-allocated R_active. This guarantees
+	// either ResumeActiveJob wins m.mu first (its R_active is observed here and
+	// handed off) or runJob wins first (ResumeActiveJob exits without allocating
+	// or publishing a stray R_active during the durable enqueue window).
+	m.mu.Lock()
+	if m.terminalHandoff == nil {
+		m.terminalHandoff = make(map[int64]bool)
+	}
+	m.terminalHandoff[info.JobID] = true
 	finalEpoch := handle.currentEpoch()
+	activeResumeRequestID := m.activeResumeRequestIDLocked(info.JobID, finalEpoch)
+	m.mu.Unlock()
+
 	sortedDisarms := mapToSortedDisarmSlice(disarmResults)
 	completionID := fmt.Sprintf("comp-%d-e%d-l%d", info.JobID, finalEpoch, info.LeaseFencingToken)
 
@@ -1672,11 +1699,6 @@ func (m *Manager) runJob(
 		MetricsJson:        string(metricsBytes),
 		CompletedAtUnixMs:  m.cfg.Clock().UnixMilli(),
 	}
-
-	// Capture any unresolved active resume request_id for finalEpoch BEFORE
-	// enqueue so the handoff is visible to ACK/response handlers before the
-	// outbox dispatcher can wake up and publish the report (#4776 R4-B).
-	activeResumeRequestID := m.activeResumeRequestID(info.JobID, finalEpoch)
 
 	// Stop keepalive before the durable terminal enqueue: no KV writes may
 	// continue after the terminal report is handed to the outbox.
@@ -1702,19 +1724,19 @@ func (m *Manager) runJob(
 	// registration on failure would keep the device serial wedged forever with
 	// no recovery path after disk-full retries are exhausted.
 	m.mu.Lock()
-	m.recordHighWaterLocked(info.JobID, finalEpoch)
 	// Re-check the epoch under m.mu (which also guards HandleResumeResponse's
 	// epoch advancement) to detect a late granted=true that landed during the
-	// durable enqueue, then release the active registration.
+	// durable enqueue, then release the active registration and ALL per-job
+	// handoff ledger state (no map leaks on success or enqueue exhaustion).
 	latestEpoch := handle.currentEpoch()
+	m.recordHighWaterLocked(info.JobID, latestEpoch)
 	delete(m.activeJobs, info.JobID)
 	if m.bySerial[info.DeviceSerial] == info.JobID {
 		delete(m.bySerial, info.DeviceSerial)
 	}
-	m.mu.Unlock()
-	m.resumeReqMu.Lock()
+	delete(m.terminalHandoff, info.JobID)
 	delete(m.resumeRequests, info.JobID)
-	m.resumeReqMu.Unlock()
+	m.mu.Unlock()
 
 	if enqErr == nil && m.cfg.OnFinalizeTerminalResumeHandoff != nil {
 		// Lock-free finalize: promote a just-persisted e1 report if the epoch

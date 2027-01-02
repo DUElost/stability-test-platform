@@ -1915,3 +1915,152 @@ func TestOrdinaryStaleEpochAckWithoutHandoffStillCleans(t *testing.T) {
 		t.Fatalf("store.Len = %d, want 0 after ordinary stale_epoch ApplyAck", store.Len())
 	}
 }
+
+type blockingEnqueueOutbox struct {
+	*outbox.Dispatcher
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (o *blockingEnqueueOutbox) EnqueueAndNotify(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error) {
+	o.once.Do(func() {
+		close(o.entered)
+		<-o.release
+	})
+	return o.Dispatcher.EnqueueAndNotify(rep)
+}
+
+// R4-C counterexample turned positive: while a naturally completing job is
+// blocked inside enqueueTerminalReportWithRetry (e.g. disk fsync) and no
+// R_active existed at handoff entry, a concurrent ResumeActiveJob triggered by
+// OnReconnect must be rejected by the terminalHandoff gate (0 new R_active, 0
+// published requests). The e1 report must then settle as ACCEPTED(e1) rather
+// than being deleted by a stale_epoch ACK.
+func TestR4CResumeDuringTerminalEnqueueBlockedAndReportSettles(t *testing.T) {
+	const (
+		hostID     = "host-r4c-e2e"
+		jobID      = int64(94801)
+		leaseToken = uint64(107)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	peer := newUnit2HandoffPeer(true)
+	disp, err := outbox.NewDispatcher(store, peer, outbox.DispatcherConfig{
+		InitialRetry: 20 * time.Millisecond,
+		MaxRetry:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	blocking := &blockingEnqueueOutbox{
+		Dispatcher: disp,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(blocking.release) }) }
+	defer releaseAll()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(ctx, peer, store, disp, hostID, &wg, t.Logf)
+	coord.maxAttempts = 2
+	coord.attemptTimeout = 100 * time.Millisecond
+	coord.initialBackoff = 5 * time.Millisecond
+
+	mgr, err := engine.NewManager(engine.ManagerConfig{
+		HostID: hostID,
+		OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+			coord.RegisterHandoff(rep, activeResumeRequestID)
+		},
+		OnCancelTerminalResumeHandoff: func(completionID string) {
+			coord.ClearHandoff(completionID)
+		},
+		OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+			coord.FinalizeTerminalHandoff(rep, activeResumeRequestID, promotedEpoch)
+		},
+	}, daemonTestExecutor{}, peer, blocking, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	handler := buildCommandHandler(mgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+	peer.setHandler(handler)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = disp.Run(ctx)
+	}()
+
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r4c-e2e", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: hostID, DeviceSerial: "S-R4C-E2E", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("job never reached terminal enqueue")
+	}
+
+	// Concurrent OnReconnect-like ResumeActiveJob hits the terminal handoff
+	// window while activeJobs is still present.
+	resumeErrCh := make(chan error, 1)
+	go func() {
+		_, e := mgr.ResumeActiveJob(ctx, jobID, 1, 100*time.Millisecond, time.Millisecond)
+		resumeErrCh <- e
+	}()
+	var resumeErr error
+	select {
+	case resumeErr = <-resumeErrCh:
+	case <-time.After(2 * time.Second):
+		releaseAll()
+		t.Fatalf("ResumeActiveJob did not return during terminal enqueue")
+	}
+	// Always release the blocked enqueue before assertions so cleanup runs even
+	// under a mutation that lets ResumeActiveJob through.
+	releaseAll()
+	mgr.Wait()
+
+	if !errors.Is(resumeErr, engine.ErrJobNotActive) {
+		t.Fatalf("ResumeActiveJob during terminal enqueue err = %v, want ErrJobNotActive", resumeErr)
+	}
+	waitResumeRecoveryCondition(t, 4*time.Second, "e1 report accepted without resume", func() bool {
+		return store.Len() == 0
+	})
+	snap := peer.snapshot()
+	if len(snap.requests) != 0 {
+		t.Fatalf("JobResumeRequest published during terminal enqueue: %+v", snap.requests)
+	}
+	if snap.staleAcks != 0 {
+		t.Fatalf("stale_epoch ACKs = %d, want 0 (report must settle at e1)", snap.staleAcks)
+	}
+	if snap.acceptedAcks < 1 || snap.completedEpoch != 1 {
+		t.Fatalf("e1 report was not accepted: accepted=%d completedEpoch=%d", snap.acceptedAcks, snap.completedEpoch)
+	}
+	sawAcceptedE1 := false
+	for _, rep := range snap.completionReports {
+		if rep.GetJobId() == jobID && rep.GetExecutionEpoch() == 1 {
+			sawAcceptedE1 = true
+		}
+		if rep.GetExecutionEpoch() != 1 {
+			t.Fatalf("unexpected completion epoch %d in R4-C settlement", rep.GetExecutionEpoch())
+		}
+	}
+	if !sawAcceptedE1 {
+		t.Fatalf("no e1 completion report was replayed/accepted")
+	}
+
+	cancel()
+	waitGroupWait(t, &wg, 3*time.Second, "R4-C e2e cleanup")
+}

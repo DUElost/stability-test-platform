@@ -1203,6 +1203,15 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 				c.logf("outbox resume promote failed cid=%s job=%d err=%v", rep.GetCompletionId(), rep.GetJobId(), promoteErr)
 				return
 			}
+			if promoted == nil {
+				c.ClearHandoff(rep.GetCompletionId())
+				c.logf("outbox resume granted target already promoted/settled cid=%s job=%d epoch=%d->%d inherited_active=%t",
+					rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), resp.GetGrantedExecutionEpoch(), inherited)
+				if c.disp != nil {
+					c.disp.Notify()
+				}
+				return
+			}
 			c.ClearHandoff(rep.GetCompletionId())
 			c.logf("outbox resume granted cid=%s job=%d epoch=%d->%d completion_id=%s changed=%t inherited_active=%t",
 				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), changed, inherited)
