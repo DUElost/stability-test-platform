@@ -779,3 +779,104 @@ func TestStoreOpenDedupePreservesDifferentJobsAndLeaseTokens(t *testing.T) {
 		}
 	}
 }
+
+// R4-A: PromoteByJobFence atomically promotes the matching (job_id, lease_token)
+// lower-epoch outbox report after a late granted JobResumeResponse.
+func TestStorePromoteByJobFence(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	targetID := "comp-95001-e1-l91"
+	target := sampleCompletion(targetID, 95001)
+	target.ExecutionEpoch = 1
+	target.LeaseFencingToken = 91
+	savedTarget, err := store.Enqueue(target)
+	if err != nil {
+		t.Fatalf("Enqueue(target): %v", err)
+	}
+	oldDigest := savedTarget.GetTerminalPayloadDigest()
+
+	otherJob := sampleCompletion("comp-95002-e1-l91", 95002)
+	otherJob.ExecutionEpoch = 1
+	otherJob.LeaseFencingToken = 91
+	if _, err := store.Enqueue(otherJob); err != nil {
+		t.Fatalf("Enqueue(otherJob): %v", err)
+	}
+	otherToken := sampleCompletion("comp-95001-e1-l92", 95001)
+	otherToken.ExecutionEpoch = 1
+	otherToken.LeaseFencingToken = 92
+	if _, err := store.Enqueue(otherToken); err != nil {
+		t.Fatalf("Enqueue(otherToken): %v", err)
+	}
+	if store.Len() != 3 {
+		t.Fatalf("precondition Len = %d, want 3", store.Len())
+	}
+
+	// No matching lower-epoch entries -> no-op.
+	if oldID, promoted, changed, err := store.PromoteByJobFence(99999, 91, 2); oldID != "" || promoted != nil || changed || err != nil {
+		t.Fatalf("PromoteByJobFence(no job) = (%q, %v, %v, %v)", oldID, promoted, changed, err)
+	}
+	if oldID, promoted, changed, err := store.PromoteByJobFence(95001, 999, 2); oldID != "" || promoted != nil || changed || err != nil {
+		t.Fatalf("PromoteByJobFence(no token) = (%q, %v, %v, %v)", oldID, promoted, changed, err)
+	}
+	if oldID, promoted, changed, err := store.PromoteByJobFence(95001, 91, 1); oldID != "" || promoted != nil || changed || err != nil {
+		t.Fatalf("PromoteByJobFence(not lower epoch) = (%q, %v, %v, %v)", oldID, promoted, changed, err)
+	}
+
+	oldID, promoted, changed, err := store.PromoteByJobFence(95001, 91, 2)
+	if err != nil {
+		t.Fatalf("PromoteByJobFence: %v", err)
+	}
+	if !changed || oldID != targetID || promoted == nil {
+		t.Fatalf("PromoteByJobFence = (old=%q promoted=%v changed=%v), want promoted %s", oldID, promoted, changed, targetID)
+	}
+	newID := "comp-95001-e2-l91"
+	if promoted.GetCompletionId() != newID ||
+		promoted.GetExecutionEpoch() != 2 ||
+		promoted.GetJobId() != 95001 ||
+		promoted.GetLeaseFencingToken() != 91 {
+		t.Fatalf("unexpected promoted report: %+v", promoted)
+	}
+	wantDigest, err := ComputeTerminalPayloadDigest(promoted)
+	if err != nil {
+		t.Fatalf("ComputeTerminalPayloadDigest: %v", err)
+	}
+	if promoted.GetTerminalPayloadDigest() != wantDigest || promoted.GetTerminalPayloadDigest() == oldDigest {
+		t.Fatalf("digest not recomputed: got=%q want=%q old=%q",
+			promoted.GetTerminalPayloadDigest(), wantDigest, oldDigest)
+	}
+	if store.Len() != 3 {
+		t.Fatalf("Len after promote = %d, want 3", store.Len())
+	}
+	if _, ok := store.Get(targetID); ok {
+		t.Fatalf("old completion_id still present after PromoteByJobFence")
+	}
+	if _, ok := store.Get(newID); !ok {
+		t.Fatalf("promoted completion_id missing after PromoteByJobFence")
+	}
+	for _, untouched := range []string{"comp-95002-e1-l91", "comp-95001-e1-l92"} {
+		if _, ok := store.Get(untouched); !ok {
+			t.Fatalf("unrelated entry %s removed by PromoteByJobFence", untouched)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, targetID+".pb")); !os.IsNotExist(err) {
+		t.Fatalf("old target .pb still present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, newID+".pb")); err != nil {
+		t.Fatalf("promoted target .pb missing: %v", err)
+	}
+
+	reloaded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(reloaded): %v", err)
+	}
+	if reloaded.Len() != 3 {
+		t.Fatalf("reloaded.Len = %d, want 3", reloaded.Len())
+	}
+	got, ok := reloaded.Get(newID)
+	if !ok || got.GetExecutionEpoch() != 2 || got.GetTerminalPayloadDigest() != wantDigest {
+		t.Fatalf("reloaded promoted entry mismatch: ok=%v rep=%+v", ok, got)
+	}
+}

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1299,4 +1300,341 @@ func TestResumeActiveJobLateGrantDuringBackoffStopsRetries(t *testing.T) {
 		rep.GetExecutionEpoch() != 2 {
 		t.Fatalf("unexpected completion: status=%v epoch=%d", rep.GetTerminalStatus(), rep.GetExecutionEpoch())
 	}
+}
+
+type hookTerminalOutbox struct {
+	*memOutbox
+	mu        sync.Mutex
+	eventsMu  *sync.Mutex
+	events    *[]string
+	onEnqueue func(rep *agentv2.JobCompletionReport)
+}
+
+func (o *hookTerminalOutbox) EnqueueAndNotify(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error) {
+	if o.events != nil && o.eventsMu != nil {
+		o.eventsMu.Lock()
+		*o.events = append(*o.events, "enqueue")
+		o.eventsMu.Unlock()
+	}
+	if o.onEnqueue != nil {
+		o.onEnqueue(rep)
+	}
+	return o.memOutbox.EnqueueAndNotify(rep)
+}
+
+type failingTerminalOutbox struct {
+	calls atomic.Int32
+}
+
+func (o *failingTerminalOutbox) EnqueueAndNotify(*agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error) {
+	o.calls.Add(1)
+	return nil, errors.New("simulated disk full")
+}
+
+func TestTerminalResumeHandoffHooksLifecycle(t *testing.T) {
+	newHookedJob := func(t *testing.T, hostID string, outbox CompletionOutbox, hooks *ManagerConfig, sink EventSink) (*Manager, *memOutbox, string, int64, uint64, chan struct{}, chan struct{}, chan struct{}) {
+		t.Helper()
+		launchStarted := make(chan struct{})
+		releaseLaunch := make(chan struct{})
+		var launchOnce sync.Once
+		exec := &funcExecutor{fn: func(_ context.Context, sctx StepContext) (StepResult, error) {
+			if sctx.Step.GetStepId() == "s3-launch" {
+				launchOnce.Do(func() { close(launchStarted) })
+				<-releaseLaunch
+				return StepResult{ExitCode: 0, ActivePID: 4004, LaunchVerified: true}, nil
+			}
+			return StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+		}}
+		var memOb *memOutbox
+		if ho, ok := outbox.(*hookTerminalOutbox); ok {
+			memOb = ho.memOutbox
+		} else {
+			memOb = newMemOutbox()
+		}
+		cfg := *hooks
+		manager, err := NewManager(cfg, exec, sink, outbox, nil, nil)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		const jobID int64 = 9414
+		const leaseToken uint64 = 83
+		if err := manager.Dispatch(&agentv2.StageDispatchCommand{
+			CommandId: "handoff-hook-" + hostID, PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+			HostId: hostID, DeviceSerial: "S-HOOK-1", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+			SpecialtyKey: "monkey",
+			Steps: []*agentv2.StageStepSpec{
+				{StepId: "s3-launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+				{StepId: "s5a", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		select {
+		case <-launchStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("launch never started")
+		}
+		return manager, memOb, fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken), jobID, leaseToken, launchStarted, releaseLaunch, make(chan struct{})
+	}
+
+	t.Run("prepare_before_enqueue_and_finalize_after_release", func(t *testing.T) {
+		sink := &memSink{}
+		var (
+			mu              sync.Mutex
+			events          []string
+			preparedReqID   string
+			finalizedReqID  string
+			finalizedEpoch  uint64
+			activeAtFinish  uint32
+			finalizeCalled  = make(chan struct{})
+			finalizeOnce    sync.Once
+			preparedReportI string
+		)
+		var mgr *Manager
+		cfg := ManagerConfig{
+			HostID: "h-hook-normal",
+			OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+				mu.Lock()
+				events = append(events, "prepare")
+				preparedReqID = activeResumeRequestID
+				preparedReportI = rep.GetCompletionId()
+				mu.Unlock()
+			},
+			OnCancelTerminalResumeHandoff: func(completionID string) {
+				mu.Lock()
+				events = append(events, "cancel")
+				mu.Unlock()
+			},
+			OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+				if mgr != nil {
+					activeAtFinish = mgr.ActiveJobCount()
+				}
+				mu.Lock()
+				events = append(events, "finalize")
+				finalizedReqID = activeResumeRequestID
+				finalizedEpoch = promotedEpoch
+				mu.Unlock()
+				finalizeOnce.Do(func() { close(finalizeCalled) })
+			},
+		}
+		outbox := &hookTerminalOutbox{memOutbox: newMemOutbox(), eventsMu: &mu, events: &events}
+		m, ob, wantCID, jobID, _, _, releaseLaunch, _ := newHookedJob(t, "h-hook-normal", outbox, &cfg, sink)
+		mgr = m
+		resumeDone := make(chan error, 1)
+		go func() {
+			_, e := m.ResumeActiveJob(context.Background(), jobID, 1, 2*time.Second, time.Millisecond)
+			resumeDone <- e
+		}()
+		waitUntil(t, 2*time.Second, "active resume request", func() bool { return len(resumeSinkResumes(sink)) == 1 })
+		reqID := resumeSinkResumes(sink)[0].GetRequestId()
+
+		close(releaseLaunch)
+		select {
+		case <-finalizeCalled:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("finalize hook was not called")
+		}
+		rep := ob.waitReport(t, 2*time.Second)
+		m.Wait()
+		select {
+		case <-resumeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ResumeActiveJob did not exit after natural completion")
+		}
+		if rep.GetCompletionId() != wantCID {
+			t.Fatalf("completion_id = %q, want %q", rep.GetCompletionId(), wantCID)
+		}
+		mu.Lock()
+		gotEvents := append([]string(nil), events...)
+		gotPrepared, gotFinalized, gotEpoch, gotCID := preparedReqID, finalizedReqID, finalizedEpoch, preparedReportI
+		mu.Unlock()
+		if gotPrepared != reqID || gotFinalized != reqID || gotCID != wantCID {
+			t.Fatalf("hook request_id mismatch: prepared=%q finalized=%q want=%q cid=%q", gotPrepared, gotFinalized, reqID, gotCID)
+		}
+		if gotEpoch != 1 {
+			t.Fatalf("finalize promotedEpoch = %d, want 1", gotEpoch)
+		}
+		if activeAtFinish != 0 {
+			t.Fatalf("activeJobs still non-empty at finalize: %d", activeAtFinish)
+		}
+		if len(gotEvents) != 3 || gotEvents[0] != "prepare" || gotEvents[1] != "enqueue" || gotEvents[2] != "finalize" {
+			t.Fatalf("hook ordering = %v, want [prepare enqueue finalize]", gotEvents)
+		}
+	})
+
+	t.Run("cancel_hook_when_enqueue_exhausted", func(t *testing.T) {
+		sink := &memSink{}
+		var (
+			mu             sync.Mutex
+			events         []string
+			cancelCID      string
+			finalizeCalled bool
+			prepareCID     string
+			prepareDone    = make(chan struct{})
+			prepareOnce    sync.Once
+		)
+		cfg := ManagerConfig{
+			HostID: "h-hook-cancel",
+			OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+				mu.Lock()
+				events = append(events, "prepare")
+				prepareCID = rep.GetCompletionId()
+				mu.Unlock()
+				prepareOnce.Do(func() { close(prepareDone) })
+			},
+			OnCancelTerminalResumeHandoff: func(completionID string) {
+				mu.Lock()
+				events = append(events, "cancel")
+				cancelCID = completionID
+				mu.Unlock()
+			},
+			OnFinalizeTerminalResumeHandoff: func(*agentv2.JobCompletionReport, string, uint64) {
+				mu.Lock()
+				finalizeCalled = true
+				mu.Unlock()
+			},
+		}
+		failOut := &failingTerminalOutbox{}
+		m, _, wantCID, jobID, _, _, releaseLaunch, _ := newHookedJob(t, "h-hook-cancel", failOut, &cfg, sink)
+		resumeDone := make(chan error, 1)
+		go func() {
+			_, e := m.ResumeActiveJob(context.Background(), jobID, 1, 2*time.Second, time.Millisecond)
+			resumeDone <- e
+		}()
+		waitUntil(t, 2*time.Second, "active resume request", func() bool { return len(resumeSinkResumes(sink)) == 1 })
+		close(releaseLaunch)
+		select {
+		case <-prepareDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("prepare hook was not called")
+		}
+		m.Wait()
+		select {
+		case <-resumeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ResumeActiveJob did not exit")
+		}
+		mu.Lock()
+		gotEvents := append([]string(nil), events...)
+		gotCancel, gotPrepared, gotFinalize := cancelCID, prepareCID, finalizeCalled
+		mu.Unlock()
+		if failOut.calls.Load() == 0 {
+			t.Fatalf("outbox enqueue was never attempted")
+		}
+		if gotPrepared != wantCID || gotCancel != wantCID {
+			t.Fatalf("prepare/cancel completion_id mismatch: prepare=%q cancel=%q want=%q", gotPrepared, gotCancel, wantCID)
+		}
+		if gotFinalize {
+			t.Fatalf("finalize hook must not be called when enqueue exhausted")
+		}
+		if len(gotEvents) != 2 || gotEvents[0] != "prepare" || gotEvents[1] != "cancel" {
+			t.Fatalf("hook events = %v, want [prepare cancel]", gotEvents)
+		}
+	})
+
+	t.Run("enqueue_epoch_race_finalize_promotes_immediately", func(t *testing.T) {
+		sink := &memSink{}
+		var (
+			mu             sync.Mutex
+			events         []string
+			preparedReqID  string
+			finalizedReqID string
+			finalizedEpoch uint64
+			rejectEpoch    uint64
+			resumeErr      error
+			finalizeSeen   = make(chan struct{})
+			finalizeOnce   sync.Once
+		)
+		var mgr *Manager
+		var activeReqID string
+		cfg := ManagerConfig{
+			HostID: "h-hook-race",
+			OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+				mu.Lock()
+				events = append(events, "prepare")
+				preparedReqID = activeResumeRequestID
+				rejectEpoch = rep.GetExecutionEpoch()
+				mu.Unlock()
+			},
+			OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+				mu.Lock()
+				events = append(events, "finalize")
+				finalizedReqID = activeResumeRequestID
+				finalizedEpoch = promotedEpoch
+				mu.Unlock()
+				finalizeOnce.Do(func() { close(finalizeSeen) })
+			},
+		}
+		outbox := &hookTerminalOutbox{memOutbox: newMemOutbox()}
+		outbox.eventsMu = &mu
+		outbox.events = &events
+		outbox.onEnqueue = func(rep *agentv2.JobCompletionReport) {
+			mu.Lock()
+			events = append(events, "enqueue-race-grant")
+			reqID := activeReqID
+			mu.Unlock()
+			err := mgr.HandleResumeResponse(&agentv2.JobResumeResponse{
+				RequestId:             reqID,
+				JobId:                 rep.GetJobId(),
+				Granted:               true,
+				GrantedExecutionEpoch: 2,
+				LeaseFencingToken:     rep.GetLeaseFencingToken(),
+			})
+			mu.Lock()
+			resumeErr = err
+			mu.Unlock()
+		}
+		m, ob, _, jobID, _, _, releaseLaunch, _ := newHookedJob(t, "h-hook-race", outbox, &cfg, sink)
+		mgr = m
+		resumeDone := make(chan error, 1)
+		go func() {
+			_, e := m.ResumeActiveJob(context.Background(), jobID, 1, 2*time.Second, time.Millisecond)
+			resumeDone <- e
+		}()
+		waitUntil(t, 2*time.Second, "active resume request", func() bool { return len(resumeSinkResumes(sink)) == 1 })
+		mu.Lock()
+		activeReqID = resumeSinkResumes(sink)[0].GetRequestId()
+		mu.Unlock()
+
+		close(releaseLaunch)
+		select {
+		case <-finalizeSeen:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("finalize hook was not called")
+		}
+		rep := ob.waitReport(t, 2*time.Second)
+		m.Wait()
+		select {
+		case err := <-resumeDone:
+			if err != nil {
+				t.Fatalf("ResumeActiveJob err = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ResumeActiveJob did not return after race grant")
+		}
+		if rep.GetExecutionEpoch() != 1 {
+			t.Fatalf("precondition: persisted report must carry epoch 1, got %d", rep.GetExecutionEpoch())
+		}
+		mu.Lock()
+		gotEvents := append([]string(nil), events...)
+		gotPrepared, gotFinalized, gotEpoch, gotErr := preparedReqID, finalizedReqID, finalizedEpoch, resumeErr
+		mu.Unlock()
+		if gotErr != nil {
+			t.Fatalf("HandleResumeResponse during enqueue err = %v", gotErr)
+		}
+		if gotPrepared != gotFinalized || gotPrepared == "" {
+			t.Fatalf("hook request_id mismatch: prepared=%q finalized=%q", gotPrepared, gotFinalized)
+		}
+		if gotEpoch != 2 {
+			t.Fatalf("finalize promotedEpoch = %d, want 2 (epoch advanced during enqueue)", gotEpoch)
+		}
+		if len(gotEvents) != 4 ||
+			gotEvents[0] != "prepare" ||
+			gotEvents[1] != "enqueue" ||
+			gotEvents[2] != "enqueue-race-grant" ||
+			gotEvents[3] != "finalize" {
+			t.Fatalf("hook events/order = %v, want [prepare enqueue enqueue-race-grant finalize]", gotEvents)
+		}
+		_ = rejectEpoch
+	})
 }

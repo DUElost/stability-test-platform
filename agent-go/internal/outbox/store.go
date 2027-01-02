@@ -322,7 +322,15 @@ func (s *Store) PromoteEpoch(
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.promoteEpochLocked(cleanID, expectedJobID, expectedLeaseToken, newEpoch)
+}
 
+func (s *Store) promoteEpochLocked(
+	cleanID string,
+	expectedJobID int64,
+	expectedLeaseToken uint64,
+	newEpoch uint64,
+) (*agentv2.JobCompletionReport, bool, error) {
 	stored, ok := s.entries[cleanID]
 	if !ok || stored == nil {
 		return nil, false, nil
@@ -397,6 +405,58 @@ func (s *Store) PromoteEpoch(
 	delete(s.entries, cleanID)
 	s.entries[promoted.CompletionId] = promoted
 	return proto.Clone(promoted).(*agentv2.JobCompletionReport), true, nil
+}
+
+// PromoteByJobFence atomically advances the highest-epoch pending report that
+// matches (jobID, leaseToken) and still has execution_epoch < newEpoch. It is
+// used to absorb a late granted JobResumeResponse that arrives after an active
+// job naturally completed and handed its report over to the outbox (#4776 R4).
+// Returns the superseded completion_id, the promoted report and whether an
+// entry was promoted. When no matching lower-epoch entry exists it returns
+// ("", nil, false, nil). The promotion reuses PromoteEpoch's crash-safe
+// write-new-then-delete-old ordering and digest recomputation.
+func (s *Store) PromoteByJobFence(
+	jobID int64,
+	leaseToken uint64,
+	newEpoch uint64,
+) (oldCompletionID string, promoted *agentv2.JobCompletionReport, changed bool, err error) {
+	if jobID <= 0 || leaseToken == 0 || newEpoch == 0 {
+		return "", nil, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var (
+		candidateID    string
+		candidateEpoch uint64
+	)
+	for completionID, rep := range s.entries {
+		if rep == nil {
+			continue
+		}
+		if rep.GetJobId() != jobID ||
+			rep.GetLeaseFencingToken() != leaseToken ||
+			rep.GetExecutionEpoch() >= newEpoch {
+			continue
+		}
+		ep := rep.GetExecutionEpoch()
+		if candidateID == "" || ep > candidateEpoch ||
+			(ep == candidateEpoch && completionID < candidateID) {
+			candidateID = completionID
+			candidateEpoch = ep
+		}
+	}
+	if candidateID == "" {
+		return "", nil, false, nil
+	}
+	promoted, changed, err = s.promoteEpochLocked(candidateID, jobID, leaseToken, newEpoch)
+	if err != nil {
+		return candidateID, nil, false, err
+	}
+	if !changed {
+		return candidateID, promoted, false, nil
+	}
+	return candidateID, promoted, true, nil
 }
 
 // HasJobEpoch reports whether an unacknowledged completion report for jobID

@@ -426,6 +426,14 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 		return fmt.Errorf("stp-agent: init outbox dispatcher: %w", err)
 	}
 
+	// Shared runtime context + outbox resume handoff coordinator are created
+	// before the engine so terminal handoff lifecycle hooks can bind to them
+	// (#4776 R4-B). The context only propagates cancellation before loops start.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	var wg sync.WaitGroup
+	resumeCoord := newOutboxResumeCoordinator(runCtx, nc, obStore, obDisp, cfg.HostID, &wg, logf)
+
 	executor := opts.Executor
 	if executor == nil {
 		runner := &execrunner.Runner{
@@ -449,6 +457,15 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 			Custom4CProgressSink:   nc,
 			OnError: func(jobID int64, stage string, err error) {
 				logf("engine job=%d stage=%s err=%v", jobID, stage, err)
+			},
+			OnPrepareTerminalResumeHandoff: func(report *agentv2.JobCompletionReport, activeResumeRequestID string) {
+				resumeCoord.RegisterHandoff(report, activeResumeRequestID)
+			},
+			OnCancelTerminalResumeHandoff: func(completionID string) {
+				resumeCoord.ClearHandoff(completionID)
+			},
+			OnFinalizeTerminalResumeHandoff: func(report *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+				resumeCoord.FinalizeTerminalHandoff(report, activeResumeRequestID, promotedEpoch)
 			},
 		},
 		executor,
@@ -585,14 +602,8 @@ func RunWithOptions(ctx context.Context, cfg Config, logf func(string, ...any), 
 	}
 
 	// 4. Launch coordinated background loops: outbox replay, telemetry, release-result flush, and STP_COMMANDS consumer.
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	var wg sync.WaitGroup
 	errCh := make(chan error, 4)
 	restartCh := make(chan struct{}, 1)
-
-	resumeCoord := newOutboxResumeCoordinator(runCtx, nc, obStore, obDisp, cfg.HostID, &wg, logf)
 
 	wg.Add(1)
 	go func() {
@@ -802,13 +813,24 @@ const (
 	defaultOutboxResumeInitialBackoff = 2 * time.Second
 )
 
+// outboxResumeHandoff tracks an unresolved active-job recovery request_id that
+// must be inherited by the outbox coordinator across the active→outbox
+// lifecycle transition (#4776 R4).
+type outboxResumeHandoff struct {
+	requestID  string
+	jobID      int64
+	epoch      uint64
+	leaseToken uint64
+}
+
 // outboxResumeCoordinator resolves durable outbox entries whose terminal
 // JobCompletionAck reported unknown_job_requires_resume_handshake or
-// lease_expired. It runs at most one bounded JobResumeRequest/Response
-// handshake per (job_id, completion_id), promotes the outbox entry to the
-// granted epoch, deletes it only on a definitive Class 1 rejection, and never
-// deletes a report on transient failures, ambiguous stale-epoch rejections, or
-// timeouts.
+// lease_expired, and absorbs late active-job grants / stale_epoch ACKs across
+// the active→outbox handoff window. It runs at most one bounded
+// JobResumeRequest/Response handshake per (job_id, completion_id), promotes the
+// outbox entry to the granted epoch, deletes it only on a definitive Class 1
+// rejection, and never deletes a report on transient failures, ambiguous
+// stale-epoch rejections, or timeouts.
 type outboxResumeCoordinator struct {
 	ctx       context.Context
 	pub       outbox.EnvelopePublisher
@@ -824,9 +846,10 @@ type outboxResumeCoordinator struct {
 	attemptTimeout time.Duration
 	initialBackoff time.Duration
 
-	mu      sync.Mutex
-	active  map[string]struct{}
-	pending map[string]chan *agentv2.JobResumeResponse
+	mu       sync.Mutex
+	active   map[string]struct{}
+	pending  map[string]chan *agentv2.JobResumeResponse
+	handoffs map[string]outboxResumeHandoff
 }
 
 func newOutboxResumeCoordinator(
@@ -855,6 +878,7 @@ func newOutboxResumeCoordinator(
 		initialBackoff: defaultOutboxResumeInitialBackoff,
 		active:         make(map[string]struct{}),
 		pending:        make(map[string]chan *agentv2.JobResumeResponse),
+		handoffs:       make(map[string]outboxResumeHandoff),
 	}
 }
 
@@ -902,24 +926,194 @@ func (c *outboxResumeCoordinator) Trigger(rep *agentv2.JobCompletionReport) {
 
 // HandleResponse routes a JobResumeResponse delivered while the job is no
 // longer active in the engine to the pending outbox resume attempt.
+//
+// If no waiter matches and the response is granted=true, the late grant is
+// absorbed by promoting any matching lower-epoch outbox report by
+// (job_id, lease_fencing_token) (R4-A). Unmatched granted=false responses are
+// ignored with a log and never delete disk state (R1).
 func (c *outboxResumeCoordinator) HandleResponse(resp *agentv2.JobResumeResponse) {
 	if c == nil || resp == nil {
 		return
 	}
 	requestID := strings.TrimSpace(resp.GetRequestId())
-	if requestID == "" {
+	if requestID != "" {
+		c.mu.Lock()
+		ch := c.pending[requestID]
+		c.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- proto.Clone(resp).(*agentv2.JobResumeResponse):
+			default:
+			}
+			return
+		}
+	}
+	if !resp.GetGranted() {
+		c.logf("ignoring unmatched JobResumeResponse granted=false request_id=%s job=%d reject_reason=%q; keeping outbox entry",
+			requestID, resp.GetJobId(), strings.TrimSpace(resp.GetRejectReason()))
+		return
+	}
+	if resp.GetJobId() <= 0 || resp.GetLeaseFencingToken() <= 0 || resp.GetGrantedExecutionEpoch() <= 0 || c.store == nil {
+		return
+	}
+	oldID, promoted, changed, err := c.store.PromoteByJobFence(
+		resp.GetJobId(),
+		resp.GetLeaseFencingToken(),
+		resp.GetGrantedExecutionEpoch(),
+	)
+	if err != nil {
+		c.logf("WARN outbox late granted PromoteByJobFence failed job=%d token=%d epoch=%d err=%v",
+			resp.GetJobId(), resp.GetLeaseFencingToken(), resp.GetGrantedExecutionEpoch(), err)
+		return
+	}
+	if !changed || promoted == nil {
+		return
+	}
+	c.ClearHandoff(oldID)
+	c.logf("outbox late granted promoted cid=%s job=%d epoch->%d completion_id=%s request_id=%s",
+		oldID, resp.GetJobId(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), requestID)
+	if c.disp != nil {
+		c.disp.Notify()
+	}
+}
+
+// RegisterHandoff records an unresolved active-job recovery request_id for a
+// terminal completion report before it is durably enqueued. run() inherits
+// this request_id so Unit 2 branch A/A2 idempotent replay recognizes it.
+func (c *outboxResumeCoordinator) RegisterHandoff(report *agentv2.JobCompletionReport, activeResumeRequestID string) {
+	if c == nil || report == nil ||
+		report.GetJobId() <= 0 ||
+		strings.TrimSpace(report.GetCompletionId()) == "" ||
+		strings.TrimSpace(activeResumeRequestID) == "" {
+		return
+	}
+	completionID := report.GetCompletionId()
+	c.mu.Lock()
+	if c.handoffs == nil {
+		c.handoffs = make(map[string]outboxResumeHandoff)
+	}
+	c.handoffs[completionID] = outboxResumeHandoff{
+		requestID:  activeResumeRequestID,
+		jobID:      report.GetJobId(),
+		epoch:      report.GetExecutionEpoch(),
+		leaseToken: report.GetLeaseFencingToken(),
+	}
+	c.mu.Unlock()
+	c.logf("outbox terminal resume handoff registered cid=%s job=%d epoch=%d lease=%d request_id=%s",
+		completionID, report.GetJobId(), report.GetExecutionEpoch(), report.GetLeaseFencingToken(), activeResumeRequestID)
+}
+
+// ClearHandoff removes the pending handoff marker for completionID.
+func (c *outboxResumeCoordinator) ClearHandoff(completionID string) {
+	if c == nil {
+		return
+	}
+	cleanID := strings.TrimSpace(completionID)
+	if cleanID == "" {
 		return
 	}
 	c.mu.Lock()
-	ch := c.pending[requestID]
+	delete(c.handoffs, cleanID)
 	c.mu.Unlock()
-	if ch == nil {
+}
+
+// InterceptStaleEpochAck reports whether a normal completion ACK with
+// detail="stale_epoch" belongs to a pending active→outbox handoff whose
+// inherited request_id is still being verified. Such an ACK must NOT delete the
+// unsettled report; ordinary stale_epoch ACKs without a fence-matching handoff
+// keep the existing ApplyAck cleanup path.
+func (c *outboxResumeCoordinator) InterceptStaleEpochAck(ack *agentv2.JobCompletionAck) bool {
+	if c == nil || ack == nil {
+		return false
+	}
+	if ack.GetAckStatus() != agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE ||
+		strings.TrimSpace(ack.GetDetail()) != "stale_epoch" {
+		return false
+	}
+	completionID := strings.TrimSpace(ack.GetCompletionId())
+	if completionID == "" {
+		return false
+	}
+	c.mu.Lock()
+	h, ok := c.handoffs[completionID]
+	c.mu.Unlock()
+	if !ok || strings.TrimSpace(h.requestID) == "" {
+		return false
+	}
+	return h.jobID == ack.GetJobId() &&
+		h.epoch == ack.GetExecutionEpoch() &&
+		h.leaseToken == ack.GetLeaseFencingToken()
+}
+
+// requestIDFor returns the inherited R_active request_id for rep when a
+// fence-matching handoff is registered.
+func (c *outboxResumeCoordinator) requestIDFor(rep *agentv2.JobCompletionReport) (string, bool) {
+	if c == nil || rep == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	h, ok := c.handoffs[rep.GetCompletionId()]
+	c.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	if strings.TrimSpace(h.requestID) == "" ||
+		h.jobID != rep.GetJobId() ||
+		h.epoch != rep.GetExecutionEpoch() ||
+		h.leaseToken != rep.GetLeaseFencingToken() {
+		return "", false
+	}
+	return h.requestID, true
+}
+
+// FinalizeTerminalHandoff runs after the terminal report has been durably
+// enqueued and the active handle has been released. When the epoch advanced
+// during enqueue (late granted=true), it promotes the freshly persisted report
+// immediately; otherwise it triggers the single-flight coordinator using the
+// inherited R_active handoff.
+func (c *outboxResumeCoordinator) FinalizeTerminalHandoff(
+	report *agentv2.JobCompletionReport,
+	activeResumeRequestID string,
+	promotedEpoch uint64,
+) {
+	if c == nil || report == nil {
 		return
 	}
-	select {
-	case ch <- proto.Clone(resp).(*agentv2.JobResumeResponse):
-	default:
+	if promotedEpoch > report.GetExecutionEpoch() {
+		if c.store != nil {
+			promoted, changed, err := c.store.PromoteEpoch(
+				report.GetCompletionId(),
+				report.GetJobId(),
+				report.GetLeaseFencingToken(),
+				promotedEpoch,
+			)
+			if err != nil {
+				c.logf("WARN outbox terminal handoff promote failed cid=%s job=%d epoch=%d->%d err=%v",
+					report.GetCompletionId(), report.GetJobId(), report.GetExecutionEpoch(), promotedEpoch, err)
+				return
+			}
+			c.ClearHandoff(report.GetCompletionId())
+			if promoted != nil {
+				c.logf("outbox terminal handoff promoted cid=%s job=%d epoch=%d->%d completion_id=%s changed=%t",
+					report.GetCompletionId(), report.GetJobId(), report.GetExecutionEpoch(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), changed)
+			} else {
+				c.logf("outbox terminal handoff target already settled cid=%s job=%d epoch=%d->%d",
+					report.GetCompletionId(), report.GetJobId(), report.GetExecutionEpoch(), promotedEpoch)
+			}
+		} else {
+			c.ClearHandoff(report.GetCompletionId())
+		}
+		if c.disp != nil {
+			c.disp.Notify()
+		}
+		return
 	}
+	if strings.TrimSpace(activeResumeRequestID) == "" {
+		return
+	}
+	// OnPrepareTerminalResumeHandoff already registered handoffs[completionID];
+	// Trigger starts the bounded handshake that inherits R_active.
+	c.Trigger(report)
 }
 
 func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
@@ -939,9 +1133,14 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 		c.logf("outbox resume skipped cid=%s job=%d: nil outbox store", rep.GetCompletionId(), rep.GetJobId())
 		return
 	}
-	// Stable business idempotency key across attempts, trigger waves and process
-	// restarts (Unit 2 branch A/A2 replay); Nats-Msg-Id stays unique per publish.
-	requestID := outboxResumeRequestID(rep)
+	// Inherit an unresolved active R_active request_id across the active→outbox
+	// handoff; otherwise fall back to the deterministic outbox request_id across
+	// attempts, trigger waves and process restarts. Nats-Msg-Id stays unique per
+	// publish.
+	requestID, inherited := c.requestIDFor(rep)
+	if !inherited {
+		requestID = outboxResumeRequestID(rep)
+	}
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if c.ctx == nil || c.ctx.Err() != nil {
@@ -1004,8 +1203,9 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 				c.logf("outbox resume promote failed cid=%s job=%d err=%v", rep.GetCompletionId(), rep.GetJobId(), promoteErr)
 				return
 			}
-			c.logf("outbox resume granted cid=%s job=%d epoch=%d->%d completion_id=%s changed=%t",
-				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), changed)
+			c.ClearHandoff(rep.GetCompletionId())
+			c.logf("outbox resume granted cid=%s job=%d epoch=%d->%d completion_id=%s changed=%t inherited_active=%t",
+				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), promoted.GetExecutionEpoch(), promoted.GetCompletionId(), changed, inherited)
 			if c.disp != nil {
 				c.disp.Notify()
 			}
@@ -1024,15 +1224,26 @@ func (c *outboxResumeCoordinator) run(rep *agentv2.JobCompletionReport) {
 		}
 		reason := strings.TrimSpace(resp.GetRejectReason())
 		if !isDefinitiveOutboxRejectReason(reason) {
-			// Class 2 (stale_execution_epoch) / unknown reason: never delete a
-			// durable report from the resume coordinator (one-way disk gate).
-			// Keep it and let the normal completion-report/ACK chain converge.
-			c.logf("WARN outbox resume non-definitive rejection cid=%s job=%d epoch=%d reason=%q; retaining durable outbox entry",
-				rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), reason)
+			if reason == "stale_execution_epoch" {
+				// Even the inherited R_active is rejected: a real split-brain
+				// actor has advanced the epoch. Clear the handoff marker (still
+				// do NOT delete disk here) so the next normal stale_epoch ACK
+				// converges through the authoritative completion/ACK chain.
+				c.ClearHandoff(rep.GetCompletionId())
+				c.logf("WARN outbox resume stale_execution_epoch cid=%s job=%d epoch=%d; cleared handoff, retaining durable outbox entry",
+					rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch())
+			} else {
+				// Unknown/ambiguous reason: never delete a durable report from
+				// the resume coordinator (one-way disk gate); keep handoff too.
+				c.logf("WARN outbox resume non-definitive rejection cid=%s job=%d epoch=%d reason=%q; retaining durable outbox entry and handoff",
+					rep.GetCompletionId(), rep.GetJobId(), rep.GetExecutionEpoch(), reason)
+			}
 			return
 		}
 		// Class 1 definitive rejection: the job is terminal or lost its lease.
-		// Safely settle the dead outbox entry to prevent an endless resend loop.
+		// Clear the handoff marker and safely settle the dead outbox entry to
+		// prevent an endless resend loop.
+		c.ClearHandoff(rep.GetCompletionId())
 		settled, ackErr := c.store.ApplyAck(&agentv2.JobCompletionAck{
 			CompletionId:      rep.GetCompletionId(),
 			JobId:             rep.GetJobId(),
@@ -1343,11 +1554,13 @@ func buildCommandHandler(
 
 		case *agentv2.Envelope_JobCompletionAck:
 			ack := p.JobCompletionAck
-			if outbox.AckRequiresResumeHandshake(ack) {
+			staleEpochPendingHandoff := resumeCoord != nil && resumeCoord.InterceptStaleEpochAck(ack)
+			if outbox.AckRequiresResumeHandshake(ack) || staleEpochPendingHandoff {
 				// Retain the durable completion report: the control plane will
-				// only accept it after a JobResumeRequest/Response handshake.
-				logf("completion ack cid=%s status=%v requires resume handshake (detail=%s); retaining outbox entry",
-					ack.GetCompletionId(), ack.GetAckStatus(), ack.GetDetail())
+				// only accept it after a JobResumeRequest/Response handshake (or
+				// a pending active→outbox handoff still verifying R_active).
+				logf("completion ack cid=%s status=%v requires resume handshake/intercept (detail=%s stale_epoch_handoff=%t); retaining outbox entry",
+					ack.GetCompletionId(), ack.GetAckStatus(), ack.GetDetail(), staleEpochPendingHandoff)
 				if rep, ok := obStore.Get(ack.GetCompletionId()); ok {
 					if rep.GetJobId() == ack.GetJobId() &&
 						rep.GetExecutionEpoch() == ack.GetExecutionEpoch() &&
@@ -1370,6 +1583,9 @@ func buildCommandHandler(
 			if err != nil {
 				logf("completion ack cid=%s status=%v err=%v", ack.GetCompletionId(), ack.GetAckStatus(), err)
 			} else if settled {
+				if resumeCoord != nil {
+					resumeCoord.ClearHandoff(ack.GetCompletionId())
+				}
 				logf("completion settled cid=%s status=%v disposition=%s", ack.GetCompletionId(), ack.GetAckStatus(), ack.GetLeaseDisposition())
 			}
 			return natsclient.CommandOutcome{Disposition: natsclient.CommandAck}

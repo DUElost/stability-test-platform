@@ -145,6 +145,13 @@ type ManagerConfig struct {
 	// Custom4CProgressSink optionally overrides the KV writer for job4c.<job_id>
 	// JSON summaries. Nil falls back to m.sink when it implements Custom4CProgressSink.
 	Custom4CProgressSink Custom4CProgressSink
+
+	// Terminal resume handoff lifecycle hooks (#4776 R4). They bridge an active
+	// job's unresolved recovery request_id into the outbox resume coordinator
+	// without racing the outbox dispatcher wakeup.
+	OnPrepareTerminalResumeHandoff  func(report *agentv2.JobCompletionReport, activeResumeRequestID string)
+	OnCancelTerminalResumeHandoff   func(completionID string)
+	OnFinalizeTerminalResumeHandoff func(report *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64)
 }
 
 // Manager orchestrates concurrent per-device six-stage executions on a single host.
@@ -619,18 +626,26 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 	}
 	m.mu.Lock()
 	handle, ok := m.activeJobs[resp.GetJobId()]
-	m.mu.Unlock()
 	if !ok {
+		m.mu.Unlock()
 		return ErrJobNotActive
 	}
 	if handle.leaseFencingToken == 0 || resp.GetLeaseFencingToken() == 0 || resp.GetLeaseFencingToken() != handle.leaseFencingToken {
+		m.mu.Unlock()
 		return fmt.Errorf("%w: resume lease token %d != active %d", ErrStaleFencing, resp.GetLeaseFencingToken(), handle.leaseFencingToken)
 	}
+	// Epoch advancement and activeJobs membership are synchronized under m.mu
+	// so terminal completion observes a stable latestEpoch before releasing the
+	// handle: either this grant advances the epoch first, or the handle is gone
+	// and the late grant routes to the outbox handoff instead.
+	advanced := false
 	if resp.GetGranted() && resp.GetGrantedExecutionEpoch() > handle.currentEpoch() {
 		handle.updateEpoch(resp.GetGrantedExecutionEpoch())
-		m.mu.Lock()
 		m.recordHighWaterLocked(resp.GetJobId(), resp.GetGrantedExecutionEpoch())
-		m.mu.Unlock()
+		advanced = true
+	}
+	m.mu.Unlock()
+	if advanced {
 		m.triggerAsyncProgressRefresh(resp.GetJobId())
 	}
 	handle.resumeMu.Lock()
@@ -653,6 +668,22 @@ func (m *Manager) HandleResumeResponse(resp *agentv2.JobResumeResponse) error {
 				resp.GetRequestId(), strings.TrimSpace(resp.GetRejectReason())))
 	}
 	return nil
+}
+
+// activeResumeRequestID returns the stable request_id allocated for jobID's
+// recovery from epoch, if any. Used at terminal completion to carry an
+// unresolved active recovery handshake into the outbox handoff (#4776 R4-B).
+func (m *Manager) activeResumeRequestID(jobID int64, epoch uint64) string {
+	if jobID <= 0 || epoch == 0 {
+		return ""
+	}
+	m.resumeReqMu.Lock()
+	defer m.resumeReqMu.Unlock()
+	st := m.resumeRequests[jobID]
+	if st == nil || st.epoch != epoch || st.requestID == "" {
+		return ""
+	}
+	return st.requestID
 }
 
 // stableResumeRequestID returns the stable business idempotency request_id for
@@ -1642,14 +1673,28 @@ func (m *Manager) runJob(
 		CompletedAtUnixMs:  m.cfg.Clock().UnixMilli(),
 	}
 
+	// Capture any unresolved active resume request_id for finalEpoch BEFORE
+	// enqueue so the handoff is visible to ACK/response handlers before the
+	// outbox dispatcher can wake up and publish the report (#4776 R4-B).
+	activeResumeRequestID := m.activeResumeRequestID(info.JobID, finalEpoch)
+
 	// Stop keepalive before the durable terminal enqueue: no KV writes may
 	// continue after the terminal report is handed to the outbox.
 	stopKeepalive()
 
+	handoffPrepared := false
+	if activeResumeRequestID != "" && m.cfg.OnPrepareTerminalResumeHandoff != nil {
+		m.cfg.OnPrepareTerminalResumeHandoff(report, activeResumeRequestID)
+		handoffPrepared = true
+	}
+
 	// Retry the durable terminal enqueue with bounded attempts/backoff and
 	// shutdown-aware waits. Exhaustion is surfaced via OnError so a full disk
 	// never silently drops the terminal state or blocks Shutdown().
-	_ = m.enqueueTerminalReportWithRetry(info.JobID, report)
+	enqErr := m.enqueueTerminalReportWithRetry(info.JobID, report)
+	if enqErr != nil && handoffPrepared && m.cfg.OnCancelTerminalResumeHandoff != nil {
+		m.cfg.OnCancelTerminalResumeHandoff(report.GetCompletionId())
+	}
 
 	// Release active in-memory registration ONLY AFTER the durable outbox write
 	// has been attempted to completion (persisted, or bounded retries exhausted
@@ -1658,6 +1703,10 @@ func (m *Manager) runJob(
 	// no recovery path after disk-full retries are exhausted.
 	m.mu.Lock()
 	m.recordHighWaterLocked(info.JobID, finalEpoch)
+	// Re-check the epoch under m.mu (which also guards HandleResumeResponse's
+	// epoch advancement) to detect a late granted=true that landed during the
+	// durable enqueue, then release the active registration.
+	latestEpoch := handle.currentEpoch()
 	delete(m.activeJobs, info.JobID)
 	if m.bySerial[info.DeviceSerial] == info.JobID {
 		delete(m.bySerial, info.DeviceSerial)
@@ -1666,6 +1715,13 @@ func (m *Manager) runJob(
 	m.resumeReqMu.Lock()
 	delete(m.resumeRequests, info.JobID)
 	m.resumeReqMu.Unlock()
+
+	if enqErr == nil && m.cfg.OnFinalizeTerminalResumeHandoff != nil {
+		// Lock-free finalize: promote a just-persisted e1 report if the epoch
+		// advanced during enqueue, otherwise trigger the inherited R_active
+		// handshake so the outbox coordinator replays via Unit 2 Branch A/A2.
+		m.cfg.OnFinalizeTerminalResumeHandoff(report, activeResumeRequestID, latestEpoch)
+	}
 }
 
 // enqueueTerminalReportWithRetry persists the authoritative terminal completion

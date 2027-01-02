@@ -1036,3 +1036,882 @@ func TestOutboxResumeDefinitiveRejectionCleansDeadEntry(t *testing.T) {
 		})
 	}
 }
+
+type resumeBlockingExecutor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *resumeBlockingExecutor) Execute(ctx context.Context, sctx engine.StepContext) (engine.StepResult, error) {
+	if sctx.Stage == agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH {
+		e.once.Do(func() { close(e.entered) })
+		select {
+		case <-e.release:
+			return engine.StepResult{ExitCode: 0, ActivePID: 42, LaunchVerified: true}, nil
+		case <-ctx.Done():
+			return engine.StepResult{}, ctx.Err()
+		}
+	}
+	return engine.StepResult{ExitCode: 0, ReadbackConfirmed: true, ProbeEvidence: "pid_gone"}, nil
+}
+
+type unit2HandoffSnapshot struct {
+	requests          []*agentv2.JobResumeRequest
+	msgIDs            []string
+	completionReports []*agentv2.JobCompletionReport
+	staleAcks         int
+	acceptedAcks      int
+	committedEpoch    uint64
+	completedEpoch    uint64
+	firstRequestID    string
+}
+
+// unit2HandoffPeer strictly models Unit 2 ingest_job_resume_request Branch A/B
+// and ingest_job_completion semantics:
+//   - the first resume request commits UNKNOWN(e1)->RUNNING(e2) but its grant
+//     response is dropped (dropFirstGrant);
+//   - a retry with the same request_id returns granted=true(e2) (Branch A);
+//   - a different request_id is rejected as stale_execution_epoch (Branch B);
+//   - an e1 completion report gets STALE_EPOCH_OR_LEASE/detail=stale_epoch;
+//   - an e2 completion report gets TERMINAL_ACK_ACCEPTED.
+type unit2HandoffPeer struct {
+	mu             sync.Mutex
+	handler        natsclient.CommandHandler
+	dropFirstGrant bool
+
+	requests          []*agentv2.JobResumeRequest
+	msgIDs            []string
+	completionReports []*agentv2.JobCompletionReport
+	staleAcks         int
+	acceptedAcks      int
+	committedEpoch    uint64
+	completedEpoch    uint64
+	firstRequestID    string
+	firstRequestCh    chan struct{}
+	firstOnce         sync.Once
+}
+
+func newUnit2HandoffPeer(dropFirstGrant bool) *unit2HandoffPeer {
+	return &unit2HandoffPeer{
+		dropFirstGrant: dropFirstGrant,
+		firstRequestCh: make(chan struct{}),
+	}
+}
+
+func (p *unit2HandoffPeer) setHandler(h natsclient.CommandHandler) {
+	p.mu.Lock()
+	p.handler = h
+	p.mu.Unlock()
+}
+
+func (p *unit2HandoffPeer) PutJobProgress(context.Context, *agentv2.StageProgressEvent) (uint64, error) {
+	return 1, nil
+}
+
+func (p *unit2HandoffPeer) PublishEventEnvelope(ctx context.Context, _ string, msgID string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	if env == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	if req := env.GetJobResumeRequest(); req != nil {
+		p.mu.Lock()
+		p.requests = append(p.requests, proto.Clone(req).(*agentv2.JobResumeRequest))
+		p.msgIDs = append(p.msgIDs, msgID)
+		n := len(p.requests)
+		if n == 1 {
+			p.firstRequestID = req.GetRequestId()
+			if p.committedEpoch < 2 {
+				p.committedEpoch = 2
+			}
+		}
+		firstID := p.firstRequestID
+		h := p.handler
+		p.mu.Unlock()
+		if n == 1 {
+			p.firstOnce.Do(func() { close(p.firstRequestCh) })
+			if p.dropFirstGrant {
+				return &jetstream.PubAck{}, nil
+			}
+		}
+		if h != nil {
+			resp := &agentv2.JobResumeResponse{
+				RequestId:         req.GetRequestId(),
+				JobId:             req.GetJobId(),
+				LeaseFencingToken: req.GetLeaseFencingToken(),
+			}
+			if req.GetRequestId() == firstID {
+				resp.Granted = true
+				resp.GrantedExecutionEpoch = 2
+			} else {
+				resp.Granted = false
+				resp.RejectReason = "stale_execution_epoch"
+			}
+			h(ctx, natsclient.ReceivedCommand{
+				Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobResumeResponse{JobResumeResponse: resp}},
+			})
+		}
+		return &jetstream.PubAck{}, nil
+	}
+	if rep := env.GetJobCompletionReport(); rep != nil {
+		p.mu.Lock()
+		p.completionReports = append(p.completionReports, proto.Clone(rep).(*agentv2.JobCompletionReport))
+		committed := p.committedEpoch
+		h := p.handler
+		var ack *agentv2.JobCompletionAck
+		if rep.GetExecutionEpoch() < committed {
+			p.staleAcks++
+			ack = &agentv2.JobCompletionAck{
+				CompletionId:      rep.GetCompletionId(),
+				JobId:             rep.GetJobId(),
+				ExecutionEpoch:    rep.GetExecutionEpoch(),
+				LeaseFencingToken: rep.GetLeaseFencingToken(),
+				AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+				Detail:            "stale_epoch",
+			}
+		} else {
+			p.completedEpoch = rep.GetExecutionEpoch()
+			p.acceptedAcks++
+			ack = &agentv2.JobCompletionAck{
+				CompletionId:      rep.GetCompletionId(),
+				JobId:             rep.GetJobId(),
+				ExecutionEpoch:    rep.GetExecutionEpoch(),
+				LeaseFencingToken: rep.GetLeaseFencingToken(),
+				AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED,
+				LeaseDisposition:  "released",
+			}
+		}
+		p.mu.Unlock()
+		if h != nil {
+			h(ctx, natsclient.ReceivedCommand{
+				Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobCompletionAck{JobCompletionAck: ack}},
+			})
+		}
+		return &jetstream.PubAck{}, nil
+	}
+	return &jetstream.PubAck{}, nil
+}
+
+func (p *unit2HandoffPeer) snapshot() unit2HandoffSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	snap := unit2HandoffSnapshot{
+		msgIDs:         append([]string(nil), p.msgIDs...),
+		staleAcks:      p.staleAcks,
+		acceptedAcks:   p.acceptedAcks,
+		committedEpoch: p.committedEpoch,
+		completedEpoch: p.completedEpoch,
+		firstRequestID: p.firstRequestID,
+	}
+	for _, r := range p.requests {
+		snap.requests = append(snap.requests, proto.Clone(r).(*agentv2.JobResumeRequest))
+	}
+	for _, r := range p.completionReports {
+		snap.completionReports = append(snap.completionReports, proto.Clone(r).(*agentv2.JobCompletionReport))
+	}
+	return snap
+}
+
+func TestR4ActiveToOutboxHandoffLostGrantStaleAckFullChain(t *testing.T) {
+	const (
+		hostID     = "host-r4-e2e"
+		jobID      = int64(94790)
+		leaseToken = uint64(96)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	peer := newUnit2HandoffPeer(true)
+	disp, err := outbox.NewDispatcher(store, peer, outbox.DispatcherConfig{
+		InitialRetry: 20 * time.Millisecond,
+		MaxRetry:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(ctx, peer, store, disp, hostID, &wg, t.Logf)
+	coord.maxAttempts = 3
+	coord.attemptTimeout = 100 * time.Millisecond
+	coord.initialBackoff = 5 * time.Millisecond
+
+	exec := &resumeBlockingExecutor{entered: make(chan struct{}), release: make(chan struct{})}
+	mgr, err := engine.NewManager(engine.ManagerConfig{
+		HostID: hostID,
+		OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+			coord.RegisterHandoff(rep, activeResumeRequestID)
+		},
+		OnCancelTerminalResumeHandoff: func(completionID string) {
+			coord.ClearHandoff(completionID)
+		},
+		OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+			coord.FinalizeTerminalHandoff(rep, activeResumeRequestID, promotedEpoch)
+		},
+	}, exec, peer, disp, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	handler := buildCommandHandler(mgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+	peer.setHandler(handler)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = disp.Run(ctx)
+	}()
+
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r4-e2e", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: hostID, DeviceSerial: "S-R4-E2E", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-exec.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.ResumeActiveJob(ctx, jobID, 1, 2*time.Second, time.Millisecond)
+		resumeDone <- e
+	}()
+	select {
+	case <-peer.firstRequestCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("active JobResumeRequest was never published")
+	}
+	// Unit 2 committed UNKNOWN(e1)->RUNNING(e2) but dropped the grant response.
+	// Let the job finish naturally while R_active stays unresolved.
+	close(exec.release)
+	mgr.Wait()
+	select {
+	case <-resumeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("active resume did not exit after natural completion")
+	}
+
+	// The chain must converge: stale_epoch ACK intercepted (no delete), handoff
+	// inherits R_active, peer replays granted e2, PromoteEpoch(e1->e2), replay
+	// e2 gets ACCEPTED, outbox empties.
+	waitResumeRecoveryCondition(t, 6*time.Second, "R4 active->outbox handoff convergence", func() bool {
+		snap := peer.snapshot()
+		return store.Len() == 0 &&
+			snap.staleAcks >= 1 &&
+			snap.acceptedAcks >= 1 &&
+			snap.completedEpoch == 2 &&
+			len(snap.requests) >= 2
+	})
+	snap := peer.snapshot()
+	if snap.committedEpoch != 2 || snap.completedEpoch != 2 {
+		t.Fatalf("peer epochs committed=%d completed=%d, want 2/2", snap.committedEpoch, snap.completedEpoch)
+	}
+	if snap.firstRequestID == "" {
+		t.Fatalf("missing first active request_id")
+	}
+	for i, req := range snap.requests {
+		if req.GetRequestId() != snap.firstRequestID {
+			t.Fatalf("resume request[%d] request_id=%q, want inherited R_active %q",
+				i, req.GetRequestId(), snap.firstRequestID)
+		}
+		if req.GetCurrentExecutionEpoch() != 1 || req.GetLeaseFencingToken() != leaseToken {
+			t.Fatalf("resume request[%d] epoch/token mismatch: %+v", i, req)
+		}
+	}
+	seenMsgIDs := map[string]struct{}{}
+	for i, msgID := range snap.msgIDs {
+		if msgID == "" {
+			t.Fatalf("resume msgID[%d] is empty", i)
+		}
+		if _, dup := seenMsgIDs[msgID]; dup {
+			t.Fatalf("duplicate resume Nats-Msg-Id %q in %v", msgID, snap.msgIDs)
+		}
+		seenMsgIDs[msgID] = struct{}{}
+	}
+	sawE1Stale := false
+	for _, rep := range snap.completionReports {
+		if rep.GetExecutionEpoch() == 1 {
+			sawE1Stale = true
+		}
+		if rep.GetExecutionEpoch() > 2 {
+			t.Fatalf("unexpected completion epoch %d", rep.GetExecutionEpoch())
+		}
+	}
+	if !sawE1Stale {
+		t.Fatalf("expected an e1 completion report to be published before promotion")
+	}
+
+	cancel()
+	waitGroupWait(t, &wg, 3*time.Second, "R4 full chain cleanup")
+}
+
+type lateGrantPeer struct {
+	mu               sync.Mutex
+	handler          natsclient.CommandHandler
+	acceptEpoch      uint64
+	publishedReports []*agentv2.JobCompletionReport
+	acceptedReports  []*agentv2.JobCompletionReport
+}
+
+func (p *lateGrantPeer) PutJobProgress(context.Context, *agentv2.StageProgressEvent) (uint64, error) {
+	return 1, nil
+}
+
+func (p *lateGrantPeer) PublishEventEnvelope(ctx context.Context, _ string, _ string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	if env == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	rep := env.GetJobCompletionReport()
+	if rep == nil {
+		return &jetstream.PubAck{}, nil
+	}
+	p.mu.Lock()
+	p.publishedReports = append(p.publishedReports, proto.Clone(rep).(*agentv2.JobCompletionReport))
+	doAccept := p.acceptEpoch > 0 && rep.GetExecutionEpoch() == p.acceptEpoch
+	if doAccept {
+		p.acceptedReports = append(p.acceptedReports, proto.Clone(rep).(*agentv2.JobCompletionReport))
+	}
+	h := p.handler
+	p.mu.Unlock()
+	if doAccept && h != nil {
+		h(ctx, natsclient.ReceivedCommand{
+			Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobCompletionAck{JobCompletionAck: &agentv2.JobCompletionAck{
+				CompletionId:      rep.GetCompletionId(),
+				JobId:             rep.GetJobId(),
+				ExecutionEpoch:    rep.GetExecutionEpoch(),
+				LeaseFencingToken: rep.GetLeaseFencingToken(),
+				AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED,
+				LeaseDisposition:  "released",
+			}}},
+		})
+	}
+	return &jetstream.PubAck{}, nil
+}
+
+func (p *lateGrantPeer) setHandler(h natsclient.CommandHandler) {
+	p.mu.Lock()
+	p.handler = h
+	p.mu.Unlock()
+}
+
+func (p *lateGrantPeer) setAcceptEpoch(epoch uint64) {
+	p.mu.Lock()
+	p.acceptEpoch = epoch
+	p.mu.Unlock()
+}
+
+func (p *lateGrantPeer) acceptedSnapshot() []*agentv2.JobCompletionReport {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*agentv2.JobCompletionReport, 0, len(p.acceptedReports))
+	for _, r := range p.acceptedReports {
+		out = append(out, proto.Clone(r).(*agentv2.JobCompletionReport))
+	}
+	return out
+}
+
+func TestR4LateGrantAfterActiveJobCompletedPromotesByJobFence(t *testing.T) {
+	const (
+		hostID     = "host-r4-late-grant"
+		jobID      = int64(94791)
+		leaseToken = uint64(97)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	peer := &lateGrantPeer{}
+	disp, err := outbox.NewDispatcher(store, peer, outbox.DispatcherConfig{
+		InitialRetry: 20 * time.Millisecond,
+		MaxRetry:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(ctx, peer, store, disp, hostID, &wg, t.Logf)
+	coord.maxAttempts = 2
+	coord.attemptTimeout = 100 * time.Millisecond
+	coord.initialBackoff = 5 * time.Millisecond
+
+	exec := &resumeBlockingExecutor{entered: make(chan struct{}), release: make(chan struct{})}
+	// Deliberately no handoff hooks: the active job completes and leaves e1 in
+	// the outbox; the late granted=true must still be absorbed via R4-A.
+	mgr, err := engine.NewManager(engine.ManagerConfig{HostID: hostID}, exec, peer, disp, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	handler := buildCommandHandler(mgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+	peer.setHandler(handler)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = disp.Run(ctx)
+	}()
+
+	if err := mgr.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r4-late-grant", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: hostID, DeviceSerial: "S-R4-LATE", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-exec.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+	close(exec.release)
+	mgr.Wait()
+	waitResumeRecoveryCondition(t, 2*time.Second, "e1 report persisted in outbox", func() bool {
+		return store.Len() == 1 && store.Pending()[0].GetExecutionEpoch() == 1
+	})
+	oldID := store.Pending()[0].GetCompletionId()
+	newID := fmt.Sprintf("comp-%d-e2-l%d", jobID, leaseToken)
+
+	// Late granted=true reaches the handler after activeJobs no longer contains
+	// the job and no coordinator waiter is pending.
+	out := handler(ctx, natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobResumeResponse{JobResumeResponse: &agentv2.JobResumeResponse{
+			RequestId:             "r-active-late",
+			JobId:                 jobID,
+			Granted:               true,
+			GrantedExecutionEpoch: 2,
+			LeaseFencingToken:     leaseToken,
+		}}},
+	})
+	if out.Disposition != natsclient.CommandAck {
+		t.Fatalf("late grant disposition = %v, want CommandAck", out.Disposition)
+	}
+	if _, ok := store.Get(oldID); ok {
+		t.Fatalf("old e1 completion_id still present after late-grant PromoteByJobFence")
+	}
+	promoted, ok := store.Get(newID)
+	if !ok || promoted.GetExecutionEpoch() != 2 {
+		t.Fatalf("outbox not promoted to e2 by late grant: ok=%v rep=%+v", ok, promoted)
+	}
+
+	// Notify wakes the dispatcher to replay e2; the peer accepts and the handler
+	// clears the outbox.
+	peer.setAcceptEpoch(2)
+	waitResumeRecoveryCondition(t, 4*time.Second, "promoted e2 replayed and accepted", func() bool {
+		accepted := peer.acceptedSnapshot()
+		if store.Len() != 0 || len(accepted) == 0 {
+			return false
+		}
+		for _, rep := range accepted {
+			if rep.GetCompletionId() == newID && rep.GetExecutionEpoch() == 2 {
+				return true
+			}
+		}
+		return false
+	})
+
+	cancel()
+	waitGroupWait(t, &wg, 3*time.Second, "late-grant test cleanup")
+}
+
+type raceEnqueueOutbox struct {
+	*outbox.Dispatcher
+	mu        sync.Mutex
+	onEnqueue func(rep *agentv2.JobCompletionReport)
+}
+
+func (o *raceEnqueueOutbox) EnqueueAndNotify(rep *agentv2.JobCompletionReport) (*agentv2.JobCompletionReport, error) {
+	saved, err := o.Dispatcher.EnqueueAndNotify(rep)
+	if err != nil {
+		return saved, err
+	}
+	o.mu.Lock()
+	cb := o.onEnqueue
+	o.mu.Unlock()
+	if cb != nil {
+		cb(rep)
+	}
+	return saved, err
+}
+
+type handoffRequestSink struct {
+	requests chan *agentv2.JobResumeRequest
+}
+
+func (s *handoffRequestSink) PutJobProgress(context.Context, *agentv2.StageProgressEvent) (uint64, error) {
+	return 1, nil
+}
+
+func (s *handoffRequestSink) PublishEventEnvelope(_ context.Context, _ string, _ string, env *agentv2.Envelope) (*jetstream.PubAck, error) {
+	if env != nil {
+		if req := env.GetJobResumeRequest(); req != nil {
+			select {
+			case s.requests <- proto.Clone(req).(*agentv2.JobResumeRequest):
+			default:
+			}
+		}
+	}
+	return &jetstream.PubAck{}, nil
+}
+
+func TestR4EnqueueEpochRaceFinalizePromotesPersistedE1ToE2(t *testing.T) {
+	const (
+		hostID     = "host-r4-race"
+		jobID      = int64(94792)
+		leaseToken = uint64(98)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	sink := &handoffRequestSink{requests: make(chan *agentv2.JobResumeRequest, 8)}
+	disp, err := outbox.NewDispatcher(store, sink, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(ctx, sink, store, disp, hostID, &wg, t.Logf)
+	coord.maxAttempts = 2
+	coord.attemptTimeout = 100 * time.Millisecond
+	coord.initialBackoff = 5 * time.Millisecond
+
+	var (
+		mgrMu        sync.Mutex
+		mgr          *engine.Manager
+		activeReqID  string
+		raceErr      error
+		raceObserved = make(chan struct{}, 1)
+	)
+	raceOutbox := &raceEnqueueOutbox{Dispatcher: disp}
+	raceOutbox.onEnqueue = func(rep *agentv2.JobCompletionReport) {
+		mgrMu.Lock()
+		reqID := activeReqID
+		m := mgr
+		mgrMu.Unlock()
+		err := m.HandleResumeResponse(&agentv2.JobResumeResponse{
+			RequestId:             reqID,
+			JobId:                 rep.GetJobId(),
+			Granted:               true,
+			GrantedExecutionEpoch: 2,
+			LeaseFencingToken:     rep.GetLeaseFencingToken(),
+		})
+		mgrMu.Lock()
+		raceErr = err
+		mgrMu.Unlock()
+		select {
+		case raceObserved <- struct{}{}:
+		default:
+		}
+	}
+
+	exec := &resumeBlockingExecutor{entered: make(chan struct{}), release: make(chan struct{})}
+	m, err := engine.NewManager(engine.ManagerConfig{
+		HostID: hostID,
+		OnPrepareTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string) {
+			coord.RegisterHandoff(rep, activeResumeRequestID)
+		},
+		OnCancelTerminalResumeHandoff: func(completionID string) {
+			coord.ClearHandoff(completionID)
+		},
+		OnFinalizeTerminalResumeHandoff: func(rep *agentv2.JobCompletionReport, activeResumeRequestID string, promotedEpoch uint64) {
+			coord.FinalizeTerminalHandoff(rep, activeResumeRequestID, promotedEpoch)
+		},
+	}, exec, sink, raceOutbox, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	mgrMu.Lock()
+	mgr = m
+	mgrMu.Unlock()
+
+	if err := m.Dispatch(&agentv2.StageDispatchCommand{
+		CommandId: "r4-race", PlanRunId: 1, RootPlanRunId: 1, JobId: jobID,
+		HostId: hostID, DeviceSerial: "S-R4-RACE", ExecutionEpoch: 1, LeaseFencingToken: leaseToken,
+		SpecialtyKey: "monkey",
+		Steps: []*agentv2.StageStepSpec{
+			{StepId: "launch", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_TEST_LAUNCH, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_launch"},
+			{StepId: "disarm", Stage: agentv2.WorkflowStage_WORKFLOW_STAGE_POST_5A_DISARM, ActionKind: agentv2.ActionKind_ACTION_KIND_SCRIPT, ActionName: "monkey_teardown"},
+		},
+	}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	select {
+	case <-exec.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("launch never started")
+	}
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, e := m.ResumeActiveJob(ctx, jobID, 1, 2*time.Second, time.Millisecond)
+		resumeDone <- e
+	}()
+	var req *agentv2.JobResumeRequest
+	select {
+	case req = <-sink.requests:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("active resume request was never published")
+	}
+	mgrMu.Lock()
+	activeReqID = req.GetRequestId()
+	mgrMu.Unlock()
+
+	close(exec.release)
+	select {
+	case <-raceObserved:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("enqueue epoch-race callback was never invoked")
+	}
+	m.Wait()
+	select {
+	case err := <-resumeDone:
+		if err != nil {
+			t.Fatalf("ResumeActiveJob err = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ResumeActiveJob did not return after race grant")
+	}
+
+	oldID := fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken)
+	newID := fmt.Sprintf("comp-%d-e2-l%d", jobID, leaseToken)
+	waitResumeRecoveryCondition(t, 2*time.Second, "finalize handoff promotes persisted e1 to e2", func() bool {
+		_, oldOK := store.Get(oldID)
+		promoted, newOK := store.Get(newID)
+		return !oldOK && newOK && promoted.GetExecutionEpoch() == 2
+	})
+	if got := store.Len(); got != 1 {
+		t.Fatalf("store.Len = %d, want 1", got)
+	}
+	mgrMu.Lock()
+	gotErr := raceErr
+	mgrMu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("enqueue race HandleResumeResponse err = %v", gotErr)
+	}
+	coord.mu.Lock()
+	handoffs := len(coord.handoffs)
+	coord.mu.Unlock()
+	if handoffs != 0 {
+		t.Fatalf("handoff not cleared after finalize promotion: %d", handoffs)
+	}
+	cancel()
+	waitGroupWait(t, &wg, 2*time.Second, "race test cleanup")
+}
+
+func TestOutboxResumeHandoffStaleExecutionEpochClearsHandoffAndConverges(t *testing.T) {
+	const (
+		hostID     = "host-r4-stale"
+		jobID      = int64(94793)
+		leaseToken = uint64(99)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	oldID := fmt.Sprintf("comp-%d-e1-l%d", jobID, leaseToken)
+	if _, err := store.Enqueue(sampleOutboxResumeReport(jobID, 1, leaseToken, hostID)); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	rep, _ := store.Get(oldID)
+	peer := &outboxRejectingPeerPublisher{rejectReason: "stale_execution_epoch"}
+	var wg sync.WaitGroup
+	coord := newOutboxResumeCoordinator(context.Background(), peer, store, nil, hostID, &wg, t.Logf)
+	peer.coord = coord
+	coord.maxAttempts = 2
+	coord.attemptTimeout = 30 * time.Millisecond
+	coord.initialBackoff = time.Millisecond
+	coord.RegisterHandoff(rep, "R-active-inherited")
+	coord.Trigger(rep)
+	waitGroupWait(t, &wg, 2*time.Second, "stale_execution_epoch handoff run")
+
+	if store.Len() != 1 {
+		t.Fatalf("store.Len = %d, want 1 (stale_execution_epoch must not delete disk)", store.Len())
+	}
+	if _, ok := store.Get(oldID); !ok {
+		t.Fatalf("original e1 entry removed on stale_execution_epoch")
+	}
+	peer.mu.Lock()
+	requestID := ""
+	if len(peer.requests) > 0 {
+		requestID = peer.requests[0].GetRequestId()
+	}
+	requestCount := len(peer.requests)
+	peer.mu.Unlock()
+	if requestID != "R-active-inherited" {
+		t.Fatalf("resume request_id = %q, want inherited R-active %q", requestID, "R-active-inherited")
+	}
+	if requestCount != 1 {
+		t.Fatalf("resume requests = %d, want 1 (no endless loop)", requestCount)
+	}
+	staleAck := &agentv2.JobCompletionAck{
+		CompletionId:      oldID,
+		JobId:             jobID,
+		ExecutionEpoch:    1,
+		LeaseFencingToken: leaseToken,
+		AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+		Detail:            "stale_epoch",
+	}
+	if coord.InterceptStaleEpochAck(staleAck) {
+		t.Fatalf("handoff marker was not cleared after stale_execution_epoch")
+	}
+	coord.mu.Lock()
+	handoffLen := len(coord.handoffs)
+	coord.mu.Unlock()
+	if handoffLen != 0 {
+		t.Fatalf("handoffs map not cleared: %d", handoffLen)
+	}
+
+	// With the handoff cleared, the next ordinary stale_epoch ACK converges via
+	// the existing ApplyAck cleanup path (no infinite hanging).
+	disp, err := outbox.NewDispatcher(store, peer, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	mgr, err := engine.NewManager(engine.ManagerConfig{HostID: hostID}, daemonTestExecutor{}, resumeTestEventSink{}, disp, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	handler := buildCommandHandler(mgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+	out := handler(context.Background(), natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobCompletionAck{JobCompletionAck: staleAck}},
+	})
+	if out.Disposition != natsclient.CommandAck {
+		t.Fatalf("stale_epoch ack disposition = %v, want CommandAck", out.Disposition)
+	}
+	if store.Len() != 0 {
+		t.Fatalf("store.Len = %d, want 0 after ordinary stale_epoch ACK convergence", store.Len())
+	}
+	peer.mu.Lock()
+	afterCount := len(peer.requests)
+	peer.mu.Unlock()
+	if afterCount != 1 {
+		t.Fatalf("ordinary stale_epoch ACK re-triggered resume handshake: requests=%d", afterCount)
+	}
+}
+
+func TestInterceptStaleEpochAckExactFence(t *testing.T) {
+	const (
+		jobID      = int64(94794)
+		leaseToken = uint64(100)
+	)
+	coord := newOutboxResumeCoordinator(context.Background(), nil, nil, nil, "host-fence", nil, t.Logf)
+	rep := sampleOutboxResumeReport(jobID, 1, leaseToken, "host-fence")
+	coord.RegisterHandoff(rep, "R-fence")
+	baseAck := func() *agentv2.JobCompletionAck {
+		return &agentv2.JobCompletionAck{
+			CompletionId:      rep.GetCompletionId(),
+			JobId:             jobID,
+			ExecutionEpoch:    1,
+			LeaseFencingToken: leaseToken,
+			AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+			Detail:            "stale_epoch",
+		}
+	}
+	if !coord.InterceptStaleEpochAck(baseAck()) {
+		t.Fatalf("exact fence-matching stale_epoch ack must be intercepted")
+	}
+	if coord.InterceptStaleEpochAck(nil) {
+		t.Fatalf("nil ack must not be intercepted")
+	}
+	if (*outboxResumeCoordinator)(nil).InterceptStaleEpochAck(baseAck()) {
+		t.Fatalf("nil coordinator must not intercept")
+	}
+	badStatus := baseAck()
+	badStatus.AckStatus = agentv2.TerminalAckStatus_TERMINAL_ACK_ACCEPTED
+	if coord.InterceptStaleEpochAck(badStatus) {
+		t.Fatalf("non-stale ack status must not be intercepted")
+	}
+	for _, detail := range []string{"", "unknown_job_requires_resume_handshake", "lease_expired", "stale_epoch_extra"} {
+		ack := baseAck()
+		ack.Detail = detail
+		if coord.InterceptStaleEpochAck(ack) {
+			t.Fatalf("detail %q must not be intercepted", detail)
+		}
+	}
+	badJob := baseAck()
+	badJob.JobId = jobID + 1
+	if coord.InterceptStaleEpochAck(badJob) {
+		t.Fatalf("job mismatch must not be intercepted")
+	}
+	badEpoch := baseAck()
+	badEpoch.ExecutionEpoch = 2
+	if coord.InterceptStaleEpochAck(badEpoch) {
+		t.Fatalf("epoch mismatch must not be intercepted")
+	}
+	badToken := baseAck()
+	badToken.LeaseFencingToken = leaseToken + 1
+	if coord.InterceptStaleEpochAck(badToken) {
+		t.Fatalf("token mismatch must not be intercepted")
+	}
+	badCID := baseAck()
+	badCID.CompletionId = "comp-other-e1-l100"
+	if coord.InterceptStaleEpochAck(badCID) {
+		t.Fatalf("completion_id without handoff must not be intercepted")
+	}
+	coord.ClearHandoff(rep.GetCompletionId())
+	if coord.InterceptStaleEpochAck(baseAck()) {
+		t.Fatalf("cleared handoff must not be intercepted")
+	}
+}
+
+func TestOrdinaryStaleEpochAckWithoutHandoffStillCleans(t *testing.T) {
+	const (
+		hostID     = "host-r4-ordinary"
+		jobID      = int64(94795)
+		leaseToken = uint64(101)
+	)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("outbox.Open: %v", err)
+	}
+	rep, err := store.Enqueue(sampleOutboxResumeReport(jobID, 1, leaseToken, hostID))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	disp, err := outbox.NewDispatcher(store, resumeTestEventSink{}, outbox.DispatcherConfig{})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	coord := newOutboxResumeCoordinator(context.Background(), resumeTestEventSink{}, store, disp, hostID, nil, t.Logf)
+	mgr, err := engine.NewManager(engine.ManagerConfig{HostID: hostID}, daemonTestExecutor{}, resumeTestEventSink{}, disp, nil, store)
+	if err != nil {
+		t.Fatalf("engine.NewManager: %v", err)
+	}
+	handler := buildCommandHandler(mgr, store, nil, nil, nil, nil, nil, nil, t.Logf,
+		withOutboxResumeCoordinator(coord))
+	ack := &agentv2.JobCompletionAck{
+		CompletionId:      rep.GetCompletionId(),
+		JobId:             jobID,
+		ExecutionEpoch:    1,
+		LeaseFencingToken: leaseToken,
+		AckStatus:         agentv2.TerminalAckStatus_TERMINAL_ACK_STALE_EPOCH_OR_LEASE,
+		Detail:            "stale_epoch",
+	}
+	if coord.InterceptStaleEpochAck(ack) {
+		t.Fatalf("ordinary stale_epoch ACK without handoff must not be intercepted")
+	}
+	out := handler(context.Background(), natsclient.ReceivedCommand{
+		Envelope: &agentv2.Envelope{Payload: &agentv2.Envelope_JobCompletionAck{JobCompletionAck: ack}},
+	})
+	if out.Disposition != natsclient.CommandAck {
+		t.Fatalf("disposition = %v, want CommandAck", out.Disposition)
+	}
+	if store.Len() != 0 {
+		t.Fatalf("store.Len = %d, want 0 after ordinary stale_epoch ApplyAck", store.Len())
+	}
+}
