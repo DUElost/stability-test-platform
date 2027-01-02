@@ -71,12 +71,15 @@ def test_no_pr_reachable_job_runs_full_backend_tests(ci: dict):
 
 
 def test_nightly_backend_test_still_runs_full_suite(ci: dict):
-    """退役 PR 副本不得影响夜间全量 `backend-test`。"""
-    job = ci["jobs"]["backend-test"]
+    """退役 PR 副本不得影响夜间全量 `nightly-backend-tests` 与 `backend-test` 聚合门禁。"""
+    job = ci["jobs"]["nightly-backend-tests"]
     assert job.get("if") == "github.event_name != 'pull_request'"
     run_steps = [s for s in job["steps"] if s.get("name") == "Run backend tests"]
-    assert run_steps, "backend-test 缺少 Run backend tests 步骤"
+    assert run_steps, "nightly-backend-tests 缺少 Run backend tests 步骤"
     assert "python -m pytest backend/tests/" in probe.code_text(run_steps[0])
+    agg = ci["jobs"]["backend-test"]
+    assert "!cancelled()" in str(agg.get("if") or "")
+    assert "nightly-backend-tests" in (agg.get("needs") or [])
 
 
 def test_full_backend_tests_are_not_in_required_baseline():

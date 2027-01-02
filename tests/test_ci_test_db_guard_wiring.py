@@ -103,16 +103,16 @@ class TestGuardSemantics:
 
 
 def _backend_test_job_env_keys() -> set[str]:
-    """取出 ci.yml 中 `backend-test` job 的**job 级** env 键名。
+    """取出 ci.yml 中 `nightly-backend-tests` job 的**job 级** env 键名。
 
-    只解析缩进到 job 直属层级的 `env:` 块——步骤级 env（alembic migrate /
-    agent tests 两处刻意注入 DATABASE_URL）不在其中，它们正是 #1566 的正确形态。
+    只解析缩进到 job 直属层级的 `env:` 块——步骤级 env（alembic migrate
+    刻意注入 DATABASE_URL）不在其中，它们正是 #1566 的正确形态。
     """
     lines = CI_YML.read_text(encoding="utf-8").splitlines()
     try:
-        start = next(i for i, ln in enumerate(lines) if re.match(r"^  backend-test:\s*$", ln))
+        start = next(i for i, ln in enumerate(lines) if re.match(r"^  nightly-backend-tests:\s*$", ln))
     except StopIteration:  # pragma: no cover - ci.yml 结构被改名时明确报错
-        raise AssertionError("ci.yml 中未找到 backend-test job（结构被改名？）") from None
+        raise AssertionError("ci.yml 中未找到 nightly-backend-tests job（结构被改名？）") from None
 
     # job 块在下一个同为 2 空格缩进的键处结束
     end = len(lines)
@@ -139,7 +139,7 @@ def _backend_test_job_env_keys() -> set[str]:
 
 
 def _backend_test_step_env_keys(step_name: str) -> set[str]:
-    """取出 `backend-test` job 中指定 step 的**步骤级** env 键名（#1716）。
+    """取出 `nightly-backend-tests` job 中指定 step 的**步骤级** env 键名（#1716）。
 
     为什么要补这一层：真正的失败条件是「import `backend/tests/conftest.py` 的进程里
     `DATABASE_URL` 与 `TEST_DATABASE_URL` 同库」——而 YAML 允许把 `DATABASE_URL`
@@ -152,9 +152,9 @@ def _backend_test_step_env_keys(step_name: str) -> set[str]:
     """
     lines = CI_YML.read_text(encoding="utf-8").splitlines()
     try:
-        job_start = next(i for i, ln in enumerate(lines) if re.match(r"^  backend-test:\s*$", ln))
+        job_start = next(i for i, ln in enumerate(lines) if re.match(r"^  nightly-backend-tests:\s*$", ln))
     except StopIteration:  # pragma: no cover
-        raise AssertionError("ci.yml 中未找到 backend-test job（结构被改名？）") from None
+        raise AssertionError("ci.yml 中未找到 nightly-backend-tests job（结构被改名？）") from None
 
     job_end = len(lines)
     for i in range(job_start + 1, len(lines)):
