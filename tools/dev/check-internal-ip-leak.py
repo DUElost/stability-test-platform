@@ -87,6 +87,15 @@ SAFE_TOKENS: set[str] = {
     # 公开占位常量（非真实资产）。逐 token 放行取代原整文件白名单，
     # 该文件此后仍受扫描覆盖（#1356）。
     "0123456789ABCDEF",
+    # ddr-material-classify SOP / process note：Micron / SK Hynix 公开量产
+    # UFS/uMCP 器件型号（14 位无连字符字母数字，撞 SERIAL_LIKE 形态，非设备序列号）。
+    # 逐 token 放行，保持两份文档对真实设备序列号与内网 IP 的扫描覆盖。
+    "MT128GAXAU2U22",
+    "MT128GASAO4U21",
+    "H9HQ15AFAMADAR",
+    "H9HQ15AFAMBDAR",
+    "H9HQ16AECMMDAR",
+    "H9HQ21AFAMADAR",
 }
 
 # 与具体部署无关的标准地址 / 公开隔离自测虚拟地址，放行
@@ -301,6 +310,17 @@ def _self_test() -> int:
         ),
         # 对照：同形态 token 在非 lockfile 路径仍应命中（#3620）
         ("docs/tmp/x.md", "WPZTIIZPWR3Q", 1),
+        # 放行：公开量产 UFS 器件型号（逐 token 放行）；同文档真实序列号仍拦
+        (
+            ".claude/skills/ddr-material-classify/SKILL.md",
+            "| A | `0xAA` | `MICRON` | `MT128GAXAU2U22` |",
+            0,
+        ),
+        (
+            ".claude/skills/ddr-material-classify/SKILL.md",
+            "代表机串号 AVSJNX6B25000281。",
+            1,
+        ),
     ]
     bad = 0
     for rel, text, want in cases:
