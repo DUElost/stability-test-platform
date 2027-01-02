@@ -11,8 +11,21 @@ from .state import Device, Lab
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
+MAX_FILES = 512
 HEADER = struct.Struct("<4sI")
-DIRECTORIES = {"/", "/data", "/data/local", "/data/local/tmp", "/sdcard", "/sdcard/Auto"}
+DIRECTORIES = {
+    "/",
+    "/data",
+    "/data/aee_exp",
+    "/data/local",
+    "/data/local/tmp",
+    "/data/vendor",
+    "/data/vendor/aee_exp",
+    "/data/ylog",
+    "/data/ylog/uniview_exception",
+    "/sdcard",
+    "/sdcard/Auto",
+}
 
 
 def metadata(d: Device, path: str) -> tuple[int, int, int]:
@@ -32,7 +45,7 @@ async def receive(reader, d: Device) -> tuple[bytes, int]:
     data = bytearray()
     while True:
         kind, n = HEADER.unpack(await reader.readexactly(8))
-        if kind == b"DATA" and n <= 65536 and len(data) + n <= MAX_FILE:
+        if kind == b"DATA" and n <= 65536 and len(data) + n <= d.max_file_bytes:
             data.extend(await reader.readexactly(n))
         elif kind != b"DONE":
             raise ValueError("invalid or oversized DATA")
@@ -70,6 +83,8 @@ async def sync(lab: Lab, d: Device, reader, writer):
             fail(writer, b"invalid virtual path")
             return
         path = posixpath.normpath(path)
+        if path.startswith("//"):
+            path = "/" + path.lstrip("/")
         meta = metadata(d, path)
         if cmd == b"STAT":
             writer.write(struct.pack("<4sIII", cmd, *meta))
@@ -92,8 +107,8 @@ async def sync(lab: Lab, d: Device, reader, writer):
                     if not d.online or d.transport != token:
                         raise ConnectionAbortedError("stale transport")
                     used = sum(len(f[0]) for f in d.files.values())
-                    if (used - meta[1] + len(data) > MAX_TOTAL or meta[0] == 0o40755
-                            or (len(d.files) >= 512 and path not in d.files)):
+                    if (used - meta[1] + len(data) > d.max_total_bytes or meta[0] == 0o40755
+                            or (len(d.files) >= d.max_files and path not in d.files)):
                         raise ValueError("virtual storage unavailable")
                     d.files[path] = data, 0o100000 | (int(mode) & 0o777), mtime
                     writer.write(HEADER.pack(b"OKAY", 0))
