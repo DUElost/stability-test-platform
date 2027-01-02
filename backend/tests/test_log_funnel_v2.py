@@ -60,6 +60,7 @@ from backend.services.log_funnel_v2 import (
     parse_issue_signature_parts,
     reconcile_expired_representative_grants,
 )
+from backend.services.v2_lease_renewer import DEFAULT_LEASE_TTL_SECONDS
 
 
 class _FakeNatsBus:
@@ -1976,3 +1977,250 @@ async def test_u5_reconcile_expired_grants_honors_grace_window_and_override(asyn
     )
     assert (n_override_out, f_override_out) == (1, 1)
     assert len(bus.published) == published_before + 1
+
+
+# ── 10. #4749 U2：JobResumeRequest/Response 恢复握手闭环 ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_job_resume_unknown_to_running_to_completed_e2e_4749(async_db_factory):
+    """UNKNOWN + 过期 ACTIVE 租约 → 直接终态被拒 → resume 升代次 → 新代次结算 COMPLETED。"""
+    bus = _FakeNatsBus()
+    host_r = f"h-resume-{uuid.uuid4().hex[:6]}"
+    serial_r = f"SER-RES-{uuid.uuid4().hex[:6]}"
+    t0 = datetime.now(timezone.utc)
+    pr_id, dev_id, job_id = await _seed_job_graph(
+        async_db_factory,
+        host_id=host_r,
+        serial=serial_r,
+        job_status=JobStatus.UNKNOWN.value,
+        lease_generation=5,
+    )
+    async with async_db_factory() as session:
+        job = await session.get(JobInstance, job_id)
+        assert job is not None
+        job.ended_at = t0 - timedelta(seconds=120)
+        await session.flush()
+        lease = (
+            await session.execute(
+                select(DeviceLease).where(
+                    DeviceLease.device_id == dev_id,
+                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                )
+            )
+        ).scalar_one()
+        lease.expires_at = t0 - timedelta(seconds=30)
+        session.add(
+            V2JobStreamState(
+                job_id=job_id,
+                plan_run_id=pr_id,
+                root_plan_run_id=pr_id,
+                host_id=host_r,
+                device_serial=serial_r,
+                platform="MTK",
+                execution_epoch=1,
+                lease_fencing_token=5,
+                collector_health_seq=7,
+            )
+        )
+        await session.commit()
+
+    # 1) UNKNOWN 态直接上报终态仍被严格拒绝（既有行为保持不变）
+    rejected = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-resume-pre",
+            plan_run_id=pr_id,
+            root_plan_run_id=pr_id,
+            job_id=job_id,
+            host_id=host_r,
+            device_serial=serial_r,
+            execution_epoch=1,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="a" * 64,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        now=t0,
+    )
+    assert rejected.ack_status == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    assert rejected.detail == "unknown_job_requires_resume_handshake"
+    assert len(bus.published) == 1
+    ack_subject, ack_payload, _ = bus.published[0]
+    assert ack_subject == host_command_subject(host_r, "ack")
+    ack_env = agent_v2_pb2.Envelope()
+    ack_env.ParseFromString(ack_payload)
+    assert (
+        ack_env.job_completion_ack.ack_status
+        == agent_v2_pb2.TERMINAL_ACK_STALE_EPOCH_OR_LEASE
+    )
+    assert ack_env.job_completion_ack.detail == "unknown_job_requires_resume_handshake"
+
+    # 2) JobResumeRequest 经 Envelope 统一分派：UNKNOWN → RUNNING，epoch 1 → 2
+    resume_env = agent_v2_pb2.Envelope(
+        schema_version=2,
+        job_resume_request=agent_v2_pb2.JobResumeRequest(
+            request_id="req-1",
+            job_id=job_id,
+            host_id=host_r,
+            device_serial=serial_r,
+            current_execution_epoch=1,
+            lease_fencing_token=5,
+            resume_attempt=1,
+            requested_at_unix_ms=int(t0.timestamp() * 1000),
+        ),
+    )
+    kind, result = await dispatch_funnel_envelope_bytes(
+        resume_env.SerializeToString(),
+        session_factory=async_db_factory,
+        bus=bus,
+        now=t0,
+    )
+    assert kind == "job_resume_request"
+    assert result.granted is True
+    assert result.granted_execution_epoch == 2
+    assert result.lease_fencing_token == 5
+    assert result.reject_reason == ""
+    assert result.idempotent_replay is False
+
+    assert len(bus.published) == 2
+    resp_subject, resp_payload, _ = bus.published[1]
+    assert resp_subject == host_command_subject(host_r, "resume_response")
+    resp_env = agent_v2_pb2.Envelope()
+    resp_env.ParseFromString(resp_payload)
+    assert resp_env.schema_version == 2
+    assert resp_env.trace_id == f"resume-resp:{job_id}:req-1"
+    resp = resp_env.job_resume_response
+    assert resp.request_id == "req-1"
+    assert resp.job_id == job_id
+    assert resp.granted is True
+    assert resp.granted_execution_epoch == 2
+    assert resp.lease_fencing_token == 5
+    assert resp.reject_reason == ""
+    assert resp.responded_at_unix_ms == int(t0.timestamp() * 1000)
+
+    async with async_db_factory() as session:
+        job_after = await session.get(JobInstance, job_id)
+        state_after = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+            )
+        ).scalar_one()
+        lease_after = (
+            await session.execute(
+                select(DeviceLease).where(
+                    DeviceLease.device_id == dev_id,
+                    DeviceLease.status == LeaseStatus.ACTIVE.value,
+                )
+            )
+        ).scalar_one()
+        assert job_after is not None
+        assert job_after.status == JobStatus.RUNNING.value
+        assert job_after.ended_at is None
+        assert job_after.status_reason == "v2_resume_granted:req-1:e1->2"
+        assert state_after.execution_epoch == 2
+        assert state_after.collector_health_seq == 0
+        assert lease_after.renewed_at == t0
+        assert lease_after.expires_at == t0 + timedelta(
+            seconds=DEFAULT_LEASE_TTL_SECONDS
+        )
+        assert lease_after.expires_at > t0
+
+    # 3) 新代次 e2 终态上报正常结算为 COMPLETED
+    completed = await ingest_job_completion(
+        agent_v2_pb2.JobCompletionReport(
+            completion_id="cid-resume-post",
+            plan_run_id=pr_id,
+            root_plan_run_id=pr_id,
+            job_id=job_id,
+            host_id=host_r,
+            device_serial=serial_r,
+            execution_epoch=2,
+            lease_fencing_token=5,
+            terminal_status=agent_v2_pb2.JOB_TERMINAL_COMPLETED,
+            terminal_payload_digest="b" * 64,
+            log_stream_final_seq=10,
+            log_occurrence_count=2,
+            log_stream_complete=True,
+        ),
+        session_factory=async_db_factory,
+        bus=bus,
+        now=t0 + timedelta(seconds=1),
+    )
+    assert completed.ack_status == agent_v2_pb2.TERMINAL_ACK_ACCEPTED
+    assert completed.detail == ""
+
+    assert len(bus.published) == 3
+    final_subject, final_payload, _ = bus.published[2]
+    assert final_subject == host_command_subject(host_r, "ack")
+    final_env = agent_v2_pb2.Envelope()
+    final_env.ParseFromString(final_payload)
+    assert final_env.job_completion_ack.ack_status == agent_v2_pb2.TERMINAL_ACK_ACCEPTED
+    assert final_env.job_completion_ack.execution_epoch == 2
+
+    async with async_db_factory() as session:
+        job_final = await session.get(JobInstance, job_id)
+        state_final = (
+            await session.execute(
+                select(V2JobStreamState).where(V2JobStreamState.job_id == job_id)
+            )
+        ).scalar_one()
+        assert job_final is not None
+        assert job_final.status == JobStatus.COMPLETED.value
+        assert state_final.terminal_status == JobStatus.COMPLETED.value
+        assert state_final.execution_epoch == 2
+        assert state_final.completion_id == "cid-resume-post"
+
+
+@pytest.mark.asyncio
+async def test_job_resume_poison_dispatch_and_consumer_term_4749(async_db_factory):
+    bus = _FakeNatsBus()
+    defaults = {
+        "request_id": "req-poison",
+        "job_id": 1,
+        "host_id": "h-poison",
+        "device_serial": "SER-POISON",
+        "current_execution_epoch": 1,
+        "lease_fencing_token": 5,
+        "resume_attempt": 1,
+    }
+    for overrides in (
+        {"job_id": 0},
+        {"request_id": ""},
+        {"current_execution_epoch": 0},
+        {"lease_fencing_token": 0},
+    ):
+        fields = dict(defaults)
+        fields.update(overrides)
+        env = agent_v2_pb2.Envelope(
+            schema_version=2,
+            job_resume_request=agent_v2_pb2.JobResumeRequest(**fields),
+        )
+        with pytest.raises(PoisonPayloadError):
+            await dispatch_funnel_envelope_bytes(
+                env.SerializeToString(),
+                session_factory=async_db_factory,
+                bus=bus,
+            )
+
+    consumer = V2LogFunnelConsumer(
+        bus=bus,  # type: ignore[arg-type]
+        session_factory=async_db_factory,
+    )
+    bad_env = agent_v2_pb2.Envelope(
+        schema_version=2,
+        job_resume_request=agent_v2_pb2.JobResumeRequest(
+            request_id="   ",
+            job_id=1,
+            current_execution_epoch=1,
+            lease_fencing_token=5,
+        ),
+    )
+    poison_msg = _FakeJetStreamMsg(
+        subject="stp.events.job.1.resume_request",
+        data=bad_env.SerializeToString(),
+    )
+    await consumer._handle_message(poison_msg, bus)  # type: ignore[arg-type]
+    assert poison_msg.termed is True
+    assert poison_msg.acked is False
+    assert poison_msg.naked is False
