@@ -350,16 +350,16 @@ filtered=()
 if [ "${#candidates[@]}" -gt 0 ]; then
   REVIEW_GATE_SCRIPT="${REVIEW_GATE_SCRIPT:-${SCRIPT_DIR}/pr_review_gate.py}"
   if [ ! -f "$REVIEW_GATE_SCRIPT" ]; then
-    echo "Review gate script missing (${REVIEW_GATE_SCRIPT}); aborting reconcile to fail closed and preserve FIFO order." >&2
-    exit 0
+    echo "Review gate script missing (${REVIEW_GATE_SCRIPT}); aborting reconcile fail-closed." >&2
+    exit 1
   fi
 
   gate_input="$(printf '%s\n' "${candidates[@]}" | jq -s '.')"
   gate_rc=0
   gate_out="$(printf '%s' "$gate_input" | run_review_gate "$REVIEW_GATE_SCRIPT")" || gate_rc=$?
   if [ "$gate_rc" -ne 0 ] || ! jq -e '.results | type == "array"' <<<"$gate_out" >/dev/null 2>&1; then
-    echo "Review gate evaluator failed (rc=${gate_rc}); aborting reconcile to fail closed and preserve FIFO order." >&2
-    exit 0
+    echo "Review gate evaluator failed (rc=${gate_rc}); aborting reconcile fail-closed." >&2
+    exit 1
   fi
 
   if [ "$(jq -r '.abort_preserve_order // false' <<<"$gate_out")" = "true" ]; then
@@ -369,8 +369,8 @@ if [ "${#candidates[@]}" -gt 0 ]; then
 
   result_count="$(jq -r '.results | length' <<<"$gate_out")"
   if [ "$result_count" -ne "${#candidates[@]}" ]; then
-    echo "Review gate result count mismatch (${result_count} != ${#candidates[@]}); aborting reconcile to preserve FIFO order." >&2
-    exit 0
+    echo "Review gate result count mismatch (${result_count} != ${#candidates[@]}); aborting reconcile fail-closed." >&2
+    exit 1
   fi
 
   for ((i = 0; i < result_count; i++)); do
@@ -399,7 +399,8 @@ if [ "${#candidates[@]}" -gt 0 ]; then
         if gh pr merge "$url" --disable-auto; then
           echo "Disabled auto-merge on #${num} (blocked by review gate: ${reason})"
         else
-          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); continuing." >&2
+          echo "Failed to disable auto-merge on #${num} (blocked by review gate: ${reason}); aborting reconcile to prevent dual queue heads." >&2
+          exit 1
         fi
       fi
       notice_fp="$(jq -r ".results[$i].notice_fingerprint // \"\"" <<<"$gate_out")"
@@ -410,8 +411,8 @@ if [ "${#candidates[@]}" -gt 0 ]; then
         upsert_review_gate_notice "$num" "$notice_fp" "$notice_body" "$existing_id" "$existing_body"
       fi
     else
-      echo "Review gate returned unexpected decision '${decision}' on PR #${num}; aborting reconcile to preserve FIFO order." >&2
-      exit 0
+      echo "Review gate returned unexpected decision '${decision}' on PR #${num}; aborting reconcile fail-closed." >&2
+      exit 1
     fi
   done
 fi

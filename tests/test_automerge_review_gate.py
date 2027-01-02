@@ -254,6 +254,9 @@ if args[:2] == ["pr", "view"]:
     out(json.dumps(scenario.get("head_detail", {{}})))
 
 if args[:2] == ["pr", "merge"]:
+    if "--disable-auto" in args and scenario.get("disable_auto_fail"):
+        print("GraphQL: failed to disable auto-merge", file=sys.stderr)
+        sys.exit(1)
     out()
 
 if args[:2] == ["pr", "update-branch"]:
@@ -1030,14 +1033,14 @@ def test_e2e_transient_api_error_preserves_order_and_never_comments(tmp_path: Pa
 
 
 def test_e2e_missing_review_gate_script_fails_closed_preserving_order(tmp_path: Path):
-    """清单 20b：pr_review_gate.py 缺失时 fail-closed 保序退出，不放行任何 PR。"""
+    """清单 20b：pr_review_gate.py 缺失时 fail-closed 显性非零退出，不放行任何 PR。"""
     ordinary = _pr_row(201, ref="fix/ordinary-201")
     result, calls, _ = _run_queue(
         tmp_path,
         {"pr_rows": [ordinary]},
         extra_env={"REVIEW_GATE_SCRIPT": str(tmp_path / "nonexistent_gate.py")},
     )
-    assert result.returncode == 0
+    assert result.returncode != 0
     assert "Review gate script missing" in result.stderr
     assert "--auto" not in calls
     assert "--disable-auto" not in calls
@@ -1225,3 +1228,190 @@ def test_workflows_contract_pin_main_and_checkout_review_gate():
     update_checkout = update_wf["jobs"]["update-if-behind"]["steps"][0]["with"]
     assert update_checkout["ref"] == "main"
     assert "scripts/ci/pr_review_gate.py" in update_checkout["sparse-checkout"]
+
+    # 校验 synchronize 真实新代码推送摘除 review/verified 的步骤位于 Reconcile 之前
+    step_names = [s.get("name", "") for s in job["steps"]]
+    revoke_idx = next(
+        i for i, s in enumerate(job["steps"]) if "--revoke-verified-if-code-push" in str(s.get("run", ""))
+    )
+    reconcile_idx = next(
+        i for i, s in enumerate(job["steps"]) if "pr-automerge-queue.sh" in str(s.get("run", ""))
+    )
+    assert revoke_idx < reconcile_idx, step_names
+
+
+# ── #4763 P1-17 闸门加固回归测试 ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/ci.yml",
+        "scripts/run_gates.py",
+        "backend/core/security.py",
+        "backend/api/routes/auth.py",
+        "backend/core/database.py",
+        "backend/services/admission_v2.py",
+        "backend/services/trigger_v2.py",
+        "backend/services/abort_v2.py",
+    ],
+)
+def test_axis1_covers_ci_auth_db_and_v2_core_paths(path: str):
+    """P1-17：CI、门禁总入口、鉴权、数据库引擎与 V2 核心状态机均纳入轴 1 高危路径。"""
+    assert gate.match_high_risk_paths([path]) == [path]
+
+
+def test_inline_backtick_quoted_markers_and_conclusions_do_not_pass_or_trigger():
+    """P1-17：行内反引号引用的通过标记或结论示例不得误放行，也不得误触发轴 2。"""
+    non_pass = [
+        _comment("请复核后补发 `<!-- stp-review-pass -->` 放行"),
+        _comment("请回复 `<!-- stp-review-pass: sha=abcdef1 -->`"),
+        _comment("`结论：通过` 请在确认后另起一行发送"),
+        _comment("- `结论：通过` 后即可合入"),
+        _comment("确认无误后发 `结论: 通过` 即可"),
+        _comment("若不通过请发 `结论：需修改`"),
+    ]
+    for c in non_pass:
+        assert gate.classify_review_comment(c) == (None, None), c["body"]
+
+    # PR body 行内反引号引用 stp-require-review 也不得误触发轴 2
+    assert gate.evaluate_axis2_triggers("说明：可附 `<!-- stp-require-review -->` 标记", []) == []
+
+
+def test_sha_bound_pass_accepts_trailing_github_update_branch_sha_but_rejects_newer_code(tmp_path: Path):
+    """P1-17：开放 PR 经 GitHub update-branch 后，绑定同步 merge SHA 应放行；新代码提交仍判陈旧。"""
+    code_c = _code_commit("aaaa1111bbbb2222cccc3333", committed_date="2026-12-24T01:00:00Z")
+    auto_merge_c = _github_update_branch_commit(
+        oid="999988887777666655554444",
+        committed_date="2026-12-24T02:00:00Z",
+        branch="fix/pr-201",
+    )
+    found_commit, trailing = gate.find_latest_code_commit_and_trailing_updates([code_c, auto_merge_c])
+    assert found_commit == code_c
+    assert trailing == [auto_merge_c["oid"]]
+
+    # 复核者对着 PR 当前 head（update-branch SHA）写 sha=9999888 → 放行
+    ev_ok = gate.evaluate_review_evidence(
+        number=201,
+        triggers=["path:tool_manifest.json"],
+        code_commit=found_commit,
+        force_push_times=[],
+        comments=[
+            _comment("结论：通过\n<!-- stp-review-pass: sha=9999888 -->", created_at="2026-12-24T02:05:00Z")
+        ],
+        fallback_head_sha=auto_merge_c["oid"],
+        trailing_update_shas=trailing,
+    )
+    assert ev_ok["decision"] == "allow"
+    assert ev_ok["reason"] == "review-pass-sha"
+
+    # 其后有人推送了新的真实代码提交 → 旧的 update-branch SHA 立即判 stale-review-sha
+    newer_code = _code_commit("dddd4444eeee5555ffff6666", committed_date="2026-12-24T03:00:00Z")
+    found2, trailing2 = gate.find_latest_code_commit_and_trailing_updates(
+        [code_c, auto_merge_c, newer_code]
+    )
+    assert found2 == newer_code and trailing2 == []
+    ev_stale = gate.evaluate_review_evidence(
+        number=201,
+        triggers=["path:tool_manifest.json"],
+        code_commit=found2,
+        force_push_times=[],
+        comments=[
+            _comment("结论：通过\n<!-- stp-review-pass: sha=9999888 -->", created_at="2026-12-24T02:05:00Z")
+        ],
+        fallback_head_sha=newer_code["oid"],
+        trailing_update_shas=trailing2,
+    )
+    assert ev_stale["decision"] == "block"
+    assert ev_stale["reason"] == "stale-review-sha"
+
+    # E2E 验证 fetch_pr_evidence_graphql 自动传递 trailing_update_shas
+    pr = _pr_row(
+        201,
+        ref="fix/pr-201",
+        head_oid=auto_merge_c["oid"],
+        files=[{"path": "tool_manifest.json", "changeType": "MODIFIED"}],
+    )
+    res, calls, _ = _run_queue(
+        tmp_path,
+        {
+            "pr_rows": [pr],
+            "gql_evidence": {
+                "201": _gql_pr_response(
+                    head_oid=auto_merge_c["oid"],
+                    commits=[code_c, auto_merge_c],
+                    comments=[
+                        _comment(
+                            "<!-- stp-review-pass: sha=9999888 -->",
+                            created_at="2026-12-24T02:05:00Z",
+                        )
+                    ],
+                )
+            },
+            "head_details": {"201": _all_green_head_detail("fix/pr-201", auto_merge_c["oid"])},
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    assert "Queue head: PR #201" in res.stdout
+    assert "--auto --merge" in calls
+
+
+def test_e2e_disable_auto_failure_aborts_to_prevent_dual_queue_heads(tmp_path: Path):
+    """P1-17：被拦截 PR 的 --disable-auto 失败时必须立即中止，严禁顺延开启下一 PR 的 auto-merge。"""
+    pr_blocked = _pr_row(
+        201,
+        ref="fix/csrf-201",
+        auto_merge=True,
+        created_at="2026-12-24T01:00:00Z",
+        files=[{"path": "backend/api/middleware/csrf.py", "changeType": "MODIFIED"}],
+    )
+    pr_next = _pr_row(
+        202,
+        ref="fix/ordinary-202",
+        auto_merge=False,
+        created_at="2026-12-24T01:05:00Z",
+    )
+    res, calls, _ = _run_queue(
+        tmp_path,
+        {
+            "pr_rows": [pr_blocked, pr_next],
+            "disable_auto_fail": True,
+            "gql_evidence": {"201": _gql_pr_response(commits=[_code_commit()], comments=[])},
+            "head_details": {"202": _all_green_head_detail("fix/ordinary-202")},
+        },
+    )
+    assert res.returncode != 0
+    assert "prevent dual queue heads" in res.stderr
+    assert "--disable-auto" in calls
+    assert "--auto --merge" not in calls
+
+
+def test_revoke_verified_on_real_code_push_but_keeps_on_github_update_branch():
+    """P1-17：真实代码推送摘除 review/verified；GitHub 自动 update-branch 保留防死循环。"""
+    real_c = _code_commit("aaaa1111bbbb2222")
+    auto_c = _github_update_branch_commit(oid="9999888877776666")
+    assert gate.should_revoke_verified_on_head_commit(real_c) is True
+    assert gate.should_revoke_verified_on_head_commit(auto_c) is False
+
+    cmds_seen: list[list[str]] = []
+
+    def _runner_real(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        cmds_seen.append(cmd)
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            payload = {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": real_c}]}}}}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    assert gate.revoke_verified_if_code_push(_REPO, 201, runner=_runner_real) == "revoked"
+    assert any(c[:4] == ["gh", "pr", "edit", "201"] and "--remove-label" in c for c in cmds_seen)
+
+    cmds_seen.clear()
+
+    def _runner_auto(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        cmds_seen.append(cmd)
+        payload = {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": auto_c}]}}}}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    assert gate.revoke_verified_if_code_push(_REPO, 201, runner=_runner_auto) == "kept-update-branch"
+    assert not any(c[:3] == ["gh", "pr", "edit"] for c in cmds_seen)
+

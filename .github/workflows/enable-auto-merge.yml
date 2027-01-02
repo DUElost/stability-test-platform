@@ -66,6 +66,16 @@ jobs:
             scripts/ci/pr_review_gate.py
             scripts/ci/approve-pending-workflow-runs.sh
           sparse-checkout-cone-mode: false
+      - name: Revoke stale review/verified label on real code push
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.action == 'synchronize' &&
+          contains(github.event.pull_request.labels.*.name, 'review/verified')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 scripts/ci/pr_review_gate.py --revoke-verified-if-code-push "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
       - name: Reconcile queue and update head if behind
         env:
           # #1101：auto-merge 的「最后启用者身份」决定 GitHub 执行合入时的
