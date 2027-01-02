@@ -37,7 +37,7 @@ from tests import ci_workflow_probe as probe
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-NIGHTLY_JOB = "backend-test"
+NIGHTLY_JOB = "nightly-repo-tests"
 INSTALL_STEP = "Install pinned promtool"
 CONSUMER_STEP = "Run repo-level tests"
 
