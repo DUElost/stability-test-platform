@@ -579,9 +579,11 @@ def test_real_isolated_full_stack_s0_smoke_and_replay(tmp_path: Path) -> None:
     ]
     for archived_file in out_dir.rglob("*"):
         if archived_file.is_file():
-            content = archived_file.read_text(encoding="utf-8", errors="replace")
-            for sv in secret_values:
-                assert sv not in content, f"secret leaked into {archived_file}"
+            assert_sanitized(
+                archived_file.read_bytes(),
+                forbidden_literals=secret_values,
+                context=archived_file.name,
+            )
 
     # Offline CLI replay twice after full teardown: byte-for-byte identical report.json SHA-256.
     initial_sha = sha256_file(out_dir / "report.json")

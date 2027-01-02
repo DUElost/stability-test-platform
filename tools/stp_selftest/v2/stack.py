@@ -402,11 +402,15 @@ class TwinStack:
         assert self.private_dir is not None
         s3_cfg = self.private_dir / "seaweedfs-s3.json"
         doc = build_seaweedfs_s3_config_doc(self.secrets)
-        fd = os.open(s3_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # Keep private_dir 0700 (owner-only on host) while allowing the container's
+        # su-exec seaweed user (uid 1000) to read the single bind-mounted file when
+        # the host runner UID differs (e.g., GitHub Actions uid 1001).
+        fd = os.open(s3_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(doc, indent=2) + "\n")
                 fh.flush()
+            s3_cfg.chmod(0o644)
         except Exception:
             s3_cfg.unlink(missing_ok=True)
             raise
@@ -463,6 +467,13 @@ class TwinStack:
                 return
             except Exception as exc:
                 last_err = str(exc)
+                st_res = docker_cmd(["inspect", "--format", "{{.State.Running}}", cid], timeout=10.0)
+                if st_res.returncode == 0 and st_res.stdout.strip().lower() != "true":
+                    logs = docker_cmd(["logs", "--tail", "30", cid], timeout=10.0)
+                    tail = (logs.stderr or logs.stdout).strip()[-800:]
+                    for lit in self.secrets.forbidden_literals():
+                        tail = tail.replace(lit, "***")
+                    raise RuntimeError(f"isolated SeaweedFS container exited early: {tail}") from exc
                 time.sleep(0.4)
         raise TimeoutError(f"isolated SeaweedFS S3 not ready on 127.0.0.1:{self.s3_port}: {last_err}")
 
