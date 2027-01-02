@@ -128,3 +128,23 @@ def test_ignored_hit_is_not_reported_end_to_end(tmp_path, monkeypatch, capsys):
     code = _mod.main(["--check"])
 
     assert code == 0, f"被忽略文件不应进扫描集：\n{capsys.readouterr()}"
+
+
+# ── ddr-material-classify：逐 token 放行公开量产 UFS 料号，文件本体保持受扫 ────
+
+DDR_CLASSIFY_DOCS = (
+    ".claude/skills/ddr-material-classify/SKILL.md",
+    "docs/notes/process/2026-12-14-p525-ddr-material-fingerprint.md",
+)
+
+
+def test_ddr_classify_docs_not_whole_file_allowlisted_and_scan_clean():
+    for rel in DDR_CLASSIFY_DOCS:
+        assert not _mod._is_allowlisted(rel), (
+            f"{rel} 不得整文件放行——公开 UFS 型号应逐 token 放行以保持真实资产扫描覆盖"
+        )
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert _mod.scan_text(text, rel) == []
+        # 同一文件若写入真实设备序列号或内网 IP 仍必须拦截
+        assert _mod.scan_text("代表机 AVSJNX6B25000281", rel)
+        assert _mod.scan_text("host 172.21.15.79", rel)
