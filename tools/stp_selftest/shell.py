@@ -2,14 +2,56 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import time
 
 from .state import Device
+from .sync import DIRECTORIES
 
 Result = tuple[int, str, str]
 OK = (0, "", "")
 ABSENT = (1, "", "")
+ADB_PROBER_SCRIPT = "\n".join([
+    'echo "__STP_PROP__boot=$(getprop sys.boot_completed)"',
+    'echo "__STP_PROP__model=$(getprop ro.product.model)"',
+    'echo "__STP_PROP__product=$(getprop ro.product.name)"',
+    'echo "__STP_PROP__build=$(getprop ro.build.display.id)"',
+    'echo "__STP_PROP__hw=$(getprop ro.hardware)"',
+    'echo "__STP_PROP__plat=$(getprop ro.board.platform)"',
+    "cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)",
+    "tmp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)",
+    'echo "__STP_PROP__sysfs_bat=$cap"',
+    'echo "__STP_PROP__sysfs_temp=$tmp"',
+    'if [ -z "$cap" ]; then',
+    '  echo "__STP_DUMPSYS_BEGIN__"',
+    "  dumpsys battery 2>/dev/null",
+    '  echo "__STP_DUMPSYS_END__"',
+    "fi",
+    'echo "__STP_DF_BEGIN__"',
+    "df -k /data 2>/dev/null",
+    'echo "__STP_DF_END__"',
+])
+LOGFUNNEL_META_PROBE = (
+    "printf 'SOC=%s\\nPLAT=%s\\nHW=%s\\nDISP=%s\\nFP=%s\\n' "
+    '"$(getprop ro.soc.manufacturer)" '
+    '"$(getprop ro.board.platform)" '
+    '"$(getprop ro.hardware)" '
+    '"$(getprop ro.build.display.id)" '
+    '"$(getprop ro.build.fingerprint)"'
+)
+PS_PROBE = "ps -A -o PID,ARGS 2>/dev/null || ps -A 2>/dev/null || ps"
+SYNC_TIME_RE = re.compile(
+    r"date -u \d{12}\.\d{2} >/dev/null 2>&1 \|\| date -u -s '@\d+' >/dev/null 2>&1; date -u \+%s"
+)
+KILL_RE = re.compile(r"kill -(TERM|KILL) (\d+(?: \d+)*) 2>/dev/null; true")
+FORCE_STOP_RE = re.compile(r"am force-stop ([A-Za-z0-9_.]+)")
+LS_1P_RE = re.compile(r"ls -1p (/[A-Za-z0-9_./-]+)")
+LS_ALLOWED_ROOTS = (
+    "/data/ylog/uniview_exception",
+    "/data/aee_exp",
+    "/data/vendor/aee_exp",
+)
 BATTERY = (
     "dumpsys battery; printf '__STP_USB_CURRENT_MAX__='; "
     "cat /sys/class/power_supply/usb/current_max 2>/dev/null || true; "
@@ -55,10 +97,71 @@ def lines(*values) -> Result:
     return 0, "".join(f"{v}\n" for v in values), ""
 
 
+def _df_data_lines(d: Device) -> tuple[str, str]:
+    avail = max(0, d.data_free_kb)
+    used = 1_048_576
+    total = avail + used
+    pct = int(round((used / total) * 100)) if total > 0 else 0
+    return (
+        "Filesystem 1K-blocks Used Available Use% Mounted on",
+        f"/dev/block/dm-1 {total} {used} {avail} {pct}% /data",
+    )
+
+
+def _list_allowed_dir(d: Device, raw_path: str) -> Result | None:
+    if "\x00" in raw_path or ".." in raw_path.split("/"):
+        return None
+    target = posixpath.normpath(raw_path)
+    if target.startswith("//"):
+        target = "/" + target.lstrip("/")
+    if not any(target == root or target.startswith(root + "/") for root in LS_ALLOWED_ROOTS):
+        return None
+    prefix = target.rstrip("/") + "/"
+    exists = target in DIRECTORIES or any(p.startswith(prefix) for p in d.files)
+    if not exists:
+        return 1, "", f"ls: {target}: No such file or directory\n"
+    entries: dict[str, bool] = {}
+    for p in DIRECTORIES:
+        if p.startswith(prefix) and p != prefix:
+            entries[p[len(prefix):].split("/", 1)[0]] = True
+    for p in d.files:
+        if p.startswith(prefix):
+            rest = p[len(prefix):]
+            if "/" in rest:
+                entries[rest.split("/", 1)[0]] = True
+            else:
+                entries.setdefault(rest, False)
+    if not entries:
+        return OK
+    return lines(*(f"{name}/" if is_dir else name for name, is_dir in sorted(entries.items())))
+
+
 def probe(d: Device, cmd: str) -> Result | None:
     p = d.props
     uid = "0" if d.rooted else "2000"
     sprd = d.platform == "UNISOC"
+    if cmd == ADB_PROBER_SCRIPT:
+        return lines(
+            f"__STP_PROP__boot={int(d.ready)}",
+            f"__STP_PROP__model={p['ro.product.model']}",
+            f"__STP_PROP__product={p['ro.product.name']}",
+            f"__STP_PROP__build={p['ro.build.display.id']}",
+            f"__STP_PROP__hw={p['ro.hardware']}",
+            f"__STP_PROP__plat={p['ro.board.platform']}",
+            "__STP_PROP__sysfs_bat=87",
+            "__STP_PROP__sysfs_temp=315",
+            "__STP_DF_BEGIN__",
+            *_df_data_lines(d),
+            "__STP_DF_END__",
+        )
+    if cmd == LOGFUNNEL_META_PROBE:
+        return lines(
+            f"SOC={p.get('ro.soc.manufacturer', '')}",
+            f"PLAT={p.get('ro.board.platform', '')}",
+            f"HW={p.get('ro.hardware', '')}",
+            f"DISP={p.get('ro.build.display.id', '')}",
+            f"FP={p.get('ro.build.fingerprint', '')}",
+        )
     if cmd in (LOG_PROBE, SYSDUMP_PROBE):
         common = [f"board_platform={p['ro.board.platform']}",
                   f"soc_manufacturer={p['ro.soc.manufacturer']}",
@@ -80,6 +183,13 @@ def probe(d: Device, cmd: str) -> Result | None:
     if cmd == "df /data":
         return lines("Filesystem 1K-blocks Used Available Use% Mounted on",
                      "/dev/block/dm-1 67108864 1048576 66060288 2% /data")
+    if cmd == "df -k /data":
+        return lines(*_df_data_lines(d))
+    if cmd == PS_PROBE:
+        rows = ["PID ARGS"]
+        for name, pid in sorted(d.processes.items(), key=lambda kv: (kv[1], kv[0])):
+            rows.append(f"{pid} {d.process_args.get(name, name)}")
+        return lines(*rows)
     if re.fullmatch(r"ping -c 3 [a-zA-Z0-9_.-]+", cmd):
         return lines("64 bytes from virtual: icmp_seq=1 ttl=64 time=2.50 ms",
                      "rtt min/avg/max/mdev = 2.50/2.50/2.50/0.00 ms")
@@ -163,12 +273,27 @@ def logger(d: Device, cmd: str) -> Result | None:
 
 
 def shell(d: Device, cmd: str) -> Result | None:
+    cmd = cmd.strip()
     result = probe(d, cmd)
     if result is not None:
         return result
+    if SYNC_TIME_RE.fullmatch(cmd):
+        d.clock_offset = 0.0
+        return lines(str(int(time.time())))
+    kill_match = KILL_RE.fullmatch(cmd)
+    if kill_match:
+        target_pids = {int(tok) for tok in kill_match[2].split()}
+        for name, pid in list(d.processes.items()):
+            if pid in target_pids and name not in d.sticky_processes:
+                d.processes.pop(name, None)
+                d.process_args.pop(name, None)
+        return OK
+    ls_match = LS_1P_RE.fullmatch(cmd)
+    if ls_match:
+        return _list_allowed_dir(d, ls_match[1])
     if cmd == "cat /proc/sys/kernel/random/boot_id":
         return lines(d.boot_id)
-    if re.fullmatch(r"cat /[\w./-]+", cmd):
+    if re.fullmatch(r"cat /[\w./-]+", cmd) and ".." not in cmd[4:].split("/"):
         file = d.files.get(cmd[4:])
         if not file:
             return 1, "", "No such file or directory\n"
@@ -191,8 +316,12 @@ def shell(d: Device, cmd: str) -> Result | None:
         return OK
     if cmd == "cmd wifi set-wifi-enabled enabled":
         return OK
-    if re.fullmatch(r"am force-stop (com\.transsion\.testcaserepository(\.test)?|com\.antutu\.benchmark\.full(\.lite)?)", cmd):
-        d.processes.pop(cmd.split()[-1], None)
+    force_stop_match = FORCE_STOP_RE.fullmatch(cmd)
+    if force_stop_match and ".." not in force_stop_match[1]:
+        pkg = force_stop_match[1]
+        if pkg not in d.sticky_processes:
+            d.processes.pop(pkg, None)
+            d.process_args.pop(pkg, None)
         return OK
     if re.fullmatch(r"pidof [\w.]+", cmd):
         pid = d.processes.get(cmd[6:])
