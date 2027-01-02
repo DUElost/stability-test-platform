@@ -1,5 +1,8 @@
 # Agent Note: 修复 `custom4c_test.go` 首轮上传失败信号竞态
 
+Status: implemented
+Class: bug-fix
+
 背景：PR #4775（仅后端改动）在 `a181bbdc6` 上的 `pr-agent-go-tests` 偶发失败（Run `53254818254` / Job `164920146558`），报错位于 `TestCustom4CInterleave4CTickAnd5BDrain/skip5B_force_abort_never_drains_and_leaves_disarm_debt_untouched`（`custom4c_test.go:1067`）：断言 `summary.UploadErrors == 1`，实际得到 `0`。
 
 ## Decision
