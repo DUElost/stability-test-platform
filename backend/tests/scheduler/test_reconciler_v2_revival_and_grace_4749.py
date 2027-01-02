@@ -28,6 +28,7 @@ from backend.core.db_overload_state import (
     record_control_plane_scheduler_started,
     record_db_overload,
     reset_disruption_state_for_tests,
+    should_defer_liveness_check,
 )
 from backend.core.job_timeout_config import ABORT_ACK_GRACE_SECONDS
 from backend.core.nats_bus import KV_JOB_PROGRESS
@@ -687,3 +688,144 @@ async def test_lock_recheck_rejects_fence_changed_after_precheck(
 
     assert (unknown, failed, terminal) == (1, 0, 0)
     assert (await _job_state(factory, s_run["job_id"]))[0] == JobStatus.UNKNOWN.value
+
+
+# ── 3. #4777 R1 / R2 时序回归：预检期间新 KV 与轮次内 overload ──────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [JobStatus.RUNNING.value, JobStatus.PENDING.value])
+async def test_reconciler_progress_written_during_kv_precheck_not_killed(
+    async_db_factory, monkeypatch, status,
+):
+    """R1：get_msg 回调期间才写入新鲜 KV（server_ts 晚于轮次起点）→ 豁免判死 (0,0,0)。"""
+    factory = async_db_factory
+    seed = await _seed_job(
+        factory,
+        status=status,
+        lease_generation=3,
+        execution_epoch=1,
+        lease_expires_delta=-60.0,
+    )
+    bus = _FakeBus()
+    round_started = datetime.now(timezone.utc)
+
+    async def write_fresh_kv_in_get(bucket, *, subject):
+        assert bucket == f"KV_{KV_JOB_PROGRESS}"
+        assert subject == f"$KV.{KV_JOB_PROGRESS}.job.{seed['job_id']}"
+        # 模拟网络/排队期间 Agent 写入：服务端时间戳严格晚于轮次开始时刻
+        await asyncio.sleep(0.02)
+        server_ts = datetime.now(timezone.utc)
+        assert server_ts > round_started
+        ev = agent_v2_pb2.StageProgressEvent(
+            job_id=seed["job_id"],
+            device_serial="SER-4749",
+            execution_epoch=1,
+            lease_fencing_token=3,
+            stage=agent_v2_pb2.WORKFLOW_STAGE_PRE_TEST,
+            step_id="step-1",
+            outcome=agent_v2_pb2.STAGE_OUTCOME_RUNNING,
+            emitted_at_unix_ms=int(server_ts.timestamp() * 1000),
+        )
+        return _FakeRawMsg(data=ev.SerializeToString(), time_dt=server_ts)
+
+    monkeypatch.setattr(bus.jetstream, "get_msg", write_fresh_kv_in_get)
+    async with factory() as db:
+        result = await reconciler_mod._reconcile_expired_leases(db, nats_bus=bus)
+        await db.commit()
+
+    assert result == (0, 0, 0)
+    assert (await _job_state(factory, seed["job_id"]))[0] == status
+    assert await _lease_status(factory, seed["lease_id"]) == LeaseStatus.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_overload_during_kv_precheck_defers_liveness_but_cleans_orphan_and_d5(
+    async_db_factory, monkeypatch,
+):
+    """R2：KV 预检期间记录 overload → RUNNING/UNKNOWN(过宽限)/V2 PENDING 全不判死；孤儿与 D5 照清。"""
+    factory = async_db_factory
+    s_run = await _seed_job(factory, status=JobStatus.RUNNING.value)
+    s_unk = await _seed_job(
+        factory,
+        status=JobStatus.UNKNOWN.value,
+        ended_age=1000,
+        status_reason="unknown_grace_timeout",
+    )
+    s_pend = await _seed_job(factory, status=JobStatus.PENDING.value)
+    s_orphan = await _seed_job(factory, orphan_lease=True, is_v2=False)
+    s_d5 = await _seed_job(factory, status=JobStatus.COMPLETED.value)
+
+    # bus 无任何 KV → 预检确实发起网络读取，且 fresh_v2_fences 为空（纯靠冷静期保护）。
+    bus = _FakeBus()
+    original_get = bus.jetstream.get_msg
+    injected = {"done": False}
+
+    async def overload_in_get(bucket, *, subject):
+        if not injected["done"]:
+            injected["done"] = True
+            record_db_overload("pool_timeout")
+        return await original_get(bucket, subject=subject)
+
+    monkeypatch.setattr(bus.jetstream, "get_msg", overload_in_get)
+
+    async with factory() as db:
+        result = await reconciler_mod._reconcile_expired_leases(db, nats_bus=bus)
+        await db.commit()
+
+    assert injected["done"] is True
+    assert should_defer_liveness_check(120.0)[0] is True
+    assert result == (0, 0, 2)  # unknown=0, failed=0, 孤儿 + D5 两个过期租约正常释放
+    for s, expected in (
+        (s_run, JobStatus.RUNNING.value),
+        (s_unk, JobStatus.UNKNOWN.value),
+        (s_pend, JobStatus.PENDING.value),
+    ):
+        assert (await _job_state(factory, s["job_id"]))[0] == expected
+        assert await _lease_status(factory, s["lease_id"]) == LeaseStatus.ACTIVE.value
+    assert await _lease_status(factory, s_orphan["lease_id"]) == LeaseStatus.RELEASED.value
+    assert await _lease_status(factory, s_d5["lease_id"]) == LeaseStatus.RELEASED.value
+
+
+@pytest.mark.asyncio
+async def test_overload_after_stale_scan_defers_unknown_grace_keeps_claim_unconfirmed(
+    async_db_factory, monkeypatch,
+):
+    """R2：stale 扫描 SELECT 返回后记录 overload → unknown_grace_timeout 返回 0，claim_unconfirmed 照做。"""
+    factory = async_db_factory
+    s_grace = await _seed_job(
+        factory,
+        status=JobStatus.UNKNOWN.value,
+        with_lease=False,
+        ended_age=1000,
+        status_reason="unknown_grace_timeout",
+    )
+    s_claim = await _seed_job(
+        factory,
+        status=JobStatus.UNKNOWN.value,
+        with_lease=False,
+        ended_age=10,
+        status_reason="claim_unconfirmed",
+    )
+    async with factory() as db:
+        original_execute = db.execute
+        injected = {"done": False}
+
+        async def execute_and_record(*args, **kwargs):
+            result = await original_execute(*args, **kwargs)
+            if not injected["done"]:
+                injected["done"] = True
+                record_db_overload("pool_timeout")
+            return result
+
+        monkeypatch.setattr(db, "execute", execute_and_record)
+        failed = await reconciler_mod._reconcile_stale_unknown_jobs(db)
+        await db.commit()
+
+    assert injected["done"] is True
+    assert should_defer_liveness_check(120.0)[0] is True
+    assert failed == 1  # 仅 claim_unconfirmed 终态化；unknown_grace_timeout 贡献 0
+    assert (await _job_state(factory, s_grace["job_id"]))[0] == JobStatus.UNKNOWN.value
+    st_c, reason_c = await _job_state(factory, s_claim["job_id"])
+    assert st_c == JobStatus.FAILED.value
+    assert reason_c == "claim_unconfirmed"

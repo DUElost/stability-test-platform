@@ -124,17 +124,18 @@ async def _reset_busy_device_if_no_active_lease(db, device) -> None:
     )
 
 
-async def _collect_fresh_v2_fences(
+async def _precheck_v2_fresh_fences(
     db,
     expired: list[DeviceLease],
     *,
     nats_bus: Optional[NatsBus],
-    now: datetime,
 ) -> dict[int, tuple[int, int]]:
     """判死前 NATS-First 预检：为存活疑似 V2 候选核验 KV 进度新鲜度与围栏。
 
     必须在任何 ``begin_nested()`` / ``FOR UPDATE`` 行锁之前调用；只读批量查询
     ``V2JobStreamState``（不加行锁），随后以有界并发（16）与单次有界超时读取 KV。
+    每条候选的观测时间 ``now_dt=None`` 在各自 ``get_msg`` 返回后采样（#4777 R1），
+    不沿用轮次起点 ``now``，避免把预检期间新写入的真实新鲜 KV 判为未来消息。
     纯 V1 候选零 NATS 网络调用；异常 fail-closed 返回空集，``CancelledError`` 透传。
     """
     fresh: dict[int, tuple[int, int]] = {}
@@ -191,7 +192,7 @@ async def _collect_fresh_v2_fences(
                     job_id=job_id,
                     expected_epoch=epoch,
                     expected_lease_token=token,
-                    now_dt=now,
+                    now_dt=None,
                 )
             except asyncio.CancelledError:
                 raise
@@ -271,8 +272,8 @@ async def _reconcile_expired_leases(
     # #4749: 判死前 NATS-First 预检必须在任何 begin_nested()/FOR UPDATE 行锁之外。
     fresh_v2_fences: dict[int, tuple[int, int]] = {}
     if not defer_liveness and any(lease.job_id is not None for lease in expired):
-        fresh_v2_fences = await _collect_fresh_v2_fences(
-            db, expired, nats_bus=nats_bus, now=now,
+        fresh_v2_fences = await _precheck_v2_fresh_fences(
+            db, expired, nats_bus=nats_bus,
         )
 
     # #1959 / #992: 全局一致锁序 —— 先 Job 再 Lease；#3723 §3.4.4 I5 再在其间插入 Device。
@@ -404,8 +405,8 @@ async def _reconcile_expired_leases(
                     continue
 
                 if defer_liveness:
-                    # #4749: 启动/DB 过载冷静期内孤儿与 D5 终态租约清理照常执行，
-                    # 但暂缓 RUNNING→UNKNOWN、UNKNOWN→FAILED 与 V2 PENDING→FAILED。
+                    # #4749: 入口已处冷静期时的快速跳过；孤儿与 D5 终态清理在上面照常执行。
+                    # 入口未处冷静期但在轮次中途发生 overload 的情形由下方各转换前实时重读兜底。
                     deferred_count += 1
                     continue
 
@@ -419,6 +420,10 @@ async def _reconcile_expired_leases(
                             "device=%s job=%s epoch=%s",
                             device_id, job_id, fresh_v2_fences[job.id][0],
                         )
+                        continue
+                    # #4777 R2: 每次存活状态转换前实时重读冷静期（覆盖轮次内新发生 overload）。
+                    if should_defer_liveness_check(_LIVENESS_DISRUPTION_GRACE_SECONDS)[0]:
+                        deferred_count += 1
                         continue
                     # Phase 1: RUNNING → UNKNOWN, keep lease ACTIVE (blocking)
                     try:
@@ -441,6 +446,10 @@ async def _reconcile_expired_leases(
                     # Phase 2: UNKNOWN + grace expired → release + FAILED
                     grace_deadline = now - timedelta(seconds=_UNKNOWN_GRACE_SECONDS)
                     if job.ended_at and job.ended_at < grace_deadline:
+                        # #4777 R2: 释放租约与 FAILED 转换前实时重读冷静期。
+                        if should_defer_liveness_check(_LIVENESS_DISRUPTION_GRACE_SECONDS)[0]:
+                            deferred_count += 1
+                            continue
                         await handle_job_lease_release(
                             db, device_id=device_id, job_id=job_id, job=job,
                         )
@@ -490,6 +499,11 @@ async def _reconcile_expired_leases(
                             "device=%s job=%s epoch=%s",
                             device_id, job_id, fresh_v2_fences[job.id][0],
                         )
+                        continue
+
+                    # #4777 R2: V2 PENDING→FAILED 与释租前实时重读冷静期。
+                    if should_defer_liveness_check(_LIVENESS_DISRUPTION_GRACE_SECONDS)[0]:
+                        deferred_count += 1
                         continue
 
                     await _release_job_lease_entry(
@@ -558,13 +572,16 @@ async def _reconcile_expired_leases(
             drained, left_after_cap, drain_batch,
         )
 
-    if defer_liveness and deferred_count:
+    if deferred_count:
+        _, log_age, log_source = should_defer_liveness_check(
+            _LIVENESS_DISRUPTION_GRACE_SECONDS
+        )
         logger.info(
             "reconciler_defer_liveness_expired_leases "
             "deferred=%d disruption_age_s=%.1f source=%s",
             deferred_count,
-            float(disruption_age or 0.0),
-            disruption_source or "unknown",
+            float(log_age if log_age is not None else (disruption_age or 0.0)),
+            log_source or disruption_source or "unknown",
         )
 
     return unknown_count, failed_count, terminal_released_count
@@ -641,9 +658,6 @@ async def _reconcile_stale_unknown_jobs(db) -> int:
                     )
                 ):
                     continue
-                if defer_liveness and job.status_reason != "claim_unconfirmed":
-                    deferred_count += 1
-                    continue
                 # If there's still an ACTIVE lease, release it
                 active_lease = (await db.execute(
                     select(DeviceLease).where(
@@ -653,6 +667,14 @@ async def _reconcile_stale_unknown_jobs(db) -> int:
                         DeviceLease.status == LeaseStatus.ACTIVE.value,
                     )
                 )).scalars().first()
+
+                # #4777 R2: unknown_grace_timeout 转换前实时重读冷静期；claim_unconfirmed 不受阻。
+                if (
+                    job.status_reason != "claim_unconfirmed"
+                    and should_defer_liveness_check(_LIVENESS_DISRUPTION_GRACE_SECONDS)[0]
+                ):
+                    deferred_count += 1
+                    continue
 
                 if active_lease is not None:
                     await handle_job_lease_release(
@@ -726,13 +748,16 @@ async def _reconcile_stale_unknown_jobs(db) -> int:
             drained, left_after_cap, drain_batch,
         )
 
-    if defer_liveness and deferred_count:
+    if deferred_count:
+        _, log_age, log_source = should_defer_liveness_check(
+            _LIVENESS_DISRUPTION_GRACE_SECONDS
+        )
         logger.info(
             "reconciler_defer_liveness_stale_unknown "
             "deferred=%d disruption_age_s=%.1f source=%s",
             deferred_count,
-            float(disruption_age or 0.0),
-            disruption_source or "unknown",
+            float(log_age if log_age is not None else (disruption_age or 0.0)),
+            log_source or disruption_source or "unknown",
         )
 
     return failed

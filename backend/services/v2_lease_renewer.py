@@ -84,7 +84,8 @@ async def check_v2_job_progress_fresh(
     job_id: int,
     expected_epoch: int,
     expected_lease_token: int,
-    now_dt: datetime,
+    now_dt: Optional[datetime] = None,
+    now_provider: Optional[Callable[[], datetime]] = None,
     progress_max_age_seconds: float = DEFAULT_PROGRESS_MAX_AGE_SECONDS,
     emitted_at_skew_ms: int = DEFAULT_EMITTED_AT_SKEW_MS,
     timeout_seconds: float = 2.0,
@@ -94,10 +95,11 @@ async def check_v2_job_progress_fresh(
     单次 ``get_msg`` 经 ``asyncio.wait_for`` 有界超时，防止 NATS 抖动无限挂起；
     超时/NotFound/解析失败/围栏不符均 fail-closed 返回 ``False``，唯
     ``asyncio.CancelledError`` 向上透传。
+
+    观测时间 ``obs_now`` 在 ``get_msg`` 返回后才采样（#4777 R1）：显式传入
+    ``now_dt`` 时固定使用该值；``now_dt=None`` 时调用 ``now_provider``（缺省取当前
+    UTC），避免将读取/排队期间刚写入的真实新鲜 KV 误判为未来时间戳。
     """
-    now_utc = _as_utc(now_dt)
-    if now_utc is None:
-        return False
     subject = f"$KV.{KV_JOB_PROGRESS}.job.{job_id}"
     try:
         raw_msg = await asyncio.wait_for(
@@ -116,6 +118,14 @@ async def check_v2_job_progress_fresh(
         )
         return False
 
+    obs_now = (
+        _as_utc(now_dt)
+        if now_dt is not None
+        else _as_utc((now_provider or (lambda: datetime.now(timezone.utc)))())
+    )
+    if obs_now is None:
+        return False
+
     headers = getattr(raw_msg, "headers", None) or {}
     for key, value in headers.items():
         if str(key).lower() == _KV_OP_HEADER.lower():
@@ -127,7 +137,7 @@ async def check_v2_job_progress_fresh(
     server_ts = _as_utc(getattr(raw_msg, "time", None))
     if server_ts is None:
         return False
-    age = (now_utc - server_ts).total_seconds()
+    age = (obs_now - server_ts).total_seconds()
     if not (0.0 <= age <= progress_max_age_seconds):
         return False
 
@@ -146,7 +156,7 @@ async def check_v2_job_progress_fresh(
         return False
     if int(ev.outcome) == agent_v2_pb2.STAGE_OUTCOME_ABORTED:
         return False
-    now_ms = int(now_utc.timestamp() * 1000)
+    now_ms = int(obs_now.timestamp() * 1000)
     if now_ms - int(ev.emitted_at_unix_ms) < -int(emitted_at_skew_ms):
         return False
     return True
@@ -262,7 +272,8 @@ class V2LeaseRenewer:
         bus: NatsBus,
         candidate: _RenewalCandidate,
         *,
-        now_dt: datetime,
+        now_dt: Optional[datetime] = None,
+        now_provider: Optional[Callable[[], datetime]] = None,
     ) -> bool:
         """Step 2: 零 DB 事务/行锁状态下校验 KV 进度快照的新鲜度与四重围栏。"""
         return await check_v2_job_progress_fresh(
@@ -271,6 +282,7 @@ class V2LeaseRenewer:
             expected_epoch=candidate.state_epoch,
             expected_lease_token=candidate.lease_generation,
             now_dt=now_dt,
+            now_provider=now_provider,
             progress_max_age_seconds=self.progress_max_age_seconds,
             emitted_at_skew_ms=self.emitted_at_skew_ms,
         )
@@ -386,8 +398,9 @@ class V2LeaseRenewer:
 
     async def renew_once(self, *, now: Optional[datetime] = None) -> RenewalStats:
         """执行一轮扫描-校验-续期；单候选异常隔离，返回本轮计数。"""
-        now_dt = _as_utc(now) if now is not None else _as_utc(self._now_provider())
-        assert now_dt is not None
+        # 显式传 now（确定性单测/回放）固定时钟；生产路径（now=None）在每条 KV
+        # get_msg 返回后再采样观测时间（#4777 R1），防预检期间新写入 KV 被判未来。
+        fixed_now_dt = _as_utc(now) if now is not None else None
         try:
             candidates = await self._scan_candidates()
         except Exception:
@@ -407,7 +420,10 @@ class V2LeaseRenewer:
         for candidate in candidates:
             try:
                 fresh = await self._progress_is_fresh(
-                    bus, candidate, now_dt=now_dt,
+                    bus,
+                    candidate,
+                    now_dt=fixed_now_dt,
+                    now_provider=None if fixed_now_dt is not None else self._now_provider,
                 )
             except asyncio.CancelledError:
                 raise
@@ -422,7 +438,13 @@ class V2LeaseRenewer:
             if not fresh:
                 rejected += 1
                 continue
-            outcome = await self._renew_candidate(candidate, now_dt=now_dt)
+            renew_now_dt = (
+                fixed_now_dt
+                if fixed_now_dt is not None
+                else _as_utc(self._now_provider())
+            )
+            assert renew_now_dt is not None
+            outcome = await self._renew_candidate(candidate, now_dt=renew_now_dt)
             if outcome == "renewed":
                 renewed += 1
             elif outcome == "revived":
