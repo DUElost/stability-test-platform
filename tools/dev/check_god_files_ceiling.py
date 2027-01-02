@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""上帝文件行数封顶棘轮门禁（#736）。
+"""上帝文件行数封顶全仓棘轮门禁（#736 升级版）。
 
-规则：`CEILINGS` 列出的文件，行数不得超过其封顶值。封顶值是**棘轮**——
-把领域逻辑下沉到 `services/` 的同一个 PR 里应把它调小；**上调必须写明理由**。
-本门禁只负责让「继续往胖控制器里堆业务逻辑」在 PR 路径上立刻变红，
-不负责判断某个具体改动是否合理（那是评审的事）。
-
-为什么用棘轮而不是统一上限：三个文件的行数差异很大（`origin/main` 实测
-957 / 1622 / 2303），一刀切的上限要么形同虚设（按最大的定）、要么逼出「先把
-文件改名再堆」的应付式改动（按最小的定）。棘轮把每个文件**当前状态**当基线，
-只允许向好的方向走。
-
-封顶值 = 实测行数 × 1.05（向上取整）；缓冲是为了不与正在瘦身的 #1520 切片
-互相打架（搬出一半时文件可能短暂变长）。
+两层防线：
+1. **重点瘦身表 `CEILINGS`**（#736 / #1520 历史核心文件）：保留既有严格封顶
+   （低于全局阈值 1,000 行），只允许向好的方向走；
+2. **全仓扫描棘轮**（扫描 `backend/`、`agent-go/`、`frontend/src/`、`tools/`、`scripts/`
+   下的全部手写生产/工具源码，排除测试与自动生成文件）：
+   - **默认硬顶 `DEFAULT_MAX_LINES = 1000`**：任何新建或当前 ≤1,000 行的生产/工具文件
+     不得超过 1,000 行；
+   - **存量大文件基线 `LEGACY_CEILINGS`**：2027-01-02 基线（`main@516a09955`）上
+     已超过 1,000 行的 98 个存量文件按实测行数锁定，**只降不升**；拆分瘦身后在同 PR
+     下调或移除条目，确需上调必须在 PR 描述里写明理由。
 
 退出码：超限或有**过期条目**（文件已不存在/被改名）→ 1 并逐条列出；
 `CEILINGS` 为空 → 2（「什么都没检查」不能长得像「全绿」）；否则 0。
@@ -22,55 +20,61 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: 封顶值 = 设定时的 `origin/main` 实测行数 × 1.05（向上取整）；缓冲是为了不与正在
-#: 瘦身的 #1520 切片互相打架（搬出一半时文件可能短暂变长）。
-#:
-#: 下调时机：把领域逻辑下沉到 services/ 的**同一批**改动落地后即下调（棘轮的方向）。
-#: 键为仓库相对路径。
-#:
-#: 历史（棘轮记录，只增不改）：
-#: - 2026-09-17 初版（`1f22c951`）：2303 / 957 / 1622 → 2419 / 1005 / 1704；
-#: - 2026-09-17 首次下调（`2524278d`，#1520 切片把两个路由文件搬空）：
-#:   709 / 515 / 1622 → 745 / 541 / 1704（-69% / -46% / 持平）；
-#: - 2026-09-18 二次下调（#1520 catalog / auth / re-export / shape 合入后）：
-#:   592 / 391 / 360 / 1622 → 622 / 411 / 378 / 1704；并新增 `projects.py`
-#:   （#1520 三主战场之一，此前未入册）；
-#: - 2026-09-18 三次下调（plan_runs 薄壳抛光）：596 → 482 → 封顶 **507**。
-#: - 2026-09-18 四次下调（#736：recovery/lease-lost 抽出 `recovery_executor.py`）：
-#:   main 1622 → 1177 → 封顶 **1236**。
-#: - 2026-09-18 五次下调（#736：disk/watcher 启动抽出 `bootstrap_subsystems.py`）：
-#:   main 1177 → 1087 → 封顶 **1142**。
-#: - 2026-09-18 六次下调（#736：身份/HOST_ID 抽出 `startup_identity.py`）：
-#:   main 1087 → 1015 → 封顶 **1066**。
-#: - 2026-09-18 七次下调（#736：SocketIO control 抽出 `control_handler.py`）：
-#:   main 1015 → 846 → 封顶 **889**。
-#: - 2026-09-18 八次下调（#736：占位绑定抽出 `active_job_bindings.py`）：
-#:   main 846 → 825 → 封顶 **867**。
-#: - 2026-09-18 九次下调（#736：recovery 接线抽出 `recovery_runtime.py`）：
-#:   main 825 → 792 → 封顶 **832**。
-#: - 2026-09-18 十次下调（#736：claim tick 抽出 `claim_loop.py`）：
-#:   main 792 → 682 → 封顶 **717**。
-#: - 2026-09-19 十一次下调（#736：停机序列抽出 `graceful_shutdown.py`）：
-#:   main 682 → 630 → 封顶 **662**。
-#: - 2026-09-19 十二次下调（#736：启动门禁抽出 `startup_guards.py`）：
-#:   main 630 → 536 → 封顶 **563**。
-#: - 2026-09-19 十三次下调（#736：SIO/LocalDB 抽出 `local_runtime.py`）：
-#:   main 536 → 503 → 封顶 **529**。
-#: - 2026-09-20 十四次下调（#736：heartbeat 接线抽出 `heartbeat_bindings.py`）：
-#:   main 503 → 461 → 封顶 **485**。
-#: - 2026-09-20 十五次下调（#736：host 控制面抽出 `host_control_plane.py`）：
-#:   main 461 → 406 → 封顶 **427**。
-#: - 2026-09-20 十六次下调（#736：job-pool/recovery 抽出 `job_runtime.py`）：
-#:   main 406 → 320 → 封顶 **336**。
-#: - 2026-09-20 十七次下调（#736：claim loop 外壳抽出 `agent_loop.py`）：
-#:   main 320 → 269 → 封顶 **283**。
-#: - 2026-09-20 十八次下调（#736：薄壳 `AgentApplication`）：
-#:   main 269 → 33 → 封顶 **34**。
+#: 新建或当前 ≤1,000 行的生产/工具源码默认硬顶。
+DEFAULT_MAX_LINES = 1000
+
+#: 全仓扫描根目录（相对仓库根）。
+SCAN_DIRS: tuple[str, ...] = (
+    "backend",
+    "agent-go",
+    "frontend/src",
+    "tools",
+    "scripts",
+)
+
+#: 纳入统计的手写源码后缀。
+SOURCE_EXTS: frozenset[str] = frozenset(
+    {".py", ".ts", ".tsx", ".go", ".js", ".jsx", ".sh"}
+)
+
+#: 自动生成产物后缀（豁免行数上限）。
+EXCLUDED_SUFFIXES: tuple[str, ...] = (
+    ".pb.go",
+    "_pb2.py",
+    "_pb2.pyi",
+    ".d.ts",
+)
+
+#: 跳过的目录名（测试目录、依赖、构建产物与自动生成目录）。
+EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        "tests",
+        "__tests__",
+        "node_modules",
+        "__pycache__",
+        "generated",
+        "proto_v2",
+        ".venv",
+        "venv",
+        ".git",
+        "dist",
+        "build",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "htmlcov",
+        ".tox",
+        "vendor",
+    }
+)
+
+#: 重点瘦身表（#736 / #1520）：保持低于 1,000 行的严苛封顶，禁止删条目。
 CEILINGS: dict[str, int] = {
     "backend/api/routes/plan_runs.py": 507,
     "backend/api/routes/agent_api.py": 411,
@@ -78,21 +82,170 @@ CEILINGS: dict[str, int] = {
     "backend/agent/main.py": 34,
 }
 
+#: 存量超千行生产/工具源码冻结基线（2027-01-02 `main@516a09955` 实测，98 个文件）。
+#: 棘轮规则：只降不升；瘦身至 ≤1,000 行后可从本表移除，文件改名/删除时须同步移除。
+LEGACY_CEILINGS: dict[str, int] = {
+    "agent-go/cmd/stp-agent/main.go": 1705,
+    "agent-go/internal/engine/actions.go": 1273,
+    "agent-go/internal/engine/engine.go": 2513,
+    "agent-go/internal/exporter/extract.go": 1211,
+    "agent-go/internal/exporter/runner.go": 1076,
+    "agent-go/internal/logfunnel/collector_unisoc.go": 1005,
+    "agent-go/internal/natsclient/client.go": 1055,
+    "agent-go/internal/objstore/client.go": 1118,
+    "agent-go/internal/priv/usbnet_cmds.go": 1568,
+    "agent-go/internal/priv/usbnet_conf_ledger.go": 1158,
+    "backend/agent/aee/reconciler.py": 1528,
+    "backend/agent/aee/unisoc_reconciler.py": 2093,
+    "backend/agent/contracts/device_return.py": 1312,
+    "backend/agent/critical_section.py": 1100,
+    "backend/agent/device_discovery.py": 1241,
+    "backend/agent/event_uploader.py": 1009,
+    "backend/agent/firmware_cache.py": 1738,
+    "backend/agent/heartbeat_thread.py": 1113,
+    "backend/agent/pipeline_engine.py": 4373,
+    "backend/agent/registry/local_db.py": 1875,
+    "backend/agent/scripts/custom_memleak_monitor/custom_memleak_monitor.py": 1143,
+    "backend/agent/scripts/flash_firmware/flash_firmware.py": 4318,
+    "backend/agent/scripts/flash_firmware_unisoc/flash_firmware_unisoc.py": 1256,
+    "backend/agent/scripts/flash_firmware_unisoc_bsl/flash_firmware_unisoc_bsl.py": 2419,
+    "backend/agent/scripts/flash_firmware_unisoc_bsl_vbus/flash_firmware_unisoc_bsl_vbus.py": 2253,
+    "backend/agent/scripts/powercycle_disarm/_lib.py": 1101,
+    "backend/agent/scripts/powercycle_setup/_lib.py": 1247,
+    "backend/agent/stp_agent_priv.py": 3869,
+    "backend/agent/usb_net_manager.py": 3245,
+    "backend/api/routes/dedup.py": 1034,
+    "backend/api/routes/devices.py": 1086,
+    "backend/api/routes/hosts.py": 2629,
+    "backend/api/routes/plans.py": 2042,
+    "backend/core/metrics.py": 1771,
+    "backend/scheduler/cron_scheduler.py": 1170,
+    "backend/scheduler/device_lease_reconciler.py": 1600,
+    "backend/scheduler/recycler.py": 1770,
+    "backend/scripts/batch_hot_update.py": 1074,
+    "backend/services/admission_pump.py": 1001,
+    "backend/services/admission_v2.py": 3122,
+    "backend/services/agent_claim.py": 1203,
+    "backend/services/ai_assistant/orchestrator.py": 1105,
+    "backend/services/compat_rerun.py": 1054,
+    "backend/services/dedup_scan.py": 2061,
+    "backend/services/delivery_export_v2.py": 1683,
+    "backend/services/delivery_v2.py": 2462,
+    "backend/services/device_inventory_query.py": 1154,
+    "backend/services/device_return.py": 2839,
+    "backend/services/file_server_monitor.py": 1118,
+    "backend/services/host_capabilities.py": 2290,
+    "backend/services/host_inventory_query.py": 1355,
+    "backend/services/issue_fact_store.py": 2004,
+    "backend/services/jira_handoff_builder.py": 1967,
+    "backend/services/jira_handoff_export.py": 1118,
+    "backend/services/jira_handoff_identity.py": 1774,
+    "backend/services/log_funnel_v2.py": 2640,
+    "backend/services/monitoring_v2.py": 1653,
+    "backend/services/network_return.py": 1417,
+    "backend/services/network_supply.py": 1522,
+    "backend/services/plan_chain_trigger.py": 1308,
+    "backend/services/plan_dispatcher_core.py": 1189,
+    "backend/services/plan_dispatcher_sync.py": 1995,
+    "backend/services/plan_parameter_projection.py": 1595,
+    "backend/services/plan_run_abort.py": 1041,
+    "backend/services/plan_run_devices.py": 1710,
+    "backend/services/plan_run_watcher_summary.py": 1372,
+    "backend/services/run_console.py": 1185,
+    "backend/services/telemetry_kv.py": 1402,
+    "backend/services/trigger_v2.py": 3392,
+    "backend/services/usbnet_host_probe.py": 1052,
+    "backend/tasks/saq_tasks.py": 1303,
+    "frontend/src/components/delivery/V2DeliveryWorkbench.tsx": 1274,
+    "frontend/src/components/device/ExpandableDeviceTable.tsx": 1669,
+    "frontend/src/components/host/HostDetailDrawer.tsx": 2563,
+    "frontend/src/components/issues/HandoffWorkbench.tsx": 1146,
+    "frontend/src/components/network/ExpandableHostTable.tsx": 2026,
+    "frontend/src/components/pipeline/PlanStepInspector.tsx": 1284,
+    "frontend/src/components/plan-run/AnomalyDashboard.tsx": 1396,
+    "frontend/src/components/plan-run/DeviceDetailDrawer.tsx": 1047,
+    "frontend/src/hooks/useHostOperations.ts": 1192,
+    "frontend/src/hooks/useRealtimeV2.ts": 1049,
+    "frontend/src/pages/devices/DevicesPage.tsx": 1241,
+    "frontend/src/pages/execution/PlanExecutePage.tsx": 1774,
+    "frontend/src/pages/hosts/HostsPage.tsx": 1648,
+    "frontend/src/pages/orchestration/usePlanEditForm.ts": 1133,
+    "frontend/src/pages/scripts/ScriptManagementPage.tsx": 1156,
+    "frontend/src/pages/storage/FileServerPage.tsx": 1010,
+    "frontend/src/utils/api/types.ts": 4250,
+    "scripts/ci/pr_review_gate.py": 1048,
+    "tools/dev/ai_work.py": 2086,
+    "tools/dev/batch_status.py": 1108,
+    "tools/dev/check_governance_surface.py": 2911,
+    "tools/dev/check_resource_anchors.py": 3362,
+    "tools/dev/check_sync_db_ratchet.py": 1200,
+    "tools/dev/doc_search.py": 1020,
+    "tools/dev/gen_proto_v2.py": 1342,
+    "tools/site_config/agents.py": 1015,
+    "tools/site_config/stages.py": 1470,
+}
+
 
 def count_lines(path: Path) -> int:
     """文件行数（`splitlines`——末尾换行不算一行，与 `wc -l` 同口径）。"""
-    return len(path.read_text(encoding="utf-8").splitlines())
+    return len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
 
 
-def check_ceilings(ceilings: dict[str, int] | None = None, root: Path = ROOT) -> list[tuple[str, int, int]]:
-    """返回超限清单 ``[(相对路径, 实际行数, 封顶值), ...]``（升序按差值）。
+def _is_test_filename(name: str) -> bool:
+    return name.startswith("test_") or name.endswith(
+        (
+            "_test.go",
+            "_test.py",
+            ".test.ts",
+            ".test.tsx",
+            ".spec.ts",
+            ".spec.tsx",
+            ".test.js",
+            ".spec.js",
+        )
+    )
+
+
+def iter_scanned_source_files(
+    root: Path = ROOT,
+    scan_dirs: tuple[str, ...] = SCAN_DIRS,
+) -> list[str]:
+    """返回扫描范围内全部手写生产/工具源码的排序相对路径（POSIX 格式）。"""
+    results: list[str] = []
+    for base in scan_dirs:
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in EXCLUDED_DIRS and not d.startswith(".")
+            )
+            for fname in sorted(filenames):
+                p = Path(dirpath) / fname
+                if p.suffix.lower() not in SOURCE_EXTS:
+                    continue
+                if any(fname.endswith(suf) for suf in EXCLUDED_SUFFIXES):
+                    continue
+                if _is_test_filename(fname):
+                    continue
+                results.append(p.relative_to(root).as_posix())
+    return sorted(results)
+
+
+def check_ceilings(
+    ceilings: dict[str, int] | None = None,
+    root: Path = ROOT,
+) -> list[tuple[str, int, int]]:
+    """校验指定封顶表，返回超限/过期清单 ``[(相对路径, 实际行数, 封顶值), ...]``。
 
     文件不存在同样计入（实际行数记 0、封顶值保留），由调用方按「过期条目」报红：
     文件被拆散/改名时应在本 PR 里同步移除条目，否则封顶表会慢慢变成摆设。
     """
     table = CEILINGS if ceilings is None else ceilings
     offenders: list[tuple[str, int, int]] = []
-    for rel, limit in table.items():
+    for rel, limit in sorted(table.items()):
         path = root / rel
         actual = count_lines(path) if path.exists() else 0
         if actual > limit or not path.exists():
@@ -100,50 +253,167 @@ def check_ceilings(ceilings: dict[str, int] | None = None, root: Path = ROOT) ->
     return offenders
 
 
+def check_repo_ratchet(
+    *,
+    root: Path = ROOT,
+    ceilings: dict[str, int] | None = None,
+    legacy_ceilings: dict[str, int] | None = None,
+    default_max_lines: int = DEFAULT_MAX_LINES,
+    scan_dirs: tuple[str, ...] = SCAN_DIRS,
+) -> tuple[list[tuple[str, int, int]], list[tuple[str, int, int]], int]:
+    """全仓扫描棘轮检查，返回 ``(offenders, slimmed_legacy, scanned_count)``。
+
+    - ``offenders``：超限文件（新建/普通文件 > default_max_lines，或登记文件 > 封顶值）
+      以及已不存在的过期条目（actual=0）；
+    - ``slimmed_legacy``：已瘦身至 ``<= default_max_lines`` 的存量登记项（仅作提示，不阻断）；
+    - ``scanned_count``：本次扫描的手写生产/工具源码文件总数。
+    """
+    named = CEILINGS if ceilings is None else ceilings
+    legacy = LEGACY_CEILINGS if legacy_ceilings is None else legacy_ceilings
+
+    offenders: list[tuple[str, int, int]] = []
+    slimmed_legacy: list[tuple[str, int, int]] = []
+
+    # 1. 校验重点封顶表与存量超千行基线（含过期条目）
+    seen: set[str] = set()
+    for rel, limit in sorted(named.items()):
+        seen.add(rel)
+        path = root / rel
+        actual = count_lines(path) if path.exists() else 0
+        if actual > limit or not path.exists():
+            offenders.append((rel, actual, limit))
+
+    for rel, limit in sorted(legacy.items()):
+        if rel in seen:
+            continue
+        seen.add(rel)
+        path = root / rel
+        actual = count_lines(path) if path.exists() else 0
+        if not path.exists() or actual > limit:
+            offenders.append((rel, actual, limit))
+        elif actual <= default_max_lines:
+            slimmed_legacy.append((rel, actual, limit))
+
+    # 2. 全仓扫描未登记文件：统一执行 default_max_lines 硬顶
+    scanned = iter_scanned_source_files(root=root, scan_dirs=scan_dirs)
+    for rel in scanned:
+        if rel in seen:
+            continue
+        actual = count_lines(root / rel)
+        if actual > default_max_lines:
+            offenders.append((rel, actual, default_max_lines))
+
+    return offenders, slimmed_legacy, len(scanned)
+
+
 def _format(offenders: list[tuple[str, int, int]]) -> str:
     lines = []
     for rel, actual, limit in offenders:
         if actual == 0:
-            lines.append(f"  {rel}: 文件不存在（条目过期——拆分/改名时请在本 PR 里移除条目）")
+            lines.append(
+                f"  {rel}: 文件不存在（条目过期——拆分/改名时请在本 PR 里移除条目）"
+            )
         else:
-            lines.append(f"  {rel}: {actual} 行 > 封顶 {limit} 行（超出 {actual - limit}）")
+            lines.append(
+                f"  {rel}: {actual} 行 > 封顶 {limit} 行（超出 {actual - limit}）"
+            )
     return "\n".join(lines)
 
 
 def _self_test() -> int:
-    """离线红绿自证：三种形态各自可判、缺配置不算绿。"""
+    """离线红绿自证：重点封顶表 + 全仓棘轮各形态均可判。"""
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "small.py").write_text("x = 1\n" * 10, encoding="utf-8")
-        (root / "big.py").write_text("x = 1\n" * 20, encoding="utf-8")
+        (root / "backend").mkdir()
+        (root / "backend" / "tests").mkdir()
+        (root / "backend" / "small.py").write_text("x = 1\n" * 10, encoding="utf-8")
+        (root / "backend" / "legacy.py").write_text("x = 1\n" * 25, encoding="utf-8")
+        (root / "backend" / "tests" / "test_huge.py").write_text(
+            "x = 1\n" * 50, encoding="utf-8"
+        )
+        (root / "backend" / "auto.pb.go").write_text(
+            "// gen\n" * 50, encoding="utf-8"
+        )
 
-        # 绿：未超限
-        if check_ceilings({"small.py": 10, "big.py": 20}, root):
+        # 1. check_ceilings 既有三态兼容
+        if check_ceilings({"backend/small.py": 10}, root):
             print("[self-test] 未超限的文件被判超限", file=sys.stderr)
             return 1
-        # 红：超限
-        over = check_ceilings({"small.py": 10, "big.py": 19}, root)
-        if [rel for rel, _, _ in over] != ["big.py"]:
+        over = check_ceilings({"backend/small.py": 9}, root)
+        if [rel for rel, _, _ in over] != ["backend/small.py"]:
             print(f"[self-test] 超限判定错误：{over}", file=sys.stderr)
             return 1
-        # 红：条目过期（文件不存在）
-        stale = check_ceilings({"gone.py": 1}, root)
-        if [rel for rel, _, _ in stale] != ["gone.py"]:
+        stale = check_ceilings({"backend/gone.py": 1}, root)
+        if [rel for rel, _, _ in stale] != ["backend/gone.py"]:
             print(f"[self-test] 过期条目判定错误：{stale}", file=sys.stderr)
             return 1
-        # 行数口径：末尾换行不算一行（与 wc -l 同）
+
+        # 2. 全仓棘轮：绿（测试与生成文件豁免、存量在基线内）
+        off, slim, cnt = check_repo_ratchet(
+            root=root,
+            ceilings={"backend/small.py": 10},
+            legacy_ceilings={"backend/legacy.py": 25},
+            default_max_lines=20,
+            scan_dirs=("backend",),
+        )
+        if off or slim or cnt != 2:
+            print(f"[self-test] 绿态误报：off={off} slim={slim} cnt={cnt}", file=sys.stderr)
+            return 1
+
+        # 3. 全仓棘轮：新建超限文件 → 红
+        (root / "backend" / "new_god.py").write_text("x = 1\n" * 21, encoding="utf-8")
+        off_new, _, _ = check_repo_ratchet(
+            root=root,
+            ceilings={"backend/small.py": 10},
+            legacy_ceilings={"backend/legacy.py": 25},
+            default_max_lines=20,
+            scan_dirs=("backend",),
+        )
+        if [rel for rel, _, _ in off_new] != ["backend/new_god.py"]:
+            print(f"[self-test] 新建超限文件未拦住：{off_new}", file=sys.stderr)
+            return 1
+        (root / "backend" / "new_god.py").unlink()
+
+        # 4. 全仓棘轮：存量文件增长 1 行 → 红
+        (root / "backend" / "legacy.py").write_text("x = 1\n" * 26, encoding="utf-8")
+        off_grow, _, _ = check_repo_ratchet(
+            root=root,
+            ceilings={"backend/small.py": 10},
+            legacy_ceilings={"backend/legacy.py": 25},
+            default_max_lines=20,
+            scan_dirs=("backend",),
+        )
+        if [rel for rel, _, _ in off_grow] != ["backend/legacy.py"]:
+            print(f"[self-test] 存量文件超限未拦住：{off_grow}", file=sys.stderr)
+            return 1
+
+        # 5. 全仓棘轮：存量文件瘦身至 ≤ default_max_lines → 绿并给提示
+        (root / "backend" / "legacy.py").write_text("x = 1\n" * 18, encoding="utf-8")
+        off_slim, slimmed, _ = check_repo_ratchet(
+            root=root,
+            ceilings={"backend/small.py": 10},
+            legacy_ceilings={"backend/legacy.py": 25},
+            default_max_lines=20,
+            scan_dirs=("backend",),
+        )
+        if off_slim or [rel for rel, _, _ in slimmed] != ["backend/legacy.py"]:
+            print(f"[self-test] 存量瘦身判定错误：off={off_slim} slim={slimmed}", file=sys.stderr)
+            return 1
+
+        # 6. 行数口径：末尾换行不算一行（与 wc -l 同）
         (root / "exact.py").write_text("a\nb\nc\n", encoding="utf-8")
         if count_lines(root / "exact.py") != 3:
             print("[self-test] 行数口径错误（末尾换行被多算）", file=sys.stderr)
             return 1
-    print("[OK] check_god_files_ceiling self-test 通过（超限/过期/未超限三态可判）")
+
+    print("[OK] check_god_files_ceiling self-test 通过（全仓默认硬顶/存量棘轮/瘦身提示/过期/豁免均验证）")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="上帝文件行数封顶棘轮门禁（#736）")
+    parser = argparse.ArgumentParser(description="上帝文件行数封顶全仓棘轮门禁（#736）")
     parser.add_argument("--self-test", action="store_true", help="离线红绿自证")
     args = parser.parse_args(argv)
 
@@ -154,18 +424,28 @@ def main(argv: list[str] | None = None) -> int:
         print("[FAIL] CEILINGS 为空——门禁什么都没检查", file=sys.stderr)
         return 2
 
-    offenders = check_ceilings()
+    offenders, slimmed_legacy, scanned_count = check_repo_ratchet()
     if offenders:
         print(
-            "[FAIL] 以下文件超过行数封顶（#736）：\n"
+            "[FAIL] 以下文件超过行数封顶或条目已过期（#736 全仓棘轮）：\n"
             f"{_format(offenders)}\n"
-            "新业务逻辑请下沉到 backend/services/ 领域服务层；"
-            "确实需要上调封顶值的，在 PR 描述里写明理由。",
+            f"新建/普通生产源码默认硬顶 {DEFAULT_MAX_LINES} 行，存量大文件只降不升；"
+            "请拆分领域子模块（确需上调基线须在 PR 描述中写明理由）。",
             file=sys.stderr,
         )
         return 1
+
     for rel, limit in sorted(CEILINGS.items()):
         print(f"[OK] {rel}: {count_lines(ROOT / rel)} / {limit} 行")
+    print(
+        f"[OK] 全仓源码棘轮通过：共扫描 {scanned_count} 个手写生产/工具文件"
+        f"（默认硬顶 ≤{DEFAULT_MAX_LINES} 行，存量登记 {len(LEGACY_CEILINGS)} 个均未增长）"
+    )
+    for rel, actual, limit in slimmed_legacy:
+        print(
+            f"[HINT] {rel}: 已瘦身至 {actual} 行（原基线 {limit}），"
+            "可在方便时从 LEGACY_CEILINGS 移除"
+        )
     return 0
 
 

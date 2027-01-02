@@ -1,12 +1,11 @@
-"""#736：上帝文件行数封顶棘轮门禁的语料与自证守卫。
+"""#736：上帝文件行数封顶全仓棘轮门禁的语料与自证守卫。
 
-门禁本体 `tools/dev/check_god_files_ceiling.py`：`CEILINGS` 列出的文件行数不得超过
-封顶值；越过即红。本文件把三件事钉住：
-
-1. 本仓当前状态确实在封顶值之内（否则门禁一上线就是红的）；
-2. 封顶表覆盖那三个「上帝文件」且条目都存在——防止有人靠**悄悄删条目**让门禁变绿
-   （#736 要的是棘轮，不是可选项）；
-3. 超限、条目过期两态都能判红（`check_ceilings` 的红绿双向，与 `--self-test` 同源）。
+门禁本体 `tools/dev/check_god_files_ceiling.py`：
+1. 重点瘦身表 `CEILINGS` 覆盖历史核心文件且不得删条目；
+2. 全仓扫描 `backend/`、`agent-go/`、`frontend/src/`、`tools/`、`scripts/`
+   下的全部手写生产/工具源码：新建/普通文件硬顶 ≤1,000 行，`LEGACY_CEILINGS`
+   存量超千行基线只降不升；
+3. 超限、新建超千行、存量增长、过期条目、测试/生成文件豁免、瘦身提示均双向可判。
 """
 from __future__ import annotations
 
@@ -34,11 +33,17 @@ _GOD_FILES = (
 
 
 def test_repo_files_are_under_their_ceilings():
-    """当前树必须在封顶值之内——否则门禁一上线就红（基线取值见该脚本抬头）。"""
+    """当前树重点封顶表与全仓棘轮均必须在封顶值之内。"""
     offenders = _mod.check_ceilings()
     assert offenders == [], (
-        "以下文件超过行数封顶（#736）："
+        "以下重点文件超过行数封顶（#736）："
         + "; ".join(f"{rel} {actual}>{limit}" for rel, actual, limit in offenders)
+    )
+    repo_offenders, _, scanned_count = _mod.check_repo_ratchet()
+    assert scanned_count > 100, f"全仓扫描文件数异常偏低：{scanned_count}"
+    assert repo_offenders == [], (
+        "以下文件违反全仓行数棘轮："
+        + "; ".join(f"{rel} {actual}>{limit}" for rel, actual, limit in repo_offenders)
     )
 
 
@@ -49,9 +54,15 @@ def test_ceiling_table_covers_the_named_god_files():
 
 
 def test_ceiling_entries_point_to_existing_files():
-    """条目必须指向真实文件：文件被拆分/改名时要在同一 PR 里同步维护封顶表。"""
+    """重点封顶表与存量基线表条目均必须指向真实文件，且互不重叠。"""
     missing = [rel for rel in _mod.CEILINGS if not (REPO_ROOT / rel).exists()]
-    assert missing == [], f"封顶表条目过期（文件不存在）：{missing}"
+    assert missing == [], f"CEILINGS 条目过期（文件不存在）：{missing}"
+    missing_legacy = [
+        rel for rel in _mod.LEGACY_CEILINGS if not (REPO_ROOT / rel).exists()
+    ]
+    assert missing_legacy == [], f"LEGACY_CEILINGS 条目过期（文件不存在）：{missing_legacy}"
+    overlap = set(_mod.CEILINGS) & set(_mod.LEGACY_CEILINGS)
+    assert not overlap, f"CEILINGS 与 LEGACY_CEILINGS 不得重复登记：{sorted(overlap)}"
 
 
 def test_over_ceiling_file_is_reported(tmp_path):
@@ -71,6 +82,50 @@ def test_missing_file_is_reported_as_stale_entry(tmp_path):
     assert [rel for rel, _, _ in offenders] == ["gone.py"]
 
 
+def test_repo_ratchet_blocks_new_over_limit_file_and_exempts_tests_and_generated(
+    tmp_path,
+):
+    """全仓棘轮：新建超限源码拦截；测试与生成文件豁免；存量增长拦截；瘦身至阈值内放行。"""
+    (tmp_path / "backend" / "services").mkdir(parents=True)
+    (tmp_path / "backend" / "tests").mkdir(parents=True)
+    (tmp_path / "agent-go" / "internal").mkdir(parents=True)
+
+    (tmp_path / "backend" / "services" / "ok.py").write_text("a\n" * 20, encoding="utf-8")
+    (tmp_path / "backend" / "services" / "new_big.py").write_text("a\n" * 21, encoding="utf-8")
+    (tmp_path / "backend" / "services" / "legacy.py").write_text("a\n" * 31, encoding="utf-8")
+    (tmp_path / "backend" / "tests" / "test_big.py").write_text("a\n" * 200, encoding="utf-8")
+    (tmp_path / "agent-go" / "internal" / "foo_test.go").write_text("a\n" * 200, encoding="utf-8")
+    (tmp_path / "agent-go" / "internal" / "v2.pb.go").write_text("a\n" * 200, encoding="utf-8")
+
+    offenders, slimmed, scanned = _mod.check_repo_ratchet(
+        root=tmp_path,
+        ceilings={},
+        legacy_ceilings={"backend/services/legacy.py": 30, "backend/services/gone.py": 30},
+        default_max_lines=20,
+        scan_dirs=("backend", "agent-go"),
+    )
+    assert scanned == 3  # ok.py, new_big.py, legacy.py（测试与 pb.go 豁免）
+    assert slimmed == []
+    assert [rel for rel, _, _ in offenders] == [
+        "backend/services/gone.py",
+        "backend/services/legacy.py",
+        "backend/services/new_big.py",
+    ]
+
+    # 瘦身至 ≤20 行后不再报红，且给出可移出提示
+    (tmp_path / "backend" / "services" / "legacy.py").write_text("a\n" * 19, encoding="utf-8")
+    (tmp_path / "backend" / "services" / "new_big.py").unlink()
+    offenders2, slimmed2, _ = _mod.check_repo_ratchet(
+        root=tmp_path,
+        ceilings={},
+        legacy_ceilings={"backend/services/legacy.py": 30},
+        default_max_lines=20,
+        scan_dirs=("backend", "agent-go"),
+    )
+    assert offenders2 == []
+    assert [rel for rel, _, _ in slimmed2] == ["backend/services/legacy.py"]
+
+
 def test_line_count_matches_wc_l(tmp_path):
     """行数口径与 `wc -l` 一致：末尾换行不算额外一行。"""
     path = tmp_path / "exact.py"
@@ -81,3 +136,4 @@ def test_line_count_matches_wc_l(tmp_path):
 def test_tool_self_test_passes():
     """门禁自带的离线红绿自证必须通过（CI 与本 gate 同 step 运行它）。"""
     assert _mod.main(["--self-test"]) == 0
+    assert _mod.main([]) == 0
