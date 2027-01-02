@@ -1,6 +1,6 @@
 # 已裁定边界清单（Out of Scope / Won't Do）
 
-> **最后更新**：2026-12-30
+> **最后更新**：2027-01-02
 > **层级**：L1 现行治理权威（不设日历过期阻断门禁）
 
 本页只记录**经 Owner 正式裁定不实施或维持现状**、且**存在被新会话或跨 Harness 反复重提风险**的事项。提出新方案、起草 ADR 或开改造单前，作者建议先核对本表；本表不是永久禁令——当某条的「复议触发条件」已满足时，作者可以在新 issue 中携带新证据重新发起裁决。
@@ -20,7 +20,7 @@
 | 主题 | 裁定结论（当前不做 / 维持现状） | 裁定出处 | 复议触发条件 |
 |---|---|---|---|
 | **仓库可见性** | 仓库保持公开（Public），不因内网拓扑/IP 暴露风险转 Private；内网真实主机地址由脱敏门禁 `tools/dev/check-internal-ip-leak.py` 兜底 | Owner 裁决（2026-08-29）+ `tools/dev/check-internal-ip-leak.py` | 出现脱敏门禁无法覆盖的合规/法务强制要求，或组织策略明确要求闭源 |
-| **全量后端测试 PR 阻塞性** | `pr-backend-tests-informational` 保持非阻塞（informational），不改为 PR required check；全量后端与 promtool 场景层留在夜间全量 CI，保留人类注意力预算 | Owner 裁决 + Issue `#3572` | 夜间回归漏放频次显著升高且全量套件时长与稳定性达到可常驻 PR 阻塞水平 |
+| **全量后端测试 PR 阻塞性** | `pr-backend-tests-informational` 观察期已结束并于 2027-01-02 从 PR 路径退役；全量后端测试与 promtool 场景层统一留在夜间 `main-ci-backstop` 与手工 `workflow_dispatch`，不进入 PR 路径也不改为 PR required check，保留人类注意力预算 | Owner 裁决 + Issue `#3572` + [`2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md`](../notes/process/2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md) | 夜间回归漏放频次显著升高且全量套件时长与稳定性达到可常驻 PR 阻塞水平 |
 | **PR-Agent 角色定位** | PR-Agent 保持退役 / 非 required，不作为 PR 合入门禁（`.github/workflows/pr-agent.yml` 已移除并由 `check_pr_agent_retired` 锁定） | Owner 裁决（2026-08-30）+ [`docs/design/2026-08-governance-surface-protection.md`](../design/2026-08-governance-surface-protection.md) | 出现高信噪比、低误报且不拖慢队列的替代自动化审查方案并经 Owner 裁决启用 |
 | **前端全量日志查看器** | 不在前端自建全量日志查看器；参数与配置可达性聚焦于分层投影与可解释性 | [ADR-0060](../adr/ADR-0060-plan-parameter-meaning-and-effective-values.md)（B5 / `#3653`） | 现有中心存储/文件下载与排障链路无法满足多站点一线测试员排障需求 |
 | **中心术语表 `GLOSSARY.md`** | 不新建仓库级中心术语表；术语对照归各领域 owner 文档，并在写作约定中维护领域索引表 | [ADR-0059 / `writing-conventions.md`](../development/writing-conventions.md) §2.3 | 现有分布式对照表出现跨领域高发歧义且索引表无法消解 |

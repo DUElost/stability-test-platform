@@ -59,5 +59,5 @@ def test_other_jobs_timeout_untouched(ci: dict):
 
 
 def test_backend_test_remains_excluded_from_pr_path(ci: dict):
-    """本改动不改变门控：backend-test 仍只在全量跑（PR 侧由 #3572 的信息性 job 承担）。"""
+    """本改动不改变门控：backend-test 仍只在非 PR 全量路径跑。"""
     assert ci["jobs"]["backend-test"].get("if") == "github.event_name != 'pull_request'"

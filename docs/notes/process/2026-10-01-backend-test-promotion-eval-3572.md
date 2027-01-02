@@ -112,5 +112,13 @@ note 状态为 `proposed`；实现（加 informational job + 采集 flake 率的
 
 - 观察期届期（两个自然月或 ≥60 PR，先到者）必须回到本节落结论；数据来源为
   `backend-test` 的 PR 侧 run 历史与兜底单的 flake 分类计数。
+  - **2027-01-02 观察期收口结论（已落地）**：`#3572` 已于 2026-12-02 关闭并裁定不转 required；
+    复盘近 60 个已合入 PR（`#4670`–`#4780`），`pr-backend-tests-informational` 中位耗时
+    **39.0 min**（p90 53.1 min / 最长 68.3 min，远超 30 min 判据）、失败率 **20%（12/60）**
+    且抽检（`#4773` / `#4765` / `#4752`）均为已知 flake（远超 `< 1%` 判据），且 **93.3%（56/60）**
+    在 PR 已合入后才结束，还拖慢并误阻 `pr-update-branch.yml` 的 `workflow_run` 链。
+    据此正式从 PR 路径退役该信息性副本，全量 `backend-test` 统一归夜间 `main-ci-backstop` 与
+    手工 `workflow_dispatch`，详见
+    [`2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md`](./2027-01-02-ci-retire-info-backend-and-parallelize-pr-agent-tests.md)。
 - `frontend-check` 类的前移评估**独立于本单**，待 #3573 修复后重新积累分类样本。
 - 若期间 `backend-test` 的墙钟或测试构成发生重大变化（拆分、并行化），本评估结论需重看。
