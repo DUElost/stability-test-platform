@@ -91,10 +91,10 @@ Python 3.11 下重新生成对应 lock。日常重生成沿用已有 pin；只�
     （#739 §1.1 的干净环境自闭环）；
 - 验证顺序：Agent tests → TypeScript check → frontend build → 必要时 backend tests。
 - **本机解释器比 CI 新，语法子集不对称**：CI 的 Python job（`lint` /
-  `pr-compileall` / `pr-agent-tests` / `pr-migrate-empty-db` 与后端测试 job）统一用
-  Python 3.11，`ruff.toml` 亦 `target-version = "py311"`；`pr-agent-tests` 另有一步
-  在 3.10 下限解释器上导入安装器闭包（版本与 `tools/site_config/preflight.MIN_PYTHON`
-  一致，由 `tests/test_site_installer_python_floor.py` 钉住，#2268）；`pr-typecheck` 是
+  `pr-compileall` / `pr-agent-tests` 及其并行子作业 / `pr-migrate-empty-db` 与后端测试 job）统一用
+  Python 3.11，`ruff.toml` 亦 `target-version = "py311"`；`pr-agent-tests` 的前置子作业 `pr-agent-preflight`
+  另有步骤在 3.10 下限解释器上导入安装器闭包并解析 Agent 依赖（版本与 `tools/site_config/preflight.MIN_PYTHON`
+  一致，由 `tests/test_site_installer_python_floor.py` 与 `tests/test_agent_requirements_python_floor.py` 钉住，#2268 / #4011）；`pr-typecheck` 是
   前端 TypeScript 检查，不涉及 Python。本机 venv 是 3.13。3.12+ 才允许的写法（PEP 701 的同类型引号嵌套，如 `f"{item["k"]}"`）在 3.11
   直接是 `SyntaxError`——本机 `check:quick` 的 `compileall` 全绿、推上去必红。
   提交前用 CI 同版自查：
@@ -136,8 +136,8 @@ Python 3.11 下重新生成对应 lock。日常重生成沿用已有 pin；只�
   排队、进行中、超时、调用失败、被跳过均不能写成通过。
 
 本地 profile 对 lint/类型/语法有部分对应；CI 按 job 的锁定环境执行，项目 Python 入口
-不会把本机解释器变成 CI 版本。`check:pr` 不包含 `repo-tests`，而 `pr-agent-tests` 还运行
-根 `tests/` 离线子集；`pr-migrate-empty-db` 还有 PG 并发回归，本地 `pr-migrate` 不涵盖该部分。
+不会把本机解释器变成 CI 版本。`check:pr` 不包含 `repo-tests`，而 `pr-agent-tests` 通过并行子作业运行
+根 `tests/` 离线子集（3 路分片）、`backend/agent/tests/`（2 路分片）、`agent-go` 与 3.10 下限/OpenAPI 校验；`pr-migrate-empty-db` 还有 PG 并发回归，本地 `pr-migrate` 不涵盖该部分。
 CodeQL 由独立 workflow 承担，没有本地 profile 等价项；frontend build/vitest/全量 backend
 也不因这六项成功而自动算已验收，按改动范围另跑。
 

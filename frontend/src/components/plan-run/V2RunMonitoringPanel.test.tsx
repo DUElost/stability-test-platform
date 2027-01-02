@@ -6,6 +6,8 @@ import type { V2PlanRunLiveStateOut, V2PlanRunLogMonitorOut } from '@/utils/api/
 const mocks = vi.hoisted(() => ({
   liveState: vi.fn(),
   logMonitor: vi.fn(),
+  customArtifacts: vi.fn(),
+  customArtifactDownloadUrl: vi.fn(),
   realtime: vi.fn(),
 }));
 
@@ -14,6 +16,9 @@ vi.mock('@/utils/api/v2Client', () => ({
     monitoring: {
       planRunLiveState: (...args: unknown[]) => mocks.liveState(...args),
       planRunLogMonitor: (...args: unknown[]) => mocks.logMonitor(...args),
+      planRunCustomArtifacts: (...args: unknown[]) => mocks.customArtifacts(...args),
+      planRunCustomArtifactDownloadUrl: (...args: unknown[]) =>
+        mocks.customArtifactDownloadUrl(...args),
     },
   },
 }));
@@ -188,7 +193,18 @@ describe('V2RunMonitoringPanel', () => {
     vi.clearAllMocks();
     mocks.liveState.mockReset();
     mocks.logMonitor.mockReset();
+    mocks.customArtifacts.mockReset();
+    mocks.customArtifactDownloadUrl.mockReset();
     mocks.realtime.mockReset();
+    mocks.customArtifacts.mockResolvedValue({
+      v2_enabled: true,
+      plan_run_id: 42,
+      items: [],
+      truncated: false,
+      next_cursor: null,
+      degraded: false,
+      degraded_code: null,
+    });
   });
 
   it('renders six-stage progress, launch receipts, effective timing, blind banner and dedup summary', async () => {
@@ -306,6 +322,7 @@ describe('V2RunMonitoringPanel', () => {
     await waitFor(() => expect(mocks.liveState).toHaveBeenCalledWith(42));
     await waitFor(() => expect(container).toBeEmptyDOMElement());
     expect(screen.queryByTestId('v2-run-monitoring-panel')).not.toBeInTheDocument();
+    expect(mocks.customArtifacts).not.toHaveBeenCalled();
     expect(
       mocks.realtime.mock.calls.every(([, options]) => (options as { enabled?: boolean })?.enabled !== true),
     ).toBe(true);
@@ -364,5 +381,60 @@ describe('V2RunMonitoringPanel', () => {
     renderPanel();
 
     expect(await screen.findByText('V2 实时监控加载失败')).toBeInTheDocument();
+  });
+
+  it('mounts V2Custom4CPanel at the bottom of the monitoring panel without refetching live-state', async () => {
+    mocks.liveState.mockResolvedValue(liveStateFixture({ execution_engine: 'v2' }));
+    mocks.logMonitor.mockResolvedValue(logMonitorFixture());
+
+    renderPanel();
+
+    const root = await screen.findByTestId('v2-run-monitoring-panel');
+    const custom4c = await screen.findByTestId('v2-custom-4c-panel');
+    expect(root.contains(custom4c)).toBe(true);
+    const logSection = screen.getByTestId('v2-log-monitor-section');
+    expect(
+      logSection.compareDocumentPosition(custom4c) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await waitFor(() => expect(mocks.customArtifacts).toHaveBeenCalledTimes(1));
+    expect(mocks.customArtifacts).toHaveBeenCalledWith(
+      42,
+      expect.objectContaining({ limit: expect.any(Number) }),
+    );
+    expect(mocks.liveState).toHaveBeenCalledTimes(1);
+  });
+
+  it('enables V2Custom4CPanel query for mixed execution engine', async () => {
+    mocks.liveState.mockResolvedValue(liveStateFixture({ execution_engine: 'mixed' }));
+    mocks.logMonitor.mockResolvedValue(
+      logMonitorFixture({ execution_engine: 'mixed', blind_host_count: 0, host_alerts: [] }),
+    );
+
+    renderPanel();
+
+    expect(await screen.findByTestId('v2-custom-4c-panel')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.customArtifacts).toHaveBeenCalled());
+  });
+
+  it('mounts nothing for 4C and sends zero custom-artifacts requests when execution_engine is v1', async () => {
+    mocks.liveState.mockResolvedValue(
+      liveStateFixture({
+        execution_engine: 'v1',
+        v2_enabled: true,
+        blind_job_count: 0,
+        collector_health_blind: false,
+      }),
+    );
+    mocks.logMonitor.mockResolvedValue(
+      logMonitorFixture({ execution_engine: 'v1', blind_host_count: 0, host_alerts: [] }),
+    );
+
+    renderPanel();
+
+    await screen.findByTestId('v2-run-monitoring-panel');
+    await waitFor(() => expect(mocks.logMonitor).toHaveBeenCalled());
+    expect(screen.queryByTestId('v2-custom-4c-panel')).not.toBeInTheDocument();
+    expect(mocks.customArtifacts).not.toHaveBeenCalled();
+    expect(mocks.customArtifactDownloadUrl).not.toHaveBeenCalled();
   });
 });

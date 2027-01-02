@@ -4,9 +4,11 @@
 1. 位于 ``backend.services`` 层（遵循 ``.importlinter`` C1/C2，绝不导入 fastapi/starlette）；
 2. 纯异步数据库访问（仅经 ``AsyncSessionLocal`` / ``AsyncSession``，零同步 ``SessionLocal``，
    遵循 ADR-0074 D2 与 ``check_sync_db_ratchet.py``）；
-3. 消费 NATS JetStream ``STP_EVENTS`` 持久化拉取流，处理五类 V2 权威事件：
+3. 消费 NATS JetStream ``STP_EVENTS`` 持久化拉取流，处理六类 V2 权威事件：
    - ``LaunchReceipt``（Stage 3 点火回执）；
    - ``CollectorHealthReport``（Stage 4B 显性采集健康与代次围栏，杜绝静默致盲 ``#3786``）；
+   - ``JobResumeRequest``（``UNKNOWN → RUNNING`` 围栏恢复握手：原子升代次 + 续租 + 回发
+     ``JobResumeResponse``，ADR-0074 D5.2 / ``07-execution-protocol`` §1）；
    - ``LogOccurrenceSummary``（Stage 4B/5B 实时异常摘要：幂等落入 ``issue_signature`` /
      ``issue_occurrence`` / ``v2_log_occurrence``，缺失版本标 ``build_version_missing=True``
      不伪造 ``"unknown"`` ``#4417``，并按问题组选定 1 份代表签发预签名 PUT 授权）；
@@ -20,7 +22,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -31,6 +33,7 @@ import uuid
 
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+from nats.js.errors import NotFoundError
 from sqlalchemy import case, exists, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -87,6 +90,7 @@ from backend.services.issue_fact_store import (
 from backend.services.job_terminalization import on_job_terminal
 from backend.services.state_machine import InvalidTransitionError, JobStateMachine
 from backend.services.telemetry_kv import _derive_device_business_status, encode_kv_segment
+from backend.services.v2_lease_renewer import DEFAULT_LEASE_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +143,7 @@ FUNNEL_FILTER_SUBJECTS: tuple[str, ...] = (
     "stp.events.job.*.collector_health",
     "stp.events.job.*.log_occurrence",
     "stp.events.job.*.complete",
+    "stp.events.job.*.resume_request",
     "stp.events.host.upload_receipt.*",
 )
 
@@ -242,6 +247,17 @@ class JobCompletionResult:
     lease_disposition: str
     opened_debt_families: tuple[str, ...] = ()
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class JobResumeResult:
+    granted: bool
+    request_id: str
+    job_id: int
+    granted_execution_epoch: int
+    lease_fencing_token: int
+    reject_reason: str = ""
+    idempotent_replay: bool = False
 
 
 @dataclass(frozen=True)
@@ -1926,6 +1942,361 @@ async def ingest_job_completion(
     )
 
 
+_LAST_RESUME_METRICS_KEY = "_last_resume"
+
+
+def _parse_last_resume_ledger(metrics: Any) -> Optional[dict[str, Any]]:
+    """解析 ``V2JobStreamState.metrics_json`` 中的 ``_last_resume`` 幂等账本。"""
+    if not isinstance(metrics, dict):
+        return None
+    raw = metrics.get(_LAST_RESUME_METRICS_KEY)
+    if not isinstance(raw, dict):
+        return None
+    request_id = raw.get("request_id")
+    from_epoch = raw.get("from_epoch")
+    granted_epoch = raw.get("granted_epoch")
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    if (
+        isinstance(from_epoch, bool)
+        or isinstance(granted_epoch, bool)
+        or not isinstance(from_epoch, int)
+        or not isinstance(granted_epoch, int)
+    ):
+        return None
+    return {
+        "request_id": request_id,
+        "from_epoch": int(from_epoch),
+        "granted_epoch": int(granted_epoch),
+    }
+
+
+def _last_resume_matches(
+    ledger: Optional[dict[str, Any]],
+    *,
+    request_id: str,
+    current_epoch: int,
+    state_epoch: int,
+) -> bool:
+    """``_last_resume`` 精确匹配 ``(request_id, from_epoch=current_epoch, granted_epoch=state_epoch)``。"""
+    if ledger is None:
+        return False
+    return (
+        ledger.get("request_id") == request_id
+        and int(ledger.get("from_epoch", 0)) == int(current_epoch)
+        and int(ledger.get("granted_epoch", 0)) == int(state_epoch)
+    )
+
+
+def _with_last_resume_ledger(
+    metrics: Any,
+    *,
+    request_id: str,
+    from_epoch: int,
+    granted_epoch: int,
+) -> dict[str, Any]:
+    """构造携带最新 ``_last_resume`` 的新 dict 副本（保证 SQLAlchemy JSONB 脏检测落库）。"""
+    metrics_copy = dict(metrics) if isinstance(metrics, dict) else {}
+    metrics_copy[_LAST_RESUME_METRICS_KEY] = {
+        "request_id": request_id,
+        "from_epoch": int(from_epoch),
+        "granted_epoch": int(granted_epoch),
+    }
+    return metrics_copy
+
+
+async def _publish_job_resume_response(
+    bus: Optional[NatsBus],
+    *,
+    host_id: str,
+    request_id: str,
+    job_id: int,
+    granted: bool,
+    granted_execution_epoch: int,
+    lease_fencing_token: int,
+    reject_reason: str,
+    now: datetime,
+) -> None:
+    if bus is None or not host_id:
+        return
+    now_ms = int(now.timestamp() * 1000)
+    response = agent_v2_pb2.JobResumeResponse(
+        request_id=request_id,
+        job_id=job_id,
+        granted=granted,
+        granted_execution_epoch=granted_execution_epoch,
+        lease_fencing_token=lease_fencing_token,
+        reject_reason=reject_reason,
+        responded_at_unix_ms=now_ms,
+    )
+    env = agent_v2_pb2.Envelope(
+        schema_version=2,
+        trace_id=f"resume-resp:{job_id}:{request_id}",
+        emitted_at_unix_ms=now_ms,
+        job_resume_response=response,
+    )
+    # 每次重发使用唯一 msg_id，规避 STP_COMMANDS 2 分钟去重窗吞掉重投补发的响应。
+    msg_id = f"resume_resp:{job_id}:{request_id}:{now_ms}:{uuid.uuid4().hex[:6]}"
+    await bus.publish_jetstream(
+        host_command_subject(host_id, "resume_response"),
+        env.SerializeToString(),
+        msg_id=msg_id,
+    )
+
+
+async def ingest_job_resume_request(
+    request: agent_v2_pb2.JobResumeRequest,
+    *,
+    session_factory: Callable[[], Any] = AsyncSessionLocal,
+    bus: Optional[NatsBus] = None,
+    now: Optional[datetime] = None,
+) -> JobResumeResult:
+    """处理 V2 围栏恢复握手（ADR-0074 D5.2 / 07-execution-protocol §1）。
+
+    单一短异步事务内按 ``V2JobStreamState → JobInstance → DeviceLease``（与
+    ``ingest_job_completion`` 一致的全局锁序）校验并原子完成：
+
+    - ``UNKNOWN → RUNNING``：递增 ``execution_epoch``、清 ``ended_at``、续租，写入
+      ``v2_resume_granted:<request_id>:e<old>-><new>`` 恢复标记，并持久化
+      ``metrics_json._last_resume`` 幂等账本（``{"request_id","from_epoch","granted_epoch"}``，
+      终态结算时由 ``ingest_job_completion`` 覆盖）；
+    - 同 ``request_id`` 丢回包幂等重放（恢复标记或持久账本任一匹配）：幂等续租，
+      不二次升代次；
+    - 极端双重超时同一 ``request_id`` 重试（``UNKNOWN`` + 持久账本匹配）：严格单调
+      递增代次恢复（A2，ADR-0074 D5.2）；不同 ``request_id`` 携带不匹配代次仍严格
+      拒绝 ``stale_execution_epoch``（防脑裂围栏零放宽）；
+    - ``RUNNING`` / ``PENDING`` 健康探活：仅续租，不改状态与代次；
+    - 其余按确定性 ``reject_reason`` 拒绝且 DB 零变更。
+
+    事务提交/回滚后（行锁之外）才发布 ``JobResumeResponse``；NATS 瞬态失败向上抛出，
+    由 JetStream ``nak(delay=backoff)`` 重投（下次命中幂等分支补发响应），绝不伪造拒绝。
+    """
+    job_id = int(request.job_id)
+    request_id = (request.request_id or "").strip()
+    current_epoch = int(request.current_execution_epoch)
+    lease_token = int(request.lease_fencing_token)
+    if job_id <= 0 or not request_id or current_epoch <= 0 or lease_token <= 0:
+        raise PoisonPayloadError(
+            f"JobResumeRequest invalid header (job={job_id}, request_id={request_id!r}, "
+            f"epoch={current_epoch}, token={lease_token})"
+        )
+
+    ts = now or _utcnow()
+    active_bus = _resolve_optional_nats(bus)
+    req_host = (request.host_id or "").strip()
+    req_serial = (request.device_serial or "").strip()
+
+    granted = False
+    granted_epoch = 0
+    reject_reason = ""
+    idempotent_replay = False
+    host_id = req_host
+
+    async with session_factory() as session:
+        state = (
+            await session.execute(
+                select(V2JobStreamState)
+                .where(V2JobStreamState.job_id == job_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if state is None:
+            # 绝不用 _lock_or_create_job_state 自动建脏行：恢复对象必须已存在。
+            reject_reason = "stream_state_missing"
+            await session.rollback()
+        else:
+            state_host = str(state.host_id or "").strip()
+            job = (
+                await session.execute(
+                    select(JobInstance).where(JobInstance.id == job_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                host_id = req_host or state_host
+                reject_reason = "job_not_found"
+                await session.rollback()
+            else:
+                job_host = str(job.host_id or "").strip()
+                state_serial = str(state.device_serial or "").strip()
+                host_id = req_host or state_host or job_host
+                active_lease = (
+                    await session.execute(
+                        select(DeviceLease)
+                        .where(
+                            DeviceLease.device_id == job.device_id,
+                            DeviceLease.status == LeaseStatus.ACTIVE.value,
+                        )
+                        .order_by(DeviceLease.id)
+                        .with_for_update()
+                    )
+                ).scalars().first()
+                state_epoch = int(state.execution_epoch or 0)
+
+                # 1) 终态检查
+                if state.terminal_status is not None or job.status in _TERMINAL_JOB_STATUSES:
+                    reject_reason = f"job_already_terminal:{job.status}"
+                    await session.rollback()
+                # 2) 主机 / 设备一致性
+                elif req_host and (
+                    (state_host and req_host != state_host)
+                    or (job_host and req_host != job_host)
+                ):
+                    reject_reason = "host_mismatch"
+                    await session.rollback()
+                elif req_serial and state_serial and req_serial != state_serial:
+                    reject_reason = "device_serial_mismatch"
+                    await session.rollback()
+                # 3) ACTIVE 租约与围栏令牌
+                elif active_lease is None:
+                    reject_reason = "lease_missing"
+                    await session.rollback()
+                elif (
+                    active_lease.lease_type != LeaseType.JOB.value
+                    or active_lease.job_id != job.id
+                ):
+                    reject_reason = "lease_owned_by_other"
+                    await session.rollback()
+                elif int(active_lease.lease_generation or 0) != lease_token:
+                    reject_reason = "lease_fencing_token_mismatch"
+                    await session.rollback()
+                elif (
+                    int(state.lease_fencing_token or 0) > 0
+                    and lease_token != int(state.lease_fencing_token)
+                ):
+                    reject_reason = "stream_lease_token_mismatch"
+                    await session.rollback()
+                else:
+                    resume_marker = (
+                        f"v2_resume_granted:{request_id}:e{current_epoch}->{state_epoch}"
+                    )
+                    last_resume_ledger = _parse_last_resume_ledger(state.metrics_json)
+                    status_reason_matches = (
+                        str(job.status_reason or "") == resume_marker
+                    )
+                    ledger_matches = _last_resume_matches(
+                        last_resume_ledger,
+                        request_id=request_id,
+                        current_epoch=current_epoch,
+                        state_epoch=state_epoch,
+                    )
+                    lease_expiry = ts + timedelta(seconds=DEFAULT_LEASE_TTL_SECONDS)
+                    if (
+                        job.status == JobStatus.RUNNING.value
+                        and state_epoch > current_epoch
+                        and (status_reason_matches or ledger_matches)
+                    ):
+                        # A) 同 request_id 丢回包幂等重放：绝不二次升代次。
+                        #    若仅 marker 命中（升级前已恢复的在途作业尚无账本），顺手回填
+                        #    账本以覆盖二次超时后 marker 被 reconciler 覆写的场景。
+                        if not ledger_matches:
+                            state.metrics_json = _with_last_resume_ledger(
+                                state.metrics_json,
+                                request_id=request_id,
+                                from_epoch=current_epoch,
+                                granted_epoch=state_epoch,
+                            )
+                        active_lease.renewed_at = ts
+                        current_expiry = _as_utc(active_lease.expires_at) or ts
+                        active_lease.expires_at = max(current_expiry, lease_expiry)
+                        await session.commit()
+                        granted = True
+                        granted_epoch = state_epoch
+                        idempotent_replay = True
+                    elif (
+                        job.status == JobStatus.UNKNOWN.value
+                        and state_epoch > current_epoch
+                        and ledger_matches
+                    ):
+                        # A2) 极端双重超时：首次授权回包丢失超过 300s，reconciler 将
+                        #     RUNNING(e2) 再次翻回 UNKNOWN(e2) 并覆写 status_reason；
+                        #     同一合法 worker 复用同一 (request_id, current_epoch) 重试，
+                        #     凭持久账本严格单调递增代次恢复（ADR-0074 D5.2）。
+                        new_epoch = state_epoch + 1
+                        state.execution_epoch = new_epoch
+                        state.collector_health_seq = 0
+                        state.updated_at = ts
+                        state.metrics_json = _with_last_resume_ledger(
+                            state.metrics_json,
+                            request_id=request_id,
+                            from_epoch=current_epoch,
+                            granted_epoch=new_epoch,
+                        )
+                        JobStateMachine.transition(
+                            job,
+                            JobStatus.RUNNING,
+                            f"v2_resume_granted:{request_id}:e{current_epoch}->{new_epoch}",
+                        )
+                        job.ended_at = None
+                        active_lease.renewed_at = ts
+                        active_lease.expires_at = lease_expiry
+                        await session.commit()
+                        granted = True
+                        granted_epoch = new_epoch
+                    elif current_epoch != state_epoch:
+                        # B) 代次不匹配防脑裂（#4253）：不同 request_id 携带不匹配代次
+                        #    （无论 RUNNING 还是 UNKNOWN）一律严格拒绝，零放宽。
+                        reject_reason = "stale_execution_epoch"
+                        await session.rollback()
+                    elif job.status == JobStatus.UNKNOWN.value:
+                        # C) 核心 UNKNOWN → RUNNING 恢复（即使租约已过期也允许）
+                        new_epoch = state_epoch + 1
+                        state.execution_epoch = new_epoch
+                        # 与 ingest_launch_receipt 同口径：升代次后健康流序号重新起算，
+                        # 避免 ingest_collector_health 按旧代次 seq 误拒新代次事件。
+                        state.collector_health_seq = 0
+                        state.updated_at = ts
+                        state.metrics_json = _with_last_resume_ledger(
+                            state.metrics_json,
+                            request_id=request_id,
+                            from_epoch=current_epoch,
+                            granted_epoch=new_epoch,
+                        )
+                        JobStateMachine.transition(
+                            job,
+                            JobStatus.RUNNING,
+                            f"v2_resume_granted:{request_id}:e{current_epoch}->{new_epoch}",
+                        )
+                        job.ended_at = None
+                        active_lease.renewed_at = ts
+                        active_lease.expires_at = lease_expiry
+                        await session.commit()
+                        granted = True
+                        granted_epoch = new_epoch
+                    elif job.status in (JobStatus.RUNNING.value, JobStatus.PENDING.value):
+                        # D) 健康作业重连探活幂等：仅续租，不改状态与代次
+                        active_lease.renewed_at = ts
+                        active_lease.expires_at = lease_expiry
+                        await session.commit()
+                        granted = True
+                        granted_epoch = state_epoch
+                    else:
+                        reject_reason = f"job_already_terminal:{job.status}"
+                        await session.rollback()
+
+    # 锁外发布：瞬态发布失败直接上抛，由 JetStream 重投走幂等分支补发响应。
+    await _publish_job_resume_response(
+        active_bus,
+        host_id=host_id,
+        request_id=request_id,
+        job_id=job_id,
+        granted=granted,
+        granted_execution_epoch=granted_epoch,
+        lease_fencing_token=lease_token,
+        reject_reason=reject_reason,
+        now=ts,
+    )
+
+    return JobResumeResult(
+        granted=granted,
+        request_id=request_id,
+        job_id=job_id,
+        granted_execution_epoch=granted_epoch,
+        lease_fencing_token=lease_token,
+        reject_reason=reject_reason,
+        idempotent_replay=idempotent_replay,
+    )
+
+
 # ── Envelope 统一分派与 JetStream 持久化拉取消费器 ───────────────────────────
 
 
@@ -1982,7 +2353,73 @@ async def dispatch_funnel_envelope_bytes(
             bus=bus,
             now=now,
         )
+    if kind == "job_resume_request":
+        return kind, await ingest_job_resume_request(
+            env.job_resume_request,
+            session_factory=session_factory,
+            bus=bus,
+            now=now,
+        )
     return kind or "ignored", None
+
+
+async def _ensure_durable_consumer_filter_subjects(
+    js: Any,
+    *,
+    stream: str,
+    durable: str,
+    consumer_cfg: ConsumerConfig,
+) -> None:
+    """将存量 durable consumer 的 ``filter_subjects`` 原地热升级到当前配置。
+
+    实测 ``nats-py==2.17.0`` 的 ``pull_subscribe`` 在 durable 已存在时会跳过
+    ``add_consumer`` 并静默绑定旧配置——新增订阅主题（如 ``resume_request``）若不先
+    原地更新，生产既有 ``v2-cp-log-funnel`` 永远收不到新主题事件。此处先读
+    ``consumer_info`` 比对，缺失主题时基于 ``existing.config`` 保留不可变字段并仅更新
+    ``filter_subjects`` / ``ack_wait`` / ``max_deliver`` 后 ``add_consumer`` 原地更新。
+    """
+    consumer_info = getattr(js, "consumer_info", None)
+    add_consumer = getattr(js, "add_consumer", None)
+    if not callable(consumer_info) or not callable(add_consumer):
+        return
+    try:
+        existing = await consumer_info(stream, durable)
+    except NotFoundError:
+        # 首次创建：交由后续 pull_subscribe 正常建 consumer。
+        return
+
+    existing_cfg = getattr(existing, "config", None)
+    if existing_cfg is None or not is_dataclass(existing_cfg):
+        return
+    desired_subjects = set(consumer_cfg.filter_subjects or ())
+    existing_subjects = set(getattr(existing_cfg, "filter_subjects", None) or ())
+    if existing_subjects == desired_subjects:
+        return
+
+    try:
+        updated_cfg = replace(
+            existing_cfg,
+            filter_subjects=list(consumer_cfg.filter_subjects or ()),
+            ack_wait=consumer_cfg.ack_wait,
+            max_deliver=consumer_cfg.max_deliver,
+            filter_subject=None,
+        )
+        await add_consumer(stream, config=updated_cfg)
+    except Exception:
+        logger.error(
+            "v2_log_funnel_consumer_filter_subjects_update_failed stream=%s durable=%s",
+            stream,
+            durable,
+            exc_info=True,
+        )
+        raise
+    logger.info(
+        "v2_log_funnel_consumer_filter_subjects_updated stream=%s durable=%s old=%s new=%s",
+        stream,
+        durable,
+        sorted(existing_subjects),
+        sorted(desired_subjects),
+    )
 
 
 class V2LogFunnelConsumer:
@@ -2098,6 +2535,12 @@ class V2LogFunnelConsumer:
                     # N2: 瞬态存储/DB 抖动无限重试（配指数退避 nak 2s→60s），毒丸仍由 PoisonPayloadError 立即 term()
                     max_deliver=-1,
                     filter_subjects=list(FUNNEL_FILTER_SUBJECTS),
+                )
+                await _ensure_durable_consumer_filter_subjects(
+                    bus.jetstream,
+                    stream=STREAM_EVENTS,
+                    durable=self._settings.stp_v2_log_funnel_consumer_name,
+                    consumer_cfg=consumer_cfg,
                 )
                 sub = await bus.jetstream.pull_subscribe(
                     subject="",

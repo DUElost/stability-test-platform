@@ -26,6 +26,7 @@ import { v2Api } from '@/utils/api/v2Client';
 import type { PlanRunStatus } from '@/utils/api/types';
 import { formatDateTimeFull } from '@/utils/format';
 import { isPlanRunTerminal } from './planRunStatus';
+import { V2Custom4CPanel } from './V2Custom4CPanel';
 
 /**
  * V2-S4 U3：PlanRun 运行监控面板（#4576 §1 I1/I6、#4574）。
@@ -537,12 +538,15 @@ export function V2RunMonitoringPanel({ runId }: V2RunMonitoringPanelProps) {
                       );
                     })
                   )}
-                </TableBody>
-              </Table>
-            </div>
+              </TableBody>
+            </Table>
+          </div>
           </>
         )}
       </div>
+
+      {/* V2-S6 U3：4C 自定义循环摘要与产物只读子面板（复用 live，非 V2 / v2_enabled=false 零请求） */}
+      <V2Custom4CPanel runId={runId} live={live} />
     </section>
   );
 }
