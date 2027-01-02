@@ -477,6 +477,96 @@ func TestCustom4CSummary16KiBTrimmingKeepsValidJSONAndUTF8(t *testing.T) {
 	})
 }
 
+func TestCustom4CSummaryNeverMarshalsNullCollections(t *testing.T) {
+	base := func(events []Custom4CEvent, steps map[string]Custom4CStepSummary) Custom4CJobSummary {
+		return Custom4CJobSummary{
+			JobID: 17, ExecutionEpoch: 1, UpdatedAtUnixMs: 1767341191000,
+			Ticks: 5, Errors: 0, UploadOK: 16, UploadErrors: 0,
+			Steps: steps, Events: events,
+		}
+	}
+	stepWithNilMetrics := func() map[string]Custom4CStepSummary {
+		return map[string]Custom4CStepSummary{
+			"s4c-layer": {
+				StepKey: SafeCustom4CStepKey("s4c-layer"), ActionName: "custom_layer_leak_monitor",
+				ActionVersion: "1.0.0", Ticks: 5, Errors: 0, LastOutcome: "SUCCEEDED",
+				LastMessage: "ok", LastTickUnixMs: 1767341191000, LastMetrics: nil,
+			},
+		}
+	}
+
+	assertNoNullCollections := func(t *testing.T, out []byte) {
+		t.Helper()
+		assertBoundedValidJSON(t, out)
+		text := string(out)
+		for _, forbidden := range []string{`"events":null`, `"steps":null`, `"last_metrics":null`} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("summary JSON contains forbidden %s: %s", forbidden, text)
+			}
+		}
+		if !strings.Contains(text, `"events":[]`) {
+			t.Fatalf("summary JSON must contain \"events\":[]: %s", text)
+		}
+	}
+
+	t.Run("non_nil_empty_events_slice", func(t *testing.T) {
+		out, err := marshalCustom4CSummaryBounded(base([]Custom4CEvent{}, stepWithNilMetrics()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoNullCollections(t, out)
+		if !strings.Contains(string(out), `"last_metrics":{}`) {
+			t.Fatalf("nil last_metrics must marshal as {}: %s", string(out))
+		}
+	})
+
+	t.Run("nil_events_and_nil_steps", func(t *testing.T) {
+		out, err := marshalCustom4CSummaryBounded(base(nil, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoNullCollections(t, out)
+		if !strings.Contains(string(out), `"steps":{}`) {
+			t.Fatalf("nil steps must marshal as {}: %s", string(out))
+		}
+	})
+
+	t.Run("over_budget_trimmed_to_zero_events", func(t *testing.T) {
+		steps := map[string]Custom4CStepSummary{}
+		for i := 0; i < 6; i++ {
+			sid := fmt.Sprintf("s4c-huge-%d", i)
+			lm := map[string]any{}
+			for j := 0; j < 15; j++ {
+				lm[fmt.Sprintf("k_%d_%d", i, j)] = strings.Repeat("m", 200)
+			}
+			steps[sid] = Custom4CStepSummary{
+				StepKey: SafeCustom4CStepKey(sid), ActionName: "custom_layer_leak_monitor",
+				ActionVersion: "1.0.0", Ticks: 5, LastOutcome: "SUCCEEDED",
+				LastMessage: strings.Repeat("x", 100), LastTickUnixMs: 1767341191000, LastMetrics: lm,
+			}
+		}
+		events := make([]Custom4CEvent, 0, 25)
+		for i := 0; i < 25; i++ {
+			events = append(events, Custom4CEvent{
+				TSUnixMs: int64(1767341191000 + i), StepID: "s4c-huge-0",
+				Event: "layer_alert", Detail: strings.Repeat("e", 250),
+			})
+		}
+		out, err := marshalCustom4CSummaryBounded(base(events, steps))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoNullCollections(t, out)
+		var got Custom4CJobSummary
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Events == nil || len(got.Events) != 0 {
+			t.Fatalf("expected trimmed events to be empty non-nil slice, got %#v", got.Events)
+		}
+	})
+}
+
 func assertBoundedValidJSON(t *testing.T, out []byte) {
 	t.Helper()
 	if len(out) == 0 || len(out) > 16*1024 {
