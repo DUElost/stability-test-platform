@@ -25,6 +25,7 @@ from backend.core.nats_bus import (
     KV_HOST_CAPABILITIES,
     NatsBus,
 )
+from backend.core.proto_v2 import agent_v2_pb2
 from backend.core.settings.v2_infra import (
     NatsSettings,
     reset_v2_infra_settings_cache,
@@ -32,10 +33,14 @@ from backend.core.settings.v2_infra import (
 from backend.models.device_lease import DeviceLease
 from backend.models.enums import LeaseStatus, LeaseType
 from backend.models.host import Device, Host
+from backend.realtime.event_hub import ROOM_FLEET_DEVICES
+from backend.services.device_return import DEBT_LEASE_HOLDER, DEBT_LEASE_REASON
 from backend.services.inventory_status import effective_host_status
+import backend.services.telemetry_kv as telemetry_kv_mod
 from backend.services.telemetry_kv import (
     DevicePresenceWatcher,
     TelemetryEdgeCache,
+    _load_pg_confirmed_state,
     decode_kv_segment,
     device_presence_key,
     encode_kv_segment,
@@ -44,6 +49,7 @@ from backend.services.telemetry_kv import (
     publish_host_capabilities,
     read_host_capabilities,
     read_host_presence,
+    reconcile_device_presence_put,
     reset_telemetry_edge_cache_for_tests,
 )
 from backend.tasks.session_watchdog import _reconcile_host_heartbeat_timeouts
@@ -751,4 +757,607 @@ async def test_telemetry_kv_live_nats_roundtrip_and_capabilities(async_db_factor
         assert caps_read is not None
         assert caps_read.installed_packages[0].sha256 == "a" * 64
     finally:
+        await bus.close()
+
+
+def _make_go_delta_bytes(
+    *,
+    serial: str,
+    host_id: str,
+    adb_state: str = "device",
+    platform: int = agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+    model: str = "T606",
+    product: str = "ums9230",
+    build_version: str = "V1.0",
+    usb_path: str = "1-2.1",
+    battery_level: int = 85,
+    temperature_c: float = 31.0,
+    data_free_mb: int = 8192,
+    observed_at_unix_ms: int = 1_760_000_000_000,
+) -> bytes:
+    """按 Go Agent publisher.go 协议构造 DeviceTelemetryDelta 字节（无 adb_connected 字段）。"""
+    return agent_v2_pb2.DeviceTelemetryDelta(
+        serial=serial,
+        host_id=host_id,
+        adb_state=adb_state,
+        boot_completed=(adb_state == "device"),
+        product=product,
+        model=model,
+        build_version=build_version,
+        platform=platform,
+        battery_level=battery_level,
+        temperature_c=temperature_c,
+        data_free_mb=data_free_mb,
+        usb_path=usb_path,
+        observed_at_unix_ms=observed_at_unix_ms,
+    ).SerializeToString()
+
+
+@pytest.mark.asyncio
+async def test_kv_put_steady_state_zero_sql_write_amplification(async_db_factory):
+    """#4796 稳态零 SQL 写放大：在线设备结构态未变时连续 5 次高频 PUT 触发 0 次 PG 会话。"""
+    bus = _FakeNatsBus()
+    counter = _CountingSessionFactory(async_db_factory)
+    cache = TelemetryEdgeCache()
+    t0 = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+    # 先通过心跳建立 Host 与 ONLINE Device（预热 cache）
+    await ingest_host_telemetry_v2(
+        V2HeartbeatRequest(
+            host_id="host-steady-put",
+            host_ip="198.51.100.101",
+            devices=[
+                DeviceTelemetryIn(
+                    serial="DEV-STEADY-1",
+                    adb_state="device",
+                    adb_connected=True,
+                    model="T606",
+                    product="ums9230",
+                    platform="UNISOC",
+                    build_version="V1.0",
+                    usb_path="1-2.1",
+                )
+            ],
+        ),
+        bus=bus,
+        session_factory=counter,
+        cache=cache,
+        now=t0,
+    )
+    assert counter.open_count == 1
+    counter.open_count = 0
+
+    emitted: list[tuple[str, str, dict]] = []
+
+    async def _record(room: str, etype: str, payload: dict) -> None:
+        emitted.append((room, etype, payload))
+
+    # 连续推送 5 次仅变电量/温度/磁盘/时间戳的 PUT：必须命中内存快路径，0 DB 会话、0 UI 事件
+    for idx in range(5):
+        raw = _make_go_delta_bytes(
+            serial="DEV-STEADY-1",
+            host_id="host-steady-put",
+            adb_state="device",
+            battery_level=90 - idx * 3,
+            temperature_c=30.0 + idx * 0.5,
+            data_free_mb=8192 - idx * 100,
+            observed_at_unix_ms=1_760_000_000_000 + idx * 15_000,
+        )
+        rev = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-STEADY-1"), raw)
+        written = await reconcile_device_presence_put(
+            "DEV-STEADY-1",
+            raw,
+            bus=bus,
+            session_factory=counter,
+            cache=cache,
+            put_revision=rev,
+            now=t0 + timedelta(seconds=15 * (idx + 1)),
+            emit_ui_event=_record,
+        )
+        assert written is False
+
+    assert counter.open_count == 0
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_kv_put_lease_guardrails_unhealthy_states_race_and_poison(async_db_factory):
+    """#4796 租约护栏、非健康状态映射、迟到 PUT 前置/锁内双复验、未知主机与毒丸容错。"""
+    bus = _FakeNatsBus()
+    cache = TelemetryEdgeCache()
+    t0 = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with async_db_factory() as session:
+        session.add_all(
+            [
+                Host(
+                    id="host-guard-a",
+                    hostname="host-guard-a",
+                    name="host-guard-a",
+                    ip="198.51.100.111",
+                    ip_address="198.51.100.111",
+                    status="ONLINE",
+                    last_heartbeat=t0,
+                ),
+                Host(
+                    id="host-guard-b",
+                    hostname="host-guard-b",
+                    name="host-guard-b",
+                    ip="198.51.100.112",
+                    ip_address="198.51.100.112",
+                    status="ONLINE",
+                    last_heartbeat=t0,
+                ),
+                Host(
+                    id="host-guard-offline",
+                    hostname="host-guard-offline",
+                    name="host-guard-offline",
+                    ip="198.51.100.113",
+                    ip_address="198.51.100.113",
+                    status="OFFLINE",
+                    last_heartbeat=t0 - timedelta(minutes=10),
+                ),
+            ]
+        )
+        await session.flush()
+
+        dev_leased = Device(
+            serial="DEV-LEASE-1",
+            host_id="host-guard-a",
+            status="OFFLINE",
+            adb_connected=False,
+            adb_state="offline",
+            platform="MTK",
+        )
+        dev_debt = Device(
+            serial="DEV-DEBT-1",
+            host_id="host-guard-a",
+            status="OFFLINE",
+            adb_connected=False,
+            adb_state="offline",
+            platform="UNISOC",
+        )
+        dev_maint = Device(
+            serial="DEV-MAINT-1",
+            host_id="host-guard-a",
+            status="MAINTENANCE",
+            adb_connected=False,
+            adb_state="offline",
+            platform="MTK",
+        )
+        dev_unauth = Device(
+            serial="DEV-UNAUTH-1",
+            host_id="host-guard-a",
+            status="OFFLINE",
+            adb_connected=False,
+            adb_state="offline",
+            platform="MTK",
+        )
+        dev_race = Device(
+            serial="DEV-RACE-PUT",
+            host_id="host-guard-a",
+            status="OFFLINE",
+            adb_connected=False,
+            adb_state="offline",
+            platform="MTK",
+        )
+        session.add_all([dev_leased, dev_debt, dev_maint, dev_unauth, dev_race])
+        await session.flush()
+
+        session.add_all(
+            [
+                DeviceLease(
+                    device_id=dev_leased.id,
+                    host_id="host-guard-a",
+                    lease_type=LeaseType.JOB.value,
+                    status=LeaseStatus.ACTIVE.value,
+                    fencing_token="tok-job-1",
+                    lease_generation=1,
+                    agent_instance_id="inst-a",
+                    acquired_at=t0,
+                    renewed_at=t0,
+                    expires_at=t0 + timedelta(minutes=10),
+                ),
+                DeviceLease(
+                    device_id=dev_debt.id,
+                    host_id="host-guard-a",
+                    lease_type=LeaseType.MAINTENANCE.value,
+                    status=LeaseStatus.ACTIVE.value,
+                    reason=DEBT_LEASE_REASON,
+                    holder=DEBT_LEASE_HOLDER,
+                    fencing_token="tok-debt-1",
+                    lease_generation=1,
+                    agent_instance_id="platform",
+                    acquired_at=t0,
+                    renewed_at=t0,
+                    expires_at=t0 + timedelta(days=365),
+                ),
+            ]
+        )
+        await session.commit()
+
+    # 1) 持有 ACTIVE JOB 租约的设备在同主机收到 PUT(device) -> 保持 BUSY，绝不覆写为 ONLINE
+    raw_leased_a = _make_go_delta_bytes(serial="DEV-LEASE-1", host_id="host-guard-a", adb_state="device")
+    rev_leased_a = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-LEASE-1"), raw_leased_a)
+    assert await reconcile_device_presence_put(
+        "DEV-LEASE-1", raw_leased_a, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_leased_a
+    ) is True
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-LEASE-1"))).scalar_one()
+        assert d.status == "BUSY"
+        assert d.adb_connected is True
+        assert d.adb_state == "device"
+
+    # 2) 持有 ACTIVE JOB 租约的设备收到另一主机 host-guard-b 的 PUT -> #3856 阻断改绑且不污染 host-guard-b 缓存
+    raw_leased_b = _make_go_delta_bytes(serial="DEV-LEASE-1", host_id="host-guard-b", adb_state="device")
+    rev_leased_b = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-LEASE-1"), raw_leased_b)
+    assert await reconcile_device_presence_put(
+        "DEV-LEASE-1", raw_leased_b, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_leased_b
+    ) is False
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-LEASE-1"))).scalar_one()
+        assert d.host_id == "host-guard-a"
+    host_b_cached = cache.get("host-guard-b")
+    assert host_b_cached is None or "DEV-LEASE-1" not in host_b_cached.devices
+
+    # 3) MAINTENANCE 欠账租约跨机改绑 -> 同事务迁移 lease.host_id 与 device.host_id，保持 BUSY
+    raw_debt_b = _make_go_delta_bytes(serial="DEV-DEBT-1", host_id="host-guard-b", adb_state="device")
+    rev_debt_b = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-DEBT-1"), raw_debt_b)
+    assert await reconcile_device_presence_put(
+        "DEV-DEBT-1", raw_debt_b, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_debt_b
+    ) is True
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-DEBT-1"))).scalar_one()
+        lease = (
+            await session.execute(
+                select(DeviceLease).where(DeviceLease.device_id == d.id, DeviceLease.status == LeaseStatus.ACTIVE.value)
+            )
+        ).scalar_one()
+        assert d.host_id == "host-guard-b"
+        assert d.status == "BUSY"
+        assert lease.host_id == "host-guard-b"
+
+    # 4) 手动 MAINTENANCE 态设备收到 PUT(device) -> 不覆写为 ONLINE
+    raw_maint = _make_go_delta_bytes(serial="DEV-MAINT-1", host_id="host-guard-a", adb_state="device")
+    rev_maint = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-MAINT-1"), raw_maint)
+    assert await reconcile_device_presence_put(
+        "DEV-MAINT-1", raw_maint, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_maint
+    ) is True
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-MAINT-1"))).scalar_one()
+        assert d.status == "MAINTENANCE"
+        assert d.adb_connected is True
+
+    # 5) PUT(adb_state="unauthorized") -> 判 ERROR 而非 ONLINE
+    raw_unauth = _make_go_delta_bytes(serial="DEV-UNAUTH-1", host_id="host-guard-a", adb_state="unauthorized")
+    rev_unauth = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-UNAUTH-1"), raw_unauth)
+    assert await reconcile_device_presence_put(
+        "DEV-UNAUTH-1", raw_unauth, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_unauth
+    ) is True
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-UNAUTH-1"))).scalar_one()
+        assert d.status == "ERROR"
+        assert d.adb_connected is False
+        assert d.adb_state == "unauthorized"
+
+    # 6) 迟到旧 PUT：KV 已删除/缺失 -> 前置检查直接拦截（0 DB 会话），保持 OFFLINE
+    counter = _CountingSessionFactory(async_db_factory)
+    raw_stale = _make_go_delta_bytes(serial="DEV-RACE-PUT", host_id="host-guard-a", adb_state="device")
+    rev_stale = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-RACE-PUT"), raw_stale)
+    await bus.kv_delete(KV_DEVICE_PRESENCE, device_presence_key("DEV-RACE-PUT"))
+    assert await reconcile_device_presence_put(
+        "DEV-RACE-PUT", raw_stale, bus=bus, session_factory=counter, cache=cache, put_revision=rev_stale
+    ) is False
+    assert counter.open_count == 0
+
+    # 6b) 迟到旧 PUT：KV 已有更新 revision 且切换为 offline -> 前置拦截
+    rev_old = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-RACE-PUT"), raw_stale)
+    raw_newer_off = _make_go_delta_bytes(serial="DEV-RACE-PUT", host_id="host-guard-a", adb_state="offline")
+    await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-RACE-PUT"), raw_newer_off)
+    assert await reconcile_device_presence_put(
+        "DEV-RACE-PUT", raw_stale, bus=bus, session_factory=counter, cache=cache, put_revision=rev_old
+    ) is False
+    assert counter.open_count == 0
+
+    # 6c) 加锁窗口内 KV 突遭删除 -> 锁内二次复验拦截并回滚，保持 OFFLINE
+    rev_window = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-RACE-PUT"), raw_stale)
+
+    class _RaceDeleteOnOpenFactory:
+        def __call__(self):
+            bus.kv[KV_DEVICE_PRESENCE].pop(device_presence_key("DEV-RACE-PUT"), None)
+            bus.kv_revs[KV_DEVICE_PRESENCE].pop(device_presence_key("DEV-RACE-PUT"), None)
+            return async_db_factory()
+
+    assert await reconcile_device_presence_put(
+        "DEV-RACE-PUT",
+        raw_stale,
+        bus=bus,
+        session_factory=_RaceDeleteOnOpenFactory(),
+        cache=cache,
+        put_revision=rev_window,
+    ) is False
+    async with async_db_factory() as session:
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-RACE-PUT"))).scalar_one()
+        assert d.status == "OFFLINE"
+        assert d.adb_connected is False
+
+    # 7) 未知 host_id、损坏 Protobuf 字节、空载荷与 serial 失配 -> 优雅返回 False，不建幽灵主机
+    raw_ghost = _make_go_delta_bytes(serial="DEV-GHOST", host_id="host-does-not-exist", adb_state="device")
+    rev_ghost = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-GHOST"), raw_ghost)
+    assert await reconcile_device_presence_put(
+        "DEV-GHOST", raw_ghost, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_ghost
+    ) is False
+    assert await reconcile_device_presence_put(
+        "DEV-GHOST", b"\xff\xff\xff\xff\x80", bus=bus, session_factory=async_db_factory, cache=cache
+    ) is False
+    assert await reconcile_device_presence_put(
+        "DEV-GHOST", b"", bus=bus, session_factory=async_db_factory, cache=cache
+    ) is False
+    assert await reconcile_device_presence_put(
+        "DEV-OTHER-KEY", raw_ghost, bus=bus, session_factory=async_db_factory, cache=cache
+    ) is False
+    async with async_db_factory() as session:
+        assert await session.get(Host, "host-does-not-exist") is None
+
+    # 8) 已登记但处于 OFFLINE 的主机接入新设备 PUT(device) -> 复活主机为 ONLINE 并插入新设备
+    raw_new = _make_go_delta_bytes(
+        serial="DEV-NEW-REVIVE", host_id="host-guard-offline", adb_state="device", platform=agent_v2_pb2.DEVICE_PLATFORM_MTK
+    )
+    rev_new = await bus.kv_put(KV_DEVICE_PRESENCE, device_presence_key("DEV-NEW-REVIVE"), raw_new)
+    assert await reconcile_device_presence_put(
+        "DEV-NEW-REVIVE", raw_new, bus=bus, session_factory=async_db_factory, cache=cache, put_revision=rev_new, now=t0
+    ) is True
+    async with async_db_factory() as session:
+        h = await session.get(Host, "host-guard-offline")
+        d = (await session.execute(select(Device).where(Device.serial == "DEV-NEW-REVIVE"))).scalar_one()
+        assert h is not None and h.status == "ONLINE"
+        assert d.host_id == "host-guard-offline"
+        assert d.status == "ONLINE"
+        assert d.adb_connected is True
+
+
+@pytest.mark.asyncio
+async def test_device_presence_watcher_real_nats_kv_put_reconnect_and_startup_heal(
+    async_db_factory, monkeypatch
+):
+    """#4796 实连 NATS KV + 隔离 PG 闭环：TTL 断连→Go 风格 KV PUT 重连翻 ONLINE、启动快照自愈与稳态零 SQL。"""
+    live_url = os.getenv("STP_TEST_NATS_URL", "").strip()
+    if not live_url:
+        pytest.skip("STP_TEST_NATS_URL not set — skipping live NATS KV PUT reconcile test")
+
+    ui_events: list[tuple[str, str, dict]] = []
+
+    async def _record_ui(room: str, event_type: str, payload: dict) -> None:
+        ui_events.append((room, event_type, dict(payload)))
+
+    monkeypatch.setattr(telemetry_kv_mod, "is_ws_v2_enabled", lambda: True)
+    monkeypatch.setattr(telemetry_kv_mod, "publish_ui_event", _record_ui)
+
+    bus = NatsBus(NatsSettings(stp_v2_nats_enabled=True, stp_v2_nats_url=live_url))
+    await bus.connect(ensure_topology=True)
+    test_bucket = f"test_presence_put_{uuid.uuid4().hex[:8]}"
+    await bus.jetstream.create_key_value(
+        KeyValueConfig(
+            bucket=test_bucket,
+            history=1,
+            ttl=2.0,
+            limit_marker_ttl=60.0,
+            storage=StorageType.FILE,
+        )
+    )
+    kv = await bus.get_kv(test_bucket)
+
+    host_id = f"host-put-{uuid.uuid4().hex[:6]}"
+    serial_reconn = f"SER-RECONN-{uuid.uuid4().hex[:6]}"
+    serial_stuck = f"SER-STUCK-{uuid.uuid4().hex[:6]}"
+    serial_warm = f"SER-WARM-{uuid.uuid4().hex[:6]}"
+
+    watcher_cache = TelemetryEdgeCache()
+    counter = _CountingSessionFactory(async_db_factory)
+    watcher = DevicePresenceWatcher(
+        bus=bus,
+        session_factory=counter,
+        cache=watcher_cache,
+        bucket=test_bucket,
+    )
+    try:
+        # ── 场景 1：核心断连→重连闭环（ONLINE -> TTL DEL/PURGE OFFLINE -> Go 风格 kv.put -> ONLINE）
+        await watcher.start()
+        await watcher.wait_ready(timeout=5.0)
+
+        await ingest_host_telemetry_v2(
+            V2HeartbeatRequest(
+                host_id=host_id,
+                host_ip="198.51.100.121",
+                devices=[
+                    DeviceTelemetryIn(
+                        serial=serial_reconn,
+                        adb_state="device",
+                        adb_connected=True,
+                        model="T606",
+                        product="ums9230",
+                        platform="UNISOC",
+                        build_version="V1.0",
+                        usb_path="1-2.1",
+                    )
+                ],
+            ),
+            bus=bus,
+            session_factory=async_db_factory,
+            cache=watcher_cache,
+            presence_bucket=test_bucket,
+        )
+
+        # 等待 2s TTL 过期，由 watcher 驱动 PG 翻 OFFLINE
+        deadline = asyncio.get_running_loop().time() + 8.0
+        while True:
+            async with async_db_factory() as session:
+                dev = (await session.execute(select(Device).where(Device.serial == serial_reconn))).scalar_one()
+                if dev.status == "OFFLINE" and dev.adb_connected is False:
+                    break
+            assert asyncio.get_running_loop().time() < deadline, "device did not expire to OFFLINE"
+            await asyncio.sleep(0.2)
+
+        ui_events.clear()
+        # 先塞一条损坏毒丸载荷，验证 watcher 不崩溃且能继续处理紧随其后的合法 PUT
+        await kv.put(device_presence_key("SER-POISON"), b"\xff\xff\xff\xff\x80")
+        # 模拟 Go Agent 物理重插后直接 kv.put("dev.<serial>", DeviceTelemetryDelta(adb_state="device"))
+        reconn_bytes = _make_go_delta_bytes(
+            serial=serial_reconn,
+            host_id=host_id,
+            adb_state="device",
+            platform=agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+            battery_level=88,
+        )
+        await kv.put(device_presence_key(serial_reconn), reconn_bytes)
+
+        deadline = asyncio.get_running_loop().time() + 6.0
+        while True:
+            async with async_db_factory() as session:
+                dev = (await session.execute(select(Device).where(Device.serial == serial_reconn))).scalar_one()
+                pg_healed = (
+                    dev.status == "ONLINE"
+                    and dev.adb_connected is True
+                    and dev.adb_state == "device"
+                )
+            ui_emitted = any(
+                room == ROOM_FLEET_DEVICES
+                and etype == "v2.host.telemetry_edge"
+                and payload.get("host_id") == host_id
+                and payload.get("serial") == serial_reconn
+                for room, etype, payload in ui_events
+            )
+            if pg_healed and ui_emitted:
+                break
+            assert asyncio.get_running_loop().time() < deadline, "device did not heal back to ONLINE on KV PUT"
+            await asyncio.sleep(0.15)
+
+        pgsync = await _load_pg_confirmed_state(bus, host_id)
+        assert pgsync is not None
+        assert serial_reconn in pgsync.devices
+        assert pgsync.devices[serial_reconn].adb_connected is True
+        assert pgsync.devices[serial_reconn].adb_state == "device"
+
+        # 稳态零 SQL：设备已 ONLINE 且缓存已热，连续 5 次仅变电量的真实 KV PUT 不开任何 PG 会话
+        counter.open_count = 0
+        for idx in range(5):
+            steady_bytes = _make_go_delta_bytes(
+                serial=serial_reconn,
+                host_id=host_id,
+                adb_state="device",
+                platform=agent_v2_pb2.DEVICE_PLATFORM_UNISOC,
+                battery_level=85 - idx,
+                temperature_c=31.0 + idx * 0.3,
+                observed_at_unix_ms=1_760_000_100_000 + idx * 1000,
+            )
+            await kv.put(device_presence_key(serial_reconn), steady_bytes)
+        await asyncio.sleep(0.4)
+        assert counter.open_count == 0
+        await watcher.stop()
+
+        # ── 场景 2：启动快照滞留 OFFLINE 自愈（复现 15.201 UNISOC 设备重插后重启自愈）
+        # 同时验证冷缓存对已 ONLINE 同伴设备仅回温不发多余 UI 事件
+        now_utc = datetime.now(timezone.utc)
+        async with async_db_factory() as session:
+            session.add_all(
+                [
+                    Device(
+                        serial=serial_stuck,
+                        host_id=host_id,
+                        status="OFFLINE",
+                        adb_connected=False,
+                        adb_state="offline",
+                        model="T606",
+                        product="ums9230",
+                        platform="UNISOC",
+                        build_display_id="V1.0",
+                        last_seen=now_utc - timedelta(minutes=5),
+                    ),
+                    Device(
+                        serial=serial_warm,
+                        host_id=host_id,
+                        status="ONLINE",
+                        adb_connected=True,
+                        adb_state="device",
+                        model="T606",
+                        product="ums9230",
+                        platform="UNISOC",
+                        build_display_id="V1.0",
+                        last_seen=now_utc,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        # 在新 watcher 启动前，向 NATS KV 写入存活 PUT（延长 bucket TTL 避免重放窗口误过期）
+        test_bucket_start = f"test_presence_start_{uuid.uuid4().hex[:8]}"
+        await bus.jetstream.create_key_value(
+            KeyValueConfig(
+                bucket=test_bucket_start,
+                history=1,
+                ttl=30.0,
+                limit_marker_ttl=60.0,
+                storage=StorageType.FILE,
+            )
+        )
+        try:
+            kv_start = await bus.get_kv(test_bucket_start)
+            await kv_start.put(
+                device_presence_key(serial_stuck),
+                _make_go_delta_bytes(serial=serial_stuck, host_id=host_id, adb_state="device"),
+            )
+            await kv_start.put(
+                device_presence_key(serial_warm),
+                _make_go_delta_bytes(serial=serial_warm, host_id=host_id, adb_state="device"),
+            )
+            ui_events.clear()
+
+            cold_cache = TelemetryEdgeCache()
+            watcher2 = DevicePresenceWatcher(
+                bus=bus,
+                session_factory=async_db_factory,
+                cache=cold_cache,
+                bucket=test_bucket_start,
+            )
+            try:
+                await watcher2.start()
+                await watcher2.wait_ready(timeout=5.0)
+                async with async_db_factory() as session:
+                    stuck_row = (
+                        await session.execute(select(Device).where(Device.serial == serial_stuck))
+                    ).scalar_one()
+                    warm_row = (
+                        await session.execute(select(Device).where(Device.serial == serial_warm))
+                    ).scalar_one()
+                    assert stuck_row.status == "ONLINE"
+                    assert stuck_row.adb_connected is True
+                    assert stuck_row.adb_state == "device"
+                    assert warm_row.status == "ONLINE"
+
+                # 启动自愈为滞留 OFFLINE 设备触发 1 次 UI 边沿事件，但不为已 ONLINE 同伴发多余事件
+                healed_events = [
+                    p for _r, t, p in ui_events if t == "v2.host.telemetry_edge" and p.get("serial") == serial_stuck
+                ]
+                warm_events = [
+                    p for _r, t, p in ui_events if t == "v2.host.telemetry_edge" and p.get("serial") == serial_warm
+                ]
+                assert len(healed_events) == 1
+                assert warm_events == []
+                cached_after_start = cold_cache.get(host_id)
+                assert cached_after_start is not None
+                assert serial_stuck in cached_after_start.devices
+                assert serial_warm in cached_after_start.devices
+            finally:
+                await watcher2.stop()
+        finally:
+            try:
+                await bus.jetstream.delete_key_value(test_bucket_start)
+            except Exception:
+                pass
+    finally:
+        await watcher.stop()
+        try:
+            await bus.jetstream.delete_key_value(test_bucket)
+        except Exception:
+            pass
         await bus.close()
