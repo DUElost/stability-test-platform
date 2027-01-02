@@ -33,7 +33,8 @@ AGENT_REQUIREMENTS = REPO_ROOT / "backend" / "agent" / "requirements.txt"
 INSTALL_AGENT_SH = REPO_ROOT / "backend" / "agent" / "install_agent.sh"
 HOST_UPDATER_PY = REPO_ROOT / "backend" / "services" / "host_updater.py"
 
-FLOOR_JOB = "pr-agent-tests"
+FLOOR_JOB = "pr-agent-preflight"
+REQUIRED_AGGREGATOR_JOB = "pr-agent-tests"
 AGENT_PYTHON_FLOOR = (3, 10)
 AGENT_PYTHON_FLOOR_STR = "3.10"
 MAIN_CI_PYTHON_STR = "3.11"
@@ -41,10 +42,17 @@ _REQ_REL = "backend/agent/requirements.txt"
 
 
 def _assert_agent_requirements_floor_gate(jobs: dict[str, Any]) -> None:
-    """断言 `pr-agent-tests` 在 Python 3.10 上解析 Agent 依赖，且早于 3.11 setup。"""
-    assert FLOOR_JOB in jobs, f"ci.yml 缺少 required job {FLOOR_JOB!r}"
+    """断言 `pr-agent-preflight` 在 Python 3.10 上解析 Agent 依赖、早于 3.11 setup，并由 `pr-agent-tests` 聚合拦截。"""
+    assert FLOOR_JOB in jobs, f"ci.yml 缺少 job {FLOOR_JOB!r}"
     job = jobs[FLOOR_JOB]
     assert probe.is_pr_reachable(job), f"{FLOOR_JOB!r} 必须在 pull_request 事件上运行"
+    assert REQUIRED_AGGREGATOR_JOB in jobs, f"ci.yml 缺少 required job {REQUIRED_AGGREGATOR_JOB!r}"
+    agg_needs = jobs[REQUIRED_AGGREGATOR_JOB].get("needs") or []
+    if isinstance(agg_needs, str):
+        agg_needs = [agg_needs]
+    assert FLOOR_JOB in agg_needs, (
+        f"{FLOOR_JOB!r} 未接入 required 聚合 job {REQUIRED_AGGREGATOR_JOB!r} 的 needs：{agg_needs!r}"
+    )
 
     steps: list[dict[str, Any]] = job.get("steps") or []
     py_versions = [
@@ -188,4 +196,12 @@ class TestAgentRequirementsFloorGateSelfTest:
         )
         del steps[py311_idx]
         with pytest.raises(AssertionError, match="重新 setup-python"):
+            _assert_agent_requirements_floor_gate(jobs)
+
+    def test_detaching_from_required_aggregator_fails(self):
+        jobs = self._base_jobs()
+        jobs[REQUIRED_AGGREGATOR_JOB]["needs"] = [
+            n for n in (jobs[REQUIRED_AGGREGATOR_JOB].get("needs") or []) if n != FLOOR_JOB
+        ]
+        with pytest.raises(AssertionError, match="needs"):
             _assert_agent_requirements_floor_gate(jobs)

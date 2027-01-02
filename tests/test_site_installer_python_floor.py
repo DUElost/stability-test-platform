@@ -40,7 +40,8 @@ from tools.release.build_bundle import SUPPORTED_PLATFORMS  # noqa: E402
 
 INSTALLER_ROOT = REPO_ROOT / "tools" / "site_config"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-FLOOR_JOB = "pr-agent-tests"
+FLOOR_JOB = "pr-agent-preflight"
+REQUIRED_AGGREGATOR_JOB = "pr-agent-tests"
 FLOOR_STEP = "Import installer closure on the floor interpreter"
 
 # 各平台的**系统** python3（发行版随附版本；新增平台必须在此登记，否则用例 3 红）。
@@ -231,8 +232,14 @@ def test_support_matrix_and_floor_are_one_statement():
 
 
 def test_ci_loads_the_closure_on_the_declared_floor():
-    """CI 必须真用声明下限那档解释器加载一次闭包，且排在 3.11 依赖安装之前。"""
+    """CI 必须真用声明下限那档解释器加载一次闭包，排在 3.11 依赖安装之前，且接入 required `pr-agent-tests`。"""
     workflow = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
+    agg_needs = workflow["jobs"][REQUIRED_AGGREGATOR_JOB].get("needs") or []
+    if isinstance(agg_needs, str):
+        agg_needs = [agg_needs]
+    assert FLOOR_JOB in agg_needs, (
+        f"{FLOOR_JOB} 未接入 required 聚合 job {REQUIRED_AGGREGATOR_JOB} 的 needs"
+    )
     steps = workflow["jobs"][FLOOR_JOB]["steps"]
     floor_text = ".".join(str(part) for part in preflight.MIN_PYTHON)
     py_versions = [
