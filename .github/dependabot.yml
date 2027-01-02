@@ -1,10 +1,14 @@
+# 版本更新统一按月触发（每月 1 日 04:00 Asia/Shanghai），与 cooldown 30d 节奏对齐；
+# 此前每日 cron（0 4 * * *）虽有单包 30d cooldown，但不同依赖每天轮流跨过冷却窗，
+# 近 30 天产生 44 个 Dependabot 提交（约占全仓非合并提交 10.7%），持续扰动 FIFO 队列。
+# GitHub Dependabot 安全更新 PR 不受 schedule 与 cooldown 约束，仍会即时创建。
 version: 2
 updates:
   - package-ecosystem: pip
     directory: "/backend"
     schedule:
       interval: cron
-      cronjob: "0 4 * * *"
+      cronjob: "0 4 1 * *"
       timezone: Asia/Shanghai
     cooldown:
       default-days: 30
@@ -102,7 +106,7 @@ updates:
     directory: "/frontend"
     schedule:
       interval: cron
-      cronjob: "0 4 * * *"
+      cronjob: "0 4 1 * *"
       timezone: Asia/Shanghai
     cooldown:
       default-days: 30
@@ -134,7 +138,7 @@ updates:
     directory: "/"
     schedule:
       interval: cron
-      cronjob: "0 4 * * *"
+      cronjob: "0 4 1 * *"
       timezone: Asia/Shanghai
     cooldown:
       default-days: 30
