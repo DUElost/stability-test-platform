@@ -855,3 +855,84 @@ async def test_build_plan_run_live_state_custom_4c_typed_via_job_schema(async_db
         j_bad = JobLiveStateOut.model_validate(res_bad["jobs"][0])
         assert j_bad.custom_4c is not None
         assert j_bad.custom_4c.ticks == 3
+
+
+@pytest.mark.asyncio
+async def test_custom_4c_null_collections_normalized_without_dropping_summary(async_db_factory):
+    """V2-S6 F2 回归：历史/旧版 Go Agent 写入 events/steps/last_metrics=null 时不得丢弃摘要。"""
+    _pid, rid = await _seed_run(async_db_factory)
+    job_id = await _seed_job(async_db_factory, plan_id=_pid, plan_run_id=rid)
+    # 复现 15.201 KV job4c.17 真实零事件载荷（events: null, last_metrics: null）
+    null_events_payload = {
+        "job_id": job_id,
+        "execution_epoch": 1,
+        "updated_at_unix_ms": 1767341191000,
+        "ticks": 5,
+        "errors": 0,
+        "upload_ok": 16,
+        "upload_errors": 0,
+        "steps": {
+            "s4c-layer": {
+                "step_key": "s4c-layer_12345678",
+                "action_name": "custom_layer_leak_monitor",
+                "action_version": "1.0.0",
+                "ticks": 5,
+                "errors": 0,
+                "last_outcome": "SUCCEEDED",
+                "last_message": "layers=88 | windows=10",
+                "last_tick_unix_ms": 1767341191000,
+                "last_metrics": None,
+            }
+        },
+        "events": None,
+    }
+
+    direct_model = Custom4CJobSummaryOut.model_validate(null_events_payload)
+    assert direct_model.events == []
+    assert direct_model.steps["s4c-layer"].last_metrics == {}
+    assert direct_model.ticks == 5
+    assert direct_model.upload_ok == 16
+
+    null_steps_model = Custom4CJobSummaryOut.model_validate(
+        dict(null_events_payload, steps=None, events=None)
+    )
+    assert null_steps_model.steps == {}
+    assert null_steps_model.events == []
+
+    validated = monitoring_v2_mod._validate_custom_4c_summary(
+        null_events_payload, expected_job_id=job_id, expected_epoch=1
+    )
+    assert validated is not None
+    assert validated["events"] == []
+    assert validated["steps"]["s4c-layer"]["last_metrics"] == {}
+    assert validated["ticks"] == 5
+    assert validated["errors"] == 0
+    assert validated["upload_ok"] == 16
+    assert validated["upload_errors"] == 0
+
+    async with async_db_factory() as session:
+        session.add(V2JobStreamState(
+            job_id=job_id, plan_run_id=rid, root_plan_run_id=rid,
+            host_id="host-ca-f2", device_serial="SER-F2", platform="MTK",
+            execution_epoch=1, lease_fencing_token=1,
+            metrics_json={"custom_4c": null_events_payload},
+        ))
+        await session.commit()
+
+        res_pg = await build_plan_run_live_state(session, rid, bus=None)
+        j_pg = JobLiveStateOut.model_validate(res_pg["jobs"][0])
+        assert j_pg.custom_4c is not None
+        assert j_pg.custom_4c.events == []
+        assert j_pg.custom_4c.steps["s4c-layer"].last_metrics == {}
+        assert j_pg.custom_4c.ticks == 5
+        assert j_pg.custom_4c.upload_ok == 16
+
+        kv_newer = dict(null_events_payload, updated_at_unix_ms=1767341200000, ticks=6, upload_ok=17)
+        bus = _Direct4CBus({f"job4c.{job_id}": json.dumps(kv_newer).encode("utf-8")})
+        res_kv = await build_plan_run_live_state(session, rid, bus=bus)  # type: ignore[arg-type]
+        j_kv = JobLiveStateOut.model_validate(res_kv["jobs"][0])
+        assert j_kv.custom_4c is not None
+        assert j_kv.custom_4c.events == []
+        assert j_kv.custom_4c.steps["s4c-layer"].last_metrics == {}
+        assert j_kv.custom_4c.ticks == 6
+        assert j_kv.custom_4c.upload_ok == 17

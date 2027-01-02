@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.api.schemas.telemetry_v2 import DevicePresenceView, HostPresenceOut
 
@@ -101,6 +101,11 @@ class Custom4CStepSummaryOut(BaseModel):
     last_tick_unix_ms: int = 0
     last_metrics: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("last_metrics", mode="before")
+    @classmethod
+    def _coerce_none_last_metrics(cls, value: Any) -> Any:
+        return {} if value is None else value
+
 
 class Custom4CJobSummaryOut(BaseModel):
     job_id: int
@@ -112,6 +117,16 @@ class Custom4CJobSummaryOut(BaseModel):
     upload_errors: int = 0
     steps: dict[str, Custom4CStepSummaryOut] = Field(default_factory=dict)
     events: list[Custom4CEventOut] = Field(default_factory=list)
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def _coerce_none_steps(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+    @field_validator("events", mode="before")
+    @classmethod
+    def _coerce_none_events(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 class CustomArtifactItemOut(BaseModel):

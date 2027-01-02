@@ -414,10 +414,11 @@ func marshalCustom4CSummaryBounded(in Custom4CJobSummary) ([]byte, error) {
 		}
 		in.Steps = m
 	}
-	if in.Events == nil {
+	if len(in.Events) == 0 {
 		in.Events = []Custom4CEvent{}
 	} else {
-		ev := append([]Custom4CEvent(nil), in.Events...)
+		ev := make([]Custom4CEvent, len(in.Events))
+		copy(ev, in.Events)
 		if len(ev) > maxCustom4CEvents {
 			ev = ev[len(ev)-maxCustom4CEvents:]
 		}
