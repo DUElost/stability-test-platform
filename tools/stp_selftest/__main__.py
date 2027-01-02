@@ -15,6 +15,21 @@ from .server import VERSION, frame, read_frame, serve_connection
 from .state import Lab, load_profile
 
 LOOPBACK = "127.0.0.1"
+CONTROL_ACTIONS = (
+    "status",
+    "offline",
+    "online",
+    "ignore-reboot",
+    "allow-reboot",
+    "interrupt-push",
+    "interrupt-pull",
+    "disconnect-trackers",
+    "spawn-process",
+    "kill-process",
+    "set-sticky-process",
+    "clear-sticky-process",
+    "inject-crash",
+)
 
 
 def emit(**fields):
@@ -27,7 +42,7 @@ async def handle_control(lab: Lab, reader, writer):
             req = json.loads(await reader.readline())
             if not isinstance(req, dict) or req.get("instance") != lab.instance:
                 raise ValueError("instance mismatch")
-            result = lab.control(req.get("action"), req.get("serial"))
+            result = lab.control(req.get("action"), req.get("serial"), req.get("params"))
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
     except (ValueError, TypeError, TimeoutError, ConnectionError) as exc:
@@ -63,10 +78,19 @@ async def serve(args):
                 lab.record("stopped")
 
 
-async def request(path: Path, instance: str, action="status", serial=None) -> dict:
+async def request(
+    path: Path,
+    instance: str,
+    action="status",
+    serial=None,
+    params: dict | None = None,
+) -> dict:
     reader, writer = await asyncio.open_unix_connection(path / "control.sock")
     try:
-        writer.write(json.dumps(dict(instance=instance, action=action, serial=serial)).encode() + b"\n")
+        payload: dict = dict(instance=instance, action=action, serial=serial)
+        if params is not None:
+            payload["params"] = params
+        writer.write(json.dumps(payload).encode() + b"\n")
         await writer.drain()
         result = json.loads(await reader.readline())
         if "error" in result:
@@ -114,8 +138,13 @@ async def run(args):
     if args.mode == "serve":
         return await serve(args)
     if args.mode == "control":
+        params = None
+        if args.params_json is not None:
+            params = json.loads(args.params_json)
+            if not isinstance(params, dict):
+                raise ValueError("--params-json must decode to a JSON object")
         async with asyncio.timeout(3):
-            emit(**await request(args.run_dir, args.instance, args.action, args.serial))
+            emit(**await request(args.run_dir, args.instance, args.action, args.serial, params))
         return
     profile = load_profile(args.profile)
     first = True
@@ -143,10 +172,9 @@ def main() -> int:
             cmd.add_argument("--profile", type=Path, required=True)
             cmd.add_argument("--port", type=int, default=5037)
         else:
-            cmd.add_argument("action", choices=["status", "offline", "online", "ignore-reboot",
-                                                "allow-reboot", "interrupt-push", "interrupt-pull",
-                                                "disconnect-trackers"])
+            cmd.add_argument("action", choices=CONTROL_ACTIONS)
             cmd.add_argument("serial", nargs="?")
+            cmd.add_argument("--params-json", default=None, help="Optional JSON object for action params")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
