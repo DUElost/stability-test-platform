@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -13,13 +14,17 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-JOBS = ("backend-test",)
+JOBS = ("nightly-backend-tests",)
 
 
 def _start(job: str, probe: Path, *extra: str, **variables: str) -> subprocess.Popen:
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     step = next(s for s in jobs[job]["steps"] if s.get("name") == "Run backend tests")
-    command = shlex.split(step["run"])
+    # Substitute CI matrix shard expressions with a single-shard local probe so the
+    # real plugin chain (pytest_progress + pytest_shard + --durations) runs end-to-end.
+    raw_run = step["run"].replace("${{ matrix.shard }}", "0")
+    raw_run = re.sub(r"--num-shards=\d+", "--num-shards=1", raw_run)
+    command = shlex.split(raw_run)
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "PYTHONPATH": os.pathsep.join((str(ROOT), os.environ.get("PYTHONPATH", ""))),
@@ -132,7 +137,7 @@ def test_selected_failure():
     print("CAPTURED_FAILURE_SENTINEL")
     assert False, "controlled failure"
 """)
-    process = _start("backend-test", probe, "-k", "selected_failure")
+    process = _start("nightly-backend-tests", probe, "-k", "selected_failure")
     try:
         output, _ = process.communicate(timeout=15)
     except subprocess.TimeoutExpired:

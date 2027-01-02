@@ -1,19 +1,12 @@
-"""#3576：`backend-test` 的 job 级超时必须覆盖三个步骤之和，且留抖动余量。
+"""#3576（2027-01-02 更新为并行分片拓扑）：夜间全量测试各并行 job 必须显式配置合理超时，
+且 `backend-test` 聚合门禁以 fail-closed 方式依赖全部 4 组夜间子作业。
 
-实测墙钟（step 级，7 次全量 run 的 job steps 时间线）：
-
-    Run backend tests      16~23 min（6/7 样本；单点离群 50m37s）
-    Run agent tests        ~4.5 min（恒定）
-    Run repo-level tests   10~15 min
-    ─────────────────────────────────
-    常态合计               33~39 min
-
-`timeout-minutes` 是 **job 级**预算，覆盖全部步骤。60 遇到单步 3 倍抖动就被顶穿，
-而顶穿的后果不只是这个 job 红——`Run repo-level tests` 会被 kill，那批测试当夜
-**静默未跑完、没有任何结论**（09-26 run `36269603230` 实测：backend 单步 50m37s 后
-job 在下一步被杀，只跑了 4m10s）。
-
-把数字钉在这里而不是只写在注释里：注释不会红，超时被改回 60 时没有任何东西报警。
+实测背景：
+- 拆分前单 runner monolith `backend-test` 串行耗时 56–71 min（`backend/tests` 44–51m、
+  `agent` 4.5m、`tests/` 13m、`go` 1m），逼近 90m 上限；
+- 拆分后复用 `scripts/ci/pytest_shard.py`：`nightly-backend-tests`（4 路分片，单分片约 12–15m）、
+  `nightly-agent-tests`（~4.5m）、`nightly-repo-tests`（2 路分片，单分片约 6–7m）、
+  `nightly-go-tests`（~1m），各自保留 3 倍左右抖动余量。
 """
 from __future__ import annotations
 
@@ -25,9 +18,12 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CI = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-# 实测常态合计的上沿（33~39 min）+ 离群余量。取 90 而非更小：单步离群实测到 50m37s，
-# 三步之和最坏约 70min，90 才有真正余量。
-_MIN_SANE = 70
+_WORKER_MIN_TIMEOUTS = {
+    "nightly-backend-tests": 30,
+    "nightly-agent-tests": 15,
+    "nightly-repo-tests": 20,
+    "nightly-go-tests": 10,
+}
 
 
 @pytest.fixture(scope="module")
@@ -35,29 +31,37 @@ def ci() -> dict:
     return yaml.safe_load(_CI.read_text(encoding="utf-8"))
 
 
-def test_backend_test_timeout_covers_all_three_steps(ci: dict):
-    """`backend-test` 的 job 预算必须 ≥ 三步之和的最坏上沿。"""
-    t = ci["jobs"]["backend-test"].get("timeout-minutes")
-    assert isinstance(t, int), f"backend-test 未设整数 timeout，实际 {t!r}"
-    assert t >= _MIN_SANE, (
-        f"backend-test timeout={t}min 低于三步之和的最坏上沿 {_MIN_SANE}min——"
-        f"单步 3 倍抖动就会把 job 顶穿并让后续步骤静默不跑（#3576 实测）"
+@pytest.mark.parametrize(("job_name", "min_minutes"), sorted(_WORKER_MIN_TIMEOUTS.items()))
+def test_nightly_worker_timeout_has_jitter_headroom(ci: dict, job_name: str, min_minutes: int):
+    t = ci["jobs"][job_name].get("timeout-minutes")
+    assert isinstance(t, int), f"{job_name} 未设整数 timeout，实际 {t!r}"
+    assert t >= min_minutes, (
+        f"{job_name} timeout={t}min 低于最小安全余量 {min_minutes}min"
     )
 
 
-def test_backend_test_still_declares_all_three_test_steps(ci: dict):
-    """本判据的前提：job 真的串着三个测试步骤。少一个则超时基准需重算。"""
-    names = {s.get("name") for s in ci["jobs"]["backend-test"]["steps"]}
-    for step in ("Run backend tests", "Run agent tests", "Run repo-level tests"):
-        assert step in names, f"backend-test 少了步骤 {step}，超时基准需重算"
+def test_nightly_workers_declare_expected_test_steps(ci: dict):
+    expected = {
+        "nightly-backend-tests": "Run backend tests",
+        "nightly-agent-tests": "Run agent tests",
+        "nightly-repo-tests": "Run repo-level tests",
+        "nightly-go-tests": "Run Go agent tests (ADR-0075)",
+    }
+    for job_name, step_name in expected.items():
+        names = {s.get("name") for s in ci["jobs"][job_name]["steps"]}
+        assert step_name in names, f"{job_name} 少了步骤 {step_name}"
 
 
 def test_other_jobs_timeout_untouched(ci: dict):
-    """只动 backend-test：另两个全量 job 的超时不该被顺带改。"""
+    """只动夜间后端测试拓扑：另两个全量 job 的超时不该被顺带改。"""
     assert ci["jobs"]["frontend-check"].get("timeout-minutes") == 60
     assert ci["jobs"]["docker-build"].get("timeout-minutes") == 60
 
 
-def test_backend_test_remains_excluded_from_pr_path(ci: dict):
-    """本改动不改变门控：backend-test 仍只在非 PR 全量路径跑。"""
-    assert ci["jobs"]["backend-test"].get("if") == "github.event_name != 'pull_request'"
+def test_nightly_jobs_remain_excluded_from_pr_path(ci: dict):
+    """本改动不改变门控：所有夜间子作业与聚合门禁仍只在非 PR 全量路径跑。"""
+    for job_name in _WORKER_MIN_TIMEOUTS:
+        assert ci["jobs"][job_name].get("if") == "github.event_name != 'pull_request'"
+    agg_if = str(ci["jobs"]["backend-test"].get("if") or "")
+    assert "!cancelled()" in agg_if and "github.event_name != 'pull_request'" in agg_if
+    assert set(ci["jobs"]["backend-test"].get("needs") or []) == set(_WORKER_MIN_TIMEOUTS)
